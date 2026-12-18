@@ -33,6 +33,7 @@ jobs:
       - name: CWE-798 Zero-PII & 40-char SHA supply-chain gate
         run: |
           python3 scripts/ci/check_zero_pii.py
+          python3 scripts/ci/check_single_approval_law.py
 
       - name: Compile all Python files (py_compile)
         run: |

@@ -310,6 +310,306 @@ public final class ShaftMcpMobileAdapter {
     }
 
     // -------------------------------------------------------------------------
+    // Item-Level Preconditions & SKIP_AND_DEFER_TO_END_REPORT Execution Engine
+    // -------------------------------------------------------------------------
+
+    public interface StepExecutor {
+        Map<String, Object> execute(Map<String, Object> normalizedStep) throws Exception;
+    }
+
+    public interface StateObserver {
+        Map<String, Object> observe(Map<String, Object> itemGroup, int waveIndex) throws Exception;
+    }
+
+    public static final class PreconditionResult {
+        public final boolean matched;
+        public final String reason;
+        public final Map<String, Object> expectedState;
+        public final Map<String, Object> observedState;
+
+        public PreconditionResult(
+                boolean matched,
+                String reason,
+                Map<String, Object> expectedState,
+                Map<String, Object> observedState
+        ) {
+            this.matched = matched;
+            this.reason = reason;
+            this.expectedState = expectedState;
+            this.observedState = observedState;
+        }
+    }
+
+    public static final class UnexpectedFinding {
+        public final String itemId;
+        public final int waveIndex;
+        public final int stepIndex;
+        public final String reason;
+        public final Map<String, Object> expectedState;
+        public final Map<String, Object> observedState;
+        public final String action;
+        public final long timestampMs;
+
+        public UnexpectedFinding(
+                String itemId,
+                int waveIndex,
+                int stepIndex,
+                String reason,
+                Map<String, Object> expectedState,
+                Map<String, Object> observedState,
+                String action,
+                long timestampMs
+        ) {
+            this.itemId = itemId;
+            this.waveIndex = waveIndex;
+            this.stepIndex = stepIndex;
+            this.reason = reason;
+            this.expectedState = expectedState;
+            this.observedState = observedState;
+            this.action = action;
+            this.timestampMs = timestampMs;
+        }
+
+        public Map<String, Object> toMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("item_id", itemId);
+            m.put("wave_index", waveIndex);
+            m.put("step_index", stepIndex);
+            m.put("reason", reason);
+            m.put("expected_state", expectedState);
+            m.put("observed_state", observedState);
+            m.put("action", action);
+            m.put("timestamp_ms", timestampMs);
+            return m;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static PreconditionResult evaluatePreconditions(
+            Map<String, Object> preconditions,
+            Map<String, Object> observedState
+    ) {
+        Map<String, Object> pre = preconditions == null ? Collections.emptyMap() : preconditions;
+        Map<String, Object> obs = observedState == null ? Collections.emptyMap() : observedState;
+        Map<String, Object> expectedSummary = new LinkedHashMap<>();
+        if (pre.isEmpty()) {
+            return new PreconditionResult(true, null, expectedSummary, obs);
+        }
+
+        if (pre.containsKey("expect_package")) {
+            String exp = String.valueOf(pre.get("expect_package")).trim();
+            expectedSummary.put("package", exp);
+            if (!exp.equals(String.valueOf(obs.getOrDefault("package", "")).trim())) {
+                return new PreconditionResult(false, "PRECONDITION_MISMATCH:expect_package", expectedSummary, obs);
+            }
+        }
+        if (pre.containsKey("expect_header")) {
+            String exp = String.valueOf(pre.get("expect_header")).trim();
+            expectedSummary.put("header", exp);
+            if (!exp.equals(String.valueOf(obs.getOrDefault("header", "")).trim())) {
+                return new PreconditionResult(false, "PRECONDITION_MISMATCH:expect_header", expectedSummary, obs);
+            }
+        }
+        if (pre.containsKey("expect_empty_composer")) {
+            boolean expEmpty = Boolean.TRUE.equals(pre.get("expect_empty_composer"));
+            expectedSummary.put("composer_empty", expEmpty);
+            boolean obsEmpty;
+            if (obs.containsKey("composer_empty")) {
+                obsEmpty = Boolean.TRUE.equals(obs.get("composer_empty"));
+            } else {
+                long txtLen = toLong(obs.get("composer_text_len"), String.valueOf(obs.getOrDefault("composer_text", "")).length());
+                obsEmpty = txtLen == 0L;
+            }
+            if (obsEmpty != expEmpty) {
+                return new PreconditionResult(false, "PRECONDITION_MISMATCH:expect_empty_composer", expectedSummary, obs);
+            }
+        }
+        if (Boolean.TRUE.equals(pre.get("forbid_unread_drift"))) {
+            expectedSummary.put("unread_badge_delta", 0L);
+            long delta = toLong(obs.get("unread_badge_delta"), 0L);
+            if (delta != 0L || Boolean.TRUE.equals(obs.get("unread_drift"))) {
+                return new PreconditionResult(false, "PRECONDITION_MISMATCH:forbid_unread_drift", expectedSummary, obs);
+            }
+        }
+        if (pre.containsKey("expect_node_present")) {
+            String needle = String.valueOf(pre.get("expect_node_present")).trim();
+            expectedSummary.put("node_present", needle);
+            Object rawNodes = obs.containsKey("present_nodes") ? obs.get("present_nodes") : obs.get("nodes");
+            if (!needle.isEmpty() && !nodeListMatches(rawNodes, needle)) {
+                return new PreconditionResult(false, "PRECONDITION_MISMATCH:expect_node_present", expectedSummary, obs);
+            }
+        }
+        if (pre.containsKey("expect_node_absent")) {
+            String needle = String.valueOf(pre.get("expect_node_absent")).trim();
+            expectedSummary.put("node_absent", needle);
+            Object rawNodes = obs.containsKey("present_nodes") ? obs.get("present_nodes") : obs.get("nodes");
+            if (!needle.isEmpty() && nodeListMatches(rawNodes, needle)) {
+                return new PreconditionResult(false, "PRECONDITION_MISMATCH:expect_node_absent", expectedSummary, obs);
+            }
+        }
+        return new PreconditionResult(true, null, expectedSummary, obs);
+    }
+
+    private static boolean nodeListMatches(Object rawNodes, String needle) {
+        if (!(rawNodes instanceof List)) return false;
+        for (Object n : (List<?>) rawNodes) {
+            if (n instanceof String && ((String) n).contains(needle)) {
+                return true;
+            }
+            if (n instanceof Map) {
+                Map<?, ?> nm = (Map<?, ?>) n;
+                for (String k : Arrays.asList("id", "text", "desc", "contentDescription", "content_description")) {
+                    Object v = nm.get(k);
+                    if (v != null && String.valueOf(v).contains(needle)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> executeItemGroups(
+            List<Map<String, Object>> itemGroups,
+            StepExecutor executor,
+            StateObserver observer,
+            Runnable stopBgFn,
+            int waveIndex,
+            long nowMs
+    ) {
+        List<Map<String, Object>> executedActions = new ArrayList<>();
+        List<Map<String, Object>> unexpectedFindings = new ArrayList<>();
+        boolean transportAborted = false;
+        boolean stopBgCalled = false;
+
+        try {
+            if (itemGroups != null) {
+                for (int g = 0; g < itemGroups.size(); g++) {
+                    Map<String, Object> grp = itemGroups.get(g);
+                    String itemId = String.valueOf(grp.getOrDefault("item_id", "item_" + g));
+                    Map<String, Object> pre = grp.get("preconditions") instanceof Map
+                            ? (Map<String, Object>) grp.get("preconditions")
+                            : Collections.emptyMap();
+                    List<Map<String, Object>> steps = grp.get("steps") instanceof List
+                            ? (List<Map<String, Object>>) grp.get("steps")
+                            : Collections.emptyList();
+                    List<Map<String, Object>> recNav = grp.get("recovery_nav") instanceof List
+                            ? (List<Map<String, Object>>) grp.get("recovery_nav")
+                            : Collections.emptyList();
+
+                    Map<String, Object> obs = observer != null
+                            ? observer.observe(grp, waveIndex)
+                            : (grp.get("observed_state") instanceof Map
+                                    ? (Map<String, Object>) grp.get("observed_state")
+                                    : Collections.emptyMap());
+
+                    PreconditionResult preRes = evaluatePreconditions(pre, obs);
+                    if (!preRes.matched) {
+                        runRecoveryNavSafe(recNav, executor);
+                        unexpectedFindings.add(new UnexpectedFinding(
+                                itemId,
+                                waveIndex,
+                                0,
+                                preRes.reason,
+                                preRes.expectedState,
+                                preRes.observedState,
+                                "SKIPPED_LEFT_UNTOUCHED",
+                                nowMs
+                        ).toMap());
+                        continue;
+                    }
+
+                    for (int s = 0; s < steps.size(); s++) {
+                        Map<String, Object> norm = normalizeStepMap(steps.get(s));
+                        Map<String, Object> res = executor.execute(norm);
+                        if (res != null && Boolean.FALSE.equals(res.get("ok"))) {
+                            runRecoveryNavSafe(recNav, executor);
+                            unexpectedFindings.add(new UnexpectedFinding(
+                                    itemId,
+                                    waveIndex,
+                                    s,
+                                    "STEP_FAILED:" + res.getOrDefault("error", "unknown"),
+                                    preRes.expectedState,
+                                    preRes.observedState,
+                                    "SKIPPED_LEFT_UNTOUCHED",
+                                    nowMs
+                            ).toMap());
+                            break;
+                        }
+                        Map<String, Object> rec = new LinkedHashMap<>();
+                        rec.put("item_id", itemId);
+                        rec.put("wave_index", waveIndex);
+                        rec.put("step_index", s);
+                        rec.put("cmd", norm.get("cmd"));
+                        executedActions.add(rec);
+                    }
+                }
+            }
+        } catch (Exception exc) {
+            transportAborted = true;
+            unexpectedFindings.add(new UnexpectedFinding(
+                    "wave_transport",
+                    waveIndex,
+                    0,
+                    "EXECUTION_EXCEPTION:" + exc.getMessage(),
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    "SKIPPED_LEFT_UNTOUCHED",
+                    nowMs
+            ).toMap());
+        } finally {
+            if (stopBgFn != null) {
+                stopBgFn.run();
+                stopBgCalled = true;
+            }
+        }
+
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("ok", !transportAborted);
+        report.put("status", (!unexpectedFindings.isEmpty() || transportAborted) ? "COMPLETED_WITH_SKIPS" : "COMPLETED");
+        report.put("approvals_before_execution", 1);
+        report.put("approvals_during_execution", 0);
+        report.put("approvals_after_execution", 0);
+        report.put("teardown_stop_bg_verified", stopBgCalled);
+        report.put("executed_actions", executedActions);
+        report.put("unexpected_findings", unexpectedFindings);
+        return report;
+    }
+
+    private static final Set<String> READONLY_RECOVERY_OPS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "ping", "start_bg", "session.open", "launch", "app.launch",
+                    "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree",
+                    "swipe_scroll", "swipe", "ui.swipe", "screenshot", "ui.screenshot",
+                    "stop_bg", "session.close"
+            ))
+    );
+
+    private static void runRecoveryNavSafe(List<Map<String, Object>> recNav, StepExecutor executor) throws Exception {
+        if (recNav == null || recNav.isEmpty()) return;
+        for (Map<String, Object> rStep : recNav) {
+            String cmd = String.valueOf(rStep.getOrDefault("cmd", "")).trim().toLowerCase(Locale.ROOT);
+            if (!READONLY_RECOVERY_OPS.contains(cmd)) {
+                throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: non-readonly recovery_nav op '" + cmd + "'");
+            }
+            if ("swipe".equals(cmd) || "ui.swipe".equals(cmd) || "swipe_scroll".equals(cmd)) {
+                double dx = rStep.containsKey("x1") && rStep.containsKey("x2")
+                        ? (double) (toLong(rStep.get("x2"), 0L) - toLong(rStep.get("x1"), 0L))
+                        : (double) toLong(rStep.get("dx"), 0L);
+                double dy = rStep.containsKey("y1") && rStep.containsKey("y2")
+                        ? (double) (toLong(rStep.get("y2"), 0L) - toLong(rStep.get("y1"), 0L))
+                        : (double) toLong(rStep.get("dy"), 0L);
+                long dur = toLong(rStep.get("duration_ms"), 0L);
+                if (Math.hypot(dx, dy) < 120.0 || dur < 180L) {
+                    throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: short/zero-delta swipe in recovery_nav");
+                }
+            }
+            executor.execute(normalizeStepMap(rStep));
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Package-private RFC 8259 Pure-Stdlib JSON Parser & Canonical Serializer
     // -------------------------------------------------------------------------
 

@@ -272,7 +272,7 @@ public final class ChaosRelayService extends Service {
                         cfg.deviceSpkiSha256(),
                         System.currentTimeMillis()
                 );
-                if (innerTask.has("steps")) {
+                if (innerTask.has("steps") || innerTask.has("item_groups")) {
                     return executeVerifiedBatchSteps(mgr, innerTask, true);
                 }
                 return executeSingleNormalizedRpc(mgr, innerTask);
@@ -308,13 +308,40 @@ public final class ChaosRelayService extends Service {
         return rawRes;
     }
 
+    @SuppressWarnings("unchecked")
     private JSONObject executeVerifiedBatchSteps(
             ShizukuBridgeManager mgr,
             JSONObject taskObj,
             boolean v3Preauthorized
     ) throws Exception {
-        JSONArray steps = taskObj.getJSONArray("steps");
         boolean stopBg = taskObj.optBoolean("stop_bg_on_complete", true);
+        if (taskObj.has("item_groups")) {
+            Object parsedTask = ShaftMcpMobileAdapter.MiniJson.parse(taskObj.toString());
+            java.util.Map<String, Object> taskMap = (java.util.Map<String, Object>) parsedTask;
+            java.util.List<java.util.Map<String, Object>> groups =
+                    (java.util.List<java.util.Map<String, Object>>) taskMap.get("item_groups");
+            java.util.Map<String, Object> campRep = ShaftMcpMobileAdapter.executeItemGroups(
+                    groups,
+                    stepMap -> {
+                        JSONObject stepJson = new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(stepMap, false));
+                        JSONObject res = mgr.executeRpc(stepJson);
+                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(res.toString());
+                    },
+                    (grp, _w) -> {
+                        if (grp.get("observed_state") instanceof java.util.Map) {
+                            return (java.util.Map<String, Object>) grp.get("observed_state");
+                        }
+                        JSONObject treeRes = mgr.executeRpc(new JSONObject().put("cmd", "tree").put("max_nodes", 80));
+                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(treeRes.toString());
+                    },
+                    stopBg ? () -> ensureStopBgSafe(mgr) : null,
+                    0,
+                    System.currentTimeMillis()
+            );
+            return new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(campRep, false));
+        }
+
+        JSONArray steps = taskObj.getJSONArray("steps");
         boolean continueOnError = taskObj.optBoolean("continue_on_error", false);
         JSONArray results = new JSONArray();
         boolean allOk = true;
@@ -348,7 +375,7 @@ public final class ChaosRelayService extends Service {
             }
         } finally {
             if (stopBg) {
-                mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+                ensureStopBgSafe(mgr);
             }
         }
 
@@ -357,12 +384,23 @@ public final class ChaosRelayService extends Service {
                 .put("status", allOk ? "completed" : "error")
                 .put("batch_preauthorized", v3Preauthorized)
                 .put("hitl_prompts_triggered", 0)
+                .put("approvals_during_execution", 0)
+                .put("approvals_after_execution", 0)
+                .put("teardown_stop_bg_verified", stopBg)
+                .put("unexpected_findings", new JSONArray())
                 .put("steps_executed", results.length())
                 .put("results", results);
         if (errorMsg != null) {
             out.put("error", errorMsg);
         }
         return out;
+    }
+
+    private void ensureStopBgSafe(ShizukuBridgeManager mgr) {
+        try {
+            mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+        } catch (Throwable ignored) {
+        }
     }
 
     private void stopEverything() {

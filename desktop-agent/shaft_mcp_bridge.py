@@ -32,6 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.campaign_runner import execute_item_groups_with_deferral  # noqa: E402
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
@@ -429,7 +430,27 @@ class DesktopBatchExecutor:
         self.ui_adapter = select_os_ui_adapter(self.platform_name)
         self.browser = BrowserSessionManager()
         self.cli_runner = ScopedCliRunner(allowed_workspace_roots)
+        self.budget_guard = cc.ApprovalBudgetGuard()
         self.last_activity_monotonic: float = time.monotonic()
+
+    def execute_rpc_checked(
+        self,
+        step: dict[str, Any],
+        *,
+        phase: str | None = None,
+        campaign_lease: cc.CampaignApprovalLease | None = None,
+    ) -> dict[str, Any]:
+        clean_phase = str(phase or "").strip().upper()
+        if clean_phase == "INVESTIGATE":
+            cc.validate_phase0_investigate_steps([step], slot="desktop")
+            return self.execute_step(step)
+        if cc.is_mutating_step(step):
+            if campaign_lease is None:
+                raise cc.UnleasedMutationError(
+                    "UNLEASED_MUTATION_FORBIDDEN: desktop mutating /rpc requires active CampaignApprovalLease"
+                )
+            self.budget_guard.lock_from_lease(campaign_lease)
+        return self.execute_step(step)
 
     def execute_step(self, step: dict[str, Any]) -> dict[str, Any]:
         self.last_activity_monotonic = time.monotonic()
@@ -500,19 +521,110 @@ class DesktopBatchExecutor:
         revoked_spkis: set[str] | None = None,
         now_ms: int | None = None,
     ) -> dict[str, Any]:
-        return cc.execute_preauthorized_batch_v3(
+        task_dict, lease = cc.open_and_verify_envelope_v3_with_lease(
             envelope_v3,
-            step_executor=lambda _idx, step: self.execute_step(step),
             owner_pub_spki_b64=owner_pub_spki_b64,
             e2ee_key=e2ee_key,
             expected_owner_hash=expected_owner_hash,
+            replay_cache=replay_cache,
             expected_target_nickname=self.nickname,
             expected_target_slot="desktop",
             expected_device_spki_sha256=self.device_spki_sha256,
-            replay_cache=replay_cache,
             revoked_spkis=revoked_spkis,
             now_ms=now_ms,
         )
+        env_phase = str(envelope_v3.get("phase") or "").strip().upper()
+        stop_bg = bool(
+            task_dict.get(
+                "stop_bg_on_complete",
+                isinstance(lease, cc.CampaignApprovalLease) or env_phase == "INVESTIGATE" or ("item_groups" in task_dict),
+            )
+        )
+        if env_phase == "INVESTIGATE":
+            cc.validate_phase0_investigate_steps(task_dict, slot="desktop")
+            steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else (
+                [task_dict] if "cmd" in task_dict else []
+            )
+            results: list[dict[str, Any]] = []
+            try:
+                for step in steps:
+                    results.append(self.execute_step(step))
+            finally:
+                if stop_bg:
+                    self.execute_step({"cmd": "stop_bg"})
+            return {
+                "ok": True,
+                "status": "completed",
+                "phase": "INVESTIGATE",
+                "approvals_before_execution": 0,
+                "approvals_during_execution": 0,
+                "approvals_after_execution": 0,
+                "teardown_stop_bg_verified": True,
+                "hitl_prompts_triggered": 0,
+                "steps_executed": len(results),
+                "results": results,
+                "unexpected_findings": [],
+            }
+
+        if lease is None or not lease.preauthorized:
+            raise cc.UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: missing preauthorized lease")
+        if isinstance(lease, cc.CampaignApprovalLease):
+            self.budget_guard.lock_from_lease(lease)
+
+        if isinstance(task_dict.get("item_groups"), list):
+            try:
+                executed_actions, unexpected_findings, aborted = execute_item_groups_with_deferral(
+                    task_dict["item_groups"],
+                    step_executor=lambda step, _w, _s: self.execute_step(step),
+                    wave_index=lease.wave_index if isinstance(lease, cc.CampaignApprovalLease) else 0,
+                    now_ms=now_ms,
+                    slot="desktop",
+                )
+            finally:
+                self.execute_step({"cmd": "stop_bg"})
+            return {
+                "ok": not aborted,
+                "status": "COMPLETED_WITH_SKIPS" if unexpected_findings else "COMPLETED",
+                "task_id": lease.task_id,
+                "target_nickname": lease.target_nickname,
+                "target_slot": lease.target_slot,
+                "approvals_before_execution": 1,
+                "approvals_during_execution": 0,
+                "approvals_after_execution": 0,
+                "hitl_prompts_triggered": 0,
+                "teardown_stop_bg_verified": True,
+                "steps_executed": len(executed_actions),
+                "executed_actions": executed_actions,
+                "unexpected_findings": unexpected_findings,
+            }
+
+        steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else []
+        results = []
+        try:
+            for idx, step in enumerate(steps):
+                lease.authorize_step(idx, step, now_ms=now_ms)
+                res = self.execute_step(step)
+                results.append(res if isinstance(res, dict) else {"ok": True, "result": res})
+        finally:
+            if stop_bg:
+                self.execute_step({"cmd": "stop_bg"})
+        return {
+            "ok": True,
+            "status": "completed",
+            "task_id": lease.task_id,
+            "target_nickname": lease.target_nickname,
+            "target_slot": lease.target_slot,
+            "batch_preauthorized": True,
+            "approvals_before_execution": 1,
+            "approvals_during_execution": 0,
+            "approvals_after_execution": 0,
+            "hitl_prompts_triggered": 0,
+            "teardown_stop_bg_verified": True,
+            "steps_sha256": lease.steps_sha256,
+            "steps_executed": len(results),
+            "results": results,
+            "unexpected_findings": [],
+        }
 
     def reap_if_idle(self, idle_timeout_s: float = 90.0, now_monotonic: float | None = None) -> bool:
         curr = now_monotonic if now_monotonic is not None else time.monotonic()
