@@ -1,13 +1,11 @@
 package org.automatest.chaoscontrol;
 
-import android.os.Build;
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
@@ -17,6 +15,7 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.Signature;
+import java.security.spec.AlgorithmParameterSpec;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
@@ -25,9 +24,12 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.ArrayList;
 import java.util.Set;
+import java.util.TreeMap;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -35,20 +37,24 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Fail-Closed Zero-Trust ChaosEnvelope v2 Verifier & Decryptor for Android 12-17+.
+ * Fail-Closed Zero-Trust ChaosEnvelope v2 & v3 Verifier & Decryptor for Android 12-17+ & JDK 17.
  *
  * Security invariants:
- *   1. Hardware KeyStore StrongBox -> TEE automatic fallback for device identity/ECDH keys.
- *   2. Constant-time MessageDigest.isEqual comparison for kid, owner_hash, and canonical AAD.
+ *   1. Reflective Hardware KeyStore StrongBox -> TEE fallback (zero hard `android.*` compile imports).
+ *   2. Constant-time MessageDigest.isEqual comparison for kid, owner_hash, target device binding,
+ *      canonical AAD, and `steps_sha256` batch approval lease digest.
  *   3. Strict TTL (0 < ttl <= 300_000 ms) and clock-skew (<= +30_000 ms) enforcement.
  *   4. Detached SHA256withECDSA signature check against pinned owner SPKI BEFORE AES-GCM
  *      decryption (Encrypt-then-Sign / AEAD-then-Sign).
  *   5. Bounded 512-slot replay-nonce ring buffer + per-session monotonic sequence guard.
  *   6. RFC 5869 HKDF-SHA256 per-envelope key derivation + AES/GCM/NoPadding (128-bit tag).
- *   7. Strict 12-command allowlist rejecting any shell or unknown command (CWE-78).
+ *   7. Strict command allowlists: 12-command v2 allowlist + 25-command `shaft-mcp` mobile v3
+ *      allowlist, rejecting desktop-only (`browser.*`, `desktop.*`, `cli.exec_scoped`) and shell
+ *      commands fail-closed (`SLOT_CMD_FORBIDDEN` / `CWE78_CMD_REJECTED`).
  */
 public final class ChaosEnvelopeVerifier {
     public static final int ENVELOPE_V = 2;
+    public static final int ENVELOPE_V3 = 3;
     public static final String ENVELOPE_ALG = "ECDSA-P256+AES-256-GCM";
     public static final long MAX_TTL_MS = 300_000L;
     public static final long MAX_FUTURE_SKEW_MS = 30_000L;
@@ -58,6 +64,12 @@ public final class ChaosEnvelopeVerifier {
             "ChaosEnvelope-v2-SIG\u0000".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] HKDF_INFO_PREFIX =
             "ChaosEnvelope-v2-AES256GCM|".getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] SIG_DOMAIN_PREFIX_V3 =
+            "ChaosEnvelope-v3-SIG\u0000".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] HKDF_INFO_PREFIX_V3 =
+            "ChaosEnvelope-v3-AES256GCM|".getBytes(StandardCharsets.UTF_8);
+
     private static final int GCM_TAG_BITS = 128;
     private static final int GCM_TAG_BYTES = 16;
     private static final int GCM_IV_BYTES = 12;
@@ -77,6 +89,49 @@ public final class ChaosEnvelopeVerifier {
                     "type",
                     "key",
                     "screenshot"
+            ))
+    );
+
+    public static final Set<String> DESKTOP_ONLY_V3_COMMANDS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "browser.open",
+                    "browser.navigate",
+                    "browser.dom",
+                    "browser.act",
+                    "browser.close",
+                    "desktop.window_list",
+                    "desktop.focus_window",
+                    "cli.exec_scoped"
+            ))
+    );
+
+    public static final Set<String> ALLOWED_V3_MOBILE_COMMANDS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "ping",
+                    "start_bg",
+                    "stop_bg",
+                    "launch",
+                    "deeplink",
+                    "wait_ms",
+                    "tree",
+                    "tap",
+                    "swipe",
+                    "type",
+                    "key",
+                    "screenshot",
+                    "session.open",
+                    "session.close",
+                    "app.launch",
+                    "app.deeplink",
+                    "ui.wait_ms",
+                    "ui.wait_idle",
+                    "ui.tree",
+                    "ui.tap",
+                    "ui.swipe",
+                    "ui.type",
+                    "ui.replace_text",
+                    "ui.key",
+                    "ui.screenshot"
             ))
     );
 
@@ -140,44 +195,68 @@ public final class ChaosEnvelopeVerifier {
                 && obj.has("sig_b64");
     }
 
+    public static boolean isChaosEnvelopeV3(JSONObject obj) {
+        if (obj == null) return false;
+        return (obj.optInt("v", 0) == ENVELOPE_V3 || "3.0".equals(obj.optString("version", "")))
+                && ENVELOPE_ALG.equals(obj.optString("alg", ""))
+                && obj.has("ciphertext_b64")
+                && obj.has("sig_b64")
+                && obj.has("target_nickname")
+                && obj.has("steps_sha256");
+    }
+
     /**
-     * Provision or load hardware-backed NIST P-256 device keypair in AndroidKeyStore,
-     * preferring dedicated StrongBox HSM and falling back cleanly to hardware TEE.
+     * Provision or load hardware-backed NIST P-256 device keypair in AndroidKeyStore via reflection,
+     * preferring dedicated StrongBox HSM and falling back cleanly to hardware TEE (or JCA EC on JDK 17).
      */
     public static PublicKey ensureDeviceHardwareKey(String alias) throws Exception {
         String targetAlias = (alias == null || alias.trim().isEmpty()) ? KEYSTORE_ALIAS_DEVICE_EC : alias.trim();
-        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
-        ks.load(null);
-        if (ks.containsAlias(targetAlias)) {
-            java.security.cert.Certificate cert = ks.getCertificate(targetAlias);
-            if (cert != null) {
-                return cert.getPublicKey();
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(targetAlias)) {
+                java.security.cert.Certificate cert = ks.getCertificate(targetAlias);
+                if (cert != null) {
+                    return cert.getPublicKey();
+                }
             }
-        }
-        if (Build.VERSION.SDK_INT >= 28) {
             try {
-                return generateAndroidKeyStoreEcKey(targetAlias, true).getPublic();
+                return generateAndroidKeyStoreEcKeyReflective(targetAlias, true).getPublic();
             } catch (Throwable strongBoxUnavailable) {
-                // Automatic fallback from StrongBox SE to hardware-backed TEE
+                return generateAndroidKeyStoreEcKeyReflective(targetAlias, false).getPublic();
             }
+        } catch (Throwable nonAndroidRuntime) {
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+            kpg.initialize(new ECGenParameterSpec("secp256r1"));
+            return kpg.generateKeyPair().getPublic();
         }
-        return generateAndroidKeyStoreEcKey(targetAlias, false).getPublic();
     }
 
-    private static KeyPair generateAndroidKeyStoreEcKey(String alias, boolean strongBox) throws Exception {
-        int purposes = KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY;
-        if (Build.VERSION.SDK_INT >= 31) {
-            purposes |= KeyProperties.PURPOSE_AGREE_KEY;
+    private static KeyPair generateAndroidKeyStoreEcKeyReflective(String alias, boolean strongBox) throws Exception {
+        Class<?> kpClass = Class.forName("android.security.keystore.KeyProperties");
+        int purposes = kpClass.getField("PURPOSE_SIGN").getInt(null)
+                | kpClass.getField("PURPOSE_VERIFY").getInt(null);
+        try {
+            purposes |= kpClass.getField("PURPOSE_AGREE_KEY").getInt(null);
+        } catch (NoSuchFieldException ignored) {
         }
-        KeyGenParameterSpec.Builder builder = new KeyGenParameterSpec.Builder(alias, purposes)
-                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                .setDigests(KeyProperties.DIGEST_SHA256);
-        if (strongBox && Build.VERSION.SDK_INT >= 28) {
-            builder.setIsStrongBoxBacked(true);
+        String digestSha256 = (String) kpClass.getField("DIGEST_SHA256").get(null);
+        String keyAlgEc = (String) kpClass.getField("KEY_ALGORITHM_EC").get(null);
+
+        Class<?> builderClass = Class.forName("android.security.keystore.KeyGenParameterSpec$Builder");
+        Constructor<?> ctor = builderClass.getConstructor(String.class, int.class);
+        Object builder = ctor.newInstance(alias, purposes);
+        builderClass.getMethod("setAlgorithmParameterSpec", AlgorithmParameterSpec.class)
+                .invoke(builder, new ECGenParameterSpec("secp256r1"));
+        builderClass.getMethod("setDigests", String[].class)
+                .invoke(builder, (Object) new String[]{digestSha256});
+        if (strongBox) {
+            builderClass.getMethod("setIsStrongBoxBacked", boolean.class).invoke(builder, true);
         }
-        KeyPairGenerator kpg = KeyPairGenerator.getInstance(
-                KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
-        kpg.initialize(builder.build());
+        AlgorithmParameterSpec spec = (AlgorithmParameterSpec) builderClass.getMethod("build").invoke(builder);
+
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance(keyAlgEc, "AndroidKeyStore");
+        kpg.initialize(spec);
         return kpg.generateKeyPair();
     }
 
@@ -186,17 +265,10 @@ public final class ChaosEnvelopeVerifier {
     }
 
     /**
-     * Execute 5-stage fail-closed verification and return the authenticated inner task JSONObject.
+     * Execute 5-stage fail-closed ChaosEnvelope v2 verification and return inner task JSONObject.
      */
     public JSONObject openAndVerify(JSONObject envelope, byte[] e2eeMasterKey, long nowMs) {
-        if (enforceGlobalSealedConfig) {
-            SealedConfig.assertSealedOrThrow();
-        } else if (expectedOwnerHash.isEmpty()
-                || ownerEcdsaSpkiB64.isEmpty()
-                || expectedOwnerHash.contains("REPLACE_WITH_")
-                || ownerEcdsaSpkiB64.contains("REPLACE_WITH_")) {
-            throw new SecurityException("EX_CONFIG(78): Unsealed verifier configuration refuses execution");
-        }
+        assertConfiguredOrThrow();
         if (envelope == null) {
             throw new SecurityException("ENVELOPE_MALFORMED: null envelope");
         }
@@ -211,17 +283,9 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("ALG_UNSUPPORTED: unsupported envelope version or algorithm");
         }
 
-        final byte[] ownerSpkiDer;
-        final String expectedKid;
-        try {
-            ownerSpkiDer = Base64.getDecoder().decode(ownerEcdsaSpkiB64);
-            expectedKid = SealedConfig.toLowerHex(
-                    MessageDigest.getInstance("SHA-256").digest(ownerSpkiDer));
-        } catch (Exception e) {
-            throw new SecurityException("SPKI_INVALID: invalid pinned owner SPKI", e);
-        }
+        final byte[] ownerSpkiDer = decodePinnedOwnerSpki();
+        final String expectedKid = computeSha256Hex(ownerSpkiDer);
 
-        // Stage 1: Constant-time kid & owner_hash verification + canonical AAD binding
         String gotKid = envelope.optString("kid", "").trim().toLowerCase(Locale.ROOT);
         if (gotKid.isEmpty() || !constantTimeEqualsAscii(expectedKid, gotKid)) {
             throw new SecurityException("KID_MISMATCH: envelope key ID does not match pinned owner SPKI");
@@ -272,25 +336,13 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("AAD_TAMPERED: outer fields do not match canonical AAD");
         }
 
-        // Stage 2: Strict TTL & clock-skew check
-        long ttl = expiresAtMs - issuedAtMs;
-        if (ttl <= 0L || ttl > MAX_TTL_MS) {
-            throw new SecurityException("TTL_WINDOW_INVALID: envelope TTL out of range");
-        }
-        if (nowMs > expiresAtMs) {
-            throw new SecurityException("TTL_EXPIRED: envelope expired");
-        }
-        if (issuedAtMs > nowMs + MAX_FUTURE_SKEW_MS) {
-            throw new SecurityException("CLOCK_SKEW_EXCEEDED: envelope issued_at_ms too far in future");
-        }
+        validateTtlAndSkew(issuedAtMs, expiresAtMs, nowMs);
 
-        // Stage 3: SHA256withECDSA signature verification BEFORE touching AES-GCM ciphertext
-        byte[] transcript = buildSignatureTranscript(aadBytes, ivBytes, ciphertext, tagBytes);
+        byte[] transcript = buildSignatureTranscript(SIG_DOMAIN_PREFIX, aadBytes, ivBytes, ciphertext, tagBytes);
         if (!verifyEcdsaSignature(ownerSpkiDer, transcript, sigDer)) {
             throw new SecurityException("SIGNATURE_INVALID: ECDSA P-256 signature rejected before decryption");
         }
 
-        // Stage 4 & 5: Replay check -> HKDF-SHA256 -> AES/GCM/NoPadding -> 12-cmd allowlist -> Replay commit
         synchronized (replayLock) {
             checkReplayLocked(nonceB64, sessionId, seq);
 
@@ -302,15 +354,7 @@ public final class ChaosEnvelopeVerifier {
                         concat(HKDF_INFO_PREFIX, taskId.getBytes(StandardCharsets.UTF_8)),
                         32
                 );
-                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                cipher.init(
-                        Cipher.DECRYPT_MODE,
-                        new SecretKeySpec(perEnvelopeKey, "AES"),
-                        new GCMParameterSpec(GCM_TAG_BITS, ivBytes)
-                );
-                cipher.updateAAD(aadBytes);
-                byte[] ctAndTag = concat(ciphertext, tagBytes);
-                byte[] plainBytes = cipher.doFinal(ctAndTag);
+                byte[] plainBytes = decryptAes256Gcm(perEnvelopeKey, ivBytes, aadBytes, ciphertext, tagBytes);
                 Arrays.fill(perEnvelopeKey, (byte) 0);
                 taskObj = new JSONObject(new String(plainBytes, StandardCharsets.UTF_8));
             } catch (SecurityException se) {
@@ -323,6 +367,391 @@ public final class ChaosEnvelopeVerifier {
             commitReplayLocked(nonceB64, sessionId, seq);
             return taskObj;
         }
+    }
+
+    /**
+     * ChaosEnvelope v3 verification & authenticated decryption (`JSONObject` overload for Android runtime).
+     */
+    public JSONObject verifyAndOpenV3(
+            JSONObject envelope,
+            byte[] e2eeMasterKey,
+            String expectedNickname,
+            String expectedDeviceSpkiSha256,
+            long nowMs
+    ) {
+        if (envelope == null) {
+            throw new SecurityException("ENVELOPE_MALFORMED: null v3 envelope");
+        }
+        String decryptedJson = verifyAndOpenV3Fields(
+                envelope.optInt("v", -1),
+                envelope.optString("version", ""),
+                envelope.optString("alg", ""),
+                envelope.optString("kid", ""),
+                envelope.optString("owner_hash", ""),
+                envelope.optString("target_nickname", ""),
+                envelope.optString("target_slot", ""),
+                envelope.optString("target_device_spki_sha256", ""),
+                envelope.has("batch_preauthorized") ? Boolean.valueOf(envelope.optBoolean("batch_preauthorized", false)) : null,
+                envelope.optString("steps_sha256", ""),
+                envelope.optString("session_id", "default"),
+                envelope.optString("task_id", ""),
+                envelope.optLong("issued_at_ms", -1L),
+                envelope.optLong("expires_at_ms", -1L),
+                envelope.optLong("seq", -1L),
+                envelope.optString("nonce_b64", ""),
+                envelope.optString("iv_b64", ""),
+                envelope.optString("aad_b64", ""),
+                envelope.optString("ciphertext_b64", ""),
+                envelope.optString("tag_b64", ""),
+                envelope.optString("sig_b64", ""),
+                e2eeMasterKey,
+                expectedNickname,
+                expectedDeviceSpkiSha256,
+                nowMs
+        );
+        try {
+            return new JSONObject(decryptedJson);
+        } catch (Exception e) {
+            throw new SecurityException("PAYLOAD_INVALID: failed constructing JSONObject from decrypted v3 payload", e);
+        }
+    }
+
+    /**
+     * Pure-String ChaosEnvelope v3 verification & authenticated decryption (zero `org.json` dependency at runtime).
+     * Enforces `expectedNickname`, `"mobile"` slot, `expectedDeviceSpkiSha256`, `steps_sha256`,
+     * and rejects desktop-only commands (`SLOT_CMD_FORBIDDEN`) on Android.
+     */
+    @SuppressWarnings("unchecked")
+    public String verifyAndOpenV3Json(
+            String rawEnvelopeJson,
+            byte[] e2eeMasterKey,
+            String expectedNickname,
+            String expectedDeviceSpkiSha256,
+            long nowMs
+    ) {
+        if (rawEnvelopeJson == null || rawEnvelopeJson.trim().isEmpty()) {
+            throw new SecurityException("ENVELOPE_MALFORMED: empty v3 envelope JSON");
+        }
+        final Map<String, Object> env;
+        try {
+            Object parsed = VerifierJson.parse(rawEnvelopeJson);
+            if (!(parsed instanceof Map)) {
+                throw new SecurityException("ENVELOPE_MALFORMED: envelope must be a JSON object");
+            }
+            env = (Map<String, Object>) parsed;
+        } catch (SecurityException se) {
+            throw se;
+        } catch (Exception e) {
+            throw new SecurityException("ENVELOPE_MALFORMED: invalid v3 envelope JSON", e);
+        }
+
+        Object preauthObj = env.get("batch_preauthorized");
+        Boolean preauth = (preauthObj instanceof Boolean) ? (Boolean) preauthObj : null;
+
+        return verifyAndOpenV3Fields(
+                env.get("v") instanceof Number ? ((Number) env.get("v")).intValue() : -1,
+                strVal(env.get("version"), ""),
+                strVal(env.get("alg"), ""),
+                strVal(env.get("kid"), ""),
+                strVal(env.get("owner_hash"), ""),
+                strVal(env.get("target_nickname"), ""),
+                strVal(env.get("target_slot"), ""),
+                strVal(env.get("target_device_spki_sha256"), ""),
+                preauth,
+                strVal(env.get("steps_sha256"), ""),
+                strVal(env.get("session_id"), "default"),
+                strVal(env.get("task_id"), ""),
+                env.get("issued_at_ms") instanceof Number ? ((Number) env.get("issued_at_ms")).longValue() : -1L,
+                env.get("expires_at_ms") instanceof Number ? ((Number) env.get("expires_at_ms")).longValue() : -1L,
+                env.get("seq") instanceof Number ? ((Number) env.get("seq")).longValue() : -1L,
+                strVal(env.get("nonce_b64"), ""),
+                strVal(env.get("iv_b64"), ""),
+                strVal(env.get("aad_b64"), ""),
+                strVal(env.get("ciphertext_b64"), ""),
+                strVal(env.get("tag_b64"), ""),
+                strVal(env.get("sig_b64"), ""),
+                e2eeMasterKey,
+                expectedNickname,
+                expectedDeviceSpkiSha256,
+                nowMs
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    private String verifyAndOpenV3Fields(
+            int v,
+            String ver,
+            String alg,
+            String rawKid,
+            String rawOwnerHash,
+            String rawTargetNick,
+            String rawTargetSlot,
+            String rawTargetSpki,
+            Boolean batchPreauthorizedObj,
+            String rawStepsSha256,
+            String rawSessionId,
+            String rawTaskId,
+            long issuedAtMs,
+            long expiresAtMs,
+            long seq,
+            String rawNonceB64,
+            String rawIvB64,
+            String rawAadB64,
+            String rawCiphertextB64,
+            String rawTagB64,
+            String rawSigB64,
+            byte[] e2eeMasterKey,
+            String expectedNickname,
+            String expectedDeviceSpkiSha256,
+            long nowMs
+    ) {
+        assertConfiguredOrThrow();
+        if (e2eeMasterKey == null || e2eeMasterKey.length != 32) {
+            throw new SecurityException("KEY_INVALID: 256-bit E2EE master key required");
+        }
+        if (v != ENVELOPE_V3 || !"3.0".equals(ver) || !ENVELOPE_ALG.equals(alg)) {
+            throw new SecurityException("ALG_UNSUPPORTED: unsupported ChaosEnvelope v3 version or algorithm");
+        }
+        if (batchPreauthorizedObj == null) {
+            throw new SecurityException("ENVELOPE_MALFORMED: missing boolean batch_preauthorized");
+        }
+        final boolean batchPreauthorized = batchPreauthorizedObj;
+
+        final byte[] ownerSpkiDer = decodePinnedOwnerSpki();
+        final String expectedKid = computeSha256Hex(ownerSpkiDer);
+
+        String gotKid = rawKid.trim().toLowerCase(Locale.ROOT);
+        if (gotKid.isEmpty() || !constantTimeEqualsAscii(expectedKid, gotKid)) {
+            throw new SecurityException("KID_MISMATCH: envelope key ID does not match pinned owner SPKI");
+        }
+
+        String gotOwnerHash = rawOwnerHash.trim().toLowerCase(Locale.ROOT);
+        if (gotOwnerHash.isEmpty() || !constantTimeEqualsAscii(expectedOwnerHash, gotOwnerHash)) {
+            throw new SecurityException("OWNER_HASH_MISMATCH: owner identity digest mismatch");
+        }
+
+        String targetNick = rawTargetNick.trim().toLowerCase(Locale.ROOT);
+        String targetSlot = rawTargetSlot.trim().toLowerCase(Locale.ROOT);
+        String targetSpki = rawTargetSpki.trim().toLowerCase(Locale.ROOT);
+        String stepsSha256 = rawStepsSha256.trim().toLowerCase(Locale.ROOT);
+        String sessionId = rawSessionId.trim();
+        String taskId = rawTaskId.trim();
+        String nonceB64 = rawNonceB64.trim();
+
+        final byte[] nonceBytes;
+        final byte[] ivBytes;
+        final byte[] aadBytes;
+        final byte[] ciphertext;
+        final byte[] tagBytes;
+        final byte[] sigDer;
+        try {
+            nonceBytes = Base64.getDecoder().decode(nonceB64);
+            ivBytes = Base64.getDecoder().decode(rawIvB64.trim());
+            aadBytes = Base64.getDecoder().decode(rawAadB64.trim());
+            ciphertext = Base64.getDecoder().decode(rawCiphertextB64.trim());
+            tagBytes = Base64.getDecoder().decode(rawTagB64.trim());
+            sigDer = Base64.getDecoder().decode(rawSigB64.trim());
+        } catch (Exception e) {
+            throw new SecurityException("ENVELOPE_MALFORMED: failed decoding v3 Base64 fields", e);
+        }
+
+        if (taskId.isEmpty() || targetNick.isEmpty() || targetSpki.length() != 64 || stepsSha256.length() != 64
+                || nonceBytes.length < 16 || ivBytes.length != GCM_IV_BYTES || tagBytes.length != GCM_TAG_BYTES) {
+            throw new SecurityException("ENVELOPE_MALFORMED: invalid v3 field lengths");
+        }
+
+        byte[] expectedAad = buildCanonicalAadV3(
+                ENVELOPE_V3, ENVELOPE_ALG, batchPreauthorized, expiresAtMs, issuedAtMs,
+                gotKid, nonceB64, gotOwnerHash, seq, sessionId, stepsSha256,
+                targetSpki, targetNick, targetSlot, taskId);
+        if (!MessageDigest.isEqual(expectedAad, aadBytes)) {
+            throw new SecurityException("AAD_TAMPERED: v3 outer fields do not match canonical AAD");
+        }
+
+        // Cross-device isolation: Android verifier accepts ONLY "mobile" slot + matching nickname/SPKI
+        if (!"mobile".equals(targetSlot)) {
+            throw new SecurityException("TARGET_DEVICE_MISMATCH: Android verifier requires target_slot='mobile'");
+        }
+        String expNick = expectedNickname == null ? "" : expectedNickname.trim().toLowerCase(Locale.ROOT);
+        if (expNick.isEmpty() || !constantTimeEqualsAscii(expNick, targetNick)) {
+            throw new SecurityException("TARGET_DEVICE_MISMATCH: target_nickname mismatch");
+        }
+        String expSpki = expectedDeviceSpkiSha256 == null ? "" : expectedDeviceSpkiSha256.trim().toLowerCase(Locale.ROOT);
+        if (expSpki.isEmpty() || !constantTimeEqualsAscii(expSpki, targetSpki)) {
+            throw new SecurityException("TARGET_DEVICE_MISMATCH: target_device_spki_sha256 mismatch");
+        }
+
+        validateTtlAndSkew(issuedAtMs, expiresAtMs, nowMs);
+
+        byte[] transcript = buildSignatureTranscript(SIG_DOMAIN_PREFIX_V3, aadBytes, ivBytes, ciphertext, tagBytes);
+        if (!verifyEcdsaSignature(ownerSpkiDer, transcript, sigDer)) {
+            throw new SecurityException("SIGNATURE_INVALID: ECDSA P-256 signature rejected before v3 decryption");
+        }
+
+        String scopedSession = targetNick + ":" + sessionId;
+        synchronized (replayLock) {
+            checkReplayLocked(nonceB64, scopedSession, seq);
+
+            final String plainJson;
+            final Map<String, Object> taskMap;
+            try {
+                byte[] infoSuffix = (targetNick + "|" + taskId).getBytes(StandardCharsets.UTF_8);
+                byte[] perEnvelopeKey = hkdfSha256(
+                        e2eeMasterKey,
+                        nonceBytes,
+                        concat(HKDF_INFO_PREFIX_V3, infoSuffix),
+                        32
+                );
+                byte[] plainBytes = decryptAes256Gcm(perEnvelopeKey, ivBytes, aadBytes, ciphertext, tagBytes);
+                Arrays.fill(perEnvelopeKey, (byte) 0);
+                plainJson = new String(plainBytes, StandardCharsets.UTF_8);
+                Object parsed = VerifierJson.parse(plainJson);
+                if (!(parsed instanceof Map)) {
+                    throw new SecurityException("PAYLOAD_INVALID: decrypted v3 payload must be a JSON object");
+                }
+                taskMap = (Map<String, Object>) parsed;
+            } catch (SecurityException se) {
+                throw se;
+            } catch (Exception e) {
+                throw new SecurityException("GCM_AUTH_FAILED: AES-256-GCM decryption failed", e);
+            }
+
+            String computedStepsSha = computeCanonicalStepsSha256(taskMap);
+            if (!constantTimeEqualsAscii(stepsSha256, computedStepsSha)) {
+                throw new SecurityException(
+                        "STEPS_DIGEST_MISMATCH: decrypted steps[] digest does not match signed steps_sha256");
+            }
+
+            validateAllowlistedV3MobileMap(taskMap);
+            commitReplayLocked(nonceB64, scopedSession, seq);
+            return VerifierJson.canonicalize(taskMap);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static String computeCanonicalStepsSha256(Map<String, Object> taskMap) {
+        Object stepsObj = taskMap == null ? null : taskMap.get("steps");
+        List<?> stepsList = (stepsObj instanceof List) ? (List<?>) stepsObj : Collections.emptyList();
+        byte[] canonical = VerifierJson.canonicalize(stepsList)
+                .getBytes(StandardCharsets.UTF_8);
+        return computeSha256Hex(canonical);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void validateAllowlistedV3MobileMap(Map<String, Object> taskMap) {
+        if (taskMap == null) {
+            throw new SecurityException("CWE78_CMD_REJECTED: null decrypted v3 task");
+        }
+        checkNoForbiddenKeysMap(taskMap);
+
+        boolean hasAction = false;
+        if (taskMap.containsKey("cmd")) {
+            String cmd = strVal(taskMap.get("cmd"), "").trim();
+            checkMobileV3Command(cmd);
+            hasAction = true;
+        }
+        if (taskMap.containsKey("steps")) {
+            Object rawSteps = taskMap.get("steps");
+            if (!(rawSteps instanceof List) || ((List<?>) rawSteps).isEmpty()) {
+                throw new SecurityException("CWE78_CMD_REJECTED: 'steps' must be a non-empty array");
+            }
+            List<?> steps = (List<?>) rawSteps;
+            for (int i = 0; i < steps.size(); i++) {
+                Object item = steps.get(i);
+                if (!(item instanceof Map)) {
+                    throw new SecurityException("CWE78_CMD_REJECTED: step " + i + " is not an object");
+                }
+                Map<String, Object> stepMap = (Map<String, Object>) item;
+                checkNoForbiddenKeysMap(stepMap);
+                String scmd = strVal(stepMap.get("cmd"), "").trim();
+                checkMobileV3Command(scmd);
+            }
+            hasAction = true;
+        }
+        if (!strVal(taskMap.get("goal"), "").trim().isEmpty()) {
+            hasAction = true;
+        }
+        if (!hasAction) {
+            throw new SecurityException("CWE78_CMD_REJECTED: task contains no allowlisted v3 action");
+        }
+    }
+
+    private static void checkMobileV3Command(String cmd) {
+        if (DESKTOP_ONLY_V3_COMMANDS.contains(cmd)
+                || cmd.startsWith("browser.")
+                || cmd.startsWith("desktop.")
+                || cmd.startsWith("cli.")) {
+            throw new SecurityException(
+                    "SLOT_CMD_FORBIDDEN: desktop-only command '" + cmd + "' rejected on mobile slot");
+        }
+        if (!ALLOWED_V3_MOBILE_COMMANDS.contains(cmd)) {
+            throw new SecurityException("CWE78_CMD_REJECTED: disallowed mobile v3 command '" + cmd + "'");
+        }
+    }
+
+    private static void checkNoForbiddenKeysMap(Map<String, Object> map) {
+        for (String k : map.keySet()) {
+            if (k != null && FORBIDDEN_KEYS.contains(k.trim().toLowerCase(Locale.ROOT))) {
+                throw new SecurityException("CWE78_CMD_REJECTED: forbidden field '" + k + "'");
+            }
+        }
+    }
+
+    private void assertConfiguredOrThrow() {
+        if (enforceGlobalSealedConfig) {
+            SealedConfig.assertSealedOrThrow();
+        } else if (expectedOwnerHash.isEmpty()
+                || ownerEcdsaSpkiB64.isEmpty()
+                || expectedOwnerHash.contains("REPLACE_WITH_")
+                || ownerEcdsaSpkiB64.contains("REPLACE_WITH_")) {
+            throw new SecurityException("EX_CONFIG(78): Unsealed verifier configuration refuses execution");
+        }
+    }
+
+    private byte[] decodePinnedOwnerSpki() {
+        try {
+            return Base64.getDecoder().decode(ownerEcdsaSpkiB64);
+        } catch (Exception e) {
+            throw new SecurityException("SPKI_INVALID: invalid pinned owner SPKI", e);
+        }
+    }
+
+    private static String computeSha256Hex(byte[] data) {
+        try {
+            return SealedConfig.toLowerHex(MessageDigest.getInstance("SHA-256").digest(data));
+        } catch (Exception e) {
+            throw new SecurityException("HASH_ERROR: SHA-256 unavailable", e);
+        }
+    }
+
+    private static void validateTtlAndSkew(long issuedAtMs, long expiresAtMs, long nowMs) {
+        long ttl = expiresAtMs - issuedAtMs;
+        if (ttl <= 0L || ttl > MAX_TTL_MS) {
+            throw new SecurityException("TTL_WINDOW_INVALID: envelope TTL out of range");
+        }
+        if (nowMs > expiresAtMs) {
+            throw new SecurityException("TTL_EXPIRED: envelope expired");
+        }
+        if (issuedAtMs > nowMs + MAX_FUTURE_SKEW_MS) {
+            throw new SecurityException("CLOCK_SKEW_EXCEEDED: envelope issued_at_ms too far in future");
+        }
+    }
+
+    private static byte[] decryptAes256Gcm(
+            byte[] perEnvelopeKey,
+            byte[] ivBytes,
+            byte[] aadBytes,
+            byte[] ciphertext,
+            byte[] tagBytes
+    ) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(
+                Cipher.DECRYPT_MODE,
+                new SecretKeySpec(perEnvelopeKey, "AES"),
+                new GCMParameterSpec(GCM_TAG_BITS, ivBytes)
+        );
+        cipher.updateAAD(aadBytes);
+        return cipher.doFinal(concat(ciphertext, tagBytes));
     }
 
     private void checkReplayLocked(String nonceB64, String sessionId, long seq) {
@@ -453,7 +882,6 @@ public final class ChaosEnvelopeVerifier {
             long seq,
             String nonceB64
     ) {
-        // Sorted canonical keys matching Python json.dumps(..., sort_keys=True, separators=(",", ":"))
         String json = "{"
                 + "\"alg\":" + jsonQuote(alg) + ","
                 + "\"expires_at_ms\":" + expiresAtMs + ","
@@ -469,37 +897,55 @@ public final class ChaosEnvelopeVerifier {
         return json.getBytes(StandardCharsets.UTF_8);
     }
 
+    private static byte[] buildCanonicalAadV3(
+            int v,
+            String alg,
+            boolean batchPreauthorized,
+            long expiresAtMs,
+            long issuedAtMs,
+            String kid,
+            String nonceB64,
+            String ownerHash,
+            long seq,
+            String sessionId,
+            String stepsSha256,
+            String targetDeviceSpkiSha256,
+            String targetNickname,
+            String targetSlot,
+            String taskId
+    ) {
+        String json = "{"
+                + "\"alg\":" + jsonQuote(alg) + ","
+                + "\"batch_preauthorized\":" + (batchPreauthorized ? "true" : "false") + ","
+                + "\"expires_at_ms\":" + expiresAtMs + ","
+                + "\"issued_at_ms\":" + issuedAtMs + ","
+                + "\"kid\":" + jsonQuote(kid) + ","
+                + "\"nonce_b64\":" + jsonQuote(nonceB64) + ","
+                + "\"owner_hash\":" + jsonQuote(ownerHash) + ","
+                + "\"seq\":" + seq + ","
+                + "\"session_id\":" + jsonQuote(sessionId) + ","
+                + "\"steps_sha256\":" + jsonQuote(stepsSha256) + ","
+                + "\"target_device_spki_sha256\":" + jsonQuote(targetDeviceSpkiSha256) + ","
+                + "\"target_nickname\":" + jsonQuote(targetNickname) + ","
+                + "\"target_slot\":" + jsonQuote(targetSlot) + ","
+                + "\"task_id\":" + jsonQuote(taskId) + ","
+                + "\"v\":" + v
+                + "}";
+        return json.getBytes(StandardCharsets.UTF_8);
+    }
+
     private static String jsonQuote(String s) {
         StringBuilder sb = new StringBuilder(s.length() + 4);
-        sb.append('"');
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '"': sb.append("\\\""); break;
-                case '\\': sb.append("\\\\"); break;
-                case '\b': sb.append("\\b"); break;
-                case '\f': sb.append("\\f"); break;
-                case '\n': sb.append("\\n"); break;
-                case '\r': sb.append("\\r"); break;
-                case '\t': sb.append("\\t"); break;
-                default:
-                    if (c < 0x20) {
-                        sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
-                    }
-            }
-        }
-        sb.append('"');
+        VerifierJson.quoteString(sb, s);
         return sb.toString();
     }
 
     private static byte[] buildSignatureTranscript(
-            byte[] aad, byte[] iv, byte[] ciphertext, byte[] tag
+            byte[] prefix, byte[] aad, byte[] iv, byte[] ciphertext, byte[] tag
     ) {
-        int total = SIG_DOMAIN_PREFIX.length + 16 + aad.length + iv.length + ciphertext.length + tag.length;
+        int total = prefix.length + 16 + aad.length + iv.length + ciphertext.length + tag.length;
         ByteBuffer buf = ByteBuffer.allocate(total);
-        buf.put(SIG_DOMAIN_PREFIX);
+        buf.put(prefix);
         buf.putInt(aad.length).put(aad);
         buf.putInt(iv.length).put(iv);
         buf.putInt(ciphertext.length).put(ciphertext);
@@ -509,9 +955,13 @@ public final class ChaosEnvelopeVerifier {
 
     private static boolean constantTimeEqualsAscii(String a, String b) {
         return MessageDigest.isEqual(
-                a.getBytes(StandardCharsets.US_ASCII),
-                b.getBytes(StandardCharsets.US_ASCII)
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8)
         );
+    }
+
+    private static String strVal(Object o, String fallback) {
+        return o == null ? fallback : String.valueOf(o);
     }
 
     private static byte[] concat(byte[] a, byte[] b) {
@@ -520,4 +970,274 @@ public final class ChaosEnvelopeVerifier {
         System.arraycopy(b, 0, out, a.length, b.length);
         return out;
     }
+
+    private static final class VerifierJson {
+        private VerifierJson() {}
+
+        static Object parse(String raw) {
+            if (raw == null) {
+                throw new IllegalArgumentException("JSON input cannot be null");
+            }
+            Parser p = new Parser(raw);
+            Object val = p.readValue();
+            p.skipWs();
+            if (p.pos != p.src.length()) {
+                throw new IllegalArgumentException("Trailing characters after JSON value at index " + p.pos);
+            }
+            return val;
+        }
+
+        static String canonicalize(Object value) {
+            return stringify(value, true);
+        }
+
+        @SuppressWarnings("unchecked")
+        static String stringify(Object value, boolean sortKeys) {
+            StringBuilder sb = new StringBuilder();
+            writeJson(sb, value, sortKeys);
+            return sb.toString();
+        }
+
+        @SuppressWarnings("unchecked")
+        private static void writeJson(StringBuilder sb, Object value, boolean sortKeys) {
+            if (value == null) {
+                sb.append("null");
+                return;
+            }
+            if (value instanceof Boolean) {
+                sb.append(((Boolean) value) ? "true" : "false");
+                return;
+            }
+            if (value instanceof Number) {
+                sb.append(value.toString());
+                return;
+            }
+            if (value instanceof String) {
+                quoteString(sb, (String) value);
+                return;
+            }
+            if (value instanceof List) {
+                List<?> list = (List<?>) value;
+                sb.append('[');
+                for (int i = 0; i < list.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    writeJson(sb, list.get(i), sortKeys);
+                }
+                sb.append(']');
+                return;
+            }
+            if (value instanceof Map) {
+                Map<String, Object> rawMap = (Map<String, Object>) value;
+                Map<String, Object> iterMap = sortKeys ? new TreeMap<>(rawMap) : rawMap;
+                sb.append('{');
+                boolean first = true;
+                for (Map.Entry<String, Object> e : iterMap.entrySet()) {
+                    if (!first) sb.append(',');
+                    first = false;
+                    quoteString(sb, e.getKey());
+                    sb.append(':');
+                    writeJson(sb, e.getValue(), sortKeys);
+                }
+                sb.append('}');
+                return;
+            }
+            quoteString(sb, String.valueOf(value));
+        }
+
+        static void quoteString(StringBuilder sb, String s) {
+            sb.append('"');
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                switch (c) {
+                    case '"': sb.append("\\\""); break;
+                    case '\\': sb.append("\\\\"); break;
+                    case '\b': sb.append("\\b"); break;
+                    case '\f': sb.append("\\f"); break;
+                    case '\n': sb.append("\\n"); break;
+                    case '\r': sb.append("\\r"); break;
+                    case '\t': sb.append("\\t"); break;
+                    default:
+                        if (c < 0x20) {
+                            sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                        } else {
+                            sb.append(c);
+                        }
+                }
+            }
+            sb.append('"');
+        }
+
+        private static final class Parser {
+            final String src;
+            int pos = 0;
+
+            Parser(String src) {
+                this.src = src;
+            }
+
+            void skipWs() {
+                while (pos < src.length()) {
+                    char c = src.charAt(pos);
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                        pos++;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            Object readValue() {
+                skipWs();
+                if (pos >= src.length()) {
+                    throw new IllegalArgumentException("Unexpected end of JSON");
+                }
+                char c = src.charAt(pos);
+                if (c == '{') return readObject();
+                if (c == '[') return readArray();
+                if (c == '"') return readString();
+                if (c == 't' || c == 'f') return readBoolean();
+                if (c == 'n') return readNull();
+                if (c == '-' || (c >= '0' && c <= '9')) return readNumber();
+                throw new IllegalArgumentException("Unexpected char '" + c + "' at " + pos);
+            }
+
+            Map<String, Object> readObject() {
+                pos++; // '{'
+                Map<String, Object> map = new LinkedHashMap<>();
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == '}') {
+                    pos++;
+                    return map;
+                }
+                while (true) {
+                    skipWs();
+                    String key = readString();
+                    skipWs();
+                    if (pos >= src.length() || src.charAt(pos) != ':') {
+                        throw new IllegalArgumentException("Expected ':' at " + pos);
+                    }
+                    pos++;
+                    Object val = readValue();
+                    map.put(key, val);
+                    skipWs();
+                    if (pos >= src.length()) {
+                        throw new IllegalArgumentException("Unterminated JSON object");
+                    }
+                    char sep = src.charAt(pos++);
+                    if (sep == '}') break;
+                    if (sep != ',') {
+                        throw new IllegalArgumentException("Expected ',' or '}' at " + (pos - 1));
+                    }
+                }
+                return map;
+            }
+
+            List<Object> readArray() {
+                pos++; // '['
+                List<Object> list = new ArrayList<>();
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ']') {
+                    pos++;
+                    return list;
+                }
+                while (true) {
+                    list.add(readValue());
+                    skipWs();
+                    if (pos >= src.length()) {
+                        throw new IllegalArgumentException("Unterminated JSON array");
+                    }
+                    char sep = src.charAt(pos++);
+                    if (sep == ']') break;
+                    if (sep != ',') {
+                        throw new IllegalArgumentException("Expected ',' or ']' at " + (pos - 1));
+                    }
+                }
+                return list;
+            }
+
+            String readString() {
+                if (pos >= src.length() || src.charAt(pos) != '"') {
+                    throw new IllegalArgumentException("Expected '\"' at " + pos);
+                }
+                pos++;
+                StringBuilder sb = new StringBuilder();
+                while (pos < src.length()) {
+                    char c = src.charAt(pos++);
+                    if (c == '"') {
+                        return sb.toString();
+                    }
+                    if (c == '\\') {
+                        if (pos >= src.length()) {
+                            throw new IllegalArgumentException("Unterminated string escape");
+                        }
+                        char esc = src.charAt(pos++);
+                        switch (esc) {
+                            case '"': sb.append('"'); break;
+                            case '\\': sb.append('\\'); break;
+                            case '/': sb.append('/'); break;
+                            case 'b': sb.append('\b'); break;
+                            case 'f': sb.append('\f'); break;
+                            case 'n': sb.append('\n'); break;
+                            case 'r': sb.append('\r'); break;
+                            case 't': sb.append('\t'); break;
+                            case 'u':
+                                if (pos + 4 > src.length()) {
+                                    throw new IllegalArgumentException("Invalid \\uXXXX escape");
+                                }
+                                int cp = Integer.parseInt(src.substring(pos, pos + 4), 16);
+                                sb.append((char) cp);
+                                pos += 4;
+                                break;
+                            default:
+                                throw new IllegalArgumentException("Invalid escape \\" + esc);
+                        }
+                    } else {
+                        sb.append(c);
+                    }
+                }
+                throw new IllegalArgumentException("Unterminated JSON string");
+            }
+
+            Boolean readBoolean() {
+                if (src.startsWith("true", pos)) {
+                    pos += 4;
+                    return Boolean.TRUE;
+                }
+                if (src.startsWith("false", pos)) {
+                    pos += 5;
+                    return Boolean.FALSE;
+                }
+                throw new IllegalArgumentException("Invalid boolean token at " + pos);
+            }
+
+            Object readNull() {
+                if (src.startsWith("null", pos)) {
+                    pos += 4;
+                    return null;
+                }
+                throw new IllegalArgumentException("Invalid null token at " + pos);
+            }
+
+            Number readNumber() {
+                int start = pos;
+                boolean isFloat = false;
+                if (src.charAt(pos) == '-') pos++;
+                while (pos < src.length()) {
+                    char c = src.charAt(pos);
+                    if (c >= '0' && c <= '9') {
+                        pos++;
+                    } else if (c == '.' || c == 'e' || c == 'E' || c == '+') {
+                        isFloat = true;
+                        pos++;
+                    } else {
+                        break;
+                    }
+                }
+                String tok = src.substring(start, pos);
+                if (isFloat) { return Double.valueOf(tok); }
+                return Long.valueOf(tok);
+            }
+        }
+    }
+
 }

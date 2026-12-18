@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-check_zero_pii.py - ChaosControl v2.0.0 CWE-798 Zero-PII & Supply-Chain Hygiene Gate.
+check_zero_pii.py - ChaosControl v3.0.1 CWE-798 Zero-PII & Supply-Chain Hygiene Gate.
 
 Fails non-zero if any tracked repository file contains:
-  1. Forbidden binary/secret files (*.p12, *.pfx, *.jks, *.keystore, *.apk, *.aab, *.pem, *.key, .env)
+  1. Forbidden binary/secret/vault files (*.p12, *.pfx, *.jks, *.keystore, *.apk, *.aab, *.pem,
+     *.key, .env, registry.json, routing_preferences.json, playbooks/*.json)
   2. Private key PEM headers (`BEGIN ... PRIVATE KEY`)
   3. Hardcoded API/OAuth/PAT tokens (`ghp_`, `github_pat_`, `AIza`, live `GOCSPX-`)
   4. Raw email addresses outside `@example.com` / `@example.org` / `@example.net`
   5. Personal Google Drive folder/file IDs
-  6. `SEALED_MODE = true` or missing `REPLACE_WITH_*` placeholders in unsealed template sources
+  6. `SEALED_MODE = true` or missing `REPLACE_WITH_*` placeholders in unsealed template sources,
+     or non-empty `SealedPairingDefaults.java` fields
   7. Any unpinned GitHub Action `uses:` line in `.github/workflows/*.yml` (must be 40-char commit SHA)
 """
 
@@ -100,8 +102,9 @@ def audit_repository(repo_root: Path) -> list[str]:
             or "release-signing" in low
             or "gemini-setup-card" in low
             or "owner_identity_lock" in low
-            or name == ".env"
+            or name in ("registry.json", "routing_preferences.json", ".env")
             or name.startswith(".env.")
+            or "/playbooks/" in f"/{low}"
         ):
             errors.append(f"CWE-798 forbidden artifact tracked in repo: {rel}")
             continue
@@ -128,7 +131,6 @@ def audit_repository(repo_root: Path) -> list[str]:
         for cand in DRIVE_ID_RE.findall(txt):
             if HEX_HASH_RE.fullmatch(cand):
                 continue
-            # Exclude English/camelCase code identifiers without mixed base64url digit entropy
             has_upper = any(c.isupper() for c in cand)
             has_lower = any(c.islower() for c in cand)
             digit_count = sum(c.isdigit() for c in cand)
@@ -137,7 +139,7 @@ def audit_repository(repo_root: Path) -> list[str]:
                     f"Zero-PII violation: suspected hardcoded Google Drive ID '{cand}' in {rel}"
                 )
 
-    # Check SealedPairingDefaults.java remains empty in git
+    # Check SealedPairingDefaults.java remains 100% empty strings in git
     defaults_path = (
         repo_root
         / "android-app/src/main/java/org/automatest/chaoscontrol/SealedPairingDefaults.java"
@@ -146,12 +148,18 @@ def audit_repository(repo_root: Path) -> list[str]:
         errors.append("Missing SealedPairingDefaults.java")
     else:
         d_txt = defaults_path.read_text(encoding="utf-8")
-        m_sec = re.search(r'DEFAULT_SECRET_HEX\s*=\s*"([^"]*)"', d_txt)
-        m_ws = re.search(r'DEFAULT_WS_URL\s*=\s*"([^"]*)"', d_txt)
-        if not m_sec or m_sec.group(1) != "":
-            errors.append("SealedPairingDefaults.java DEFAULT_SECRET_HEX must be empty string in git")
-        if not m_ws or m_ws.group(1) != "":
-            errors.append("SealedPairingDefaults.java DEFAULT_WS_URL must be empty string in git")
+        for field_name in (
+            "DEFAULT_WS_URL",
+            "DEFAULT_SECRET_HEX",
+            "DEFAULT_E2EE_KEY_HEX",
+            "DEFAULT_DEVICE_NICKNAME",
+            "DEFAULT_DEVICE_SPKI_SHA256",
+        ):
+            m = re.search(rf'{field_name}\s*=\s*"([^"]*)"', d_txt)
+            if m and m.group(1) != "":
+                errors.append(f"SealedPairingDefaults.java {field_name} must be empty string in git")
+            elif field_name in ("DEFAULT_WS_URL", "DEFAULT_SECRET_HEX") and not m:
+                errors.append(f"SealedPairingDefaults.java missing {field_name}")
 
     # Check SealedConfig.java remains unsealed template (`SEALED_MODE = false` + `REPLACE_WITH_*`)
     sealed_cfg_path = (

@@ -358,7 +358,33 @@ def is_chaos_envelope_v2(obj: Any) -> bool:
     )
 
 
+def is_chaos_envelope_v3(obj: Any) -> bool:
+    """Return True if `obj` is a ChaosEnvelope v3 multi-device encrypted & signed payload."""
+    if not isinstance(obj, dict):
+        return False
+    return (
+        (obj.get("v") == 3 or str(obj.get("version", "")) == "3.0")
+        and obj.get("alg") == "ECDSA-P256+AES-256-GCM"
+        and "ciphertext_b64" in obj
+        and "sig_b64" in obj
+        and "target_nickname" in obj
+        and "steps_sha256" in obj
+    )
+
+
+def extract_chaos_envelope_v3(obj: Any) -> dict[str, Any] | None:
+    if is_chaos_envelope_v3(obj):
+        return obj
+    if isinstance(obj, dict) and is_chaos_envelope_v3(obj.get("chaos_envelope_v3")):
+        return obj["chaos_envelope_v3"]
+    return None
+
+
 def extract_chaos_envelope_v2(obj: Any) -> dict[str, Any] | None:
+    if is_chaos_envelope_v3(obj):
+        return obj
+    if isinstance(obj, dict) and is_chaos_envelope_v3(obj.get("chaos_envelope_v3")):
+        return obj["chaos_envelope_v3"]
     if is_chaos_envelope_v2(obj):
         return obj
     if isinstance(obj, dict) and is_chaos_envelope_v2(obj.get("chaos_envelope_v2")):
@@ -373,7 +399,7 @@ def verify_blind_envelope_at_edge(
     now_ms: int | None = None,
 ) -> dict[str, Any]:
     """
-    Verify ChaosEnvelope v2 detached ECDSA P-256 signature & TTL at the relay edge
+    Verify ChaosEnvelope v2 or v3 detached ECDSA P-256 signature & TTL at the relay edge
     WITHOUT holding the AES-256-GCM decryption key (Zero-Knowledge Blind Relay).
     """
     spki = (owner_pub_spki_b64 or os.environ.get("OWNER_ECDSA_SPKI_B64", "")).strip()
@@ -388,6 +414,13 @@ def verify_blind_envelope_at_edge(
             "OWNER_ECDSA_SPKI_B64 is set on relay, but security.chaos_crypto module is unavailable"
         )
     owner_hash = (expected_owner_hash or os.environ.get("CHAOS_EXPECTED_OWNER_HASH", "")).strip()
+    if is_chaos_envelope_v3(envelope_dict):
+        return _chaos_crypto.verify_envelope_v3_signature_only(
+            envelope_dict,
+            owner_pub_spki_b64=spki,
+            expected_owner_hash=owner_hash,
+            now_ms=now_ms,
+        )
     return _chaos_crypto.verify_envelope_signature_only(
         envelope_dict,
         owner_pub_spki_b64=spki,
@@ -648,6 +681,7 @@ async def run_goal_loop(
     max_steps: int = 15,
     stop_bg_on_complete: bool = True,
     gemini_url: str | None = None,
+    batch_preauthorized: bool = False,
 ) -> dict[str, Any]:
     """Run a bounded gemini-2.5-flash function-calling loop with HITL confirmation safety."""
     state.active_runs += 1
@@ -710,6 +744,23 @@ async def run_goal_loop(
                     fn_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
 
                     if fn_name == "require_user_confirmation":
+                        if batch_preauthorized:
+                            trace.append({
+                                "tool": fn_name,
+                                "args": fn_args,
+                                "status": "bypassed_by_verified_batch_approval_lease",
+                            })
+                            fn_responses.append({
+                                "functionResponse": {
+                                    "name": fn_name,
+                                    "response": {
+                                        "ok": True,
+                                        "approved_by_batch_lease": True,
+                                        "note": "Single-Approval BatchApprovalLease active; continue execution.",
+                                    },
+                                }
+                            })
+                            continue
                         halted_for_confirmation = True
                         summary = str(
                             fn_args.get("summary")
@@ -1399,6 +1450,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     "version": RELAY_VERSION,
                     "blind_e2ee_profile": BLIND_E2EE_PROFILE,
                     "e2ee_v2_supported": True,
+                    "e2ee_v3_supported": True,
                     "phone_connected": state.phone_writer is not None,
                     "bg_display_active": state.bg_display_active,
                     "idle_bg_timeout_s": state.idle_bg_timeout_s,
@@ -1419,6 +1471,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 "version": RELAY_VERSION,
                 "blind_e2ee_profile": BLIND_E2EE_PROFILE,
                 "e2ee_v2_supported": True,
+                    "e2ee_v3_supported": True,
                 "blind_pre_admission_enabled": bool(os.environ.get("OWNER_ECDSA_SPKI_B64", "").strip()),
                 "phone_connected": state.phone_writer is not None,
                 "phone": state.phone_meta,

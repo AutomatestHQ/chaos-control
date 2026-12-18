@@ -4,8 +4,6 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-
-    <!-- Deep Void (#06080D) background matching official ChaosTerminal (by Automatest) Quantum Mandate symbol-dark.svg -->
     <path
         android:fillColor="#06080D"
         android:pathData="M0,0H108V108H0Z" />

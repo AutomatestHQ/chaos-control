@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
 """
-chaos_control.py - ChaosControl v2.0.0 One-Command Sealed Owner-Locked APK Builder & Task Sealer.
+chaos_control.py - ChaosControl v3.0.1 Multi-Device Zero-Popup Sealer, APK Builder & Task Router.
 
 Usage:
   ./chaos-control init-and-seal --owner-email <email> \
+      [--existing-p12 <path>] [--keystore-alias <alias>] \
+      [--relay-ws-url <wss://.../ws>] [--relay-secret-env CHAOS_RELAY_SECRET] \
       [--drive-queue-id <id>] [--drive-results-id <id>] \
       [--relay-spki-pin <sha256>] [--relay-next-spki-pin <sha256>] \
-      [--relay-url <https_url>] \
+      [--relay-url <https_url>] [--device-nickname <nick>] \
       [--secrets-dir ~/.chaos-control/secrets] \
-      [--output dist/chaos-control-sealed.apk] \
+      [--output dist/chaos-control-v3.0.1.apk] \
       [--bundle-sealed-source] [--verify-only]
 
-  ./chaos-control seal-task --task-json '{"steps":[{"cmd":"start_bg"},{"cmd":"tree"}]}' \
-      [--secrets-dir ~/.chaos-control/secrets] [--output /tmp/task-01.json]
+  ./chaos-control pair-phone --request-file /tmp/phone-pair-req.json \
+      [--output-ack /tmp/phone-pair-ack.json] [--rotate]
+
+  ./chaos-control enroll-desktop --nickname rog --platform linux \
+      [--aliases pc,workstation] [--rotate] [--service-manifest-out /tmp/cc.service]
+
+  ./chaos-control devices [--json]
+  ./chaos-control dispatch --task-json '{"steps":[{"cmd":"browser.open"}]}' [--target rog]
+  ./chaos-control revoke --nickname rog
+  ./chaos-control learn-digest
 """
 
 from __future__ import annotations
@@ -20,6 +30,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -36,10 +47,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.device_registry import DeviceRegistry, validate_nickname  # noqa: E402
+from core.learning_engine import LearningEngine  # noqa: E402
+from core.nickname_router import resolve_target_device  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 KEYSTORE_ALIAS = "chaoscontrol_owner"
+
+
+def _load_install_service_mod() -> Any:
+    mod_path = REPO_ROOT / "desktop-agent" / "install_service.py"
+    spec = importlib.util.spec_from_file_location("chaos_desktop_install_service", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _write_0600(path: Path, data: bytes | str) -> None:
@@ -53,18 +76,46 @@ def _write_0600(path: Path, data: bytes | str) -> None:
     os.chmod(path, 0o600)
 
 
-def _ensure_rsa4096_keystore(secrets_dir: Path) -> tuple[Path, str]:
+def _resolve_signing_keystore(
+    secrets_dir: Path,
+    existing_p12: str = "",
+    keystore_alias: str = "",
+) -> tuple[Path, str, str]:
     """
-    Create or reuse a persistent 0600 RSA-4096 PKCS#12 Android release signing keystore.
-    Passes keystore password strictly via environment variable (`-storepass:env`) so ZERO
-    passwords ever appear on process `argv` (CWE-214).
+    Resolve an explicit `--existing-p12` release keystore (reading password strictly from
+    `CHAOS_KS_PASS` env var) OR create/reuse a persistent 0600 RSA-4096 PKCS#12 keystore.
+    Zero passwords ever appear on process `argv` (`CWE-214`).
     """
+    if existing_p12 and existing_p12.strip():
+        ext_p = Path(existing_p12).expanduser().resolve()
+        if not ext_p.is_file():
+            raise FileNotFoundError(f"--existing-p12 keystore not found: {ext_p}")
+        ks_pass = os.environ.get("CHAOS_KS_PASS", "").strip()
+        if not ks_pass:
+            pw_fallback = secrets_dir / "android_keystore_pass.key"
+            if pw_fallback.is_file():
+                ks_pass = pw_fallback.read_text(encoding="utf-8").strip()
+        if not ks_pass:
+            raise RuntimeError(
+                "CHAOS_KS_PASS environment variable is required when --existing-p12 is specified"
+            )
+        return ext_p, ks_pass, keystore_alias.strip()
+
+    ks_path, ks_pass = _ensure_rsa4096_keystore(secrets_dir, alias=keystore_alias.strip() or KEYSTORE_ALIAS)
+    return ks_path, ks_pass, (keystore_alias.strip() or KEYSTORE_ALIAS)
+
+
+def _ensure_rsa4096_keystore(secrets_dir: Path, alias: str = KEYSTORE_ALIAS) -> tuple[Path, str]:
     ks_path = secrets_dir / "android_release_keystore.p12"
     pw_path = secrets_dir / "android_keystore_pass.key"
 
+    env_override = os.environ.get("CHAOS_KS_PASS", "").strip()
     if pw_path.is_file():
         os.chmod(pw_path, 0o600)
         ks_pass = pw_path.read_text(encoding="utf-8").strip()
+    elif env_override:
+        ks_pass = env_override
+        _write_0600(pw_path, ks_pass + "\n")
     else:
         ks_pass = secrets.token_hex(32)
         _write_0600(pw_path, ks_pass + "\n")
@@ -82,7 +133,7 @@ def _ensure_rsa4096_keystore(secrets_dir: Path) -> tuple[Path, str]:
             "-genkeypair",
             "-noprompt",
             "-alias",
-            KEYSTORE_ALIAS,
+            alias,
             "-keyalg",
             "RSA",
             "-keysize",
@@ -140,7 +191,7 @@ def _ensure_rsa4096_keystore(secrets_dir: Path) -> tuple[Path, str]:
                     "pkcs12",
                     "-export",
                     "-name",
-                    KEYSTORE_ALIAS,
+                    alias,
                     "-inkey",
                     str(key_p),
                     "-in",
@@ -165,7 +216,6 @@ def _resolve_relay_spki_pins(
     primary_pin: str | None,
     next_pin: str | None,
 ) -> tuple[str, str]:
-    """Resolve or persist 64-char SHA-256 leaf SPKI pins for active and standby relay rotation."""
     pins_file = secrets_dir / "relay_spki_pins.json"
     saved: dict[str, str] = {}
     if pins_file.is_file():
@@ -204,8 +254,8 @@ def _resolve_relay_spki_pins(
 
 def run_pre_packaging_security_self_test(vault: dict[str, Any]) -> dict[str, bool]:
     """
-    Execute the 6 mandatory fail-closed cryptographic self-tests BEFORE packaging any APK.
-    Aborts immediately if any check fails.
+    Execute the mandatory fail-closed cryptographic self-tests (v2 + v3 BatchApprovalLease)
+    BEFORE packaging any APK. Aborts immediately if any check fails.
     """
     checks: dict[str, bool] = {}
     now_ms = 1_797_548_800_000  # 2026-12-18 deterministic test anchor
@@ -287,7 +337,7 @@ def run_pre_packaging_security_self_test(vault: dict[str, Any]) -> dict[str, boo
             raise RuntimeError(f"Self-test #5 unexpected rejection code: {exc}") from exc
     checks["expired_envelope_rejected"] = True
 
-    # 6. Unallowed `shell` command rejected (CWE-78)
+    # 6. Unallowed `shell` command rejected (CWE-78) + v3 cross-device & steps_sha256 guard
     env_shell = cc.seal_task_envelope(
         {"task_id": "bad-shell", "steps": [{"cmd": "shell", "arg": "id"}]},
         vault,
@@ -302,6 +352,40 @@ def run_pre_packaging_security_self_test(vault: dict[str, Any]) -> dict[str, boo
     except cc.ChaosSecurityError as exc:
         if exc.code != "CWE78_CMD_REJECTED":
             raise RuntimeError(f"Self-test #6 unexpected rejection code: {exc}") from exc
+
+    dev_spki_sha = cc.spki_sha256_hex(vault["device_ecdh_pub_spki_b64"])
+    v3_task = {
+        "task_id": "selftest-v3-batch",
+        "steps": [
+            {"cmd": "session.open"},
+            {"cmd": "ui.replace_text", "text": "ChaosControl v3.0.1"},
+            {"cmd": "session.close"},
+        ],
+    }
+    env_v3 = cc.seal_task_envelope_v3(
+        v3_task,
+        vault,
+        target_nickname="phone",
+        target_slot="mobile",
+        target_device_spki_sha256=dev_spki_sha,
+        batch_preauthorized=True,
+        seq=5,
+        now_ms=now_ms,
+        strict_cmd_check=True,
+    )
+    opened_v3, lease_v3 = cc.open_and_verify_envelope_v3_with_lease(
+        env_v3,
+        owner_pub,
+        e2ee_key,
+        owner_hash,
+        replay,
+        expected_target_nickname="phone",
+        expected_target_slot="mobile",
+        expected_device_spki_sha256=dev_spki_sha,
+        now_ms=now_ms + 250,
+    )
+    if opened_v3 != v3_task or lease_v3 is None or not lease_v3.preauthorized:
+        raise RuntimeError("Self-test v3 BatchApprovalLease verification failed")
     checks["disallowed_shell_cmd_rejected"] = True
 
     return checks
@@ -335,7 +419,7 @@ import java.security.MessageDigest;
 import java.util.Locale;
 
 /**
- * Generated Owner-Locked SealedConfig for ChaosControl v2.0.0.
+ * Generated Owner-Locked SealedConfig for ChaosControl v3.0.1.
  * Contains ONLY stretched digests and public SPKI pins (zero private keys).
  */
 public final class SealedConfig {{
@@ -394,11 +478,35 @@ public final class SealedConfig {{
 """
 
 
+def render_sealed_pairing_defaults_java(
+    *,
+    ws_url: str,
+    secret_hex: str,
+    e2ee_key_hex: str,
+    device_nickname: str,
+    device_spki_sha256: str,
+) -> str:
+    def _esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+
+    return f"""package org.automatest.chaoscontrol;
+
+final class SealedPairingDefaults {{
+    static final String DEFAULT_WS_URL = "{_esc(ws_url)}";
+    static final String DEFAULT_SECRET_HEX = "{_esc(secret_hex)}";
+    static final String DEFAULT_E2EE_KEY_HEX = "{_esc(e2ee_key_hex)}";
+    static final String DEFAULT_DEVICE_NICKNAME = "{_esc(device_nickname)}";
+    static final String DEFAULT_DEVICE_SPKI_SHA256 = "{_esc(device_spki_sha256)}";
+
+    private SealedPairingDefaults() {{}}
+}}
+"""
+
+
 def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
     """
-    Compile rendered SealedConfig.java + ChaosEnvelopeVerifier.java with `javac --release 17`
-    when JDK 17+ is available (even when Android SDK `aapt2` is absent) to guarantee zero
-    compile-time errors in the generated Java admission layer.
+    Compile rendered SealedConfig.java + ChaosEnvelopeVerifier.java + ZeroPcPairingManager.java
+    + ShaftMcpMobileAdapter.java under pure JDK 17 (`javac --release 17`).
     """
     if not shutil.which("javac"):
         return False
@@ -410,58 +518,44 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
         classes_out = stub_root / "classes"
         classes_out.mkdir(parents=True, exist_ok=True)
 
-        # Minimal compile-time stubs for android.os.Build, android.security.keystore.*, and org.json.*
-        (stubs_src / "android" / "os").mkdir(parents=True, exist_ok=True)
-        (stubs_src / "android" / "os" / "Build.java").write_text(
-            "package android.os;\n"
-            "public class Build { public static class VERSION { public static int SDK_INT = 35; } }\n",
-            encoding="utf-8",
+        # First verify 100% zero-stub pure-JDK-17 compilation of SealedConfig, ZeroPcPairingManager & ShaftMcpMobileAdapter
+        pure_classes = stub_root / "pure_classes"
+        pure_classes.mkdir(parents=True, exist_ok=True)
+        pure_proc = subprocess.run(
+            [
+                "javac",
+                "--release",
+                "17",
+                "-encoding",
+                "UTF-8",
+                "-d",
+                str(pure_classes),
+                str(pkg_dir / "SealedConfig.java"),
+                str(pkg_dir / "ZeroPcPairingManager.java"),
+                str(pkg_dir / "ShaftMcpMobileAdapter.java"),
+            ],
+            capture_output=True,
+            text=True,
         )
-        (stubs_src / "android" / "security" / "keystore").mkdir(parents=True, exist_ok=True)
-        (stubs_src / "android" / "security" / "keystore" / "KeyProperties.java").write_text(
-            "package android.security.keystore;\n"
-            "public final class KeyProperties {\n"
-            "  public static final int PURPOSE_SIGN = 4;\n"
-            "  public static final int PURPOSE_VERIFY = 8;\n"
-            "  public static final int PURPOSE_AGREE_KEY = 64;\n"
-            "  public static final String KEY_ALGORITHM_EC = \"EC\";\n"
-            "  public static final String DIGEST_SHA256 = \"SHA-256\";\n"
-            "}\n",
-            encoding="utf-8",
-        )
-        (stubs_src / "android" / "security" / "keystore" / "KeyGenParameterSpec.java").write_text(
-            "package android.security.keystore;\n"
-            "import java.security.spec.AlgorithmParameterSpec;\n"
-            "public final class KeyGenParameterSpec implements AlgorithmParameterSpec {\n"
-            "  public static final class Builder {\n"
-            "    public Builder(String alias, int purposes) {}\n"
-            "    public Builder setAlgorithmParameterSpec(AlgorithmParameterSpec spec) { return this; }\n"
-            "    public Builder setDigests(String... digests) { return this; }\n"
-            "    public Builder setIsStrongBoxBacked(boolean backed) { return this; }\n"
-            "    public KeyGenParameterSpec build() { return new KeyGenParameterSpec(); }\n"
-            "  }\n"
-            "}\n",
-            encoding="utf-8",
-        )
+        if pure_proc.returncode != 0:
+            raise RuntimeError(
+                f"Pure JDK 17 compilation of ZeroPcPairingManager/ShaftMcpMobileAdapter failed:\n{pure_proc.stderr}"
+            )
+
+        # Minimal org.json stubs for ChaosEnvelopeVerifier v2 JSONObject overload
         (stubs_src / "org" / "json").mkdir(parents=True, exist_ok=True)
         (stubs_src / "org" / "json" / "JSONArray.java").write_text(
             "package org.json;\n"
             "import java.util.*;\n"
             "public class JSONArray {\n"
-            "  private final List<Object> list;\n"
-            "  public JSONArray() { this.list = new ArrayList<>(); }\n"
-            "  public JSONArray(List<?> l) { this.list = new ArrayList<>(l); }\n"
+            "  private final List<Object> list = new ArrayList<>();\n"
             "  public int length() { return list.size(); }\n"
             "  public JSONArray put(Object v) { list.add(v); return this; }\n"
             "  public JSONObject optJSONObject(int i) {\n"
             "    Object v = (i >= 0 && i < list.size()) ? list.get(i) : null;\n"
             "    return (v instanceof JSONObject) ? (JSONObject) v : null;\n"
             "  }\n"
-            "  public JSONObject getJSONObject(int i) {\n"
-            "    JSONObject o = optJSONObject(i);\n"
-            "    if (o == null) throw new RuntimeException(\"Not JSONObject at \" + i);\n"
-            "    return o;\n"
-            "  }\n"
+            "  public JSONObject getJSONObject(int i) { return optJSONObject(i); }\n"
             "}\n",
             encoding="utf-8",
         )
@@ -471,119 +565,18 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
             "public class JSONObject {\n"
             "  private final Map<String, Object> map = new LinkedHashMap<>();\n"
             "  public JSONObject() {}\n"
-            "  public JSONObject(String s) {\n"
-            "    parseInto(s == null ? \"{}\" : s.trim(), this.map);\n"
-            "  }\n"
+            "  public JSONObject(String s) {}\n"
             "  public boolean has(String k) { return map.containsKey(k); }\n"
             "  public Iterator<String> keys() { return map.keySet().iterator(); }\n"
-            "  public String getString(String k) {\n"
-            "    if (!map.containsKey(k) || map.get(k) == null) throw new RuntimeException(\"Missing \" + k);\n"
-            "    return String.valueOf(map.get(k));\n"
-            "  }\n"
-            "  public String optString(String k, String d) {\n"
-            "    Object v = map.get(k);\n"
-            "    return v == null ? d : String.valueOf(v);\n"
-            "  }\n"
-            "  public long getLong(String k) {\n"
-            "    Object v = map.get(k);\n"
-            "    if (v instanceof Number) return ((Number) v).longValue();\n"
-            "    return Long.parseLong(String.valueOf(v));\n"
-            "  }\n"
-            "  public long optLong(String k, long d) {\n"
-            "    Object v = map.get(k);\n"
-            "    if (v == null) return d;\n"
-            "    if (v instanceof Number) return ((Number) v).longValue();\n"
-            "    return Long.parseLong(String.valueOf(v));\n"
-            "  }\n"
+            "  public String getString(String k) { return String.valueOf(map.get(k)); }\n"
+            "  public String optString(String k, String d) { Object v = map.get(k); return v == null ? d : String.valueOf(v); }\n"
+            "  public long getLong(String k) { return ((Number) map.get(k)).longValue(); }\n"
+            "  public long optLong(String k, long d) { Object v = map.get(k); return v == null ? d : ((Number) v).longValue(); }\n"
             "  public int optInt(String k, int d) { return (int) optLong(k, d); }\n"
-            "  public boolean optBoolean(String k, boolean d) {\n"
-            "    Object v = map.get(k);\n"
-            "    if (v == null) return d;\n"
-            "    if (v instanceof Boolean) return (Boolean) v;\n"
-            "    return Boolean.parseBoolean(String.valueOf(v));\n"
-            "  }\n"
-            "  public JSONArray optJSONArray(String k) {\n"
-            "    Object v = map.get(k);\n"
-            "    return (v instanceof JSONArray) ? (JSONArray) v : null;\n"
-            "  }\n"
-            "  public JSONArray getJSONArray(String k) {\n"
-            "    JSONArray a = optJSONArray(k);\n"
-            "    if (a == null) throw new RuntimeException(\"Missing array \" + k);\n"
-            "    return a;\n"
-            "  }\n"
+            "  public boolean optBoolean(String k, boolean d) { Object v = map.get(k); return v == null ? d : (Boolean) v; }\n"
+            "  public JSONArray optJSONArray(String k) { return (JSONArray) map.get(k); }\n"
+            "  public JSONArray getJSONArray(String k) { return optJSONArray(k); }\n"
             "  public JSONObject put(String k, Object v) { map.put(k, v); return this; }\n"
-            "  private static void parseInto(String src, Map<String, Object> out) {\n"
-            "    if (!src.startsWith(\"{\") || !src.endsWith(\"}\")) throw new RuntimeException(\"Bad JSON\");\n"
-            "    int[] idx = new int[]{1};\n"
-            "    skipWs(src, idx);\n"
-            "    while (idx[0] < src.length() && src.charAt(idx[0]) != '}') {\n"
-            "      String key = readStr(src, idx);\n"
-            "      skipWs(src, idx);\n"
-            "      if (src.charAt(idx[0]) != ':') throw new RuntimeException(\"Expected :\");\n"
-            "      idx[0]++;\n"
-            "      Object val = readVal(src, idx);\n"
-            "      out.put(key, val);\n"
-            "      skipWs(src, idx);\n"
-            "      if (idx[0] < src.length() && src.charAt(idx[0]) == ',') { idx[0]++; skipWs(src, idx); }\n"
-            "    }\n"
-            "  }\n"
-            "  private static Object readVal(String s, int[] idx) {\n"
-            "    skipWs(s, idx);\n"
-            "    char c = s.charAt(idx[0]);\n"
-            "    if (c == '\"') return readStr(s, idx);\n"
-            "    if (c == '{') {\n"
-            "      int start = idx[0], depth = 0;\n"
-            "      boolean inStr = false;\n"
-            "      while (idx[0] < s.length()) {\n"
-            "        char ch = s.charAt(idx[0]++);\n"
-            "        if (ch == '\"') inStr = !inStr;\n"
-            "        else if (!inStr && ch == '{') depth++;\n"
-            "        else if (!inStr && ch == '}') { depth--; if (depth == 0) break; }\n"
-            "        else if (inStr && ch == '\\\\') idx[0]++;\n"
-            "      }\n"
-            "      return new JSONObject(s.substring(start, idx[0]));\n"
-            "    }\n"
-            "    if (c == '[') {\n"
-            "      idx[0]++;\n"
-            "      JSONArray arr = new JSONArray();\n"
-            "      skipWs(s, idx);\n"
-            "      while (s.charAt(idx[0]) != ']') {\n"
-            "        arr.put(readVal(s, idx));\n"
-            "        skipWs(s, idx);\n"
-            "        if (s.charAt(idx[0]) == ',') { idx[0]++; skipWs(s, idx); }\n"
-            "      }\n"
-            "      idx[0]++;\n"
-            "      return arr;\n"
-            "    }\n"
-            "    int start = idx[0];\n"
-            "    while (idx[0] < s.length() && \",}]\".indexOf(s.charAt(idx[0])) < 0) idx[0]++;\n"
-            "    String tok = s.substring(start, idx[0]).trim();\n"
-            "    if (\"true\".equals(tok)) return Boolean.TRUE;\n"
-            "    if (\"false\".equals(tok)) return Boolean.FALSE;\n"
-            "    if (\"null\".equals(tok)) return null;\n"
-            "    return Long.parseLong(tok);\n"
-            "  }\n"
-            "  private static String readStr(String s, int[] idx) {\n"
-            "    skipWs(s, idx);\n"
-            "    if (s.charAt(idx[0]) != '\"') throw new RuntimeException(\"Expected quote\");\n"
-            "    idx[0]++;\n"
-            "    StringBuilder sb = new StringBuilder();\n"
-            "    while (idx[0] < s.length()) {\n"
-            "      char c = s.charAt(idx[0]++);\n"
-            "      if (c == '\"') return sb.toString();\n"
-            "      if (c == '\\\\') {\n"
-            "        char esc = s.charAt(idx[0]++);\n"
-            "        if (esc == 'n') sb.append('\\n');\n"
-            "        else if (esc == 'r') sb.append('\\r');\n"
-            "        else if (esc == 't') sb.append('\\t');\n"
-            "        else sb.append(esc);\n"
-            "      } else sb.append(c);\n"
-            "    }\n"
-            "    throw new RuntimeException(\"Unterminated string\");\n"
-            "  }\n"
-            "  private static void skipWs(String s, int[] idx) {\n"
-            "    while (idx[0] < s.length() && Character.isWhitespace(s.charAt(idx[0]))) idx[0]++;\n"
-            "  }\n"
             "}\n",
             encoding="utf-8",
         )
@@ -591,6 +584,8 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
         java_files = [
             *(str(p) for p in stubs_src.rglob("*.java")),
             str(pkg_dir / "SealedConfig.java"),
+            str(pkg_dir / "ZeroPcPairingManager.java"),
+            str(pkg_dir / "ShaftMcpMobileAdapter.java"),
             str(pkg_dir / "ChaosEnvelopeVerifier.java"),
         ]
         proc = subprocess.run(
@@ -599,22 +594,76 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
             text=True,
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"javac verification of SealedConfig/ChaosEnvelopeVerifier failed:\n{proc.stderr}")
+            raise RuntimeError(f"javac verification of v3 Android admission classes failed:\n{proc.stderr}")
     return True
 
 
+def _discover_android_toolchain() -> dict[str, str] | None:
+    """
+    Auto-discover Android SDK (`aapt2`, `aidl`, `d8`, `zipalign`, `apksigner`, `android.jar`)
+    and Shizuku runtime JARs across `$ANDROID_SDK_ROOT`, `$ANDROID_HOME`, `/tmp/android-sdk`,
+    `~/Android/Sdk`, `/opt/android-sdk`, and `/usr/lib/android-sdk`.
+    """
+    cand_sdks: list[Path] = []
+    for raw in (
+        os.environ.get("ANDROID_SDK_ROOT", ""),
+        os.environ.get("ANDROID_HOME", ""),
+        "/tmp/android-sdk",
+        str(Path.home() / "Android" / "Sdk"),
+        "/opt/android-sdk",
+        "/usr/lib/android-sdk",
+    ):
+        if raw and Path(raw).is_dir():
+            p = Path(raw).resolve()
+            if p not in cand_sdks:
+                cand_sdks.append(p)
+
+    bt_dir: Path | None = None
+    plat_jar: Path | None = None
+    sdk_chosen: Path | None = None
+
+    for sdk in cand_sdks:
+        bt_candidates = sorted(sdk.glob("build-tools/*"))
+        for bt in reversed(bt_candidates):
+            if (bt / "aapt2").is_file() and (bt / "d8").is_file() and (bt / "aidl").is_file():
+                bt_dir = bt
+                break
+        plat_candidates = sorted(sdk.glob("platforms/android-*/android.jar"))
+        if plat_candidates:
+            plat_jar = plat_candidates[-1]
+        if bt_dir is not None and plat_jar is not None:
+            sdk_chosen = sdk
+            break
+
+    if sdk_chosen is None or bt_dir is None or plat_jar is None:
+        return None
+
+    shizuku_dirs = [
+        Path(os.environ["SHIZUKU_LIBS_DIR"]) if os.environ.get("SHIZUKU_LIBS_DIR") else None,
+        Path("/tmp/shizuku-libs"),
+        Path.home() / ".chaos-control" / "cache" / "shizuku-libs",
+        sdk_chosen / "shizuku-libs",
+    ]
+    shizuku_chosen: Path | None = None
+    req_jars = ("shizuku-api.jar", "shizuku-provider.jar", "shizuku-shared.jar", "shizuku-aidl.jar")
+    for sdir in shizuku_dirs:
+        if sdir is not None and sdir.is_dir() and all((sdir / j).is_file() for j in req_jars):
+            shizuku_chosen = sdir.resolve()
+            break
+
+    if shizuku_chosen is None:
+        return None
+
+    return {
+        "ANDROID_SDK_ROOT": str(sdk_chosen),
+        "ANDROID_BUILD_TOOLS_DIR": str(bt_dir),
+        "ANDROID_PLATFORM_JAR": str(plat_jar),
+        "SHIZUKU_LIBS_DIR": str(shizuku_chosen),
+    }
+
+
 def _has_full_android_sdk() -> bool:
-    sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME") or ""
-    if not sdk:
-        return False
-    sdk_p = Path(sdk)
-    if not sdk_p.is_dir():
-        return False
-    has_bt = any(sdk_p.glob("build-tools/*/aapt2")) and any(sdk_p.glob("build-tools/*/d8"))
-    has_plat = any(sdk_p.glob("platforms/android-*/android.jar"))
-    shizuku_dir = Path(os.environ.get("SHIZUKU_LIBS_DIR", "/tmp/shizuku-libs"))
-    has_shizuku = (shizuku_dir / "shizuku-api.jar").is_file()
-    return has_bt and has_plat and has_shizuku
+    return _discover_android_toolchain() is not None
 
 
 def _sha256_file(path: Path) -> str:
@@ -636,13 +685,26 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
 
     # Step 1: Generate or load persistent 0600 secrets + RSA-4096 signing keystore
     vault = cc.generate_owner_vault(secrets_dir, owner_identifier=args.owner_email)
-    ks_path, ks_pass = _ensure_rsa4096_keystore(secrets_dir)
+    ks_path, ks_pass, ks_alias = _resolve_signing_keystore(
+        secrets_dir,
+        existing_p12=getattr(args, "existing_p12", "") or "",
+        keystore_alias=getattr(args, "keystore_alias", "") or "",
+    )
     relay_pin, relay_next_pin = _resolve_relay_spki_pins(
         secrets_dir, args.relay_spki_pin, args.relay_next_spki_pin
     )
 
     relay_sec_file = secrets_dir / "relay_hmac_secret.hex"
-    if relay_sec_file.is_file():
+    relay_secret_env_name = (getattr(args, "relay_secret_env", "") or "").strip()
+    if relay_secret_env_name:
+        env_secret_val = os.environ.get(relay_secret_env_name, "").strip()
+        if len(env_secret_val) < 32:
+            raise RuntimeError(
+                f"Environment variable '{relay_secret_env_name}' must hold a >=32-char relay HMAC secret"
+            )
+        relay_secret_hex = env_secret_val
+        _write_0600(relay_sec_file, relay_secret_hex + "\n")
+    elif relay_sec_file.is_file():
         os.chmod(relay_sec_file, 0o600)
         relay_secret_hex = relay_sec_file.read_text(encoding="utf-8").strip()
     else:
@@ -655,15 +717,32 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
     ).hexdigest()
 
     relay_http_url = (args.relay_url or "https://chaos-control-relay.onrender.com").strip().rstrip("/")
-    relay_ws_url = (
-        "wss://" + relay_http_url[len("https://") :] + "/ws"
-        if relay_http_url.startswith("https://")
-        else relay_http_url
-    )
+    explicit_ws_url = (getattr(args, "relay_ws_url", "") or "").strip()
+    if explicit_ws_url:
+        relay_ws_url = explicit_ws_url
+    else:
+        relay_ws_url = (
+            "wss://" + relay_http_url[len("https://") :] + "/ws"
+            if relay_http_url.startswith("https://")
+            else relay_http_url
+        )
+
+    device_nick = validate_nickname(getattr(args, "device_nickname", "") or "phone")
+    device_spki_sha = cc.spki_sha256_hex(vault["device_ecdh_pub_spki_b64"])
+
+    # Initialize signed v3 registry.json (`0600`) in secrets_dir if not yet created
+    registry = DeviceRegistry(vault)
+    if registry.get_active_device("mobile") is None:
+        registry.enroll_device(
+            slot="mobile",
+            nickname=device_nick,
+            platform="android",
+            device_spki_b64=vault["device_ecdh_pub_spki_b64"],
+        )
 
     # Partitioned mobile pairing config (NO owner_signing_key.pem & NO keystore password!)
     mobile_pairing_vault = {
-        "schema": "chaos-control-pairing-vault/v2",
+        "schema": "chaos-control-pairing-vault/v3",
         "relay_http_url": relay_http_url,
         "relay_ws_url": relay_ws_url,
         "relay_secret_hex": relay_secret_hex,
@@ -671,6 +750,8 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         "owner_pub_spki_b64": vault["owner_pub_spki_b64"],
         "owner_spki_sha256": vault["kid"],
         "owner_hash": vault["owner_hash"],
+        "device_nickname": device_nick,
+        "device_spki_sha256": device_spki_sha,
         "allow_main_display_default": False,
     }
     mobile_vault_path = secrets_dir / "mobile_pairing_vault_v2.json"
@@ -679,7 +760,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
     # Step 2: Automated Pre-Packaging Security Self-Test (aborts build if any check fails!)
     self_test_results = run_pre_packaging_security_self_test(vault)
 
-    # Step 3: Materialize isolated scratch copy, inject SealedConfig.java, compile/bundle + SHA256SUMS.txt
+    # Step 3: Materialize isolated scratch copy, inject SealedConfig + SealedPairingDefaults, compile/sign APK
     output_apk = Path(args.output).expanduser().resolve()
     out_dir = output_apk.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -687,6 +768,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
     emitted_artifacts: list[Path] = []
     javac_verified = False
     built_signed_apk = False
+    toolchain = _discover_android_toolchain()
 
     with tempfile.TemporaryDirectory(prefix="chaos_sealed_build_") as scratch_td:
         scratch_root = Path(scratch_td)
@@ -701,7 +783,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             relay_next_spki_pin=relay_next_pin,
             queue_folder_hash=queue_folder_hash,
         )
-        sealed_cfg_target = (
+        pkg_target_dir = (
             scratch_android
             / "src"
             / "main"
@@ -709,9 +791,21 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             / "org"
             / "automatest"
             / "chaoscontrol"
-            / "SealedConfig.java"
         )
-        sealed_cfg_target.write_text(sealed_java_code, encoding="utf-8")
+        (pkg_target_dir / "SealedConfig.java").write_text(sealed_java_code, encoding="utf-8")
+
+        if explicit_ws_url or relay_secret_env_name:
+            sealed_defaults_code = render_sealed_pairing_defaults_java(
+                ws_url=relay_ws_url,
+                secret_hex=relay_secret_hex,
+                e2ee_key_hex=vault["e2ee_master_key_hex"],
+                device_nickname=device_nick,
+                device_spki_sha256=device_spki_sha,
+            )
+            (pkg_target_dir / "SealedPairingDefaults.java").write_text(
+                sealed_defaults_code,
+                encoding="utf-8",
+            )
 
         # Audit scratch source: zero REPLACE_WITH_ placeholders, zero private keys
         for jf in scratch_android.rglob("*.java"):
@@ -724,14 +818,20 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         javac_verified = _verify_javac_sealed_admission(scratch_android)
 
         can_build_apk = (
-            _has_full_android_sdk()
+            toolchain is not None
             and not args.verify_only
             and not args.bundle_sealed_source
         )
         if can_build_apk:
+            assert toolchain is not None
             env = dict(os.environ)
+            env.update(toolchain)
             env["SIGNING_P12_PATH"] = str(ks_path)
             env["SIGNING_KS_PASS"] = ks_pass
+            if ks_alias:
+                env["SIGNING_KS_ALIAS"] = ks_alias
+            else:
+                env.pop("SIGNING_KS_ALIAS", None)
             env["OUTPUT_APK_PATH"] = str(output_apk)
             subprocess.run(
                 ["bash", str(scratch_android / "build-apk.sh")],
@@ -760,7 +860,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
     sum_lines = [f"{_sha256_file(art)}  {art.name}" for art in emitted_artifacts]
     _write_0600(sha256sums_path, "\n".join(sum_lines) + "\n")
 
-    # Step 4: Write 0600 gemini-setup-card.md + print 3-step Quick Connect summary
+    # Step 4: Write 0600 gemini-setup-card.md + print Quick Connect summary
     setup_card_path = (
         Path(args.setup_card_path).expanduser().resolve()
         if args.setup_card_path
@@ -769,22 +869,25 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
     queue_line = args.drive_queue_id or "<set-your-private-drive-queue-folder-id>"
     results_line = args.drive_results_id or "<set-your-private-drive-results-folder-id>"
     setup_card_md = (
-        "# ChaosControl v2.0.0 — Sealed Zero-Trust Gemini Setup Card\n\n"
+        "# ChaosControl v3.0.1 — Sealed Multi-Device Zero-Popup Setup Card\n\n"
         f"- **Owner Identity Digest (`PBKDF2-HMAC-SHA256`, 210k)**: `{vault['owner_hash']}`\n"
         f"- **Owner Signing Key ID (`SHA-256(SPKI)`)**: `{vault['kid']}`\n"
         f"- **Owner Public `ECDSA P-256` SPKI (`OWNER_ECDSA_SPKI_B64`)**: `{vault['owner_pub_spki_b64']}`\n"
+        f"- **Enrolled Mobile Nickname**: `{device_nick}` (`queue/{device_nick}` -> `results/{device_nick}`)\n"
         f"- **Relay Primary SPKI Pin**: `{relay_pin}`\n"
         f"- **Relay Standby (`next`) SPKI Pin**: `{relay_next_pin}`\n"
         f"- **Drive Queue Folder ID**: `{queue_line}`\n"
         f"- **Drive Results Folder ID**: `{results_line}`\n"
         f"- **Local Secrets Vault (`0700`)**: `{secrets_dir}`\n"
+        f"- **Signed Multi-Device Registry (`0600`)**: `{registry.path}`\n"
         f"- **Mobile Pairing Vault (`0600`, zero private signing key)**: `{mobile_vault_path}`\n\n"
-        "## Seal & Dispatch a Zero-Trust Background Phone Task\n\n"
+        "## Dispatch a Pre-Authorized Multi-Step Batch (Approve Once, Zero Per-Step Popups)\n\n"
         "```bash\n"
-        "./chaos-control seal-task \\\n"
+        "./chaos-control dispatch \\\n"
         f"  --secrets-dir {secrets_dir} \\\n"
-        "  --task-json '{\"steps\":[{\"cmd\":\"start_bg\"},{\"cmd\":\"tree\",\"max_nodes\":60}],\"stop_bg_on_complete\":true}' \\\n"
-        "  --output /tmp/task-check.json\n"
+        f"  --target {device_nick} \\\n"
+        "  --task-json '{\"steps\":[{\"cmd\":\"session.open\"},{\"cmd\":\"ui.tree\",\"max_nodes\":60},{\"cmd\":\"session.close\"}]}' \\\n"
+        "  --output /tmp/task-v3-check.json\n"
         "```\n"
     )
     _write_0600(setup_card_path, setup_card_md)
@@ -794,19 +897,12 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         if built_signed_apk
         else f"Verified Sealed Source Bundle -> {emitted_artifacts[0]} (javac_verified={javac_verified})"
     )
-    print("=== ChaosControl v2.0.0 Owner-Locked Seal Complete ===")
+    print("=== ChaosControl v3.0.1 Owner-Locked Seal Complete ===")
     print(f"  Pre-Packaging Security Self-Test : {len(self_test_results)}/6 PASSED")
     print(f"  Owner Key ID (SHA-256 SPKI)      : {vault['kid']}")
     print(f"  Owner PBKDF2-SHA256 (210k)       : {vault['owner_hash'][:16]}...{vault['owner_hash'][-8:]}")
     print(f"  Artifact                         : {mode_label}")
     print(f"  Checksums                        : {sha256sums_path}")
-    print("\n3-Step Quick Connect:")
-    print(f"  1. Install the sealed APK on your phone & grant Shizuku (uid 2000) once.")
-    print(f"  2. Copy `{mobile_vault_path}` to your phone clipboard -> tap 'Paste Vault JSON' -> 'Start Gemini Relay'.")
-    print(
-        f"  3. (Optional Blind Relay Edge Guard) Set `OWNER_ECDSA_SPKI_B64={vault['owner_pub_spki_b64']}` on your relay; "
-        f"your Gemini setup card is ready at `{setup_card_path}`."
-    )
     return 0
 
 
@@ -839,6 +935,205 @@ def cmd_seal_task(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pair_phone(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    vault = cc.generate_owner_vault(secrets_dir, owner_identifier=args.owner_email or "owner@example.com")
+    registry = DeviceRegistry(vault)
+    aliases = [a.strip() for a in (args.aliases or "").split(",") if a.strip()]
+
+    req_doc = json.loads(Path(args.request_file).expanduser().read_text(encoding="utf-8"))
+    verified = cc.verify_zero_pc_pairing_request(req_doc)
+    entry = registry.enroll_device(
+        slot="mobile",
+        nickname=verified["nickname"],
+        platform="android",
+        device_spki_b64=verified["device_spki_b64"],
+        aliases=aliases,
+        rotate=bool(args.rotate),
+    )
+    ack = cc.sign_zero_pc_pairing_ack(verified, vault)
+    rendered = json.dumps(ack, indent=2, sort_keys=True) + "\n"
+    if args.output_ack:
+        out_p = Path(args.output_ack).expanduser().resolve()
+        _write_0600(out_p, rendered)
+        print(f"Paired mobile '{entry['nickname']}' ({entry['spki_sha256'][:16]}...) -> {out_p}")
+    else:
+        sys.stdout.write(rendered)
+    return 0
+
+
+def cmd_enroll_desktop(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    vault = cc.generate_owner_vault(secrets_dir, owner_identifier=args.owner_email or "owner@example.com")
+    registry = DeviceRegistry(vault)
+    clean_nick = validate_nickname(args.nickname)
+    aliases = [a.strip() for a in (args.aliases or "").split(",") if a.strip()]
+
+    priv_path = secrets_dir / f"desktop_{clean_nick}_key.pem"
+    pub_path = secrets_dir / f"desktop_{clean_nick}_pub.spki.b64"
+    if args.rotate or not (priv_path.is_file() and pub_path.is_file()):
+        priv_pem, spki_der = cc.generate_p256_keypair()
+        spki_b64 = base64.b64encode(spki_der).decode("ascii")
+        _write_0600(priv_path, priv_pem)
+        _write_0600(pub_path, spki_b64 + "\n")
+    else:
+        spki_b64 = pub_path.read_text(encoding="utf-8").strip()
+
+    entry = registry.enroll_device(
+        slot="desktop",
+        nickname=clean_nick,
+        platform=args.platform,
+        device_spki_b64=spki_b64,
+        aliases=aliases,
+        rotate=bool(args.rotate),
+    )
+
+    manifest_info = None
+    if args.service_manifest_out or args.install_service:
+        svc_mod = _load_install_service_mod()
+        manifest_info = svc_mod.write_service_manifest(
+            args.platform,
+            nickname=clean_nick,
+            secrets_dir=secrets_dir,
+            workspace_root=args.workspace_root or str(Path.cwd()),
+            output_path=args.service_manifest_out or None,
+        )
+
+    out_summary = {
+        "ok": True,
+        "device": {
+            "nickname": entry["nickname"],
+            "slot": entry["slot"],
+            "platform": entry["platform"],
+            "spki_sha256": entry["spki_sha256"],
+            "queue_subpath": entry["queue_subpath"],
+            "results_subpath": entry["results_subpath"],
+        },
+        "service_manifest": manifest_info,
+    }
+    print(json.dumps(out_summary, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    vault = cc.generate_owner_vault(secrets_dir)
+    registry = DeviceRegistry(vault)
+    devices = registry.list_active_devices()
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "version": "3.0",
+                    "active_count": len(devices),
+                    "devices": devices,
+                    "revoked_spki_count": len(registry.revoked_spkis),
+                },
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    print(f"ChaosControl v3.0.1 Active Devices ({len(devices)}/2 slots):")
+    if not devices:
+        print("  (no devices enrolled)")
+    for d in devices:
+        print(
+            f"  - [{d['slot']}] {d['nickname']} ({d['platform']}) "
+            f"spki={d['spki_sha256'][:16]}... bus={d['queue_subpath']}"
+        )
+    return 0
+
+
+def cmd_dispatch(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    if not (secrets_dir / "owner_signing_key.pem").is_file():
+        raise SystemExit(f"Vault not initialized in {secrets_dir}; run `init-and-seal` or `enroll-desktop` first.")
+    vault = cc.generate_owner_vault(secrets_dir)
+    registry = DeviceRegistry(vault)
+    learning = LearningEngine(secrets_dir / "learning")
+
+    task_dict = (
+        json.loads(Path(args.task_file).read_text(encoding="utf-8"))
+        if args.task_file
+        else json.loads(args.task_json)
+    )
+    resolved_dev = resolve_target_device(
+        registry,
+        target=args.target or None,
+        task=task_dict,
+        app_or_domain=args.app or None,
+        learned_preferences=learning.get_preferred_device_map(),
+        enforce_heartbeat=not bool(args.skip_heartbeat_check),
+    )
+
+    envelope_v3 = cc.seal_task_envelope_v3(
+        task_dict,
+        vault,
+        target_nickname=resolved_dev["nickname"],
+        target_slot=resolved_dev["slot"],
+        target_device_spki_sha256=resolved_dev["spki_sha256"],
+        batch_preauthorized=not bool(args.no_batch_lease),
+        task_id=args.task_id,
+        session_id=args.session_id,
+        seq=args.seq,
+        ttl_ms=args.ttl_ms,
+        strict_cmd_check=True,
+    )
+    rendered = json.dumps(envelope_v3, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+    if args.output:
+        out_p = Path(args.output).expanduser().resolve()
+        _write_0600(out_p, rendered)
+        print(
+            f"Dispatched ChaosEnvelope v3 ({envelope_v3['task_id']}) -> "
+            f"{resolved_dev['nickname']} [{resolved_dev['slot']}] @ {out_p}"
+        )
+    elif args.bus_root:
+        bus_p = (
+            Path(args.bus_root).expanduser().resolve()
+            / resolved_dev["queue_subpath"]
+            / f"task-{envelope_v3['task_id']}.json"
+        )
+        _write_0600(bus_p, rendered)
+        print(
+            f"Queued ChaosEnvelope v3 ({envelope_v3['task_id']}) -> "
+            f"{resolved_dev['nickname']} [{resolved_dev['slot']}] @ {bus_p}"
+        )
+    else:
+        sys.stdout.write(rendered)
+    return 0
+
+
+def cmd_revoke(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    vault = cc.generate_owner_vault(secrets_dir)
+    registry = DeviceRegistry(vault)
+    revoked = registry.revoke_device(args.nickname)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "revoked_nickname": revoked["nickname"],
+                "slot": revoked["slot"],
+                "tombstoned_spki_sha256": revoked["spki_sha256"],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def cmd_learn_digest(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    learning = LearningEngine(secrets_dir / "learning")
+    sys.stdout.write(learning.render_memory_digest())
+    return 0
+
+
 def cmd_self_test(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory() as td:
         vault = cc.generate_owner_vault(Path(td) / "secrets", owner_identifier="selftest@example.com")
@@ -850,15 +1145,20 @@ def cmd_self_test(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="chaos-control",
-        description="ChaosControl v2.0.0 Zero-Trust Owner-Locked APK Builder & Envelope Sealer",
+        description="ChaosControl v3.0.1 Multi-Device Zero-Popup Owner-Locked APK Builder & Task Router",
     )
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     p_init = sub.add_parser(
         "init-and-seal",
-        help="Generate persistent 0600 owner vault, run 6 security self-tests, and build owner-sealed APK/bundle.",
+        help="Generate persistent 0600 owner vault, run security self-tests, and build owner-sealed APK/bundle.",
     )
     p_init.add_argument("--owner-email", required=True, help="Owner Google account email (PBKDF2-hashed; never stored raw)")
+    p_init.add_argument("--existing-p12", default="", help="Optional path to existing RSA-4096 PKCS#12 release keystore")
+    p_init.add_argument("--keystore-alias", default="", help="Optional key alias inside PKCS#12 keystore (password via env CHAOS_KS_PASS)")
+    p_init.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint (e.g. wss://relay.example.com/ws) to embed in scratch APK")
+    p_init.add_argument("--relay-secret-env", default="", help="Optional env var name (e.g. CHAOS_RELAY_SECRET) holding 64-hex relay HMAC secret")
+    p_init.add_argument("--device-nickname", default="phone", help="Nickname for the mobile slot in registry.json (default: phone)")
     p_init.add_argument("--drive-queue-id", default="", help="Optional private Google Drive queue folder ID")
     p_init.add_argument("--drive-results-id", default="", help="Optional private Google Drive results folder ID")
     p_init.add_argument("--relay-spki-pin", default="", help="Optional 64-char SHA-256 hex leaf SPKI pin of relay")
@@ -871,13 +1171,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument(
         "--output",
-        default="dist/chaos-control-sealed.apk",
+        default="dist/chaos-control-v3.0.1.apk",
         help="Destination path for sealed signed APK (or bundle base path)",
     )
     p_init.add_argument(
         "--setup-card-path",
         default="",
-        help="Optional output path for 0600 gemini-setup-card.md (defaults to <secrets-dir>/../gemini-setup-card.md)",
+        help="Optional output path for 0600 gemini-setup-card.md",
     )
     p_init.add_argument(
         "--bundle-sealed-source",
@@ -887,7 +1187,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--verify-only",
         action="store_true",
-        help="Verify 0700/0600 vault generation, 6 security self-tests, and scratch SealedConfig compilation without invoking Android SDK",
+        help="Verify 0700/0600 vault generation, security self-tests, and JDK 17 compilation without invoking Android SDK",
     )
 
     p_seal = sub.add_parser("seal-task", help="Encrypt and sign a task JSON into a ChaosEnvelope v2.")
@@ -905,20 +1205,72 @@ def build_parser() -> argparse.ArgumentParser:
     p_seal.add_argument("--ttl-ms", type=int, default=120_000)
     p_seal.add_argument("--output", default="", help="Optional 0600 output file path")
 
-    sub.add_parser("self-test", help="Run standalone 6-check ChaosEnvelope v2 cryptographic self-test.")
+    p_pair = sub.add_parser("pair-phone", help="Verify PC-free phone pairing request and emit counter-signed owner ack.")
+    p_pair.add_argument("--request-file", required=True, help="Path to signed phone pairing request JSON")
+    p_pair.add_argument("--output-ack", default="", help="Optional output path for counter-signed ack JSON")
+    p_pair.add_argument("--aliases", default="", help="Comma-separated custom aliases")
+    p_pair.add_argument("--rotate", action="store_true", help="Rotate existing mobile slot and tombstone old SPKI")
+    p_pair.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
+    p_pair.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_desk = sub.add_parser("enroll-desktop", help="Enroll standalone Linux, Windows, or macOS desktop node.")
+    p_desk.add_argument("--nickname", required=True, help="Desktop nickname (^[a-z0-9][a-z0-9_-]{1,23}$)")
+    p_desk.add_argument("--platform", choices=["linux", "windows", "macos"], required=True)
+    p_desk.add_argument("--aliases", default="", help="Comma-separated custom aliases")
+    p_desk.add_argument("--rotate", action="store_true", help="Rotate existing desktop slot and tombstone old SPKI")
+    p_desk.add_argument("--install-service", action="store_true", help="Write user-level OS background daemon manifest")
+    p_desk.add_argument("--service-manifest-out", default="", help="Optional custom output path for service manifest")
+    p_desk.add_argument("--workspace-root", default="", help="Allowed workspace root for cli.exec_scoped")
+    p_desk.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
+    p_desk.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_devs = sub.add_parser("devices", help="List enrolled mobile and desktop devices from signed registry.json.")
+    p_devs.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_devs.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_disp = sub.add_parser("dispatch", help="Route and seal a multi-device ChaosEnvelope v3 with BatchApprovalLease.")
+    disp_grp = p_disp.add_mutually_exclusive_group(required=True)
+    disp_grp.add_argument("--task-json", help="Inline JSON string of task dict")
+    disp_grp.add_argument("--task-file", help="Path to plaintext task JSON file")
+    p_disp.add_argument("--target", default="", help="Explicit device nickname, alias, or slot")
+    p_disp.add_argument("--app", default="", help="Optional app package or domain hint for Tier 2/3 routing")
+    p_disp.add_argument("--no-batch-lease", action="store_true", help="Disable batch_preauthorized lease flag")
+    p_disp.add_argument("--skip-heartbeat-check", action="store_true", help="Skip heartbeat freshness TTL check")
+    p_disp.add_argument("--task-id", default=None)
+    p_disp.add_argument("--session-id", default="default")
+    p_disp.add_argument("--seq", type=int, default=1)
+    p_disp.add_argument("--ttl-ms", type=int, default=120_000)
+    p_disp.add_argument("--bus-root", default="", help="Optional local bus directory containing queue/<nickname>/")
+    p_disp.add_argument("--output", default="", help="Optional 0600 output file path")
+    p_disp.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_rev = sub.add_parser("revoke", help="Immediately revoke an enrolled mobile or desktop device and tombstone its SPKI.")
+    p_rev.add_argument("--nickname", required=True, help="Device nickname, alias, or slot to revoke")
+    p_rev.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_learn = sub.add_parser("learn-digest", help="Render zero-PII self-learning playbook and routing digest.")
+    p_learn.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    sub.add_parser("self-test", help="Run standalone ChaosEnvelope v2 + v3 cryptographic self-test.")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.subcmd == "init-and-seal":
-        return cmd_init_and_seal(args)
-    if args.subcmd == "seal-task":
-        return cmd_seal_task(args)
-    if args.subcmd == "self-test":
-        return cmd_self_test(args)
-    return 1
+    handlers = {
+        "init-and-seal": cmd_init_and_seal,
+        "seal-task": cmd_seal_task,
+        "pair-phone": cmd_pair_phone,
+        "enroll-desktop": cmd_enroll_desktop,
+        "devices": cmd_devices,
+        "dispatch": cmd_dispatch,
+        "revoke": cmd_revoke,
+        "learn-digest": cmd_learn_digest,
+        "self-test": cmd_self_test,
+    }
+    fn = handlers.get(args.subcmd)
+    return fn(args) if fn is not None else 1
 
 
 if __name__ == "__main__":

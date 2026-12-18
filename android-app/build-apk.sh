@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
-# Deterministic zero-Gradle / pure-CLI Android API 35 APK builder for org.automatest.chaoscontrol (ChaosControl).
+# Deterministic zero-Gradle / pure-CLI Android API 35 APK builder for org.automatest.chaoscontrol (ChaosControl v3.0.1).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/tmp/android-sdk}}"
-BT_DIR="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -1)"
-PLAT_JAR="$(ls "$SDK_ROOT"/platforms/android-*/android.jar | sort -V | tail -1)"
+BT_DIR="${ANDROID_BUILD_TOOLS_DIR:-$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -1)}"
+PLAT_JAR="${ANDROID_PLATFORM_JAR:-$(ls "$SDK_ROOT"/platforms/android-*/android.jar | sort -V | tail -1)}"
 SHIZUKU_LIBS="${SHIZUKU_LIBS_DIR:-/tmp/shizuku-libs}"
+
+APKSIGNER_BIN="${APKSIGNER_BIN:-$BT_DIR/apksigner}"
+if [[ ! -x "$APKSIGNER_BIN" ]] && command -v apksigner >/dev/null 2>&1; then
+  APKSIGNER_BIN="$(command -v apksigner)"
+fi
+ZIPALIGN_BIN="${ZIPALIGN_BIN:-$BT_DIR/zipalign}"
+if [[ ! -x "$ZIPALIGN_BIN" ]] && command -v zipalign >/dev/null 2>&1; then
+  ZIPALIGN_BIN="$(command -v zipalign)"
+fi
 
 BUILD_DIR="$SCRIPT_DIR/build"
 python3 -c 'import pathlib, shutil, sys; p = pathlib.Path(sys.argv[1]); shutil.rmtree(p, ignore_errors=True)' "$BUILD_DIR"
@@ -44,17 +53,28 @@ echo "[4/6] Dexing bytecode + Shizuku runtime with d8 (--min-api 31)..."
 
 echo "[5/6] Packing uncompressed classes.dex (ZIP_STORED) and 4-byte zipalign..."
 cp "$BUILD_DIR/base.apk" "$BUILD_DIR/unaligned.apk"
-(cd "$BUILD_DIR/dex" && zip -q -X -0 "$BUILD_DIR/unaligned.apk" classes*.dex)
-"$BT_DIR/zipalign" -f -p 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
-"$BT_DIR/zipalign" -c -p 4 "$BUILD_DIR/aligned.apk"
+(cd "$BUILD_DIR/dex" && python3 -c '
+import pathlib, sys, zipfile
+apk = pathlib.Path(sys.argv[1])
+with zipfile.ZipFile(apk, "a") as zf:
+    for dex in sorted(pathlib.Path(".").glob("classes*.dex")):
+        zf.write(dex, dex.name, compress_type=zipfile.ZIP_STORED)
+' "$BUILD_DIR/unaligned.apk")
+"$ZIPALIGN_BIN" -f -p 4 "$BUILD_DIR/unaligned.apk" "$BUILD_DIR/aligned.apk"
+"$ZIPALIGN_BIN" -c -p 4 "$BUILD_DIR/aligned.apk"
 
 echo "[6/6] Signing with RSA-4096 PKCS#12 release certificate (APK Signature Scheme v2 + v3)..."
 : "${SIGNING_P12_PATH:?SIGNING_P12_PATH is required}"
 : "${SIGNING_KS_PASS:?SIGNING_KS_PASS is required}"
-OUT_APK="${OUTPUT_APK_PATH:-$BUILD_DIR/chaos-control-v2.0.0.apk}"
-"$BT_DIR/apksigner" sign \
+OUT_APK="${OUTPUT_APK_PATH:-$BUILD_DIR/chaos-control-v3.0.1.apk}"
+ALIAS_ARGS=()
+if [[ -n "${SIGNING_KS_ALIAS:-}" ]]; then
+  ALIAS_ARGS=(--ks-key-alias "$SIGNING_KS_ALIAS")
+fi
+"$APKSIGNER_BIN" sign \
   --ks "$SIGNING_P12_PATH" \
   --ks-type PKCS12 \
+  "${ALIAS_ARGS[@]}" \
   --ks-pass env:SIGNING_KS_PASS \
   --v1-signing-enabled false \
   --v2-signing-enabled true \
@@ -62,5 +82,5 @@ OUT_APK="${OUTPUT_APK_PATH:-$BUILD_DIR/chaos-control-v2.0.0.apk}"
   --out "$OUT_APK" \
   "$BUILD_DIR/aligned.apk"
 
-"$BT_DIR/apksigner" verify --verbose "$OUT_APK"
+"$APKSIGNER_BIN" verify --verbose "$OUT_APK"
 echo "Built & verified: $OUT_APK ($(wc -c < "$OUT_APK") bytes)"

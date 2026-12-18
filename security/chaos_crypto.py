@@ -1371,3 +1371,981 @@ def open_and_verify_envelope(
     validate_task_commands(task_dict)
     _check_replay_generic(replay_cache, nonce_b64, session_id, seq, commit=True)
     return task_dict
+
+
+# ---------------------------------------------------------------------------
+# ChaosEnvelope v3 Multi-Device Isolation & Single-Approval Batch Lease
+# ---------------------------------------------------------------------------
+
+ENVELOPE_V3_VERSION = "3.0"
+ENVELOPE_V3 = 3
+
+SIG_DOMAIN_PREFIX_V3 = b"ChaosEnvelope-v3-SIG\x00"
+HKDF_INFO_PREFIX_V3 = b"ChaosEnvelope-v3-AES256GCM|"
+
+ZERO_PC_PAIR_REQ_PREFIX = b"ChaosZeroPcPairReq-v3\x00"
+ZERO_PC_PAIR_ACK_PREFIX = b"ChaosZeroPcPairAck-v3\x00"
+
+VALID_V3_SLOTS: frozenset[str] = frozenset({"mobile", "desktop"})
+
+SHARED_V3_COMMANDS: frozenset[str] = frozenset({
+    "ping",
+    "start_bg",
+    "stop_bg",
+    "launch",
+    "deeplink",
+    "wait_ms",
+    "tree",
+    "tap",
+    "swipe",
+    "type",
+    "key",
+    "screenshot",
+    "session.open",
+    "session.close",
+    "app.launch",
+    "app.deeplink",
+    "ui.wait_ms",
+    "ui.wait_idle",
+    "ui.tree",
+    "ui.tap",
+    "ui.swipe",
+    "ui.type",
+    "ui.replace_text",
+    "ui.key",
+    "ui.screenshot",
+})
+
+DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
+    "browser.open",
+    "browser.navigate",
+    "browser.dom",
+    "browser.act",
+    "browser.close",
+    "desktop.window_list",
+    "desktop.focus_window",
+    "cli.exec_scoped",
+})
+
+MOBILE_ALLOWED_V3_COMMANDS: frozenset[str] = SHARED_V3_COMMANDS
+DESKTOP_ALLOWED_V3_COMMANDS: frozenset[str] = SHARED_V3_COMMANDS | DESKTOP_ONLY_V3_COMMANDS
+
+_FORBIDDEN_SHELL_BINARIES: frozenset[str] = frozenset({
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wscript",
+    "cscript",
+    "su",
+    "sudo",
+})
+
+_SHELL_META_CHARS: frozenset[str] = frozenset({";", "|", "&", "`", "$", ">", "<", "\n", "\r", "\x00"})
+
+
+def compute_steps_sha256(steps_or_task: list[dict[str, Any]] | dict[str, Any] | None) -> str:
+    """
+    Compute canonical lowercase 64-char SHA-256 hex digest over the `steps` JSON array.
+    Matches Java 17 ChaosEnvelopeVerifier.computeCanonicalStepsSha256 byte-for-byte.
+    """
+    if isinstance(steps_or_task, dict):
+        raw_steps = steps_or_task.get("steps")
+        steps_list = raw_steps if isinstance(raw_steps, list) else []
+    elif isinstance(steps_or_task, list):
+        steps_list = steps_or_task
+    else:
+        steps_list = []
+
+    canonical = json.dumps(
+        steps_list,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _validate_cli_exec_scoped_step(step: dict[str, Any], idx: int) -> None:
+    if step.get("shell") is not None and step.get("shell") is not False:
+        raise ChaosSecurityError(
+            "CWE78_CMD_REJECTED",
+            f"Step {idx} cli.exec_scoped forbids shell=True execution",
+        )
+    argv = step.get("argv")
+    if not isinstance(argv, list) or not argv:
+        raise ChaosSecurityError(
+            "CWE78_CMD_REJECTED",
+            f"Step {idx} cli.exec_scoped requires a non-empty 'argv' string list",
+        )
+    for arg_i, item in enumerate(argv):
+        if not isinstance(item, str) or not item:
+            raise ChaosSecurityError(
+                "CWE78_CMD_REJECTED",
+                f"Step {idx} cli.exec_scoped argv[{arg_i}] must be a non-empty string",
+            )
+        if any(ch in _SHELL_META_CHARS for ch in item):
+            raise ChaosSecurityError(
+                "CWE78_CMD_REJECTED",
+                f"Step {idx} cli.exec_scoped argv[{arg_i}] contains forbidden shell metacharacter",
+            )
+
+    exe_raw = argv[0].strip().replace("\\", "/")
+    exe_base = exe_raw.rsplit("/", 1)[-1].lower()
+    if exe_base.endswith(".exe"):
+        exe_base = exe_base[:-4]
+    if exe_base in _FORBIDDEN_SHELL_BINARIES:
+        raise ChaosSecurityError(
+            "CWE78_CMD_REJECTED",
+            f"Step {idx} cli.exec_scoped forbids shell interpreter '{argv[0]}'",
+        )
+    for token in argv[1:]:
+        if token.strip().lower() in ("-c", "/c", "-command", "-encodedcommand"):
+            raise ChaosSecurityError(
+                "CWE78_CMD_REJECTED",
+                f"Step {idx} cli.exec_scoped forbids shell-eval flag '{token}'",
+            )
+
+
+def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> None:
+    """
+    Validate inner task commands against the slot-aware ChaosControl v3 / shaft-mcp allowlist.
+    Desktop-only commands (`browser.*`, `desktop.*`, `cli.exec_scoped`) are rejected fail-closed
+    on `mobile` with `SLOT_CMD_FORBIDDEN`.
+    """
+    slot = (target_slot or "").strip().lower()
+    if slot not in VALID_V3_SLOTS:
+        raise ChaosSecurityError("SLOT_INVALID", f"Unsupported target_slot: {target_slot!r}")
+    if not isinstance(task_dict, dict):
+        raise ChaosSecurityError("CWE78_CMD_REJECTED", "Decrypted task payload must be a JSON object")
+
+    bad_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(k.strip().lower() for k in task_dict.keys())
+    if bad_keys:
+        raise ChaosSecurityError(
+            "CWE78_CMD_REJECTED",
+            f"Forbidden shell/execution field(s) in task payload: {sorted(bad_keys)}",
+        )
+
+    allowed_for_slot = MOBILE_ALLOWED_V3_COMMANDS if slot == "mobile" else DESKTOP_ALLOWED_V3_COMMANDS
+    has_action = False
+
+    def _check_single_cmd(cmd_val: str, obj: dict[str, Any], step_idx: int) -> None:
+        if not cmd_val:
+            raise ChaosSecurityError("CWE78_CMD_REJECTED", f"Step {step_idx} missing 'cmd'")
+        if slot == "mobile" and cmd_val in DESKTOP_ONLY_V3_COMMANDS:
+            raise ChaosSecurityError(
+                "SLOT_CMD_FORBIDDEN",
+                f"Desktop-only command '{cmd_val}' is forbidden on mobile slot",
+            )
+        if cmd_val not in allowed_for_slot:
+            raise ChaosSecurityError(
+                "CWE78_CMD_REJECTED",
+                f"Command '{cmd_val}' is outside the allowlist for slot '{slot}'",
+            )
+        if cmd_val == "cli.exec_scoped":
+            _validate_cli_exec_scoped_step(obj, step_idx)
+
+    if "cmd" in task_dict:
+        top_cmd = str(task_dict.get("cmd") or "").strip()
+        _check_single_cmd(top_cmd, task_dict, 0)
+        has_action = True
+
+    if "steps" in task_dict:
+        steps = task_dict.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ChaosSecurityError("CWE78_CMD_REJECTED", "'steps' must be a non-empty list")
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"Step {idx} must be a JSON object")
+            bad_step_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
+                k.strip().lower() for k in step.keys()
+            )
+            if bad_step_keys:
+                raise ChaosSecurityError(
+                    "CWE78_CMD_REJECTED",
+                    f"Forbidden shell/execution field(s) in step {idx}: {sorted(bad_step_keys)}",
+                )
+            scmd = str(step.get("cmd") or "").strip()
+            _check_single_cmd(scmd, step, idx)
+        has_action = True
+
+    if isinstance(task_dict.get("goal"), str) and task_dict["goal"].strip():
+        has_action = True
+
+    if not has_action:
+        raise ChaosSecurityError(
+            "CWE78_CMD_REJECTED",
+            "Task payload must contain an allowlisted 'cmd', 'steps', or 'goal'",
+        )
+
+
+class BatchApprovalLease:
+    """
+    Cryptographically verified Single-Approval Batch Execution Lease.
+
+    Materialized ONLY when `open_and_verify_envelope_v3` verifies:
+      1. Pinned owner ECDSA P-256 signature over canonical AAD containing `batch_preauthorized=true`
+         and `steps_sha256`.
+      2. Decrypted `steps[]` canonical SHA-256 matches `steps_sha256` in constant time.
+      3. Target device `(target_nickname, target_slot, target_device_spki_sha256)` matches this node.
+
+    Allows the entire multi-step batch to execute end-to-end with zero per-step HITL popups.
+    """
+
+    def __init__(
+        self,
+        *,
+        task_id: str,
+        target_nickname: str,
+        target_slot: str,
+        target_device_spki_sha256: str,
+        owner_kid: str,
+        steps_sha256: str,
+        steps: list[dict[str, Any]],
+        issued_at_ms: int,
+        expires_at_ms: int,
+    ) -> None:
+        self.task_id = task_id
+        self.target_nickname = target_nickname
+        self.target_slot = target_slot
+        self.target_device_spki_sha256 = target_device_spki_sha256
+        self.owner_kid = owner_kid
+        self.steps_sha256 = steps_sha256
+        self._steps = [dict(s) for s in steps]
+        self._step_digests = [
+            hashlib.sha256(
+                json.dumps(s, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            for s in self._steps
+        ]
+        self.issued_at_ms = issued_at_ms
+        self.expires_at_ms = expires_at_ms
+        self.preauthorized = True
+        self.hitl_prompts_triggered = 0
+
+    @property
+    def step_count(self) -> int:
+        return len(self._steps)
+
+    def authorize_step(
+        self,
+        step_index: int,
+        step_dict: dict[str, Any],
+        *,
+        now_ms: int | None = None,
+    ) -> bool:
+        curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        if curr_ms > self.expires_at_ms:
+            raise ChaosSecurityError("TTL_EXPIRED", "BatchApprovalLease expired mid-batch")
+        if step_index < 0 or step_index >= len(self._step_digests):
+            raise ChaosSecurityError(
+                "STEPS_DIGEST_MISMATCH",
+                f"Step index {step_index} out of bounds for pre-authorized batch ({len(self._step_digests)} steps)",
+            )
+        cand_digest = hashlib.sha256(
+            json.dumps(step_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        if not hmac.compare_digest(self._step_digests[step_index], cand_digest):
+            raise ChaosSecurityError(
+                "STEPS_DIGEST_MISMATCH",
+                f"Step {step_index} does not match pre-authorized batch digest",
+            )
+        return True
+
+
+def _build_canonical_aad_v3(
+    *,
+    v: int,
+    alg: str,
+    kid: str,
+    owner_hash: str,
+    target_nickname: str,
+    target_slot: str,
+    target_device_spki_sha256: str,
+    batch_preauthorized: bool,
+    steps_sha256: str,
+    session_id: str,
+    task_id: str,
+    issued_at_ms: int,
+    expires_at_ms: int,
+    seq: int,
+    nonce_b64: str,
+) -> bytes:
+    aad_obj = {
+        "alg": alg,
+        "batch_preauthorized": bool(batch_preauthorized),
+        "expires_at_ms": expires_at_ms,
+        "issued_at_ms": issued_at_ms,
+        "kid": kid,
+        "nonce_b64": nonce_b64,
+        "owner_hash": owner_hash,
+        "seq": seq,
+        "session_id": session_id,
+        "steps_sha256": steps_sha256,
+        "target_device_spki_sha256": target_device_spki_sha256,
+        "target_nickname": target_nickname,
+        "target_slot": target_slot,
+        "task_id": task_id,
+        "v": v,
+    }
+    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _build_signature_transcript_v3(aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
+    parts = [SIG_DOMAIN_PREFIX_V3]
+    for item in (aad, iv, ciphertext, tag):
+        parts.append(struct.pack(">I", len(item)))
+        parts.append(item)
+    return b"".join(parts)
+
+
+def _derive_envelope_aes_key_v3(
+    master_key: bytes,
+    nonce_bytes: bytes,
+    target_nickname: str,
+    task_id: str,
+) -> bytes:
+    info = HKDF_INFO_PREFIX_V3 + f"{target_nickname}|{task_id}".encode("utf-8")
+    return hkdf_sha256(master_key, salt=nonce_bytes, info=info, length=32)
+
+
+def is_chaos_envelope_v3(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    return (
+        (obj.get("v") == ENVELOPE_V3 or str(obj.get("version", "")) == ENVELOPE_V3_VERSION)
+        and obj.get("alg") == ENVELOPE_ALG
+        and "ciphertext_b64" in obj
+        and "sig_b64" in obj
+        and "target_nickname" in obj
+        and "steps_sha256" in obj
+    )
+
+
+def seal_task_envelope_v3(
+    task_dict: dict[str, Any],
+    vault: dict[str, Any],
+    *,
+    target_nickname: str,
+    target_slot: str,
+    target_device_spki_sha256: str,
+    batch_preauthorized: bool = True,
+    steps_sha256_override: str | None = None,
+    task_id: str | None = None,
+    session_id: str = "default",
+    seq: int = 1,
+    ttl_ms: int = DEFAULT_ENVELOPE_TTL_MS,
+    now_ms: int | None = None,
+    strict_cmd_check: bool = False,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """
+    Seal `task_dict` into a multi-device isolated ChaosEnvelope v3 JSON document
+    binding `(target_nickname, target_slot, target_device_spki_sha256, batch_preauthorized, steps_sha256)`.
+    """
+    if not isinstance(task_dict, dict):
+        raise ChaosSecurityError("PAYLOAD_INVALID", "task_dict must be a dictionary")
+
+    clean_nick = (target_nickname or "").strip().lower()
+    clean_slot = (target_slot or "").strip().lower()
+    clean_dev_spki = (target_device_spki_sha256 or "").strip().lower()
+    if not clean_nick:
+        raise ChaosSecurityError("TARGET_DEVICE_MISMATCH", "target_nickname cannot be empty")
+    if clean_slot not in VALID_V3_SLOTS:
+        raise ChaosSecurityError("SLOT_INVALID", f"Invalid target_slot: {target_slot!r}")
+    if len(clean_dev_spki) != 64 or any(c not in "0123456789abcdef" for c in clean_dev_spki):
+        raise ChaosSecurityError(
+            "SPKI_INVALID",
+            "target_device_spki_sha256 must be a 64-char lowercase hex SHA-256 digest",
+        )
+
+    if strict_cmd_check:
+        validate_task_commands_v3(task_dict, clean_slot)
+
+    if not (0 < ttl_ms <= MAX_ENVELOPE_TTL_MS):
+        raise ChaosSecurityError(
+            "TTL_WINDOW_INVALID",
+            f"Envelope ttl_ms ({ttl_ms}) must satisfy 0 < ttl_ms <= {MAX_ENVELOPE_TTL_MS}",
+        )
+    if seq < 0:
+        raise ChaosSecurityError("SEQ_INVALID", "seq must be non-negative")
+
+    issued_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+    expires_ms = issued_ms + int(ttl_ms)
+    resolved_task_id = str(task_id or task_dict.get("task_id") or f"task-{secrets.token_hex(8)}").strip()
+    resolved_session_id = str(session_id or "default").strip()
+
+    kid = str(vault["kid"]).strip().lower()
+    owner_hash = str(vault["owner_hash"]).strip().lower()
+    master_key = _coerce_e2ee_key(vault["e2ee_master_key"])
+    signing_priv_pem = str(vault["signing_priv_pem"])
+
+    steps_digest = (
+        steps_sha256_override.strip().lower()
+        if steps_sha256_override is not None
+        else compute_steps_sha256(task_dict)
+    )
+
+    nonce_bytes = secrets.token_bytes(16)
+    iv_bytes = secrets.token_bytes(12)
+    nonce_b64 = base64.b64encode(nonce_bytes).decode("ascii")
+    iv_b64 = base64.b64encode(iv_bytes).decode("ascii")
+
+    aad_bytes = _build_canonical_aad_v3(
+        v=ENVELOPE_V3,
+        alg=ENVELOPE_ALG,
+        kid=kid,
+        owner_hash=owner_hash,
+        target_nickname=clean_nick,
+        target_slot=clean_slot,
+        target_device_spki_sha256=clean_dev_spki,
+        batch_preauthorized=bool(batch_preauthorized),
+        steps_sha256=steps_digest,
+        session_id=resolved_session_id,
+        task_id=resolved_task_id,
+        issued_at_ms=issued_ms,
+        expires_at_ms=expires_ms,
+        seq=int(seq),
+        nonce_b64=nonce_b64,
+    )
+
+    per_env_key = _derive_envelope_aes_key_v3(master_key, nonce_bytes, clean_nick, resolved_task_id)
+    plaintext = json.dumps(task_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    ciphertext, tag = aes256_gcm_encrypt(per_env_key, iv_bytes, plaintext, aad_bytes, backend=backend)
+
+    transcript = _build_signature_transcript_v3(aad_bytes, iv_bytes, ciphertext, tag)
+    sig_der = ecdsa_p256_sign(signing_priv_pem, transcript, backend=backend)
+
+    return {
+        "version": ENVELOPE_V3_VERSION,
+        "v": ENVELOPE_V3,
+        "alg": ENVELOPE_ALG,
+        "kid": kid,
+        "owner_hash": owner_hash,
+        "target_nickname": clean_nick,
+        "target_slot": clean_slot,
+        "target_device_spki_sha256": clean_dev_spki,
+        "batch_preauthorized": bool(batch_preauthorized),
+        "steps_sha256": steps_digest,
+        "session_id": resolved_session_id,
+        "task_id": resolved_task_id,
+        "issued_at_ms": issued_ms,
+        "expires_at_ms": expires_ms,
+        "seq": int(seq),
+        "nonce_b64": nonce_b64,
+        "iv_b64": iv_b64,
+        "aad_b64": base64.b64encode(aad_bytes).decode("ascii"),
+        "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+        "tag_b64": base64.b64encode(tag).decode("ascii"),
+        "sig_b64": base64.b64encode(sig_der).decode("ascii"),
+    }
+
+
+def _verify_outer_headers_and_signature_v3(
+    envelope_dict: dict[str, Any],
+    owner_pub_spki_b64: str,
+    expected_owner_hash: str = "",
+    *,
+    expected_target_nickname: str = "",
+    expected_target_slot: str = "",
+    expected_device_spki_sha256: str = "",
+    revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
+    now_ms: int | None = None,
+    backend: str | None = None,
+) -> tuple[bytes, bytes, bytes, bytes, bytes, str, str, int, str, str, str, bool, str, int, int, str]:
+    if not isinstance(envelope_dict, dict):
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope must be a JSON object")
+
+    v = envelope_dict.get("v")
+    ver_str = str(envelope_dict.get("version", ENVELOPE_V3_VERSION))
+    alg = str(envelope_dict.get("alg", ""))
+    if v != ENVELOPE_V3 or ver_str != ENVELOPE_V3_VERSION or alg != ENVELOPE_ALG:
+        raise ChaosSecurityError("ALG_UNSUPPORTED", f"Unsupported v3 envelope v={v} alg={alg!r}")
+
+    try:
+        spki_der = base64.b64decode(owner_pub_spki_b64.strip())
+    except Exception as exc:
+        raise ChaosSecurityError("SPKI_INVALID", "Malformed owner_pub_spki_b64") from exc
+    expected_kid = hashlib.sha256(spki_der).hexdigest()
+    got_kid = str(envelope_dict.get("kid", "")).strip().lower()
+
+    if not got_kid or not hmac.compare_digest(expected_kid.encode("ascii"), got_kid.encode("ascii")):
+        raise ChaosSecurityError("KID_MISMATCH", "Envelope key ID does not match pinned owner SPKI")
+
+    got_owner_hash = str(envelope_dict.get("owner_hash", "")).strip().lower()
+    if expected_owner_hash:
+        exp_oh = expected_owner_hash.strip().lower()
+        if not got_owner_hash or not hmac.compare_digest(
+            exp_oh.encode("ascii"), got_owner_hash.encode("ascii")
+        ):
+            raise ChaosSecurityError("OWNER_HASH_MISMATCH", "Owner identity digest mismatch")
+
+    try:
+        issued_at_ms = int(envelope_dict["issued_at_ms"])
+        expires_at_ms = int(envelope_dict["expires_at_ms"])
+        seq = int(envelope_dict["seq"])
+        task_id = str(envelope_dict["task_id"]).strip()
+        session_id = str(envelope_dict.get("session_id", "default")).strip()
+        target_nickname = str(envelope_dict["target_nickname"]).strip().lower()
+        target_slot = str(envelope_dict["target_slot"]).strip().lower()
+        target_dev_spki = str(envelope_dict["target_device_spki_sha256"]).strip().lower()
+        raw_preauth = envelope_dict["batch_preauthorized"]
+        if not isinstance(raw_preauth, bool):
+            raise ValueError("batch_preauthorized must be a boolean")
+        batch_preauthorized = raw_preauth
+        steps_sha256 = str(envelope_dict["steps_sha256"]).strip().lower()
+        nonce_b64 = str(envelope_dict["nonce_b64"]).strip()
+        nonce_bytes = base64.b64decode(nonce_b64, validate=True)
+        iv_bytes = base64.b64decode(str(envelope_dict["iv_b64"]).strip(), validate=True)
+        aad_bytes = base64.b64decode(str(envelope_dict["aad_b64"]).strip(), validate=True)
+        ciphertext = base64.b64decode(str(envelope_dict["ciphertext_b64"]).strip(), validate=True)
+        tag = base64.b64decode(str(envelope_dict["tag_b64"]).strip(), validate=True)
+        sig_der = base64.b64decode(str(envelope_dict["sig_b64"]).strip(), validate=True)
+    except (KeyError, ValueError, TypeError) as exc:
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid v3 envelope field encoding: {exc}") from exc
+
+    if (
+        len(nonce_bytes) < 16
+        or len(iv_bytes) != 12
+        or len(tag) != 16
+        or not task_id
+        or not target_nickname
+        or target_slot not in VALID_V3_SLOTS
+        or len(target_dev_spki) != 64
+        or len(steps_sha256) != 64
+    ):
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Invalid v3 envelope field lengths or slot")
+
+    expected_aad = _build_canonical_aad_v3(
+        v=ENVELOPE_V3,
+        alg=ENVELOPE_ALG,
+        kid=got_kid,
+        owner_hash=got_owner_hash,
+        target_nickname=target_nickname,
+        target_slot=target_slot,
+        target_device_spki_sha256=target_dev_spki,
+        batch_preauthorized=batch_preauthorized,
+        steps_sha256=steps_sha256,
+        session_id=session_id,
+        task_id=task_id,
+        issued_at_ms=issued_at_ms,
+        expires_at_ms=expires_at_ms,
+        seq=seq,
+        nonce_b64=nonce_b64,
+    )
+    if not hmac.compare_digest(expected_aad, aad_bytes):
+        raise ChaosSecurityError("AAD_TAMPERED", "v3 envelope header fields do not match canonical AAD")
+
+    # Cross-device isolation check (fail-closed before decryption)
+    if revoked_spkis is not None:
+        rev_norm = {s.strip().lower() for s in revoked_spkis}
+        if target_dev_spki in rev_norm:
+            raise ChaosSecurityError("DEVICE_SPKI_REVOKED", "Target device SPKI has been revoked")
+
+    if expected_target_nickname:
+        exp_nick = expected_target_nickname.strip().lower()
+        if not hmac.compare_digest(exp_nick.encode("utf-8"), target_nickname.encode("utf-8")):
+            raise ChaosSecurityError(
+                "TARGET_DEVICE_MISMATCH",
+                f"Envelope target_nickname '{target_nickname}' != '{exp_nick}'",
+            )
+
+    if expected_target_slot:
+        exp_slot = expected_target_slot.strip().lower()
+        if not hmac.compare_digest(exp_slot.encode("ascii"), target_slot.encode("ascii")):
+            raise ChaosSecurityError(
+                "TARGET_DEVICE_MISMATCH",
+                f"Envelope target_slot '{target_slot}' != '{exp_slot}'",
+            )
+
+    if expected_device_spki_sha256:
+        exp_spki = expected_device_spki_sha256.strip().lower()
+        if not hmac.compare_digest(exp_spki.encode("ascii"), target_dev_spki.encode("ascii")):
+            raise ChaosSecurityError(
+                "TARGET_DEVICE_MISMATCH",
+                "Envelope target_device_spki_sha256 does not match this device's hardware SPKI",
+            )
+
+    # Strict TTL & clock-skew check
+    curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+    ttl = expires_at_ms - issued_at_ms
+    if ttl <= 0 or ttl > MAX_ENVELOPE_TTL_MS:
+        raise ChaosSecurityError(
+            "TTL_WINDOW_INVALID",
+            f"Envelope TTL {ttl}ms outside allowed (0, {MAX_ENVELOPE_TTL_MS}]ms window",
+        )
+    if curr_ms > expires_at_ms:
+        raise ChaosSecurityError("TTL_EXPIRED", "Envelope has expired")
+    if issued_at_ms > curr_ms + MAX_FUTURE_SKEW_MS:
+        raise ChaosSecurityError(
+            "CLOCK_SKEW_EXCEEDED",
+            "Envelope issued_at_ms exceeds +30s future clock-skew bound",
+        )
+
+    # Detached ECDSA P-256 signature verification BEFORE touching AES-256-GCM ciphertext
+    transcript = _build_signature_transcript_v3(aad_bytes, iv_bytes, ciphertext, tag)
+    if not ecdsa_p256_verify(spki_der, transcript, sig_der, backend=backend):
+        raise ChaosSecurityError(
+            "SIGNATURE_INVALID",
+            "ECDSA P-256 signature verification failed before decryption",
+        )
+
+    return (
+        nonce_bytes,
+        iv_bytes,
+        aad_bytes,
+        ciphertext,
+        tag,
+        nonce_b64,
+        session_id,
+        seq,
+        target_nickname,
+        target_slot,
+        target_dev_spki,
+        batch_preauthorized,
+        steps_sha256,
+        issued_at_ms,
+        expires_at_ms,
+        got_kid,
+    )
+
+
+def verify_envelope_v3_signature_only(
+    envelope_dict: dict[str, Any],
+    owner_pub_spki_b64: str,
+    expected_owner_hash: str = "",
+    *,
+    revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
+    now_ms: int | None = None,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """Blind Relay edge pre-admission verification for ChaosEnvelope v3 (zero decryption key)."""
+    _verify_outer_headers_and_signature_v3(
+        envelope_dict,
+        owner_pub_spki_b64=owner_pub_spki_b64,
+        expected_owner_hash=expected_owner_hash,
+        revoked_spkis=revoked_spkis,
+        now_ms=now_ms,
+        backend=backend,
+    )
+    return {
+        "verified": True,
+        "v": ENVELOPE_V3,
+        "kid": str(envelope_dict["kid"]),
+        "task_id": str(envelope_dict["task_id"]),
+        "target_nickname": str(envelope_dict["target_nickname"]),
+        "target_slot": str(envelope_dict["target_slot"]),
+        "batch_preauthorized": bool(envelope_dict["batch_preauthorized"]),
+        "steps_sha256": str(envelope_dict["steps_sha256"]),
+        "seq": int(envelope_dict["seq"]),
+    }
+
+
+def open_and_verify_envelope_v3_with_lease(
+    envelope_dict: dict[str, Any],
+    owner_pub_spki_b64: str,
+    e2ee_key: bytes | str,
+    expected_owner_hash: str,
+    replay_cache: Any,
+    *,
+    expected_target_nickname: str,
+    expected_target_slot: str,
+    expected_device_spki_sha256: str,
+    revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
+    now_ms: int | None = None,
+    backend: str | None = None,
+) -> tuple[dict[str, Any], BatchApprovalLease | None]:
+    """
+    Fail-closed ChaosEnvelope v3 admission, cross-device isolation, steps_sha256 verification,
+    slot-aware shaft-mcp command validation, and Single-Approval BatchApprovalLease creation.
+    """
+    if not expected_owner_hash or not expected_owner_hash.strip():
+        raise ChaosSecurityError("OWNER_HASH_MISMATCH", "expected_owner_hash is required")
+    if not expected_target_nickname or not expected_target_slot or not expected_device_spki_sha256:
+        raise ChaosSecurityError(
+            "TARGET_DEVICE_MISMATCH",
+            "expected_target_nickname, expected_target_slot, and expected_device_spki_sha256 are required",
+        )
+
+    (
+        nonce_bytes,
+        iv_bytes,
+        aad_bytes,
+        ciphertext,
+        tag,
+        nonce_b64,
+        session_id,
+        seq,
+        target_nickname,
+        target_slot,
+        target_dev_spki,
+        batch_preauthorized,
+        steps_sha256,
+        issued_at_ms,
+        expires_at_ms,
+        got_kid,
+    ) = _verify_outer_headers_and_signature_v3(
+        envelope_dict,
+        owner_pub_spki_b64=owner_pub_spki_b64,
+        expected_owner_hash=expected_owner_hash,
+        expected_target_nickname=expected_target_nickname,
+        expected_target_slot=expected_target_slot,
+        expected_device_spki_sha256=expected_device_spki_sha256,
+        revoked_spkis=revoked_spkis,
+        now_ms=now_ms,
+        backend=backend,
+    )
+
+    scoped_session = f"{target_nickname}:{session_id}"
+    _check_replay_generic(replay_cache, nonce_b64, scoped_session, seq, commit=False)
+
+    master_key = _coerce_e2ee_key(e2ee_key)
+    task_id = str(envelope_dict["task_id"]).strip()
+    per_env_key = _derive_envelope_aes_key_v3(master_key, nonce_bytes, target_nickname, task_id)
+    plaintext = aes256_gcm_decrypt(
+        per_env_key,
+        iv_bytes,
+        ciphertext,
+        tag,
+        aad_bytes,
+        backend=backend,
+    )
+    try:
+        task_dict = json.loads(plaintext.decode("utf-8"))
+    except Exception as exc:
+        raise ChaosSecurityError("PAYLOAD_INVALID", "Decrypted payload is not valid UTF-8 JSON") from exc
+
+    actual_steps_sha256 = compute_steps_sha256(task_dict)
+    if not hmac.compare_digest(steps_sha256.encode("ascii"), actual_steps_sha256.encode("ascii")):
+        raise ChaosSecurityError(
+            "STEPS_DIGEST_MISMATCH",
+            "Decrypted steps[] digest does not match signed outer steps_sha256",
+        )
+
+    validate_task_commands_v3(task_dict, target_slot)
+    _check_replay_generic(replay_cache, nonce_b64, scoped_session, seq, commit=True)
+
+    lease: BatchApprovalLease | None = None
+    if batch_preauthorized:
+        raw_steps = task_dict.get("steps")
+        lease_steps = (
+            raw_steps
+            if isinstance(raw_steps, list)
+            else ([{"cmd": task_dict["cmd"]}] if "cmd" in task_dict else [])
+        )
+        lease = BatchApprovalLease(
+            task_id=task_id,
+            target_nickname=target_nickname,
+            target_slot=target_slot,
+            target_device_spki_sha256=target_dev_spki,
+            owner_kid=got_kid,
+            steps_sha256=steps_sha256,
+            steps=lease_steps,
+            issued_at_ms=issued_at_ms,
+            expires_at_ms=expires_at_ms,
+        )
+    return task_dict, lease
+
+
+def open_and_verify_envelope_v3(
+    envelope_dict: dict[str, Any],
+    owner_pub_spki_b64: str,
+    e2ee_key: bytes | str,
+    expected_owner_hash: str,
+    replay_cache: Any,
+    *,
+    expected_target_nickname: str,
+    expected_target_slot: str,
+    expected_device_spki_sha256: str,
+    revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
+    now_ms: int | None = None,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    task_dict, _ = open_and_verify_envelope_v3_with_lease(
+        envelope_dict,
+        owner_pub_spki_b64,
+        e2ee_key,
+        expected_owner_hash,
+        replay_cache,
+        expected_target_nickname=expected_target_nickname,
+        expected_target_slot=expected_target_slot,
+        expected_device_spki_sha256=expected_device_spki_sha256,
+        revoked_spkis=revoked_spkis,
+        now_ms=now_ms,
+        backend=backend,
+    )
+    return task_dict
+
+
+def execute_preauthorized_batch_v3(
+    envelope_dict: dict[str, Any],
+    *,
+    step_executor: Any,
+    owner_pub_spki_b64: str,
+    e2ee_key: bytes | str,
+    expected_owner_hash: str,
+    expected_target_nickname: str,
+    expected_target_slot: str,
+    expected_device_spki_sha256: str,
+    replay_cache: Any,
+    revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
+    now_ms: int | None = None,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """
+    Open a ChaosEnvelope v3, verify its Single-Approval BatchApprovalLease, and execute
+    all pre-authorized steps end-to-end with zero per-step HITL confirmation halts.
+    """
+    task_dict, lease = open_and_verify_envelope_v3_with_lease(
+        envelope_dict,
+        owner_pub_spki_b64,
+        e2ee_key,
+        expected_owner_hash,
+        replay_cache,
+        expected_target_nickname=expected_target_nickname,
+        expected_target_slot=expected_target_slot,
+        expected_device_spki_sha256=expected_device_spki_sha256,
+        revoked_spkis=revoked_spkis,
+        now_ms=now_ms,
+        backend=backend,
+    )
+    if lease is None or not lease.preauthorized:
+        raise ChaosSecurityError(
+            "BATCH_LEASE_REQUIRED",
+            "Envelope does not carry a pre-authorized BatchApprovalLease",
+        )
+
+    steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else []
+    results: list[dict[str, Any]] = []
+    for idx, step in enumerate(steps):
+        lease.authorize_step(idx, step, now_ms=now_ms)
+        res = step_executor(idx, step)
+        results.append(res if isinstance(res, dict) else {"ok": True, "result": res})
+
+    return {
+        "ok": True,
+        "status": "completed",
+        "task_id": lease.task_id,
+        "target_nickname": lease.target_nickname,
+        "target_slot": lease.target_slot,
+        "batch_preauthorized": True,
+        "hitl_prompts_triggered": lease.hitl_prompts_triggered,
+        "steps_sha256": lease.steps_sha256,
+        "steps_executed": len(results),
+        "results": results,
+    }
+
+
+def verify_zero_pc_pairing_request(
+    req_dict: dict[str, Any],
+    *,
+    now_ms: int | None = None,
+    max_age_ms: int = 600_000,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """Verify a PC-free Android Drive pairing descriptor signed by the phone's hardware P-256 key."""
+    if not isinstance(req_dict, dict) or req_dict.get("schema") != "chaos-zero-pc-pairing-request/v3":
+        raise ChaosSecurityError("PAIRING_REQ_INVALID", "Invalid zero-PC pairing request schema")
+
+    nickname = str(req_dict.get("nickname", "")).strip().lower()
+    slot = str(req_dict.get("slot", "")).strip().lower()
+    platform = str(req_dict.get("platform", "")).strip().lower()
+    dev_spki_b64 = str(req_dict.get("device_spki_b64", "")).strip()
+    dev_spki_sha256 = str(req_dict.get("device_spki_sha256", "")).strip().lower()
+    challenge_nonce = str(req_dict.get("challenge_nonce", "")).strip()
+    issued_at_ms = int(req_dict.get("issued_at_ms", 0))
+    sig_b64 = str(req_dict.get("device_sig_b64", "")).strip()
+
+    if slot != "mobile" or platform != "android" or not nickname or not challenge_nonce:
+        raise ChaosSecurityError("PAIRING_REQ_INVALID", "Invalid mobile slot/platform/nickname/nonce")
+
+    spki_der = base64.b64decode(dev_spki_b64)
+    actual_sha = hashlib.sha256(spki_der).hexdigest()
+    if not hmac.compare_digest(actual_sha.encode("ascii"), dev_spki_sha256.encode("ascii")):
+        raise ChaosSecurityError("SPKI_INVALID", "device_spki_sha256 mismatch against device_spki_b64")
+
+    curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+    if issued_at_ms > curr_ms + MAX_FUTURE_SKEW_MS or (curr_ms - issued_at_ms) > max_age_ms:
+        raise ChaosSecurityError("TTL_EXPIRED", "Zero-PC pairing request expired or out of skew bounds")
+
+    canonical_body = json.dumps(
+        {
+            "challenge_nonce": challenge_nonce,
+            "device_spki_b64": dev_spki_b64,
+            "device_spki_sha256": dev_spki_sha256,
+            "issued_at_ms": issued_at_ms,
+            "nickname": nickname,
+            "platform": platform,
+            "schema": "chaos-zero-pc-pairing-request/v3",
+            "slot": slot,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    sig_der = base64.b64decode(sig_b64)
+    if not ecdsa_p256_verify(spki_der, ZERO_PC_PAIR_REQ_PREFIX + canonical_body, sig_der, backend=backend):
+        raise ChaosSecurityError("SIGNATURE_INVALID", "Device ECDSA P-256 signature on pairing request invalid")
+
+    return {
+        "nickname": nickname,
+        "slot": slot,
+        "platform": platform,
+        "device_spki_b64": dev_spki_b64,
+        "device_spki_sha256": actual_sha,
+        "challenge_nonce": challenge_nonce,
+        "issued_at_ms": issued_at_ms,
+    }
+
+
+def sign_zero_pc_pairing_ack(
+    verified_req: dict[str, Any],
+    vault: dict[str, Any],
+    *,
+    ttl_ms: int = 300_000,
+    now_ms: int | None = None,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """
+    Counter-sign a verified PC-free mobile pairing descriptor with the owner's ECDSA P-256 key,
+    matching Java 17 ZeroPcPairingManager.completeZeroPcHandshake byte-for-byte.
+    """
+    issued_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+    expires_ms = issued_ms + int(ttl_ms)
+    nickname = str(verified_req["nickname"]).strip().lower()
+    dev_spki_sha = str(verified_req["device_spki_sha256"]).strip().lower()
+    challenge_nonce = str(verified_req["challenge_nonce"]).strip()
+
+    ack_core = {
+        "challenge_nonce": challenge_nonce,
+        "device_spki_sha256": dev_spki_sha,
+        "expires_at_ms": expires_ms,
+        "issued_at_ms": issued_ms,
+        "nickname": nickname,
+        "owner_hash": str(vault["owner_hash"]).strip().lower(),
+        "owner_pub_spki_b64": str(vault["owner_pub_spki_b64"]).strip(),
+        "owner_spki_sha256": str(vault["kid"]).strip().lower(),
+        "queue_subpath": f"queue/{nickname}",
+        "results_subpath": f"results/{nickname}",
+        "schema": "chaos-zero-pc-pairing-ack/v3",
+        "slot": "mobile",
+    }
+    canonical_ack = json.dumps(ack_core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig_der = ecdsa_p256_sign(
+        str(vault["signing_priv_pem"]),
+        ZERO_PC_PAIR_ACK_PREFIX + canonical_ack,
+        backend=backend,
+    )
+    return {
+        **ack_core,
+        "owner_sig_b64": base64.b64encode(sig_der).decode("ascii"),
+    }

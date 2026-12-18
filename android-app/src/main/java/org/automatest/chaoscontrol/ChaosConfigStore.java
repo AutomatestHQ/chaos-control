@@ -18,6 +18,8 @@ final class ChaosConfigStore {
     private volatile String wsUrl;
     private volatile String secretHex;
     private volatile String e2eeKeyHex;
+    private volatile String deviceNickname;
+    private volatile String deviceSpkiSha256;
     private volatile boolean allowMainDisplay;
     private volatile boolean notificationsEnabled;
     private volatile String themeMode; // "dark" | "light"
@@ -26,7 +28,9 @@ final class ChaosConfigStore {
         this.prefs = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         this.wsUrl = prefs.getString("ws_url", SealedPairingDefaults.DEFAULT_WS_URL);
         this.secretHex = prefs.getString("secret_hex", SealedPairingDefaults.DEFAULT_SECRET_HEX);
-        this.e2eeKeyHex = prefs.getString("e2ee_key_hex", "");
+        this.e2eeKeyHex = prefs.getString("e2ee_key_hex", SealedPairingDefaults.DEFAULT_E2EE_KEY_HEX);
+        this.deviceNickname = prefs.getString("device_nickname", SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME);
+        this.deviceSpkiSha256 = prefs.getString("device_spki_sha256", SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256);
         this.allowMainDisplay = prefs.getBoolean("allow_main_display", false);
         this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
         this.themeMode = prefs.getString("theme_mode", "dark");
@@ -46,6 +50,8 @@ final class ChaosConfigStore {
     String wsUrl() { return wsUrl; }
     String secretHex() { return secretHex; }
     String e2eeKeyHex() { return e2eeKeyHex; }
+    String deviceNickname() { return deviceNickname == null || deviceNickname.isEmpty() ? "phone" : deviceNickname; }
+    String deviceSpkiSha256() { return deviceSpkiSha256 == null ? "" : deviceSpkiSha256; }
     boolean allowMainDisplay() { return allowMainDisplay; }
     boolean notificationsEnabled() { return notificationsEnabled; }
     String themeMode() { return themeMode; }
@@ -85,6 +91,17 @@ final class ChaosConfigStore {
                 .apply());
     }
 
+    void updateV3DeviceIdentity(String nickname, String spkiSha256) {
+        final String cleanNick = nickname == null ? "" : nickname.trim().toLowerCase(Locale.ROOT);
+        final String cleanSpki = spkiSha256 == null ? "" : spkiSha256.trim().toLowerCase(Locale.ROOT);
+        this.deviceNickname = cleanNick;
+        this.deviceSpkiSha256 = cleanSpki;
+        IO_EXEC.execute(() -> prefs.edit()
+                .putString("device_nickname", cleanNick)
+                .putString("device_spki_sha256", cleanSpki)
+                .apply());
+    }
+
     void setNotificationsEnabled(boolean enabled) {
         this.notificationsEnabled = enabled;
         IO_EXEC.execute(() -> prefs.edit().putBoolean("notifications_enabled", enabled).apply());
@@ -113,6 +130,11 @@ final class ChaosConfigStore {
             String e2ee = obj.optString("e2ee_master_key_hex", this.e2eeKeyHex).trim();
             boolean allowMain = obj.optBoolean("allow_main_display_default", false);
             updateConnection(url, sec, e2ee, allowMain);
+            String nick = obj.optString("device_nickname", "").trim();
+            String devSpki = obj.optString("device_spki_sha256", "").trim();
+            if (!nick.isEmpty() || !devSpki.isEmpty()) {
+                updateV3DeviceIdentity(nick, devSpki);
+            }
             return true;
         } catch (Exception e) {
             return false;

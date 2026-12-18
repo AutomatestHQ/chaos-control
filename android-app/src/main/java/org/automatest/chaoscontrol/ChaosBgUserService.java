@@ -254,11 +254,13 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 return new JSONObject().put("ok", true).put("display_id", displayId);
             }
 
-            case "type": {
+            case "type":
+            case "replace_text": {
                 int displayId = resolveTargetDisplayId(req);
                 pulseIfManaged(displayId);
                 String text = req.getString("text");
-                return injectFocusedUnicodeText(displayId, text).put("ok", true);
+                boolean replaceAll = "replace_text".equals(cmd) || req.optBoolean("replace_existing", false);
+                return injectFocusedUnicodeText(displayId, text, replaceAll).put("ok", true);
             }
 
             case "key": {
@@ -557,8 +559,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 item.put("class", shortCls);
                 item.put("center", new JSONArray().put((b.left + b.right) / 2).put((b.top + b.bottom) / 2));
                 item.put("bounds", new JSONArray().put(b.left).put(b.top).put(b.right).put(b.bottom));
-                if (!text.isEmpty()) item.put("text", text);
-                if (!desc.isEmpty()) item.put("desc", desc);
+                boolean isPw = n.isPassword();
+                if (isPw) item.put("password", true);
+                if (!text.isEmpty()) item.put("text", isPw ? "[REDACTED_PASSWORD]" : text);
+                if (!desc.isEmpty()) item.put("desc", isPw ? "[REDACTED_PASSWORD]" : desc);
                 if (!shortId.isEmpty()) item.put("id", shortId);
 
                 JSONArray flags = new JSONArray();
@@ -586,7 +590,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
-    private JSONObject injectFocusedUnicodeText(int displayId, String text) throws Exception {
+    private JSONObject injectFocusedUnicodeText(int displayId, String text, boolean replaceAll) throws Exception {
         return withDisplayWindows(displayId, windows -> {
             JSONObject res = new JSONObject();
             AccessibilityNodeInfo target = null;
@@ -605,24 +609,31 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             if (target == null) {
                 return res.put("typed", false).put("reason", "No editable field holds focus on display " + displayId);
             }
-            CharSequence cur = target.getText();
-            String before = (cur == null || target.isShowingHintText()) ? "" : cur.toString();
-            int s = target.getTextSelectionStart();
-            int e = target.getTextSelectionEnd();
-            if (s < 0 || e < 0 || s > before.length() || e > before.length()) {
-                s = before.length();
-                e = before.length();
+            final int lo;
+            final String merged;
+            if (replaceAll) {
+                lo = 0;
+                merged = text;
+            } else {
+                CharSequence cur = target.getText();
+                String before = (cur == null || target.isShowingHintText()) ? "" : cur.toString();
+                int s = target.getTextSelectionStart();
+                int e = target.getTextSelectionEnd();
+                if (s < 0 || e < 0 || s > before.length() || e > before.length()) {
+                    s = before.length();
+                    e = before.length();
+                }
+                lo = Math.min(s, e);
+                int hi = Math.max(s, e);
+                merged = before.substring(0, lo) + text + before.substring(hi);
             }
-            int lo = Math.min(s, e);
-            int hi = Math.max(s, e);
-            String merged = before.substring(0, lo) + text + before.substring(hi);
 
             Bundle args = new Bundle();
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged);
             if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                 return res.put("typed", false).put("reason", "Focused node rejected ACTION_SET_TEXT");
             }
-            int caret = lo + text.length();
+            int caret = replaceAll ? text.length() : (lo + text.length());
             Bundle sel = new Bundle();
             sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caret);
             sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caret);

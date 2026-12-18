@@ -24,9 +24,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Android 14-16 hardened Foreground Service holding the outbound TLS 1.3 WebSocket
+ * Android 14-17 hardened Foreground Service holding the outbound TLS 1.3 WebSocket
  * to the ChaosControl Relay so Gemini can execute background VirtualDisplay tasks anytime.
- * Supports ChaosEnvelope v2 Zero-Trust E2EE owner-locked admission.
+ * Supports ChaosEnvelope v2 and v3 Zero-Trust E2EE owner-locked admission + shaft-mcp mobile actions.
  */
 public final class ChaosRelayService extends Service {
     static final String ACTION_START = "org.automatest.chaoscontrol.START_RELAY";
@@ -154,6 +154,7 @@ public final class ChaosRelayService extends Service {
 
     private void handleIncomingFrame(Rfc6455TlsWebSocket ws, String secret, String rawText) {
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
         try {
             JSONObject msg = new JSONObject(rawText);
             String type = msg.optString("type", "");
@@ -164,14 +165,15 @@ public final class ChaosRelayService extends Service {
                         .put("type", "auth")
                         .put("hmac", hmac)
                         .put("device", Build.MANUFACTURER + " " + Build.MODEL)
+                        .put("nickname", cfg.deviceNickname())
                         .put("sdk", Build.VERSION.SDK_INT)
-                        .put("protocol", SealedConfig.SEALED_MODE ? 2 : 1)
+                        .put("protocol", SealedConfig.SEALED_MODE ? 3 : 1)
                         .put("sealed", SealedConfig.SEALED_MODE);
                 ws.sendText(auth.toString());
             } else if ("authed".equals(type)) {
                 mgr.setRelayState("CONNECTED");
                 mgr.appendLog("Authenticated with Gemini Relay (TLS + HMAC-SHA256"
-                        + (SealedConfig.SEALED_MODE ? " + Sealed E2EE v2" : "") + ").");
+                        + (SealedConfig.SEALED_MODE ? " + Sealed E2EE v3" : "") + ").");
                 updateNotification("Connected - Ready for Gemini background tasks");
             } else if ("error".equals(type)) {
                 mgr.appendLog("Relay error: " + msg.optString("error"));
@@ -198,32 +200,52 @@ public final class ChaosRelayService extends Service {
 
     private JSONObject dispatchAuthenticatedPayload(ShizukuBridgeManager mgr, JSONObject payload) {
         try {
-            JSONObject envelopeCandidate = payload.has("chaos_envelope_v2")
-                    ? payload.optJSONObject("chaos_envelope_v2")
-                    : (ChaosEnvelopeVerifier.isChaosEnvelopeV2(payload) ? payload : null);
+            ChaosConfigStore cfg = ChaosConfigStore.get(this);
+            JSONObject envV3 = payload.has("chaos_envelope_v3")
+                    ? payload.optJSONObject("chaos_envelope_v3")
+                    : (ChaosEnvelopeVerifier.isChaosEnvelopeV3(payload) ? payload : null);
+            JSONObject envV2 = (envV3 == null)
+                    ? (payload.has("chaos_envelope_v2")
+                            ? payload.optJSONObject("chaos_envelope_v2")
+                            : (ChaosEnvelopeVerifier.isChaosEnvelopeV2(payload) ? payload : null))
+                    : null;
 
-            if (SealedConfig.SEALED_MODE && envelopeCandidate == null) {
-                // Allow automatic watchdog stop_bg cleanup while rejecting unsealed user actions
+            if (SealedConfig.SEALED_MODE && envV3 == null && envV2 == null) {
                 if ("stop_bg".equals(payload.optString("cmd", ""))) {
                     return mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
                 }
                 mgr.appendLog("BLOCKED unencrypted RPC in SEALED_MODE.");
                 return new JSONObject()
                         .put("ok", false)
-                        .put("error", "SEALED_MODE requires a signed ChaosEnvelope v2 payload.");
+                        .put("error", "SEALED_MODE requires a signed ChaosEnvelope v2/v3 payload.");
             }
 
-            if (envelopeCandidate != null) {
-                byte[] e2eeKey = ChaosConfigStore.get(this).e2eeKeyBytesOrNull();
-                JSONObject innerTask = envelopeVerifier.openAndVerify(envelopeCandidate, e2eeKey);
+            if (envV3 != null) {
+                byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
+                JSONObject innerTask = envelopeVerifier.verifyAndOpenV3(
+                        envV3,
+                        e2eeKey,
+                        cfg.deviceNickname(),
+                        cfg.deviceSpkiSha256(),
+                        System.currentTimeMillis()
+                );
                 if (innerTask.has("steps")) {
-                    return executeVerifiedBatchSteps(mgr, innerTask);
+                    return executeVerifiedBatchSteps(mgr, innerTask, true);
                 }
-                return mgr.executeRpc(innerTask);
+                return executeSingleNormalizedRpc(mgr, innerTask);
+            }
+
+            if (envV2 != null) {
+                byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
+                JSONObject innerTask = envelopeVerifier.openAndVerify(envV2, e2eeKey);
+                if (innerTask.has("steps")) {
+                    return executeVerifiedBatchSteps(mgr, innerTask, false);
+                }
+                return executeSingleNormalizedRpc(mgr, innerTask);
             }
 
             ChaosEnvelopeVerifier.validateAllowlistedCommands(payload);
-            return mgr.executeRpc(payload);
+            return executeSingleNormalizedRpc(mgr, payload);
         } catch (Throwable t) {
             mgr.appendLog("Envelope/RPC security rejection: " + t.getMessage());
             try {
@@ -234,7 +256,20 @@ public final class ChaosRelayService extends Service {
         }
     }
 
-    private JSONObject executeVerifiedBatchSteps(ShizukuBridgeManager mgr, JSONObject taskObj) throws Exception {
+    private JSONObject executeSingleNormalizedRpc(ShizukuBridgeManager mgr, JSONObject stepObj) throws Exception {
+        JSONObject normalized = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(stepObj.toString()));
+        JSONObject rawRes = mgr.executeRpc(normalized);
+        if ("tree".equals(normalized.optString("cmd", ""))) {
+            return new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawRes.toString()));
+        }
+        return rawRes;
+    }
+
+    private JSONObject executeVerifiedBatchSteps(
+            ShizukuBridgeManager mgr,
+            JSONObject taskObj,
+            boolean v3Preauthorized
+    ) throws Exception {
         JSONArray steps = taskObj.getJSONArray("steps");
         boolean stopBg = taskObj.optBoolean("stop_bg_on_complete", true);
         boolean continueOnError = taskObj.optBoolean("continue_on_error", false);
@@ -244,7 +279,10 @@ public final class ChaosRelayService extends Service {
 
         try {
             for (int i = 0; i < steps.length(); i++) {
-                JSONObject step = steps.getJSONObject(i);
+                JSONObject rawStep = steps.getJSONObject(i);
+                JSONObject step = v3Preauthorized
+                        ? new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()))
+                        : rawStep;
                 String cmd = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
                 if ("wait_ms".equals(cmd)) {
                     long ms = Math.max(0L, Math.min(60_000L, step.optLong("ms", 1000L)));
@@ -253,6 +291,9 @@ public final class ChaosRelayService extends Service {
                     continue;
                 }
                 JSONObject stepRes = mgr.executeRpc(step);
+                if ("tree".equals(cmd)) {
+                    stepRes = new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(stepRes.toString()));
+                }
                 results.put(stepRes);
                 if (!stepRes.optBoolean("ok", false)
                         && !continueOnError
@@ -271,6 +312,8 @@ public final class ChaosRelayService extends Service {
         JSONObject out = new JSONObject()
                 .put("ok", allOk)
                 .put("status", allOk ? "completed" : "error")
+                .put("batch_preauthorized", v3Preauthorized)
+                .put("hitl_prompts_triggered", 0)
                 .put("steps_executed", results.length())
                 .put("results", results);
         if (errorMsg != null) {

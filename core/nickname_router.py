@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""
+nickname_router.py - Deterministic 3-Tier Device Nickname & Capability Router for ChaosControl v3.0.1.
+
+Routing tiers:
+  1. Explicit nickname, slot, or bilingual English/Arabic alias match (with heartbeat TTL check).
+  2. Capability, command, and reverse-DNS Android package inference:
+       - `com.*` / `org.*` Android packages, `android-ui`, `start_bg`, `stop_bg` -> `mobile`
+       - `browser.*`, `desktop.*`, `cli.exec_scoped`, `desktop-ui` -> `desktop`
+  3. Learned `preferred_device_by_app` lookup, raising `AmbiguousDeviceTargetError` with
+     `[mobile.nickname, desktop.nickname]` ONLY when both devices qualify and no preference is learned.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import urllib.parse
+from typing import Any
+
+from security import chaos_crypto as cc
+
+from .device_registry import DeviceRegistry
+
+DEFAULT_HEARTBEAT_TTL_MS = 300_000
+
+_ANDROID_REVERSE_DNS_RE = re.compile(
+    r"^(?:com|org|net|io|dev|me|app|moe|rikka|de|uk|fr|jp|cn|edu|gov)\.[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?:/[A-Za-z0-9_.$]+)?$"
+)
+
+_MOBILE_EXCLUSIVE_COMMANDS: frozenset[str] = frozenset({
+    "start_bg",
+    "stop_bg",
+})
+
+
+class DeviceRoutingError(cc.ChaosSecurityError):
+    """Base exception for device resolution failures."""
+
+
+class DeviceNotEnrolledError(DeviceRoutingError):
+    def __init__(self, target_desc: str) -> None:
+        super().__init__("DEVICE_NOT_ENROLLED", f"Required target device is not enrolled: {target_desc}")
+
+
+class DeviceOfflineError(DeviceRoutingError):
+    def __init__(self, nickname: str, age_ms: int, ttl_ms: int) -> None:
+        self.nickname = nickname
+        self.age_ms = age_ms
+        self.ttl_ms = ttl_ms
+        super().__init__(
+            "DEVICE_OFFLINE",
+            f"Device '{nickname}' heartbeat stale ({age_ms}ms > {ttl_ms}ms TTL)",
+        )
+
+
+class AmbiguousDeviceTargetError(DeviceRoutingError):
+    def __init__(self, candidates: list[str], app_or_domain: str = "") -> None:
+        self.candidates = list(candidates)
+        self.app_or_domain = app_or_domain
+        ctx = f" for '{app_or_domain}'" if app_or_domain else ""
+        super().__init__(
+            "AMBIGUOUS_DEVICE_TARGET",
+            f"Ambiguous target device{ctx}; specify one of {self.candidates}",
+        )
+
+
+def _check_heartbeat(
+    device: dict[str, Any],
+    *,
+    now_ms: int,
+    heartbeat_ttl_ms: int,
+    enforce_heartbeat: bool,
+) -> dict[str, Any]:
+    if enforce_heartbeat and heartbeat_ttl_ms > 0:
+        hb_ms = int(device.get("heartbeat_at_ms", 0))
+        age_ms = max(0, now_ms - hb_ms)
+        if age_ms > heartbeat_ttl_ms:
+            raise DeviceOfflineError(str(device["nickname"]), age_ms, heartbeat_ttl_ms)
+    return device
+
+
+def _extract_commands(task: dict[str, Any] | None) -> list[str]:
+    if not isinstance(task, dict):
+        return []
+    cmds: list[str] = []
+    if isinstance(task.get("cmd"), str) and task["cmd"].strip():
+        cmds.append(task["cmd"].strip().lower())
+    steps = task.get("steps")
+    if isinstance(steps, list):
+        for s in steps:
+            if isinstance(s, dict) and isinstance(s.get("cmd"), str) and s["cmd"].strip():
+                cmds.append(s["cmd"].strip().lower())
+    return cmds
+
+
+def _extract_package_hint(task: dict[str, Any] | None, app_or_domain: str | None) -> str:
+    if app_or_domain and _ANDROID_REVERSE_DNS_RE.fullmatch(app_or_domain.strip()):
+        return app_or_domain.strip()
+    if not isinstance(task, dict):
+        return ""
+    if isinstance(task.get("package"), str) and task["package"].strip():
+        return task["package"].strip()
+    steps = task.get("steps")
+    if isinstance(steps, list):
+        for s in steps:
+            if isinstance(s, dict) and isinstance(s.get("package"), str) and s["package"].strip():
+                return s["package"].strip()
+    return ""
+
+
+def _normalize_app_key(task: dict[str, Any] | None, app_or_domain: str | None) -> str:
+    raw = (app_or_domain or "").strip()
+    if not raw and isinstance(task, dict):
+        for key in ("app", "domain", "package", "uri", "url"):
+            val = task.get(key)
+            if isinstance(val, str) and val.strip():
+                raw = val.strip()
+                break
+        if not raw and isinstance(task.get("steps"), list):
+            for s in task["steps"]:
+                if not isinstance(s, dict):
+                    continue
+                for key in ("package", "url", "uri"):
+                    val = s.get(key)
+                    if isinstance(val, str) and val.strip():
+                        raw = val.strip()
+                        break
+                if raw:
+                    break
+    if not raw:
+        return ""
+    if "://" in raw:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.hostname:
+            return parsed.hostname.lower()
+    return raw.lower()
+
+
+def _infer_required_slot(
+    task: dict[str, Any] | None,
+    app_or_domain: str | None,
+    capability: str | None,
+) -> str | None:
+    cap = (capability or "").strip().lower()
+    if cap in ("android-ui", "virtual-display", "shaft-mcp-mobile"):
+        return "mobile"
+    if cap in ("desktop-ui", "browser", "cli-scoped", "shaft-cli"):
+        return "desktop"
+
+    pkg_hint = _extract_package_hint(task, app_or_domain)
+    if pkg_hint and _ANDROID_REVERSE_DNS_RE.fullmatch(pkg_hint):
+        return "mobile"
+
+    cmds = _extract_commands(task)
+    needs_desktop = any(
+        c in cc.DESKTOP_ONLY_V3_COMMANDS
+        or c.startswith(("browser.", "desktop.", "cli."))
+        for c in cmds
+    )
+    needs_mobile = any(c in _MOBILE_EXCLUSIVE_COMMANDS for c in cmds) or bool(pkg_hint)
+
+    if needs_desktop and needs_mobile:
+        raise DeviceRoutingError(
+            "CONFLICTING_SLOT_CAPABILITIES",
+            "Task mixes mobile-exclusive VirtualDisplay/package actions with desktop-only commands",
+        )
+    if needs_desktop:
+        return "desktop"
+    if needs_mobile:
+        return "mobile"
+    return None
+
+
+def resolve_target_device(
+    registry: DeviceRegistry,
+    *,
+    target: str | None = None,
+    task: dict[str, Any] | None = None,
+    app_or_domain: str | None = None,
+    capability: str | None = None,
+    learned_preferences: dict[str, str] | None = None,
+    now_ms: int | None = None,
+    heartbeat_ttl_ms: int = DEFAULT_HEARTBEAT_TTL_MS,
+    enforce_heartbeat: bool = True,
+) -> dict[str, Any]:
+    """
+    Resolve a target device entry from `registry` using the 3-tier resolution order:
+      Tier 1: Explicit nickname / alias / slot match (+ heartbeat TTL check).
+      Tier 2: Capability, command, or Android reverse-DNS package inference.
+      Tier 3: Learned `preferred_device_by_app` lookup (or sole enrolled compatible device),
+              raising `AmbiguousDeviceTargetError([mobile.nickname, desktop.nickname])` when
+              both slots qualify and no preference is learned.
+    """
+    curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+    active = registry.list_active_devices()
+    if not active:
+        raise DeviceNotEnrolledError(target or app_or_domain or "no active devices in registry")
+
+    explicit_target = (
+        target
+        or (str(task.get("target_nickname") or task.get("target") or "") if isinstance(task, dict) else "")
+    ).strip()
+
+    # Tier 1: Explicit nickname / alias / slot match
+    if explicit_target:
+        matched = registry.get_active_device(explicit_target)
+        if matched is None:
+            raise DeviceNotEnrolledError(explicit_target)
+        req_slot = _infer_required_slot(task, app_or_domain, capability)
+        if req_slot is not None and matched["slot"] != req_slot:
+            raise cc.ChaosSecurityError(
+                "SLOT_CMD_FORBIDDEN",
+                f"Task requires '{req_slot}' capabilities, but explicit target '{matched['nickname']}' is '{matched['slot']}'",
+            )
+        return _check_heartbeat(
+            matched,
+            now_ms=curr_ms,
+            heartbeat_ttl_ms=heartbeat_ttl_ms,
+            enforce_heartbeat=enforce_heartbeat,
+        )
+
+    # Tier 2: Capability / command / reverse-DNS package inference
+    inferred_slot = _infer_required_slot(task, app_or_domain, capability)
+    if inferred_slot is not None:
+        slot_dev = registry.get_active_device(inferred_slot)
+        if slot_dev is None:
+            raise DeviceNotEnrolledError(f"slot:{inferred_slot}")
+        return _check_heartbeat(
+            slot_dev,
+            now_ms=curr_ms,
+            heartbeat_ttl_ms=heartbeat_ttl_ms,
+            enforce_heartbeat=enforce_heartbeat,
+        )
+
+    # Tier 3: Learned `preferred_device_by_app` lookup
+    app_key = _normalize_app_key(task, app_or_domain)
+    prefs = {str(k).strip().lower(): str(v).strip().lower() for k, v in (learned_preferences or {}).items()}
+    if app_key and app_key in prefs:
+        pref_dev = registry.get_active_device(prefs[app_key])
+        if pref_dev is not None:
+            return _check_heartbeat(
+                pref_dev,
+                now_ms=curr_ms,
+                heartbeat_ttl_ms=heartbeat_ttl_ms,
+                enforce_heartbeat=enforce_heartbeat,
+            )
+
+    # Sole active device qualifies unambiguously for generic UI/web tasks
+    if len(active) == 1:
+        return _check_heartbeat(
+            active[0],
+            now_ms=curr_ms,
+            heartbeat_ttl_ms=heartbeat_ttl_ms,
+            enforce_heartbeat=enforce_heartbeat,
+        )
+
+    # Both mobile and desktop are active and neither Tier 1, Tier 2, nor Tier 3 disambiguated
+    candidates = [str(d["nickname"]) for d in active]
+    raise AmbiguousDeviceTargetError(candidates, app_or_domain=app_key)
