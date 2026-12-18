@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""
+test_v3_1_ops_upgrader_doctor.py - ChaosControl v3.1.0 Ops Tests:
+  1. Sealed desktop upgrader (`upgrade-desktop.sh`) + `bundle-desktop` / `verify_desktop_bundle.py`
+  2. Legacy v1.0.0 relay/tunnel detection & `--migrate-legacy` preservation guarantees
+  3. Node self-check diagnostics (`./chaos-control doctor`) healthy pass & fault remediation
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import chaos_control as sealer_cli  # noqa: E402
+from security import chaos_crypto as cc  # noqa: E402
+
+
+def _load_mod(name: str, rel_path: str):
+    mod_path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+install_service = _load_mod("cc_ops_install_service", "desktop-agent/install_service.py")
+verify_bundle = _load_mod("cc_ops_verify_desktop_bundle", "scripts/ci/verify_desktop_bundle.py")
+
+
+class DesktopUpgraderAndBundleTests(unittest.TestCase):
+    def test_01_bundle_desktop_cli_and_verify_temp(self) -> None:
+        res = verify_bundle.run_verify_temp(REPO_ROOT)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["tamper_rejected"])
+        self.assertTrue(res["idempotent_install"])
+        self.assertTrue(res["preserved_secrets_and_terminal"])
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle_out = Path(td) / "dist-bundle"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = sealer_cli.main(["bundle-desktop", "--output-dir", str(bundle_out)])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertGreaterEqual(payload["verified_count"], 6)
+            self.assertTrue((bundle_out / "SHA256SUMS.txt").is_file())
+
+            buf_verify = io.StringIO()
+            with redirect_stdout(buf_verify):
+                rc2 = sealer_cli.main(
+                    ["bundle-desktop", "--output-dir", str(bundle_out), "--verify-only"]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertTrue(json.loads(buf_verify.getvalue())["ok"])
+
+    def test_02_upgrade_desktop_clean_idempotent_failures_and_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bundle_dir = tmp / "bundle"
+            verify_bundle.build_desktop_bundle(REPO_ROOT, bundle_dir)
+
+            upgrader = bundle_dir / "upgrade-desktop.sh"
+            fake_home = tmp / "home"
+            sec_a = fake_home / ".chaos-control" / "secrets"
+            sec_b = fake_home / ".config" / "chaos-control" / ".secrets"
+            term_svc = fake_home / ".config" / "systemd" / "user" / "chaos-terminal.service"
+            tmux_dir = fake_home / ".tmux"
+            sec_a.mkdir(parents=True, mode=0o700)
+            sec_b.mkdir(parents=True, mode=0o700)
+            term_svc.parent.mkdir(parents=True)
+            tmux_dir.mkdir(parents=True)
+
+            (sec_a / "owner_signing_key.pem").write_text("KEEP_A", encoding="utf-8")
+            (sec_b / "legacy_config_secret").write_text("KEEP_B", encoding="utf-8")
+            term_svc.write_text("[Unit]\nDescription=ChaosTerminal\n", encoding="utf-8")
+            (tmux_dir / "session.lock").write_text("KEEP_TMUX", encoding="utf-8")
+
+            dest_dir = tmp / "dest"
+            bin_dir = tmp / "bin"
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+
+            # Assert upgrade-desktop.sh contains zero systemctl/tmux/--delete commands in code lines
+            code_lines = "\n".join(
+                ln for ln in upgrader.read_text(encoding="utf-8").splitlines()
+                if not ln.lstrip().startswith("#")
+            )
+            self.assertNotIn("systemctl", code_lines)
+            self.assertNotIn("tmux", code_lines)
+            self.assertNotIn("--delete", code_lines)
+
+            # Clean install + idempotent repeat install
+            for _ in (1, 2):
+                p = subprocess.run(
+                    [
+                        "bash",
+                        str(upgrader),
+                        "--source-dir",
+                        str(bundle_dir),
+                        "--dest",
+                        str(dest_dir),
+                        "--bin-dir",
+                        str(bin_dir),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(p.returncode, 0, msg=p.stderr)
+
+            link = bin_dir / "chaos-control"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), (dest_dir / "chaos-control").resolve())
+            self.assertTrue(os.access(dest_dir / "chaos-control", os.X_OK))
+            self.assertTrue(os.access(dest_dir / "upgrade-desktop.sh", os.X_OK))
+
+            # Secrets, chaos-terminal.service, and tmux preserved unconditionally
+            self.assertEqual((sec_a / "owner_signing_key.pem").read_text(encoding="utf-8"), "KEEP_A")
+            self.assertEqual((sec_b / "legacy_config_secret").read_text(encoding="utf-8"), "KEEP_B")
+            self.assertEqual(term_svc.read_text(encoding="utf-8"), "[Unit]\nDescription=ChaosTerminal\n")
+            self.assertEqual((tmux_dir / "session.lock").read_text(encoding="utf-8"), "KEEP_TMUX")
+
+            # Missing SHA256SUMS.txt aborts non-zero
+            missing_dir = tmp / "missing_manifest"
+            shutil.copytree(bundle_dir, missing_dir)
+            (missing_dir / "SHA256SUMS.txt").unlink()
+            p_miss = subprocess.run(
+                ["bash", str(upgrader), "--source-dir", str(missing_dir), "--verify-only"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_miss.returncode, 0)
+
+            # 1-byte SHA256 mismatch aborts non-zero
+            bad_hash_dir = tmp / "bad_hash"
+            shutil.copytree(bundle_dir, bad_hash_dir)
+            target = bad_hash_dir / "scripts" / "chaos_control.py"
+            target.write_bytes(target.read_bytes() + b"\n")
+            p_bad = subprocess.run(
+                ["bash", str(upgrader), "--source-dir", str(bad_hash_dir), "--verify-only"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_bad.returncode, 0)
+
+            # Path traversal in SHA256SUMS.txt aborts non-zero
+            trav_dir = tmp / "traversal"
+            shutil.copytree(bundle_dir, trav_dir)
+            (trav_dir / "SHA256SUMS.txt").write_text(
+                f"{'0' * 64}  ../outside.txt\n",
+                encoding="utf-8",
+            )
+            p_trav = subprocess.run(
+                ["bash", str(upgrader), "--source-dir", str(trav_dir), "--verify-only"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_trav.returncode, 0)
+
+            # Absolute path in SHA256SUMS.txt aborts non-zero
+            abs_dir = tmp / "abs_path"
+            shutil.copytree(bundle_dir, abs_dir)
+            (abs_dir / "SHA256SUMS.txt").write_text(
+                f"{'0' * 64}  /etc/passwd\n",
+                encoding="utf-8",
+            )
+            p_abs = subprocess.run(
+                ["bash", str(upgrader), "--source-dir", str(abs_dir), "--verify-only"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_abs.returncode, 0)
+
+
+class LegacyV1MigrationTests(unittest.TestCase):
+    def test_03_enroll_desktop_preflight_detection_and_migrate_legacy_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_home = tmp / "home"
+            unit_dir = fake_home / ".config" / "systemd" / "user"
+            unit_dir.mkdir(parents=True)
+            relay_unit = unit_dir / "chaos-control-relay.service"
+            tunnel_unit = unit_dir / "chaos-control-tunnel.service"
+            terminal_unit = unit_dir / "chaos-terminal.service"
+            legacy_relay_dir = fake_home / ".local" / "share" / "chaos-control-relay"
+            sec_a = fake_home / ".chaos-control" / "secrets"
+            sec_b = fake_home / ".config" / "chaos-control" / ".secrets"
+
+            relay_unit.write_text("[Unit]\nDescription=LegacyRelay\n", encoding="utf-8")
+            tunnel_unit.write_text("[Unit]\nDescription=LegacyTunnel\n", encoding="utf-8")
+            terminal_unit.write_text("[Unit]\nDescription=ChaosTerminal\n", encoding="utf-8")
+            legacy_relay_dir.mkdir(parents=True)
+            (legacy_relay_dir / "legacy.db").write_text("old", encoding="utf-8")
+            sec_a.mkdir(parents=True, mode=0o700)
+            sec_b.mkdir(parents=True, mode=0o700)
+            (sec_b / "keep.token").write_text("KEEP_ME", encoding="utf-8")
+
+            detected = install_service.detect_legacy_v1_artifacts(home_dir=fake_home)
+            self.assertTrue(detected["detected"])
+            self.assertEqual(
+                sorted(detected["unit_names"]),
+                ["chaos-control-relay.service", "chaos-control-tunnel.service"],
+            )
+            self.assertEqual(detected["relay_dir"], str(legacy_relay_dir))
+
+            # Direct migration unit test with mock systemctl_runner
+            recorded_cmds: list[list[str]] = []
+
+            def _fake_systemctl(cmd: list[str]):
+                recorded_cmds.append(cmd)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            mig = install_service.migrate_legacy_v1_artifacts(
+                home_dir=fake_home,
+                systemctl_runner=_fake_systemctl,
+            )
+            self.assertTrue(mig["ok"])
+            self.assertTrue(mig["daemon_reloaded"])
+            self.assertFalse(relay_unit.exists())
+            self.assertFalse(tunnel_unit.exists())
+            self.assertFalse(legacy_relay_dir.exists())
+            self.assertTrue(terminal_unit.exists())
+            self.assertEqual((sec_b / "keep.token").read_text(encoding="utf-8"), "KEEP_ME")
+            flat_cmds = [" ".join(c) for c in recorded_cmds]
+            self.assertFalse(any("chaos-terminal" in c for c in flat_cmds))
+            self.assertTrue(any("chaos-control-relay.service" in c for c in flat_cmds))
+            self.assertTrue(any("chaos-control-tunnel.service" in c for c in flat_cmds))
+            self.assertIn("systemctl --user daemon-reload", flat_cmds)
+
+            # Re-create legacy artifacts and test `enroll-desktop --install-service --migrate-legacy`
+            relay_unit.write_text("[Unit]\nDescription=LegacyRelay\n", encoding="utf-8")
+            legacy_relay_dir.mkdir(parents=True)
+            manifest_out = unit_dir / "chaos-control-desktop.service"
+            ws_root = tmp / "ws"
+            ws_root.mkdir()
+
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                # First without --migrate-legacy: pre-flight detects legacy artifacts
+                buf_pre = io.StringIO()
+                with redirect_stdout(buf_pre):
+                    rc_pre = sealer_cli.main([
+                        "enroll-desktop",
+                        "--nickname",
+                        "rog",
+                        "--platform",
+                        "linux",
+                        "--secrets-dir",
+                        str(sec_a),
+                        "--workspace-root",
+                        str(ws_root),
+                        "--install-service",
+                    ])
+                self.assertEqual(rc_pre, 0)
+                pre_doc = json.loads(buf_pre.getvalue())
+                self.assertTrue(pre_doc["legacy_v1_detected"]["detected"])
+                self.assertTrue(manifest_out.is_file())
+                self.assertIn("NoNewPrivileges=true", manifest_out.read_text(encoding="utf-8"))
+                self.assertTrue((sec_a / "desktop_rog_pub.spki.b64").is_file())
+                self.assertTrue(relay_unit.exists())
+
+                # Now with --reconnect --migrate-legacy: legacy units/dir removed, terminal/secrets preserved
+                buf_mig = io.StringIO()
+                with redirect_stdout(buf_mig):
+                    rc_mig = sealer_cli.main([
+                        "enroll-desktop",
+                        "--nickname",
+                        "rog",
+                        "--platform",
+                        "linux",
+                        "--reconnect",
+                        "--migrate-legacy",
+                        "--secrets-dir",
+                        str(sec_a),
+                        "--workspace-root",
+                        str(ws_root),
+                        "--install-service",
+                    ])
+                self.assertEqual(rc_mig, 0)
+                mig_doc = json.loads(buf_mig.getvalue())
+                self.assertTrue(mig_doc["legacy_v1_migration"]["ok"])
+                self.assertFalse(relay_unit.exists())
+                self.assertFalse(legacy_relay_dir.exists())
+                self.assertTrue(terminal_unit.exists())
+                self.assertEqual((sec_b / "keep.token").read_text(encoding="utf-8"), "KEEP_ME")
+
+
+class DoctorDiagnosticsTests(unittest.TestCase):
+    def _build_healthy_node(self, tmp: Path) -> dict[str, Path]:
+        fake_home = tmp / "home"
+        sec_dir = fake_home / ".chaos-control" / "secrets"
+        bus_root = fake_home / ".chaos-control" / "bus"
+        inst_dir = fake_home / ".local" / "share" / "chaos-control"
+        bin_dir = fake_home / ".local" / "bin"
+        svc_manifest = fake_home / ".config" / "systemd" / "user" / "chaos-control-desktop.service"
+        ws_root = tmp / "ws"
+
+        sec_dir.mkdir(parents=True, mode=0o700)
+        (bus_root / "queue" / "rog").mkdir(parents=True, mode=0o700)
+        (bus_root / "results" / "rog").mkdir(parents=True, mode=0o700)
+        os.chmod(bus_root, 0o700)
+        os.chmod(bus_root / "queue", 0o700)
+        os.chmod(bus_root / "results", 0o700)
+        os.chmod(bus_root / "queue" / "rog", 0o700)
+        os.chmod(bus_root / "results" / "rog", 0o700)
+
+        inst_dir.mkdir(parents=True)
+        bin_dir.mkdir(parents=True)
+        svc_manifest.parent.mkdir(parents=True)
+        ws_root.mkdir(parents=True)
+
+        # Install executable wrapper symlink
+        shutil.copy2(REPO_ROOT / "chaos-control", inst_dir / "chaos-control")
+        os.chmod(inst_dir / "chaos-control", 0o755)
+        (bin_dir / "chaos-control").symlink_to(inst_dir / "chaos-control")
+
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            with redirect_stdout(io.StringIO()):
+                rc = sealer_cli.main([
+                    "enroll-desktop",
+                    "--nickname",
+                    "rog",
+                    "--platform",
+                    "linux",
+                    "--secrets-dir",
+                    str(sec_dir),
+                    "--workspace-root",
+                    str(ws_root),
+                    "--install-service",
+                ])
+            self.assertEqual(rc, 0)
+
+        # Write valid relay_spki_pins.json (0600) + relay_hmac_secret.hex (0600)
+        pins_path = sec_dir / "relay_spki_pins.json"
+        pins_path.write_text(
+            json.dumps({
+                "relay_spki_pin_sha256": "a" * 64,
+                "relay_next_spki_pin_sha256": "b" * 64,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(pins_path, 0o600)
+
+        hmac_path = sec_dir / "relay_hmac_secret.hex"
+        hmac_path.write_text("f" * 64 + "\n", encoding="utf-8")
+        os.chmod(hmac_path, 0o600)
+
+        return {
+            "home": fake_home,
+            "secrets_dir": sec_dir,
+            "bus_root": bus_root,
+            "install_dir": inst_dir,
+            "bin_dir": bin_dir,
+            "service_manifest": svc_manifest,
+        }
+
+    def test_04_doctor_healthy_pass_and_zero_secret_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._build_healthy_node(Path(td))
+            active_runner = lambda cmd: SimpleNamespace(returncode=0, stdout="active\n")
+
+            report = sealer_cli.run_doctor_checks(
+                secrets_dir=paths["secrets_dir"],
+                bus_root=paths["bus_root"],
+                install_dir=paths["install_dir"],
+                bin_dir=paths["bin_dir"],
+                service_manifest=paths["service_manifest"],
+                home_dir=paths["home"],
+                systemctl_runner=active_runner,
+                path_env=f"{paths['bin_dir']}{os.pathsep}/usr/bin",
+            )
+            self.assertTrue(report["ok"], msg=report)
+            self.assertEqual(report["status"], "pass")
+            self.assertEqual(len(report["checks"]), 5)
+            self.assertTrue(all(c["status"] == "pass" for c in report["checks"]))
+
+            # Also test CLI `--skip-systemd --json` exits 0 and leaks zero secret bytes
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(paths["home"]), "PATH": f"{paths['bin_dir']}{os.pathsep}/usr/bin"},
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = sealer_cli.main([
+                        "doctor",
+                        "--secrets-dir",
+                        str(paths["secrets_dir"]),
+                        "--bus-root",
+                        str(paths["bus_root"]),
+                        "--install-dir",
+                        str(paths["install_dir"]),
+                        "--bin-dir",
+                        str(paths["bin_dir"]),
+                        "--skip-systemd",
+                        "--json",
+                    ])
+            self.assertEqual(rc, 0)
+            raw_out = buf.getvalue()
+            owner_priv = (paths["secrets_dir"] / "owner_signing_key.pem").read_text(encoding="utf-8").strip()
+            e2ee_hex = (paths["secrets_dir"] / "owner_e2ee_master.key").read_text(encoding="utf-8").strip()
+            hmac_hex = (paths["secrets_dir"] / "relay_hmac_secret.hex").read_text(encoding="utf-8").strip()
+            desk_priv = (paths["secrets_dir"] / "desktop_rog_key.pem").read_text(encoding="utf-8").strip()
+            self.assertNotIn("PRIVATE KEY", raw_out)
+            self.assertNotIn(owner_priv, raw_out)
+            self.assertNotIn(e2ee_hex, raw_out)
+            self.assertNotIn(hmac_hex, raw_out)
+            self.assertNotIn(desk_priv, raw_out)
+
+    def test_05_doctor_detects_faults_and_emits_fix_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._build_healthy_node(Path(td))
+            active_runner = lambda cmd: SimpleNamespace(returncode=0, stdout="active\n")
+            inactive_runner = lambda cmd: SimpleNamespace(returncode=3, stdout="inactive\n")
+            common_kw = dict(
+                secrets_dir=paths["secrets_dir"],
+                bus_root=paths["bus_root"],
+                install_dir=paths["install_dir"],
+                bin_dir=paths["bin_dir"],
+                service_manifest=paths["service_manifest"],
+                home_dir=paths["home"],
+                path_env=f"{paths['bin_dir']}{os.pathsep}/usr/bin",
+            )
+
+            # 1. Loose secret file permissions -> FAIL
+            os.chmod(paths["secrets_dir"] / "owner_signing_key.pem", 0o644)
+            rep_perm = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=active_runner)
+            self.assertFalse(rep_perm["ok"])
+            perm_chk = next(c for c in rep_perm["checks"] if c["name"] == "secrets_permissions")
+            self.assertEqual(perm_chk["status"], "fail")
+            self.assertIn("chmod 0600", perm_chk["fix"])
+            os.chmod(paths["secrets_dir"] / "owner_signing_key.pem", 0o600)
+
+            # 2. Tampered registry.json -> FAIL
+            reg_path = paths["secrets_dir"] / "registry.json"
+            orig_reg = reg_path.read_text(encoding="utf-8")
+            tampered_reg = json.loads(orig_reg)
+            tampered_reg["slots"]["desktop"]["spki_sha256"] = "0" * 64
+            reg_path.write_text(json.dumps(tampered_reg), encoding="utf-8")
+            os.chmod(reg_path, 0o600)
+            rep_reg = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=active_runner)
+            self.assertFalse(rep_reg["ok"])
+            vault_chk = next(c for c in rep_reg["checks"] if c["name"] == "spki_and_vault")
+            self.assertEqual(vault_chk["status"], "fail")
+            reg_path.write_text(orig_reg, encoding="utf-8")
+            os.chmod(reg_path, 0o600)
+
+            # 3. Missing queue/<nick> directory -> FAIL
+            shutil.rmtree(paths["bus_root"] / "queue" / "rog")
+            rep_bus = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=active_runner)
+            self.assertFalse(rep_bus["ok"])
+            bus_chk = next(c for c in rep_bus["checks"] if c["name"] == "queue_bus")
+            self.assertEqual(bus_chk["status"], "fail")
+            (paths["bus_root"] / "queue" / "rog").mkdir(parents=True, mode=0o700)
+            os.chmod(paths["bus_root"] / "queue" / "rog", 0o700)
+
+            # 4. Inactive systemd unit -> FAIL
+            rep_sys = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=inactive_runner)
+            self.assertFalse(rep_sys["ok"])
+            sys_chk = next(c for c in rep_sys["checks"] if c["name"] == "systemd_service")
+            self.assertEqual(sys_chk["status"], "fail")
+
+            # 5. Legacy v1.0.0 unit present while desktop unit active -> WARN (ok=True)
+            legacy_unit = paths["home"] / ".config" / "systemd" / "user" / "chaos-control-relay.service"
+            legacy_unit.write_text("[Unit]\nDescription=Legacy\n", encoding="utf-8")
+            rep_warn = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=active_runner)
+            self.assertTrue(rep_warn["ok"])
+            self.assertEqual(rep_warn["status"], "warn")
+            sys_warn_chk = next(c for c in rep_warn["checks"] if c["name"] == "systemd_service")
+            self.assertEqual(sys_warn_chk["status"], "warn")
+            self.assertIn("--migrate-legacy", sys_warn_chk["fix"])
+            legacy_unit.unlink()
+
+            # 6. Missing PATH wrapper -> FAIL (and CLI exit code 1)
+            (paths["bin_dir"] / "chaos-control").unlink()
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin"}):
+                rep_path = sealer_cli.run_doctor_checks(
+                    secrets_dir=paths["secrets_dir"],
+                    bus_root=paths["bus_root"],
+                    install_dir=paths["install_dir"],
+                    bin_dir=paths["bin_dir"],
+                    service_manifest=paths["service_manifest"],
+                    home_dir=paths["home"],
+                    systemctl_runner=active_runner,
+                    path_env="/usr/bin",
+                )
+            self.assertFalse(rep_path["ok"])
+            path_chk = next(c for c in rep_path["checks"] if c["name"] == "path_wrapper")
+            self.assertEqual(path_chk["status"], "fail")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -38,6 +38,11 @@ jobs:
         run: |
           find . -name '*.py' -not -path './.git/*' -print0 | xargs -0 python3 -m py_compile
 
+      - name: Verify desktop upgrader syntax and release bundle manifest
+        run: |
+          bash -n upgrade-desktop.sh
+          python3 scripts/ci/verify_desktop_bundle.py --verify-temp
+
       - name: Run Relay v1.3.0 unit and integration tests
         run: |
           python3 -m unittest discover -s relay-server/tests -v
