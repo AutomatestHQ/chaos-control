@@ -44,6 +44,7 @@ public final class ChaosRelayService extends Service {
 
     private volatile Thread netThread;
     private volatile Rfc6455TlsWebSocket activeSocket;
+    private volatile boolean explicitReconnectPending;
     private PowerManager.WakeLock wakeLock;
 
     @Override
@@ -75,6 +76,9 @@ public final class ChaosRelayService extends Service {
         }
 
         promoteToForeground("Connecting outbound WSS to Gemini Relay...");
+        if (intent != null && ACTION_START.equals(action)) {
+            explicitReconnectPending = true;
+        }
         if (running.compareAndSet(false, true)) {
             acquireWakeLock();
             ShizukuBridgeManager.get(this).ensureBoundAsync();
@@ -107,11 +111,14 @@ public final class ChaosRelayService extends Service {
                     String nick = cfg.deviceNickname();
                     String encNick = URLEncoder.encode(nick, StandardCharsets.UTF_8.name());
                     String sep = url.contains("?") ? "&" : "?";
-                    URI uri = URI.create(
-                            url + sep + "role=phone&slot=mobile&nickname=" + encNick + "&platform=android");
+                    boolean sendReconnect = (attempt == 0) && explicitReconnectPending;
+                    String wsUrl = url + sep + "role=phone&slot=mobile&nickname=" + encNick
+                            + "&platform=android" + (sendReconnect ? "&reconnect=1" : "");
+                    URI uri = URI.create(wsUrl);
                     Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
                     activeSocket = ws;
                     ws.connect(12_000);
+                    explicitReconnectPending = false;
                     attempt = 0;
 
                     pinger = heartbeatExec.scheduleAtFixedRate(() -> {
