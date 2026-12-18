@@ -900,6 +900,11 @@ class DesktopNodeSelfLearningAndCliV3Tests(unittest.TestCase):
                 bus_root=bus_root,
                 workspace_roots=[ws_root],
             )
+            daemon.executor.ui_adapter._runner = lambda _argv, env_extra=None: {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "windows": [{"app": "Code", "title": "Main"}]}),
+                "stderr": "",
+            }
             results = daemon.process_queue_once()
             self.assertEqual(len(results), 1)
             self.assertTrue(results[0]["ok"])

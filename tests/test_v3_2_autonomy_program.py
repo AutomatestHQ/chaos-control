@@ -120,11 +120,28 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
                 ("windows", "uiautomation-dotnet-user-token"),
                 ("macos", "axuielement-osascript"),
             ):
+                seen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+                def _fake_runner(argv: list[str], *, env_extra: dict[str, str] | None = None) -> dict[str, Any]:
+                    seen_calls.append((list(argv), dict(env_extra or {})))
+                    req = json.loads((env_extra or {}).get("CHAOS_UI_REQ", "{}"))
+                    return {
+                        "returncode": 0,
+                        "stdout": json.dumps({
+                            "ok": True,
+                            "focus_stolen": False,
+                            "click_through": True,
+                            "op": req.get("op"),
+                        }),
+                        "stderr": "",
+                    }
+
                 exe = bridge_mod.DesktopBatchExecutor(
                     nickname="rog",
                     device_spki_sha256="a" * 64,
                     allowed_workspace_roots=[td],
                     platform_name=plat,
+                    ui_runner=_fake_runner,
                 )
                 res = exe.execute_step({
                     "cmd": "desktop.act_background",
@@ -136,6 +153,8 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
                 self.assertEqual(res["execution_surface"], "background")
                 self.assertFalse(res["focus_stolen"])
                 self.assertEqual(res["driver"], expected_driver)
+                self.assertEqual(len(seen_calls), 1)
+                self.assertEqual(json.loads(seen_calls[-1][1]["CHAOS_UI_REQ"])["selector"], "#submit-btn")
 
                 g_res = exe.execute_step({
                     "cmd": "desktop.guide_annotate",
@@ -151,6 +170,22 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
                 self.assertTrue(c_res["ok"])
                 self.assertTrue(c_res["cleared"])
 
+                # Without an available backend runner/binary, never silently return ok: True
+                unavail_exe = bridge_mod.DesktopBatchExecutor(
+                    nickname="rog",
+                    device_spki_sha256="a" * 64,
+                    allowed_workspace_roots=[td],
+                    platform_name=plat,
+                    which_fn=lambda _b: None,
+                )
+                miss_res = unavail_exe.execute_step({
+                    "cmd": "desktop.act_background",
+                    "action": "invoke",
+                    "selector": "#submit-btn",
+                })
+                self.assertFalse(miss_res["ok"])
+                self.assertEqual(miss_res["error_code"], "UNSUPPORTED_BACKEND")
+
     def test_04_wayland_portal_restore_token_0600_and_secret_free_readiness(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             store = bridge_mod.WaylandPortalTokenStore(td)
@@ -165,12 +200,17 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
             self.assertTrue(probe["restore_token_present"])
             self.assertNotIn(secret_tok, json.dumps(probe))
 
-            adapter = bridge_mod.select_os_ui_adapter("linux")
+            adapter = bridge_mod.select_os_ui_adapter("linux", which_fn=lambda b: f"/usr/bin/{b}")
             readiness = adapter.readiness_probe(store)
-            self.assertTrue(readiness["background_ready"])
-            self.assertTrue(readiness["guide_ready"])
+            self.assertIsInstance(readiness["background_ready"], bool)
+            self.assertIsInstance(readiness["guide_ready"], bool)
             self.assertFalse(readiness["requires_elevation"])
             self.assertNotIn(secret_tok, json.dumps(readiness))
+            missing_adapter = bridge_mod.select_os_ui_adapter("linux", which_fn=lambda _b: None)
+            missing_readiness = missing_adapter.readiness_probe(store)
+            self.assertFalse(missing_readiness["background_ready"])
+            self.assertFalse(missing_readiness["guide_ready"])
+            self.assertIn("gdbus", missing_readiness["missing_deps"])
 
     def test_05_cli_devices_json_exposes_secret_free_readiness_v3_2(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -192,7 +232,8 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
             self.assertEqual(payload["version"], "3.2")
             self.assertEqual(payload["active_count"], 1)
             self.assertIn("readiness", payload["devices"][0])
-            self.assertTrue(payload["devices"][0]["readiness"]["background_ready"])
+            self.assertIsInstance(payload["devices"][0]["readiness"]["background_ready"], bool)
+            self.assertFalse(payload["devices"][0]["readiness"]["requires_elevation"])
 
 
 class Wave4ProtocolV32AndPureJdk17Tests(unittest.TestCase):
@@ -579,6 +620,11 @@ public final class V32ParityHarness {
                 device_spki_sha256=dev_spki,
                 allowed_workspace_roots=[td],
                 platform_name="linux",
+                ui_runner=lambda _argv, env_extra=None: {
+                    "returncode": 0,
+                    "stdout": json.dumps({"ok": True, "focus_stolen": False, "nodes": []}),
+                    "stderr": "",
+                },
             )
             # Verify desktop waves[] executes via CampaignRunner (max_waves, scroll_steps, epoch_guard)
             w_res = exe.execute_verified_envelope_v3(

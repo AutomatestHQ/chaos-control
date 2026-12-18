@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from core.safe_fs import atomic_write_regular_file, read_regular_file
+
 _SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset({
     "password",
     "passwd",
@@ -76,15 +78,11 @@ _CARD_DIGITS_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
 
+_MAX_LEARNING_BYTES = 1024 * 1024
+
+
 def _write_0600(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    raw = text.encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+    atomic_write_regular_file(path, text.encode("utf-8"), mode=0o600)
 
 
 def _scrub_string(val: str) -> str:
@@ -173,9 +171,14 @@ class LearningEngine:
         return self.playbooks_dir / nick_slug / f"{app_slug}.json"
 
     def _load_prefs(self) -> dict[str, Any]:
-        if self.prefs_path.is_file():
-            os.chmod(self.prefs_path, 0o600)
-            return json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        if os.path.lexists(self.prefs_path):
+            raw = read_regular_file(self.prefs_path, limit=_MAX_LEARNING_BYTES)
+            if raw is not None:
+                if os.name == "posix":
+                    os.chmod(self.prefs_path, 0o600)
+                doc = json.loads(raw.decode("utf-8"))
+                if isinstance(doc, dict):
+                    return doc
         return {
             "schema": "chaos-routing-preferences/v3",
             "preferred_device_by_app": {},
@@ -215,9 +218,29 @@ class LearningEngine:
 
         scrubbed_attempts: list[dict[str, Any]] = scrub_sensitive_telemetry(attempts or [])
         pb_path = self._playbook_path(clean_nick, app_key)
-        if pb_path.is_file():
-            os.chmod(pb_path, 0o600)
-            playbook = json.loads(pb_path.read_text(encoding="utf-8"))
+        if os.path.lexists(pb_path):
+            raw = read_regular_file(pb_path, limit=_MAX_LEARNING_BYTES)
+            if raw is not None:
+                if os.name == "posix":
+                    os.chmod(pb_path, 0o600)
+                loaded = json.loads(raw.decode("utf-8"))
+                playbook = loaded if isinstance(loaded, dict) else {
+                    "schema": "chaos-device-playbook/v3",
+                    "nickname": clean_nick,
+                    "slot": clean_slot,
+                    "app_or_domain": app_key,
+                    "updated_at_ms": ts_ms,
+                    "goals": {},
+                }
+            else:
+                playbook = {
+                    "schema": "chaos-device-playbook/v3",
+                    "nickname": clean_nick,
+                    "slot": clean_slot,
+                    "app_or_domain": app_key,
+                    "updated_at_ms": ts_ms,
+                    "goals": {},
+                }
         else:
             playbook = {
                 "schema": "chaos-device-playbook/v3",
@@ -324,9 +347,12 @@ class LearningEngine:
         goal_key: str | None = None,
     ) -> dict[str, Any] | None:
         pb_path = self._playbook_path(nickname, app_or_domain)
-        if not pb_path.is_file():
+        raw = read_regular_file(pb_path, limit=_MAX_LEARNING_BYTES)
+        if raw is None:
             return None
-        doc = json.loads(pb_path.read_text(encoding="utf-8"))
+        doc = json.loads(raw.decode("utf-8"))
+        if not isinstance(doc, dict):
+            return None
         if goal_key is not None:
             return doc.get("goals", {}).get(goal_key)
         return doc
@@ -350,7 +376,12 @@ class LearningEngine:
             lines.append("- None recorded yet.")
         else:
             for pbf in pb_files:
-                doc = json.loads(pbf.read_text(encoding="utf-8"))
+                raw = read_regular_file(pbf, limit=_MAX_LEARNING_BYTES)
+                if raw is None:
+                    continue
+                doc = json.loads(raw.decode("utf-8"))
+                if not isinstance(doc, dict):
+                    continue
                 nick = doc.get("nickname", "unknown")
                 app_name = doc.get("app_or_domain", pbf.stem)
                 goals = doc.get("goals", {})
