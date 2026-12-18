@@ -357,8 +357,15 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     String code = msg.startsWith("EXCLUDE_PACKAGES_INVALID") ? "EXCLUDE_PACKAGES_INVALID" : "INVALID_SELECTOR";
                     return errWithCode(cmd, code, msg);
                 }
+                if (!"down".equals(direction) && !"up".equals(direction)
+                        && !"left".equals(direction) && !"right".equals(direction)) {
+                    return err("Invalid scroll direction: " + direction);
+                }
                 if (!hasSelector(selText, selTarget, selDesc, selResId, selRef)) {
-                    return err("Missing target selector for ui.scroll_until_visible.");
+                    return errWithCode(cmd, "INVALID_SELECTOR", "Missing target selector for ui.scroll_until_visible.");
+                }
+                if (cancelGen.get() != startCancelGen) {
+                    return scrollCancelledResult(cmd, req.optInt("display_id", -1), 0);
                 }
                 int displayId = resolveTargetDisplayId(req);
                 int maxScrolls = Math.max(1, Math.min(12, req.optInt("max_scrolls", 6)));
@@ -376,6 +383,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 List<Map<String, Object>> nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
                 Map<String, Object> matched = findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef);
+                if (cancelGen.get() != startCancelGen) {
+                    return scrollCancelledResult(cmd, displayId, 0);
+                }
                 if (matched != null) {
                     return new JSONObject()
                             .put("ok", true)
@@ -395,6 +405,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     }
                     nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
                     matched = findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef);
+                    if (cancelGen.get() != startCancelGen) {
+                        return scrollCancelledResult(cmd, displayId, k);
+                    }
                     if (matched != null) {
                         return new JSONObject()
                                 .put("ok", true)
@@ -431,7 +444,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return errWithCode(cmd, code, msg);
                 }
                 if (!hasSelector(selText, selTarget, selDesc, selResId, selRef)) {
-                    return err("Missing target selector for ui.if_present_tap.");
+                    return errWithCode(cmd, "INVALID_SELECTOR", "Missing target selector for ui.if_present_tap.");
                 }
                 int displayId = resolveTargetDisplayId(req);
                 int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
@@ -470,7 +483,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int displayId = resolveTargetDisplayId(req);
                 pulseIfManaged(displayId);
                 long tA11y0 = System.nanoTime();
-                JSONObject rawTree = buildCompactTree(displayId, Math.max(10, Math.min(250, req.optInt("max_nodes", 80))));
+                String[] fgOut = {""};
+                JSONObject rawTree = buildCompactTree(displayId, Math.max(10, Math.min(250, req.optInt("max_nodes", 80))), fgOut);
                 long a11yMs = (System.nanoTime() - tA11y0) / 1_000_000L;
 
                 long tMask0 = System.nanoTime();
@@ -511,10 +525,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             .put("exclude_packages", new JSONArray(excludedPkgs)));
                 }
                 long maskMs = (System.nanoTime() - tMask0) / 1_000_000L;
-                String fgPkg = queryForegroundPackageOnDisplay(displayId);
-                String reportedFg = (!excludedPkgs.isEmpty() && excludedPkgs.contains(safeTrim(fgPkg)))
-                        ? "[MASKED_PACKAGE]"
-                        : fgPkg;
+                String fgPkg = fgOut[0] == null ? "" : fgOut[0];
+                String reportedFg = excludedPkgs.isEmpty()
+                        ? fgPkg
+                        : (safeTrim(fgPkg).isEmpty()
+                                ? "[UNKNOWN_PACKAGE]"
+                                : (excludedPkgs.contains(safeTrim(fgPkg)) ? "[MASKED_PACKAGE]" : fgPkg));
                 JSONObject devState = new JSONObject()
                         .put("display_id", displayId)
                         .put("foreground_package", reportedFg)
@@ -700,7 +716,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         List<Map<String, Object>> masked = ShaftMcpMobileAdapter.maskExcludedPackages(nodes, excludedPkgs);
         for (int i = 0; i < masked.size(); i++) {
             Map<String, Object> m = masked.get(i);
-            if (Boolean.TRUE.equals(m.get("masked"))) continue;
+            if (m == null || Boolean.TRUE.equals(m.get("masked"))) continue;
             if (nodeStr(m, "package").isEmpty()) {
                 Map<String, Object> redacted = new LinkedHashMap<>();
                 redacted.put("ref", m.getOrDefault("ref", ""));
@@ -877,7 +893,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     }
 
     private static int[] computeAxisSpan(int dim) {
-        if (dim <= 2) {
+        if (dim <= 3) {
             throw new IllegalArgumentException("Display dimension too small for scroll swipe: " + dim);
         }
         int maxCoord = Math.max(1, dim - 2);
@@ -919,7 +935,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private static String nodeStr(Map<String, Object> node, String key) {
         Object v = node.get(key);
-        return v == null ? "" : String.valueOf(v).trim();
+        return v instanceof String ? ((String) v).trim() : "";
     }
 
     private static String firstNonEmpty(String... vals) {
@@ -1005,29 +1021,38 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
+    private static String findForegroundPackage(List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return "";
+        }
+        for (AccessibilityWindowInfo w : windows) {
+            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root != null && root.getPackageName() != null) {
+                    return root.getPackageName().toString();
+                }
+            }
+        }
+        return "";
+    }
+
     private String queryForegroundPackageOnDisplay(int displayId) {
         try {
-            return withDisplayWindows(displayId, windows -> {
-                if (windows == null) {
-                    return "";
-                }
-                for (AccessibilityWindowInfo w : windows) {
-                    if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                        AccessibilityNodeInfo root = w.getRoot();
-                        if (root != null && root.getPackageName() != null) {
-                            return root.getPackageName().toString();
-                        }
-                    }
-                }
-                return "";
-            });
+            return withDisplayWindows(displayId, ChaosBgUserService::findForegroundPackage);
         } catch (Throwable ignored) {
             return "";
         }
     }
 
     private JSONObject buildCompactTree(int displayId, int maxNodes) throws Exception {
+        return buildCompactTree(displayId, maxNodes, null);
+    }
+
+    private JSONObject buildCompactTree(int displayId, int maxNodes, String[] fgPkgOut) throws Exception {
         return withDisplayWindows(displayId, windows -> {
+            if (fgPkgOut != null && fgPkgOut.length > 0) {
+                fgPkgOut[0] = findForegroundPackage(windows);
+            }
             JSONArray items = new JSONArray();
             int[] totalVisited = {0};
             int[] labeledCount = {0};

@@ -1917,7 +1917,11 @@ public final class ChaosEnvelopeVerifier {
                 }
                 String tok = src.substring(start, pos);
                 if (isFloat) { return Double.valueOf(tok); }
-                return Long.valueOf(tok);
+                try {
+                    return Long.valueOf(tok);
+                } catch (NumberFormatException ignored) {
+                    return new BigInteger(tok);
+                }
             }
         }
     }

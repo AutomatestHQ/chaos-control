@@ -2034,6 +2034,7 @@ public final class R2RegressionHarness {{
         bg_src = (java_dir / "ChaosBgUserService.java").read_text(encoding="utf-8")
         shizuku_src = (java_dir / "ShizukuBridgeManager.java").read_text(encoding="utf-8")
         relay_src = (java_dir / "ChaosRelayService.java").read_text(encoding="utf-8")
+        guide_src = (java_dir / "ChaosGuideOverlayManager.java").read_text(encoding="utf-8")
 
         self.assertIn('case "ui.scroll_until_visible"', bg_src)
         self.assertIn('case "ui.if_present_tap"', bg_src)
@@ -2054,14 +2055,18 @@ public final class R2RegressionHarness {{
         m_observe = re.search(r'case "ui\.observe_state":.*?(?=\n            case "|\n            default:)', bg_src, re.S)
         self.assertIsNotNone(m_observe)
         for token in (
+            "buildCompactTree(displayId,",
+            "fgOut",
             "redactSensitiveNodes",
             "computeChangedNodes",
             "maskExcludedOrUnknownPackages",
             "excludedPkgs.contains(safeTrim(fgPkg))",
             '"[MASKED_PACKAGE]"',
+            '"[UNKNOWN_PACKAGE]"',
             '.put("foreground_package", reportedFg)',
         ):
             self.assertIn(token, m_observe.group(0))
+        self.assertNotIn("queryForegroundPackageOnDisplay", m_observe.group(0))
 
         m_mask_fn = re.search(r"private static List<Map<String, Object>> maskExcludedOrUnknownPackages\(.*?\n    \}", bg_src, re.S)
         self.assertIsNotNone(m_mask_fn)
@@ -2069,13 +2074,25 @@ public final class R2RegressionHarness {{
 
         m_scroll = re.search(r'case "ui\.scroll_until_visible":.*?(?=\n            case "|\n            default:)', bg_src, re.S)
         self.assertIsNotNone(m_scroll)
+        scroll_src = m_scroll.group(0)
         for token in (
             "startCancelGen = cancelGen.get()",
             "cancelGen.get() != startCancelGen",
             "sleepUntilCancelled(startCancelGen, settleMs)",
             "scrollCancelledResult(",
+            '"INVALID_SELECTOR"',
         ):
-            self.assertIn(token, m_scroll.group(0))
+            self.assertIn(token, scroll_src)
+        resolve_pos = scroll_src.find("resolveTargetDisplayId(req)")
+        self.assertGreater(resolve_pos, -1)
+        self.assertLess(scroll_src.find("Invalid scroll direction"), resolve_pos)
+        self.assertLess(scroll_src.find("cancelGen.get() != startCancelGen"), resolve_pos)
+        self.assertGreaterEqual(scroll_src.count('if (matched != null)'), 2)
+        self.assertGreaterEqual(scroll_src.count("cancelGen.get() != startCancelGen"), 5)
+
+        m_if_tap = re.search(r'case "ui\.if_present_tap":.*?(?=\n            case "|\n            default:)', bg_src, re.S)
+        self.assertIsNotNone(m_if_tap)
+        self.assertIn('"INVALID_SELECTOR"', m_if_tap.group(0))
         m_stop_bg_case = re.search(r'case "stop_bg":\s*case "release":.*?(?=\n            case "|\n            default:)', bg_src, re.S)
         self.assertIsNotNone(m_stop_bg_case)
         self.assertIn("cancelGen.incrementAndGet()", m_stop_bg_case.group(0))
@@ -2110,6 +2127,28 @@ public final class R2RegressionHarness {{
         self.assertGreater(recheck_pos, await_pos)
         self.assertGreater(re_gate_pos, recheck_pos)
         self.assertIn("isTeardownCmd(cmd, surface)", exec_rpc_src)
+        self.assertIn("if (!isTeardown && !userStopRequested.get())", exec_rpc_src)
+        self.assertIn("() -> !isBatchCancelled(entryEpoch)", exec_rpc_src)
+        exec_json_pos = exec_rpc_src.find("svc.executeJson(")
+        post_cancel_pos = exec_rpc_src.find("if (!isTeardown && isBatchCancelled(entryEpoch))")
+        self.assertGreater(exec_json_pos, -1)
+        self.assertGreater(post_cancel_pos, exec_json_pos)
+        self.assertIn("isStopCleanupCurrent(stopEpoch) || (generationEpoch.get() > entryEpoch && !batchLeaseWarm)", exec_rpc_src[post_cancel_pos:])
+        self.assertIn("stopBgBlocking();", exec_rpc_src[post_cancel_pos:])
+
+        m_annotate = re.search(r"JSONObject annotate\(JSONObject req, BooleanSupplier isStillActive\)\s*\{.*?\n    \}", guide_src, re.S)
+        self.assertIsNotNone(m_annotate)
+        ann_src = m_annotate.group(0)
+        guard_pos = ann_src.find("isStillActive != null && !isStillActive.getAsBoolean()")
+        attach_pos = ann_src.find("ensureWindowsAttached(")
+        self.assertGreater(guard_pos, -1)
+        self.assertGreater(attach_pos, guard_pos)
+        self.assertIn('"USER_STOPPED_GUIDE"', ann_src)
+
+        m_single_rpc = re.search(r"private JSONObject executeSingleNormalizedRpc\(.*?\n    \}", relay_src, re.S)
+        self.assertIsNotNone(m_single_rpc)
+        self.assertIn("if (!isTeardown && mgr.isBatchCancelled(entryEpoch))", m_single_rpc.group(0))
+        self.assertIn("ensureStopBgSafe(mgr);", m_single_rpc.group(0))
 
         self.assertIn("isBatchCancelled(startEpoch)", relay_src)
         self.assertIn("USER_STOPPED_GUIDE", relay_src)
@@ -2117,6 +2156,22 @@ public final class R2RegressionHarness {{
         m_exec_batch = re.search(r"private JSONObject executeVerifiedBatchSteps\(.*?\n    \}", relay_src, re.S)
         self.assertIsNotNone(m_exec_batch)
         batch_src = m_exec_batch.group(0)
+        begin_gen_pos = batch_src.find("mgr.beginBatchGeneration(requiredEpoch)")
+        self.assertGreater(begin_gen_pos, -1)
+        preflight_src = batch_src[:begin_gen_pos]
+        for token in (
+            'taskObj.has("item_groups")',
+            "validateGroupMapEpochs(mgr, grp)",
+            'taskObj.getJSONArray("steps")',
+            "validateTaskEpochIfPresent(mgr, rawStep)",
+            "UNLEASED_MUTATION_FORBIDDEN",
+        ):
+            self.assertIn(token, preflight_src)
+        self.assertIn("mgr.appendLog(\"Failed to record group step result:", batch_src)
+        self.assertRegex(
+            batch_src,
+            r'if \(se\.getMessage\(\) != null && se\.getMessage\(\)\.startsWith\("USER_STOPPED_GUIDE"\)\) \{\s*cancelled = true;\s*\} else \{\s*throw se;\s*\}',
+        )
         try_pos = batch_src.find("try {")
         lease_pos = batch_src.find("mgr.beginBatchLease();")
         finally_pos = batch_src.rfind("} finally {")
@@ -2128,6 +2183,7 @@ public final class R2RegressionHarness {{
             batch_src.count("buildUserStoppedGuideResult(mgr, snapshotJsonArray(groupStepResults)"),
             2,
         )
+        self.assertIn("buildUserStoppedGuideResult(mgr, results, v3Preauthorized, stopBgVerified)", batch_src)
         m_stop_safe = re.search(r"private boolean ensureStopBgSafe\(ShizukuBridgeManager mgr\)\s*\{.*?\n    \}", relay_src, re.S)
         self.assertIsNotNone(m_stop_safe)
         self.assertIn('resp != null && resp.optBoolean("ok", false)', m_stop_safe.group(0))
@@ -2391,10 +2447,18 @@ public final class V32Issue16Harness {
         }
         expectIllegalArg("computeScrollSwipe(bad dir)", "Invalid scroll direction",
                 () -> computeScrollSwipe(1080, 2340, "diagonal", 300));
+        expectIllegalArg("computeScrollSwipe(w=3)", "too small",
+                () -> computeScrollSwipe(3, 100, "down", 200));
+        expectIllegalArg("computeScrollSwipe(h=3)", "too small",
+                () -> computeScrollSwipe(100, 3, "left", 200));
         expectIllegalArg("computeScrollSwipe(w=2)", "too small",
                 () -> computeScrollSwipe(2, 100, "down", 200));
         expectIllegalArg("computeScrollSwipe(h=1)", "too small",
                 () -> computeScrollSwipe(100, 1, "left", 200));
+        int[] sw4 = computeScrollSwipe(4, 4, "down", 200);
+        if (sw4[1] == sw4[3]) {
+            throw new AssertionError("4x4 swipe produced zero delta: " + Arrays.toString(sw4));
+        }
 
         // extractCenterFromBounds: valid 4-number list bounds; reject invalid/degenerate/negative/overflow bounds
         Map<String, Object> validBounds = Collections.singletonMap("bounds", Arrays.asList(10, 20, 110, 80));
@@ -2468,7 +2532,25 @@ public final class V32Issue16Harness {
             throw new AssertionError("som_masked leaked secret: " + maskedStr);
         }
 
-        // MiniJson.parse BigInteger > Long.MAX_VALUE and < Long.MIN_VALUE
+        // maskExcludedPackages & maskExcludedOrUnknownPackages: null element + non-string package
+        Map<String, Object> nonStrPkg = new LinkedHashMap<>();
+        nonStrPkg.put("ref", "@ns1");
+        nonStrPkg.put("package", Integer.valueOf(12345));
+        nonStrPkg.put("text", "NonStrPkgSecret99");
+        List<Map<String, Object>> withNullAndNonStr = Arrays.asList(null, nonStrPkg);
+        List<Map<String, Object>> directMasked = ShaftMcpMobileAdapter.maskExcludedPackages(withNullAndNonStr, Collections.singleton("12345"));
+        if (directMasked.size() != 1 || Boolean.TRUE.equals(directMasked.get(0).get("masked"))) {
+            throw new AssertionError("maskExcludedPackages failed null skip or non-string package handling: " + directMasked);
+        }
+        List<Map<String, Object>> wrappedMasked = maskExcludedOrUnknownPackages(withNullAndNonStr, excluded);
+        String wrappedStr = String.valueOf(wrappedMasked);
+        if (wrappedMasked.size() != 1 || wrappedStr.contains("NonStrPkgSecret99")
+                || !"[UNKNOWN_PACKAGE]".equals(wrappedMasked.get(0).get("package"))
+                || !Boolean.TRUE.equals(wrappedMasked.get(0).get("masked"))) {
+            throw new AssertionError("maskExcludedOrUnknownPackages leaked non-string package node: " + wrappedStr);
+        }
+
+        // MiniJson.parse BigInteger > Long.MAX_VALUE and < Long.MIN_VALUE + negative exponents
         String overLong = "9223372036854775808";
         String underLong = "-9223372036854775809";
         Object parsedOver = ShaftMcpMobileAdapter.MiniJson.parse(overLong);
@@ -2478,6 +2560,38 @@ public final class V32Issue16Harness {
         }
         if (!(parsedUnder instanceof BigInteger) || !parsedUnder.equals(new BigInteger(underLong))) {
             throw new AssertionError("MiniJson.parse did not return BigInteger for < Long.MIN_VALUE: " + parsedUnder);
+        }
+        Object parsedNegExp = ShaftMcpMobileAdapter.MiniJson.parse("1e-5");
+        if (!(parsedNegExp instanceof Double) || Math.abs(((Double) parsedNegExp) - 1e-5d) > 1e-12d) {
+            throw new AssertionError("MiniJson.parse failed on 1e-5: " + parsedNegExp);
+        }
+        Object parsedNegExpUpper = ShaftMcpMobileAdapter.MiniJson.parse("-2.5E-10");
+        if (!(parsedNegExpUpper instanceof Double) || Math.abs(((Double) parsedNegExpUpper) - (-2.5e-10d)) > 1e-20d) {
+            throw new AssertionError("MiniJson.parse failed on -2.5E-10: " + parsedNegExpUpper);
+        }
+
+        // VerifierJson.parse BigInteger > Long.MAX_VALUE and < Long.MIN_VALUE
+        try {
+            Class<?> vj = null;
+            for (Class<?> cls : ChaosEnvelopeVerifier.class.getDeclaredClasses()) {
+                if ("VerifierJson".equals(cls.getSimpleName())) {
+                    vj = cls;
+                    break;
+                }
+            }
+            if (vj == null) throw new AssertionError("VerifierJson class not found");
+            java.lang.reflect.Method parseM = vj.getDeclaredMethod("parse", String.class);
+            parseM.setAccessible(true);
+            Object vOver = parseM.invoke(null, overLong);
+            Object vUnder = parseM.invoke(null, underLong);
+            if (!(vOver instanceof BigInteger) || !vOver.equals(new BigInteger(overLong))) {
+                throw new AssertionError("VerifierJson.parse did not return BigInteger for > Long.MAX_VALUE: " + vOver);
+            }
+            if (!(vUnder instanceof BigInteger) || !vUnder.equals(new BigInteger(underLong))) {
+                throw new AssertionError("VerifierJson.parse did not return BigInteger for < Long.MIN_VALUE: " + vUnder);
+            }
+        } catch (ReflectiveOperationException roe) {
+            throw new AssertionError("Failed to reflect VerifierJson.parse", roe);
         }
 
         // ShizukuBridgeManager: parseStrictGenerationEpoch, isTeardownCmd, bumpTakeover, beginBatchGeneration,
@@ -2519,6 +2633,11 @@ public final class V32Issue16Harness {
                 () -> mgr.beginBatchGeneration(null));
         expectSecurityErr("beginBatchGeneration(stale)", "GENERATION_EPOCH_STALE",
                 () -> mgr.beginBatchGeneration(stopE1 - 1L));
+        expectSecurityErr("beginBatchGeneration(future while stopped)", "USER_STOPPED_GUIDE",
+                () -> mgr.beginBatchGeneration(stopE1 + 1L));
+        if (!mgr.isStopCleanupCurrent(stopE1)) {
+            throw new AssertionError("Failed future beginBatchGeneration must not clear stop flag");
+        }
         expectSecurityErr("enforceEpochOrStopGate(null epoch)", "GENERATION_EPOCH_INVALID",
                 () -> mgr.enforceEpochOrStopGate(new JSONObject().put("generation_epoch", JSONObject.NULL), false));
         expectSecurityErr("enforceEpochOrStopGate(no epoch after stop)", "USER_STOPPED_GUIDE",

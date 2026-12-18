@@ -336,8 +336,14 @@ public final class ChaosRelayService extends Service {
     private JSONObject executeSingleNormalizedRpc(ShizukuBridgeManager mgr, JSONObject stepObj) throws Exception {
         validateTaskEpochIfPresent(mgr, stepObj);
         JSONObject normalized = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(stepObj.toString()));
+        String cmd = normalized.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+        String surface = normalized.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+        boolean isTeardown = ShizukuBridgeManager.isTeardownCmd(cmd, surface);
+        long entryEpoch = mgr.currentGenerationEpoch();
         JSONObject rawRes = mgr.executeRpc(normalized);
-        String cmd = normalized.optString("cmd", "");
+        if (!isTeardown && mgr.isBatchCancelled(entryEpoch)) {
+            ensureStopBgSafe(mgr);
+        }
         if ("tree".equals(cmd) || "ui.observe_state".equals(cmd)) {
             return new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawRes.toString()));
         }
@@ -358,35 +364,54 @@ public final class ChaosRelayService extends Service {
                     .put("error", "waves[] execution requires per-wave dispatch; send item_groups[] or steps[].");
         }
         Long requiredEpoch = extractStrictEpochIfPresent(taskObj);
+        // Pre-validate container type, all epochs, and mutation leases before clearing userStopRequested.
+        java.util.List<java.util.Map<String, Object>> prevalidatedGroups = null;
+        JSONArray prevalidatedRawSteps = null;
+        java.util.List<JSONObject> prevalidatedSteps = null;
+        if (taskObj.has("item_groups")) {
+            Object parsedTask = ShaftMcpMobileAdapter.MiniJson.parse(taskObj.toString());
+            if (!(parsedTask instanceof java.util.Map)) {
+                throw new IllegalArgumentException("INVALID_ITEM_GROUPS: batch payload must be a JSON object");
+            }
+            java.util.Map<String, Object> taskMap = (java.util.Map<String, Object>) parsedTask;
+            Object rawGroups = taskMap.get("item_groups");
+            if (!(rawGroups instanceof java.util.List)) {
+                throw new IllegalArgumentException("INVALID_ITEM_GROUPS: item_groups must be a JSON array");
+            }
+            java.util.List<?> rawGroupList = (java.util.List<?>) rawGroups;
+            prevalidatedGroups = new java.util.ArrayList<>(rawGroupList.size());
+            for (Object item : rawGroupList) {
+                if (!(item instanceof java.util.Map)) {
+                    throw new IllegalArgumentException("INVALID_ITEM_GROUPS: each item_group must be a JSON object");
+                }
+                java.util.Map<String, Object> grp = (java.util.Map<String, Object>) item;
+                validateGroupMapEpochs(mgr, grp);
+                prevalidatedGroups.add(grp);
+            }
+        } else {
+            prevalidatedRawSteps = taskObj.getJSONArray("steps");
+            prevalidatedSteps = new java.util.ArrayList<>(prevalidatedRawSteps.length());
+            for (int i = 0; i < prevalidatedRawSteps.length(); i++) {
+                JSONObject rawStep = prevalidatedRawSteps.getJSONObject(i);
+                validateTaskEpochIfPresent(mgr, rawStep);
+                JSONObject step = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()));
+                if (!v3Preauthorized && ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased mutating step at index " + i);
+                }
+                prevalidatedSteps.add(step);
+            }
+        }
+
         final long startEpoch = mgr.beginBatchGeneration(requiredEpoch);
         boolean batchCompletedNormally = false;
         try {
             mgr.beginBatchLease();
-            if (taskObj.has("item_groups")) {
-                Object parsedTask = ShaftMcpMobileAdapter.MiniJson.parse(taskObj.toString());
-                if (!(parsedTask instanceof java.util.Map)) {
-                    throw new IllegalArgumentException("INVALID_ITEM_GROUPS: batch payload must be a JSON object");
-                }
-                java.util.Map<String, Object> taskMap = (java.util.Map<String, Object>) parsedTask;
-                Object rawGroups = taskMap.get("item_groups");
-                if (!(rawGroups instanceof java.util.List)) {
-                    throw new IllegalArgumentException("INVALID_ITEM_GROUPS: item_groups must be a JSON array");
-                }
-                java.util.List<?> rawGroupList = (java.util.List<?>) rawGroups;
-                java.util.List<java.util.Map<String, Object>> groups = new java.util.ArrayList<>(rawGroupList.size());
-                for (Object item : rawGroupList) {
-                    if (!(item instanceof java.util.Map)) {
-                        throw new IllegalArgumentException("INVALID_ITEM_GROUPS: each item_group must be a JSON object");
-                    }
-                    java.util.Map<String, Object> grp = (java.util.Map<String, Object>) item;
-                    validateGroupMapEpochs(mgr, grp);
-                    groups.add(grp);
-                }
+            if (prevalidatedGroups != null) {
                 final JSONArray groupStepResults = new JSONArray();
                 final AtomicBoolean stopBgVerifiedRef = new AtomicBoolean(false);
                 try {
                     java.util.Map<String, Object> campRep = ShaftMcpMobileAdapter.executeItemGroups(
-                            groups,
+                            prevalidatedGroups,
                             stepMap -> {
                                 if (mgr.isBatchCancelled(startEpoch)) {
                                     throw new SecurityException("USER_STOPPED_GUIDE: batch cancelled by user Stop Guide tap");
@@ -401,7 +426,8 @@ public final class ChaosRelayService extends Service {
                                 synchronized (groupStepResults) {
                                     try {
                                         groupStepResults.put(new JSONObject(resRaw));
-                                    } catch (Exception ignored) {
+                                    } catch (Exception e) {
+                                        mgr.appendLog("Failed to record group step result: " + e.getMessage());
                                     }
                                 }
                                 return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(resRaw);
@@ -440,7 +466,6 @@ public final class ChaosRelayService extends Service {
                 }
             }
 
-            JSONArray steps = taskObj.getJSONArray("steps");
             boolean continueOnError = taskObj.optBoolean("continue_on_error", false);
             JSONArray results = new JSONArray();
             boolean allOk = true;
@@ -449,17 +474,13 @@ public final class ChaosRelayService extends Service {
             String errorMsg = null;
 
             try {
-                for (int i = 0; i < steps.length(); i++) {
+                for (int i = 0; i < prevalidatedSteps.size(); i++) {
                     if (mgr.isBatchCancelled(startEpoch)) {
                         cancelled = true;
                         break;
                     }
-                    JSONObject rawStep = steps.getJSONObject(i);
-                    validateTaskEpochIfPresent(mgr, rawStep);
-                    JSONObject step = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()));
-                    if (!v3Preauthorized && ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
-                        throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased mutating step at index " + i);
-                    }
+                    validateTaskEpochIfPresent(mgr, prevalidatedRawSteps.getJSONObject(i));
+                    JSONObject step = prevalidatedSteps.get(i);
                     String cmd = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
                     if ("wait_ms".equals(cmd)) {
                         long ms = Math.max(0L, Math.min(60_000L, step.optLong("ms", 1000L)));
@@ -490,8 +511,9 @@ public final class ChaosRelayService extends Service {
             } catch (SecurityException se) {
                 if (se.getMessage() != null && se.getMessage().startsWith("USER_STOPPED_GUIDE")) {
                     cancelled = true;
+                } else {
+                    throw se;
                 }
-                throw se;
             } finally {
                 if (stopBg || cancelled) {
                     stopBgVerified = ensureStopBgSafe(mgr);

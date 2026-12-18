@@ -291,8 +291,11 @@ public final class ShaftMcpMobileAdapter {
         if (somBoxes == null) return out;
         Set<String> excluded = excludePackages == null ? Collections.emptySet() : excludePackages;
         for (Map<String, Object> box : somBoxes) {
+            if (box == null) {
+                continue;
+            }
             Object rawPkg = box.get("package");
-            String pkg = rawPkg == null ? "" : String.valueOf(rawPkg).trim();
+            String pkg = rawPkg instanceof String ? ((String) rawPkg).trim() : "";
             if (!pkg.isEmpty() && excluded.contains(pkg)) {
                 Map<String, Object> masked = new LinkedHashMap<>();
                 masked.put("ref", box.getOrDefault("ref", ""));
@@ -1051,6 +1054,9 @@ public final class ShaftMcpMobileAdapter {
                     if (c >= '0' && c <= '9') {
                         pos++;
                     } else if (c == '.' || c == 'e' || c == 'E' || c == '+') {
+                        isFloat = true;
+                        pos++;
+                    } else if (c == '-' && pos > start && (src.charAt(pos - 1) == 'e' || src.charAt(pos - 1) == 'E')) {
                         isFloat = true;
                         pos++;
                     } else {

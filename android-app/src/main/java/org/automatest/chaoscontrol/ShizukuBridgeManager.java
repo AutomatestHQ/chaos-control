@@ -279,9 +279,9 @@ final class ShizukuBridgeManager {
                         "GENERATION_EPOCH_STALE: batch generation_epoch=" + requiredEpoch
                                 + " invalidated by current epoch=" + current);
             }
-            if (userStopRequested.get() && requiredEpoch == null) {
+            if (userStopRequested.get() && (requiredEpoch == null || requiredEpoch != current)) {
                 throw new SecurityException(
-                        "USER_STOPPED_GUIDE: explicit resume with fresh generation_epoch required after Stop Guide");
+                        "USER_STOPPED_GUIDE: explicit resume with current generation_epoch=" + current + " required after Stop Guide");
             }
             userStopRequested.set(false);
             return current;
@@ -382,7 +382,7 @@ final class ShizukuBridgeManager {
             boolean isTeardown = isTeardownCmd(cmd, surface);
             final long entryEpoch = enforceEpochOrStopGate(req, isTeardown);
             if ("guide.annotate".equals(cmd) || ("guide".equals(surface) && "annotate".equals(cmd))) {
-                return ChaosGuideOverlayManager.get(appCtx).annotate(req);
+                return ChaosGuideOverlayManager.get(appCtx).annotate(req, () -> !isBatchCancelled(entryEpoch));
             }
             if ("guide.clear".equals(cmd) || ("guide".equals(surface) && "clear".equals(cmd))) {
                 return ChaosGuideOverlayManager.get(appCtx).clear();
@@ -397,7 +397,7 @@ final class ShizukuBridgeManager {
                         .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
             }
 
-            if (!isTeardown) {
+            if (!isTeardown && !userStopRequested.get()) {
                 touchBatchLease();
             }
             boolean warmHit = isUserServiceBound();
@@ -415,6 +415,14 @@ final class ShizukuBridgeManager {
                 }
             }
             String raw = svc.executeJson(req.toString());
+            if (!isTeardown && isBatchCancelled(entryEpoch)) {
+                final long stopEpoch = generationEpoch.get();
+                stopCleanupExec.execute(() -> {
+                    if (isStopCleanupCurrent(stopEpoch) || (generationEpoch.get() > entryEpoch && !batchLeaseWarm)) {
+                        stopBgBlocking();
+                    }
+                });
+            }
             JSONObject resp = new JSONObject(raw);
             resp.put("warm_binder_hit", warmHit);
             resp.put("binder_ms", binderMs);
