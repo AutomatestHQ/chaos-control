@@ -1419,11 +1419,11 @@ class CampaignLeaseLedger:
     ) -> tuple[str, str, str, int, int, int]:
         cid = str(lease_dict.get("campaign_id") or "").strip()
         pdig = str(lease_dict.get("plan_digest_sha256") or "").strip().lower()
-        wave_idx = _require_strict_int(lease_dict.get("wave_index", 0), "wave_index")
-        max_waves = _require_strict_int(lease_dict.get("max_waves", 16), "max_waves")
-        expires_at_ms = _require_strict_int(lease_dict.get("expires_at_ms", 0), "expires_at_ms")
-        max_budget = _require_strict_int(lease_dict.get("max_approval_budget", 1), "max_approval_budget")
-        consumed = _require_strict_int(lease_dict.get("approvals_consumed", 1), "approvals_consumed")
+        wave_idx = _require_json_int(lease_dict.get("wave_index", 0), "wave_index")
+        max_waves = _require_json_int(lease_dict.get("max_waves", 16), "max_waves")
+        expires_at_ms = _require_json_int(lease_dict.get("expires_at_ms", 0), "expires_at_ms")
+        max_budget = _require_json_int(lease_dict.get("max_approval_budget", 1), "max_approval_budget")
+        consumed = _require_json_int(lease_dict.get("approvals_consumed", 1), "approvals_consumed")
         mid_pol = lease_dict.get("mid_run_approval_policy")
         post_pol = lease_dict.get("post_run_approval_policy")
         unexp_pol = lease_dict.get("unexpected_policy")
@@ -1444,7 +1444,7 @@ class CampaignLeaseLedger:
         if wave_idx < 0 or wave_idx >= max_waves:
             raise ValueError(f"wave_index {wave_idx} out of [0, {max_waves})")
         if "issued_at_ms" in lease_dict and lease_dict["issued_at_ms"] is not None:
-            issued_at_ms = _require_strict_int(lease_dict["issued_at_ms"], "issued_at_ms")
+            issued_at_ms = _require_json_int(lease_dict["issued_at_ms"], "issued_at_ms")
             ttl = expires_at_ms - issued_at_ms
             if ttl <= 0 or ttl > _MAX_CAMPAIGN_LEASE_TTL_MS:
                 raise ValueError(
@@ -1452,9 +1452,12 @@ class CampaignLeaseLedger:
                 )
             if issued_at_ms > ts + _MAX_FUTURE_SKEW_MS:
                 raise ValueError("CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future skew")
+            max_exp_delta = _MAX_CAMPAIGN_LEASE_TTL_MS + _MAX_FUTURE_SKEW_MS
+        else:
+            max_exp_delta = _MAX_CAMPAIGN_LEASE_TTL_MS
         if ts > expires_at_ms:
             raise ValueError("CampaignApprovalLease has expired")
-        if expires_at_ms - ts > _MAX_CAMPAIGN_LEASE_TTL_MS + _MAX_FUTURE_SKEW_MS:
+        if expires_at_ms - ts > max_exp_delta:
             raise ValueError("TTL_WINDOW_INVALID: CampaignApprovalLease expires_at_ms exceeds max lease TTL")
         return cid, pdig, lease_steps_sha, wave_idx, max_waves, expires_at_ms
 
@@ -1523,7 +1526,7 @@ class CampaignLeaseLedger:
                 f"APPROVAL_BUDGET_EXCEEDED: plan_digest_sha256 mismatch on wave {wave_idx} for '{cid}'"
             )
         existing_steps_sha = str(existing.get("steps_sha256") or "").strip().lower()
-        if wave_idx >= 1 and existing_steps_sha and not lease_steps_sha:
+        if wave_idx >= 1 and not lease_steps_sha:
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: wave {wave_idx} for '{cid}' requires bound 64-hex steps_sha256"
             )
@@ -1761,8 +1764,10 @@ def _fallback_check_readonly_step(step: Any) -> bool:
 def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
     if not isinstance(doc, dict):
         raise ValueError("CWE78_CMD_REJECTED: task payload must be an object")
-    if _FORBIDDEN_PAYLOAD_KEYS.intersection(str(k).strip().lower() for k in doc.keys()):
-        raise ValueError("CWE78_CMD_REJECTED: forbidden shell key in payload")
+    try:
+        _reject_forbidden_step_keys(doc, "payload")
+    except Phase0MutationForbiddenError as exc:
+        raise ValueError(f"CWE78_CMD_REJECTED: {exc}") from exc
 
     containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
     if len(containers) > 1 or ("cmd" in doc and containers):
@@ -1795,8 +1800,10 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
         for g_idx, grp in enumerate(groups):
             if not isinstance(grp, dict):
                 raise ValueError(f"CWE78_CMD_REJECTED: {label}[{g_idx}] must be an object")
-            if _FORBIDDEN_PAYLOAD_KEYS.intersection(str(k).strip().lower() for k in grp.keys()):
-                raise ValueError(f"CWE78_CMD_REJECTED: forbidden key in {label}[{g_idx}]")
+            try:
+                _reject_forbidden_step_keys(grp, f"{label}[{g_idx}]")
+            except Phase0MutationForbiddenError as exc:
+                raise ValueError(f"CWE78_CMD_REJECTED: {exc}") from exc
             g_steps = grp.get("steps")
             if not isinstance(g_steps, list) or not g_steps:
                 raise ValueError(f"CWE78_CMD_REJECTED: {label}[{g_idx}].steps must be non-empty")
@@ -1827,8 +1834,10 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
         for w_idx, w in enumerate(raw_waves):
             if not isinstance(w, dict):
                 raise ValueError(f"CWE78_CMD_REJECTED: waves[{w_idx}] must be an object")
-            if _FORBIDDEN_PAYLOAD_KEYS.intersection(str(k).strip().lower() for k in w.keys()):
-                raise ValueError(f"CWE78_CMD_REJECTED: forbidden key in waves[{w_idx}]")
+            try:
+                _reject_forbidden_step_keys(w, f"waves[{w_idx}]")
+            except Phase0MutationForbiddenError as exc:
+                raise ValueError(f"CWE78_CMD_REJECTED: {exc}") from exc
             sc = w.get("scroll_steps")
             if sc is not None and (not isinstance(sc, list) or not all(_fallback_check_readonly_step(r) for r in sc)):
                 raise ValueError(f"PHASE0_MUTATION_FORBIDDEN: invalid scroll_steps in waves[{w_idx}]")
@@ -2158,6 +2167,8 @@ def _reject_forbidden_step_keys(obj: Any, label: str = "payload", *, _depth: int
 def _resolve_envelope_session_id(outer: dict[str, Any], env_v2: dict[str, Any]) -> str:
     outer_sid = str(outer.get("session_id") or "").strip()
     inner_sid = str(env_v2.get("session_id") or "").strip()
+    if outer_sid and not inner_sid and outer is not env_v2:
+        raise ValueError("Unsigned outer session_id forbidden when envelope session_id is empty")
     if outer_sid and inner_sid and outer_sid != inner_sid:
         raise ValueError("Conflicting outer and envelope session_id")
     return inner_sid or outer_sid
@@ -2199,6 +2210,8 @@ def _reject_mixed_envelope_fields(outer: dict[str, Any], env_v2: dict[str, Any])
             raise ValueError("ChaosEnvelope v2 cannot carry campaign_lease or phase")
         if outer is not env_v2 and ("campaign_lease" in outer or "phase" in outer):
             raise ValueError("ChaosEnvelope v2 wrapper cannot carry campaign_lease or phase")
+    elif outer is not env_v2 and "campaign_lease" in outer:
+        raise ValueError("ChaosEnvelope v3 wrapper cannot carry unsigned outer campaign_lease")
     if outer is not env_v2 and "phase" in outer and outer.get("phase") is not None:
         if not isinstance(outer["phase"], str):
             raise ValueError("Envelope wrapper phase must be a string")
@@ -2307,6 +2320,7 @@ class RelayState:
             os.environ.get("CHAOS_DESKTOP_HEARTBEAT_TTL_MS", str(DESKTOP_HEARTBEAT_TTL_MS))
         )
         self.campaign_ledger = CampaignLeaseLedger()
+        self.passthrough_campaign_ledger = CampaignLeaseLedger()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._rejected_drive_files: dict[str, None] = {}
         self._clock_ms: Callable[[], int] = clock_ms or (lambda: int(round(time.time() * 1000)))
@@ -2557,8 +2571,11 @@ async def _send_ws_frame_locked(
     if lock is None:
         lock = asyncio.Lock()
         state._writer_locks[writer] = lock
-    async with lock:
-        await asyncio.wait_for(_ws_send_frame(writer, opcode, payload), timeout=timeout_s)
+    async with asyncio.timeout(timeout_s):
+        async with lock:
+            if writer.is_closing():
+                raise ConnectionError("WebSocket writer is closing")
+            await _ws_send_frame(writer, opcode, payload)
 
 
 async def send_phone_action(
@@ -3314,26 +3331,41 @@ def _derive_task_id(file_name: str, task_doc: dict[str, Any]) -> str:
 
 
 def _prevalidate_item_groups(item_groups: list[Any]) -> None:
+    if not isinstance(item_groups, list):
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups must be a list")
     for g_idx, grp in enumerate(item_groups):
         if not isinstance(grp, dict):
             raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}] must be an object")
         _reject_forbidden_step_keys(grp, f"item_groups[{g_idx}]")
-        for s_idx, step in enumerate(grp.get("steps") or []):
+        g_steps = grp.get("steps")
+        if g_steps is not None and not isinstance(g_steps, list):
+            raise Phase0MutationForbiddenError(
+                f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].steps must be a list"
+            )
+        for s_idx, step in enumerate(g_steps or []):
             if not isinstance(step, dict):
                 raise Phase0MutationForbiddenError(
                     f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].steps[{s_idx}] must be an object"
                 )
             _reject_forbidden_step_keys(step, f"item_groups[{g_idx}].steps[{s_idx}]")
-        for r_idx, r_step in enumerate(grp.get("recovery_nav") or []):
+        rec_nav = grp.get("recovery_nav")
+        if rec_nav is not None and not isinstance(rec_nav, list):
+            raise Phase0MutationForbiddenError(
+                f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].recovery_nav must be a list"
+            )
+        for r_idx, r_step in enumerate(rec_nav or []):
             if not isinstance(r_step, dict) or _is_mutating_rpc_payload(r_step, slot="mobile"):
                 raise Phase0MutationForbiddenError(
                     f"PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly recovery_nav step {r_idx} in item_groups[{g_idx}]"
                 )
-    if item_groups and _chaos_crypto is not None:
-        try:
-            _chaos_crypto.validate_task_commands_v3({"item_groups": item_groups}, "mobile")
-        except _chaos_crypto.ReadOnlyViolationError as exc:
-            raise Phase0MutationForbiddenError(str(exc)) from exc
+    if item_groups:
+        if _chaos_crypto is not None:
+            try:
+                _chaos_crypto.validate_task_commands_v3({"item_groups": item_groups}, "mobile")
+            except _chaos_crypto.ReadOnlyViolationError as exc:
+                raise Phase0MutationForbiddenError(str(exc)) from exc
+        else:
+            _fallback_validate_mobile_task({"item_groups": item_groups})
 
 
 def _extract_observed_from_tree(tree_res: dict[str, Any]) -> dict[str, Any]:
@@ -3548,19 +3580,26 @@ async def _execute_drive_task_payload(
             _reject_mixed_envelope_fields(task_doc, env_v2)
             edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
             env_phase = str(env_v2.get("phase") or edge_info.get("phase") or "").strip().upper()
-            if env_phase == "INVESTIGATE" and (
-                bool(task_doc.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
-            ):
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                    "summary": "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations",
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
+            if env_phase == "INVESTIGATE":
+                inv_err = ""
+                if bool(task_doc.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False)):
+                    inv_err = "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
+                elif (
+                    ("campaign_lease" in task_doc and task_doc.get("campaign_lease") is not None)
+                    or ("campaign_lease" in env_v2 and env_v2.get("campaign_lease") is not None)
+                ):
+                    inv_err = "PHASE0_MUTATION_FORBIDDEN: campaign_lease forbidden in INVESTIGATE"
+                if inv_err:
+                    return {
+                        "task_id": task_id,
+                        "status": "error",
+                        "error_code": "PHASE0_MUTATION_FORBIDDEN",
+                        "summary": inv_err,
+                        "steps_executed": 0,
+                        "approvals_during_execution": 0,
+                        "approvals_after_execution": 0,
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                    }
             if isinstance(env_v2.get("campaign_lease"), dict) and not edge_info.get("passthrough"):
                 try:
                     env_sid = _resolve_envelope_session_id(task_doc, env_v2)
@@ -3613,6 +3652,25 @@ async def _execute_drive_task_payload(
             }
 
         task_phase = str(task_doc.get("phase") or "").strip().upper()
+        try:
+            _reject_forbidden_step_keys(task_doc, "Drive payload")
+        except Phase0MutationForbiddenError as exc:
+            err_code = (
+                "CWE78_CMD_REJECTED"
+                if task_phase != "INVESTIGATE" and isinstance(task_doc.get("item_groups"), list)
+                else "PHASE0_MUTATION_FORBIDDEN"
+            )
+            return {
+                "task_id": task_id,
+                "status": "error",
+                "error_code": err_code,
+                "summary": str(exc),
+                "steps_executed": 0,
+                "approvals_during_execution": 0,
+                "approvals_after_execution": 0,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+
         if task_phase == "INVESTIGATE":
             try:
                 _validate_phase0_relay_payload(task_doc, allow_goal=True)
@@ -3629,6 +3687,22 @@ async def _execute_drive_task_payload(
                 }
 
         lease_doc = task_doc.get("campaign_lease")
+        if (
+            task_phase == "EXECUTE_SILENTLY"
+            and isinstance(task_doc.get("goal"), str)
+            and task_doc["goal"].strip()
+            and not isinstance(lease_doc, dict)
+        ):
+            return {
+                "task_id": task_id,
+                "status": "error",
+                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                "summary": "UNLEASED_MUTATION_FORBIDDEN: Drive EXECUTE_SILENTLY goal requires CampaignApprovalLease",
+                "steps_executed": 0,
+                "approvals_during_execution": 0,
+                "approvals_after_execution": 0,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
         if task_doc.get("waves") is not None:
             if not isinstance(lease_doc, dict):
                 return {
@@ -3727,29 +3801,14 @@ async def _execute_drive_task_payload(
             }
 
         steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
-        for s_idx, s in enumerate(steps):
-            if isinstance(s, dict):
-                try:
-                    _reject_forbidden_step_keys(s, f"Drive steps[{s_idx}]")
-                except Phase0MutationForbiddenError as exc:
-                    return {
-                        "task_id": task_id,
-                        "status": "error",
-                        "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                        "summary": str(exc),
-                        "steps_executed": 0,
-                        "approvals_during_execution": 0,
-                        "approvals_after_execution": 0,
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
-                    }
-        if steps:
+        if steps or not isinstance(lease_doc, dict):
             try:
-                _reject_nested_containers_in_doc({"steps": steps}, "Drive")
+                _reject_nested_containers_in_doc(task_doc, "Drive")
                 if not isinstance(lease_doc, dict):
                     if _chaos_crypto is not None:
-                        _chaos_crypto.validate_task_commands_v3({"steps": steps}, "mobile")
+                        _chaos_crypto.validate_task_commands_v3(task_doc, "mobile")
                     else:
-                        _fallback_validate_mobile_task({"steps": steps})
+                        _fallback_validate_mobile_task(task_doc)
             except Exception as exc:
                 msg = str(exc)
                 return {
@@ -3953,7 +4012,7 @@ async def process_drive_queue_once(
     expected_owner_hash = os.environ.get("CHAOS_EXPECTED_OWNER_HASH", "").strip()
 
     access_token = await asyncio.to_thread(client.get_access_token, *creds)
-    if drive_client is None and hasattr(client, "list_unclaimed_tasks_page"):
+    if hasattr(client, "list_unclaimed_tasks_page"):
         files: list[dict[str, Any]] = []
         page_token: str | None = None
         for _ in range(10):
@@ -4284,6 +4343,10 @@ async def _handle_ws(
                 async with state.write_lock:
                     if ws_slot == "mobile":
                         if state.phone_writer and state.phone_writer is not writer:
+                            for fut in list(state.pending.values()):
+                                if not fut.done():
+                                    fut.set_result({"ok": False, "error": "Phone reconnected mid-RPC"})
+                            state.pending.clear()
                             try:
                                 state.phone_writer.close()
                             except Exception:
@@ -4975,11 +5038,16 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
                         )
                 except Exception as exc:
+                    msg = str(exc)
                     await _send_http_json(
                         writer,
                         403,
                         "Forbidden",
-                        {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
+                        {
+                            "ok": False,
+                            "error_code": getattr(exc, "code", None) or _lease_err_code(msg),
+                            "error": f"Blind relay pre-admission rejected envelope: {msg}",
+                        },
                     )
                     return
                 if not state.is_mobile_online():
@@ -5023,6 +5091,15 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 try:
                     _reject_forbidden_step_keys(payload, "/rpc payload")
                     _reject_nested_containers_in_doc(payload, "/rpc payload")
+                    bad_rpc_keys = (_ACTION_CONTAINER_KEYS | {"goal"}).intersection(
+                        str(k).strip().lower() for k in payload.keys()
+                    )
+                    if bad_rpc_keys:
+                        raise ValueError(
+                            f"PAYLOAD_INVALID: /rpc does not accept container/goal key(s): {sorted(bad_rpc_keys)}"
+                        )
+                    if not isinstance(payload.get("cmd"), str) or not payload["cmd"].strip():
+                        raise ValueError("CWE78_CMD_REJECTED: /rpc requires a non-empty string 'cmd'")
                     if _chaos_crypto is not None:
                         _chaos_crypto.validate_task_commands_v3(payload, "mobile")
                     else:
@@ -5156,21 +5233,32 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
                         )
                 except Exception as exc:
+                    msg = str(exc)
                     await _send_http_json(
                         writer,
                         403,
                         "Forbidden",
-                        {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
+                        {
+                            "ok": False,
+                            "error_code": getattr(exc, "code", None) or _lease_err_code(msg),
+                            "error": f"Blind relay pre-admission rejected envelope: {msg}",
+                        },
                     )
                     return
                 if not state.is_mobile_online():
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
-                # Note: keeps replay check for passthrough v3.2 envelopes (tests/test_single_approval_law.py:916).
+                # Keeps replay check for passthrough v3.2 envelopes (tests/test_single_approval_law.py:916)
+                # in an isolated ledger so unverified envelopes cannot pollute state.campaign_ledger.
                 if isinstance(env_v2.get("campaign_lease"), dict):
                     try:
                         env_sid = _resolve_envelope_session_id(body, env_v2)
-                        state.campaign_ledger.register_or_verify_wave(
+                        target_ledger = (
+                            state.passthrough_campaign_ledger
+                            if edge_meta.get("passthrough")
+                            else state.campaign_ledger
+                        )
+                        target_ledger.register_or_verify_wave(
                             env_v2["campaign_lease"],
                             device_id="mobile",
                             session_id=env_sid,
@@ -5209,6 +5297,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     403,
                     "Forbidden",
                     {"ok": False, "error": "CHAOS_REQUIRE_E2EE_V2 requires ChaosEnvelope v2"},
+                )
+                return
+
+            try:
+                _reject_forbidden_step_keys(body, "/batch payload")
+            except Phase0MutationForbiddenError as exc:
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                 )
                 return
 
@@ -5339,21 +5438,9 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "error": "'steps' must be a JSON array."},
                 )
                 return
-            for s_idx, s in enumerate(steps):
-                if isinstance(s, dict):
-                    try:
-                        _reject_forbidden_step_keys(s, f"/batch steps[{s_idx}]")
-                    except Phase0MutationForbiddenError as exc:
-                        await _send_http_json(
-                            writer,
-                            403,
-                            "Forbidden",
-                            {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
-                        )
-                        return
             try:
-                _reject_nested_containers_in_doc({"steps": steps}, "/batch")
-                if (steps or "cmd" in body) and not isinstance(lease_obj, dict):
+                _reject_nested_containers_in_doc(body, "/batch")
+                if not isinstance(lease_obj, dict):
                     if _chaos_crypto is not None:
                         _chaos_crypto.validate_task_commands_v3(body, "mobile")
                     else:
@@ -5467,7 +5554,24 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
                 return
             stop_bg = bool(body.get("stop_bg_on_complete", True))
-            req_phase = str(body.get("phase") or "").strip().upper()
+            try:
+                _reject_forbidden_step_keys(body, "/goal payload")
+            except Phase0MutationForbiddenError as exc:
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
+                )
+                return
+            raw_phase = body.get("phase")
+            if raw_phase is not None and not isinstance(raw_phase, str):
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid phase"})
+                return
+            req_phase = (raw_phase or "").strip().upper()
+            if req_phase and req_phase not in {"INVESTIGATE", "EXECUTE_SILENTLY", "APPROVE_ONCE", "REPORT_ALL"}:
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid phase: {req_phase}"})
+                return
             if req_phase == "INVESTIGATE" and "campaign_lease" in body and body.get("campaign_lease") is not None:
                 await _send_http_json(
                     writer,
@@ -5628,9 +5732,11 @@ async def serve(
     )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+    installed_sigs: list[signal.Signals] = []
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(sig, stop_event.set)
+            installed_sigs.append(sig)
         except (NotImplementedError, RuntimeError):
             pass
 
@@ -5639,13 +5745,15 @@ async def serve(
     try:
         await stop_event.wait()
     finally:
-        server.close()
-        for bg_task in (watchdog_task, worker_task):
-            bg_task.cancel()
+        for sig in installed_sigs:
             try:
-                await bg_task
-            except asyncio.CancelledError:
+                loop.remove_signal_handler(sig)
+            except (NotImplementedError, RuntimeError):
                 pass
+        server.close()
+        watchdog_task.cancel()
+        worker_task.cancel()
+        await asyncio.gather(watchdog_task, worker_task, return_exceptions=True)
         await _shutdown_relay_state(state)
         await server.wait_closed()
 

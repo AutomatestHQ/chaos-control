@@ -1362,6 +1362,277 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(wedged_writer.is_closing())
         w3.close()
 
+    async def test_t2_r2_adversarial_regressions(self) -> None:
+        import struct
+
+        tap1 = [{"cmd": "tap", "x": 1, "y": 2}]
+        cmds: list[dict[str, Any]] = []
+        r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"t2-r2-ws-key-001")
+        self._spawn_phone_echo(r1, w1, cmds)
+        await _wait_until(self.state.is_mobile_online)
+
+        # MAJOR #1: non-None drive_client implementing list_unclaimed_tasks_page paginates
+        os.environ["GDRIVE_CLIENT_ID"] = "cid"
+        os.environ["GDRIVE_CLIENT_SECRET"] = "csec"
+        os.environ["GDRIVE_REFRESH_TOKEN"] = "rtok"
+        os.environ["GDRIVE_QUEUE_FOLDER_ID"] = "q-id"
+        os.environ["GDRIVE_RESULTS_FOLDER_ID"] = "r-id"
+        pages_seen: list[str | None] = []
+
+        class ExplicitPagedDrive:
+            def get_access_token(self, *_a: str) -> str:
+                return "tok"
+
+            def list_unclaimed_tasks_page(
+                self, _tok: str, _qid: str, ptok: str | None
+            ) -> tuple[list[dict[str, Any]], str | None]:
+                pages_seen.append(ptok)
+                if ptok is None:
+                    return [{"id": "", "name": "empty.json"}, {"id": "d1", "name": "DONE_old.json"}], "p2"
+                return [], None
+
+            def list_unclaimed_tasks(self, *_a: str) -> list[dict[str, Any]]:
+                raise AssertionError("list_unclaimed_tasks should not be called when list_unclaimed_tasks_page exists")
+
+        self.assertEqual(
+            await relay.process_drive_queue_once(self.state, drive_client=ExplicitPagedDrive()),  # type: ignore[arg-type]
+            0,
+        )
+        self.assertEqual(pages_seen, [None, "p2"])
+
+        # MAJOR #2: Drive forbidden keys before branching & unleased validation with task_doc (incl. steps==[])
+        for tid, doc, exp_code in (
+            ("r2-d1", {"waves": [{"steps": [{"cmd": "ping"}]}], "meta": {"shell": "id"}}, "PHASE0_MUTATION_FORBIDDEN"),
+            ("r2-d2", {"steps": [{"cmd": "ping"}], "shell": "id", "cmd": "ping", "waves": None}, "PHASE0_MUTATION_FORBIDDEN"),
+            ("r2-d3", {"steps": [], "shell": "id"}, "PHASE0_MUTATION_FORBIDDEN"),
+            ("r2-d4", {"steps": [], "waves": None}, "PAYLOAD_INVALID"),
+            ("r2-d5", {"steps": [{"cmd": "ping"}], "cmd": "ping"}, "PAYLOAD_INVALID"),
+            ("r2-d6", {"steps": []}, "CWE78_CMD_REJECTED"),
+            ("r2-d7", {"phase": "EXECUTE_SILENTLY", "goal": "run it"}, "UNLEASED_MUTATION_FORBIDDEN"),
+        ):
+            res_d = await relay._execute_drive_task_payload(self.state, tid, doc)
+            self.assertEqual(res_d["status"], "error", msg=tid)
+            self.assertEqual(res_d["error_code"], exp_code, msg=f"{tid}: {res_d}")
+
+        # MAJOR #3: /batch checks forbidden keys before branching & validates unleased steps==[] / mixed containers
+        for body_b, exp_code in (
+            ({"waves": [{"steps": [{"cmd": "ping"}]}], "meta": {"shell": "id"}}, "PHASE0_MUTATION_FORBIDDEN"),
+            ({"steps": [{"cmd": "ping"}], "meta": {"shell": "id"}}, "PHASE0_MUTATION_FORBIDDEN"),
+            ({"steps": [], "shell": "id"}, "PHASE0_MUTATION_FORBIDDEN"),
+            ({"steps": [], "waves": None}, "PAYLOAD_INVALID"),
+            ({"steps": []}, "CWE78_CMD_REJECTED"),
+        ):
+            cb, bb = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", body_b)
+            self.assertEqual(cb, 403, msg=f"{body_b}: {bb}")
+            self.assertEqual(bb.get("error_code"), exp_code, msg=f"{body_b}: {bb}")
+
+        # MAJOR #4: plaintext /rpc rejects container/goal keys and requires non-empty string cmd
+        for body_r in (
+            {"steps": [{"cmd": "ping"}]},
+            {"item_groups": [{"item_id": "i1", "steps": [{"cmd": "ping"}]}]},
+            {"waves": [{"steps": [{"cmd": "ping"}]}]},
+            {"goal": "inspect"},
+            {"cmd": ""},
+            {"cmd": 123},
+            {},
+        ):
+            cr, br = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", body_r)
+            self.assertEqual(cr, 403, msg=f"{body_r}: {br}")
+            self.assertIn("error_code", br)
+
+        # MAJOR #5 + MINOR #6 + MINOR #9: Drive passthrough INVESTIGATE+lease, isolated passthrough ledger, wrapper checks
+        p_lease = _make_test_campaign_lease("t2-r2-pass", tap1, now_ms=self.fake_now_ms)
+        v3_pass = {
+            "v": 3,
+            "version": "3.0",
+            "alg": "ECDSA-P256+AES-256-GCM",
+            "target_nickname": "s25",
+            "steps_sha256": p_lease["steps_sha256"],
+            "ciphertext_b64": "AAAA",
+            "sig_b64": "BBBB",
+            "campaign_lease": p_lease,
+        }
+        v3_inv_lease = {**v3_pass, "phase": "INVESTIGATE"}
+        d_inv_p = await relay._execute_drive_task_payload(self.state, "r2-inv-p", v3_inv_lease)
+        self.assertEqual(d_inv_p["status"], "error")
+        self.assertEqual(d_inv_p["error_code"], "PHASE0_MUTATION_FORBIDDEN")
+        with self.assertRaises(ValueError):
+            await relay._execute_drive_task_payload(
+                self.state,
+                "r2-inv-o",
+                {"chaos_envelope_v3": {**v3_pass, "phase": "INVESTIGATE"}, "campaign_lease": p_lease},
+            )
+
+        c_p1, b_p1 = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", v3_pass)
+        self.assertEqual(c_p1, 200, msg=b_p1)
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("t2-r2-pass"))
+        self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("t2-r2-pass"))
+        c_p2, b_p2 = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", v3_pass)
+        self.assertEqual(c_p2, 409)
+        self.assertEqual(b_p2.get("error_code"), "APPROVAL_BUDGET_EXCEEDED")
+
+        # MINOR #9: outer campaign_lease on v3 wrapper & outer session_id when inner empty rejected
+        with self.assertRaises(ValueError):
+            relay._reject_mixed_envelope_fields({"chaos_envelope_v3": v3_pass, "campaign_lease": p_lease}, v3_pass)
+        with self.assertRaises(ValueError):
+            relay._resolve_envelope_session_id({"chaos_envelope_v3": v3_pass, "session_id": "outer-s"}, v3_pass)
+        c_wrap_l, b_wrap_l = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/rpc", {"chaos_envelope_v3": v3_pass, "campaign_lease": p_lease}
+        )
+        self.assertEqual(c_wrap_l, 403)
+        self.assertIn("error_code", b_wrap_l)
+        c_wrap_b, b_wrap_b = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/batch", {"chaos_envelope_v3": v3_pass, "campaign_lease": p_lease}
+        )
+        self.assertEqual(c_wrap_b, 403)
+        self.assertIn("error_code", b_wrap_b)
+
+        # MINOR #8: strict ints, empty steps_sha256 on wave>=1, and max TTL without issued_at_ms
+        ledger = relay.CampaignLeaseLedger()
+        cl_base = _make_test_campaign_lease("r2-l1", tap1, now_ms=self.fake_now_ms)
+        for bad_val in ("0", True):
+            with self.assertRaises(ValueError):
+                ledger.register_or_verify_wave({**cl_base, "wave_index": bad_val}, now_ms=self.fake_now_ms)
+        cl_no_iss = {k: v for k, v in cl_base.items() if k != "issued_at_ms"}
+        cl_no_iss["expires_at_ms"] = self.fake_now_ms + relay._MAX_CAMPAIGN_LEASE_TTL_MS + 1
+        with self.assertRaisesRegex(ValueError, "TTL_WINDOW_INVALID"):
+            ledger.register_or_verify_wave(cl_no_iss, now_ms=self.fake_now_ms)
+        cl_unbound = {**_make_test_campaign_lease("r2-lu", tap1, now_ms=self.fake_now_ms), "steps_sha256": ""}
+        ledger.register_or_verify_wave(cl_unbound, now_ms=self.fake_now_ms, source="endpoint")
+        with self.assertRaises(relay.CampaignBudgetConflictError):
+            ledger.register_or_verify_wave({**cl_unbound, "wave_index": 1, "steps_sha256": ""}, now_ms=self.fake_now_ms)
+
+        # MINOR #11 + NIT: _prevalidate_item_groups fallback & non-list guard, /goal invalid phase & forbidden keys
+        with self.assertRaises(relay.Phase0MutationForbiddenError):
+            relay._prevalidate_item_groups([{"item_id": "x", "steps": 123}])
+        with self.assertRaises(relay.Phase0MutationForbiddenError):
+            relay._prevalidate_item_groups([{"item_id": "x", "steps": [], "recovery_nav": "bad"}])
+        saved_cc = relay._chaos_crypto
+        try:
+            relay._chaos_crypto = None
+            with self.assertRaisesRegex(ValueError, "CWE78_CMD_REJECTED"):
+                relay._prevalidate_item_groups([{"item_id": "x", "steps": [{"cmd": "unknown_cmd"}]}])
+            for bad_doc in (
+                {"cmd": "ping", "meta": {"shell": "id"}},
+                {"item_groups": [{"steps": [{"cmd": "ping"}], "meta": {"exec": "id"}}]},
+                {"waves": [{"steps": [{"cmd": "ping"}], "meta": {"bash": "id"}}]},
+            ):
+                with self.assertRaisesRegex(ValueError, "CWE78_CMD_REJECTED"):
+                    relay._fallback_validate_mobile_task(bad_doc)
+        finally:
+            relay._chaos_crypto = saved_cc
+        cg_bad, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/goal", {"goal": "x", "phase": "BOGUS"}
+        )
+        self.assertEqual(cg_bad, 400)
+        cg_sh, bg_sh = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/goal", {"goal": "x", "meta": {"shell": "id"}}
+        )
+        self.assertEqual(cg_sh, 403)
+        self.assertEqual(bg_sh.get("error_code"), "PHASE0_MUTATION_FORBIDDEN")
+
+        # MINOR #10: timeout covers lock acquisition + rechecks is_closing
+        fake_w = mock.MagicMock()
+        fake_w.is_closing.return_value = False
+        held_lock = asyncio.Lock()
+        await held_lock.acquire()
+        self.state._writer_locks[fake_w] = held_lock  # type: ignore[index]
+        try:
+            with self.assertRaises(asyncio.TimeoutError):
+                await relay._send_ws_frame_locked(self.state, fake_w, 0x1, b"{}", timeout_s=0.05)  # type: ignore[arg-type]
+        finally:
+            held_lock.release()
+            self.state._writer_locks.pop(fake_w, None)  # type: ignore[arg-type]
+
+        close_seq = [False, True]
+        fake_w2 = mock.MagicMock()
+        fake_w2.is_closing.side_effect = lambda: close_seq.pop(0) if close_seq else True
+        with self.assertRaises(ConnectionError):
+            await relay._send_ws_frame_locked(self.state, fake_w2, 0x1, b"{}", timeout_s=0.5)  # type: ignore[arg-type]
+
+        # NIT: replacing active phone_writer fails pending RPC futures
+        old_fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.state.pending["r2-old-rpc"] = old_fut
+        r2, w2 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"t2-r2-ws-key-002")
+        self._spawn_phone_echo(r2, w2, cmds)
+        await _wait_until(lambda: old_fut.done())
+        self.assertFalse(old_fut.result()["ok"])
+        self.assertEqual(self.state.pending, {})
+        w1.close()
+
+        # WS 0x3 reserved non-control opcode, unexpected 0x0, and 0x2 mid-fragmentation -> 1002
+        async def _check_ws_1002(raw_frame: bytes, key_b: bytes) -> None:
+            rr, ww = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=key_b)
+            try:
+                ww.write(raw_frame)
+                await ww.drain()
+                b0, b1 = await asyncio.wait_for(rr.readexactly(2), timeout=2.0)
+                self.assertEqual(b0 & 0x0F, 0x8)
+                plen = b1 & 0x7F
+                pl = await asyncio.wait_for(rr.readexactly(plen), timeout=2.0)
+                self.assertEqual(struct.unpack("!H", pl[:2])[0], 1002)
+            finally:
+                ww.close()
+
+        await _check_ws_1002(_ws_client_frame(0x3, b""), b"t2-r2-op3-key-01")
+        await _check_ws_1002(_ws_client_frame(0x0, b""), b"t2-r2-op0-key-02")
+        await _check_ws_1002(
+            _ws_client_frame(0x1, b"{", fin=False) + _ws_client_frame(0x2, b"\x00", fin=True),
+            b"t2-r2-op2-key-03",
+        )
+
+        # Timeout cleans up _writer_locks and pending
+        r3, w3 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"t2-r2-to-key-004")
+        self._spawn_phone_echo(r3, w3, cmds)
+        await _wait_until(self.state.is_mobile_online)
+        wedged_w = self.state.phone_writer
+        assert wedged_w is not None
+        with mock.patch.object(relay, "_send_ws_frame_locked", side_effect=asyncio.TimeoutError("wedged")):
+            to_res = await relay.send_phone_action(self.state, {"cmd": "ping"}, timeout_s=2.0)
+        self.assertFalse(to_res["ok"])
+        self.assertIsNone(self.state.phone_writer)
+        self.assertNotIn(wedged_w, self.state._writer_locks)
+        self.assertEqual(self.state.pending, {})
+        w2.close()
+        w3.close()
+
+        # MINOR #10: non-cancel exception in bg task still runs _shutdown_relay_state & server.wait_closed()
+        os.environ["CHAOS_DEVICES_STATE_FILE"] = str(Path(self._td.name) / "serve_r2_devices.json")
+        orig_start_server = asyncio.start_server
+        srv_ready: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        worker_failed = asyncio.Event()
+
+        async def _cap_srv(*a: Any, **kw: Any) -> asyncio.Server:
+            srv = await orig_start_server(*a, **kw)
+            if not srv_ready.done():
+                srv_ready.set_result(srv.sockets[0].getsockname()[1])
+            return srv
+
+        async def _boom_worker(_state: relay.RelayState) -> None:
+            worker_failed.set()
+            raise RuntimeError("boom")
+
+        shutdown_called = False
+        orig_shutdown = relay._shutdown_relay_state
+
+        async def _wrap_shutdown(st: relay.RelayState) -> None:
+            nonlocal shutdown_called
+            shutdown_called = True
+            await orig_shutdown(st)
+
+        with (
+            mock.patch.object(asyncio, "start_server", side_effect=_cap_srv),
+            mock.patch.object(relay, "drive_task_worker", side_effect=_boom_worker),
+            mock.patch.object(relay, "_shutdown_relay_state", side_effect=_wrap_shutdown),
+        ):
+            serve_task = asyncio.create_task(relay.serve("127.0.0.1", 0, TEST_SECRET))
+            await asyncio.wait_for(srv_ready, timeout=2.0)
+            await asyncio.wait_for(worker_failed.wait(), timeout=2.0)
+            serve_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(serve_task, timeout=4.0)
+        self.assertTrue(shutdown_called)
+
 
 if __name__ == "__main__":
     unittest.main()
