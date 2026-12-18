@@ -34,6 +34,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.device_registry import DeviceRegistry, validate_nickname  # noqa: E402
 from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
+from core.safe_fs import atomic_write_regular_file, fsync_parent_dir, read_regular_file  # noqa: E402
 from core.version import APP_VERSION  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
@@ -56,16 +57,21 @@ _bridge = _load_bridge_module()
 DesktopBatchExecutor = _bridge.DesktopBatchExecutor
 
 
+_MAX_CONFIG_BYTES = 65_536
+_MAX_SECRET_BYTES = 4_096
+_MAX_TASK_BYTES = 2 * 1024 * 1024
+
+
+def _read_json_safe(path: Path, limit: int) -> dict[str, Any] | None:
+    raw = read_regular_file(path, limit=limit)
+    if raw is None:
+        return None
+    doc = json.loads(raw.decode("utf-8"))
+    return doc if isinstance(doc, dict) else None
+
+
 def _write_0600(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
-    raw = text.encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+    atomic_write_regular_file(path, text.encode("utf-8"), mode=0o600)
 
 
 def _ensure_0700_bus_tree(bus_root: Path, nickname: str) -> tuple[Path, Path]:
@@ -96,31 +102,34 @@ def resolve_desktop_relay_credentials(
     )
 
     desk_cfg = secrets_dir / "desktop_relay_config.json"
-    if desk_cfg.is_file():
+    if os.path.lexists(desk_cfg):
         try:
-            doc = json.loads(desk_cfg.read_text(encoding="utf-8"))
-            if not relay_url:
+            doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
+            if doc is not None and not relay_url:
                 relay_url = str(doc.get("relay_http_url") or "").strip()
         except Exception:
             pass
 
     vault_cfg = secrets_dir / "mobile_pairing_vault_v2.json"
-    if vault_cfg.is_file():
+    if os.path.lexists(vault_cfg):
         try:
-            doc = json.loads(vault_cfg.read_text(encoding="utf-8"))
-            if not relay_url and explicit_relay_url != "__DISABLE__":
-                # Only auto-load vault URL if relay_secret or desktop_relay_config is present
-                if desk_cfg.is_file() or os.environ.get("CHAOS_RELAY_URL"):
-                    relay_url = str(doc.get("relay_http_url") or "").strip()
-            if not relay_secret:
-                relay_secret = str(doc.get("relay_secret_hex") or "").strip()
+            doc = _read_json_safe(vault_cfg, _MAX_CONFIG_BYTES)
+            if doc is not None:
+                if not relay_url and explicit_relay_url != "__DISABLE__":
+                    # Only auto-load vault URL if relay_secret or desktop_relay_config is present
+                    if desk_cfg.is_file() or os.environ.get("CHAOS_RELAY_URL"):
+                        relay_url = str(doc.get("relay_http_url") or "").strip()
+                if not relay_secret:
+                    relay_secret = str(doc.get("relay_secret_hex") or "").strip()
         except Exception:
             pass
 
     sec_file = secrets_dir / "relay_hmac_secret.hex"
-    if not relay_secret and sec_file.is_file():
+    if not relay_secret and os.path.lexists(sec_file):
         try:
-            relay_secret = sec_file.read_text(encoding="utf-8").strip()
+            raw_sec = read_regular_file(sec_file, limit=_MAX_SECRET_BYTES)
+            if raw_sec is not None:
+                relay_secret = raw_sec.decode("utf-8").strip()
         except Exception:
             pass
 
@@ -205,19 +214,21 @@ class StandaloneDesktopDaemon:
 
         if old_queue_dir.is_dir() and old_queue_dir != new_queue_dir:
             for pending in sorted(old_queue_dir.glob("task-*.json")):
-                if pending.is_file() and not pending.name.startswith("DONE_"):
+                if not pending.is_symlink() and pending.is_file() and not pending.name.startswith("DONE_"):
                     dest = new_queue_dir / pending.name
                     if not dest.exists():
                         pending.rename(dest)
+                        fsync_parent_dir(dest)
             if not any(old_queue_dir.iterdir()):
                 old_queue_dir.rmdir()
 
         if old_results_dir.is_dir() and old_results_dir != new_results_dir:
             for artifact in sorted(old_results_dir.iterdir()):
-                if artifact.is_file() and not artifact.name.startswith("DONE_"):
+                if not artifact.is_symlink() and artifact.is_file() and not artifact.name.startswith("DONE_"):
                     dest = new_results_dir / artifact.name
                     if not dest.exists():
                         artifact.rename(dest)
+                        fsync_parent_dir(dest)
             if not any(old_results_dir.iterdir()):
                 old_results_dir.rmdir()
 
@@ -298,7 +309,7 @@ class StandaloneDesktopDaemon:
         return sorted(
             p
             for p in self.queue_dir.glob("task-*.json")
-            if p.is_file() and not p.name.startswith("DONE_")
+            if not p.is_symlink() and p.is_file() and not p.name.startswith("DONE_")
         )
 
     def process_queue_once(self, *, now_ms: int | None = None) -> list[dict[str, Any]]:
@@ -344,10 +355,33 @@ class StandaloneDesktopDaemon:
             return []
 
         for task_file in pending_files:
+            if task_file.is_symlink():
+                continue
             claimed_path = task_file.with_name(f"DONE_{task_file.name}")
             task_file.rename(claimed_path)
+            fsync_parent_dir(claimed_path)
 
-            raw_doc = json.loads(claimed_path.read_text(encoding="utf-8"))
+            try:
+                raw_doc = _read_json_safe(claimed_path, _MAX_TASK_BYTES)
+            except Exception:
+                raw_doc = None
+            if raw_doc is None:
+                task_id = task_file.stem.replace("task-", "", 1)
+                result_doc = {
+                    "task_id": task_id,
+                    "target_nickname": self.nickname,
+                    "target_slot": "desktop",
+                    "status": "error",
+                    "ok": False,
+                    "error_code": "TASK_FILE_INVALID",
+                    "error": "Task file is non-regular, oversized, or invalid JSON",
+                    "steps_executed": 0,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+                out_file = self.results_dir / f"result-{task_id}.json"
+                _write_0600(out_file, json.dumps(result_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+                processed_results.append(result_doc)
+                continue
             task_id = str(raw_doc.get("task_id") or task_file.stem.replace("task-", "", 1))
             try:
                 exec_res = self.executor.execute_verified_envelope_v3(

@@ -83,14 +83,14 @@ def evaluate_item_preconditions(
         needle = str(pre["expect_node_present"] or "").strip()
         expected_summary["node_present"] = needle
         nodes = list(obs.get("present_nodes") or obs.get("nodes") or [])
-        if needle and not any(_node_matches(n, needle) for n in nodes):
+        if not needle or not any(_node_matches(n, needle) for n in nodes):
             return False, "PRECONDITION_MISMATCH:expect_node_present", expected_summary, obs
 
     if "expect_node_absent" in pre:
         needle = str(pre["expect_node_absent"] or "").strip()
         expected_summary["node_absent"] = needle
         nodes = list(obs.get("present_nodes") or obs.get("nodes") or [])
-        if needle and any(_node_matches(n, needle) for n in nodes):
+        if not needle or any(_node_matches(n, needle) for n in nodes):
             return False, "PRECONDITION_MISMATCH:expect_node_absent", expected_summary, obs
 
     if "expect_window_title" in pre:

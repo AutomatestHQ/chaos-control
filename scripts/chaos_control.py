@@ -1244,15 +1244,27 @@ def cmd_devices(args: argparse.Namespace) -> int:
         enriched = []
         for d in devices:
             item = dict(d)
-            item.setdefault(
-                "readiness",
-                {
-                    "platform": d.get("platform", ""),
-                    "background_ready": True,
-                    "guide_ready": True,
-                    "requires_elevation": False,
-                },
-            )
+            if "readiness" not in item:
+                if d.get("slot") == "desktop":
+                    try:
+                        bridge = _load_desktop_bridge()
+                        adapter = bridge.select_os_ui_adapter(d.get("platform") or None)
+                        item["readiness"] = adapter.readiness_probe()
+                    except Exception:
+                        item["readiness"] = {
+                            "platform": d.get("platform", ""),
+                            "background_ready": False,
+                            "guide_ready": False,
+                            "requires_elevation": False,
+                        }
+                else:
+                    item["readiness"] = {
+                        "platform": d.get("platform", ""),
+                        "background_ready": False,
+                        "foreground_ready": False,
+                        "guide_ready": False,
+                        "requires_elevation": False,
+                    }
             enriched.append(item)
         print(
             json.dumps(

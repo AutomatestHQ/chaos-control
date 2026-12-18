@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from core.safe_fs import atomic_write_regular_file, read_regular_file
 from security import chaos_crypto as cc
 
 REGISTRY_SCHEMA = "chaos-device-registry/v3"
@@ -73,15 +74,11 @@ def _normalize_alias(alias: str) -> str:
     return " ".join((alias or "").strip().lower().split())
 
 
+_MAX_REGISTRY_BYTES = 1024 * 1024
+
+
 def _write_0600(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    raw = text.encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+    atomic_write_regular_file(path, text.encode("utf-8"), mode=0o600)
 
 
 class DeviceRegistry:
@@ -158,9 +155,16 @@ class DeviceRegistry:
             raise cc.ChaosSecurityError("REGISTRY_MALFORMED", "Invalid slots map in registry.json")
 
     def _load_or_init(self) -> dict[str, Any]:
-        if self.path.is_file():
-            os.chmod(self.path, 0o600)
-            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        if os.path.lexists(self.path):
+            raw = read_regular_file(self.path, limit=_MAX_REGISTRY_BYTES)
+            if raw is None:
+                raise cc.ChaosSecurityError(
+                    "REGISTRY_MALFORMED",
+                    "registry.json is non-regular (symlink/FIFO) or exceeds size cap",
+                )
+            if os.name == "posix":
+                os.chmod(self.path, 0o600)
+            doc = json.loads(raw.decode("utf-8"))
             self._verify_doc(doc)
             return doc
 
@@ -183,7 +187,13 @@ class DeviceRegistry:
         return signed
 
     def reload(self) -> dict[str, Any]:
-        doc = json.loads(self.path.read_text(encoding="utf-8"))
+        raw = read_regular_file(self.path, limit=_MAX_REGISTRY_BYTES)
+        if raw is None:
+            raise cc.ChaosSecurityError(
+                "REGISTRY_MALFORMED",
+                "registry.json is missing, non-regular (symlink/FIFO), or exceeds size cap",
+            )
+        doc = json.loads(raw.decode("utf-8"))
         self._verify_doc(doc)
         self._data = doc
         return doc
