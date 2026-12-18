@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""
+campaign_runner.py - 4-Phase Single-Upfront-Approval Campaign Runner & Precondition Guard.
+
+Enforces the permanent ChaosControl Single-Approval Law:
+  - Phase 0 (INVESTIGATE): silent read-only investigation (0 approvals).
+  - Phase 1 (APPROVE_ONCE): mints at most 1 CampaignApprovalLease upfront (MAX_APPROVALS=1).
+  - Phase 2 (EXECUTE_SILENTLY): single-process multi-wave execution (0 mid-run prompts);
+    unexpected UI state skips only the affected item_id (SKIPPED_LEFT_UNTOUCHED) and defers
+    it to unexpected_findings[].
+  - Phase 3 (REPORT_ALL): guaranteed finally: stop_bg() teardown + unified report (0 post-run prompts).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import secrets
+import time
+from typing import Any, Callable
+
+from security import chaos_crypto as cc
+
+
+def _node_matches(node: Any, target: str) -> bool:
+    if isinstance(node, str):
+        return target in node
+    if isinstance(node, dict):
+        for key in ("id", "text", "desc", "contentDescription", "content_description", "resource_id"):
+            val = node.get(key)
+            if val is not None and target in str(val):
+                return True
+    return False
+
+
+def evaluate_item_preconditions(
+    preconditions: dict[str, Any] | None,
+    observed_state: dict[str, Any] | None,
+) -> tuple[bool, str | None, dict[str, Any], dict[str, Any]]:
+    """
+    Evaluate declarative mobile/desktop item preconditions against live observed UI state.
+    Returns `(passed, reason, expected_state, observed_state)`.
+    """
+    pre = dict(preconditions or {})
+    obs = dict(observed_state or {})
+    if not pre:
+        return True, None, {}, obs
+
+    expected_summary: dict[str, Any] = {}
+
+    if "expect_package" in pre:
+        exp_pkg = str(pre["expect_package"] or "").strip()
+        expected_summary["package"] = exp_pkg
+        if str(obs.get("package") or "").strip() != exp_pkg:
+            return False, "PRECONDITION_MISMATCH:expect_package", expected_summary, obs
+
+    if "expect_header" in pre:
+        exp_hdr = str(pre["expect_header"] or "").strip()
+        expected_summary["header"] = exp_hdr
+        if str(obs.get("header") or "").strip() != exp_hdr:
+            return False, "PRECONDITION_MISMATCH:expect_header", expected_summary, obs
+
+    if "expect_empty_composer" in pre:
+        exp_empty = bool(pre["expect_empty_composer"])
+        expected_summary["composer_empty"] = exp_empty
+        if "composer_empty" in obs:
+            obs_empty = bool(obs["composer_empty"])
+        else:
+            obs_len = int(obs.get("composer_text_len", len(str(obs.get("composer_text") or ""))))
+            obs_empty = obs_len == 0
+        if obs_empty != exp_empty:
+            return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
+
+    if "forbid_unread_drift" in pre and bool(pre["forbid_unread_drift"]):
+        expected_summary["unread_badge_delta"] = 0
+        if int(obs.get("unread_badge_delta", 0)) != 0 or bool(obs.get("unread_drift", False)):
+            return False, "PRECONDITION_MISMATCH:forbid_unread_drift", expected_summary, obs
+
+    if "expect_node_present" in pre:
+        needle = str(pre["expect_node_present"] or "").strip()
+        expected_summary["node_present"] = needle
+        nodes = list(obs.get("present_nodes") or obs.get("nodes") or [])
+        if needle and not any(_node_matches(n, needle) for n in nodes):
+            return False, "PRECONDITION_MISMATCH:expect_node_present", expected_summary, obs
+
+    if "expect_node_absent" in pre:
+        needle = str(pre["expect_node_absent"] or "").strip()
+        expected_summary["node_absent"] = needle
+        nodes = list(obs.get("present_nodes") or obs.get("nodes") or [])
+        if needle and any(_node_matches(n, needle) for n in nodes):
+            return False, "PRECONDITION_MISMATCH:expect_node_absent", expected_summary, obs
+
+    if "expect_window_title" in pre:
+        exp_title = str(pre["expect_window_title"] or "").strip()
+        expected_summary["window_title"] = exp_title
+        if str(obs.get("window_title") or "").strip() != exp_title:
+            return False, "PRECONDITION_MISMATCH:expect_window_title", expected_summary, obs
+
+    if "expect_focused_role" in pre:
+        exp_role = str(pre["expect_focused_role"] or "").strip()
+        expected_summary["focused_role"] = exp_role
+        if str(obs.get("focused_role") or "").strip() != exp_role:
+            return False, "PRECONDITION_MISMATCH:expect_focused_role", expected_summary, obs
+
+    if "expect_empty_input" in pre:
+        exp_empty_in = bool(pre["expect_empty_input"])
+        expected_summary["input_empty"] = exp_empty_in
+        if "input_empty" in obs:
+            obs_empty_in = bool(obs["input_empty"])
+        else:
+            obs_in_len = int(obs.get("input_text_len", len(str(obs.get("input_text") or ""))))
+            obs_empty_in = obs_in_len == 0
+        if obs_empty_in != exp_empty_in:
+            return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
+
+    if "expect_element_text" in pre:
+        exp_txt = str(pre["expect_element_text"] or "").strip()
+        expected_summary["element_text"] = exp_txt
+        if str(obs.get("element_text") or "").strip() != exp_txt:
+            return False, "PRECONDITION_MISMATCH:expect_element_text", expected_summary, obs
+
+    return True, None, expected_summary, obs
+
+
+def execute_item_groups_with_deferral(
+    item_groups: list[dict[str, Any]],
+    *,
+    step_executor: Callable[[dict[str, Any], int, int], dict[str, Any]],
+    observe_state: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
+    wave_index: int = 0,
+    now_ms: int | None = None,
+    slot: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """
+    Execute pre-approved item_groups[] sequentially.
+    Any precondition mismatch or item-level UI failure records an UnexpectedFinding
+    (`SKIPPED_LEFT_UNTOUCHED`), runs optional read-only `recovery_nav`, and continues
+    to remaining items without halting or prompting.
+    """
+    executed_actions: list[dict[str, Any]] = []
+    unexpected_findings: list[dict[str, Any]] = []
+    transport_aborted = False
+
+    def _ts() -> int:
+        return int(now_ms if now_ms is not None else round(time.time() * 1000))
+
+    for g_idx, grp in enumerate(item_groups):
+        item_id = str(grp.get("item_id") or f"item_{g_idx}")
+        preconditions = grp.get("preconditions") if isinstance(grp.get("preconditions"), dict) else {}
+        steps = grp.get("steps") if isinstance(grp.get("steps"), list) else []
+        recovery_nav = grp.get("recovery_nav") if isinstance(grp.get("recovery_nav"), list) else []
+
+        observed = (
+            observe_state(grp, wave_index)
+            if observe_state is not None
+            else (grp.get("observed_state") if isinstance(grp.get("observed_state"), dict) else {})
+        )
+        ok_pre, reason, exp_state, obs_state = evaluate_item_preconditions(preconditions, observed)
+        if not ok_pre:
+            if recovery_nav:
+                cc.validate_phase0_investigate_steps(recovery_nav, slot=slot)
+                for r_idx, r_step in enumerate(recovery_nav):
+                    step_executor(r_step, wave_index, r_idx)
+            unexpected_findings.append({
+                "item_id": item_id,
+                "wave_index": wave_index,
+                "step_index": 0,
+                "reason": reason or "PRECONDITION_MISMATCH",
+                "expected_state": exp_state,
+                "observed_state": obs_state,
+                "action": "SKIPPED_LEFT_UNTOUCHED",
+                "timestamp_ms": _ts(),
+            })
+            continue
+
+        for s_idx, step in enumerate(steps):
+            try:
+                res = step_executor(step, wave_index, s_idx)
+                if isinstance(res, dict) and res.get("ok") is False:
+                    unexpected_findings.append({
+                        "item_id": item_id,
+                        "wave_index": wave_index,
+                        "step_index": s_idx,
+                        "reason": f"STEP_FAILED:{res.get('error', 'unknown')}",
+                        "expected_state": exp_state,
+                        "observed_state": obs_state,
+                        "action": "SKIPPED_LEFT_UNTOUCHED",
+                        "timestamp_ms": _ts(),
+                    })
+                    if recovery_nav:
+                        cc.validate_phase0_investigate_steps(recovery_nav, slot=slot)
+                        for r_idx, r_step in enumerate(recovery_nav):
+                            step_executor(r_step, wave_index, r_idx)
+                    break
+                executed_actions.append({
+                    "item_id": item_id,
+                    "wave_index": wave_index,
+                    "step_index": s_idx,
+                    "cmd": str(step.get("cmd") or ""),
+                    "result": res if isinstance(res, dict) else {"ok": True, "value": res},
+                })
+            except cc.ChaosSecurityError:
+                raise
+            except Exception as exc:
+                unexpected_findings.append({
+                    "item_id": item_id,
+                    "wave_index": wave_index,
+                    "step_index": s_idx,
+                    "reason": f"EXECUTION_EXCEPTION:{exc}",
+                    "expected_state": exp_state,
+                    "observed_state": obs_state,
+                    "action": "SKIPPED_LEFT_UNTOUCHED",
+                    "timestamp_ms": _ts(),
+                })
+                transport_aborted = True
+                break
+        if transport_aborted:
+            break
+
+    return executed_actions, unexpected_findings, transport_aborted
+
+
+class CampaignRunner:
+    """
+    Single-process orchestrator for the 4-phase Single-Approval Law:
+      Phase 0 (INVESTIGATE) -> Phase 1 (APPROVE_ONCE) -> Phase 2 (EXECUTE_SILENTLY) -> Phase 3 (REPORT_ALL).
+    """
+
+    def __init__(self, budget_guard: cc.ApprovalBudgetGuard | None = None) -> None:
+        self.budget_guard = budget_guard or cc.ApprovalBudgetGuard()
+
+    def investigate(
+        self,
+        readonly_spec: dict[str, Any],
+        *,
+        step_executor: Callable[[dict[str, Any]], dict[str, Any]],
+        stop_bg_fn: Callable[[], Any] | None = None,
+        ephemeral_bg: bool = True,
+        slot: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute Phase 0 silent read-only investigation (0 approvals; mutations blocked)."""
+        steps = cc.validate_phase0_investigate_steps(readonly_spec, slot=slot)
+        observations: list[dict[str, Any]] = []
+        stop_bg_invoked = False
+        try:
+            for idx, step in enumerate(steps):
+                cmd = str(step.get("cmd") or "").strip().lower()
+                if cmd in ("stop_bg", "session.close") and stop_bg_fn is not None:
+                    stop_bg_fn()
+                    stop_bg_invoked = True
+                    observations.append({"step_index": idx, "cmd": cmd, "ok": True})
+                    continue
+                res = step_executor(step)
+                observations.append({
+                    "step_index": idx,
+                    "cmd": cmd,
+                    "result": res if isinstance(res, dict) else {"ok": True, "value": res},
+                })
+        finally:
+            if ephemeral_bg and not stop_bg_invoked and stop_bg_fn is not None:
+                stop_bg_fn()
+                stop_bg_invoked = True
+
+        return {
+            "ok": True,
+            "phase": "INVESTIGATE",
+            "approvals_consumed": 0,
+            "teardown_stop_bg_verified": stop_bg_invoked if ephemeral_bg else True,
+            "observations": observations,
+        }
+
+    def seal_lease(
+        self,
+        plan: dict[str, Any],
+        *,
+        campaign_id: str | None = None,
+        target_nickname: str = "",
+        target_slot: str = "mobile",
+        target_device_spki_sha256: str = "",
+        owner_kid: str = "",
+        ttl_ms: int = cc.DEFAULT_CAMPAIGN_LEASE_TTL_MS,
+        max_waves: int = cc.DEFAULT_MAX_WAVES,
+        wave_index: int = 0,
+        now_ms: int | None = None,
+    ) -> cc.CampaignApprovalLease:
+        """
+        Phase 1: Consume the single upfront approval (MAX_APPROVALS=1) and mint one
+        CampaignApprovalLease. A 2nd invocation for the same campaign_id raises ApprovalBudgetExceededError.
+        """
+        cid = str(campaign_id or plan.get("campaign_id") or f"camp-{secrets.token_hex(8)}").strip()
+        approved_items = plan.get("approved_items")
+        if approved_items is None:
+            approved_items = plan.get("waves") or plan.get("item_groups") or plan.get("steps") or []
+        plan_digest = cc.compute_plan_digest_sha256(approved_items)
+        self.budget_guard.consume_single_upfront_approval(cid, plan_digest)
+
+        curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        steps_digest = cc.compute_steps_sha256(plan)
+        return cc.CampaignApprovalLease(
+            campaign_id=cid,
+            plan_digest_sha256=plan_digest,
+            steps_sha256=steps_digest,
+            issued_at_ms=curr_ms,
+            expires_at_ms=curr_ms + int(ttl_ms),
+            target_nickname=target_nickname,
+            target_slot=target_slot,
+            target_device_spki_sha256=target_device_spki_sha256,
+            owner_kid=owner_kid,
+            wave_index=wave_index,
+            max_waves=max_waves,
+            phase="EXECUTE_SILENTLY",
+            max_approval_budget=cc.MAX_APPROVALS,
+            approvals_consumed=1,
+            mid_run_approval_policy="FORBIDDEN",
+            post_run_approval_policy="FORBIDDEN",
+            unexpected_policy="SKIP_AND_DEFER_TO_END_REPORT",
+        )
+
+    def run_preapproved_campaign(
+        self,
+        plan: dict[str, Any],
+        lease: cc.CampaignApprovalLease,
+        *,
+        step_executor: Callable[[dict[str, Any], int, int], dict[str, Any]],
+        observe_state: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
+        stop_bg_fn: Callable[[], Any],
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """
+        Phase 2 + Phase 3 single-process multi-wave executor.
+        Guarantees 0 mid-run/post-run approvals, SKIP_AND_DEFER_TO_END_REPORT on unexpected UI drift,
+        and exactly-once `finally: stop_bg_fn()` teardown.
+        """
+        if not isinstance(lease, cc.CampaignApprovalLease):
+            raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "CampaignApprovalLease required")
+        self.budget_guard.lock_from_lease(lease)
+
+        containers = [k for k in ("steps", "item_groups", "waves") if plan.get(k) is not None]
+        if len(containers) > 1 or ("cmd" in plan and ("item_groups" in plan or "waves" in plan)):
+            raise cc.ChaosSecurityError(
+                "PAYLOAD_INVALID",
+                f"Campaign plan cannot mix action containers {containers}",
+            )
+
+        approved_items = plan.get("approved_items")
+        if approved_items is None:
+            approved_items = plan.get("waves") or plan.get("item_groups") or plan.get("steps") or []
+        expected_plan_digest = cc.compute_plan_digest_sha256(approved_items)
+        if not hmac.compare_digest(expected_plan_digest.encode("ascii"), lease.plan_digest_sha256.encode("ascii")):
+            raise cc.ChaosSecurityError(
+                "PLAN_DIGEST_MISMATCH",
+                "Campaign plan does not match signed CampaignApprovalLease plan_digest_sha256",
+            )
+
+        if not lease.steps_sha256:
+            raise cc.ChaosSecurityError(
+                "STEPS_DIGEST_MISMATCH",
+                "CampaignApprovalLease requires steps_sha256 bound to approved plan",
+            )
+        expected_steps_digest = cc.compute_steps_sha256(plan)
+        if not hmac.compare_digest(expected_steps_digest.encode("ascii"), lease.steps_sha256.encode("ascii")):
+            raise cc.ChaosSecurityError(
+                "STEPS_DIGEST_MISMATCH",
+                "Campaign plan steps/item_groups/waves do not match signed lease steps_sha256",
+            )
+
+        curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        if curr_ms > lease.expires_at_ms:
+            raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease has expired")
+
+        waves = plan.get("waves")
+        if not isinstance(waves, list):
+            if isinstance(plan.get("item_groups"), list):
+                waves = [{"wave_index": lease.wave_index, "item_groups": plan["item_groups"]}]
+            elif isinstance(plan.get("steps"), list):
+                waves = [{
+                    "wave_index": lease.wave_index,
+                    "item_groups": [{"item_id": "batch_0", "preconditions": {}, "steps": plan["steps"]}],
+                }]
+            else:
+                waves = []
+
+        target_slot = lease.target_slot or "desktop"
+        for wave in waves:
+            w_groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
+            if w_groups:
+                cc.validate_task_commands_v3({"item_groups": w_groups}, target_slot)
+
+        allowed_step_digests = set(getattr(lease, "_step_digests", ()))
+
+        def _checked_step_executor(step: dict[str, Any], w_idx: int, s_idx: int) -> dict[str, Any]:
+            step_now = int(now_ms if now_ms is not None else round(time.time() * 1000))
+            if step_now > lease.expires_at_ms:
+                raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease expired mid-wave")
+            if allowed_step_digests:
+                cand = hashlib.sha256(
+                    json.dumps(step, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+                if cand not in allowed_step_digests:
+                    raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "Step not present in CampaignApprovalLease")
+            return step_executor(step, w_idx, s_idx)
+
+        if len(waves) > lease.max_waves:
+            raise cc.ChaosSecurityError(
+                "WAVE_BUDGET_EXCEEDED",
+                f"Wave count ({len(waves)}) exceeds lease max_waves ({lease.max_waves})",
+            )
+
+        executed_actions: list[dict[str, Any]] = []
+        unexpected_findings: list[dict[str, Any]] = []
+        stop_bg_calls = 0
+        transport_aborted = False
+
+        try:
+            for w_pos, wave in enumerate(waves):
+                w_idx = int(wave.get("wave_index", w_pos))
+                if w_idx < 0 or w_idx >= lease.max_waves:
+                    raise cc.ChaosSecurityError("WAVE_BUDGET_EXCEEDED", f"wave_index {w_idx} out of bounds")
+                scroll_steps = wave.get("scroll_steps") or []
+                if scroll_steps:
+                    cc.validate_phase0_investigate_steps(scroll_steps, slot=lease.target_slot or None)
+                    for s_idx, sc_step in enumerate(scroll_steps):
+                        _checked_step_executor(sc_step, w_idx, s_idx)
+
+                groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
+                acts, finds, aborted = execute_item_groups_with_deferral(
+                    groups,
+                    step_executor=_checked_step_executor,
+                    observe_state=observe_state,
+                    wave_index=w_idx,
+                    now_ms=now_ms,
+                    slot=lease.target_slot or None,
+                )
+                executed_actions.extend(acts)
+                unexpected_findings.extend(finds)
+                if aborted:
+                    transport_aborted = True
+                    break
+        except cc.ChaosSecurityError:
+            raise
+        except Exception as exc:
+            unexpected_findings.append({
+                "item_id": "wave_transport",
+                "wave_index": 0,
+                "step_index": 0,
+                "reason": f"TRANSPORT_EXCEPTION:{exc}",
+                "expected_state": {},
+                "observed_state": {},
+                "action": "SKIPPED_LEFT_UNTOUCHED",
+                "timestamp_ms": int(now_ms if now_ms is not None else round(time.time() * 1000)),
+            })
+            transport_aborted = True
+        finally:
+            stop_bg_fn()
+            stop_bg_calls += 1
+
+        status = "COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED"
+        return {
+            "ok": not transport_aborted,
+            "campaign_id": lease.campaign_id,
+            "phase": "REPORT_ALL",
+            "status": status,
+            "approvals_before_execution": lease.approvals_consumed,
+            "approvals_during_execution": 0,
+            "approvals_after_execution": 0,
+            "teardown_stop_bg_verified": stop_bg_calls == 1,
+            "executed_actions": executed_actions,
+            "unexpected_findings": unexpected_findings,
+        }

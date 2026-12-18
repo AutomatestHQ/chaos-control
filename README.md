@@ -30,6 +30,7 @@ Zero-Trust, multi-device, zero-popup background automation engine (`AutomatestHQ
 - **Live Multi-Device Manager & `Relay v1.3.0`**: Real-time `mobile` + `desktop` presence (`GET /devices`, `POST /devices/heartbeat` with `45s` staleness expiry), validated live device renaming (`POST /devices/rename`, `^[a-z0-9][a-z0-9_-]{1,23}$`) pushed over WebSocket (`device_renamed`) and desktop heartbeats, and 1-tap remote disconnect/reconnect (`POST /devices/disconnect`).
 - **Android 15/16 Edge-to-Edge `WindowInsets` & `Open ChaosTerminal` Integration**: `MainActivity.java` applies `WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()` padding with `WindowInsetsController` Light/Dark status-bar appearance and exposes a conditional Electric Cyan **`Open ChaosTerminal`** launcher button via Android 11+ `<queries>` (`io.shafthq.chaosterm.android` / `org.automatest.chaosterminal`).
 - **2-Slot Signed Multi-Device Registry (`core/device_registry.py`)**: Enforces at most **1 active `mobile` (`android`)** and **1 active `desktop` (`linux` | `windows` | `macos`)** slot per owner vault, with bilingual English/Arabic aliases (`phone`/`موبايلي`, `pc`/`workstation`/`جهازي`), `ECDSA P-256`-signed `registry.json`, live `rename_device`, explicit `rotate=True` key rotation, and `revoked_spkis` tombstoning.
+- **Single-Upfront-Approval Law (`MAX_APPROVALS=1`, `ChaosEnvelope v3.2`)**: Enforces the 4-phase lifecycle (`INVESTIGATE -> APPROVE_ONCE -> EXECUTE_SILENTLY -> REPORT_ALL`) across Python CLI, Gemini client, Relay `CampaignLeaseLedger`, Android `ChaosEnvelopeVerifier`/`ShaftMcpMobileAdapter`, and Desktop Daemon. Phase 0 runs silently with 0 approvals and blocks every mutating opcode; Phase 1 mints at most one `CampaignApprovalLease` (`409 APPROVAL_BUDGET_EXCEEDED` on duplicate prompt, `403 UNLEASED_MUTATION_FORBIDDEN` on unleased mutating `/rpc`); Phase 2 evaluates item `preconditions` and defers unexpected UI drift via `SKIP_AND_DEFER_TO_END_REPORT` (`unexpected_findings[]`) without halting healthy items; Phase 3 guarantees `finally: stop_bg()` teardown. See [ADR-003](docs/ADR-003-single-upfront-approval-law.md).
 - **Single-Approval `BatchApprovalLease` (`ChaosEnvelope v3`)**: Binds `steps_sha256` and target device SPKI inside canonical AAD and owner `ECDSA P-256` signature so pre-authorized multi-step batches run end-to-end with **zero per-step `require_user_confirmation` popups** while blocking tampered steps (`STEPS_DIGEST_MISMATCH`) and cross-device replay (`TARGET_DEVICE_MISMATCH`).
 
 ## Quick Start — Build & Seal a Real Owner-Locked Release APK
@@ -83,6 +84,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 
 ```bash
 python3 scripts/ci/check_zero_pii.py
+python3 scripts/ci/check_single_approval_law.py
 PYTHONPATH=.:relay-server python3 -m unittest discover -s relay-server/tests -v
 PYTHONPATH=.:relay-server python3 -m unittest discover -s tests -v
 ```

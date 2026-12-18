@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""
+check_single_approval_law.py - Static CI Guardrail for ChaosControl Single-Upfront-Approval Law.
+
+Enforces across Python (`core/`, `security/`, `scripts/`, `relay-server/`, `desktop-agent/`, `gemini-client/`)
+and Java (`android-app/`):
+  1. Zero interactive `input(` calls in runtime execution, batch, adapter, daemon, or verifier paths.
+  2. `MAX_APPROVALS == 1` and `mid_run_approval_policy == "FORBIDDEN"` / `post_run_approval_policy == "FORBIDDEN"`.
+  3. Zero mutating opcodes in `PHASE0_READONLY_OPS`, plus strict Python <-> Java parity on `PHASE0_READONLY_OPS`.
+  4. Campaign execution paths guarantee `finally` `stop_bg` teardown and `unexpected_findings` reporting.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import re
+import sys
+from pathlib import Path
+
+RUNTIME_PYTHON_FILES = (
+    "core/campaign_runner.py",
+    "security/chaos_crypto.py",
+    "scripts/chaos_control.py",
+    "relay-server/chaos_control_relay.py",
+    "desktop-agent/chaos_desktop_daemon.py",
+    "desktop-agent/shaft_mcp_bridge.py",
+    "gemini-client/chaos_control_client.py",
+)
+
+JAVA_VERIFIER_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ChaosEnvelopeVerifier.java"
+JAVA_ADAPTER_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ShaftMcpMobileAdapter.java"
+JAVA_SERVICE_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ChaosRelayService.java"
+
+
+def _extract_java_string_set(java_src: str, const_name: str) -> set[str]:
+    m = re.search(
+        rf"public static final Set<String>\s+{re.escape(const_name)}\s*=.*?Arrays\.asList\((.*?)\)\s*\)\s*\);",
+        java_src,
+        flags=re.DOTALL,
+    )
+    if not m:
+        raise ValueError(f"Could not locate Java constant {const_name}")
+    return set(re.findall(r'"([^"]+)"', m.group(1)))
+
+
+def _extract_python_frozenset(py_src: str, const_name: str) -> set[str]:
+    tree = ast.parse(py_src)
+    for node in tree.body:
+        target_name = None
+        value_node = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        if target_name == const_name and isinstance(value_node, ast.Call):
+            if len(value_node.args) == 1 and isinstance(value_node.args[0], (ast.Set, ast.List, ast.Tuple)):
+                return {
+                    elt.value
+                    for elt in value_node.args[0].elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                }
+    raise ValueError(f"Could not locate Python frozenset {const_name}")
+
+
+def audit_single_approval_law(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+
+    # 1. AST scan for interactive input() calls in runtime modules
+    for rel in RUNTIME_PYTHON_FILES:
+        fpath = repo_root / rel
+        if not fpath.is_file():
+            errors.append(f"Missing runtime file: {rel}")
+            continue
+        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
+                errors.append(f"Interactive input() forbidden in runtime path: {rel}:{node.lineno}")
+
+    # 2. MAX_APPROVALS == 1 & policy checks in Python + Java
+    crypto_src = (repo_root / "security/chaos_crypto.py").read_text(encoding="utf-8")
+    java_verifier_src = (repo_root / JAVA_VERIFIER_REL).read_text(encoding="utf-8")
+
+    if not re.search(r"^\s*MAX_APPROVALS(?:\s*:\s*int)?\s*=\s*1\b", crypto_src, flags=re.MULTILINE):
+        errors.append("security/chaos_crypto.py must define MAX_APPROVALS = 1")
+    if not re.search(r"public static final int MAX_APPROVALS\s*=\s*1\s*;", java_verifier_src):
+        errors.append(f"{JAVA_VERIFIER_REL} must define MAX_APPROVALS = 1")
+    if 'mid_run_approval_policy != "FORBIDDEN"' not in crypto_src:
+        errors.append("CampaignApprovalLease must enforce mid_run_approval_policy == 'FORBIDDEN'")
+    if 'post_run_approval_policy != "FORBIDDEN"' not in crypto_src:
+        errors.append("CampaignApprovalLease must enforce post_run_approval_policy == 'FORBIDDEN'")
+
+    # 3. Phase 0 read-only vs mutating disjointness + Python/Java parity
+    try:
+        py_mobile_ro = _extract_python_frozenset(crypto_src, "MOBILE_PHASE0_READONLY_OPS")
+        py_desktop_extra = _extract_python_frozenset(crypto_src, "DESKTOP_READONLY_EXTRA_OPS")
+        py_mutating = _extract_python_frozenset(crypto_src, "MUTATING_OPS")
+        java_ro = _extract_java_string_set(java_verifier_src, "PHASE0_READONLY_OPS")
+        java_mut = _extract_java_string_set(java_verifier_src, "MUTATING_OPS")
+    except Exception as exc:
+        errors.append(f"Opcode set extraction failed: {exc}")
+        return errors
+
+    py_all_ro = py_mobile_ro | py_desktop_extra
+    if py_all_ro & py_mutating:
+        errors.append(f"Python PHASE0_READONLY_OPS overlaps MUTATING_OPS: {sorted(py_all_ro & py_mutating)}")
+    if java_ro & java_mut:
+        errors.append(f"Java PHASE0_READONLY_OPS overlaps MUTATING_OPS: {sorted(java_ro & java_mut)}")
+    if py_mobile_ro != java_ro:
+        errors.append(
+            f"Python/Java PHASE0_READONLY_OPS parity drift: "
+            f"py_only={sorted(py_mobile_ro - java_ro)}, java_only={sorted(java_ro - py_mobile_ro)}"
+        )
+    if py_mutating != java_mut:
+        errors.append(
+            f"Python/Java MUTATING_OPS parity drift: "
+            f"py_only={sorted(py_mutating - java_mut)}, java_only={sorted(java_mut - py_mutating)}"
+        )
+
+    # 4. Guaranteed finally stop_bg teardown & unexpected_findings reporting
+    runner_src = (repo_root / "core/campaign_runner.py").read_text(encoding="utf-8")
+    bridge_src = (repo_root / "desktop-agent/shaft_mcp_bridge.py").read_text(encoding="utf-8")
+    relay_src = (repo_root / "relay-server/chaos_control_relay.py").read_text(encoding="utf-8")
+    java_adapter_src = (repo_root / JAVA_ADAPTER_REL).read_text(encoding="utf-8")
+    java_svc_src = (repo_root / JAVA_SERVICE_REL).read_text(encoding="utf-8")
+
+    for label, src, tokens in (
+        ("core/campaign_runner.py", runner_src, ("finally:", "stop_bg_fn", "unexpected_findings")),
+        ("desktop-agent/shaft_mcp_bridge.py", bridge_src, ("finally:", "stop_bg", "unexpected_findings")),
+        ("relay-server/chaos_control_relay.py", relay_src, ("finally:", "stop_bg", "unexpected_findings")),
+        (JAVA_ADAPTER_REL, java_adapter_src, ("finally {", "stopBgFn", "unexpected_findings")),
+        (JAVA_SERVICE_REL, java_svc_src, ("finally {", "ensureStopBgSafe", "unexpected_findings")),
+    ):
+        for tok in tokens:
+            if tok not in src:
+                errors.append(f"Missing mandatory teardown/report invariant '{tok}' in {label}")
+
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="ChaosControl Single-Upfront-Approval Law static CI gate")
+    ap.add_argument(
+        "--repo-root",
+        default=str(Path(__file__).resolve().parents[2]),
+        help="Repository root path",
+    )
+    args = ap.parse_args(argv)
+    root = Path(args.repo_root).resolve()
+
+    errs = audit_single_approval_law(root)
+    if errs:
+        for e in errs:
+            print(f"[FAIL] {e}", file=sys.stderr)
+        return 1
+    print("[PASS] Single-Upfront-Approval Law (MAX_APPROVALS=1, Phase 0 parity, finally stop_bg, unexpected_findings) verified.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

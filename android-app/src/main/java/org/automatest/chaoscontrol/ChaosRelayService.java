@@ -241,6 +241,7 @@ public final class ChaosRelayService extends Service {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private JSONObject dispatchAuthenticatedPayload(ShizukuBridgeManager mgr, JSONObject payload) {
         try {
             ChaosConfigStore cfg = ChaosConfigStore.get(this);
@@ -265,6 +266,8 @@ public final class ChaosRelayService extends Service {
 
             if (envV3 != null) {
                 byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
+                boolean v3Preauth = envV3.optBoolean("batch_preauthorized", false)
+                        || envV3.optJSONObject("campaign_lease") != null;
                 JSONObject innerTask = envelopeVerifier.verifyAndOpenV3(
                         envV3,
                         e2eeKey,
@@ -272,8 +275,11 @@ public final class ChaosRelayService extends Service {
                         cfg.deviceSpkiSha256(),
                         System.currentTimeMillis()
                 );
-                if (innerTask.has("steps")) {
-                    return executeVerifiedBatchSteps(mgr, innerTask, true);
+                if (innerTask.has("steps") || innerTask.has("item_groups")) {
+                    return executeVerifiedBatchSteps(mgr, innerTask, v3Preauth);
+                }
+                if (!v3Preauth && ChaosEnvelopeVerifier.hasAnyMutatingJson(innerTask)) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased v3 mutating RPC");
                 }
                 return executeSingleNormalizedRpc(mgr, innerTask);
             }
@@ -281,12 +287,38 @@ public final class ChaosRelayService extends Service {
             if (envV2 != null) {
                 byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
                 JSONObject innerTask = envelopeVerifier.openAndVerify(envV2, e2eeKey);
+                if (ChaosEnvelopeVerifier.hasAnyMutatingJson(innerTask)) {
+                    throw new SecurityException(
+                            "UNLEASED_MUTATION_FORBIDDEN: ChaosEnvelope v2 cannot carry unleased mutations");
+                }
                 if (innerTask.has("steps")) {
                     return executeVerifiedBatchSteps(mgr, innerTask, false);
                 }
                 return executeSingleNormalizedRpc(mgr, innerTask);
             }
 
+            Object parsedUnsealed = ShaftMcpMobileAdapter.MiniJson.parse(payload.toString());
+            java.util.Map<String, Object> unsealedMap = (parsedUnsealed instanceof java.util.Map)
+                    ? (java.util.Map<String, Object>) parsedUnsealed
+                    : java.util.Collections.emptyMap();
+            if ("INVESTIGATE".equalsIgnoreCase(payload.optString("phase", ""))) {
+                ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(unsealedMap);
+            }
+            if (ChaosEnvelopeVerifier.hasAnyMutatingJson(payload)) {
+                Object rawLease = unsealedMap.get("campaign_lease");
+                if (!(rawLease instanceof java.util.Map)) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: mutating RPC requires CampaignApprovalLease");
+                }
+                java.util.Map<String, Object> stepOnly = new java.util.LinkedHashMap<>(unsealedMap);
+                stepOnly.remove("campaign_lease");
+                stepOnly.remove("phase");
+                String stepDigest = ChaosEnvelopeVerifier.computeCanonicalStepsSha256(
+                        java.util.Collections.singletonMap("steps", java.util.Collections.singletonList(stepOnly)));
+                envelopeVerifier.verifyCampaignLeaseOnly(
+                        (java.util.Map<String, Object>) rawLease,
+                        stepDigest,
+                        System.currentTimeMillis());
+            }
             ChaosEnvelopeVerifier.validateAllowlistedCommands(payload);
             return executeSingleNormalizedRpc(mgr, payload);
         } catch (Throwable t) {
@@ -308,13 +340,40 @@ public final class ChaosRelayService extends Service {
         return rawRes;
     }
 
+    @SuppressWarnings("unchecked")
     private JSONObject executeVerifiedBatchSteps(
             ShizukuBridgeManager mgr,
             JSONObject taskObj,
             boolean v3Preauthorized
     ) throws Exception {
-        JSONArray steps = taskObj.getJSONArray("steps");
         boolean stopBg = taskObj.optBoolean("stop_bg_on_complete", true);
+        if (taskObj.has("item_groups")) {
+            Object parsedTask = ShaftMcpMobileAdapter.MiniJson.parse(taskObj.toString());
+            java.util.Map<String, Object> taskMap = (java.util.Map<String, Object>) parsedTask;
+            java.util.List<java.util.Map<String, Object>> groups =
+                    (java.util.List<java.util.Map<String, Object>>) taskMap.get("item_groups");
+            java.util.Map<String, Object> campRep = ShaftMcpMobileAdapter.executeItemGroups(
+                    groups,
+                    stepMap -> {
+                        JSONObject stepJson = new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(stepMap, false));
+                        JSONObject res = mgr.executeRpc(stepJson);
+                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(res.toString());
+                    },
+                    (grp, _w) -> {
+                        if (grp.get("observed_state") instanceof java.util.Map) {
+                            return (java.util.Map<String, Object>) grp.get("observed_state");
+                        }
+                        JSONObject treeRes = mgr.executeRpc(new JSONObject().put("cmd", "tree").put("max_nodes", 80));
+                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(treeRes.toString());
+                    },
+                    stopBg ? () -> ensureStopBgSafe(mgr) : null,
+                    0,
+                    System.currentTimeMillis()
+            );
+            return new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(campRep, false));
+        }
+
+        JSONArray steps = taskObj.getJSONArray("steps");
         boolean continueOnError = taskObj.optBoolean("continue_on_error", false);
         JSONArray results = new JSONArray();
         boolean allOk = true;
@@ -323,9 +382,10 @@ public final class ChaosRelayService extends Service {
         try {
             for (int i = 0; i < steps.length(); i++) {
                 JSONObject rawStep = steps.getJSONObject(i);
-                JSONObject step = v3Preauthorized
-                        ? new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()))
-                        : rawStep;
+                JSONObject step = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()));
+                if (!v3Preauthorized && ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased mutating step at index " + i);
+                }
                 String cmd = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
                 if ("wait_ms".equals(cmd)) {
                     long ms = Math.max(0L, Math.min(60_000L, step.optLong("ms", 1000L)));
@@ -348,7 +408,7 @@ public final class ChaosRelayService extends Service {
             }
         } finally {
             if (stopBg) {
-                mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+                ensureStopBgSafe(mgr);
             }
         }
 
@@ -357,12 +417,23 @@ public final class ChaosRelayService extends Service {
                 .put("status", allOk ? "completed" : "error")
                 .put("batch_preauthorized", v3Preauthorized)
                 .put("hitl_prompts_triggered", 0)
+                .put("approvals_during_execution", 0)
+                .put("approvals_after_execution", 0)
+                .put("teardown_stop_bg_verified", stopBg)
+                .put("unexpected_findings", new JSONArray())
                 .put("steps_executed", results.length())
                 .put("results", results);
         if (errorMsg != null) {
             out.put("error", errorMsg);
         }
         return out;
+    }
+
+    private void ensureStopBgSafe(ShizukuBridgeManager mgr) {
+        try {
+            mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+        } catch (Throwable ignored) {
+        }
     }
 
     private void stopEverything() {

@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import base64
 import collections
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import shutil
@@ -104,6 +106,27 @@ class ChaosSecurityError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         self.code = code
         super().__init__(f"{code}: {message}")
+
+
+class ApprovalBudgetExceededError(ChaosSecurityError):
+    """Raised when a campaign attempts more than MAX_APPROVALS=1 or any mid/post-run prompt."""
+
+    def __init__(self, message: str = "Hard law violation: MAX_APPROVALS=1 exhausted; mid-run/post-run approvals are FORBIDDEN") -> None:
+        super().__init__("APPROVAL_BUDGET_EXCEEDED", message)
+
+
+class ReadOnlyViolationError(ChaosSecurityError):
+    """Raised when a Phase 0 INVESTIGATE payload contains any mutating opcode or zero-delta swipe."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("PHASE0_MUTATION_FORBIDDEN", message)
+
+
+class UnleasedMutationError(ChaosSecurityError):
+    """Raised when a mutating RPC/dispatch lacks an active CampaignApprovalLease."""
+
+    def __init__(self, message: str = "UNLEASED_MUTATION_FORBIDDEN: mutating command requires active CampaignApprovalLease") -> None:
+        super().__init__("UNLEASED_MUTATION_FORBIDDEN", message)
 
 
 # ---------------------------------------------------------------------------
@@ -1379,6 +1402,69 @@ def open_and_verify_envelope(
 
 ENVELOPE_V3_VERSION = "3.0"
 ENVELOPE_V3 = 3
+CAMPAIGN_SCHEMA_VERSION = "3.2"
+MAX_APPROVALS = 1
+DEFAULT_CAMPAIGN_LEASE_TTL_MS = 300_000
+MAX_CAMPAIGN_LEASE_TTL_MS = 900_000
+DEFAULT_MAX_WAVES = 16
+VALID_CAMPAIGN_PHASES: frozenset[str] = frozenset({
+    "INVESTIGATE",
+    "APPROVE_ONCE",
+    "EXECUTE_SILENTLY",
+    "REPORT_ALL",
+})
+MIN_SCROLL_SWIPE_DIST_PX = 120.0
+MIN_SCROLL_SWIPE_DURATION_MS = 180
+
+MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
+    "ping",
+    "start_bg",
+    "session.open",
+    "launch",
+    "app.launch",
+    "wait_ms",
+    "ui.wait_ms",
+    "ui.wait_idle",
+    "tree",
+    "ui.tree",
+    "swipe_scroll",
+    "swipe",
+    "ui.swipe",
+    "screenshot",
+    "ui.screenshot",
+    "stop_bg",
+    "session.close",
+})
+
+DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
+    "desktop.window_list",
+    "browser.open",
+    "browser.dom",
+    "browser.close",
+})
+
+PHASE0_READONLY_OPS: frozenset[str] = MOBILE_PHASE0_READONLY_OPS | DESKTOP_READONLY_EXTRA_OPS
+
+MUTATING_OPS: frozenset[str] = frozenset({
+    "tap",
+    "ui.tap",
+    "long_press",
+    "type",
+    "ui.type",
+    "ui.replace_text",
+    "deeplink",
+    "app.deeplink",
+    "key",
+    "ui.key",
+    "keyevent",
+    "clipboard.set",
+    "shell",
+    "file.write",
+    "browser.act",
+    "browser.navigate",
+    "desktop.focus_window",
+    "cli.exec_scoped",
+})
 
 SIG_DOMAIN_PREFIX_V3 = b"ChaosEnvelope-v3-SIG\x00"
 HKDF_INFO_PREFIX_V3 = b"ChaosEnvelope-v3-AES256GCM|"
@@ -1457,8 +1543,26 @@ def compute_steps_sha256(steps_or_task: list[dict[str, Any]] | dict[str, Any] | 
     Matches Java 17 ChaosEnvelopeVerifier.computeCanonicalStepsSha256 byte-for-byte.
     """
     if isinstance(steps_or_task, dict):
+        containers = [k for k in ("steps", "item_groups", "waves") if steps_or_task.get(k) is not None]
+        if len(containers) > 1:
+            raise ChaosSecurityError(
+                "PAYLOAD_INVALID",
+                f"Task payload cannot mix action containers {containers}",
+            )
+        if "cmd" in steps_or_task and ("item_groups" in steps_or_task or "waves" in steps_or_task):
+            raise ChaosSecurityError(
+                "PAYLOAD_INVALID",
+                "Task payload cannot mix top-level 'cmd' with 'item_groups' or 'waves'",
+            )
         raw_steps = steps_or_task.get("steps")
-        steps_list = raw_steps if isinstance(raw_steps, list) else []
+        if isinstance(raw_steps, list):
+            steps_list = raw_steps
+        elif isinstance(steps_or_task.get("item_groups"), list):
+            steps_list = steps_or_task["item_groups"]
+        elif isinstance(steps_or_task.get("waves"), list):
+            steps_list = steps_or_task["waves"]
+        else:
+            steps_list = []
     elif isinstance(steps_or_task, list):
         steps_list = steps_or_task
     else:
@@ -1471,6 +1575,104 @@ def compute_steps_sha256(steps_or_task: list[dict[str, Any]] | dict[str, Any] | 
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_plan_digest_sha256(approved_items: Any) -> str:
+    """Compute canonical SHA-256 digest committing to the upfront approved campaign plan/items."""
+    canonical = json.dumps(
+        approved_items if approved_items is not None else [],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _extract_step_list(steps_or_task: list[dict[str, Any]] | dict[str, Any]) -> list[dict[str, Any]]:
+    if isinstance(steps_or_task, list):
+        return [s for s in steps_or_task if isinstance(s, dict)]
+    if isinstance(steps_or_task, dict):
+        out: list[dict[str, Any]] = []
+        if "cmd" in steps_or_task:
+            out.append(steps_or_task)
+        raw_steps = steps_or_task.get("steps")
+        if isinstance(raw_steps, list):
+            for s in raw_steps:
+                if not isinstance(s, dict):
+                    raise ReadOnlyViolationError("Phase 0 step must be a JSON object")
+                out.append(s)
+        raw_groups = steps_or_task.get("item_groups")
+        if isinstance(raw_groups, list):
+            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating item_groups[]")
+        return out
+    raise ReadOnlyViolationError("Phase 0 payload must be a dict or list of step dicts")
+
+
+def is_mutating_step(step: dict[str, Any]) -> bool:
+    """Return True if a step dictionary represents a mutating or unapproved action."""
+    if not isinstance(step, dict):
+        return True
+    cmd = str(step.get("cmd") or "").strip().lower()
+    if not cmd:
+        return True
+    if cmd in MUTATING_OPS or cmd not in PHASE0_READONLY_OPS:
+        return True
+    if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
+        try:
+            validate_phase0_investigate_steps([step])
+        except ReadOnlyViolationError:
+            return True
+    return False
+
+
+def validate_phase0_investigate_steps(
+    steps_or_task: list[dict[str, Any]] | dict[str, Any],
+    *,
+    slot: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Fail-closed Phase 0 INVESTIGATE read-only opcode firewall.
+    Rejects every mutating opcode and any short/zero-delta swipe (`hypot(dx, dy) < 120` or `duration_ms < 180`).
+    """
+    steps = _extract_step_list(steps_or_task)
+    if not steps:
+        raise ReadOnlyViolationError("Phase 0 INVESTIGATE requires at least one read-only step")
+
+    allowed_ops = MOBILE_PHASE0_READONLY_OPS if (slot or "").strip().lower() == "mobile" else PHASE0_READONLY_OPS
+    for idx, step in enumerate(steps):
+        bad_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(str(k).strip().lower() for k in step.keys())
+        if bad_keys:
+            raise ReadOnlyViolationError(f"Forbidden key(s) in Phase 0 step {idx}: {sorted(bad_keys)}")
+        cmd = str(step.get("cmd") or "").strip().lower()
+        if not cmd:
+            raise ReadOnlyViolationError(f"Phase 0 step {idx} missing 'cmd'")
+        if cmd in MUTATING_OPS or cmd not in allowed_ops:
+            raise ReadOnlyViolationError(
+                f"Mutating or non-readonly opcode '{cmd}' forbidden in Phase 0 INVESTIGATE (step {idx})"
+            )
+        if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
+            try:
+                if all(k in step for k in ("x1", "y1", "x2", "y2")):
+                    dx = float(step["x2"]) - float(step["x1"])
+                    dy = float(step["y2"]) - float(step["y1"])
+                elif "dx" in step or "dy" in step:
+                    dx = float(step.get("dx", 0.0))
+                    dy = float(step.get("dy", 0.0))
+                else:
+                    dx = 0.0
+                    dy = 0.0
+                dur_ms = int(step.get("duration_ms", 0))
+            except (TypeError, ValueError) as exc:
+                raise ReadOnlyViolationError(
+                    f"Phase 0 scroll swipe step {idx} has invalid coordinates or duration_ms"
+                ) from exc
+            dist = math.hypot(dx, dy)
+            if dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
+                raise ReadOnlyViolationError(
+                    f"Phase 0 swipe step {idx} rejected (dist={dist:.1f}px < {MIN_SCROLL_SWIPE_DIST_PX}, "
+                    f"duration_ms={dur_ms} < {MIN_SCROLL_SWIPE_DURATION_MS}); zero-delta/short swipes cannot synthesize taps"
+                )
+    return steps
 
 
 def _validate_cli_exec_scoped_step(step: dict[str, Any], idx: int) -> None:
@@ -1534,6 +1736,12 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
         )
 
     allowed_for_slot = MOBILE_ALLOWED_V3_COMMANDS if slot == "mobile" else DESKTOP_ALLOWED_V3_COMMANDS
+    containers = [k for k in ("steps", "item_groups", "waves") if task_dict.get(k) is not None]
+    if len(containers) > 1 or ("cmd" in task_dict and ("item_groups" in task_dict or "waves" in task_dict)):
+        raise ChaosSecurityError(
+            "PAYLOAD_INVALID",
+            "Task payload cannot mix 'cmd', 'steps', 'item_groups', or 'waves'",
+        )
     has_action = False
 
     def _check_single_cmd(cmd_val: str, obj: dict[str, Any], step_idx: int) -> None:
@@ -1574,6 +1782,36 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
                 )
             scmd = str(step.get("cmd") or "").strip()
             _check_single_cmd(scmd, step, idx)
+        has_action = True
+
+    if "item_groups" in task_dict:
+        groups = task_dict.get("item_groups")
+        if not isinstance(groups, list) or not groups:
+            raise ChaosSecurityError("CWE78_CMD_REJECTED", "'item_groups' must be a non-empty list")
+        for g_idx, grp in enumerate(groups):
+            if not isinstance(grp, dict):
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}] must be a JSON object")
+            grp_steps = grp.get("steps")
+            if not isinstance(grp_steps, list) or not grp_steps:
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].steps must be a non-empty list")
+            for s_idx, step in enumerate(grp_steps):
+                if not isinstance(step, dict):
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].steps[{s_idx}] must be a JSON object")
+                bad_step_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
+                    k.strip().lower() for k in step.keys()
+                )
+                if bad_step_keys:
+                    raise ChaosSecurityError(
+                        "CWE78_CMD_REJECTED",
+                        f"Forbidden field(s) in item_groups[{g_idx}].steps[{s_idx}]: {sorted(bad_step_keys)}",
+                    )
+                scmd = str(step.get("cmd") or "").strip()
+                _check_single_cmd(scmd, step, s_idx)
+            rec_nav = grp.get("recovery_nav")
+            if rec_nav is not None:
+                if not isinstance(rec_nav, list):
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].recovery_nav must be a list")
+                validate_phase0_investigate_steps(rec_nav, slot=slot)
         has_action = True
 
     if isinstance(task_dict.get("goal"), str) and task_dict["goal"].strip():
@@ -1660,6 +1898,244 @@ class BatchApprovalLease:
         return True
 
 
+@dataclass
+class CampaignApprovalLease:
+    """
+    ChaosEnvelope v3.2 Single-Upfront-Approval Multi-Wave Campaign Lease.
+    Enforces MAX_APPROVALS=1 upfront, FORBIDDEN mid/post-run prompts, and
+    SKIP_AND_DEFER_TO_END_REPORT on unexpected UI drift.
+    """
+
+    campaign_id: str
+    plan_digest_sha256: str
+    steps_sha256: str
+    issued_at_ms: int
+    expires_at_ms: int
+    target_nickname: str = ""
+    target_slot: str = "mobile"
+    target_device_spki_sha256: str = ""
+    owner_kid: str = ""
+    task_id: str = ""
+    wave_index: int = 0
+    max_waves: int = DEFAULT_MAX_WAVES
+    schema_version: str = CAMPAIGN_SCHEMA_VERSION
+    phase: str = "EXECUTE_SILENTLY"
+    max_approval_budget: int = MAX_APPROVALS
+    approvals_consumed: int = 1
+    mid_run_approval_policy: str = "FORBIDDEN"
+    post_run_approval_policy: str = "FORBIDDEN"
+    unexpected_policy: str = "SKIP_AND_DEFER_TO_END_REPORT"
+    steps: tuple[dict[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        self.campaign_id = str(self.campaign_id or "").strip()
+        if not self.campaign_id:
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_id is required")
+        self.plan_digest_sha256 = str(self.plan_digest_sha256 or "").strip().lower()
+        self.steps_sha256 = str(self.steps_sha256 or "").strip().lower()
+        if len(self.plan_digest_sha256) != 64 or any(c not in "0123456789abcdef" for c in self.plan_digest_sha256):
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "plan_digest_sha256 must be 64-char hex")
+        if self.steps_sha256 and (len(self.steps_sha256) != 64 or any(c not in "0123456789abcdef" for c in self.steps_sha256)):
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "steps_sha256 must be 64-char hex")
+        if self.max_approval_budget != MAX_APPROVALS:
+            raise ApprovalBudgetExceededError(
+                f"max_approval_budget must equal MAX_APPROVALS={MAX_APPROVALS}, got {self.max_approval_budget}"
+            )
+        if self.phase == "INVESTIGATE":
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "Phase 0 INVESTIGATE cannot hold a CampaignApprovalLease")
+        if self.approvals_consumed != 1:
+            raise UnleasedMutationError("CampaignApprovalLease requires approvals_consumed == 1")
+        if self.mid_run_approval_policy != "FORBIDDEN":
+            raise ApprovalBudgetExceededError("mid_run_approval_policy must be FORBIDDEN")
+        if self.post_run_approval_policy != "FORBIDDEN":
+            raise ApprovalBudgetExceededError("post_run_approval_policy must be FORBIDDEN")
+        if self.unexpected_policy != "SKIP_AND_DEFER_TO_END_REPORT":
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "unexpected_policy must be SKIP_AND_DEFER_TO_END_REPORT")
+        if self.max_waves < 1 or self.max_waves > 64:
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"max_waves ({self.max_waves}) out of [1, 64]")
+        if self.wave_index < 0 or self.wave_index >= self.max_waves:
+            raise ChaosSecurityError(
+                "CAMPAIGN_LEASE_INVALID",
+                f"wave_index ({self.wave_index}) must satisfy 0 <= wave_index < max_waves ({self.max_waves})",
+            )
+        ttl = int(self.expires_at_ms) - int(self.issued_at_ms)
+        if ttl <= 0 or ttl > MAX_CAMPAIGN_LEASE_TTL_MS:
+            raise ChaosSecurityError(
+                "TTL_WINDOW_INVALID",
+                f"CampaignApprovalLease TTL {ttl}ms outside (0, {MAX_CAMPAIGN_LEASE_TTL_MS}]ms",
+            )
+        if not isinstance(self.steps, tuple):
+            self.steps = tuple(dict(s) for s in (self.steps or ()))
+        self._step_digests = [
+            hashlib.sha256(
+                json.dumps(s, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            for s in self.steps
+        ]
+        self.preauthorized = True
+        self.hitl_prompts_triggered = 0
+
+    def authorize_step(
+        self,
+        step_index: int,
+        step_dict: dict[str, Any],
+        *,
+        now_ms: int | None = None,
+    ) -> bool:
+        curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        if curr_ms > self.expires_at_ms:
+            raise ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease expired mid-wave")
+        if self._step_digests:
+            if step_index < 0 or step_index >= len(self._step_digests):
+                raise ChaosSecurityError("STEPS_DIGEST_MISMATCH", f"Step index {step_index} out of bounds")
+            cand_digest = hashlib.sha256(
+                json.dumps(step_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            if not hmac.compare_digest(self._step_digests[step_index], cand_digest):
+                raise ChaosSecurityError("STEPS_DIGEST_MISMATCH", f"Step {step_index} digest mismatch")
+        return True
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "approvals_consumed": self.approvals_consumed,
+            "campaign_id": self.campaign_id,
+            "expires_at_ms": self.expires_at_ms,
+            "issued_at_ms": self.issued_at_ms,
+            "max_approval_budget": self.max_approval_budget,
+            "max_waves": self.max_waves,
+            "mid_run_approval_policy": self.mid_run_approval_policy,
+            "plan_digest_sha256": self.plan_digest_sha256,
+            "post_run_approval_policy": self.post_run_approval_policy,
+            "schema_version": self.schema_version,
+            "steps_sha256": self.steps_sha256,
+            "unexpected_policy": self.unexpected_policy,
+            "wave_index": self.wave_index,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: dict[str, Any],
+        *,
+        target_nickname: str = "",
+        target_slot: str = "mobile",
+        target_device_spki_sha256: str = "",
+        owner_kid: str = "",
+        task_id: str = "",
+        steps: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        phase: str = "EXECUTE_SILENTLY",
+    ) -> "CampaignApprovalLease":
+        if not isinstance(raw, dict):
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_lease must be a JSON object")
+        return cls(
+            campaign_id=str(raw.get("campaign_id") or ""),
+            plan_digest_sha256=str(raw.get("plan_digest_sha256") or ""),
+            steps_sha256=str(raw.get("steps_sha256") or ""),
+            issued_at_ms=int(raw.get("issued_at_ms", 0)),
+            expires_at_ms=int(raw.get("expires_at_ms", 0)),
+            target_nickname=target_nickname,
+            target_slot=target_slot,
+            target_device_spki_sha256=target_device_spki_sha256,
+            owner_kid=owner_kid,
+            task_id=task_id,
+            wave_index=int(raw.get("wave_index", 0)),
+            max_waves=int(raw.get("max_waves", DEFAULT_MAX_WAVES)),
+            schema_version=str(raw.get("schema_version") or CAMPAIGN_SCHEMA_VERSION),
+            phase=phase,
+            max_approval_budget=int(raw.get("max_approval_budget", MAX_APPROVALS)),
+            approvals_consumed=int(raw.get("approvals_consumed", 1)),
+            mid_run_approval_policy=str(raw.get("mid_run_approval_policy") or ""),
+            post_run_approval_policy=str(raw.get("post_run_approval_policy") or ""),
+            unexpected_policy=str(raw.get("unexpected_policy") or ""),
+            steps=tuple(dict(s) for s in steps),
+        )
+
+    @classmethod
+    def from_batch_approval_lease(cls, lease: BatchApprovalLease) -> "CampaignApprovalLease":
+        """Map a legacy ChaosEnvelope v3 BatchApprovalLease onto a single-wave (max_waves=1) campaign lease."""
+        return cls(
+            campaign_id=f"v3-{lease.task_id}",
+            plan_digest_sha256=lease.steps_sha256,
+            steps_sha256=lease.steps_sha256,
+            issued_at_ms=lease.issued_at_ms,
+            expires_at_ms=lease.expires_at_ms,
+            target_nickname=lease.target_nickname,
+            target_slot=lease.target_slot,
+            target_device_spki_sha256=lease.target_device_spki_sha256,
+            owner_kid=lease.owner_kid,
+            task_id=lease.task_id,
+            wave_index=0,
+            max_waves=1,
+            schema_version=ENVELOPE_V3_VERSION,
+            phase="EXECUTE_SILENTLY",
+            max_approval_budget=1,
+            approvals_consumed=1,
+            mid_run_approval_policy="FORBIDDEN",
+            post_run_approval_policy="FORBIDDEN",
+            unexpected_policy="SKIP_AND_DEFER_TO_END_REPORT",
+            steps=tuple(dict(s) for s in lease._steps),
+        )
+
+
+class ApprovalBudgetGuard:
+    """
+    Hard runtime lock enforcing MAX_APPROVALS=1 upfront and 0 during/after execution.
+    Any second approval prompt or duplicate lease mint raises ApprovalBudgetExceededError.
+    """
+
+    def __init__(self) -> None:
+        self._campaigns: dict[str, dict[str, Any]] = {}
+
+    def consume_single_upfront_approval(
+        self,
+        campaign_id: str,
+        plan_digest_sha256: str,
+    ) -> int:
+        cid = str(campaign_id or "").strip()
+        pdig = str(plan_digest_sha256 or "").strip().lower()
+        if not cid:
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_id is required")
+        if len(pdig) != 64:
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "plan_digest_sha256 must be 64-char hex")
+        existing = self._campaigns.get(cid)
+        if existing is not None and existing.get("approvals_consumed", 0) >= MAX_APPROVALS:
+            raise ApprovalBudgetExceededError(
+                f"Hard law violation: MAX_APPROVALS={MAX_APPROVALS} exhausted for campaign '{cid}'; "
+                "mid-run/post-run approvals are FORBIDDEN"
+            )
+        self._campaigns[cid] = {
+            "approvals_consumed": 1,
+            "plan_digest_sha256": pdig,
+            "locked": True,
+        }
+        return 1
+
+    def lock_from_lease(self, lease: CampaignApprovalLease) -> None:
+        existing = self._campaigns.get(lease.campaign_id)
+        if existing is not None and existing.get("plan_digest_sha256") != lease.plan_digest_sha256:
+            raise ApprovalBudgetExceededError(
+                f"Campaign '{lease.campaign_id}' plan_digest_sha256 mismatch against locked upfront approval"
+            )
+        self._campaigns[lease.campaign_id] = {
+            "approvals_consumed": lease.approvals_consumed,
+            "plan_digest_sha256": lease.plan_digest_sha256,
+            "locked": True,
+        }
+
+    def assert_zero_mid_or_post_run_prompt(self, campaign_id: str, *, stage: str = "during_execution") -> None:
+        raise ApprovalBudgetExceededError(
+            f"Hard law violation: MAX_APPROVALS={MAX_APPROVALS} exhausted ({stage} prompt forbidden for '{campaign_id}')"
+        )
+
+    def is_locked(self, campaign_id: str) -> bool:
+        entry = self._campaigns.get(str(campaign_id or "").strip())
+        return bool(entry and entry.get("locked"))
+
+    def approvals_for(self, campaign_id: str) -> int:
+        entry = self._campaigns.get(str(campaign_id or "").strip())
+        return int(entry.get("approvals_consumed", 0)) if entry else 0
+
+
 def _build_canonical_aad_v3(
     *,
     v: int,
@@ -1677,8 +2153,10 @@ def _build_canonical_aad_v3(
     expires_at_ms: int,
     seq: int,
     nonce_b64: str,
+    phase: str | None = None,
+    campaign_lease: dict[str, Any] | None = None,
 ) -> bytes:
-    aad_obj = {
+    aad_obj: dict[str, Any] = {
         "alg": alg,
         "batch_preauthorized": bool(batch_preauthorized),
         "expires_at_ms": expires_at_ms,
@@ -1695,7 +2173,11 @@ def _build_canonical_aad_v3(
         "task_id": task_id,
         "v": v,
     }
-    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if phase is not None:
+        aad_obj["phase"] = phase
+    if campaign_lease is not None:
+        aad_obj["campaign_lease"] = campaign_lease
+    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def _build_signature_transcript_v3(aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -1745,10 +2227,13 @@ def seal_task_envelope_v3(
     now_ms: int | None = None,
     strict_cmd_check: bool = False,
     backend: str | None = None,
+    phase: str | None = None,
+    campaign_lease: CampaignApprovalLease | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    Seal `task_dict` into a multi-device isolated ChaosEnvelope v3 JSON document
-    binding `(target_nickname, target_slot, target_device_spki_sha256, batch_preauthorized, steps_sha256)`.
+    Seal `task_dict` into a multi-device isolated ChaosEnvelope v3/v3.2 JSON document
+    binding `(target_nickname, target_slot, target_device_spki_sha256, batch_preauthorized, steps_sha256)`
+    and optional Phase 0 / Single-Approval CampaignApprovalLease metadata.
     """
     if not isinstance(task_dict, dict):
         raise ChaosSecurityError("PAYLOAD_INVALID", "task_dict must be a dictionary")
@@ -1766,13 +2251,22 @@ def seal_task_envelope_v3(
             "target_device_spki_sha256 must be a 64-char lowercase hex SHA-256 digest",
         )
 
+    clean_phase: str | None = None
+    if phase is not None:
+        clean_phase = str(phase).strip().upper()
+        if clean_phase not in VALID_CAMPAIGN_PHASES:
+            raise ChaosSecurityError("PAYLOAD_INVALID", f"Unsupported campaign phase: {phase!r}")
+        if clean_phase == "INVESTIGATE":
+            validate_phase0_investigate_steps(task_dict, slot=clean_slot)
+
     if strict_cmd_check:
         validate_task_commands_v3(task_dict, clean_slot)
 
-    if not (0 < ttl_ms <= MAX_ENVELOPE_TTL_MS):
+    ttl_bound = MAX_CAMPAIGN_LEASE_TTL_MS if (campaign_lease is not None or clean_phase is not None) else MAX_ENVELOPE_TTL_MS
+    if not (0 < ttl_ms <= ttl_bound):
         raise ChaosSecurityError(
             "TTL_WINDOW_INVALID",
-            f"Envelope ttl_ms ({ttl_ms}) must satisfy 0 < ttl_ms <= {MAX_ENVELOPE_TTL_MS}",
+            f"Envelope ttl_ms ({ttl_ms}) must satisfy 0 < ttl_ms <= {ttl_bound}",
         )
     if seq < 0:
         raise ChaosSecurityError("SEQ_INVALID", "seq must be non-negative")
@@ -1792,6 +2286,32 @@ def seal_task_envelope_v3(
         if steps_sha256_override is not None
         else compute_steps_sha256(task_dict)
     )
+
+    lease_wire: dict[str, Any] | None = None
+    if campaign_lease is not None:
+        if clean_phase == "INVESTIGATE":
+            raise ChaosSecurityError(
+                "CAMPAIGN_LEASE_INVALID",
+                "Phase 0 INVESTIGATE envelopes must not include a CampaignApprovalLease",
+            )
+        if isinstance(campaign_lease, CampaignApprovalLease):
+            lease_obj = campaign_lease
+        else:
+            raw_lease = dict(campaign_lease)
+            if not raw_lease.get("steps_sha256"):
+                raw_lease["steps_sha256"] = steps_digest
+            if not raw_lease.get("issued_at_ms"):
+                raw_lease["issued_at_ms"] = issued_ms
+            if not raw_lease.get("expires_at_ms"):
+                raw_lease["expires_at_ms"] = expires_ms
+            lease_obj = CampaignApprovalLease.from_dict(raw_lease, phase=clean_phase or "EXECUTE_SILENTLY")
+        if lease_obj.steps_sha256 and not hmac.compare_digest(
+            lease_obj.steps_sha256.encode("ascii"), steps_digest.encode("ascii")
+        ):
+            raise ChaosSecurityError("STEPS_DIGEST_MISMATCH", "campaign_lease steps_sha256 does not match task steps")
+        lease_wire = lease_obj.to_wire_dict()
+        if clean_phase is None:
+            clean_phase = "EXECUTE_SILENTLY"
 
     nonce_bytes = secrets.token_bytes(16)
     iv_bytes = secrets.token_bytes(12)
@@ -1814,6 +2334,8 @@ def seal_task_envelope_v3(
         expires_at_ms=expires_ms,
         seq=int(seq),
         nonce_b64=nonce_b64,
+        phase=clean_phase,
+        campaign_lease=lease_wire,
     )
 
     per_env_key = _derive_envelope_aes_key_v3(master_key, nonce_bytes, clean_nick, resolved_task_id)
@@ -1825,7 +2347,7 @@ def seal_task_envelope_v3(
     transcript = _build_signature_transcript_v3(aad_bytes, iv_bytes, ciphertext, tag)
     sig_der = ecdsa_p256_sign(signing_priv_pem, transcript, backend=backend)
 
-    return {
+    out_env: dict[str, Any] = {
         "version": ENVELOPE_V3_VERSION,
         "v": ENVELOPE_V3,
         "alg": ENVELOPE_ALG,
@@ -1848,6 +2370,13 @@ def seal_task_envelope_v3(
         "tag_b64": base64.b64encode(tag).decode("ascii"),
         "sig_b64": base64.b64encode(sig_der).decode("ascii"),
     }
+    if clean_phase is not None:
+        out_env["schema_version"] = CAMPAIGN_SCHEMA_VERSION
+        out_env["phase"] = clean_phase
+    if lease_wire is not None:
+        out_env["schema_version"] = CAMPAIGN_SCHEMA_VERSION
+        out_env["campaign_lease"] = lease_wire
+    return out_env
 
 
 def _verify_outer_headers_and_signature_v3(
@@ -1925,6 +2454,19 @@ def _verify_outer_headers_and_signature_v3(
     ):
         raise ChaosSecurityError("ENVELOPE_MALFORMED", "Invalid v3 envelope field lengths or slot")
 
+    raw_phase = envelope_dict.get("phase")
+    env_phase: str | None = None
+    if raw_phase is not None:
+        env_phase = str(raw_phase).strip().upper()
+        if env_phase not in VALID_CAMPAIGN_PHASES:
+            raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid envelope phase: {raw_phase!r}")
+
+    raw_campaign_lease = envelope_dict.get("campaign_lease")
+    if raw_campaign_lease is not None:
+        if not isinstance(raw_campaign_lease, dict):
+            raise ChaosSecurityError("ENVELOPE_MALFORMED", "campaign_lease must be a JSON object")
+        CampaignApprovalLease.from_dict(raw_campaign_lease, phase=env_phase or "EXECUTE_SILENTLY")
+
     expected_aad = _build_canonical_aad_v3(
         v=ENVELOPE_V3,
         alg=ENVELOPE_ALG,
@@ -1941,6 +2483,8 @@ def _verify_outer_headers_and_signature_v3(
         expires_at_ms=expires_at_ms,
         seq=seq,
         nonce_b64=nonce_b64,
+        phase=env_phase,
+        campaign_lease=raw_campaign_lease,
     )
     if not hmac.compare_digest(expected_aad, aad_bytes):
         raise ChaosSecurityError("AAD_TAMPERED", "v3 envelope header fields do not match canonical AAD")
@@ -1978,10 +2522,11 @@ def _verify_outer_headers_and_signature_v3(
     # Strict TTL & clock-skew check
     curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
     ttl = expires_at_ms - issued_at_ms
-    if ttl <= 0 or ttl > MAX_ENVELOPE_TTL_MS:
+    ttl_bound = MAX_CAMPAIGN_LEASE_TTL_MS if (env_phase is not None or raw_campaign_lease is not None) else MAX_ENVELOPE_TTL_MS
+    if ttl <= 0 or ttl > ttl_bound:
         raise ChaosSecurityError(
             "TTL_WINDOW_INVALID",
-            f"Envelope TTL {ttl}ms outside allowed (0, {MAX_ENVELOPE_TTL_MS}]ms window",
+            f"Envelope TTL {ttl}ms outside allowed (0, {ttl_bound}]ms window",
         )
     if curr_ms > expires_at_ms:
         raise ChaosSecurityError("TTL_EXPIRED", "Envelope has expired")
@@ -2037,7 +2582,7 @@ def verify_envelope_v3_signature_only(
         now_ms=now_ms,
         backend=backend,
     )
-    return {
+    out = {
         "verified": True,
         "v": ENVELOPE_V3,
         "kid": str(envelope_dict["kid"]),
@@ -2048,6 +2593,11 @@ def verify_envelope_v3_signature_only(
         "steps_sha256": str(envelope_dict["steps_sha256"]),
         "seq": int(envelope_dict["seq"]),
     }
+    if envelope_dict.get("phase") is not None:
+        out["phase"] = str(envelope_dict["phase"]).strip().upper()
+    if isinstance(envelope_dict.get("campaign_lease"), dict):
+        out["campaign_lease"] = dict(envelope_dict["campaign_lease"])
+    return out
 
 
 def open_and_verify_envelope_v3_with_lease(
@@ -2132,16 +2682,53 @@ def open_and_verify_envelope_v3_with_lease(
         )
 
     validate_task_commands_v3(task_dict, target_slot)
-    _check_replay_generic(replay_cache, nonce_b64, scoped_session, seq, commit=True)
+    env_phase = envelope_dict.get("phase")
+    clean_env_phase = env_phase.strip().upper() if isinstance(env_phase, str) else ""
+    if clean_env_phase == "INVESTIGATE":
+        validate_phase0_investigate_steps(task_dict, slot=target_slot)
 
-    lease: BatchApprovalLease | None = None
-    if batch_preauthorized:
+    raw_campaign_lease = envelope_dict.get("campaign_lease")
+    if not isinstance(raw_campaign_lease, dict):
+        if isinstance(task_dict.get("item_groups"), list):
+            raise UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: item_groups[] requires CampaignApprovalLease")
+        if clean_env_phase != "INVESTIGATE" and not batch_preauthorized:
+            check_steps = (
+                task_dict.get("steps")
+                if isinstance(task_dict.get("steps"), list)
+                else ([{"cmd": task_dict["cmd"]}] if "cmd" in task_dict else [])
+            )
+            if any(is_mutating_step(s) for s in check_steps if isinstance(s, dict)):
+                raise UnleasedMutationError(
+                    "UNLEASED_MUTATION_FORBIDDEN: mutating v3 payload requires CampaignApprovalLease or batch_preauthorized=True"
+                )
+
+    lease: BatchApprovalLease | CampaignApprovalLease | None = None
+    single_cmd_step = (
+        [{"cmd": task_dict["cmd"], **{k: v for k, v in task_dict.items() if k not in ("cmd", "task_id", "stop_bg_on_complete")}}]
+        if "cmd" in task_dict
+        else []
+    )
+    if isinstance(raw_campaign_lease, dict):
         raw_steps = task_dict.get("steps")
-        lease_steps = (
-            raw_steps
-            if isinstance(raw_steps, list)
-            else ([{"cmd": task_dict["cmd"]}] if "cmd" in task_dict else [])
+        lease_steps = raw_steps if isinstance(raw_steps, list) else single_cmd_step
+        lease_obj = CampaignApprovalLease.from_dict(
+            raw_campaign_lease,
+            target_nickname=target_nickname,
+            target_slot=target_slot,
+            target_device_spki_sha256=target_dev_spki,
+            owner_kid=got_kid,
+            task_id=task_id,
+            steps=lease_steps,
+            phase=clean_env_phase or "EXECUTE_SILENTLY",
         )
+        if lease_obj.steps_sha256 and not hmac.compare_digest(
+            lease_obj.steps_sha256.encode("ascii"), steps_sha256.encode("ascii")
+        ):
+            raise ChaosSecurityError("STEPS_DIGEST_MISMATCH", "campaign_lease steps_sha256 mismatch")
+        lease = lease_obj
+    elif batch_preauthorized:
+        raw_steps = task_dict.get("steps")
+        lease_steps = raw_steps if isinstance(raw_steps, list) else single_cmd_step
         lease = BatchApprovalLease(
             task_id=task_id,
             target_nickname=target_nickname,
@@ -2153,6 +2740,7 @@ def open_and_verify_envelope_v3_with_lease(
             issued_at_ms=issued_at_ms,
             expires_at_ms=expires_at_ms,
         )
+    _check_replay_generic(replay_cache, nonce_b64, scoped_session, seq, commit=True)
     return task_dict, lease
 
 

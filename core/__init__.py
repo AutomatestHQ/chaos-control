@@ -1,5 +1,10 @@
 """ChaosControl v3.0.1 Core Multi-Device Registry, 3-Tier Nickname Router, and Self-Learning Engine."""
 
+from .campaign_runner import (
+    CampaignRunner,
+    evaluate_item_preconditions,
+    execute_item_groups_with_deferral,
+)
 from .device_registry import (
     DESKTOP_PLATFORMS,
     MOBILE_PLATFORMS,
@@ -28,6 +33,7 @@ __all__ = [
     "APP_VERSION",
     "APP_VERSION_CODE",
     "AmbiguousDeviceTargetError",
+    "CampaignRunner",
     "DEFAULT_HEARTBEAT_TTL_MS",
     "DESKTOP_PLATFORMS",
     "DeviceNotEnrolledError",

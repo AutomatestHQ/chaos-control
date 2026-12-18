@@ -57,7 +57,12 @@ public final class ChaosEnvelopeVerifier {
     public static final int ENVELOPE_V3 = 3;
     public static final String ENVELOPE_ALG = "ECDSA-P256+AES-256-GCM";
     public static final long MAX_TTL_MS = 300_000L;
+    public static final long MAX_CAMPAIGN_TTL_MS = 900_000L;
     public static final long MAX_FUTURE_SKEW_MS = 30_000L;
+    public static final int MAX_APPROVALS = 1;
+    public static final String CAMPAIGN_SCHEMA_VERSION = "3.2";
+    public static final double MIN_SCROLL_SWIPE_DIST_PX = 120.0;
+    public static final long MIN_SCROLL_SWIPE_DURATION_MS = 180L;
     public static final String KEYSTORE_ALIAS_DEVICE_EC = "chaos_control_device_p256_v2";
 
     private static final byte[] SIG_DOMAIN_PREFIX =
@@ -135,6 +140,51 @@ public final class ChaosEnvelopeVerifier {
             ))
     );
 
+    public static final Set<String> PHASE0_READONLY_OPS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "ping",
+                    "start_bg",
+                    "session.open",
+                    "launch",
+                    "app.launch",
+                    "wait_ms",
+                    "ui.wait_ms",
+                    "ui.wait_idle",
+                    "tree",
+                    "ui.tree",
+                    "swipe_scroll",
+                    "swipe",
+                    "ui.swipe",
+                    "screenshot",
+                    "ui.screenshot",
+                    "stop_bg",
+                    "session.close"
+            ))
+    );
+
+    public static final Set<String> MUTATING_OPS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "tap",
+                    "ui.tap",
+                    "long_press",
+                    "type",
+                    "ui.type",
+                    "ui.replace_text",
+                    "deeplink",
+                    "app.deeplink",
+                    "key",
+                    "ui.key",
+                    "keyevent",
+                    "clipboard.set",
+                    "shell",
+                    "file.write",
+                    "browser.act",
+                    "browser.navigate",
+                    "desktop.focus_window",
+                    "cli.exec_scoped"
+            ))
+    );
+
     private static final Set<String> FORBIDDEN_KEYS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
                     "shell", "exec", "sh", "bash", "raw_cmd", "su", "command_line"
@@ -150,6 +200,22 @@ public final class ChaosEnvelopeVerifier {
     private final Set<String> nonceSet = new HashSet<>();
     private int ringCursor = 0;
     private final Map<String, Long> sessionLastSeq;
+    private final Map<String, CampaignBudgetRecord> activeCampaignBudgetCache;
+
+    private static final class CampaignBudgetRecord {
+        final String planDigestSha256;
+        final long expiresAtMs;
+        final int maxWaves;
+        int lastWaveIndex;
+        final Set<Integer> seenWaves = new HashSet<>();
+
+        CampaignBudgetRecord(String planDigestSha256, long expiresAtMs, int maxWaves) {
+            this.planDigestSha256 = planDigestSha256;
+            this.expiresAtMs = expiresAtMs;
+            this.maxWaves = maxWaves;
+            this.lastWaveIndex = 0;
+        }
+    }
 
     public ChaosEnvelopeVerifier() {
         this(
@@ -185,6 +251,7 @@ public final class ChaosEnvelopeVerifier {
                 return size() > cap;
             }
         };
+        this.activeCampaignBudgetCache = new LinkedHashMap<String, CampaignBudgetRecord>(64, 0.75f, false);
     }
 
     public static boolean isChaosEnvelopeV2(JSONObject obj) {
@@ -382,28 +449,8 @@ public final class ChaosEnvelopeVerifier {
         if (envelope == null) {
             throw new SecurityException("ENVELOPE_MALFORMED: null v3 envelope");
         }
-        String decryptedJson = verifyAndOpenV3Fields(
-                envelope.optInt("v", -1),
-                envelope.optString("version", ""),
-                envelope.optString("alg", ""),
-                envelope.optString("kid", ""),
-                envelope.optString("owner_hash", ""),
-                envelope.optString("target_nickname", ""),
-                envelope.optString("target_slot", ""),
-                envelope.optString("target_device_spki_sha256", ""),
-                envelope.has("batch_preauthorized") ? Boolean.valueOf(envelope.optBoolean("batch_preauthorized", false)) : null,
-                envelope.optString("steps_sha256", ""),
-                envelope.optString("session_id", "default"),
-                envelope.optString("task_id", ""),
-                envelope.optLong("issued_at_ms", -1L),
-                envelope.optLong("expires_at_ms", -1L),
-                envelope.optLong("seq", -1L),
-                envelope.optString("nonce_b64", ""),
-                envelope.optString("iv_b64", ""),
-                envelope.optString("aad_b64", ""),
-                envelope.optString("ciphertext_b64", ""),
-                envelope.optString("tag_b64", ""),
-                envelope.optString("sig_b64", ""),
+        String decryptedJson = verifyAndOpenV3Json(
+                envelope.toString(),
                 e2eeMasterKey,
                 expectedNickname,
                 expectedDeviceSpkiSha256,
@@ -447,6 +494,15 @@ public final class ChaosEnvelopeVerifier {
 
         Object preauthObj = env.get("batch_preauthorized");
         Boolean preauth = (preauthObj instanceof Boolean) ? (Boolean) preauthObj : null;
+        String rawPhase = env.containsKey("phase") ? strVal(env.get("phase"), "") : null;
+        Object leaseObj = env.get("campaign_lease");
+        Map<String, Object> campaignLeaseMap = null;
+        if (leaseObj != null) {
+            if (!(leaseObj instanceof Map)) {
+                throw new SecurityException("ENVELOPE_MALFORMED: campaign_lease must be a JSON object");
+            }
+            campaignLeaseMap = (Map<String, Object>) leaseObj;
+        }
 
         return verifyAndOpenV3Fields(
                 env.get("v") instanceof Number ? ((Number) env.get("v")).intValue() : -1,
@@ -470,6 +526,8 @@ public final class ChaosEnvelopeVerifier {
                 strVal(env.get("ciphertext_b64"), ""),
                 strVal(env.get("tag_b64"), ""),
                 strVal(env.get("sig_b64"), ""),
+                rawPhase,
+                campaignLeaseMap,
                 e2eeMasterKey,
                 expectedNickname,
                 expectedDeviceSpkiSha256,
@@ -500,6 +558,8 @@ public final class ChaosEnvelopeVerifier {
             String rawCiphertextB64,
             String rawTagB64,
             String rawSigB64,
+            String rawPhase,
+            Map<String, Object> campaignLeaseMap,
             byte[] e2eeMasterKey,
             String expectedNickname,
             String expectedDeviceSpkiSha256,
@@ -560,10 +620,23 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("ENVELOPE_MALFORMED: invalid v3 field lengths");
         }
 
-        byte[] expectedAad = buildCanonicalAadV3(
-                ENVELOPE_V3, ENVELOPE_ALG, batchPreauthorized, expiresAtMs, issuedAtMs,
-                gotKid, nonceB64, gotOwnerHash, seq, sessionId, stepsSha256,
-                targetSpki, targetNick, targetSlot, taskId);
+        String cleanPhase = rawPhase == null ? null : rawPhase.trim().toUpperCase(Locale.ROOT);
+        if (cleanPhase != null && !"INVESTIGATE".equals(cleanPhase)
+                && !"APPROVE_ONCE".equals(cleanPhase)
+                && !"EXECUTE_SILENTLY".equals(cleanPhase)
+                && !"REPORT_ALL".equals(cleanPhase)) {
+            throw new SecurityException("ENVELOPE_MALFORMED: unsupported envelope phase '" + rawPhase + "'");
+        }
+
+        byte[] expectedAad = (cleanPhase == null && campaignLeaseMap == null)
+                ? buildCanonicalAadV3(
+                        ENVELOPE_V3, ENVELOPE_ALG, batchPreauthorized, expiresAtMs, issuedAtMs,
+                        gotKid, nonceB64, gotOwnerHash, seq, sessionId, stepsSha256,
+                        targetSpki, targetNick, targetSlot, taskId)
+                : buildCanonicalAadV3Extended(
+                        ENVELOPE_V3, ENVELOPE_ALG, batchPreauthorized, expiresAtMs, issuedAtMs,
+                        gotKid, nonceB64, gotOwnerHash, seq, sessionId, stepsSha256,
+                        targetSpki, targetNick, targetSlot, taskId, cleanPhase, campaignLeaseMap);
         if (!MessageDigest.isEqual(expectedAad, aadBytes)) {
             throw new SecurityException("AAD_TAMPERED: v3 outer fields do not match canonical AAD");
         }
@@ -581,7 +654,17 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("TARGET_DEVICE_MISMATCH: target_device_spki_sha256 mismatch");
         }
 
-        validateTtlAndSkew(issuedAtMs, expiresAtMs, nowMs);
+        long ttlBound = (cleanPhase != null || campaignLeaseMap != null) ? MAX_CAMPAIGN_TTL_MS : MAX_TTL_MS;
+        long ttl = expiresAtMs - issuedAtMs;
+        if (ttl <= 0L || ttl > ttlBound) {
+            throw new SecurityException("TTL_WINDOW_INVALID: envelope TTL out of range");
+        }
+        if (nowMs > expiresAtMs) {
+            throw new SecurityException("TTL_EXPIRED: envelope expired");
+        }
+        if (issuedAtMs > nowMs + MAX_FUTURE_SKEW_MS) {
+            throw new SecurityException("CLOCK_SKEW_EXCEEDED: envelope issued_at_ms too far in future");
+        }
 
         byte[] transcript = buildSignatureTranscript(SIG_DOMAIN_PREFIX_V3, aadBytes, ivBytes, ciphertext, tagBytes);
         if (!verifyEcdsaSignature(ownerSpkiDer, transcript, sigDer)) {
@@ -623,15 +706,299 @@ public final class ChaosEnvelopeVerifier {
             }
 
             validateAllowlistedV3MobileMap(taskMap);
+            if ("INVESTIGATE".equals(cleanPhase)) {
+                if (campaignLeaseMap != null) {
+                    throw new SecurityException("CAMPAIGN_LEASE_INVALID: Phase 0 INVESTIGATE must not include campaign_lease");
+                }
+                verifyReadOnlyInvestigationSteps(taskMap);
+            }
+            if (campaignLeaseMap != null) {
+                registerOrVerifyCampaignLeaseLocked(campaignLeaseMap, stepsSha256, nowMs);
+            } else {
+                if (taskMap.containsKey("item_groups")) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: item_groups requires CampaignApprovalLease");
+                }
+                if (!"INVESTIGATE".equals(cleanPhase) && !batchPreauthorized && hasAnyMutatingAction(taskMap)) {
+                    throw new SecurityException(
+                            "UNLEASED_MUTATION_FORBIDDEN: mutating v3 payload requires CampaignApprovalLease or batch_preauthorized=true");
+                }
+            }
             commitReplayLocked(nonceB64, scopedSession, seq);
             return VerifierJson.canonicalize(taskMap);
         }
     }
 
     @SuppressWarnings("unchecked")
+    public static boolean isMutatingStepMap(Map<String, Object> step) {
+        if (step == null) return true;
+        String cmd = strVal(step.get("cmd"), "").trim().toLowerCase(Locale.ROOT);
+        if (cmd.isEmpty() || MUTATING_OPS.contains(cmd) || !PHASE0_READONLY_OPS.contains(cmd)) {
+            return true;
+        }
+        if ("swipe".equals(cmd) || "ui.swipe".equals(cmd) || "swipe_scroll".equals(cmd)) {
+            double dx = 0.0;
+            double dy = 0.0;
+            if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
+                dx = toDoubleVal(step.get("x2"), 0.0) - toDoubleVal(step.get("x1"), 0.0);
+                dy = toDoubleVal(step.get("y2"), 0.0) - toDoubleVal(step.get("y1"), 0.0);
+            } else if (step.containsKey("dx") || step.containsKey("dy")) {
+                dx = toDoubleVal(step.get("dx"), 0.0);
+                dy = toDoubleVal(step.get("dy"), 0.0);
+            }
+            long durMs = (long) toDoubleVal(step.get("duration_ms"), 0.0);
+            if (Math.hypot(dx, dy) < MIN_SCROLL_SWIPE_DIST_PX || durMs < MIN_SCROLL_SWIPE_DURATION_MS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean hasAnyMutatingAction(Map<String, Object> taskMap) {
+        if (taskMap == null) return true;
+        if (taskMap.containsKey("cmd") && isMutatingStepMap(taskMap)) {
+            return true;
+        }
+        Object rawSteps = taskMap.get("steps");
+        if (rawSteps instanceof List) {
+            for (Object item : (List<?>) rawSteps) {
+                if (!(item instanceof Map) || isMutatingStepMap((Map<String, Object>) item)) {
+                    return true;
+                }
+            }
+        }
+        Object rawGroups = taskMap.get("item_groups");
+        if (rawGroups instanceof List) {
+            for (Object grpObj : (List<?>) rawGroups) {
+                if (!(grpObj instanceof Map)) return true;
+                Map<String, Object> grp = (Map<String, Object>) grpObj;
+                Object gSteps = grp.get("steps");
+                if (gSteps instanceof List) {
+                    for (Object sObj : (List<?>) gSteps) {
+                        if (!(sObj instanceof Map) || isMutatingStepMap((Map<String, Object>) sObj)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean hasAnyMutatingJson(JSONObject obj) {
+        if (obj == null) return true;
+        Object parsed = VerifierJson.parse(obj.toString());
+        if (!(parsed instanceof Map)) return true;
+        return hasAnyMutatingAction((Map<String, Object>) parsed);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void verifyReadOnlyInvestigationSteps(Map<String, Object> taskMap) {
+        if (taskMap == null) {
+            throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: null investigation payload");
+        }
+        if (taskMap.containsKey("item_groups")) {
+            throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: item_groups forbidden in INVESTIGATE");
+        }
+        List<Map<String, Object>> steps = new ArrayList<>();
+        if (taskMap.containsKey("cmd")) {
+            steps.add(taskMap);
+        }
+        Object rawSteps = taskMap.get("steps");
+        if (rawSteps instanceof List) {
+            for (Object item : (List<?>) rawSteps) {
+                if (!(item instanceof Map)) {
+                    throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: step must be an object");
+                }
+                steps.add((Map<String, Object>) item);
+            }
+        }
+        if (steps.isEmpty()) {
+            throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE requires at least one read-only step");
+        }
+        for (int i = 0; i < steps.size(); i++) {
+            Map<String, Object> step = steps.get(i);
+            checkNoForbiddenKeysMap(step);
+            String cmd = strVal(step.get("cmd"), "").trim().toLowerCase(Locale.ROOT);
+            if (cmd.isEmpty() || MUTATING_OPS.contains(cmd) || !PHASE0_READONLY_OPS.contains(cmd)) {
+                throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly opcode '" + cmd + "' at step " + i);
+            }
+            if ("swipe".equals(cmd) || "ui.swipe".equals(cmd) || "swipe_scroll".equals(cmd)) {
+                double dx = 0.0;
+                double dy = 0.0;
+                if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
+                    dx = toDoubleVal(step.get("x2"), 0.0) - toDoubleVal(step.get("x1"), 0.0);
+                    dy = toDoubleVal(step.get("y2"), 0.0) - toDoubleVal(step.get("y1"), 0.0);
+                } else if (step.containsKey("dx") || step.containsKey("dy")) {
+                    dx = toDoubleVal(step.get("dx"), 0.0);
+                    dy = toDoubleVal(step.get("dy"), 0.0);
+                }
+                long durMs = (long) toDoubleVal(step.get("duration_ms"), 0.0);
+                double dist = Math.hypot(dx, dy);
+                if (dist < MIN_SCROLL_SWIPE_DIST_PX || durMs < MIN_SCROLL_SWIPE_DURATION_MS) {
+                    throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: short/zero-delta swipe rejected in INVESTIGATE");
+                }
+            }
+        }
+    }
+
+    private void registerOrVerifyCampaignLeaseLocked(
+            Map<String, Object> leaseMap,
+            String envelopeStepsSha256,
+            long nowMs
+    ) {
+        String cid = strVal(leaseMap.get("campaign_id"), "").trim();
+        String planDigest = strVal(leaseMap.get("plan_digest_sha256"), "").trim().toLowerCase(Locale.ROOT);
+        String leaseStepsSha = strVal(leaseMap.get("steps_sha256"), "").trim().toLowerCase(Locale.ROOT);
+        long maxBudget = (long) toDoubleVal(leaseMap.get("max_approval_budget"), 1.0);
+        long consumed = (long) toDoubleVal(leaseMap.get("approvals_consumed"), 1.0);
+        String midPol = strVal(leaseMap.get("mid_run_approval_policy"), "");
+        String postPol = strVal(leaseMap.get("post_run_approval_policy"), "");
+        String unexpPol = strVal(leaseMap.get("unexpected_policy"), "");
+        int waveIndex = (int) toDoubleVal(leaseMap.get("wave_index"), 0.0);
+        int maxWaves = (int) toDoubleVal(leaseMap.get("max_waves"), 16.0);
+        long expiresAtMs = (long) toDoubleVal(leaseMap.get("expires_at_ms"), 0.0);
+
+        if (cid.isEmpty() || planDigest.length() != 64) {
+            throw new SecurityException("CAMPAIGN_LEASE_INVALID: missing campaign_id or plan_digest_sha256");
+        }
+        if (maxBudget != MAX_APPROVALS || consumed != 1L || !"FORBIDDEN".equals(midPol) || !"FORBIDDEN".equals(postPol)) {
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: MAX_APPROVALS=1 and mid/post FORBIDDEN required");
+        }
+        if (!"SKIP_AND_DEFER_TO_END_REPORT".equals(unexpPol)) {
+            throw new SecurityException("CAMPAIGN_LEASE_INVALID: unexpected_policy must be SKIP_AND_DEFER_TO_END_REPORT");
+        }
+        if (!leaseStepsSha.isEmpty() && !constantTimeEqualsAscii(envelopeStepsSha256, leaseStepsSha)) {
+            throw new SecurityException("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 mismatch");
+        }
+        if (nowMs > expiresAtMs) {
+            throw new SecurityException("TTL_EXPIRED: campaign_lease expired");
+        }
+        if (waveIndex < 0 || maxWaves < 1 || waveIndex >= maxWaves) {
+            throw new SecurityException("CAMPAIGN_LEASE_INVALID: wave_index out of bounds");
+        }
+
+        java.util.Iterator<Map.Entry<String, CampaignBudgetRecord>> it = activeCampaignBudgetCache.entrySet().iterator();
+        while (it.hasNext()) {
+            if (nowMs > it.next().getValue().expiresAtMs) {
+                it.remove();
+            }
+        }
+
+        CampaignBudgetRecord existing = activeCampaignBudgetCache.get(cid);
+        if (existing == null) {
+            if (waveIndex != 0) {
+                throw new SecurityException("CAMPAIGN_LEASE_INVALID: first wave must have wave_index == 0, got " + waveIndex);
+            }
+            if (activeCampaignBudgetCache.size() >= 128) {
+                throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: active campaign lease capacity reached");
+            }
+            CampaignBudgetRecord rec = new CampaignBudgetRecord(planDigest, expiresAtMs, maxWaves);
+            rec.seenWaves.add(waveIndex);
+            rec.lastWaveIndex = 0;
+            activeCampaignBudgetCache.put(cid, rec);
+            return;
+        }
+        if (!constantTimeEqualsAscii(existing.planDigestSha256, planDigest)) {
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: plan_digest_sha256 mismatch across waves");
+        }
+        if (maxWaves != existing.maxWaves) {
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: max_waves mismatch across waves");
+        }
+        if (waveIndex == 0 || waveIndex <= existing.lastWaveIndex || waveIndex >= existing.maxWaves
+                || existing.seenWaves.contains(waveIndex)) {
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: duplicate or non-monotonic wave/approval registration for " + cid);
+        }
+        existing.seenWaves.add(waveIndex);
+        existing.lastWaveIndex = waveIndex;
+    }
+
+    private static double toDoubleVal(Object val, double fallback) {
+        if (val instanceof Number) {
+            return ((Number) val).doubleValue();
+        }
+        if (val != null) {
+            try {
+                return Double.parseDouble(String.valueOf(val).trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return fallback;
+    }
+
+    private static byte[] buildCanonicalAadV3Extended(
+            int v,
+            String alg,
+            boolean batchPreauthorized,
+            long expiresAtMs,
+            long issuedAtMs,
+            String kid,
+            String nonceB64,
+            String ownerHash,
+            long seq,
+            String sessionId,
+            String stepsSha256,
+            String targetDeviceSpkiSha256,
+            String targetNickname,
+            String targetSlot,
+            String taskId,
+            String phase,
+            Map<String, Object> campaignLeaseMap
+    ) {
+        Map<String, Object> aadMap = new TreeMap<>();
+        aadMap.put("alg", alg);
+        aadMap.put("batch_preauthorized", batchPreauthorized);
+        if (campaignLeaseMap != null) {
+            aadMap.put("campaign_lease", campaignLeaseMap);
+        }
+        aadMap.put("expires_at_ms", expiresAtMs);
+        aadMap.put("issued_at_ms", issuedAtMs);
+        aadMap.put("kid", kid);
+        aadMap.put("nonce_b64", nonceB64);
+        aadMap.put("owner_hash", ownerHash);
+        if (phase != null) {
+            aadMap.put("phase", phase);
+        }
+        aadMap.put("seq", seq);
+        aadMap.put("session_id", sessionId);
+        aadMap.put("steps_sha256", stepsSha256);
+        aadMap.put("target_device_spki_sha256", targetDeviceSpkiSha256);
+        aadMap.put("target_nickname", targetNickname);
+        aadMap.put("target_slot", targetSlot);
+        aadMap.put("task_id", taskId);
+        aadMap.put("v", v);
+        return VerifierJson.canonicalize(aadMap).getBytes(StandardCharsets.UTF_8);
+    }
+
+    public void verifyCampaignLeaseOnly(Map<String, Object> leaseMap, String payloadStepsSha256, long nowMs) {
+        synchronized (replayLock) {
+            registerOrVerifyCampaignLeaseLocked(leaseMap, payloadStepsSha256 == null ? "" : payloadStepsSha256, nowMs);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
     public static String computeCanonicalStepsSha256(Map<String, Object> taskMap) {
+        int containerCount = 0;
+        if (taskMap != null) {
+            if (taskMap.get("steps") != null) containerCount++;
+            if (taskMap.get("item_groups") != null) containerCount++;
+            if (taskMap.get("waves") != null) containerCount++;
+            if (containerCount > 1 || (taskMap.containsKey("cmd") && (taskMap.get("item_groups") != null || taskMap.get("waves") != null))) {
+                throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
+            }
+        }
         Object stepsObj = taskMap == null ? null : taskMap.get("steps");
-        List<?> stepsList = (stepsObj instanceof List) ? (List<?>) stepsObj : Collections.emptyList();
+        List<?> stepsList;
+        if (stepsObj instanceof List) {
+            stepsList = (List<?>) stepsObj;
+        } else if (taskMap != null && taskMap.get("item_groups") instanceof List) {
+            stepsList = (List<?>) taskMap.get("item_groups");
+        } else if (taskMap != null && taskMap.get("waves") instanceof List) {
+            stepsList = (List<?>) taskMap.get("waves");
+        } else {
+            stepsList = Collections.emptyList();
+        }
         byte[] canonical = VerifierJson.canonicalize(stepsList)
                 .getBytes(StandardCharsets.UTF_8);
         return computeSha256Hex(canonical);
@@ -643,6 +1010,13 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("CWE78_CMD_REJECTED: null decrypted v3 task");
         }
         checkNoForbiddenKeysMap(taskMap);
+        int containerCount = 0;
+        if (taskMap.get("steps") != null) containerCount++;
+        if (taskMap.get("item_groups") != null) containerCount++;
+        if (taskMap.get("waves") != null) containerCount++;
+        if (containerCount > 1 || (taskMap.containsKey("cmd") && (taskMap.get("item_groups") != null || taskMap.get("waves") != null))) {
+            throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
+        }
 
         boolean hasAction = false;
         if (taskMap.containsKey("cmd")) {
@@ -665,6 +1039,38 @@ public final class ChaosEnvelopeVerifier {
                 checkNoForbiddenKeysMap(stepMap);
                 String scmd = strVal(stepMap.get("cmd"), "").trim();
                 checkMobileV3Command(scmd);
+            }
+            hasAction = true;
+        }
+        if (taskMap.containsKey("item_groups")) {
+            Object rawGroups = taskMap.get("item_groups");
+            if (!(rawGroups instanceof List) || ((List<?>) rawGroups).isEmpty()) {
+                throw new SecurityException("CWE78_CMD_REJECTED: 'item_groups' must be a non-empty array");
+            }
+            List<?> groups = (List<?>) rawGroups;
+            for (int g = 0; g < groups.size(); g++) {
+                Object gObj = groups.get(g);
+                if (!(gObj instanceof Map)) {
+                    throw new SecurityException("CWE78_CMD_REJECTED: item_groups[" + g + "] is not an object");
+                }
+                Map<String, Object> gMap = (Map<String, Object>) gObj;
+                Object gStepsObj = gMap.get("steps");
+                if (!(gStepsObj instanceof List) || ((List<?>) gStepsObj).isEmpty()) {
+                    throw new SecurityException("CWE78_CMD_REJECTED: item_groups[" + g + "].steps must be non-empty");
+                }
+                for (Object sItem : (List<?>) gStepsObj) {
+                    if (!(sItem instanceof Map)) {
+                        throw new SecurityException("CWE78_CMD_REJECTED: item_groups[" + g + "] step is not an object");
+                    }
+                    Map<String, Object> sMap = (Map<String, Object>) sItem;
+                    checkNoForbiddenKeysMap(sMap);
+                    checkMobileV3Command(strVal(sMap.get("cmd"), "").trim());
+                }
+                if (gMap.get("recovery_nav") instanceof List) {
+                    Map<String, Object> recWrap = new LinkedHashMap<>();
+                    recWrap.put("steps", gMap.get("recovery_nav"));
+                    verifyReadOnlyInvestigationSteps(recWrap);
+                }
             }
             hasAction = true;
         }

@@ -56,6 +56,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.campaign_runner import CampaignRunner  # noqa: E402
 from core.device_registry import (  # noqa: E402
     REGISTRY_SCHEMA,
     REGISTRY_SIG_DOMAIN,
@@ -1288,6 +1289,21 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         enforce_heartbeat=not bool(args.skip_heartbeat_check),
     )
 
+    if bool(args.no_batch_lease):
+        raw_steps = list(task_dict.get("steps")) if isinstance(task_dict.get("steps"), list) else (
+            [task_dict] if "cmd" in task_dict else []
+        )
+        raw_groups = task_dict.get("item_groups") if isinstance(task_dict.get("item_groups"), list) else []
+        raw_waves = task_dict.get("waves") if isinstance(task_dict.get("waves"), list) else []
+        if raw_groups or raw_waves:
+            raise cc.UnleasedMutationError(
+                "UNLEASED_MUTATION_FORBIDDEN: item_groups/waves dispatch cannot use --no-batch-lease without CampaignApprovalLease"
+            )
+        if any(cc.is_mutating_step(s) for s in raw_steps if isinstance(s, dict)):
+            raise cc.UnleasedMutationError(
+                "UNLEASED_MUTATION_FORBIDDEN: mutating dispatch cannot use --no-batch-lease without CampaignApprovalLease"
+            )
+
     envelope_v3 = cc.seal_task_envelope_v3(
         task_dict,
         vault,
@@ -1908,6 +1924,259 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_campaign(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    if not (secrets_dir / "owner_signing_key.pem").is_file():
+        raise SystemExit(f"Vault not initialized in {secrets_dir}; run `init-and-seal` or `enroll-desktop` first.")
+    vault = cc.generate_owner_vault(secrets_dir)
+    registry = DeviceRegistry(vault)
+    learning = LearningEngine(secrets_dir / "learning")
+    runner = CampaignRunner()
+
+    action = args.campaign_action
+    if action == "investigate":
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        resolved_dev = resolve_target_device(
+            registry,
+            target=args.target or None,
+            task=spec,
+            learned_preferences=learning.get_preferred_device_map(),
+            enforce_heartbeat=False,
+        )
+        cc.validate_phase0_investigate_steps(spec, slot=resolved_dev["slot"])
+        env_v3 = cc.seal_task_envelope_v3(
+            spec,
+            vault,
+            target_nickname=resolved_dev["nickname"],
+            target_slot=resolved_dev["slot"],
+            target_device_spki_sha256=resolved_dev["spki_sha256"],
+            batch_preauthorized=False,
+            phase="INVESTIGATE",
+            strict_cmd_check=True,
+        )
+        if args.bus_root:
+            bus_root_p = Path(args.bus_root).expanduser().resolve()
+            bus_p = bus_root_p / resolved_dev["queue_subpath"] / f"task-{env_v3['task_id']}.json"
+            for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
+                d.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(d, 0o700)
+            _write_0600(bus_p, json.dumps(env_v3, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        snapshot = {
+            "ok": True,
+            "phase": "INVESTIGATE",
+            "approvals_consumed": 0,
+            "target": {
+                "nickname": resolved_dev["nickname"],
+                "slot": resolved_dev["slot"],
+                "spki_sha256": resolved_dev["spki_sha256"],
+            },
+            "ephemeral_bg": bool(getattr(args, "ephemeral_bg", False)),
+            "envelope_v3": env_v3,
+            "spec": spec,
+        }
+        rendered = json.dumps(snapshot, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        if args.output:
+            _write_0600(Path(args.output).expanduser().resolve(), rendered)
+        sys.stdout.write(rendered)
+        return 0
+
+    if action == "seal-lease":
+        snap = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        target_info = snap.get("target") if isinstance(snap.get("target"), dict) else {}
+        nick = str(args.target or target_info.get("nickname") or "").strip()
+        resolved_dev = resolve_target_device(
+            registry,
+            target=nick or None,
+            task=plan,
+            learned_preferences=learning.get_preferred_device_map(),
+            enforce_heartbeat=False,
+        )
+        lease = runner.seal_lease(
+            plan,
+            campaign_id=str(plan.get("campaign_id") or "") or None,
+            target_nickname=resolved_dev["nickname"],
+            target_slot=resolved_dev["slot"],
+            target_device_spki_sha256=resolved_dev["spki_sha256"],
+            owner_kid=str(vault["kid"]),
+        )
+        envelope_v3 = cc.seal_task_envelope_v3(
+            plan,
+            vault,
+            target_nickname=resolved_dev["nickname"],
+            target_slot=resolved_dev["slot"],
+            target_device_spki_sha256=resolved_dev["spki_sha256"],
+            batch_preauthorized=True,
+            phase="EXECUTE_SILENTLY",
+            campaign_lease=lease,
+            ttl_ms=max(1000, lease.expires_at_ms - lease.issued_at_ms),
+            now_ms=lease.issued_at_ms,
+            strict_cmd_check=True,
+        )
+        out_doc = {
+            "ok": True,
+            "phase": "APPROVE_ONCE",
+            "campaign_lease": lease.to_wire_dict(),
+            "envelope_v3": envelope_v3,
+            "target": {
+                "nickname": resolved_dev["nickname"],
+                "slot": resolved_dev["slot"],
+                "spki_sha256": resolved_dev["spki_sha256"],
+            },
+        }
+        rendered = json.dumps(out_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        if args.output:
+            _write_0600(Path(args.output).expanduser().resolve(), rendered)
+        sys.stdout.write(rendered)
+        return 0
+
+    if action == "execute":
+        target_meta: dict[str, Any] = {}
+        envelope_v3: dict[str, Any] | None = None
+        if args.plan_bundle:
+            bundle = json.loads(Path(args.plan_bundle).read_text(encoding="utf-8"))
+            lease_raw = bundle.get("campaign_lease") or bundle
+            plan = bundle.get("plan") or bundle
+            if isinstance(bundle.get("target"), dict):
+                target_meta = bundle["target"]
+            if isinstance(bundle.get("envelope_v3"), dict):
+                envelope_v3 = bundle["envelope_v3"]
+        else:
+            lease_doc = json.loads(Path(args.lease).read_text(encoding="utf-8"))
+            lease_raw = lease_doc.get("campaign_lease") if isinstance(lease_doc.get("campaign_lease"), dict) else lease_doc
+            plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+            if isinstance(lease_doc.get("target"), dict):
+                target_meta = lease_doc["target"]
+            if isinstance(lease_doc.get("envelope_v3"), dict):
+                envelope_v3 = lease_doc["envelope_v3"]
+
+        resolved_slot = str(
+            plan.get("target_slot")
+            or target_meta.get("slot")
+            or (lease_raw.get("target_slot") if isinstance(lease_raw, dict) else "")
+            or "desktop"
+        ).strip().lower()
+        resolved_nick = str(
+            plan.get("target_nickname")
+            or target_meta.get("nickname")
+            or (lease_raw.get("target_nickname") if isinstance(lease_raw, dict) else "")
+            or ""
+        ).strip().lower()
+        resolved_spki = str(
+            plan.get("target_device_spki_sha256")
+            or target_meta.get("spki_sha256")
+            or (lease_raw.get("target_device_spki_sha256") if isinstance(lease_raw, dict) else "")
+            or ""
+        ).strip().lower()
+
+        lease = cc.CampaignApprovalLease.from_dict(
+            lease_raw,
+            target_nickname=resolved_nick,
+            target_slot=resolved_slot,
+            target_device_spki_sha256=resolved_spki,
+        )
+        if not lease.steps_sha256:
+            raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "CampaignApprovalLease requires steps_sha256")
+        expected_steps_sha = cc.compute_steps_sha256(plan)
+        if not hmac.compare_digest(lease.steps_sha256.encode("ascii"), expected_steps_sha.encode("ascii")):
+            raise cc.ChaosSecurityError(
+                "STEPS_DIGEST_MISMATCH",
+                "Plan steps/item_groups/waves do not match CampaignApprovalLease steps_sha256",
+            )
+        if envelope_v3 is not None:
+            env_meta = cc.verify_envelope_v3_signature_only(
+                envelope_v3,
+                owner_pub_spki_b64=vault["owner_pub_spki_b64"],
+                expected_owner_hash=vault["owner_hash"],
+            )
+            if not hmac.compare_digest(
+                str(env_meta.get("steps_sha256") or "").lower().encode("ascii"),
+                expected_steps_sha.encode("ascii"),
+            ):
+                raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "envelope_v3 steps_sha256 mismatch")
+
+        if isinstance(plan.get("waves"), list):
+            for w_obj in plan["waves"]:
+                cc.validate_task_commands_v3(
+                    {"item_groups": w_obj.get("item_groups") or []},
+                    lease.target_slot or "desktop",
+                )
+        else:
+            cc.validate_task_commands_v3(plan, lease.target_slot or "desktop")
+
+        if lease.target_slot == "mobile":
+            if not args.bus_root and not args.relay_url:
+                raise RuntimeError(
+                    "Mobile CampaignApprovalLease requires --bus-root or --relay-url; "
+                    "refusing to run mobile actions on DesktopBatchExecutor"
+                )
+            env_out = envelope_v3 or cc.seal_task_envelope_v3(
+                plan,
+                vault,
+                target_nickname=lease.target_nickname or "s25",
+                target_slot="mobile",
+                target_device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
+                batch_preauthorized=True,
+                phase="EXECUTE_SILENTLY",
+                campaign_lease=lease,
+                ttl_ms=max(1000, lease.expires_at_ms - lease.issued_at_ms),
+                now_ms=lease.issued_at_ms,
+                strict_cmd_check=True,
+            )
+            if args.bus_root:
+                bus_root_p = Path(args.bus_root).expanduser().resolve()
+                subpath = f"queue/mobile/{lease.target_nickname or 's25'}"
+                bus_p = bus_root_p / subpath / f"task-{env_out['task_id']}.json"
+                for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
+                    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    os.chmod(d, 0o700)
+                _write_0600(bus_p, json.dumps(env_out, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+                out_res = {
+                    "ok": True,
+                    "phase": "EXECUTE_SILENTLY",
+                    "target_slot": "mobile",
+                    "queued_path": str(bus_p),
+                    "approvals_before_execution": 1,
+                    "approvals_during_execution": 0,
+                    "approvals_after_execution": 0,
+                }
+            else:
+                relay_secret = os.environ.get("CHAOS_RELAY_SECRET", "").strip()
+                req_body = json.dumps(env_out).encode("utf-8")
+                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                if relay_secret:
+                    headers["Authorization"] = f"Bearer {relay_secret}"
+                req = urllib.request.Request(
+                    f"{args.relay_url.rstrip('/')}/batch",
+                    data=req_body,
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30.0) as resp:
+                    out_res = json.loads(resp.read().decode("utf-8"))
+            sys.stdout.write(json.dumps(out_res, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+            return 0 if out_res.get("ok") else 1
+
+        daemon_mod = _load_desktop_daemon_mod()
+        bridge_mod = daemon_mod._bridge
+        ws_root = str(Path(args.workspace_root or Path.cwd()).expanduser().resolve())
+        executor = bridge_mod.DesktopBatchExecutor(
+            nickname=lease.target_nickname or "desktop",
+            device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
+            allowed_workspace_roots=[ws_root],
+        )
+        report = runner.run_preapproved_campaign(
+            plan,
+            lease,
+            step_executor=lambda step, _w, _s: executor.execute_step(step),
+            stop_bg_fn=lambda: executor.execute_step({"cmd": "stop_bg"}),
+        )
+        sys.stdout.write(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        return 0 if report["ok"] else 1
+
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="chaos-control",
@@ -2062,6 +2331,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--service-manifest", default="", help="Optional path to desktop systemd user service manifest")
     p_doc.add_argument("--skip-systemd", action="store_true", help="Skip systemd user unit activation check")
     p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_camp = sub.add_parser(
+        "campaign",
+        help="4-phase Single-Approval Law runner (investigate, seal-lease, execute).",
+    )
+    camp_sub = p_camp.add_subparsers(dest="campaign_action", required=True)
+
+    p_cinv = camp_sub.add_parser("investigate", help="Phase 0 silent read-only investigation (0 approvals).")
+    p_cinv.add_argument("--target", default="", help="Target device nickname, alias, or slot")
+    p_cinv.add_argument("--spec", required=True, help="Path to read-only spec JSON")
+    p_cinv.add_argument("--ephemeral-bg", action="store_true", help="Auto-close background session after investigation")
+    p_cinv.add_argument("--bus-root", default="", help="Optional bus root to queue signed Phase 0 envelope")
+    p_cinv.add_argument("--output", default="", help="Optional 0600 output path for InvestigationSnapshot JSON")
+    p_cinv.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_cseal = camp_sub.add_parser("seal-lease", help="Phase 1 single upfront CampaignApprovalLease mint (MAX_APPROVALS=1).")
+    p_cseal.add_argument("--snapshot", required=True, help="Path to Phase 0 InvestigationSnapshot JSON")
+    p_cseal.add_argument("--plan", required=True, help="Path to approved campaign plan JSON")
+    p_cseal.add_argument("--target", default="", help="Optional target nickname override")
+    p_cseal.add_argument("--output", default="", help="Optional 0600 output path for sealed lease JSON")
+    p_cseal.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_cexe = camp_sub.add_parser("execute", help="Phase 2+3 single-process multi-wave executor with guaranteed stop_bg.")
+    p_cexe.add_argument("--lease", default="", help="Path to sealed CampaignApprovalLease JSON")
+    p_cexe.add_argument("--plan", default="", help="Path to campaign plan JSON")
+    p_cexe.add_argument("--plan-bundle", default="", help="Combined sealed plan bundle JSON")
+    p_cexe.add_argument("--workspace-root", default="", help="Allowed workspace root for desktop execution")
+    p_cexe.add_argument("--bus-root", default="", help="Optional bus root for mobile target_slot dispatch")
+    p_cexe.add_argument("--relay-url", default="", help="Optional relay HTTP URL for mobile target_slot dispatch")
+    p_cexe.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
     return p
 
 
@@ -2081,6 +2380,7 @@ def main(argv: list[str] | None = None) -> int:
         "self-test": cmd_self_test,
         "bundle-desktop": cmd_bundle_desktop,
         "doctor": cmd_doctor,
+        "campaign": cmd_campaign,
     }
     fn = handlers.get(args.subcmd)
     return fn(args) if fn is not None else 1
