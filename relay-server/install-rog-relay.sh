@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Installs ChaosControl Relay as a user-level systemd service on Linux / ROG workstation
+# (pair with `cloudflared tunnel --url http://127.0.0.1:19445` or your named Cloudflare tunnel).
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEST="$HOME/.local/share/chaos-control-relay"
+CONF="$HOME/.config/chaos-control"
+UNIT_DIR="$HOME/.config/systemd/user"
+
+mkdir -p "$DEST" "$CONF" "$UNIT_DIR"
+chmod 700 "$CONF"
+cp "$SCRIPT_DIR/chaos_control_relay.py" "$DEST/chaos_control_relay.py"
+chmod +x "$DEST/chaos_control_relay.py"
+
+if [ -f "$SCRIPT_DIR/../chaos-control-pairing-vault.json" ] && [ ! -f "$CONF/pairing-vault.json" ]; then
+  cp "$SCRIPT_DIR/../chaos-control-pairing-vault.json" "$CONF/pairing-vault.json"
+  chmod 600 "$CONF/pairing-vault.json"
+fi
+
+cat << 'EOF' > "$UNIT_DIR/chaos-control-relay.service"
+[Unit]
+Description=ChaosControl Phone Relay Daemon (by Automatest)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/chaos-control-relay/chaos_control_relay.py --host 127.0.0.1 --port 19445 --vault %h/.config/chaos-control/pairing-vault.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now chaos-control-relay.service
+systemctl --user status chaos-control-relay.service --no-pager

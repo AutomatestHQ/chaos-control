@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: chaos-control
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 chaos_control_relay.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: CHAOS_CONTROL_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GDRIVE_CLIENT_ID
+        sync: false
+      - key: GDRIVE_CLIENT_SECRET
+        sync: false
+      - key: GDRIVE_REFRESH_TOKEN
+        sync: false
+      - key: GDRIVE_QUEUE_FOLDER_ID
+        value: REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID
+      - key: GDRIVE_RESULTS_FOLDER_ID
+        value: REPLACE_WITH_GDRIVE_RESULTS_FOLDER_ID
+      - key: OWNER_ECDSA_SPKI_B64
+        sync: false
+      - key: CHAOS_EXPECTED_OWNER_HASH
+        sync: false

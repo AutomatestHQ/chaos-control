@@ -1,0 +1,307 @@
+package org.automatest.chaoscontrol;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+
+import org.json.JSONObject;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import rikka.shizuku.Shizuku;
+
+/**
+ * Coordinates Shizuku permission checks, uid-2000 UserService binding,
+ * Display-0 isolation policy, and live UI telemetry.
+ */
+final class ShizukuBridgeManager {
+    static final int SHIZUKU_REQ_CODE = 4201;
+    private static final int MAX_LOG_LINES = 100;
+    private static volatile ShizukuBridgeManager instance;
+
+    interface StatusListener {
+        void onStateChanged();
+    }
+
+    private final Context appCtx;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final CopyOnWriteArrayList<StatusListener> listeners = new CopyOnWriteArrayList<>();
+    private final ArrayDeque<String> logs = new ArrayDeque<>();
+    private final Shizuku.UserServiceArgs serviceArgs;
+
+    private volatile IChaosBgService userService;
+    private volatile boolean binding = false;
+    private volatile String relayState = "DISCONNECTED";
+    private volatile CountDownLatch bindLatch;
+
+    private final ServiceConnection connection = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (binder != null && binder.pingBinder()) {
+                userService = IChaosBgService.Stub.asInterface(binder);
+                binding = false;
+                appendLog("Shizuku uid-2000 UserService connected.");
+                CountDownLatch latch = bindLatch;
+                if (latch != null) latch.countDown();
+                notifyListeners();
+            }
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            userService = null;
+            binding = false;
+            appendLog("Shizuku uid-2000 UserService disconnected.");
+            notifyListeners();
+        }
+    };
+
+    private ShizukuBridgeManager(Context ctx) {
+        this.appCtx = ctx.getApplicationContext();
+        this.serviceArgs = new Shizuku.UserServiceArgs(
+                new ComponentName(appCtx.getPackageName(), ChaosBgUserService.class.getName()))
+                .daemon(false)
+                .processNameSuffix("chaosbg")
+                .debuggable(false)
+                .version(1);
+
+        Shizuku.addBinderReceivedListenerSticky(() -> {
+            appendLog("Shizuku binder received (uid=" + safeShizukuUid() + ").");
+            notifyListeners();
+        });
+        Shizuku.addBinderDeadListener(() -> {
+            userService = null;
+            binding = false;
+            appendLog("Shizuku binder died.");
+            notifyListeners();
+        });
+        Shizuku.addRequestPermissionResultListener((requestCode, grantResult) -> {
+            if (requestCode == SHIZUKU_REQ_CODE) {
+                appendLog("Shizuku permission result: " + (grantResult == PackageManager.PERMISSION_GRANTED ? "GRANTED" : "DENIED"));
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    ensureBoundAsync();
+                }
+                notifyListeners();
+            }
+        });
+    }
+
+    static ShizukuBridgeManager get(Context ctx) {
+        if (instance == null) {
+            synchronized (ShizukuBridgeManager.class) {
+                if (instance == null) {
+                    instance = new ShizukuBridgeManager(ctx);
+                }
+            }
+        }
+        return instance;
+    }
+
+    boolean isShizukuRunning() {
+        try {
+            return Shizuku.pingBinder();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    boolean hasShizukuPermission() {
+        if (!isShizukuRunning()) return false;
+        try {
+            return Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static int safeShizukuUid() {
+        try { return Shizuku.getUid(); } catch (Throwable t) { return -1; }
+    }
+
+    boolean isUserServiceBound() {
+        IChaosBgService svc = userService;
+        return svc != null && svc.asBinder().pingBinder();
+    }
+
+    String relayState() { return relayState; }
+
+    void setRelayState(String state) {
+        this.relayState = state;
+        notifyListeners();
+    }
+
+    void requestPermissionIfNeeded() {
+        if (!isShizukuRunning()) {
+            appendLog("Cannot request permission: Shizuku is not running. Open Shizuku and start Wireless Debugging first.");
+            return;
+        }
+        if (hasShizukuPermission()) {
+            ensureBoundAsync();
+            return;
+        }
+        try {
+            Shizuku.requestPermission(SHIZUKU_REQ_CODE);
+        } catch (Throwable t) {
+            appendLog("Shizuku requestPermission error: " + t.getMessage());
+        }
+    }
+
+    void ensureBoundAsync() {
+        if (isUserServiceBound() || binding || !hasShizukuPermission()) return;
+        binding = true;
+        bindLatch = new CountDownLatch(1);
+        try {
+            Shizuku.bindUserService(serviceArgs, connection);
+        } catch (Throwable t) {
+            binding = false;
+            appendLog("bindUserService failed: " + t.getMessage());
+        }
+    }
+
+    IChaosBgService awaitService(long timeoutMs) throws Exception {
+        if (isUserServiceBound()) return userService;
+        if (!isShizukuRunning()) {
+            throw new IllegalStateException("Shizuku is not running on this phone.");
+        }
+        if (!hasShizukuPermission()) {
+            throw new IllegalStateException("Shizuku permission has not been granted to ChaosControl.");
+        }
+        CountDownLatch latch;
+        synchronized (this) {
+            if (isUserServiceBound()) return userService;
+            if (!binding || bindLatch == null) {
+                binding = true;
+                bindLatch = new CountDownLatch(1);
+                mainHandler.post(() -> {
+                    try {
+                        Shizuku.bindUserService(serviceArgs, connection);
+                    } catch (Throwable t) {
+                        binding = false;
+                        appendLog("bindUserService error: " + t.getMessage());
+                        bindLatch.countDown();
+                    }
+                });
+            }
+            latch = bindLatch;
+        }
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+        if (!isUserServiceBound()) {
+            throw new IllegalStateException("Timed out waiting for Shizuku uid-2000 UserService to bind.");
+        }
+        return userService;
+    }
+
+    JSONObject executeRpc(JSONObject req) {
+        try {
+            String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+            boolean wantsMain = "main".equalsIgnoreCase(req.optString("screen", "background"))
+                    || req.optInt("display_id", -1) == 0;
+            if (wantsMain && !"ping".equals(cmd) && !ChaosConfigStore.get(appCtx).allowMainDisplay()) {
+                appendLog("BLOCKED Display-0 request (" + cmd + "): Allow Main Screen is OFF.");
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
+            }
+
+            IChaosBgService svc = awaitService(6_000L);
+            String raw = svc.executeJson(req.toString());
+            JSONObject resp = new JSONObject(raw);
+            appendLog("RPC " + cmd + " -> ok=" + resp.optBoolean("ok", false)
+                    + (resp.has("display_id") ? " (display " + resp.optInt("display_id") + ")" : ""));
+            return resp;
+        } catch (Throwable t) {
+            appendLog("RPC error: " + t.getMessage());
+            try {
+                return new JSONObject().put("ok", false).put("error", t.getMessage());
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    void releaseBackgroundScreensNow() {
+        new Thread(() -> {
+            IChaosBgService svc = userService;
+            if (svc != null && svc.asBinder().pingBinder()) {
+                try {
+                    svc.executeJson("{\"cmd\":\"stop_bg\"}");
+                    appendLog("Released all background VirtualDisplays.");
+                } catch (Throwable t) {
+                    appendLog("stop_bg failed: " + t.getMessage());
+                }
+            }
+        }, "chaoscontrol-stop-bg").start();
+    }
+
+    void unbindCleanly() {
+        try {
+            if (isUserServiceBound()) {
+                userService.executeJson("{\"cmd\":\"stop_bg\"}");
+            }
+            Shizuku.unbindUserService(serviceArgs, connection, true);
+        } catch (Throwable ignored) {
+        } finally {
+            userService = null;
+            binding = false;
+            notifyListeners();
+        }
+    }
+
+    void appendLog(String msg) {
+        String ts = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
+        String line = "[" + ts + "] " + msg;
+        synchronized (logs) {
+            logs.addLast(line);
+            while (logs.size() > MAX_LOG_LINES) {
+                logs.removeFirst();
+            }
+        }
+        notifyListeners();
+    }
+
+    void clearLogs() {
+        synchronized (logs) {
+            logs.clear();
+        }
+        notifyListeners();
+    }
+
+    String snapshotLogs() {
+        List<String> copy;
+        synchronized (logs) {
+            copy = new ArrayList<>(logs);
+        }
+        if (copy.isEmpty()) {
+            return "Ready. Grant Shizuku permission, verify Relay URL, and start the Gemini Relay.";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < copy.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(copy.get(i));
+        }
+        return sb.toString();
+    }
+
+    void addListener(StatusListener l) { listeners.addIfAbsent(l); }
+    void removeListener(StatusListener l) { listeners.remove(l); }
+
+    private void notifyListeners() {
+        mainHandler.post(() -> {
+            for (StatusListener l : listeners) {
+                try { l.onStateChanged(); } catch (Throwable ignored) {}
+            }
+        });
+    }
+}

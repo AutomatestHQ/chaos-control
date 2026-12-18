@@ -1,0 +1,382 @@
+package org.automatest.chaoscontrol;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.net.URI;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Android 14-16 hardened Foreground Service holding the outbound TLS 1.3 WebSocket
+ * to the ChaosControl Relay so Gemini can execute background VirtualDisplay tasks anytime.
+ * Supports ChaosEnvelope v2 Zero-Trust E2EE owner-locked admission.
+ */
+public final class ChaosRelayService extends Service {
+    static final String ACTION_START = "org.automatest.chaoscontrol.START_RELAY";
+    static final String ACTION_STOP = "org.automatest.chaoscontrol.STOP_RELAY";
+    private static final String CHANNEL_ID = "chaos_control_bridge";
+    private static final int NOTIF_ID = 7101;
+
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final ExecutorService rpcPool = Executors.newFixedThreadPool(2);
+    private final ScheduledExecutorService heartbeatExec = Executors.newSingleThreadScheduledExecutor();
+    private final ChaosEnvelopeVerifier envelopeVerifier = new ChaosEnvelopeVerifier();
+
+    private volatile Thread netThread;
+    private volatile Rfc6455TlsWebSocket activeSocket;
+    private PowerManager.WakeLock wakeLock;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        ensureChannel();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent == null ? ACTION_START : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            ShizukuBridgeManager.get(this).appendLog("Stopping Gemini Relay & releasing background screen...");
+            stopEverything();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        if (SealedConfig.SEALED_MODE) {
+            try {
+                SealedConfig.assertSealedOrThrow();
+            } catch (SecurityException se) {
+                ShizukuBridgeManager.get(this).appendLog("SEALED GUARD BLOCKED STARTUP: " + se.getMessage());
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+        }
+
+        promoteToForeground("Connecting outbound WSS to Gemini Relay...");
+        if (running.compareAndSet(false, true)) {
+            acquireWakeLock();
+            ShizukuBridgeManager.get(this).ensureBoundAsync();
+            startReconnectLoop();
+        }
+        return START_STICKY;
+    }
+
+    private void startReconnectLoop() {
+        netThread = new Thread(() -> {
+            int attempt = 0;
+            ShizukuBridgeManager mgr = ShizukuBridgeManager.get(ChaosRelayService.this);
+            ChaosConfigStore cfg = ChaosConfigStore.get(ChaosRelayService.this);
+
+            while (running.get()) {
+                String url = cfg.wsUrl();
+                String secret = cfg.secretHex();
+                if (url.isEmpty() || secret.length() < 16) {
+                    mgr.setRelayState("CONFIG NEEDED");
+                    mgr.appendLog("Relay URL or Pairing Secret missing.");
+                    running.set(false);
+                    stopSelf();
+                    return;
+                }
+
+                ScheduledFuture<?> pinger = null;
+                try {
+                    mgr.setRelayState("CONNECTING");
+                    updateNotification("Connecting to Gemini Relay...");
+                    URI uri = URI.create(url.contains("?") ? (url + "&role=phone") : (url + "?role=phone"));
+                    Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
+                    activeSocket = ws;
+                    ws.connect(12_000);
+                    attempt = 0;
+
+                    pinger = heartbeatExec.scheduleAtFixedRate(() -> {
+                        if (running.get() && activeSocket == ws) {
+                            ws.sendPing();
+                        }
+                    }, 25, 25, TimeUnit.SECONDS);
+
+                    ws.readLoop(new Rfc6455TlsWebSocket.Listener() {
+                        @Override
+                        public void onTextMessage(String text) {
+                            handleIncomingFrame(ws, secret, text);
+                        }
+
+                        @Override
+                        public void onClosed(String reason) {
+                            if (running.get()) {
+                                mgr.appendLog("Relay socket closed (" + reason + ").");
+                            }
+                        }
+                    });
+                } catch (Exception e) {
+                    if (running.get()) {
+                        mgr.setRelayState("RECONNECTING");
+                        mgr.appendLog("Relay connect error: " + e.getMessage());
+                    }
+                } finally {
+                    if (pinger != null) pinger.cancel(true);
+                    Rfc6455TlsWebSocket s = activeSocket;
+                    activeSocket = null;
+                    if (s != null) s.close();
+                }
+
+                if (!running.get()) break;
+                attempt++;
+                long backoffMs = Math.min(30_000L, 1_000L * (1L << Math.min(5, attempt)));
+                updateNotification("Reconnecting in " + (backoffMs / 1000L) + "s...");
+                try {
+                    Thread.sleep(backoffMs);
+                } catch (InterruptedException ignored) {
+                    break;
+                }
+            }
+            mgr.setRelayState("DISCONNECTED");
+        }, "chaoscontrol-wss-loop");
+        netThread.setDaemon(true);
+        netThread.start();
+    }
+
+    private void handleIncomingFrame(Rfc6455TlsWebSocket ws, String secret, String rawText) {
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        try {
+            JSONObject msg = new JSONObject(rawText);
+            String type = msg.optString("type", "");
+            if ("challenge".equals(type)) {
+                String nonce = msg.getString("nonce");
+                String hmac = Rfc6455TlsWebSocket.computeHmacHex(secret, nonce);
+                JSONObject auth = new JSONObject()
+                        .put("type", "auth")
+                        .put("hmac", hmac)
+                        .put("device", Build.MANUFACTURER + " " + Build.MODEL)
+                        .put("sdk", Build.VERSION.SDK_INT)
+                        .put("protocol", SealedConfig.SEALED_MODE ? 2 : 1)
+                        .put("sealed", SealedConfig.SEALED_MODE);
+                ws.sendText(auth.toString());
+            } else if ("authed".equals(type)) {
+                mgr.setRelayState("CONNECTED");
+                mgr.appendLog("Authenticated with Gemini Relay (TLS + HMAC-SHA256"
+                        + (SealedConfig.SEALED_MODE ? " + Sealed E2EE v2" : "") + ").");
+                updateNotification("Connected - Ready for Gemini background tasks");
+            } else if ("error".equals(type)) {
+                mgr.appendLog("Relay error: " + msg.optString("error"));
+            } else if ("rpc".equals(type)) {
+                final String reqId = msg.getString("id");
+                final JSONObject payload = msg.getJSONObject("payload");
+                rpcPool.execute(() -> {
+                    JSONObject res = dispatchAuthenticatedPayload(mgr, payload);
+                    try {
+                        JSONObject env = new JSONObject()
+                                .put("type", "rpc_result")
+                                .put("id", reqId)
+                                .put("result", res);
+                        ws.sendText(env.toString());
+                    } catch (Exception e) {
+                        mgr.appendLog("Failed sending rpc_result: " + e.getMessage());
+                    }
+                });
+            }
+        } catch (Exception e) {
+            mgr.appendLog("Frame parse error: " + e.getMessage());
+        }
+    }
+
+    private JSONObject dispatchAuthenticatedPayload(ShizukuBridgeManager mgr, JSONObject payload) {
+        try {
+            JSONObject envelopeCandidate = payload.has("chaos_envelope_v2")
+                    ? payload.optJSONObject("chaos_envelope_v2")
+                    : (ChaosEnvelopeVerifier.isChaosEnvelopeV2(payload) ? payload : null);
+
+            if (SealedConfig.SEALED_MODE && envelopeCandidate == null) {
+                // Allow automatic watchdog stop_bg cleanup while rejecting unsealed user actions
+                if ("stop_bg".equals(payload.optString("cmd", ""))) {
+                    return mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+                }
+                mgr.appendLog("BLOCKED unencrypted RPC in SEALED_MODE.");
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("error", "SEALED_MODE requires a signed ChaosEnvelope v2 payload.");
+            }
+
+            if (envelopeCandidate != null) {
+                byte[] e2eeKey = ChaosConfigStore.get(this).e2eeKeyBytesOrNull();
+                JSONObject innerTask = envelopeVerifier.openAndVerify(envelopeCandidate, e2eeKey);
+                if (innerTask.has("steps")) {
+                    return executeVerifiedBatchSteps(mgr, innerTask);
+                }
+                return mgr.executeRpc(innerTask);
+            }
+
+            ChaosEnvelopeVerifier.validateAllowlistedCommands(payload);
+            return mgr.executeRpc(payload);
+        } catch (Throwable t) {
+            mgr.appendLog("Envelope/RPC security rejection: " + t.getMessage());
+            try {
+                return new JSONObject().put("ok", false).put("error", t.getMessage());
+            } catch (Exception ignored) {
+                return new JSONObject();
+            }
+        }
+    }
+
+    private JSONObject executeVerifiedBatchSteps(ShizukuBridgeManager mgr, JSONObject taskObj) throws Exception {
+        JSONArray steps = taskObj.getJSONArray("steps");
+        boolean stopBg = taskObj.optBoolean("stop_bg_on_complete", true);
+        boolean continueOnError = taskObj.optBoolean("continue_on_error", false);
+        JSONArray results = new JSONArray();
+        boolean allOk = true;
+        String errorMsg = null;
+
+        try {
+            for (int i = 0; i < steps.length(); i++) {
+                JSONObject step = steps.getJSONObject(i);
+                String cmd = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+                if ("wait_ms".equals(cmd)) {
+                    long ms = Math.max(0L, Math.min(60_000L, step.optLong("ms", 1000L)));
+                    Thread.sleep(ms);
+                    results.put(new JSONObject().put("ok", true).put("cmd", "wait_ms").put("waited_ms", ms));
+                    continue;
+                }
+                JSONObject stepRes = mgr.executeRpc(step);
+                results.put(stepRes);
+                if (!stepRes.optBoolean("ok", false)
+                        && !continueOnError
+                        && !step.optBoolean("continue_on_error", false)) {
+                    allOk = false;
+                    errorMsg = stepRes.optString("error", "Step " + i + " failed");
+                    break;
+                }
+            }
+        } finally {
+            if (stopBg) {
+                mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+            }
+        }
+
+        JSONObject out = new JSONObject()
+                .put("ok", allOk)
+                .put("status", allOk ? "completed" : "error")
+                .put("steps_executed", results.length())
+                .put("results", results);
+        if (errorMsg != null) {
+            out.put("error", errorMsg);
+        }
+        return out;
+    }
+
+    private void stopEverything() {
+        running.set(false);
+        Rfc6455TlsWebSocket s = activeSocket;
+        activeSocket = null;
+        if (s != null) {
+            new Thread(s::close, "chaoscontrol-ws-close").start();
+        }
+        Thread t = netThread;
+        if (t != null) t.interrupt();
+        ShizukuBridgeManager.get(this).releaseBackgroundScreensNow();
+        ShizukuBridgeManager.get(this).setRelayState("DISCONNECTED");
+        releaseWakeLock();
+    }
+
+    private void promoteToForeground(String text) {
+        try {
+            Notification n = buildNotification(text);
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIF_ID, n);
+            }
+        } catch (RuntimeException re) {
+            ShizukuBridgeManager.get(this).appendLog("FGS start guard: " + re.getMessage());
+        }
+    }
+
+    private void updateNotification(String text) {
+        if (!ChaosConfigStore.get(this).notificationsEnabled()) return;
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.notify(NOTIF_ID, buildNotification(text));
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private Notification buildNotification(String statusText) {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        PendingIntent openPi = PendingIntent.getActivity(
+                this, 1, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent stopIntent = new Intent(this, ChaosRelayService.class).setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(
+                this, 2, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification.Action stopAction = new Notification.Action.Builder(
+                null, "Stop & Close Screen", stopPi).build();
+
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_chaoscontrol)
+                .setContentTitle("ChaosControl Background Bridge")
+                .setContentText(statusText)
+                .setContentIntent(openPi)
+                .setOngoing(true)
+                .addAction(stopAction)
+                .build();
+    }
+
+    private void ensureChannel() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID, "ChaosControl Background Relay", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("Keeps the Shizuku VirtualDisplay bridge reachable for Gemini background tasks.");
+        nm.createNotificationChannel(ch);
+    }
+
+    private void acquireWakeLock() {
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null && wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ChaosControl::RelayWakeLock");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void releaseWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        stopEverything();
+        rpcPool.shutdownNow();
+        heartbeatExec.shutdownNow();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+}

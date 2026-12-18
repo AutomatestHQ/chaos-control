@@ -1,0 +1,36 @@
+# Android & Java signing / build artifacts (CWE-798 hygiene)
+*.apk
+*.aab
+*.dex
+*.class
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.pem
+*.key
+*.spki.b64
+**/build/
+dist/
+.secrets/
+
+# Pairing vaults, signing configs & local environment secrets
+*pairing-vault*.json
+*release-signing*.json
+*gemini-setup-card*.md
+*owner_identity_lock*.json
+.env
+.env.*
+
+# Python bytecode & caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Cloudflare Wrangler & Node local state
+.wrangler/
+node_modules/
+
+# OS metadata
+.DS_Store

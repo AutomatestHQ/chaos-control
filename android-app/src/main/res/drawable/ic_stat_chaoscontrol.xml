@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Monochrome white ChaosTerminal (by Automatest) Quantum Mandate symbol for Android status bar & notifications -->
+    <group
+        android:scaleX="0.01953125"
+        android:scaleY="0.01953125"
+        android:translateX="2.0"
+        android:translateY="2.0">
+
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M332,116 H600 V260 H410 L282,388 V636 L410,764 H600 V908 H332 L126,702 V322 Z" />
+
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M690,160 L812,184 L900,272 V362 H770 L690,288 Z M690,420 H838 V500 H690 Z M690,548 H838 V628 H690 Z M690,686 H900 V778 L810,868 H690 V754 H760 L800,714 H690 Z" />
+
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M478,456 L518,416 H578 L618,456 V516 L578,556 H518 L478,516 Z" />
+
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M612,82 L662,32 V344 L716,398 V610 L662,664 V944 L612,994 V640 L666,586 V422 L612,368 Z" />
+    </group>
+</vector>

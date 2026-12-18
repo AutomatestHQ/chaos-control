@@ -1,0 +1,934 @@
+package org.automatest.chaoscontrol;
+
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.UiAutomation;
+import android.content.AttributionSource;
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.content.pm.ApplicationInfo;
+import android.graphics.Bitmap;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.media.Image;
+import android.media.ImageReader;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.RemoteException;
+import android.os.SystemClock;
+import android.system.Os;
+import android.util.Base64;
+import android.util.SparseArray;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
+
+/**
+ * Privileged Shizuku UserService executing as shell (uid 2000).
+ * Manages the isolated off-screen VirtualDisplay, ImageReader frame capture,
+ * transient per-display UiAutomation accessibility trees, Unicode ACTION_SET_TEXT,
+ * and strict argv-array display-scoped input/activity commands.
+ */
+public final class ChaosBgUserService extends IChaosBgService.Stub {
+    public static final int ENGINE_VERSION = 1;
+    private static final long IDLE_RELEASE_MS = 15L * 60L * 1000L;
+    private static final int DONT_SUPPRESS_A11Y = 1;
+    private static final int MAX_TREE_SCAN = 4500;
+    private static final int MAX_TREE_DEPTH = 75;
+
+    private static final int VD_FLAG_PUBLIC = 1;
+    private static final int VD_FLAG_OWN_CONTENT_ONLY = 1 << 3;
+    private static final int VD_FLAG_SUPPORTS_TOUCH = 1 << 6;
+    private static final int VD_FLAG_ROTATES_WITH_CONTENT = 1 << 7;
+    private static final int VD_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 << 8;
+    private static final int VD_FLAG_TRUSTED = 1 << 10;
+    private static final int VD_FLAG_OWN_DISPLAY_GROUP = 1 << 11;
+    private static final int VD_FLAG_ALWAYS_UNLOCKED = 1 << 12;
+    private static final int VD_FLAG_TOUCH_FEEDBACK_DISABLED = 1 << 13;
+    private static final int VD_FLAG_OWN_FOCUS = 1 << 14;
+    private static final int VD_FLAG_STEAL_TOP_FOCUS_DISABLED = 1 << 16;
+
+    private static final int DISPLAY_IME_POLICY_LOCAL = 0;
+    private static final int USER_ACTIVITY_EVENT_TOUCH = 2;
+
+    private static final Pattern SAFE_PKG_OR_COMP = Pattern.compile("^[A-Za-z0-9._]+(/[A-Za-z0-9._$]+)?$");
+    private static final Pattern SAFE_URI = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*://[^\\s]+$");
+
+    private final Context shellCtx;
+    private final Map<Integer, VirtualScreen> screens = new HashMap<>();
+    private volatile Integer primaryBgDisplayId = null;
+    private volatile long lastCommandAt = System.currentTimeMillis();
+
+    public ChaosBgUserService() {
+        this(null);
+    }
+
+    public ChaosBgUserService(Context ignored) {
+        if (Looper.getMainLooper() == null) {
+            Looper.prepareMainLooper();
+        }
+        Context resolved;
+        try {
+            resolved = buildShellContext();
+        } catch (Throwable t) {
+            resolved = ignored;
+        }
+        this.shellCtx = resolved;
+        startIdleDisplayReaper();
+    }
+
+    @Override
+    public void destroy() throws RemoteException {
+        releaseAllDisplays();
+        System.exit(0);
+    }
+
+    @Override
+    public String executeJson(String requestJson) throws RemoteException {
+        lastCommandAt = System.currentTimeMillis();
+        try {
+            JSONObject req = new JSONObject(requestJson == null || requestJson.isEmpty() ? "{}" : requestJson);
+            String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+            JSONObject out = dispatch(cmd, req);
+            return out.toString();
+        } catch (Throwable t) {
+            Throwable root = unwrap(t);
+            try {
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("error", root.getClass().getSimpleName() + ": " + root.getMessage())
+                        .toString();
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":\"internal serialization error\"}";
+            }
+        }
+    }
+
+    private JSONObject dispatch(String cmd, JSONObject req) throws Exception {
+        switch (cmd) {
+            case "ping": {
+                JSONArray arr = new JSONArray();
+                synchronized (screens) {
+                    for (VirtualScreen s : screens.values()) {
+                        arr.put(s.toStatusJson());
+                    }
+                }
+                int[] mainMetrics = queryDisplayMetrics(0);
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("version", ENGINE_VERSION)
+                        .put("uid", Os.getuid())
+                        .put("sdk", Build.VERSION.SDK_INT)
+                        .put("main_display", new JSONArray().put(mainMetrics[0]).put(mainMetrics[1]).put(mainMetrics[2]))
+                        .put("active_bg_display_id", primaryBgDisplayId == null ? JSONObject.NULL : primaryBgDisplayId)
+                        .put("screens", arr);
+            }
+
+            case "start_bg":
+            case "create": {
+                VirtualScreen existing = getOrCreatePrimaryBgScreen(req);
+                return existing.toStatusJson().put("ok", true);
+            }
+
+            case "stop_bg":
+            case "release": {
+                int releasedCount = releaseAllDisplays();
+                return new JSONObject().put("ok", true).put("released_count", releasedCount);
+            }
+
+            case "launch": {
+                int displayId = resolveTargetDisplayId(req);
+                String target = req.getString("package").trim();
+                if (!SAFE_PKG_OR_COMP.matcher(target).matches()) {
+                    return err("Invalid package or component name: " + target);
+                }
+                String pkgOnly = target.contains("/") ? target.substring(0, target.indexOf('/')) : target;
+                if (displayId != 0 && !req.optBoolean("force_move", false)) {
+                    String fg0 = queryForegroundPackageOnDisplay(0);
+                    if (pkgOnly.equals(fg0)) {
+                        return err("App '" + pkgOnly + "' is currently open on your main screen (Display 0). "
+                                + "Pass force_move=true or switch away on Display 0 so your active session is not interrupted.");
+                    }
+                }
+                String component = target.contains("/") ? target : resolveLauncherComponent(pkgOnly);
+                pulseIfManaged(displayId);
+                List<String> argv = Arrays.asList(
+                        "/system/bin/am", "start", "--display", String.valueOf(displayId), "-n", component);
+                String out = execProcess(argv, 10_000L);
+                return new JSONObject()
+                        .put("ok", !out.contains("Error:") && !out.contains("Exception"))
+                        .put("display_id", displayId)
+                        .put("component", component)
+                        .put("stdout", out.trim());
+            }
+
+            case "deeplink": {
+                int displayId = resolveTargetDisplayId(req);
+                String uri = req.getString("uri").trim();
+                if (!SAFE_URI.matcher(uri).matches()) {
+                    return err("Rejected unsafe URI format.");
+                }
+                List<String> argv = new ArrayList<>(Arrays.asList(
+                        "/system/bin/am", "start", "--display", String.valueOf(displayId),
+                        "-a", "android.intent.action.VIEW", "-d", uri));
+                String pkg = req.optString("package", "").trim();
+                if (!pkg.isEmpty()) {
+                    if (!SAFE_PKG_OR_COMP.matcher(pkg).matches()) {
+                        return err("Invalid package filter: " + pkg);
+                    }
+                    argv.add(pkg);
+                }
+                pulseIfManaged(displayId);
+                String out = execProcess(argv, 10_000L);
+                return new JSONObject()
+                        .put("ok", !out.contains("Error:"))
+                        .put("display_id", displayId)
+                        .put("stdout", out.trim());
+            }
+
+            case "tree": {
+                int displayId = resolveTargetDisplayId(req);
+                pulseIfManaged(displayId);
+                int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
+                int[] metrics = queryDisplayMetrics(displayId);
+                JSONObject tree = buildCompactTree(displayId, maxNodes);
+                tree.put("ok", true);
+                tree.put("display_id", displayId);
+                tree.put("viewport", new JSONArray().put(metrics[0]).put(metrics[1]));
+                return tree;
+            }
+
+            case "tap": {
+                int displayId = resolveTargetDisplayId(req);
+                int x = req.getInt("x");
+                int y = req.getInt("y");
+                pulseIfManaged(displayId);
+                execProcess(Arrays.asList(
+                        "/system/bin/input", "-d", String.valueOf(displayId),
+                        "tap", String.valueOf(x), String.valueOf(y)), 6_000L);
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("display_id", displayId)
+                        .put("tap", new JSONArray().put(x).put(y));
+            }
+
+            case "swipe": {
+                int displayId = resolveTargetDisplayId(req);
+                int x1 = req.getInt("x1");
+                int y1 = req.getInt("y1");
+                int x2 = req.getInt("x2");
+                int y2 = req.getInt("y2");
+                int dur = Math.max(50, Math.min(5000, req.optInt("duration_ms", 300)));
+                pulseIfManaged(displayId);
+                execProcess(Arrays.asList(
+                        "/system/bin/input", "-d", String.valueOf(displayId),
+                        "swipe", String.valueOf(x1), String.valueOf(y1),
+                        String.valueOf(x2), String.valueOf(y2), String.valueOf(dur)), 8_000L);
+                return new JSONObject().put("ok", true).put("display_id", displayId);
+            }
+
+            case "type": {
+                int displayId = resolveTargetDisplayId(req);
+                pulseIfManaged(displayId);
+                String text = req.getString("text");
+                return injectFocusedUnicodeText(displayId, text).put("ok", true);
+            }
+
+            case "key": {
+                int displayId = resolveTargetDisplayId(req);
+                String rawKey = req.getString("keycode").trim().toUpperCase(Locale.ROOT);
+                String code = mapKeyCode(rawKey);
+                if (displayId != 0 && "3".equals(code)) {
+                    return err("HOME has no launcher on an isolated background VirtualDisplay; use launch <package>.");
+                }
+                pulseIfManaged(displayId);
+                execProcess(Arrays.asList(
+                        "/system/bin/input", "-d", String.valueOf(displayId), "keyevent", code), 6_000L);
+                return new JSONObject().put("ok", true).put("display_id", displayId).put("keycode", code);
+            }
+
+            case "screenshot": {
+                int displayId = resolveTargetDisplayId(req);
+                if (displayId == 0) {
+                    return err("Screenshot capture is scoped to isolated background VirtualDisplays.");
+                }
+                VirtualScreen s;
+                synchronized (screens) {
+                    s = screens.get(displayId);
+                }
+                if (s == null) {
+                    return err("Background display " + displayId + " is not active.");
+                }
+                int maxShort = req.optInt("max_short", 768);
+                int maxLong = req.optInt("max_long", 1568);
+                int quality = req.optInt("quality", 80);
+                return s.captureJpegJson(maxShort, maxLong, quality).put("ok", true);
+            }
+
+            default:
+                return err("Unsupported command: " + cmd);
+        }
+    }
+
+    private int resolveTargetDisplayId(JSONObject req) throws Exception {
+        String screen = req.optString("screen", "background").trim().toLowerCase(Locale.ROOT);
+        if ("main".equals(screen) || req.optInt("display_id", -1) == 0) {
+            return 0;
+        }
+        int explicit = req.optInt("display_id", -1);
+        synchronized (screens) {
+            if (explicit > 0 && screens.containsKey(explicit)) {
+                return explicit;
+            }
+        }
+        return getOrCreatePrimaryBgScreen(req).displayId;
+    }
+
+    private VirtualScreen getOrCreatePrimaryBgScreen(JSONObject req) throws Exception {
+        synchronized (screens) {
+            if (primaryBgDisplayId != null && screens.containsKey(primaryBgDisplayId)) {
+                return screens.get(primaryBgDisplayId);
+            }
+            if (!screens.isEmpty()) {
+                VirtualScreen first = screens.values().iterator().next();
+                primaryBgDisplayId = first.displayId;
+                return first;
+            }
+        }
+        int[] m0 = queryDisplayMetrics(0);
+        int w = req.optInt("width", m0[0]);
+        int h = req.optInt("height", m0[1]);
+        int dpi = req.optInt("dpi", m0[2]);
+        VirtualScreen created = VirtualScreen.create(shellCtx, w, h, dpi);
+        synchronized (screens) {
+            screens.put(created.displayId, created);
+            primaryBgDisplayId = created.displayId;
+        }
+        return created;
+    }
+
+    private int releaseAllDisplays() {
+        int count;
+        synchronized (screens) {
+            count = screens.size();
+            for (VirtualScreen s : screens.values()) {
+                try {
+                    s.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            screens.clear();
+            primaryBgDisplayId = null;
+        }
+        return count;
+    }
+
+    private void pulseIfManaged(int displayId) {
+        VirtualScreen s;
+        synchronized (screens) {
+            s = screens.get(displayId);
+        }
+        if (s != null) {
+            s.pulseUserActivity();
+        }
+    }
+
+    private void startIdleDisplayReaper() {
+        Thread t = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(30_000L);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (System.currentTimeMillis() - lastCommandAt > IDLE_RELEASE_MS) {
+                    releaseAllDisplays();
+                }
+            }
+        }, "chaoscontrol-idle-reaper");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // -------------------------------------------------------------------------
+    // Process & Resolver Helpers (Strict argv arrays, zero shell interpolation)
+    // -------------------------------------------------------------------------
+
+    private static String resolveLauncherComponent(String pkg) throws Exception {
+        String out = execProcess(Arrays.asList(
+                "/system/bin/cmd", "package", "resolve-activity", "--brief",
+                "-c", "android.intent.category.LAUNCHER", pkg), 8_000L);
+        String candidate = "";
+        for (String line : out.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.contains("/") && SAFE_PKG_OR_COMP.matcher(trimmed).matches()) {
+                candidate = trimmed;
+            }
+        }
+        if (candidate.isEmpty()) {
+            throw new IllegalStateException("No LAUNCHER activity found for package '" + pkg + "'.");
+        }
+        return candidate;
+    }
+
+    private static String execProcess(List<String> argv, long timeoutMs) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(argv);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+        }
+        p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+        return sb.toString();
+    }
+
+    private static String mapKeyCode(String name) {
+        switch (name) {
+            case "BACK": return "4";
+            case "HOME": return "3";
+            case "ENTER": return "66";
+            case "DEL":
+            case "BACKSPACE": return "67";
+            case "APP_SWITCH":
+            case "RECENTS": return "187";
+            case "TAB": return "61";
+            case "ESCAPE": return "111";
+            case "SEARCH": return "84";
+            default:
+                if (!name.matches("^\\d{1,4}$")) {
+                    throw new IllegalArgumentException("Unsupported keycode: " + name);
+                }
+                return name;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Per-display UiAutomation Compact Tree & Unicode Text Injection
+    // -------------------------------------------------------------------------
+
+    private interface WindowWork<T> {
+        T run(List<AccessibilityWindowInfo> windows) throws Exception;
+    }
+
+    private <T> T withDisplayWindows(int displayId, WindowWork<T> work) throws Exception {
+        HandlerThread ht = new HandlerThread("chaoscontrol-uiauto");
+        ht.start();
+        UiAutomation uia = createUiAutomation(ht.getLooper(), shellCtx);
+        try {
+            Method connect = UiAutomation.class.getDeclaredMethod("connect", int.class);
+            connect.setAccessible(true);
+            connect.invoke(uia, DONT_SUPPRESS_A11Y);
+
+            AccessibilityServiceInfo info = uia.getServiceInfo();
+            if (info != null) {
+                info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                        | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                        | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                uia.setServiceInfo(info);
+            }
+            try {
+                uia.waitForIdle(80L, 900L);
+            } catch (Exception ignored) {
+            }
+            SparseArray<List<AccessibilityWindowInfo>> all = uia.getWindowsOnAllDisplays();
+            return work.run(all.get(displayId));
+        } finally {
+            try {
+                Method disconnect = UiAutomation.class.getDeclaredMethod("disconnect");
+                disconnect.setAccessible(true);
+                disconnect.invoke(uia);
+            } catch (Throwable ignored) {
+            }
+            ht.quitSafely();
+        }
+    }
+
+    private String queryForegroundPackageOnDisplay(int displayId) {
+        try {
+            return withDisplayWindows(displayId, windows -> {
+                if (windows == null) {
+                    return "";
+                }
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        AccessibilityNodeInfo root = w.getRoot();
+                        if (root != null && root.getPackageName() != null) {
+                            return root.getPackageName().toString();
+                        }
+                    }
+                }
+                return "";
+            });
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private JSONObject buildCompactTree(int displayId, int maxNodes) throws Exception {
+        return withDisplayWindows(displayId, windows -> {
+            JSONArray items = new JSONArray();
+            int[] totalVisited = {0};
+            int[] labeledCount = {0};
+
+            if (windows != null) {
+                for (int i = windows.size() - 1; i >= 0; i--) {
+                    AccessibilityNodeInfo root = windows.get(i).getRoot();
+                    if (root != null) {
+                        collectCompactNodes(root, 0, maxNodes, items, totalVisited, labeledCount);
+                    }
+                }
+            }
+
+            String quality;
+            if (labeledCount[0] >= 4) {
+                quality = "adequate";
+            } else if (items.length() > 0) {
+                quality = "partial";
+            } else {
+                quality = "empty_or_canvas";
+            }
+
+            return new JSONObject()
+                    .put("tree_quality", quality)
+                    .put("total_xml_nodes", totalVisited[0])
+                    .put("returned_nodes", items.length())
+                    .put("nodes", items);
+        });
+    }
+
+    private static void collectCompactNodes(
+            AccessibilityNodeInfo n,
+            int depth,
+            int maxNodes,
+            JSONArray items,
+            int[] totalVisited,
+            int[] labeledCount) throws Exception {
+        if (totalVisited[0]++ >= MAX_TREE_SCAN || depth > MAX_TREE_DEPTH || items.length() >= maxNodes) {
+            return;
+        }
+        String text = n.getText() == null ? "" : n.getText().toString().trim();
+        String desc = n.getContentDescription() == null ? "" : n.getContentDescription().toString().trim();
+        String resId = n.getViewIdResourceName() == null ? "" : n.getViewIdResourceName().trim();
+        String clsFull = n.getClassName() == null ? "" : n.getClassName().toString();
+        boolean clickable = n.isClickable();
+        boolean editable = n.isEditable() || clsFull.contains("EditText");
+        boolean scrollable = n.isScrollable();
+        boolean focused = n.isFocused();
+
+        if (!text.isEmpty() || !desc.isEmpty() || !resId.isEmpty() || clickable || editable || scrollable || focused) {
+            Rect b = new Rect();
+            n.getBoundsInScreen(b);
+            if (b.right > b.left && b.bottom > b.top) {
+                String shortCls = clsFull.contains(".") ? clsFull.substring(clsFull.lastIndexOf('.') + 1) : clsFull;
+                String shortId = resId.contains(":id/") ? resId.substring(resId.indexOf(":id/") + 4) : resId;
+                JSONObject item = new JSONObject();
+                item.put("ref", "@n" + (items.length() + 1));
+                item.put("class", shortCls);
+                item.put("center", new JSONArray().put((b.left + b.right) / 2).put((b.top + b.bottom) / 2));
+                item.put("bounds", new JSONArray().put(b.left).put(b.top).put(b.right).put(b.bottom));
+                if (!text.isEmpty()) item.put("text", text);
+                if (!desc.isEmpty()) item.put("desc", desc);
+                if (!shortId.isEmpty()) item.put("id", shortId);
+
+                JSONArray flags = new JSONArray();
+                if (clickable) flags.put("clickable");
+                if (editable) flags.put("editable");
+                if (scrollable) flags.put("scrollable");
+                if (focused) flags.put("focused");
+                if (n.isChecked()) flags.put("checked");
+                if (n.isEnabled()) flags.put("enabled");
+                item.put("flags", flags);
+
+                items.put(item);
+                if (!text.isEmpty() || !desc.isEmpty() || !shortId.isEmpty()) {
+                    labeledCount[0]++;
+                }
+            }
+        }
+
+        int count = n.getChildCount();
+        for (int i = 0; i < count && items.length() < maxNodes; i++) {
+            AccessibilityNodeInfo child = n.getChild(i);
+            if (child != null) {
+                collectCompactNodes(child, depth + 1, maxNodes, items, totalVisited, labeledCount);
+            }
+        }
+    }
+
+    private JSONObject injectFocusedUnicodeText(int displayId, String text) throws Exception {
+        return withDisplayWindows(displayId, windows -> {
+            JSONObject res = new JSONObject();
+            AccessibilityNodeInfo target = null;
+            if (windows != null) {
+                for (AccessibilityWindowInfo w : windows) {
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root != null) {
+                        AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                        if (f != null && f.isEditable()) {
+                            target = f;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (target == null) {
+                return res.put("typed", false).put("reason", "No editable field holds focus on display " + displayId);
+            }
+            CharSequence cur = target.getText();
+            String before = (cur == null || target.isShowingHintText()) ? "" : cur.toString();
+            int s = target.getTextSelectionStart();
+            int e = target.getTextSelectionEnd();
+            if (s < 0 || e < 0 || s > before.length() || e > before.length()) {
+                s = before.length();
+                e = before.length();
+            }
+            int lo = Math.min(s, e);
+            int hi = Math.max(s, e);
+            String merged = before.substring(0, lo) + text + before.substring(hi);
+
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged);
+            if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return res.put("typed", false).put("reason", "Focused node rejected ACTION_SET_TEXT");
+            }
+            int caret = lo + text.length();
+            Bundle sel = new Bundle();
+            sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caret);
+            sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caret);
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+
+            res.put("typed", true).put("display_id", displayId);
+            if (target.isPassword()) {
+                return res.put("verified", JSONObject.NULL);
+            }
+            target.refresh();
+            CharSequence after = target.getText();
+            return res.put("verified", after != null && after.toString().contains(text))
+                    .put("value", after == null ? "" : after.toString());
+        });
+    }
+
+    private static UiAutomation createUiAutomation(Looper looper, Context ctx) throws Exception {
+        Object conn = Class.forName("android.app.UiAutomationConnection").getDeclaredConstructor().newInstance();
+        Class<?> iface = Class.forName("android.app.IUiAutomationConnection");
+        try {
+            Constructor<UiAutomation> c1 = UiAutomation.class.getDeclaredConstructor(Looper.class, iface);
+            c1.setAccessible(true);
+            return c1.newInstance(looper, conn);
+        } catch (NoSuchMethodException ignored) {
+            Constructor<UiAutomation> c2 = UiAutomation.class.getDeclaredConstructor(Context.class, iface);
+            c2.setAccessible(true);
+            return c2.newInstance(ctx, conn);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Off-Screen VirtualDisplay Wrapper
+    // -------------------------------------------------------------------------
+
+    private static final class VirtualScreen {
+        final int displayId;
+        final boolean trusted;
+        final int dpi;
+        private final VirtualDisplay vd;
+        private final ImageReader reader;
+        private final HandlerThread ht;
+        private final ScheduledExecutorService awakeExec;
+        private final Object powerBinder;
+        private final Method userActivityMethod;
+
+        private final Object frameLock = new Object();
+        private Bitmap latestFrame;
+        private int width;
+        private int height;
+
+        private VirtualScreen(VirtualDisplay vd, ImageReader reader, HandlerThread ht, boolean trusted, int w, int h, int dpi) {
+            this.vd = vd;
+            this.reader = reader;
+            this.ht = ht;
+            this.trusted = trusted;
+            this.width = w;
+            this.height = h;
+            this.dpi = dpi;
+            this.displayId = vd.getDisplay().getDisplayId();
+
+            setLocalImePolicy(this.displayId);
+            this.userActivityMethod = findPerDisplayUserActivity();
+            this.powerBinder = this.userActivityMethod != null ? getPowerBinder() : null;
+            this.reader.setOnImageAvailableListener(r -> copyFrame(), new Handler(ht.getLooper()));
+
+            if (trusted && this.userActivityMethod != null) {
+                this.awakeExec = Executors.newSingleThreadScheduledExecutor();
+                this.awakeExec.scheduleWithFixedDelay(() -> {
+                    if (queryDisplayGroup(displayId) != 0) {
+                        pulseUserActivity();
+                    }
+                }, 0L, 4_000L, TimeUnit.MILLISECONDS);
+            } else {
+                this.awakeExec = null;
+            }
+        }
+
+        static VirtualScreen create(Context shellCtx, int w, int h, int dpi) throws Exception {
+            Constructor<DisplayManager> ctor = DisplayManager.class.getDeclaredConstructor(Context.class);
+            ctor.setAccessible(true);
+            DisplayManager dm = ctor.newInstance(shellCtx);
+
+            HandlerThread ht = new HandlerThread("chaoscontrol-vd");
+            ht.start();
+            ImageReader reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+
+            VirtualDisplay vd;
+            boolean isTrusted = true;
+            try {
+                vd = dm.createVirtualDisplay("chaoscontrol-bg", w, h, dpi, reader.getSurface(), flags(true));
+            } catch (SecurityException se) {
+                isTrusted = false;
+                vd = dm.createVirtualDisplay("chaoscontrol-bg", w, h, dpi, reader.getSurface(), flags(false));
+            }
+            if (vd == null) {
+                reader.close();
+                ht.quitSafely();
+                throw new IllegalStateException("createVirtualDisplay returned null");
+            }
+            return new VirtualScreen(vd, reader, ht, isTrusted, w, h, dpi);
+        }
+
+        private static int flags(boolean trusted) {
+            int f = VD_FLAG_PUBLIC | VD_FLAG_OWN_CONTENT_ONLY | VD_FLAG_SUPPORTS_TOUCH
+                    | VD_FLAG_ROTATES_WITH_CONTENT | VD_FLAG_DESTROY_CONTENT_ON_REMOVAL;
+            if (Build.VERSION.SDK_INT >= 33) {
+                f |= VD_FLAG_TOUCH_FEEDBACK_DISABLED;
+                if (trusted) {
+                    f |= VD_FLAG_TRUSTED | VD_FLAG_OWN_DISPLAY_GROUP | VD_FLAG_ALWAYS_UNLOCKED;
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 34 && trusted) {
+                f |= VD_FLAG_OWN_FOCUS | VD_FLAG_STEAL_TOP_FOCUS_DISABLED;
+            }
+            return f;
+        }
+
+        private void copyFrame() {
+            try (Image img = reader.acquireLatestImage()) {
+                if (img == null) return;
+                Image.Plane p = img.getPlanes()[0];
+                ByteBuffer buf = p.getBuffer();
+                int rowPixels = p.getRowStride() / p.getPixelStride();
+                synchronized (frameLock) {
+                    if (latestFrame == null || latestFrame.getWidth() != rowPixels || latestFrame.getHeight() != img.getHeight()) {
+                        latestFrame = Bitmap.createBitmap(rowPixels, img.getHeight(), Bitmap.Config.ARGB_8888);
+                    }
+                    latestFrame.copyPixelsFromBuffer(buf);
+                    width = img.getWidth();
+                    height = img.getHeight();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        JSONObject captureJpegJson(int maxShort, int maxLong, int quality) throws Exception {
+            Bitmap snap;
+            int rw, rh;
+            synchronized (frameLock) {
+                if (latestFrame == null) {
+                    throw new IllegalStateException("No frame rendered on background display " + displayId + " yet; launch an app first.");
+                }
+                rw = width;
+                rh = height;
+                snap = Bitmap.createBitmap(latestFrame, 0, 0, rw, rh);
+            }
+            double scale = Math.min(1.0, Math.min(
+                    (double) maxShort / Math.min(rw, rh),
+                    (double) maxLong / Math.max(rw, rh)));
+            int ow = Math.max(1, (int) Math.round(rw * scale));
+            int oh = Math.max(1, (int) Math.round(rh * scale));
+            Bitmap scaled = scale < 1.0 ? Bitmap.createScaledBitmap(snap, ow, oh, true) : snap;
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+            return new JSONObject()
+                    .put("display_id", displayId)
+                    .put("width", ow)
+                    .put("height", oh)
+                    .put("raw_width", rw)
+                    .put("raw_height", rh)
+                    .put("jpeg_base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+        }
+
+        void pulseUserActivity() {
+            if (userActivityMethod == null || powerBinder == null) return;
+            try {
+                userActivityMethod.invoke(powerBinder, displayId, SystemClock.uptimeMillis(), USER_ACTIVITY_EVENT_TOUCH, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        JSONObject toStatusJson() throws Exception {
+            return new JSONObject()
+                    .put("display_id", displayId)
+                    .put("trusted", trusted)
+                    .put("display_group", queryDisplayGroup(displayId))
+                    .put("width", width)
+                    .put("height", height)
+                    .put("dpi", dpi);
+        }
+
+        void close() {
+            if (awakeExec != null) awakeExec.shutdownNow();
+            vd.release();
+            reader.close();
+            ht.quitSafely();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Shell Context & Direct Binder Utilities (Android 12-16+)
+    // -------------------------------------------------------------------------
+
+    private static Context buildShellContext() throws Exception {
+        Class<?> atClass = Class.forName("android.app.ActivityThread");
+        Object thread = atClass.getMethod("currentActivityThread").invoke(null);
+        if (thread == null) {
+            Constructor<?> ctor = atClass.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            thread = ctor.newInstance();
+            setField(atClass, "sCurrentActivityThread", null, thread);
+            setField(atClass, "mSystemThread", thread, Boolean.TRUE);
+            if (Build.VERSION.SDK_INT >= 31) {
+                Class<?> cc = Class.forName("android.app.ConfigurationController");
+                Class<?> ati = Class.forName("android.app.ActivityThreadInternal");
+                Constructor<?> ccCtor = cc.getDeclaredConstructor(ati);
+                ccCtor.setAccessible(true);
+                setField(atClass, "mConfigurationController", thread, ccCtor.newInstance(thread));
+            }
+            Class<?> bd = Class.forName("android.app.ActivityThread$AppBindData");
+            Constructor<?> bdCtor = bd.getDeclaredConstructor();
+            bdCtor.setAccessible(true);
+            Object bindData = bdCtor.newInstance();
+            ApplicationInfo ai = new ApplicationInfo();
+            ai.packageName = "com.android.shell";
+            setField(bd, "appInfo", bindData, ai);
+            setField(atClass, "mBoundApplication", thread, bindData);
+        }
+        Method getSys = atClass.getDeclaredMethod("getSystemContext");
+        getSys.setAccessible(true);
+        Context sys = (Context) getSys.invoke(thread);
+        return new ContextWrapper(sys) {
+            @Override public String getPackageName() { return "com.android.shell"; }
+            @Override public String getOpPackageName() { return "com.android.shell"; }
+            @Override public AttributionSource getAttributionSource() {
+                return new AttributionSource.Builder(2000).setPackageName("com.android.shell").build();
+            }
+            @Override public Context getApplicationContext() { return this; }
+        };
+    }
+
+    private static void setField(Class<?> cls, String name, Object target, Object val) throws Exception {
+        Field f = cls.getDeclaredField(name);
+        f.setAccessible(true);
+        f.set(target, val);
+    }
+
+    private static void setLocalImePolicy(int displayId) {
+        try {
+            IBinder b = (IBinder) Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "window");
+            Object wm = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, b);
+            wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class)
+                    .invoke(wm, displayId, DISPLAY_IME_POLICY_LOCAL);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Object getPowerBinder() {
+        try {
+            IBinder b = (IBinder) Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "power");
+            return Class.forName("android.os.IPowerManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, b);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method findPerDisplayUserActivity() {
+        try {
+            Class<?> pm = Class.forName("android.os.IPowerManager");
+            Class<?>[] sig = {int.class, long.class, int.class, int.class};
+            for (Method m : pm.getMethods()) {
+                if ("userActivity".equals(m.getName()) && Arrays.equals(m.getParameterTypes(), sig)) {
+                    return m;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static int[] queryDisplayMetrics(int displayId) {
+        try {
+            Object dmg = Class.forName("android.hardware.display.DisplayManagerGlobal")
+                    .getMethod("getInstance").invoke(null);
+            Object info = dmg.getClass().getMethod("getDisplayInfo", int.class).invoke(dmg, displayId);
+            if (info != null) {
+                int w = info.getClass().getField("logicalWidth").getInt(info);
+                int h = info.getClass().getField("logicalHeight").getInt(info);
+                int dpi = info.getClass().getField("logicalDensityDpi").getInt(info);
+                return new int[]{w, h, dpi};
+            }
+        } catch (Throwable ignored) {
+        }
+        return new int[]{1080, 2340, 450};
+    }
+
+    private static int queryDisplayGroup(int displayId) {
+        try {
+            Object dmg = Class.forName("android.hardware.display.DisplayManagerGlobal")
+                    .getMethod("getInstance").invoke(null);
+            Object info = dmg.getClass().getMethod("getDisplayInfo", int.class).invoke(dmg, displayId);
+            return info.getClass().getField("displayGroupId").getInt(info);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static Throwable unwrap(Throwable t) {
+        return (t instanceof InvocationTargetException && t.getCause() != null) ? t.getCause() : t;
+    }
+
+    private static JSONObject err(String message) throws Exception {
+        return new JSONObject().put("ok", false).put("error", message);
+    }
+}
