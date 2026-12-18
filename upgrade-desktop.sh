@@ -89,6 +89,7 @@ REQUIRED_CORE_FILES = (
     "chaos-control",
     "scripts/chaos_control.py",
     "core/device_registry.py",
+    "core/version.py",
     "security/chaos_crypto.py",
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",
@@ -206,7 +207,10 @@ for dname in PAYLOAD_DIRS:
                 )
                 sys.exit(1)
 
-print(f"[OK] Verified {len(verified_paths)} bundle file(s) and all {len(REQUIRED_CORE_FILES)} core modules.")
+ver_ns: dict[str, object] = {}
+exec((source_dir / "core" / "version.py").read_text(encoding="utf-8"), ver_ns)
+app_version = str(ver_ns.get("APP_VERSION", "unknown"))
+print(f"[OK] Verified ChaosControl v{app_version}: {len(verified_paths)} bundle file(s) and all {len(REQUIRED_CORE_FILES)} core modules.")
 PY
 
 if [[ "$VERIFY_ONLY" -eq 1 ]]; then
@@ -311,3 +315,10 @@ chmod +x "$DEST/chaos-control" "$DEST/upgrade-desktop.sh"
 ln -sfn "$DEST/chaos-control" "$BIN_DIR/chaos-control"
 
 echo "[OK] Installed symlink: $BIN_DIR/chaos-control -> $DEST/chaos-control"
+
+LEGACY_UNIT_DIR="${HOME}/.config/systemd/user"
+for legacy_unit in chaos-control.service chaos-control-relay.service chaos-control-tunnel.service; do
+  if [[ -e "${LEGACY_UNIT_DIR}/${legacy_unit}" || -L "${LEGACY_UNIT_DIR}/${legacy_unit}" ]]; then
+    echo "[INFO] Legacy unit ${legacy_unit} detected; run 'chaos-control enroll-desktop --nickname <nick> --platform linux --install-service --migrate-legacy' to migrate to chaos-control-desktop.service."
+  fi
+done

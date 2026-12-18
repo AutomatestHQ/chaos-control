@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -30,6 +31,7 @@ import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -686,6 +688,59 @@ class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
             self.assertFalse(daemon.disconnected_by_user)
             self.assertEqual(len(resumed_res), 1)
             self.assertTrue(resumed_res[0]["ok"])
+
+            # 5. Mid-interval disconnect race (WITHOUT resetting _last_heartbeat_mono):
+            #    fresh pre-claim heartbeat probe MUST detect remote disconnect and block claim!
+            daemon.heartbeat_interval_s = 60.0
+            daemon._last_heartbeat_mono = time.monotonic()
+            daemon.disconnected_by_user = False
+            _http_json("POST", f"{self.relay_url}/devices/disconnect", {"slot": "desktop"})
+            with redirect_stdout(io.StringIO()):
+                sealer_cli.main([
+                    "dispatch",
+                    "--secrets-dir",
+                    str(secrets_dir),
+                    "--bus-root",
+                    str(bus_root),
+                    "--target",
+                    "rog_g14",
+                    "--skip-heartbeat-check",
+                    "--task-json",
+                    json.dumps({"task_id": "race-mid-interval-01", "steps": [{"cmd": "desktop.window_list"}]}),
+                ])
+            race_res = daemon.process_queue_once()
+            self.assertEqual(race_res, [])
+            self.assertTrue(daemon.disconnected_by_user)
+            unclaimed_race = [
+                p for p in daemon.queue_dir.glob("task-race-mid-interval-01.json")
+                if not p.name.startswith("DONE_")
+            ]
+            self.assertEqual(len(unclaimed_race), 1)
+
+            # 6. Pre-claim heartbeat failure (relay unreachable) fails closed with zero task claims
+            daemon.disconnected_by_user = False
+            daemon._last_heartbeat_mono = time.monotonic()
+            with mock.patch.object(
+                daemon,
+                "send_heartbeat_once",
+                return_value={"ok": False, "error": "relay unreachable"},
+            ):
+                fail_res = daemon.process_queue_once()
+            self.assertEqual(fail_res, [])
+            self.assertEqual(len(list(daemon.queue_dir.glob("task-race-mid-interval-01.json"))), 1)
+
+            # 7. Unresolved _pending_reconnect fails closed even if heartbeat_interval has not elapsed
+            daemon._pending_reconnect = True
+            daemon._last_heartbeat_mono = time.monotonic()
+            with mock.patch.object(
+                daemon,
+                "send_heartbeat_once",
+                return_value={"ok": False, "error": "timeout"},
+            ):
+                rec_fail_res = daemon.process_queue_once()
+            self.assertEqual(rec_fail_res, [])
+            self.assertTrue(daemon._pending_reconnect)
+            self.assertEqual(len(list(daemon.queue_dir.glob("task-race-mid-interval-01.json"))), 1)
         finally:
             os.environ.clear()
             os.environ.update(saved_env)
