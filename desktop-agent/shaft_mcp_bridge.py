@@ -569,6 +569,7 @@ class DesktopBatchExecutor:
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         clean_phase = str(phase or "").strip().upper()
+        self.epoch_guard.validate_step(step)
         if clean_phase == "INVESTIGATE":
             cc.validate_phase0_investigate_steps([step], slot="desktop")
             return self.execute_step(step)
@@ -741,6 +742,7 @@ class DesktopBatchExecutor:
             results: list[dict[str, Any]] = []
             try:
                 for step in steps:
+                    self.epoch_guard.validate_step(step)
                     results.append(self.execute_step(step))
             finally:
                 if stop_bg:
@@ -772,6 +774,7 @@ class DesktopBatchExecutor:
                     wave_index=lease.wave_index if isinstance(lease, cc.CampaignApprovalLease) else 0,
                     now_ms=now_ms,
                     slot="desktop",
+                    epoch_guard=self.epoch_guard,
                 )
             finally:
                 self.execute_step({"cmd": "stop_bg"})
@@ -791,6 +794,56 @@ class DesktopBatchExecutor:
                 "unexpected_findings": unexpected_findings,
             }
 
+        if isinstance(task_dict.get("waves"), list):
+            waves = task_dict["waves"]
+            all_actions: list[dict[str, Any]] = []
+            all_findings: list[dict[str, Any]] = []
+            aborted = False
+            try:
+                for w_pos, wave in enumerate(waves):
+                    w_idx = int(wave.get("wave_index", w_pos))
+                    scroll_steps = wave.get("scroll_steps") or []
+                    if scroll_steps:
+                        cc.validate_phase0_investigate_steps(scroll_steps, slot="desktop")
+                        for sc_step in scroll_steps:
+                            self.epoch_guard.validate_step(sc_step)
+                            self.execute_step(sc_step)
+                    w_groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else (
+                        [{"item_id": f"wave_{w_idx}", "preconditions": {}, "steps": wave["steps"]}]
+                        if isinstance(wave.get("steps"), list)
+                        else []
+                    )
+                    acts, finds, wave_aborted = execute_item_groups_with_deferral(
+                        w_groups,
+                        step_executor=lambda step, _w, _s: self.execute_step(step),
+                        wave_index=w_idx,
+                        now_ms=now_ms,
+                        slot="desktop",
+                        epoch_guard=self.epoch_guard,
+                    )
+                    all_actions.extend(acts)
+                    all_findings.extend(finds)
+                    if wave_aborted:
+                        aborted = True
+                        break
+            finally:
+                self.execute_step({"cmd": "stop_bg"})
+            return {
+                "ok": not aborted,
+                "status": "COMPLETED_WITH_SKIPS" if (all_findings or aborted) else "COMPLETED",
+                "task_id": lease.task_id,
+                "target_nickname": lease.target_nickname,
+                "target_slot": lease.target_slot,
+                "approvals_before_execution": 1,
+                "approvals_during_execution": 0,
+                "approvals_after_execution": 0,
+                "hitl_prompts_triggered": 0,
+                "teardown_stop_bg_verified": True,
+                "steps_executed": len(all_actions),
+                "executed_actions": all_actions,
+                "unexpected_findings": all_findings,
+            }
+
         steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else (
             [{"cmd": task_dict["cmd"], **{k: v for k, v in task_dict.items() if k not in ("cmd", "task_id", "stop_bg_on_complete")}}]
             if "cmd" in task_dict
@@ -799,6 +852,7 @@ class DesktopBatchExecutor:
         results = []
         try:
             for idx, step in enumerate(steps):
+                self.epoch_guard.validate_step(step)
                 lease.authorize_step(idx, step, now_ms=now_ms)
                 res = self.execute_step(step)
                 results.append(res if isinstance(res, dict) else {"ok": True, "result": res})

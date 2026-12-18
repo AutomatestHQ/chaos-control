@@ -282,7 +282,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 if ("4".equals(code) && req.optBoolean("forbid_root_back", false)) {
                     String fg = queryForegroundPackageOnDisplay(displayId);
-                    if (fg.isEmpty() || fg.contains("launcher") || fg.equals("com.android.systemui")) {
+                    String fgLow = fg.toLowerCase(Locale.ROOT);
+                    if (fgLow.isEmpty() || fgLow.contains("launcher") || fgLow.equals("com.android.systemui")) {
                         return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
                     }
                 }
@@ -366,7 +367,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private int resolveTargetDisplayId(JSONObject req) throws Exception {
         String screen = req.optString("screen", "background").trim().toLowerCase(Locale.ROOT);
-        if ("main".equals(screen) || req.optInt("display_id", -1) == 0) {
+        String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+        if ("main".equals(screen) || "foreground".equals(surface) || req.optInt("display_id", -1) == 0) {
             return 0;
         }
         int explicit = req.optInt("display_id", -1);

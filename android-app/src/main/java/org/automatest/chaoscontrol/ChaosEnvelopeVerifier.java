@@ -48,7 +48,7 @@ import javax.crypto.spec.SecretKeySpec;
  *      decryption (Encrypt-then-Sign / AEAD-then-Sign).
  *   5. Bounded 512-slot replay-nonce ring buffer + per-session monotonic sequence guard.
  *   6. RFC 5869 HKDF-SHA256 per-envelope key derivation + AES/GCM/NoPadding (128-bit tag).
- *   7. Strict command allowlists: 12-command v2 allowlist + 25-command `shaft-mcp` mobile v3
+ *   7. Strict command allowlists: 12-command v2 allowlist + 32-command `shaft-mcp` mobile v3
  *      allowlist, rejecting desktop-only (`browser.*`, `desktop.*`, `cli.exec_scoped`) and shell
  *      commands fail-closed (`SLOT_CMD_FORBIDDEN` / `CWE78_CMD_REJECTED`).
  */
@@ -763,8 +763,8 @@ public final class ChaosEnvelopeVerifier {
             if (campaignLeaseMap != null) {
                 registerOrVerifyCampaignLeaseLocked(campaignLeaseMap, stepsSha256, nowMs);
             } else {
-                if (taskMap.containsKey("item_groups")) {
-                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: item_groups requires CampaignApprovalLease");
+                if (taskMap.containsKey("item_groups") || taskMap.containsKey("waves")) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: item_groups/waves requires CampaignApprovalLease");
                 }
                 if (!"INVESTIGATE".equals(cleanPhase) && !batchPreauthorized && hasAnyMutatingAction(taskMap)) {
                     throw new SecurityException(
@@ -817,15 +817,48 @@ public final class ChaosEnvelopeVerifier {
         }
         Object rawGroups = taskMap.get("item_groups");
         if (rawGroups instanceof List) {
-            for (Object grpObj : (List<?>) rawGroups) {
-                if (!(grpObj instanceof Map)) return true;
-                Map<String, Object> grp = (Map<String, Object>) grpObj;
-                Object gSteps = grp.get("steps");
-                if (gSteps instanceof List) {
-                    for (Object sObj : (List<?>) gSteps) {
+            if (itemGroupsHaveMutation((List<?>) rawGroups)) {
+                return true;
+            }
+        }
+        Object rawWaves = taskMap.get("waves");
+        if (rawWaves != null) {
+            if (!(rawWaves instanceof List)) return true;
+            for (Object wObj : (List<?>) rawWaves) {
+                if (!(wObj instanceof Map)) return true;
+                Map<String, Object> wave = (Map<String, Object>) wObj;
+                if (wave.get("scroll_steps") instanceof List) {
+                    for (Object scObj : (List<?>) wave.get("scroll_steps")) {
+                        if (!(scObj instanceof Map) || isMutatingStepMap((Map<String, Object>) scObj)) {
+                            return true;
+                        }
+                    }
+                }
+                if (wave.get("item_groups") instanceof List && itemGroupsHaveMutation((List<?>) wave.get("item_groups"))) {
+                    return true;
+                }
+                if (wave.get("steps") instanceof List) {
+                    for (Object sObj : (List<?>) wave.get("steps")) {
                         if (!(sObj instanceof Map) || isMutatingStepMap((Map<String, Object>) sObj)) {
                             return true;
                         }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean itemGroupsHaveMutation(List<?> groups) {
+        for (Object grpObj : groups) {
+            if (!(grpObj instanceof Map)) return true;
+            Map<String, Object> grp = (Map<String, Object>) grpObj;
+            Object gSteps = grp.get("steps");
+            if (gSteps instanceof List) {
+                for (Object sObj : (List<?>) gSteps) {
+                    if (!(sObj instanceof Map) || isMutatingStepMap((Map<String, Object>) sObj)) {
+                        return true;
                     }
                 }
             }
@@ -848,6 +881,9 @@ public final class ChaosEnvelopeVerifier {
         }
         if (taskMap.containsKey("item_groups")) {
             throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: item_groups forbidden in INVESTIGATE");
+        }
+        if (taskMap.containsKey("waves")) {
+            throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: waves forbidden in INVESTIGATE");
         }
         List<Map<String, Object>> steps = new ArrayList<>();
         if (taskMap.containsKey("cmd")) {
@@ -1091,33 +1127,55 @@ public final class ChaosEnvelopeVerifier {
             hasAction = true;
         }
         if (taskMap.containsKey("item_groups")) {
-            Object rawGroups = taskMap.get("item_groups");
-            if (!(rawGroups instanceof List) || ((List<?>) rawGroups).isEmpty()) {
-                throw new SecurityException("CWE78_CMD_REJECTED: 'item_groups' must be a non-empty array");
+            validateItemGroupsV3(taskMap.get("item_groups"), "item_groups");
+            hasAction = true;
+        }
+        if (taskMap.containsKey("waves")) {
+            Object rawWaves = taskMap.get("waves");
+            if (!(rawWaves instanceof List) || ((List<?>) rawWaves).isEmpty()) {
+                throw new SecurityException("CWE78_CMD_REJECTED: 'waves' must be a non-empty array");
             }
-            List<?> groups = (List<?>) rawGroups;
-            for (int g = 0; g < groups.size(); g++) {
-                Object gObj = groups.get(g);
-                if (!(gObj instanceof Map)) {
-                    throw new SecurityException("CWE78_CMD_REJECTED: item_groups[" + g + "] is not an object");
+            List<?> waves = (List<?>) rawWaves;
+            for (int w = 0; w < waves.size(); w++) {
+                Object wObj = waves.get(w);
+                if (!(wObj instanceof Map)) {
+                    throw new SecurityException("CWE78_CMD_REJECTED: waves[" + w + "] is not an object");
                 }
-                Map<String, Object> gMap = (Map<String, Object>) gObj;
-                Object gStepsObj = gMap.get("steps");
-                if (!(gStepsObj instanceof List) || ((List<?>) gStepsObj).isEmpty()) {
-                    throw new SecurityException("CWE78_CMD_REJECTED: item_groups[" + g + "].steps must be non-empty");
-                }
-                for (Object sItem : (List<?>) gStepsObj) {
-                    if (!(sItem instanceof Map)) {
-                        throw new SecurityException("CWE78_CMD_REJECTED: item_groups[" + g + "] step is not an object");
+                Map<String, Object> wMap = (Map<String, Object>) wObj;
+                checkNoForbiddenKeysMap(wMap);
+                Object rawScroll = wMap.get("scroll_steps");
+                if (rawScroll != null) {
+                    if (!(rawScroll instanceof List)) {
+                        throw new SecurityException("CWE78_CMD_REJECTED: waves[" + w + "].scroll_steps must be an array");
                     }
-                    Map<String, Object> sMap = (Map<String, Object>) sItem;
-                    checkNoForbiddenKeysMap(sMap);
-                    checkMobileV3Command(strVal(sMap.get("cmd"), "").trim());
+                    if (!((List<?>) rawScroll).isEmpty()) {
+                        Map<String, Object> scWrap = new LinkedHashMap<>();
+                        scWrap.put("steps", rawScroll);
+                        verifyReadOnlyInvestigationSteps(scWrap);
+                    }
                 }
-                if (gMap.get("recovery_nav") instanceof List) {
-                    Map<String, Object> recWrap = new LinkedHashMap<>();
-                    recWrap.put("steps", gMap.get("recovery_nav"));
-                    verifyReadOnlyInvestigationSteps(recWrap);
+                boolean hasWGroups = wMap.get("item_groups") != null;
+                boolean hasWSteps = wMap.get("steps") != null;
+                if (hasWGroups && hasWSteps) {
+                    throw new SecurityException("CWE78_CMD_REJECTED: waves[" + w + "] cannot mix item_groups and steps");
+                }
+                if (hasWGroups) {
+                    validateItemGroupsV3(wMap.get("item_groups"), "waves[" + w + "].item_groups");
+                } else if (hasWSteps) {
+                    Object wStepsObj = wMap.get("steps");
+                    if (!(wStepsObj instanceof List) || ((List<?>) wStepsObj).isEmpty()) {
+                        throw new SecurityException("CWE78_CMD_REJECTED: waves[" + w + "].steps must be non-empty");
+                    }
+                    for (Object sItem : (List<?>) wStepsObj) {
+                        if (!(sItem instanceof Map)) {
+                            throw new SecurityException("CWE78_CMD_REJECTED: waves[" + w + "] step is not an object");
+                        }
+                        Map<String, Object> sMap = (Map<String, Object>) sItem;
+                        checkNoForbiddenKeysMap(sMap);
+                        checkMobileV3Command(strVal(sMap.get("cmd"), "").trim());
+                    }
+                } else {
+                    throw new SecurityException("CWE78_CMD_REJECTED: waves[" + w + "] must contain item_groups or steps");
                 }
             }
             hasAction = true;
@@ -1127,6 +1185,45 @@ public final class ChaosEnvelopeVerifier {
         }
         if (!hasAction) {
             throw new SecurityException("CWE78_CMD_REJECTED: task contains no allowlisted v3 action");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void validateItemGroupsV3(Object rawGroups, String label) {
+        if (!(rawGroups instanceof List) || ((List<?>) rawGroups).isEmpty()) {
+            throw new SecurityException("CWE78_CMD_REJECTED: '" + label + "' must be a non-empty array");
+        }
+        List<?> groups = (List<?>) rawGroups;
+        for (int g = 0; g < groups.size(); g++) {
+            Object gObj = groups.get(g);
+            if (!(gObj instanceof Map)) {
+                throw new SecurityException("CWE78_CMD_REJECTED: " + label + "[" + g + "] is not an object");
+            }
+            Map<String, Object> gMap = (Map<String, Object>) gObj;
+            checkNoForbiddenKeysMap(gMap);
+            Object gStepsObj = gMap.get("steps");
+            if (!(gStepsObj instanceof List) || ((List<?>) gStepsObj).isEmpty()) {
+                throw new SecurityException("CWE78_CMD_REJECTED: " + label + "[" + g + "].steps must be non-empty");
+            }
+            for (Object sItem : (List<?>) gStepsObj) {
+                if (!(sItem instanceof Map)) {
+                    throw new SecurityException("CWE78_CMD_REJECTED: " + label + "[" + g + "] step is not an object");
+                }
+                Map<String, Object> sMap = (Map<String, Object>) sItem;
+                checkNoForbiddenKeysMap(sMap);
+                checkMobileV3Command(strVal(sMap.get("cmd"), "").trim());
+            }
+            Object recNavObj = gMap.get("recovery_nav");
+            if (recNavObj != null) {
+                if (!(recNavObj instanceof List)) {
+                    throw new SecurityException("CWE78_CMD_REJECTED: " + label + "[" + g + "].recovery_nav must be an array");
+                }
+                if (!((List<?>) recNavObj).isEmpty()) {
+                    Map<String, Object> recWrap = new LinkedHashMap<>();
+                    recWrap.put("steps", recNavObj);
+                    verifyReadOnlyInvestigationSteps(recWrap);
+                }
+            }
         }
     }
 

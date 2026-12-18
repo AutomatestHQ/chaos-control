@@ -363,6 +363,7 @@ class CampaignRunner:
         observe_state: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
         stop_bg_fn: Callable[[], Any],
         now_ms: int | None = None,
+        epoch_guard: cc.GenerationEpochGuard | None = None,
     ) -> dict[str, Any]:
         """
         Phase 2 + Phase 3 single-process multi-wave executor.
@@ -419,10 +420,13 @@ class CampaignRunner:
                 waves = []
 
         target_slot = lease.target_slot or "desktop"
-        for wave in waves:
-            w_groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
-            if w_groups:
-                cc.validate_task_commands_v3({"item_groups": w_groups}, target_slot)
+        if isinstance(plan.get("waves"), list):
+            cc.validate_task_commands_v3({"waves": plan["waves"]}, target_slot)
+        else:
+            for wave in waves:
+                w_groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
+                if w_groups:
+                    cc.validate_task_commands_v3({"item_groups": w_groups}, target_slot)
 
         allowed_step_digests = set(getattr(lease, "_step_digests", ()))
 
@@ -430,6 +434,8 @@ class CampaignRunner:
             step_now = int(now_ms if now_ms is not None else round(time.time() * 1000))
             if step_now > lease.expires_at_ms:
                 raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease expired mid-wave")
+            if epoch_guard is not None:
+                epoch_guard.validate_step(step)
             if allowed_step_digests:
                 cand = hashlib.sha256(
                     json.dumps(step, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -468,6 +474,7 @@ class CampaignRunner:
                     wave_index=w_idx,
                     now_ms=now_ms,
                     slot=lease.target_slot or None,
+                    epoch_guard=epoch_guard,
                 )
                 executed_actions.extend(acts)
                 unexpected_findings.extend(finds)

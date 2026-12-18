@@ -2108,14 +2108,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             ):
                 raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "envelope_v3 steps_sha256 mismatch")
 
-        if isinstance(plan.get("waves"), list):
-            for w_obj in plan["waves"]:
-                cc.validate_task_commands_v3(
-                    {"item_groups": w_obj.get("item_groups") or []},
-                    lease.target_slot or "desktop",
-                )
-        else:
-            cc.validate_task_commands_v3(plan, lease.target_slot or "desktop")
+        cc.validate_task_commands_v3(plan, lease.target_slot or "desktop")
 
         if lease.target_slot == "mobile":
             if not args.bus_root and not args.relay_url:

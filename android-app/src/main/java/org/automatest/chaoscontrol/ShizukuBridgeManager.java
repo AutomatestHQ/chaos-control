@@ -85,7 +85,7 @@ final class ShizukuBridgeManager {
                 .daemon(false)
                 .processNameSuffix("chaosbg")
                 .debuggable(false)
-                .version(1);
+                .version(ChaosBgUserService.ENGINE_VERSION);
 
         Shizuku.addBinderReceivedListenerSticky(() -> {
             appendLog("Shizuku binder received (uid=" + safeShizukuUid() + ").");

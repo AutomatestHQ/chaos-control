@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import io
 import json
@@ -349,6 +350,67 @@ public final class V32ParityHarness {
         if (!Boolean.TRUE.equals(masked.get(0).get("masked")) || !"[MASKED_PACKAGE]".equals(masked.get(0).get("text"))) {
             throw new AssertionError("Expected masked box: " + masked);
         }
+
+        // 4. Verify waves[] CWE-78 allowlist, scroll_steps, and Phase 0 enforcement in Java
+        Map<String, Object> badWavePayload = new LinkedHashMap<>();
+        badWavePayload.put("goal", "bypass");
+        Map<String, Object> badGrp = new LinkedHashMap<>();
+        badGrp.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "shell")));
+        Map<String, Object> badWave = new LinkedHashMap<>();
+        badWave.put("item_groups", Collections.singletonList(badGrp));
+        badWavePayload.put("waves", Collections.singletonList(badWave));
+        boolean caughtBadWave = false;
+        try {
+            ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(badWavePayload);
+        } catch (SecurityException se) {
+            caughtBadWave = se.getMessage().contains("CWE78_CMD_REJECTED");
+        }
+        if (!caughtBadWave) throw new AssertionError("Expected CWE78_CMD_REJECTED on goal+waves[shell]");
+
+        if (!ChaosEnvelopeVerifier.hasAnyMutatingAction(badWavePayload)) {
+            throw new AssertionError("Expected hasAnyMutatingAction=true on waves[shell]");
+        }
+
+        boolean caughtPhase0Waves = false;
+        try {
+            ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(badWavePayload);
+        } catch (SecurityException se) {
+            caughtPhase0Waves = se.getMessage().contains("PHASE0_MUTATION_FORBIDDEN");
+        }
+        if (!caughtPhase0Waves) throw new AssertionError("Expected PHASE0_MUTATION_FORBIDDEN on waves in INVESTIGATE");
+
+        // Valid waves[] with read-only scroll_steps passes Java validation
+        Map<String, Object> okWave = new LinkedHashMap<>();
+        okWave.put("scroll_steps", Collections.singletonList(Collections.singletonMap("cmd", "ui.observe_state")));
+        Map<String, Object> okGrp = new LinkedHashMap<>();
+        okGrp.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "ui.assert_header")));
+        okGrp.put("recovery_nav", Collections.singletonList(Collections.singletonMap("cmd", "ui.observe_state")));
+        okWave.put("item_groups", Collections.singletonList(okGrp));
+        Map<String, Object> okWaveTask = Collections.singletonMap("waves", Collections.singletonList(okWave));
+        ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(okWaveTask);
+
+        // ShaftMcpMobileAdapter.executeItemGroups accepts v3.2 read-only recovery_nav ops
+        Map<String, Object> failedGrp = new LinkedHashMap<>();
+        failedGrp.put("item_id", "i1");
+        failedGrp.put("preconditions", Collections.singletonMap("expect_header", "Expected"));
+        failedGrp.put("observed_state", Collections.singletonMap("header", "Actual"));
+        failedGrp.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "ui.tap")));
+        failedGrp.put("recovery_nav", Collections.singletonList(Collections.singletonMap("cmd", "ui.observe_state")));
+        List<String> recSeen = new ArrayList<>();
+        ShaftMcpMobileAdapter.executeItemGroups(
+                Collections.singletonList(failedGrp),
+                step -> {
+                    recSeen.add(String.valueOf(step.get("cmd")));
+                    return Collections.singletonMap("ok", Boolean.TRUE);
+                },
+                null,
+                null,
+                0,
+                1700000000000L
+        );
+        if (!recSeen.contains("ui.observe_state")) {
+            throw new AssertionError("Expected ui.observe_state recovery_nav execution, saw: " + recSeen);
+        }
         System.out.println("PURE_JDK17_V32_PARITY_OK");
     }
 }
@@ -411,6 +473,210 @@ public final class V32ParityHarness {
             )
             self.assertEqual(r.returncode, 0, f"java harness failed:\n{r.stderr}")
             self.assertIn("PURE_JDK17_V32_PARITY_OK", r.stdout)
+
+    def test_09_waves_cwe78_bypass_closed_and_android_relay_desktop_hardening(self) -> None:
+        # 1. goal + waves[] carrying shell/forbidden key/mutating scroll_steps rejected
+        bad_tasks = [
+            {"goal": "x", "waves": [{"item_groups": [{"steps": [{"cmd": "shell"}]}]}]},
+            {"waves": [{"shell": "id", "item_groups": [{"steps": [{"cmd": "ping"}]}]}]},
+            {"waves": [{"scroll_steps": [{"cmd": "tap", "x": 1, "y": 2}], "item_groups": [{"steps": [{"cmd": "ping"}]}]}]},
+            {"waves": [{"steps": [{"cmd": "ping"}], "item_groups": [{"steps": [{"cmd": "ping"}]}]}]},
+            {"waves": [{}]},
+        ]
+        for bad in bad_tasks:
+            with self.assertRaises(cc.ChaosSecurityError):
+                cc.validate_task_commands_v3(bad, "desktop")
+
+        with self.assertRaises(cc.ReadOnlyViolationError):
+            cc.validate_phase0_investigate_steps({"waves": [{"steps": [{"cmd": "ping"}]}]})
+
+        # 2. Valid waves[] requires CampaignApprovalLease and seals/opens cleanly
+        with tempfile.TemporaryDirectory() as td:
+            vault = cc.generate_owner_vault(Path(td) / "secrets")
+            dev_spki = "b" * 64
+            now_ms = 1_797_610_000_000
+            valid_waves_task = {
+                "waves": [
+                    {
+                        "wave_index": 0,
+                        "scroll_steps": [{"cmd": "ui.observe_state"}],
+                        "item_groups": [
+                            {
+                                "item_id": "g1",
+                                "preconditions": {"expect_header": "Inbox"},
+                                "observed_state": {"header": "Inbox"},
+                                "steps": [{"cmd": "desktop.act_background", "action": "invoke", "selector": "#ok"}],
+                                "recovery_nav": [{"cmd": "ui.observe_state"}],
+                            }
+                        ],
+                    }
+                ]
+            }
+            unleased_env = cc.seal_task_envelope_v3(
+                valid_waves_task,
+                vault,
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256=dev_spki,
+                batch_preauthorized=True,
+                strict_cmd_check=True,
+                now_ms=now_ms,
+            )
+            with self.assertRaises(cc.UnleasedMutationError):
+                cc.open_and_verify_envelope_v3_with_lease(
+                    unleased_env,
+                    vault["owner_pub_spki_b64"],
+                    vault["e2ee_master_key"],
+                    vault["owner_hash"],
+                    cc.BoundedReplayCache(),
+                    expected_target_nickname="rog",
+                    expected_target_slot="desktop",
+                    expected_device_spki_sha256=dev_spki,
+                    now_ms=now_ms,
+                )
+
+            runner = campaign_runner.CampaignRunner()
+            lease = runner.seal_lease(
+                valid_waves_task,
+                campaign_id="camp-waves-ok",
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256=dev_spki,
+                owner_kid=vault["kid"],
+                now_ms=now_ms,
+            )
+            leased_env = cc.seal_task_envelope_v3(
+                valid_waves_task,
+                vault,
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256=dev_spki,
+                campaign_lease=lease,
+                strict_cmd_check=True,
+                now_ms=now_ms,
+            )
+            exe = bridge_mod.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256=dev_spki,
+                allowed_workspace_roots=[td],
+                platform_name="linux",
+            )
+            # Verify desktop waves[] actually executes and honors epoch_guard
+            w_res = exe.execute_verified_envelope_v3(
+                leased_env,
+                owner_pub_spki_b64=vault["owner_pub_spki_b64"],
+                e2ee_key=vault["e2ee_master_key"],
+                expected_owner_hash=vault["owner_hash"],
+                replay_cache=cc.BoundedReplayCache(),
+                now_ms=now_ms,
+            )
+            self.assertTrue(w_res["ok"])
+            self.assertEqual(w_res["steps_executed"], 1)
+
+            # Malformed numeric campaign_lease raises ChaosSecurityError(ENVELOPE_MALFORMED)
+            bad_lease_env = dict(leased_env)
+            bad_lease_env["campaign_lease"] = {**lease.to_wire_dict(), "issued_at_ms": "not-a-number"}
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                cc.verify_envelope_v3_signature_only(
+                    bad_lease_env,
+                    vault["owner_pub_spki_b64"],
+                    vault["owner_hash"],
+                    now_ms=now_ms,
+                )
+            self.assertEqual(ctx.exception.code, "ENVELOPE_MALFORMED")
+
+            # Desktop epoch_guard rejects stale generation_epoch after bump_takeover()
+            exe.epoch_guard.bump_takeover()
+            with self.assertRaises(cc.ChaosSecurityError) as ectx:
+                exe.execute_rpc_checked({"cmd": "ping", "generation_epoch": 1}, phase="INVESTIGATE")
+            self.assertEqual(ectx.exception.code, "GENERATION_EPOCH_STALE")
+
+            # CampaignRunner forwards epoch_guard cleanly
+            stop_calls = []
+            with self.assertRaises(cc.ChaosSecurityError) as rctx:
+                runner.run_preapproved_campaign(
+                    {"steps": [{"cmd": "ping", "generation_epoch": 1}]},
+                    runner.seal_lease(
+                        {"steps": [{"cmd": "ping", "generation_epoch": 1}]},
+                        campaign_id="camp-epoch-stale",
+                        target_slot="desktop",
+                        now_ms=now_ms,
+                    ),
+                    step_executor=lambda s, w, i: {"ok": True},
+                    stop_bg_fn=lambda: stop_calls.append(1),
+                    now_ms=now_ms,
+                    epoch_guard=exe.epoch_guard,
+                )
+            self.assertEqual(rctx.exception.code, "GENERATION_EPOCH_STALE")
+            self.assertEqual(len(stop_calls), 1)
+
+        # 3. Android upgrade/surface/redaction & relay standalone hardening contracts
+        shizuku_java = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ShizukuBridgeManager.java").read_text(encoding="utf-8")
+        self.assertIn(".version(ChaosBgUserService.ENGINE_VERSION)", shizuku_java)
+        bg_java = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java").read_text(encoding="utf-8")
+        self.assertIn('"foreground".equals(surface)', bg_java)
+        self.assertIn("fg.toLowerCase(Locale.ROOT)", bg_java)
+        relay_java = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosRelayService.java").read_text(encoding="utf-8")
+        self.assertIn('"ui.observe_state".equals(cmd)', relay_java)
+        self.assertIn("mgr.beginBatchLease();", relay_java)
+
+        import chaos_control_relay as relay_mod
+        self.assertIn("ui.observe_state", relay_mod._FALLBACK_READONLY_OPS)
+        with self.assertRaises(relay_mod.Phase0MutationForbiddenError):
+            relay_mod._validate_phase0_relay_payload({"phase": "INVESTIGATE", "waves": [{"steps": [{"cmd": "ping"}]}]})
+        drv_res = asyncio.run(relay_mod._execute_drive_task_payload(
+            relay_mod.RelayState("a" * 64),
+            "t-wave",
+            {"waves": [{"steps": [{"cmd": "ping"}]}]},
+        ))
+        self.assertEqual(drv_res["status"], "error")
+        self.assertEqual(drv_res["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
+    def test_10_relay_readiness_sanitization_blocks_extended_secrets_and_bounds_depth(self) -> None:
+        import chaos_control_relay as relay_mod
+
+        async def _run() -> dict[str, object]:
+            st = relay_mod.RelayState("b" * 64)
+            srv = await asyncio.start_server(lambda r, w: relay_mod.handle_client(st, r, w), "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            try:
+                body = json.dumps({
+                    "slot": "desktop",
+                    "nickname": "rog",
+                    "platform": "linux",
+                    "readiness": {
+                        "background_ready": True,
+                        "api_key": "SHOULD_DROP",
+                        "access_token": "SHOULD_DROP",
+                        "refresh_token": "SHOULD_DROP",
+                        "authorization": "Bearer SHOULD_DROP",
+                        "hmac_sig": "SHOULD_DROP",
+                        "long_val": "x" * 400,
+                        "nested": {"a": {"b": {"c": {"d": {"e": {"too_deep": "dropped"}}}}}},
+                    },
+                }).encode("utf-8")
+                import urllib.request
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/devices/heartbeat",
+                    data=body,
+                    headers={"Authorization": f"Bearer {'b' * 64}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                def _send() -> None:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        resp.read()
+
+                await asyncio.to_thread(_send)
+                return st.devices["desktop"]["readiness"]
+            finally:
+                srv.close()
+                await srv.wait_closed()
+
+        sanitized = asyncio.run(_run())
+        dumped = json.dumps(sanitized)
+        self.assertNotIn("SHOULD_DROP", dumped)
+        self.assertNotIn("too_deep", dumped)
+        self.assertEqual(len(sanitized["long_val"]), 256)
 
 
 if __name__ == "__main__":

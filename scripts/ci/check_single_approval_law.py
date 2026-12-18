@@ -35,7 +35,7 @@ JAVA_SERVICE_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ChaosR
 
 def _extract_java_string_set(java_src: str, const_name: str) -> set[str]:
     m = re.search(
-        rf"public static final Set<String>\s+{re.escape(const_name)}\s*=.*?Arrays\.asList\((.*?)\)\s*\)\s*\);",
+        rf"(?:public|private)\s+static final Set<String>\s+{re.escape(const_name)}\s*=.*?Arrays\.asList\((.*?)\)\s*\)\s*\);",
         java_src,
         flags=re.DOTALL,
     )
@@ -97,8 +97,12 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         py_mobile_ro = _extract_python_frozenset(crypto_src, "MOBILE_PHASE0_READONLY_OPS")
         py_desktop_extra = _extract_python_frozenset(crypto_src, "DESKTOP_READONLY_EXTRA_OPS")
         py_mutating = _extract_python_frozenset(crypto_src, "MUTATING_OPS")
+        relay_src_for_ops = (repo_root / "relay-server/chaos_control_relay.py").read_text(encoding="utf-8")
+        relay_fallback_ro = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_READONLY_OPS")
         java_ro = _extract_java_string_set(java_verifier_src, "PHASE0_READONLY_OPS")
         java_mut = _extract_java_string_set(java_verifier_src, "MUTATING_OPS")
+        java_adapter_for_ops = (repo_root / JAVA_ADAPTER_REL).read_text(encoding="utf-8")
+        java_recovery_ro = _extract_java_string_set(java_adapter_for_ops, "READONLY_RECOVERY_OPS")
     except Exception as exc:
         errors.append(f"Opcode set extraction failed: {exc}")
         return errors
@@ -112,6 +116,16 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         errors.append(
             f"Python/Java PHASE0_READONLY_OPS parity drift: "
             f"py_only={sorted(py_mobile_ro - java_ro)}, java_only={sorted(java_ro - py_mobile_ro)}"
+        )
+    if py_mobile_ro != relay_fallback_ro:
+        errors.append(
+            f"Relay _FALLBACK_READONLY_OPS parity drift: "
+            f"py_only={sorted(py_mobile_ro - relay_fallback_ro)}, relay_only={sorted(relay_fallback_ro - py_mobile_ro)}"
+        )
+    if java_ro != java_recovery_ro:
+        errors.append(
+            f"Java READONLY_RECOVERY_OPS parity drift: "
+            f"verifier_only={sorted(java_ro - java_recovery_ro)}, adapter_only={sorted(java_recovery_ro - java_ro)}"
         )
     if py_mutating != java_mut:
         errors.append(

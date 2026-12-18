@@ -1629,6 +1629,9 @@ def _extract_step_list(steps_or_task: list[dict[str, Any]] | dict[str, Any]) -> 
         raw_groups = steps_or_task.get("item_groups")
         if isinstance(raw_groups, list):
             raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating item_groups[]")
+        raw_waves = steps_or_task.get("waves")
+        if raw_waves is not None:
+            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating waves[]")
         return out
     raise ReadOnlyViolationError("Phase 0 payload must be a dict or list of step dicts")
 
@@ -1809,34 +1812,99 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
             _check_single_cmd(scmd, step, idx)
         has_action = True
 
-    if "item_groups" in task_dict:
-        groups = task_dict.get("item_groups")
+    def _validate_item_groups_v3(groups: Any, label: str) -> None:
         if not isinstance(groups, list) or not groups:
-            raise ChaosSecurityError("CWE78_CMD_REJECTED", "'item_groups' must be a non-empty list")
+            raise ChaosSecurityError("CWE78_CMD_REJECTED", f"'{label}' must be a non-empty list")
         for g_idx, grp in enumerate(groups):
             if not isinstance(grp, dict):
-                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}] must be a JSON object")
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"{label}[{g_idx}] must be a JSON object")
+            bad_grp_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
+                k.strip().lower() for k in grp.keys()
+            )
+            if bad_grp_keys:
+                raise ChaosSecurityError(
+                    "CWE78_CMD_REJECTED",
+                    f"Forbidden field(s) in {label}[{g_idx}]: {sorted(bad_grp_keys)}",
+                )
             grp_steps = grp.get("steps")
             if not isinstance(grp_steps, list) or not grp_steps:
-                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].steps must be a non-empty list")
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"{label}[{g_idx}].steps must be a non-empty list")
             for s_idx, step in enumerate(grp_steps):
                 if not isinstance(step, dict):
-                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].steps[{s_idx}] must be a JSON object")
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"{label}[{g_idx}].steps[{s_idx}] must be a JSON object")
                 bad_step_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
                     k.strip().lower() for k in step.keys()
                 )
                 if bad_step_keys:
                     raise ChaosSecurityError(
                         "CWE78_CMD_REJECTED",
-                        f"Forbidden field(s) in item_groups[{g_idx}].steps[{s_idx}]: {sorted(bad_step_keys)}",
+                        f"Forbidden field(s) in {label}[{g_idx}].steps[{s_idx}]: {sorted(bad_step_keys)}",
                     )
                 scmd = str(step.get("cmd") or "").strip()
                 _check_single_cmd(scmd, step, s_idx)
             rec_nav = grp.get("recovery_nav")
             if rec_nav is not None:
                 if not isinstance(rec_nav, list):
-                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].recovery_nav must be a list")
-                validate_phase0_investigate_steps(rec_nav, slot=slot)
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"{label}[{g_idx}].recovery_nav must be a list")
+                if rec_nav:
+                    validate_phase0_investigate_steps(rec_nav, slot=slot)
+
+    if "item_groups" in task_dict:
+        _validate_item_groups_v3(task_dict.get("item_groups"), "item_groups")
+        has_action = True
+
+    if "waves" in task_dict:
+        waves = task_dict.get("waves")
+        if not isinstance(waves, list) or not waves:
+            raise ChaosSecurityError("CWE78_CMD_REJECTED", "'waves' must be a non-empty list")
+        for w_idx, wave in enumerate(waves):
+            if not isinstance(wave, dict):
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"waves[{w_idx}] must be a JSON object")
+            bad_wave_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
+                k.strip().lower() for k in wave.keys()
+            )
+            if bad_wave_keys:
+                raise ChaosSecurityError(
+                    "CWE78_CMD_REJECTED",
+                    f"Forbidden field(s) in waves[{w_idx}]: {sorted(bad_wave_keys)}",
+                )
+            scroll_steps = wave.get("scroll_steps")
+            if scroll_steps is not None:
+                if not isinstance(scroll_steps, list):
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"waves[{w_idx}].scroll_steps must be a list")
+                if scroll_steps:
+                    validate_phase0_investigate_steps(scroll_steps, slot=slot)
+            has_w_groups = wave.get("item_groups") is not None
+            has_w_steps = wave.get("steps") is not None
+            if has_w_groups and has_w_steps:
+                raise ChaosSecurityError(
+                    "PAYLOAD_INVALID",
+                    f"waves[{w_idx}] cannot mix 'item_groups' and 'steps'",
+                )
+            if has_w_groups:
+                _validate_item_groups_v3(wave.get("item_groups"), f"waves[{w_idx}].item_groups")
+            elif has_w_steps:
+                w_steps = wave.get("steps")
+                if not isinstance(w_steps, list) or not w_steps:
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"waves[{w_idx}].steps must be a non-empty list")
+                for s_idx, step in enumerate(w_steps):
+                    if not isinstance(step, dict):
+                        raise ChaosSecurityError("CWE78_CMD_REJECTED", f"waves[{w_idx}].steps[{s_idx}] must be a JSON object")
+                    bad_step_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
+                        k.strip().lower() for k in step.keys()
+                    )
+                    if bad_step_keys:
+                        raise ChaosSecurityError(
+                            "CWE78_CMD_REJECTED",
+                            f"Forbidden field(s) in waves[{w_idx}].steps[{s_idx}]: {sorted(bad_step_keys)}",
+                        )
+                    scmd = str(step.get("cmd") or "").strip()
+                    _check_single_cmd(scmd, step, s_idx)
+            else:
+                raise ChaosSecurityError(
+                    "CWE78_CMD_REJECTED",
+                    f"waves[{w_idx}] must contain non-empty 'item_groups' or 'steps'",
+                )
         has_action = True
 
     if isinstance(task_dict.get("goal"), str) and task_dict["goal"].strip():
@@ -2490,7 +2558,12 @@ def _verify_outer_headers_and_signature_v3(
     if raw_campaign_lease is not None:
         if not isinstance(raw_campaign_lease, dict):
             raise ChaosSecurityError("ENVELOPE_MALFORMED", "campaign_lease must be a JSON object")
-        CampaignApprovalLease.from_dict(raw_campaign_lease, phase=env_phase or "EXECUTE_SILENTLY")
+        try:
+            CampaignApprovalLease.from_dict(raw_campaign_lease, phase=env_phase or "EXECUTE_SILENTLY")
+        except ChaosSecurityError:
+            raise
+        except (ValueError, TypeError) as exc:
+            raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid campaign_lease field: {exc}") from exc
 
     expected_aad = _build_canonical_aad_v3(
         v=ENVELOPE_V3,
@@ -2714,8 +2787,8 @@ def open_and_verify_envelope_v3_with_lease(
 
     raw_campaign_lease = envelope_dict.get("campaign_lease")
     if not isinstance(raw_campaign_lease, dict):
-        if isinstance(task_dict.get("item_groups"), list):
-            raise UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: item_groups[] requires CampaignApprovalLease")
+        if isinstance(task_dict.get("item_groups"), list) or isinstance(task_dict.get("waves"), list):
+            raise UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: item_groups[]/waves[] requires CampaignApprovalLease")
         if clean_env_phase != "INVESTIGATE" and not batch_preauthorized:
             check_steps = (
                 task_dict.get("steps")

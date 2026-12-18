@@ -662,7 +662,8 @@ public final class ShaftMcpMobileAdapter {
                     "ping", "start_bg", "session.open", "launch", "app.launch",
                     "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree",
                     "swipe_scroll", "swipe", "ui.swipe", "screenshot", "ui.screenshot",
-                    "stop_bg", "session.close"
+                    "stop_bg", "session.close",
+                    "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state"
             ))
     );
 
