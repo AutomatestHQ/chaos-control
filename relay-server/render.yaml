@@ -19,10 +19,12 @@ services:
       - key: GDRIVE_REFRESH_TOKEN
         sync: false
       - key: GDRIVE_QUEUE_FOLDER_ID
-        value: REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID
+        sync: false
       - key: GDRIVE_RESULTS_FOLDER_ID
-        value: REPLACE_WITH_GDRIVE_RESULTS_FOLDER_ID
+        sync: false
       - key: OWNER_ECDSA_SPKI_B64
         sync: false
       - key: CHAOS_EXPECTED_OWNER_HASH
+        sync: false
+      - key: CHAOS_REQUIRE_E2EE_V2
         sync: false
