@@ -1083,9 +1083,16 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
         except Exception as exc:
             relay_heartbeat = {"ok": False, "error": str(exc)}
 
+    svc_mod = _load_install_service_mod()
+    legacy_detected = svc_mod.detect_legacy_v1_artifacts()
+    legacy_migration = (
+        svc_mod.migrate_legacy_v1_artifacts()
+        if getattr(args, "migrate_legacy", False)
+        else None
+    )
+
     manifest_info = None
     if args.service_manifest_out or args.install_service:
-        svc_mod = _load_install_service_mod()
         manifest_info = svc_mod.write_service_manifest(
             args.platform,
             nickname=entry["nickname"],
@@ -1106,7 +1113,10 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
             "results_subpath": entry["results_subpath"],
         },
         "service_manifest": manifest_info,
+        "legacy_v1_detected": legacy_detected,
     }
+    if legacy_migration is not None:
+        out_summary["legacy_v1_migration"] = legacy_migration
     if relay_heartbeat is not None:
         out_summary["relay_heartbeat"] = relay_heartbeat
     print(json.dumps(out_summary, indent=2, sort_keys=True))
@@ -1403,6 +1413,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_desk.add_argument("--install-service", action="store_true", help="Write user-level OS background daemon manifest")
     p_desk.add_argument("--service-manifest-out", default="", help="Optional custom output path for service manifest")
     p_desk.add_argument("--workspace-root", default="", help="Allowed workspace root for cli.exec_scoped")
+    p_desk.add_argument(
+        "--migrate-legacy",
+        action="store_true",
+        help="Disable and remove legacy v1.0.0 relay/tunnel systemd units and data dir (preserving chaos-terminal.service and secrets)",
+    )
     p_desk.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
     p_desk.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
