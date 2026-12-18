@@ -282,8 +282,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 if ("4".equals(code) && req.optBoolean("forbid_root_back", false)) {
                     String fg = queryForegroundPackageOnDisplay(displayId);
-                    String fgLow = fg.toLowerCase(Locale.ROOT);
-                    if (fgLow.isEmpty() || fgLow.contains("launcher") || fgLow.equals("com.android.systemui")) {
+                    String fgLow = fg == null ? "" : fg.trim().toLowerCase(Locale.ROOT);
+                    if (fgLow.isEmpty() || isLauncherPackage(fgLow) || "com.android.systemui".equals(fgLow)) {
                         return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
                     }
                 }
@@ -1000,6 +1000,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         } catch (Throwable ignored) {
             return 0;
         }
+    }
+
+    static boolean isLauncherPackage(String pkg) {
+        if (pkg == null) return false;
+        String low = pkg.trim().toLowerCase(Locale.ROOT);
+        if (low.isEmpty()) return false;
+        return low.contains("launcher")
+                || low.contains("lawnchair")
+                || low.contains("trebuchet")
+                || "com.miui.home".equals(low)
+                || "com.oppo.home".equals(low);
     }
 
     private static Throwable unwrap(Throwable t) {

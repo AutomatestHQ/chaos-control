@@ -6,6 +6,8 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
@@ -169,7 +171,6 @@ public final class ChaosEnvelopeVerifier {
                     "ui.wait_idle",
                     "tree",
                     "ui.tree",
-                    "swipe_scroll",
                     "swipe",
                     "ui.swipe",
                     "screenshot",
@@ -760,11 +761,15 @@ public final class ChaosEnvelopeVerifier {
                 }
                 verifyReadOnlyInvestigationSteps(taskMap);
             }
+            if (taskMap.containsKey("waves")) {
+                throw new SecurityException(
+                        "UNSUPPORTED_CONTAINER: waves[] execution requires per-wave dispatch; send item_groups[] or steps[].");
+            }
             if (campaignLeaseMap != null) {
                 registerOrVerifyCampaignLeaseLocked(campaignLeaseMap, stepsSha256, nowMs);
             } else {
-                if (taskMap.containsKey("item_groups") || taskMap.containsKey("waves")) {
-                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: item_groups/waves requires CampaignApprovalLease");
+                if (taskMap.containsKey("item_groups")) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: item_groups requires CampaignApprovalLease");
                 }
                 if (!"INVESTIGATE".equals(cleanPhase) && !batchPreauthorized && hasAnyMutatingAction(taskMap)) {
                     throw new SecurityException(
@@ -783,18 +788,8 @@ public final class ChaosEnvelopeVerifier {
         if (cmd.isEmpty() || MUTATING_OPS.contains(cmd) || !PHASE0_READONLY_OPS.contains(cmd)) {
             return true;
         }
-        if ("swipe".equals(cmd) || "ui.swipe".equals(cmd) || "swipe_scroll".equals(cmd)) {
-            double dx = 0.0;
-            double dy = 0.0;
-            if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
-                dx = toDoubleVal(step.get("x2"), 0.0) - toDoubleVal(step.get("x1"), 0.0);
-                dy = toDoubleVal(step.get("y2"), 0.0) - toDoubleVal(step.get("y1"), 0.0);
-            } else if (step.containsKey("dx") || step.containsKey("dy")) {
-                dx = toDoubleVal(step.get("dx"), 0.0);
-                dy = toDoubleVal(step.get("dy"), 0.0);
-            }
-            long durMs = (long) toDoubleVal(step.get("duration_ms"), 0.0);
-            if (Math.hypot(dx, dy) < MIN_SCROLL_SWIPE_DIST_PX || durMs < MIN_SCROLL_SWIPE_DURATION_MS) {
+        if ("swipe".equals(cmd) || "ui.swipe".equals(cmd)) {
+            if (validateReadOnlySwipe(step) != null) {
                 return true;
             }
         }
@@ -923,20 +918,10 @@ public final class ChaosEnvelopeVerifier {
             if (cmd.isEmpty() || MUTATING_OPS.contains(cmd) || !PHASE0_READONLY_OPS.contains(cmd)) {
                 throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly opcode '" + cmd + "' at step " + i);
             }
-            if ("swipe".equals(cmd) || "ui.swipe".equals(cmd) || "swipe_scroll".equals(cmd)) {
-                double dx = 0.0;
-                double dy = 0.0;
-                if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
-                    dx = toDoubleVal(step.get("x2"), 0.0) - toDoubleVal(step.get("x1"), 0.0);
-                    dy = toDoubleVal(step.get("y2"), 0.0) - toDoubleVal(step.get("y1"), 0.0);
-                } else if (step.containsKey("dx") || step.containsKey("dy")) {
-                    dx = toDoubleVal(step.get("dx"), 0.0);
-                    dy = toDoubleVal(step.get("dy"), 0.0);
-                }
-                long durMs = (long) toDoubleVal(step.get("duration_ms"), 0.0);
-                double dist = Math.hypot(dx, dy);
-                if (dist < MIN_SCROLL_SWIPE_DIST_PX || durMs < MIN_SCROLL_SWIPE_DURATION_MS) {
-                    throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: short/zero-delta swipe rejected in INVESTIGATE");
+            if ("swipe".equals(cmd) || "ui.swipe".equals(cmd)) {
+                String swipeErr = validateReadOnlySwipe(step);
+                if (swipeErr != null) {
+                    throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: " + swipeErr);
                 }
             }
         }
@@ -950,14 +935,21 @@ public final class ChaosEnvelopeVerifier {
         String cid = strVal(leaseMap.get("campaign_id"), "").trim();
         String planDigest = strVal(leaseMap.get("plan_digest_sha256"), "").trim().toLowerCase(Locale.ROOT);
         String leaseStepsSha = strVal(leaseMap.get("steps_sha256"), "").trim().toLowerCase(Locale.ROOT);
-        long maxBudget = (long) toDoubleVal(leaseMap.get("max_approval_budget"), 1.0);
-        long consumed = (long) toDoubleVal(leaseMap.get("approvals_consumed"), 1.0);
+        long maxBudget = strictLeaseLong(leaseMap, "max_approval_budget", 1L);
+        long consumed = strictLeaseLong(leaseMap, "approvals_consumed", 1L);
         String midPol = strVal(leaseMap.get("mid_run_approval_policy"), "");
         String postPol = strVal(leaseMap.get("post_run_approval_policy"), "");
         String unexpPol = strVal(leaseMap.get("unexpected_policy"), "");
-        int waveIndex = (int) toDoubleVal(leaseMap.get("wave_index"), 0.0);
-        int maxWaves = (int) toDoubleVal(leaseMap.get("max_waves"), 16.0);
-        long expiresAtMs = (long) toDoubleVal(leaseMap.get("expires_at_ms"), 0.0);
+        long waveIndexLong = strictLeaseLong(leaseMap, "wave_index", 0L);
+        long maxWavesLong = strictLeaseLong(leaseMap, "max_waves", 16L);
+        if (waveIndexLong < Integer.MIN_VALUE || waveIndexLong > Integer.MAX_VALUE
+                || maxWavesLong < Integer.MIN_VALUE || maxWavesLong > Integer.MAX_VALUE) {
+            throw new SecurityException("CAMPAIGN_LEASE_INVALID: wave_index or max_waves out of int range");
+        }
+        int waveIndex = (int) waveIndexLong;
+        int maxWaves = (int) maxWavesLong;
+        strictLeaseLong(leaseMap, "issued_at_ms", 0L);
+        long expiresAtMs = strictLeaseLong(leaseMap, "expires_at_ms", 0L);
 
         if (cid.isEmpty() || planDigest.length() != 64) {
             throw new SecurityException("CAMPAIGN_LEASE_INVALID: missing campaign_id or plan_digest_sha256");
@@ -1013,17 +1005,121 @@ public final class ChaosEnvelopeVerifier {
         existing.lastWaveIndex = waveIndex;
     }
 
-    private static double toDoubleVal(Object val, double fallback) {
-        if (val instanceof Number) {
-            return ((Number) val).doubleValue();
+    private static String validateReadOnlySwipe(Map<String, Object> step) {
+        final double dx;
+        final double dy;
+        if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
+            Double x1 = parseFiniteDoubleOrNull(step.get("x1"));
+            Double y1 = parseFiniteDoubleOrNull(step.get("y1"));
+            Double x2 = parseFiniteDoubleOrNull(step.get("x2"));
+            Double y2 = parseFiniteDoubleOrNull(step.get("y2"));
+            if (x1 == null || y1 == null || x2 == null || y2 == null) {
+                return "invalid swipe coordinates in INVESTIGATE";
+            }
+            dx = x2 - x1;
+            dy = y2 - y1;
+        } else if (step.containsKey("dx") || step.containsKey("dy")) {
+            Double dxObj = step.containsKey("dx") ? parseFiniteDoubleOrNull(step.get("dx")) : Double.valueOf(0.0);
+            Double dyObj = step.containsKey("dy") ? parseFiniteDoubleOrNull(step.get("dy")) : Double.valueOf(0.0);
+            if (dxObj == null || dyObj == null) {
+                return "invalid swipe coordinates in INVESTIGATE";
+            }
+            dx = dxObj;
+            dy = dyObj;
+        } else {
+            dx = 0.0;
+            dy = 0.0;
         }
-        if (val != null) {
+        if (!Double.isFinite(dx) || !Double.isFinite(dy)) {
+            return "non-finite swipe delta in INVESTIGATE";
+        }
+        Long durMs = step.containsKey("duration_ms")
+                ? parseStrictIntegralLongOrNull(step.get("duration_ms"))
+                : Long.valueOf(0L);
+        if (durMs == null) {
+            return "invalid swipe duration_ms in INVESTIGATE";
+        }
+        double dist = Math.hypot(dx, dy);
+        if (!Double.isFinite(dist) || dist < MIN_SCROLL_SWIPE_DIST_PX || durMs < MIN_SCROLL_SWIPE_DURATION_MS) {
+            return "short/zero-delta swipe rejected in INVESTIGATE";
+        }
+        return null;
+    }
+
+    private static long strictLeaseLong(Map<String, Object> leaseMap, String field, long defaultValue) {
+        if (!leaseMap.containsKey(field)) {
+            return defaultValue;
+        }
+        Long parsed = parseStrictIntegralLongOrNull(leaseMap.get(field));
+        if (parsed == null) {
+            throw new SecurityException("CAMPAIGN_LEASE_INVALID: " + field + " must be a finite integer");
+        }
+        return parsed;
+    }
+
+    private static Double parseFiniteDoubleOrNull(Object val) {
+        if (val == null || val instanceof Boolean) {
+            return null;
+        }
+        final double d;
+        if (val instanceof Number) {
+            d = ((Number) val).doubleValue();
+        } else if (val instanceof String) {
+            String s = ((String) val).trim();
+            if (s.isEmpty()) {
+                return null;
+            }
             try {
-                return Double.parseDouble(String.valueOf(val).trim());
+                d = Double.parseDouble(s);
             } catch (NumberFormatException ignored) {
+                return null;
+            }
+        } else {
+            return null;
+        }
+        return Double.isFinite(d) ? d : null;
+    }
+
+    private static Long parseStrictIntegralLongOrNull(Object val) {
+        if (val == null || val instanceof Boolean) {
+            return null;
+        }
+        if (val instanceof Byte || val instanceof Short || val instanceof Integer || val instanceof Long) {
+            return ((Number) val).longValue();
+        }
+        if (val instanceof BigInteger) {
+            try {
+                return ((BigInteger) val).longValueExact();
+            } catch (ArithmeticException ignored) {
+                return null;
             }
         }
-        return fallback;
+        if (val instanceof BigDecimal) {
+            try {
+                return ((BigDecimal) val).longValueExact();
+            } catch (ArithmeticException ignored) {
+                return null;
+            }
+        }
+        if (val instanceof Float || val instanceof Double) {
+            double d = ((Number) val).doubleValue();
+            if (!Double.isFinite(d) || Math.rint(d) != d || d < Long.MIN_VALUE || d >= 0x1.0p63) {
+                return null;
+            }
+            return (long) d;
+        }
+        if (val instanceof String) {
+            String s = ((String) val).trim();
+            if (s.isEmpty() || s.charAt(0) == '+') {
+                return null;
+            }
+            try {
+                return Long.parseLong(s);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static byte[] buildCanonicalAadV3Extended(
@@ -1083,7 +1179,8 @@ public final class ChaosEnvelopeVerifier {
             if (taskMap.get("steps") != null) containerCount++;
             if (taskMap.get("item_groups") != null) containerCount++;
             if (taskMap.get("waves") != null) containerCount++;
-            if (containerCount > 1 || (taskMap.containsKey("cmd") && (taskMap.containsKey("item_groups") || taskMap.containsKey("waves")))) {
+            if (containerCount > 1 || (taskMap.containsKey("cmd")
+                    && (taskMap.containsKey("steps") || taskMap.containsKey("item_groups") || taskMap.containsKey("waves")))) {
                 throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
             }
         }
@@ -1113,7 +1210,8 @@ public final class ChaosEnvelopeVerifier {
         if (taskMap.get("steps") != null) containerCount++;
         if (taskMap.get("item_groups") != null) containerCount++;
         if (taskMap.get("waves") != null) containerCount++;
-        if (containerCount > 1 || (taskMap.containsKey("cmd") && (taskMap.get("item_groups") != null || taskMap.get("waves") != null))) {
+        if (containerCount > 1 || (taskMap.containsKey("cmd")
+                && (taskMap.containsKey("steps") || taskMap.containsKey("item_groups") || taskMap.containsKey("waves")))) {
             throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
         }
 

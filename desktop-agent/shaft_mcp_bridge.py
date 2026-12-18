@@ -801,20 +801,27 @@ class DesktopBatchExecutor:
             if not isinstance(lease, cc.CampaignApprovalLease):
                 raise cc.UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: waves[] requires CampaignApprovalLease")
             plan_for_runner = dict(task_dict)
-            if "approved_items" not in plan_for_runner:
-                plan_for_runner["approved_items"] = task_dict["waves"]
-            if lease.plan_digest_sha256 != cc.compute_plan_digest_sha256(plan_for_runner["approved_items"]):
+            if plan_for_runner.get("approved_items") is None:
+                plan_for_runner["approved_items"] = task_dict["waves"] or []
+            expected_plan_digest = cc.compute_plan_digest_sha256(plan_for_runner["approved_items"])
+            if not isinstance(lease.plan_digest_sha256, str) or not hmac.compare_digest(
+                lease.plan_digest_sha256.encode("utf-8"),
+                expected_plan_digest.encode("utf-8"),
+            ):
                 # Align with CampaignApprovalLease sealed directly over task_dict["waves"]
                 raise cc.ChaosSecurityError("PLAN_DIGEST_MISMATCH", "waves[] plan_digest_sha256 mismatch")
             runner = CampaignRunner(budget_guard=self.budget_guard)
-            rep = runner.run_preapproved_campaign(
-                plan_for_runner,
-                lease,
-                step_executor=lambda step, _w, _s: self.execute_step(step),
-                stop_bg_fn=lambda: self.execute_step({"cmd": "stop_bg"}) if stop_bg else None,
-                now_ms=now_ms,
-                epoch_guard=self.epoch_guard,
-            )
+            try:
+                rep = runner.run_preapproved_campaign(
+                    plan_for_runner,
+                    lease,
+                    step_executor=lambda step, _w, _s: self.execute_step(step),
+                    stop_bg_fn=lambda: None,
+                    now_ms=now_ms,
+                    epoch_guard=self.epoch_guard,
+                )
+            finally:
+                self.execute_step({"cmd": "stop_bg"})
             return {
                 "ok": bool(rep["ok"]),
                 "status": rep["status"],
@@ -825,7 +832,7 @@ class DesktopBatchExecutor:
                 "approvals_during_execution": 0,
                 "approvals_after_execution": 0,
                 "hitl_prompts_triggered": 0,
-                "teardown_stop_bg_verified": bool(stop_bg and rep["teardown_stop_bg_verified"]),
+                "teardown_stop_bg_verified": bool(rep["teardown_stop_bg_verified"]),
                 "steps_executed": len(rep["executed_actions"]),
                 "executed_actions": rep["executed_actions"],
                 "unexpected_findings": rep["unexpected_findings"],

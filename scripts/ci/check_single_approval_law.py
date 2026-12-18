@@ -46,23 +46,31 @@ def _extract_java_string_set(java_src: str, const_name: str) -> set[str]:
 
 def _extract_python_frozenset(py_src: str, const_name: str) -> set[str]:
     tree = ast.parse(py_src)
+    bindings: dict[str, ast.expr] = {}
     for node in tree.body:
-        target_name = None
-        value_node = None
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            target_name = node.target.id
-            value_node = node.value
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            bindings[node.target.id] = node.value
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            target_name = node.targets[0].id
-            value_node = node.value
-        if target_name == const_name and isinstance(value_node, ast.Call):
-            if len(value_node.args) == 1 and isinstance(value_node.args[0], (ast.Set, ast.List, ast.Tuple)):
-                return {
-                    elt.value
-                    for elt in value_node.args[0].elts
-                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                }
-    raise ValueError(f"Could not locate Python frozenset {const_name}")
+            bindings[node.targets[0].id] = node.value
+
+    def _eval(expr: ast.expr, seen: frozenset[str]) -> set[str]:
+        if isinstance(expr, ast.Name):
+            if expr.id in seen or expr.id not in bindings:
+                raise ValueError(f"Unresolvable reference {expr.id} in {const_name}")
+            return _eval(bindings[expr.id], seen | {expr.id})
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return _eval(expr.left, seen) | _eval(expr.right, seen)
+        if isinstance(expr, ast.Call) and len(expr.args) == 1 and isinstance(expr.args[0], (ast.Set, ast.List, ast.Tuple)):
+            return {
+                elt.value
+                for elt in expr.args[0].elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            }
+        raise ValueError(f"Unsupported frozenset expression in {const_name}")
+
+    if const_name not in bindings:
+        raise ValueError(f"Could not locate Python frozenset {const_name}")
+    return _eval(bindings[const_name], frozenset({const_name}))
 
 
 def audit_single_approval_law(repo_root: Path) -> list[str]:
@@ -99,6 +107,7 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         py_mutating = _extract_python_frozenset(crypto_src, "MUTATING_OPS")
         relay_src_for_ops = (repo_root / "relay-server/chaos_control_relay.py").read_text(encoding="utf-8")
         relay_fallback_ro = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_READONLY_OPS")
+        relay_fallback_mobile_v3 = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_ALLOWED_MOBILE_V3")
         java_ro = _extract_java_string_set(java_verifier_src, "PHASE0_READONLY_OPS")
         java_mut = _extract_java_string_set(java_verifier_src, "MUTATING_OPS")
         java_adapter_for_ops = (repo_root / JAVA_ADAPTER_REL).read_text(encoding="utf-8")
@@ -127,6 +136,12 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         errors.append(
             f"Relay _FALLBACK_READONLY_OPS parity drift: "
             f"py_only={sorted(py_mobile_ro - relay_fallback_ro)}, relay_only={sorted(relay_fallback_ro - py_mobile_ro)}"
+        )
+    if py_mobile_v3 != relay_fallback_mobile_v3:
+        errors.append(
+            f"Relay _FALLBACK_ALLOWED_MOBILE_V3 parity drift: "
+            f"py_only={sorted(py_mobile_v3 - relay_fallback_mobile_v3)}, "
+            f"relay_only={sorted(relay_fallback_mobile_v3 - py_mobile_v3)}"
         )
     if java_ro != java_recovery_ro:
         errors.append(

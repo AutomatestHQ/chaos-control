@@ -2181,6 +2181,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             lease,
             step_executor=lambda step, _w, _s: executor.execute_step(step),
             stop_bg_fn=lambda: executor.execute_step({"cmd": "stop_bg"}),
+            epoch_guard=executor.epoch_guard,
         )
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
         return 0 if report["ok"] else 1

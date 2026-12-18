@@ -1432,7 +1432,6 @@ MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
     "ui.wait_idle",
     "tree",
     "ui.tree",
-    "swipe_scroll",
     "swipe",
     "ui.swipe",
     "screenshot",
@@ -1574,10 +1573,10 @@ def compute_steps_sha256(steps_or_task: list[dict[str, Any]] | dict[str, Any] | 
                 "PAYLOAD_INVALID",
                 f"Task payload cannot mix action containers {containers}",
             )
-        if "cmd" in steps_or_task and ("item_groups" in steps_or_task or "waves" in steps_or_task):
+        if "cmd" in steps_or_task and any(k in steps_or_task for k in ("steps", "item_groups", "waves")):
             raise ChaosSecurityError(
                 "PAYLOAD_INVALID",
-                "Task payload cannot mix top-level 'cmd' with 'item_groups' or 'waves'",
+                "Task payload cannot mix top-level 'cmd' with 'steps', 'item_groups', or 'waves'",
             )
         raw_steps = steps_or_task.get("steps")
         if isinstance(raw_steps, list):
@@ -1650,7 +1649,7 @@ def is_mutating_step(step: dict[str, Any]) -> bool:
         return True
     if cmd in MUTATING_OPS or cmd not in PHASE0_READONLY_OPS:
         return True
-    if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
+    if cmd in ("swipe", "ui.swipe"):
         try:
             validate_phase0_investigate_steps([step])
         except ReadOnlyViolationError:
@@ -1683,24 +1682,48 @@ def validate_phase0_investigate_steps(
             raise ReadOnlyViolationError(
                 f"Mutating or non-readonly opcode '{cmd}' forbidden in Phase 0 INVESTIGATE (step {idx})"
             )
-        if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
+        if cmd in ("swipe", "ui.swipe"):
+            def _parse_coord(val: Any) -> float:
+                if isinstance(val, bool):
+                    raise ValueError("boolean coordinate rejected")
+                fval = float(val)
+                if not math.isfinite(fval):
+                    raise ValueError("non-finite coordinate rejected")
+                return fval
+
             try:
                 if all(k in step for k in ("x1", "y1", "x2", "y2")):
-                    dx = float(step["x2"]) - float(step["x1"])
-                    dy = float(step["y2"]) - float(step["y1"])
+                    x1 = _parse_coord(step["x1"])
+                    y1 = _parse_coord(step["y1"])
+                    x2 = _parse_coord(step["x2"])
+                    y2 = _parse_coord(step["y2"])
+                    dx = x2 - x1
+                    dy = y2 - y1
                 elif "dx" in step or "dy" in step:
-                    dx = float(step.get("dx", 0.0))
-                    dy = float(step.get("dy", 0.0))
+                    dx = _parse_coord(step.get("dx", 0.0))
+                    dy = _parse_coord(step.get("dy", 0.0))
                 else:
                     dx = 0.0
                     dy = 0.0
-                dur_ms = int(step.get("duration_ms", 0))
-            except (TypeError, ValueError) as exc:
+                if not (math.isfinite(dx) and math.isfinite(dy)):
+                    raise ValueError("non-finite delta rejected")
+                raw_dur = step.get("duration_ms", 0)
+                if isinstance(raw_dur, bool):
+                    raise ValueError("boolean duration_ms rejected")
+                if isinstance(raw_dur, int):
+                    dur_ms = raw_dur
+                elif isinstance(raw_dur, float):
+                    if not math.isfinite(raw_dur) or not raw_dur.is_integer():
+                        raise ValueError("non-integral or non-finite duration_ms rejected")
+                    dur_ms = int(raw_dur)
+                else:
+                    raise ValueError("duration_ms must be an integer")
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise ReadOnlyViolationError(
                     f"Phase 0 scroll swipe step {idx} has invalid coordinates or duration_ms"
                 ) from exc
             dist = math.hypot(dx, dy)
-            if dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
+            if not math.isfinite(dist) or dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
                 raise ReadOnlyViolationError(
                     f"Phase 0 swipe step {idx} rejected (dist={dist:.1f}px < {MIN_SCROLL_SWIPE_DIST_PX}, "
                     f"duration_ms={dur_ms} < {MIN_SCROLL_SWIPE_DURATION_MS}); zero-delta/short swipes cannot synthesize taps"
@@ -1770,7 +1793,7 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
 
     allowed_for_slot = MOBILE_ALLOWED_V3_COMMANDS if slot == "mobile" else DESKTOP_ALLOWED_V3_COMMANDS
     containers = [k for k in ("steps", "item_groups", "waves") if task_dict.get(k) is not None]
-    if len(containers) > 1 or ("cmd" in task_dict and ("item_groups" in task_dict or "waves" in task_dict)):
+    if len(containers) > 1 or ("cmd" in task_dict and any(k in task_dict for k in ("steps", "item_groups", "waves"))):
         raise ChaosSecurityError(
             "PAYLOAD_INVALID",
             "Task payload cannot mix 'cmd', 'steps', 'item_groups', or 'waves'",
@@ -2808,11 +2831,9 @@ def open_and_verify_envelope_v3_with_lease(
         if isinstance(task_dict.get("item_groups"), list) or isinstance(task_dict.get("waves"), list):
             raise UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: item_groups[]/waves[] requires CampaignApprovalLease")
         if clean_env_phase != "INVESTIGATE" and not batch_preauthorized:
-            check_steps = (
-                task_dict.get("steps")
-                if isinstance(task_dict.get("steps"), list)
-                else ([{"cmd": task_dict["cmd"]}] if "cmd" in task_dict else [])
-            )
+            check_steps = list(task_dict["steps"]) if isinstance(task_dict.get("steps"), list) else []
+            if "cmd" in task_dict:
+                check_steps.append({"cmd": task_dict["cmd"]})
             if any(is_mutating_step(s) for s in check_steps if isinstance(s, dict)):
                 raise UnleasedMutationError(
                     "UNLEASED_MUTATION_FORBIDDEN: mutating v3 payload requires CampaignApprovalLease or batch_preauthorized=True"
@@ -3079,7 +3100,26 @@ class GenerationEpochGuard:
         if not isinstance(step, dict):
             return
         if "generation_epoch" in step and step["generation_epoch"] is not None:
-            step_epoch = int(step["generation_epoch"])
+            raw_epoch = step["generation_epoch"]
+            if isinstance(raw_epoch, bool):
+                raise ChaosSecurityError(
+                    "GENERATION_EPOCH_INVALID",
+                    f"Step generation_epoch cannot be boolean: {raw_epoch!r}",
+                )
+            if isinstance(raw_epoch, int):
+                step_epoch = raw_epoch
+            elif isinstance(raw_epoch, float):
+                if not math.isfinite(raw_epoch) or not raw_epoch.is_integer():
+                    raise ChaosSecurityError(
+                        "GENERATION_EPOCH_INVALID",
+                        f"Step generation_epoch must be a finite integer: {raw_epoch!r}",
+                    )
+                step_epoch = int(raw_epoch)
+            else:
+                raise ChaosSecurityError(
+                    "GENERATION_EPOCH_INVALID",
+                    f"Step generation_epoch must be a finite integer: {raw_epoch!r}",
+                )
             if step_epoch < self._epoch:
                 raise ChaosSecurityError(
                     "GENERATION_EPOCH_STALE",

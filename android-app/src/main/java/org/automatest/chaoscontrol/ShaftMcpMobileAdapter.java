@@ -661,7 +661,7 @@ public final class ShaftMcpMobileAdapter {
             new HashSet<>(Arrays.asList(
                     "ping", "start_bg", "session.open", "launch", "app.launch",
                     "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree",
-                    "swipe_scroll", "swipe", "ui.swipe", "screenshot", "ui.screenshot",
+                    "swipe", "ui.swipe", "screenshot", "ui.screenshot",
                     "stop_bg", "session.close",
                     "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state"
             ))
@@ -674,7 +674,7 @@ public final class ShaftMcpMobileAdapter {
             if (!READONLY_RECOVERY_OPS.contains(cmd)) {
                 throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: non-readonly recovery_nav op '" + cmd + "'");
             }
-            if ("swipe".equals(cmd) || "ui.swipe".equals(cmd) || "swipe_scroll".equals(cmd)) {
+            if ("swipe".equals(cmd) || "ui.swipe".equals(cmd)) {
                 double dx = rStep.containsKey("x1") && rStep.containsKey("x2")
                         ? (double) (toLong(rStep.get("x2"), 0L) - toLong(rStep.get("x1"), 0L))
                         : (double) toLong(rStep.get("dx"), 0L);

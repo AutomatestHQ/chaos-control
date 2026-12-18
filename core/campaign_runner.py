@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import time
 from typing import Any, Callable
@@ -379,7 +380,7 @@ class CampaignRunner:
         self.budget_guard.lock_from_lease(lease)
 
         containers = [k for k in ("steps", "item_groups", "waves") if plan.get(k) is not None]
-        if len(containers) > 1 or ("cmd" in plan and ("item_groups" in plan or "waves" in plan)):
+        if len(containers) > 1 or ("cmd" in plan and ("steps" in plan or "item_groups" in plan or "waves" in plan)):
             raise cc.ChaosSecurityError(
                 "PAYLOAD_INVALID",
                 f"Campaign plan cannot mix action containers {containers}",
@@ -456,6 +457,7 @@ class CampaignRunner:
 
         executed_actions: list[dict[str, Any]] = []
         unexpected_findings: list[dict[str, Any]] = []
+        seen_wave_indices: set[int] = set()
         stop_bg_calls = 0
         transport_aborted = False
 
@@ -464,13 +466,19 @@ class CampaignRunner:
                 raw_w_idx = wave.get("wave_index", w_pos)
                 if isinstance(raw_w_idx, bool):
                     raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "wave_index cannot be boolean")
+                if isinstance(raw_w_idx, float) and (not math.isfinite(raw_w_idx) or not raw_w_idx.is_integer()):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
                 try:
                     w_idx = int(raw_w_idx)
-                except (ValueError, TypeError) as exc:
+                except (ValueError, TypeError, OverflowError) as exc:
                     raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}") from exc
                 if w_idx < 0 or w_idx >= lease.max_waves:
                     raise cc.ChaosSecurityError("WAVE_BUDGET_EXCEEDED", f"wave_index {w_idx} out of bounds")
+                if w_idx in seen_wave_indices:
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Duplicate wave_index: {w_idx}")
+                seen_wave_indices.add(w_idx)
                 scroll_steps = wave.get("scroll_steps") or []
+                scroll_failed = False
                 if scroll_steps:
                     cc.validate_phase0_investigate_steps(scroll_steps, slot=lease.target_slot or None)
                     for s_idx, sc_step in enumerate(scroll_steps):
@@ -486,7 +494,10 @@ class CampaignRunner:
                                 "action": "SKIPPED_LEFT_UNTOUCHED",
                                 "timestamp_ms": int(now_ms if now_ms is not None else round(time.time() * 1000)),
                             })
+                            scroll_failed = True
                             break
+                if scroll_failed:
+                    continue
 
                 groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else (
                     [{"item_id": f"wave_{w_idx}", "preconditions": {}, "steps": wave["steps"]}]
