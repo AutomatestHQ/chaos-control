@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-chaos_control.py - ChaosControl v3.1.0 Multi-Device Zero-Popup Sealer, APK Builder & Task Router.
+chaos_control.py - ChaosControl v3.1.1 Multi-Device Zero-Popup Sealer, APK Builder & Task Router.
 
 Usage:
   ./chaos-control init-and-seal --owner-email <email> \
@@ -10,7 +10,7 @@ Usage:
       [--relay-spki-pin <sha256>] [--relay-next-spki-pin <sha256>] \
       [--relay-url <https_url>] [--device-nickname <nick>] \
       [--secrets-dir ~/.chaos-control/secrets] \
-      [--output dist/chaos-control-v3.1.0.apk] \
+      [--output dist/chaos-control-v3.1.1.apk] \
       [--bundle-sealed-source] [--verify-only]
 
   ./chaos-control pair-phone --request-file /tmp/phone-pair-req.json \
@@ -70,8 +70,8 @@ from security import chaos_crypto as cc  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 KEYSTORE_ALIAS = "chaoscontrol_owner"
-APP_VERSION = "3.1.0"
-APP_VERSION_CODE = 32
+APP_VERSION = "3.1.1"
+APP_VERSION_CODE = 33
 GOOGLE_AGENT_UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
@@ -541,6 +541,10 @@ final class SealedPairingDefaults {{
     static final String DEFAULT_DEVICE_NICKNAME = "{_esc(device_nickname)}";
     static final String DEFAULT_DEVICE_SPKI_SHA256 = "{_esc(device_spki_sha256)}";
 
+    static final String DEFAULT_RELAY_WS_URL = DEFAULT_WS_URL;
+    static final String DEFAULT_RELAY_SECRET_HEX = DEFAULT_SECRET_HEX;
+    static final String DEFAULT_E2EE_MASTER_KEY_HEX = DEFAULT_E2EE_KEY_HEX;
+
     private SealedPairingDefaults() {{}}
 }}
 """
@@ -624,9 +628,36 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
             encoding="utf-8",
         )
 
+        (stubs_src / "android" / "content").mkdir(parents=True, exist_ok=True)
+        (stubs_src / "android" / "content" / "Context.java").write_text(
+            "package android.content;\n"
+            "public abstract class Context {\n"
+            "  public static final int MODE_PRIVATE = 0;\n"
+            "  public Context getApplicationContext() { return this; }\n"
+            "  public abstract SharedPreferences getSharedPreferences(String name, int mode);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (stubs_src / "android" / "content" / "SharedPreferences.java").write_text(
+            "package android.content;\n"
+            "public interface SharedPreferences {\n"
+            "  interface Editor {\n"
+            "    Editor putString(String key, String value);\n"
+            "    Editor putBoolean(String key, boolean value);\n"
+            "    void apply();\n"
+            "  }\n"
+            "  String getString(String key, String defValue);\n"
+            "  boolean getBoolean(String key, boolean defValue);\n"
+            "  Editor edit();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
         java_files = [
             *(str(p) for p in stubs_src.rglob("*.java")),
             str(pkg_dir / "SealedConfig.java"),
+            str(pkg_dir / "SealedPairingDefaults.java"),
+            str(pkg_dir / "ChaosConfigStore.java"),
             str(pkg_dir / "ZeroPcPairingManager.java"),
             str(pkg_dir / "ShaftMcpMobileAdapter.java"),
             str(pkg_dir / "ChaosEnvelopeVerifier.java"),
@@ -839,18 +870,17 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         )
         (pkg_target_dir / "SealedConfig.java").write_text(sealed_java_code, encoding="utf-8")
 
-        if explicit_ws_url or relay_secret_env_name:
-            sealed_defaults_code = render_sealed_pairing_defaults_java(
-                ws_url=relay_ws_url,
-                secret_hex=relay_secret_hex,
-                e2ee_key_hex=vault["e2ee_master_key_hex"],
-                device_nickname=device_nick,
-                device_spki_sha256=device_spki_sha,
-            )
-            (pkg_target_dir / "SealedPairingDefaults.java").write_text(
-                sealed_defaults_code,
-                encoding="utf-8",
-            )
+        sealed_defaults_code = render_sealed_pairing_defaults_java(
+            ws_url=relay_ws_url,
+            secret_hex=relay_secret_hex,
+            e2ee_key_hex=vault["e2ee_master_key_hex"],
+            device_nickname=device_nick,
+            device_spki_sha256=device_spki_sha,
+        )
+        (pkg_target_dir / "SealedPairingDefaults.java").write_text(
+            sealed_defaults_code,
+            encoding="utf-8",
+        )
 
         # Audit scratch source: zero REPLACE_WITH_ placeholders, zero private keys
         for jf in scratch_android.rglob("*.java"):

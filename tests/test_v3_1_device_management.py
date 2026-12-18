@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-test_v3_1_device_management.py - ChaosControl v3.1.0 (versionCode=32) & Relay v1.3.0
+test_v3_1_device_management.py - ChaosControl v3.1.1 (versionCode=33) & Relay v1.3.0
 Multi-Device Live Presence, 45s Heartbeat Expiry, Rename, Remote Disconnect/Reconnect,
 Edge-to-Edge WindowInsets (systemBars + displayCutout), Conditional ChaosTerminal Launcher,
 and Full API 35 Binary APK Compilation Test Suite.
@@ -695,8 +695,8 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
     def test_05_android_manifest_window_insets_chaosterminal_button_and_connected_devices_ui_contract(self) -> None:
         manifest_path = REPO_ROOT / "android-app" / "src" / "main" / "AndroidManifest.xml"
         root = ET.parse(manifest_path).getroot()
-        self.assertEqual(int(root.attrib.get(f"{ANDROID_NS}versionCode", "0")), 32)
-        self.assertEqual(root.attrib.get(f"{ANDROID_NS}versionName", ""), "3.1.0")
+        self.assertEqual(int(root.attrib.get(f"{ANDROID_NS}versionCode", "0")), 33)
+        self.assertEqual(root.attrib.get(f"{ANDROID_NS}versionName", ""), "3.1.1")
 
         queries_el = root.find("queries")
         self.assertIsNotNone(queries_el, "Missing top-level <queries> in AndroidManifest.xml")
@@ -774,7 +774,7 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             secrets_dir = td_p / "secrets"
-            out_apk = td_p / "dist" / "chaos-control-v3.1.0.apk"
+            out_apk = td_p / "dist" / "chaos-control-v3.1.1.apk"
 
             saved_env = dict(os.environ)
             try:
@@ -817,8 +817,8 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
                 text=True,
             )
             self.assertIn("package: name='org.automatest.chaoscontrol'", badging)
-            self.assertIn("versionCode='32'", badging)
-            self.assertIn("versionName='3.1.0'", badging)
+            self.assertIn("versionCode='33'", badging)
+            self.assertIn("versionName='3.1.1'", badging)
             self.assertIn("targetSdkVersion:'35'", badging)
 
             xmltree = subprocess.check_output(
@@ -828,6 +828,398 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
             self.assertIn("E: queries", xmltree)
             self.assertIn("io.shafthq.chaosterm.android", xmltree)
             self.assertIn("org.automatest.chaosterminal", xmltree)
+
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17+ required")
+    def test_07_chaos_config_store_inplace_upgrade_auto_syncs_e2ee_and_spki_preserving_prefs(self) -> None:
+        """
+        Regression test for v3.1.1 in-place APK upgrade E2EE & device SPKI sync:
+          1. Verifies ChaosConfigStore.java tracks `sealed_owner_spki_b64` and auto-syncs
+             `e2ee_key_hex` & `device_spki_sha256` from `SealedPairingDefaults`.
+          2. Compiles and executes real JDK 17 bytecode of `ChaosConfigStore` + `ChaosEnvelopeVerifier`
+             across simulated `v3.0.1`/`v3.1.0` -> `v3.1.1` in-place upgrades (without clearing
+             SharedPreferences) AND owner-vault rotation upgrades, confirming `GCM_AUTH_FAILED` is
+             eliminated while custom `device_nickname`, `theme_mode`, and `allow_main_display`
+             remain untouched.
+        """
+        cfg_java_path = (
+            REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosConfigStore.java"
+        )
+        cfg_src = cfg_java_path.read_text(encoding="utf-8")
+        for required_token in (
+            '"sealed_owner_spki_b64"',
+            "SealedConfig.SEALED_MODE",
+            "SealedConfig.OWNER_ECDSA_SPKI_B64",
+            "SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX",
+            "SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256",
+            "SealedPairingDefaults.DEFAULT_RELAY_WS_URL",
+            "SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX",
+        ):
+            self.assertIn(required_token, cfg_src)
+
+        fixed_now_ms = 1_797_585_500_000
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            vault_legacy = cc.generate_owner_vault(td_p / "vault_legacy", owner_identifier="owner@example.com")
+            vault_v311 = cc.generate_owner_vault(td_p / "vault_v311", owner_identifier="owner@example.com")
+            vault_rotated = cc.generate_owner_vault(td_p / "vault_rotated", owner_identifier="owner@example.com")
+
+            legacy_dev_spki = cc.spki_sha256_hex(vault_legacy["device_ecdh_pub_spki_b64"])
+            v311_dev_spki = cc.spki_sha256_hex(vault_v311["device_ecdh_pub_spki_b64"])
+            rotated_dev_spki = cc.spki_sha256_hex(vault_rotated["device_ecdh_pub_spki_b64"])
+
+            # Confirm stale legacy E2EE key causes GCM_AUTH_FAILED against a v3.1.1 envelope
+            env_v311 = cc.seal_task_envelope_v3(
+                {"task_id": "upgrade-sync-01", "steps": [{"cmd": "ping"}]},
+                vault_v311,
+                target_nickname="mohab_s25",
+                target_slot="mobile",
+                target_device_spki_sha256=v311_dev_spki,
+                seq=1,
+                now_ms=fixed_now_ms,
+            )
+            with self.assertRaises(cc.ChaosSecurityError) as ctx_err:
+                cc.open_and_verify_envelope_v3_with_lease(
+                    env_v311,
+                    vault_v311["owner_pub_spki_b64"],
+                    vault_legacy["e2ee_master_key"],
+                    vault_v311["owner_hash"],
+                    cc.BoundedReplayCache(max_entries=32),
+                    expected_target_nickname="mohab_s25",
+                    expected_target_slot="mobile",
+                    expected_device_spki_sha256=v311_dev_spki,
+                    now_ms=fixed_now_ms + 100,
+                )
+            self.assertEqual(ctx_err.exception.code, "GCM_AUTH_FAILED")
+
+            env_rotated = cc.seal_task_envelope_v3(
+                {"task_id": "upgrade-sync-02", "steps": [{"cmd": "ping"}]},
+                vault_rotated,
+                target_nickname="mohab_s25",
+                target_slot="mobile",
+                target_device_spki_sha256=rotated_dev_spki,
+                seq=1,
+                now_ms=fixed_now_ms,
+            )
+
+            stubs_dir = td_p / "stubs"
+            (stubs_dir / "android" / "content").mkdir(parents=True)
+            (stubs_dir / "org" / "json").mkdir(parents=True)
+
+            (stubs_dir / "android" / "content" / "SharedPreferences.java").write_text(
+                "package android.content;\n"
+                "public interface SharedPreferences {\n"
+                "  interface Editor {\n"
+                "    Editor putString(String key, String value);\n"
+                "    Editor putBoolean(String key, boolean value);\n"
+                "    void apply();\n"
+                "  }\n"
+                "  String getString(String key, String defValue);\n"
+                "  boolean getBoolean(String key, boolean defValue);\n"
+                "  Editor edit();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "android" / "content" / "Context.java").write_text(
+                "package android.content;\n"
+                "public abstract class Context {\n"
+                "  public static final int MODE_PRIVATE = 0;\n"
+                "  public Context getApplicationContext() { return this; }\n"
+                "  public abstract SharedPreferences getSharedPreferences(String name, int mode);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "org" / "json" / "JSONArray.java").write_text(
+                "package org.json;\n"
+                "import java.util.*;\n"
+                "public class JSONArray {\n"
+                "  private final List<Object> list = new ArrayList<>();\n"
+                "  public int length() { return list.size(); }\n"
+                "  public JSONArray put(Object v) { list.add(v); return this; }\n"
+                "  public JSONObject optJSONObject(int i) {\n"
+                "    Object v = (i >= 0 && i < list.size()) ? list.get(i) : null;\n"
+                "    return (v instanceof JSONObject) ? (JSONObject) v : null;\n"
+                "  }\n"
+                "  public JSONObject getJSONObject(int i) { return optJSONObject(i); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "org" / "json" / "JSONObject.java").write_text(
+                "package org.json;\n"
+                "import java.util.*;\n"
+                "public class JSONObject {\n"
+                "  private final Map<String, Object> map = new LinkedHashMap<>();\n"
+                "  public JSONObject() {}\n"
+                "  public JSONObject(String s) {}\n"
+                "  public boolean has(String k) { return map.containsKey(k); }\n"
+                "  public Iterator<String> keys() { return map.keySet().iterator(); }\n"
+                "  public String getString(String k) { return String.valueOf(map.get(k)); }\n"
+                "  public String optString(String k, String d) { Object v = map.get(k); return v == null ? d : String.valueOf(v); }\n"
+                "  public long getLong(String k) { return ((Number) map.get(k)).longValue(); }\n"
+                "  public long optLong(String k, long d) { Object v = map.get(k); return v == null ? d : ((Number) v).longValue(); }\n"
+                "  public int optInt(String k, int d) { return (int) optLong(k, d); }\n"
+                "  public boolean optBoolean(String k, boolean d) { Object v = map.get(k); return v == null ? d : (Boolean) v; }\n"
+                "  public JSONArray optJSONArray(String k) { return (JSONArray) map.get(k); }\n"
+                "  public JSONArray getJSONArray(String k) { return optJSONArray(k); }\n"
+                "  public JSONObject put(String k, Object v) { map.put(k, v); return this; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            harness_src = td_p / "UpgradeSyncHarness.java"
+            harness_src.write_text(
+                """package org.automatest.chaoscontrol;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Properties;
+
+public final class UpgradeSyncHarness {
+    static final class FileBackedPrefs implements SharedPreferences {
+        private final Path file;
+        private final Properties props = new Properties();
+
+        FileBackedPrefs(Path file) throws Exception {
+            this.file = file;
+            if (Files.isRegularFile(file)) {
+                try (InputStream in = Files.newInputStream(file)) {
+                    props.load(in);
+                }
+            }
+        }
+
+        @Override
+        public synchronized String getString(String key, String defValue) {
+            return props.containsKey("S:" + key) ? props.getProperty("S:" + key) : defValue;
+        }
+
+        @Override
+        public synchronized boolean getBoolean(String key, boolean defValue) {
+            return props.containsKey("B:" + key)
+                    ? Boolean.parseBoolean(props.getProperty("B:" + key))
+                    : defValue;
+        }
+
+        @Override
+        public Editor edit() {
+            return new Editor() {
+                private final Properties staged = new Properties();
+
+                @Override
+                public Editor putString(String key, String value) {
+                    staged.setProperty("S:" + key, value == null ? "" : value);
+                    return this;
+                }
+
+                @Override
+                public Editor putBoolean(String key, boolean value) {
+                    staged.setProperty("B:" + key, Boolean.toString(value));
+                    return this;
+                }
+
+                @Override
+                public void apply() {
+                    synchronized (FileBackedPrefs.this) {
+                        for (String name : staged.stringPropertyNames()) {
+                            props.setProperty(name, staged.getProperty(name));
+                        }
+                        try (OutputStream out = Files.newOutputStream(file)) {
+                            props.store(out, null);
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path prefsPath = Paths.get(args[0]);
+        Path envPath = Paths.get(args[1]);
+        long nowMs = Long.parseLong(args[2]);
+
+        final FileBackedPrefs prefs = new FileBackedPrefs(prefsPath);
+        Context ctx = new Context() {
+            @Override
+            public SharedPreferences getSharedPreferences(String name, int mode) {
+                return prefs;
+            }
+        };
+
+        ChaosConfigStore.resetInstanceForTest();
+        ChaosConfigStore cfg = ChaosConfigStore.get(ctx);
+
+        String rawEnv = Files.readString(envPath, StandardCharsets.UTF_8);
+        ChaosEnvelopeVerifier verifier = new ChaosEnvelopeVerifier();
+        String opened = verifier.verifyAndOpenV3Json(
+                rawEnv,
+                cfg.e2eeKeyBytesOrNull(),
+                cfg.deviceNickname(),
+                cfg.deviceSpkiSha256(),
+                nowMs
+        );
+        if (!opened.contains("ping")) {
+            throw new AssertionError("Unexpected decrypted inner task: " + opened);
+        }
+
+        System.out.println("E2EE=" + cfg.e2eeKeyHex());
+        System.out.println("DEV_SPKI=" + cfg.deviceSpkiSha256());
+        System.out.println("WS_URL=" + cfg.wsUrl());
+        System.out.println("SECRET=" + cfg.secretHex());
+        System.out.println("NICK=" + cfg.deviceNickname());
+        System.out.println("THEME=" + cfg.themeMode());
+        System.out.println("ALLOW_MAIN=" + cfg.allowMainDisplay());
+        System.out.println("NOTIF=" + cfg.notificationsEnabled());
+        System.out.println("STORED_OWNER_SPKI=" + prefs.getString("sealed_owner_spki_b64", ""));
+        System.exit(0);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            def _compile_and_run_build(
+                build_name: str,
+                vault: dict[str, Any],
+                dev_spki_sha: str,
+                ws_default: str,
+                sec_default: str,
+                prefs_file: Path,
+                env_doc: dict[str, Any],
+            ) -> dict[str, str]:
+                bdir = td_p / build_name
+                classes_dir = bdir / "classes"
+                src_dir = bdir / "src"
+                classes_dir.mkdir(parents=True)
+                src_dir.mkdir(parents=True)
+
+                pin_a = hashlib.sha256(b"pin-a").hexdigest()
+                pin_b = hashlib.sha256(b"pin-b").hexdigest()
+                q_hash = hashlib.sha256(b"queue-lock").hexdigest()
+
+                (src_dir / "SealedConfig.java").write_text(
+                    sealer_cli.render_sealed_config_java(
+                        owner_hash=vault["owner_hash"],
+                        owner_spki_b64=vault["owner_pub_spki_b64"],
+                        relay_spki_pin=pin_a,
+                        relay_next_spki_pin=pin_b,
+                        queue_folder_hash=q_hash,
+                        device_nickname="s25",
+                    ),
+                    encoding="utf-8",
+                )
+                (src_dir / "SealedPairingDefaults.java").write_text(
+                    sealer_cli.render_sealed_pairing_defaults_java(
+                        ws_url=ws_default,
+                        secret_hex=sec_default,
+                        e2ee_key_hex=vault["e2ee_master_key_hex"],
+                        device_nickname="s25",
+                        device_spki_sha256=dev_spki_sha,
+                    ),
+                    encoding="utf-8",
+                )
+                pkg_orig = REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol"
+                java_sources = [
+                    *(str(p) for p in stubs_dir.rglob("*.java")),
+                    str(src_dir / "SealedConfig.java"),
+                    str(src_dir / "SealedPairingDefaults.java"),
+                    str(pkg_orig / "ChaosConfigStore.java"),
+                    str(pkg_orig / "ShaftMcpMobileAdapter.java"),
+                    str(pkg_orig / "ChaosEnvelopeVerifier.java"),
+                    str(harness_src),
+                ]
+                c_proc = subprocess.run(
+                    ["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(classes_dir), *java_sources],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+
+                env_file = bdir / "envelope.json"
+                env_file.write_text(json.dumps(env_doc), encoding="utf-8")
+                r_proc = subprocess.run(
+                    [
+                        "java",
+                        "-cp",
+                        str(classes_dir),
+                        "org.automatest.chaoscontrol.UpgradeSyncHarness",
+                        str(prefs_file),
+                        str(env_file),
+                        str(fixed_now_ms + 200),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_proc.returncode, 0, f"STDOUT:\n{r_proc.stdout}\nSTDERR:\n{r_proc.stderr}")
+                out_map: dict[str, str] = {}
+                for ln in r_proc.stdout.strip().splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        out_map[k] = v
+                return out_map
+
+            # Seed pre-existing v3.0.1 / v3.1.0 SharedPreferences (stale keys, empty ws_url, custom user prefs, NO sealed_owner_spki_b64)
+            prefs_file = td_p / "chaos_control_prefs.properties"
+            prefs_file.write_text(
+                f"S\:ws_url=\n"
+                f"S\:secret_hex={'11' * 32}\n"
+                f"S\:e2ee_key_hex={vault_legacy['e2ee_master_key_hex']}\n"
+                f"S\:device_spki_sha256={legacy_dev_spki}\n"
+                f"S\:device_nickname=mohab_s25\n"
+                f"S\:theme_mode=light\n"
+                f"B\:allow_main_display=true\n"
+                f"B\:notifications_enabled=false\n",
+                encoding="utf-8",
+            )
+
+            # Case 1: In-place upgrade from v3.0.1/v3.1.0 -> v3.1.1 (populates empty ws_url, syncs e2ee/spki/secret, preserves user prefs)
+            sec_v311 = "22" * 32
+            res1 = _compile_and_run_build(
+                "build_v311",
+                vault_v311,
+                v311_dev_spki,
+                "wss://relay-v311.example.com/ws",
+                sec_v311,
+                prefs_file,
+                env_v311,
+            )
+            self.assertEqual(res1["E2EE"], vault_v311["e2ee_master_key_hex"])
+            self.assertEqual(res1["DEV_SPKI"], v311_dev_spki)
+            self.assertEqual(res1["WS_URL"], "wss://relay-v311.example.com/ws")
+            self.assertEqual(res1["SECRET"], sec_v311)
+            self.assertEqual(res1["STORED_OWNER_SPKI"], vault_v311["owner_pub_spki_b64"])
+            self.assertEqual(res1["NICK"], "mohab_s25")
+            self.assertEqual(res1["THEME"], "light")
+            self.assertEqual(res1["ALLOW_MAIN"], "true")
+            self.assertEqual(res1["NOTIF"], "false")
+
+            # Case 2: In-place upgrade across rotated OWNER_ECDSA_SPKI_B64 when ws_url is already non-empty
+            # Custom non-empty ws_url + custom nickname/theme/allow_main_display MUST remain untouched!
+            sec_rot = "33" * 32
+            res2 = _compile_and_run_build(
+                "build_rotated",
+                vault_rotated,
+                rotated_dev_spki,
+                "wss://new-default-should-not-overwrite.example.com/ws",
+                sec_rot,
+                prefs_file,
+                env_rotated,
+            )
+            self.assertEqual(res2["E2EE"], vault_rotated["e2ee_master_key_hex"])
+            self.assertEqual(res2["DEV_SPKI"], rotated_dev_spki)
+            self.assertEqual(res2["WS_URL"], "wss://relay-v311.example.com/ws")
+            self.assertEqual(res2["SECRET"], sec_rot)
+            self.assertEqual(res2["STORED_OWNER_SPKI"], vault_rotated["owner_pub_spki_b64"])
+            self.assertEqual(res2["NICK"], "mohab_s25")
+            self.assertEqual(res2["THEME"], "light")
+            self.assertEqual(res2["ALLOW_MAIN"], "true")
+            self.assertEqual(res2["NOTIF"], "false")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
-# ChaosControl v3.1.0 (by Automatest)
+# ChaosControl v3.1.1 (by Automatest)
 
 Zero-Trust, multi-device, zero-popup background automation engine (`AutomatestHQ/chaos-control`) for **Android 12–17+ (`VirtualDisplay` via Shizuku `uid 2000`)** and **Standalone Linux / Windows / macOS Desktops (`shaft-cli` & `shaft-mcp`)**, protected by owner-locked `ChaosEnvelope v3` (`ECDSA-P256 + HKDF-SHA256 + AES-256-GCM`) end-to-end encryption, Single-Approval `BatchApprovalLease`, live multi-device presence management (`ChaosControl Relay v1.3.0`), and zero-PII continuous self-learning playbooks.
 
-## Architecture Overview (`v3.1.0` + `Relay v1.3.0`)
+## Architecture Overview (`v3.1.1` + `Relay v1.3.0`)
 
 ```text
 +----------------------------------------+   Signed & Encrypted ChaosEnvelope v3    +----------------------------------------+
@@ -16,16 +16,17 @@ Zero-Trust, multi-device, zero-popup background automation engine (`AutomatestHQ
                                                                       +----------------------+                      +----------------------+
                                                                       v                                                                    v
                                             +--------------------------------------------------+  +--------------------------------------------------+
-                                            |  Slot 1: Sealed Android APK (v3.1.0, code 32)    |  |  Slot 2: Standalone Desktop Node (v3.1.0)        |
+                                            |  Slot 1: Sealed Android APK (v3.1.1, code 33)    |  |  Slot 2: Standalone Desktop Node (v3.1.1)        |
                                             |  org.automatest.chaoscontrol + CONTROL Sub-Badge |  |  Linux (AT-SPI2/Xvfb) | Win (UIA) | macOS (AX)   |
-                                            |  - Android 15/16 Edge-to-Edge WindowInsets       |  |  - 15s Relay Heartbeat + Auto-Rename Sync        |
-                                            |  - Conditional Open ChaosTerminal Launcher       |  |  - Remote Disconnect Pause + reconnect-desktop   |
-                                            |  - 3. Connected Devices Live Manager Card        |  |  - ScopedCliRunner (argv list, shell=False)      |
+                                            |  - In-Place Upgrade E2EE & Device SPKI Auto-Sync |  |  - 15s Relay Heartbeat + Auto-Rename Sync        |
+                                            |  - Android 15/16 Edge-to-Edge WindowInsets       |  |  - Remote Disconnect Pause + reconnect-desktop   |
+                                            |  - Conditional Open ChaosTerminal + Devices Card |  |  - ScopedCliRunner (argv list, shell=False)      |
                                             +--------------------------------------------------+  +--------------------------------------------------+
 ```
 
-## Key Capabilities in `v3.1.0`
+## Key Capabilities in `v3.1.1`
 
+- **In-Place APK Upgrade E2EE & SPKI Auto-Sync (`v3.1.1`, `versionCode=33`)**: `ChaosConfigStore` tracks `sealed_owner_spki_b64` and compiled pairing defaults in `SharedPreferences`, automatically syncing `e2ee_key_hex` and `device_spki_sha256` from `SealedPairingDefaults` across in-place APK upgrades (`v3.0.1` / `v3.1.0` -> `v3.1.1`) without clearing app data while preserving custom `device_nickname`, theme preference, and `allow_main_display`.
 - **Live Multi-Device Manager & `Relay v1.3.0`**: Real-time `mobile` + `desktop` presence (`GET /devices`, `POST /devices/heartbeat` with `45s` staleness expiry), validated live device renaming (`POST /devices/rename`, `^[a-z0-9][a-z0-9_-]{1,23}$`) pushed over WebSocket (`device_renamed`) and desktop heartbeats, and 1-tap remote disconnect/reconnect (`POST /devices/disconnect`).
 - **Android 15/16 Edge-to-Edge `WindowInsets` & `Open ChaosTerminal` Integration**: `MainActivity.java` applies `WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()` padding with `WindowInsetsController` Light/Dark status-bar appearance and exposes a conditional Electric Cyan **`Open ChaosTerminal`** launcher button via Android 11+ `<queries>` (`io.shafthq.chaosterm.android` / `org.automatest.chaosterminal`).
 - **2-Slot Signed Multi-Device Registry (`core/device_registry.py`)**: Enforces at most **1 active `mobile` (`android`)** and **1 active `desktop` (`linux` | `windows` | `macos`)** slot per owner vault, with bilingual English/Arabic aliases (`phone`/`موبايلي`, `pc`/`workstation`/`جهازي`), `ECDSA P-256`-signed `registry.json`, live `rename_device`, explicit `rotate=True` key rotation, and `revoked_spkis` tombstoning.
@@ -44,7 +45,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
   --relay-ws-url wss://your-relay.example.com/ws \
   --relay-secret-env CHAOS_RELAY_SECRET \
   --device-nickname s25 \
-  --output dist/chaos-control-v3.1.0.apk
+  --output dist/chaos-control-v3.1.1.apk
 ```
 
 ### Multi-Device Enrollment, Reconnect & Pre-Authorized Dispatch
@@ -70,11 +71,11 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 
 | Directory / File | Component | Description |
 | :--- | :--- | :--- |
-| `chaos-control` & `scripts/chaos_control.py` | Multi-Device Sealer & Router CLI | `init-and-seal` (real binary `.apk` builder), `pair-phone`, `enroll-desktop`, `reconnect-desktop`, `devices`, `dispatch`, `revoke`, `learn-digest`, `seal-task`, `self-test`. |
+| `chaos-control` & `scripts/chaos_control.py` | Multi-Device Sealer & Router CLI | `init-and-seal` (real binary `.apk` builder), `pair-phone`, `enroll-desktop`, `reconnect-desktop`, `devices`, `dispatch`, `revoke`, `learn-digest`, `seal-task`, `self-test`, `bundle-desktop`, `doctor`. |
 | `core/` | Multi-Device & Learning Core | `device_registry.py` (signed 2-slot `registry.json`), `nickname_router.py` (3-tier router), `learning_engine.py` (zero-PII playbooks). |
 | `security/chaos_crypto.py` | Zero-Trust Crypto Engine (`v2` + `v3`) | `ChaosEnvelope v2` & `v3`, `BatchApprovalLease` (`steps_sha256`), slot-aware `shaft-mcp` allowlists, Zero-PC pairing handshake crypto. |
-| `android-app/` | Android Shizuku Agent (`v3.1.0`) | `org.automatest.chaoscontrol` (`versionCode=32`), edge-to-edge `WindowInsets`, `Open ChaosTerminal`, `Connected Devices` manager, `CONTROL` sub-badge icons. |
-| `desktop-agent/` | Standalone Desktop Node (`v3.1.0`) | `chaos_desktop_daemon.py` (15s relay heartbeats, auto-rename sync, remote disconnect pause), `shaft_mcp_bridge.py`, `install_service.py`. |
+| `android-app/` | Android Shizuku Agent (`v3.1.1`) | `org.automatest.chaoscontrol` (`versionCode=33`), in-place upgrade E2EE/SPKI sync, edge-to-edge `WindowInsets`, `Open ChaosTerminal`, `Connected Devices` manager, `CONTROL` sub-badge icons. |
+| `desktop-agent/` | Standalone Desktop Node (`v3.1.1`) | `chaos_desktop_daemon.py` (15s relay heartbeats, auto-rename sync, remote disconnect pause), `shaft_mcp_bridge.py`, `install_service.py`. |
 | `relay-server/` | Blind E2EE Cloud Relay (`v1.3.0`) | Pure-stdlib `asyncio` WSS/HTTPS relay with live multi-device presence (`/devices`, `/devices/heartbeat`, `/devices/rename`, `/devices/disconnect`). |
 | `scripts/ci/check_zero_pii.py` | CWE-798 & SHA-Pin Gate | Blocks tracked secrets/keystores/APKs/registries, non-example emails, hardcoded Drive IDs, `SEALED_MODE = true` in templates, and unpinned GitHub Actions. |
 

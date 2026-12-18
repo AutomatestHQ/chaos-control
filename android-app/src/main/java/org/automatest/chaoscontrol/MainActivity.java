@@ -52,7 +52,7 @@ import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
 /**
- * ChaosControl (by Automatest) v3.1.0 control center.
+ * ChaosControl (by Automatest) v3.1.1 control center.
  * Zero-XML layout with Android 15/16 edge-to-edge WindowInsets (systemBars + displayCutout),
  * live in-place Dark/Light theming, conditional Open ChaosTerminal launcher, 2-slot Connected
  * Devices manager (mobile + desktop live presence, rename, remote disconnect/reconnect),
@@ -1302,7 +1302,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         tv.setPadding(dp(16), dp(24), dp(16), dp(24));
         tv.setBackgroundColor(0xFF0B1220);
         tv.setTextColor(0xFFFDA4AF);
-        tv.setText("ChaosControl Diagnostic Fallback (v3.1.0):\n\n" + sw);
+        tv.setText("ChaosControl Diagnostic Fallback (v3.1.1):\n\n" + sw);
         ScrollView sv = new ScrollView(this);
         sv.addView(tv);
         setContentView(sv);

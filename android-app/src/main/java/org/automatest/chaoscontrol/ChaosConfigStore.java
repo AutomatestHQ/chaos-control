@@ -5,12 +5,16 @@ import android.content.SharedPreferences;
 
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 final class ChaosConfigStore {
     private static final String PREFS = "chaos_control_prefs";
+    static final String KEY_SEALED_OWNER_SPKI_B64 = "sealed_owner_spki_b64";
+    static final String KEY_SEALED_DEFAULTS_SHA256 = "sealed_defaults_sha256";
     private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
     private static volatile ChaosConfigStore instance;
 
@@ -20,24 +24,108 @@ final class ChaosConfigStore {
     private volatile String e2eeKeyHex;
     private volatile String deviceNickname;
     private volatile String deviceSpkiSha256;
+    private volatile String sealedOwnerSpkiB64;
     private volatile boolean allowMainDisplay;
     private volatile boolean notificationsEnabled;
     private volatile String themeMode; // "dark" | "light"
 
     private ChaosConfigStore(Context appCtx) {
-        this.prefs = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        this.wsUrl = prefs.getString("ws_url", SealedPairingDefaults.DEFAULT_WS_URL);
-        this.secretHex = prefs.getString("secret_hex", SealedPairingDefaults.DEFAULT_SECRET_HEX);
-        this.e2eeKeyHex = prefs.getString("e2ee_key_hex", SealedPairingDefaults.DEFAULT_E2EE_KEY_HEX);
-        String defaultNick = (SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME == null
-                || SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME.isEmpty())
-                ? SealedConfig.DEVICE_NICKNAME
-                : SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME;
+        this(appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE));
+    }
+
+    ChaosConfigStore(SharedPreferences prefs) {
+        this.prefs = prefs;
+
+        String rawWs = prefs.getString("ws_url", SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
+        String resolvedWs = isNonEmpty(rawWs) ? rawWs.trim() : safeTrim(SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
+        String resolvedSecret = prefs.getString("secret_hex", SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX);
+        String resolvedE2ee = prefs.getString("e2ee_key_hex", SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX);
+        String resolvedDevSpki = prefs.getString("device_spki_sha256", SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256);
+        String resolvedOwnerSpki = prefs.getString(KEY_SEALED_OWNER_SPKI_B64, "");
+
+        if (SealedConfig.SEALED_MODE
+                && SealedConfig.OWNER_ECDSA_SPKI_B64 != null
+                && !SealedConfig.OWNER_ECDSA_SPKI_B64.isEmpty()
+                && !SealedConfig.OWNER_ECDSA_SPKI_B64.contains("REPLACE_WITH_")) {
+            String compiledDefaultsSha = computeCompiledDefaultsSha256();
+            String storedDefaultsSha = prefs.getString(KEY_SEALED_DEFAULTS_SHA256, "");
+            boolean ownerChanged = !SealedConfig.OWNER_ECDSA_SPKI_B64.equals(resolvedOwnerSpki);
+            boolean defaultsChanged = !compiledDefaultsSha.isEmpty()
+                    && !compiledDefaultsSha.equals(storedDefaultsSha);
+
+            if (ownerChanged || defaultsChanged) {
+                SharedPreferences.Editor editor = prefs.edit();
+                if (isNonEmpty(SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX)) {
+                    resolvedE2ee = SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX.trim();
+                    editor.putString("e2ee_key_hex", resolvedE2ee);
+                }
+                if (isNonEmpty(SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256)) {
+                    resolvedDevSpki = SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256
+                            .trim()
+                            .toLowerCase(Locale.ROOT);
+                    editor.putString("device_spki_sha256", resolvedDevSpki);
+                }
+                String existingWsPref = prefs.getString("ws_url", "");
+                if (isNonEmpty(SealedPairingDefaults.DEFAULT_RELAY_WS_URL) && !isNonEmpty(existingWsPref)) {
+                    resolvedWs = SealedPairingDefaults.DEFAULT_RELAY_WS_URL.trim();
+                    editor.putString("ws_url", resolvedWs);
+                }
+                if (isNonEmpty(SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX)) {
+                    resolvedSecret = SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX.trim();
+                    editor.putString("secret_hex", resolvedSecret);
+                }
+                resolvedOwnerSpki = SealedConfig.OWNER_ECDSA_SPKI_B64;
+                editor.putString(KEY_SEALED_OWNER_SPKI_B64, resolvedOwnerSpki);
+                if (!compiledDefaultsSha.isEmpty()) {
+                    editor.putString(KEY_SEALED_DEFAULTS_SHA256, compiledDefaultsSha);
+                }
+                editor.apply();
+            }
+        }
+
+        this.wsUrl = resolvedWs;
+        this.secretHex = safeTrim(resolvedSecret);
+        this.e2eeKeyHex = safeTrim(resolvedE2ee);
+        String defaultNick = isNonEmpty(SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME)
+                ? SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME.trim()
+                : SealedConfig.DEVICE_NICKNAME;
         this.deviceNickname = prefs.getString("device_nickname", defaultNick);
-        this.deviceSpkiSha256 = prefs.getString("device_spki_sha256", SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256);
+        this.deviceSpkiSha256 = safeTrim(resolvedDevSpki);
+        this.sealedOwnerSpkiB64 = safeTrim(resolvedOwnerSpki);
         this.allowMainDisplay = prefs.getBoolean("allow_main_display", false);
         this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
         this.themeMode = prefs.getString("theme_mode", "dark");
+    }
+
+    private static boolean isNonEmpty(String s) {
+        return s != null && !s.trim().isEmpty();
+    }
+
+    private static String safeTrim(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static String computeCompiledDefaultsSha256() {
+        String e2ee = safeTrim(SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX);
+        String devSpki = safeTrim(SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256).toLowerCase(Locale.ROOT);
+        String ws = safeTrim(SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
+        String sec = safeTrim(SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX);
+        if (e2ee.isEmpty() && devSpki.isEmpty() && ws.isEmpty() && sec.isEmpty()) {
+            return "";
+        }
+        try {
+            String material = "ChaosControl-SealedDefaults-v3.1.1|"
+                    + safeTrim(SealedConfig.OWNER_ECDSA_SPKI_B64) + "|"
+                    + e2ee + "|"
+                    + devSpki + "|"
+                    + ws + "|"
+                    + sec;
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(material.getBytes(StandardCharsets.UTF_8));
+            return SealedConfig.toLowerHex(digest);
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     static ChaosConfigStore get(Context ctx) {
@@ -51,9 +139,16 @@ final class ChaosConfigStore {
         return instance;
     }
 
+    static void resetInstanceForTest() {
+        synchronized (ChaosConfigStore.class) {
+            instance = null;
+        }
+    }
+
     String wsUrl() { return wsUrl == null ? "" : wsUrl; }
     String secretHex() { return secretHex == null ? "" : secretHex; }
     String e2eeKeyHex() { return e2eeKeyHex == null ? "" : e2eeKeyHex; }
+    String sealedOwnerSpkiB64() { return sealedOwnerSpkiB64 == null ? "" : sealedOwnerSpkiB64; }
 
     String deviceNickname() {
         if (deviceNickname == null || deviceNickname.trim().isEmpty()) {
