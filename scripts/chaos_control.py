@@ -86,6 +86,15 @@ def _load_desktop_daemon_mod() -> Any:
     return mod
 
 
+def _load_verify_bundle_mod() -> Any:
+    mod_path = REPO_ROOT / "scripts" / "ci" / "verify_desktop_bundle.py"
+    spec = importlib.util.spec_from_file_location("chaos_verify_desktop_bundle", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _write_0600(path: Path, data: bytes | str) -> None:
     raw = data.encode("utf-8") if isinstance(data, str) else data
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1299,6 +1308,19 @@ def cmd_self_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bundle_desktop(args: argparse.Namespace) -> int:
+    bundle_mod = _load_verify_bundle_mod()
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    if args.verify_only:
+        res = bundle_mod.verify_bundle_manifest(out_dir)
+    else:
+        build_res = bundle_mod.build_desktop_bundle(REPO_ROOT, out_dir)
+        verify_res = bundle_mod.verify_bundle_manifest(out_dir)
+        res = {**build_res, "verified_count": verify_res["verified_count"]}
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="chaos-control",
@@ -1421,6 +1443,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_learn.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
     sub.add_parser("self-test", help="Run standalone ChaosEnvelope v2 + v3 cryptographic self-test.")
+
+    p_bundle = sub.add_parser(
+        "bundle-desktop",
+        help="Build or verify deterministic SHA-256 desktop release bundle.",
+    )
+    p_bundle.add_argument(
+        "--output-dir",
+        default=str(REPO_ROOT / "dist" / "desktop-bundle"),
+        help="Bundle output directory (default: dist/desktop-bundle)",
+    )
+    p_bundle.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify SHA256SUMS.txt in --output-dir without rebuilding",
+    )
     return p
 
 
@@ -1438,6 +1475,7 @@ def main(argv: list[str] | None = None) -> int:
         "revoke": cmd_revoke,
         "learn-digest": cmd_learn_digest,
         "self-test": cmd_self_test,
+        "bundle-desktop": cmd_bundle_desktop,
     }
     fn = handlers.get(args.subcmd)
     return fn(args) if fn is not None else 1
