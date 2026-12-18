@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   verify:
-    name: CWE-798 Zero-PII Hygiene, Relay v1.1.2, Zero-Trust v2.0.0 & Multi-Device v3.0.1 Tests
+    name: CWE-798 Zero-PII Hygiene, Relay v1.3.0, Zero-Trust v2.0.0 & Multi-Device v3.1.0 + API 35 APK Tests
     runs-on: ubuntu-latest
     env:
       PYTHONPATH: .:relay-server
@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Temurin JDK 17 for pure-Java cross-language admission tests
+      - name: Set up Temurin JDK 17 for pure-Java & Android API 35 APK builds
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4
         with:
           distribution: "temurin"
@@ -38,10 +38,11 @@ jobs:
         run: |
           find . -name '*.py' -not -path './.git/*' -print0 | xargs -0 python3 -m py_compile
 
-      - name: Run Relay v1.1.2 unit and integration tests
+      - name: Run Relay v1.3.0 unit and integration tests
         run: |
           python3 -m unittest discover -s relay-server/tests -v
 
-      - name: Run ChaosControl v2.0.0 & v3.0.1 Multi-Device Zero-Popup & Launcher Sub-Badge tests
+      - name: Run ChaosControl v2.0.0, v3.0.1 & v3.1.0 Device Management, WindowInsets & API 35 APK tests
         run: |
           python3 -m unittest discover -s tests -v
+          python3 -m unittest tests/test_v3_1_device_management.py -v

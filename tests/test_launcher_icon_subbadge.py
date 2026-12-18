@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-test_launcher_icon_subbadge.py - ChaosControl v3.0.1 Unified Chaos `CONTROL` Sub-Badge Launcher Icon
+test_launcher_icon_subbadge.py - ChaosControl v3.1.0 Unified Chaos `CONTROL` Sub-Badge Launcher Icon
 & Manifest Versioning Verification Suite.
 """
 
@@ -22,7 +22,7 @@ def _extract_numbers(path_data: str) -> list[float]:
 
 
 class LauncherIconSubBadgeTests(unittest.TestCase):
-    def test_01_manifest_version_3_0_1_and_adaptive_launcher_wiring(self) -> None:
+    def test_01_manifest_version_3_1_0_and_adaptive_launcher_wiring(self) -> None:
         manifest_path = ANDROID_MAIN / "AndroidManifest.xml"
         self.assertTrue(manifest_path.is_file())
         root = ET.parse(manifest_path).getroot()
@@ -30,9 +30,9 @@ class LauncherIconSubBadgeTests(unittest.TestCase):
         self.assertEqual(root.attrib.get("package"), "org.automatest.chaoscontrol")
         version_code = int(root.attrib.get(f"{ANDROID_NS}versionCode", "0"))
         version_name = root.attrib.get(f"{ANDROID_NS}versionName", "")
-        self.assertEqual(version_code, 31)
+        self.assertEqual(version_code, 32)
         self.assertGreater(version_code, 20)
-        self.assertEqual(version_name, "3.0.1")
+        self.assertEqual(version_name, "3.1.0")
 
         app_el = root.find("application")
         self.assertIsNotNone(app_el)

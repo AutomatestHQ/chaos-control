@@ -29,7 +29,11 @@ final class ChaosConfigStore {
         this.wsUrl = prefs.getString("ws_url", SealedPairingDefaults.DEFAULT_WS_URL);
         this.secretHex = prefs.getString("secret_hex", SealedPairingDefaults.DEFAULT_SECRET_HEX);
         this.e2eeKeyHex = prefs.getString("e2ee_key_hex", SealedPairingDefaults.DEFAULT_E2EE_KEY_HEX);
-        this.deviceNickname = prefs.getString("device_nickname", SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME);
+        String defaultNick = (SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME == null
+                || SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME.isEmpty())
+                ? SealedConfig.DEVICE_NICKNAME
+                : SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME;
+        this.deviceNickname = prefs.getString("device_nickname", defaultNick);
         this.deviceSpkiSha256 = prefs.getString("device_spki_sha256", SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256);
         this.allowMainDisplay = prefs.getBoolean("allow_main_display", false);
         this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
@@ -47,10 +51,17 @@ final class ChaosConfigStore {
         return instance;
     }
 
-    String wsUrl() { return wsUrl; }
-    String secretHex() { return secretHex; }
-    String e2eeKeyHex() { return e2eeKeyHex; }
-    String deviceNickname() { return deviceNickname == null || deviceNickname.isEmpty() ? "phone" : deviceNickname; }
+    String wsUrl() { return wsUrl == null ? "" : wsUrl; }
+    String secretHex() { return secretHex == null ? "" : secretHex; }
+    String e2eeKeyHex() { return e2eeKeyHex == null ? "" : e2eeKeyHex; }
+
+    String deviceNickname() {
+        if (deviceNickname == null || deviceNickname.trim().isEmpty()) {
+            return SealedConfig.DEVICE_NICKNAME;
+        }
+        return deviceNickname.trim().toLowerCase(Locale.ROOT);
+    }
+
     String deviceSpkiSha256() { return deviceSpkiSha256 == null ? "" : deviceSpkiSha256; }
     boolean allowMainDisplay() { return allowMainDisplay; }
     boolean notificationsEnabled() { return notificationsEnabled; }
@@ -91,13 +102,25 @@ final class ChaosConfigStore {
                 .apply());
     }
 
+    void setDeviceNickname(String nickname) {
+        final String cleanNick = nickname == null ? "" : nickname.trim().toLowerCase(Locale.ROOT);
+        if (cleanNick.isEmpty()) return;
+        this.deviceNickname = cleanNick;
+        IO_EXEC.execute(() -> prefs.edit()
+                .putString("device_nickname", cleanNick)
+                .apply());
+    }
+
     void updateV3DeviceIdentity(String nickname, String spkiSha256) {
         final String cleanNick = nickname == null ? "" : nickname.trim().toLowerCase(Locale.ROOT);
         final String cleanSpki = spkiSha256 == null ? "" : spkiSha256.trim().toLowerCase(Locale.ROOT);
-        this.deviceNickname = cleanNick;
+        if (!cleanNick.isEmpty()) {
+            this.deviceNickname = cleanNick;
+        }
         this.deviceSpkiSha256 = cleanSpki;
+        final String persistedNick = this.deviceNickname;
         IO_EXEC.execute(() -> prefs.edit()
-                .putString("device_nickname", cleanNick)
+                .putString("device_nickname", persistedNick)
                 .putString("device_spki_sha256", cleanSpki)
                 .apply());
     }

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-chaos_desktop_daemon.py - Standalone Cross-Platform Desktop Queue Worker (`ChaosControl v3.0.1`).
+chaos_desktop_daemon.py - Standalone Cross-Platform Desktop Queue Worker (`ChaosControl v3.1.0`).
 
-Operates 100% independently of any paired Android phone:
-  - Polls `queue/<nickname>/` for unclaimed `task-*.json` `ChaosEnvelope v3` files.
-  - Atomically claims each file (`DONE_task-*.json`) before execution.
-  - Verifies owner ECDSA P-256 signature, `(nickname, 'desktop', device_spki_sha256)` target isolation,
-    and `BatchApprovalLease` (`steps_sha256`), executing the full batch with zero HITL popups.
-  - Scrubs sensitive telemetry (`scrub_sensitive_telemetry`), records verified playbooks in
-    `LearningEngine`, writes `results/<nickname>/result-<task_id>.json` (`0600`), and reaps idle
-    browser sessions after `90s`.
+Operates 100% independently of any paired Android phone, with optional live Relay v1.3.0 presence:
+  - Sends periodic `POST /devices/heartbeat` (every 15s) when `--relay-url` + `CHAOS_RELAY_SECRET`
+    (or pairing vault JSON) are configured.
+  - Automatically adopts server-side nickname renames (`update_local_nickname`) initiated from the
+    ChaosControl mobile app (`POST /devices/rename`).
+  - Immediately pauses execution & closes active sessions when `disconnected_by_user == True`
+    until reconnected (`--reconnect` or `./chaos-control reconnect-desktop`).
+  - Polls `queue/<nickname>/` for unclaimed `task-*.json` `ChaosEnvelope v3` files, atomically
+    claiming (`DONE_task-*.json`), verifying ECDSA P-256 + `BatchApprovalLease`, scrubbing PII,
+    recording playbooks in `LearningEngine`, and reaping idle browser sessions after `90s`.
 """
 
 from __future__ import annotations
@@ -20,6 +22,8 @@ import json
 import os
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,6 +35,11 @@ if str(REPO_ROOT) not in sys.path:
 from core.device_registry import DeviceRegistry, validate_nickname  # noqa: E402
 from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
+
+GOOGLE_AGENT_UA = (
+    "Mozilla/5.0 (compatible; Google-Agent; "
+    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+)
 
 
 def _load_bridge_module() -> Any:
@@ -57,6 +66,61 @@ def _write_0600(path: Path, text: str) -> None:
     os.chmod(path, 0o600)
 
 
+def resolve_desktop_relay_credentials(
+    secrets_dir: Path,
+    *,
+    explicit_relay_url: str = "",
+    explicit_relay_secret: str = "",
+    relay_secret_env: str = "CHAOS_RELAY_SECRET",
+) -> tuple[str, str]:
+    relay_url = (explicit_relay_url or os.environ.get("CHAOS_RELAY_URL", "")).strip()
+    relay_secret = (
+        explicit_relay_secret
+        or os.environ.get(relay_secret_env, "").strip()
+        or os.environ.get("CHAOS_RELAY_SECRET", "").strip()
+        or os.environ.get("CHAOS_CONTROL_SECRET", "").strip()
+    )
+
+    desk_cfg = secrets_dir / "desktop_relay_config.json"
+    if desk_cfg.is_file():
+        try:
+            doc = json.loads(desk_cfg.read_text(encoding="utf-8"))
+            if not relay_url:
+                relay_url = str(doc.get("relay_http_url") or "").strip()
+        except Exception:
+            pass
+
+    vault_cfg = secrets_dir / "mobile_pairing_vault_v2.json"
+    if vault_cfg.is_file():
+        try:
+            doc = json.loads(vault_cfg.read_text(encoding="utf-8"))
+            if not relay_url and explicit_relay_url != "__DISABLE__":
+                # Only auto-load vault URL if relay_secret or desktop_relay_config is present
+                if desk_cfg.is_file() or os.environ.get("CHAOS_RELAY_URL"):
+                    relay_url = str(doc.get("relay_http_url") or "").strip()
+            if not relay_secret:
+                relay_secret = str(doc.get("relay_secret_hex") or "").strip()
+        except Exception:
+            pass
+
+    sec_file = secrets_dir / "relay_hmac_secret.hex"
+    if not relay_secret and sec_file.is_file():
+        try:
+            relay_secret = sec_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
+
+    if relay_url.startswith("wss://"):
+        relay_url = "https://" + relay_url[len("wss://") :]
+    elif relay_url.startswith("ws://"):
+        relay_url = "http://" + relay_url[len("ws://") :]
+    relay_url = relay_url.rstrip("/")
+    if relay_url.endswith("/ws"):
+        relay_url = relay_url[:-3].rstrip("/")
+
+    return relay_url, relay_secret
+
+
 class StandaloneDesktopDaemon:
     """Standalone desktop task-bus worker (`queue/<nickname>/` -> `results/<nickname>/`)."""
 
@@ -69,17 +133,22 @@ class StandaloneDesktopDaemon:
         workspace_roots: list[str | Path],
         platform_name: str | None = None,
         idle_timeout_s: float = 90.0,
+        relay_url: str = "",
+        relay_secret: str = "",
+        heartbeat_interval_s: float = 15.0,
+        reconnect_on_start: bool = False,
     ) -> None:
         self.nickname = validate_nickname(nickname)
         self.secrets_dir = Path(secrets_dir).expanduser().resolve()
         self.vault = cc.generate_owner_vault(self.secrets_dir)
         self.registry = DeviceRegistry(self.vault)
-        dev = self.registry.get_active_device(self.nickname)
+        dev = self.registry.get_active_device(self.nickname) or self.registry.get_active_device("desktop")
         if dev is None or dev.get("slot") != "desktop":
             raise cc.ChaosSecurityError(
                 "DEVICE_NOT_ENROLLED",
                 f"Active desktop device '{self.nickname}' is not enrolled in registry.json",
             )
+        self.nickname = str(dev["nickname"])
         self.device_entry = dev
         self.bus_root = Path(bus_root).expanduser().resolve()
         self.queue_dir = self.bus_root / "queue" / self.nickname
@@ -97,14 +166,122 @@ class StandaloneDesktopDaemon:
             platform_name=platform_name or str(dev.get("platform", "")),
         )
 
+        resolved_url, resolved_sec = resolve_desktop_relay_credentials(
+            self.secrets_dir,
+            explicit_relay_url=relay_url,
+            explicit_relay_secret=relay_secret,
+        )
+        self.relay_url = resolved_url
+        self.relay_secret = resolved_sec
+        self.heartbeat_interval_s = max(1.0, float(heartbeat_interval_s))
+        self.disconnected_by_user: bool = False
+        self._pending_reconnect: bool = bool(reconnect_on_start)
+        self._last_heartbeat_mono: float = 0.0
+
+    def update_local_nickname(self, new_nickname: str) -> str:
+        clean_new = validate_nickname(new_nickname)
+        if clean_new == self.nickname:
+            return clean_new
+
+        old_queue_dir = self.queue_dir
+        updated_entry = self.registry.rename_device("desktop", clean_new)
+        self.nickname = clean_new
+        self.device_entry = updated_entry
+        self.executor.nickname = clean_new
+
+        new_queue_dir = self.bus_root / "queue" / clean_new
+        new_results_dir = self.bus_root / "results" / clean_new
+        new_queue_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        new_results_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        if old_queue_dir.is_dir() and old_queue_dir != new_queue_dir:
+            for pending in sorted(old_queue_dir.glob("task-*.json")):
+                if pending.is_file() and not pending.name.startswith("DONE_"):
+                    dest = new_queue_dir / pending.name
+                    if not dest.exists():
+                        pending.rename(dest)
+
+        self.queue_dir = new_queue_dir
+        self.results_dir = new_results_dir
+        return clean_new
+
+    def send_heartbeat_once(self, *, reconnect: bool = False) -> dict[str, Any]:
+        if not self.relay_url or len(self.relay_secret) < 16:
+            return {"ok": False, "skipped": True}
+
+        payload = {
+            "slot": "desktop",
+            "nickname": self.nickname,
+            "platform": str(self.device_entry.get("platform") or "linux"),
+            "device_id": str(self.device_entry.get("device_id") or ""),
+            "capabilities": list(self.device_entry.get("capabilities") or []),
+            "reconnect": bool(reconnect),
+        }
+        req = urllib.request.Request(
+            f"{self.relay_url}/devices/heartbeat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "User-Agent": GOOGLE_AGENT_UA,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {self.relay_secret}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            raw = he.read().decode("utf-8", errors="replace") if he.fp is not None else ""
+            return {"ok": False, "http_status": int(he.code), "error": raw[:300]}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+        if isinstance(data, dict):
+            server_nick = str(data.get("nickname") or "").strip()
+            if server_nick and server_nick != self.nickname:
+                try:
+                    self.update_local_nickname(server_nick)
+                except Exception:
+                    pass
+            self.disconnected_by_user = bool(data.get("disconnected_by_user", False))
+            if self.disconnected_by_user:
+                self.executor.reap_if_idle(idle_timeout_s=0.0)
+            else:
+                try:
+                    self.registry.touch_heartbeat("desktop")
+                except Exception:
+                    pass
+            return data
+        return {"ok": False, "error": "Malformed heartbeat response"}
+
+    def reconnect(self) -> dict[str, Any]:
+        self._pending_reconnect = False
+        self._last_heartbeat_mono = time.monotonic()
+        return self.send_heartbeat_once(reconnect=True)
+
     def process_queue_once(self, *, now_ms: int | None = None) -> list[dict[str, Any]]:
+        if self.relay_url and len(self.relay_secret) >= 16:
+            now_mono = time.monotonic()
+            if self._last_heartbeat_mono == 0.0 or (now_mono - self._last_heartbeat_mono) >= self.heartbeat_interval_s:
+                use_reconnect = self._pending_reconnect
+                self._pending_reconnect = False
+                self._last_heartbeat_mono = now_mono
+                self.send_heartbeat_once(reconnect=use_reconnect)
+
+        if self.disconnected_by_user:
+            self.executor.reap_if_idle(idle_timeout_s=0.0)
+            return []
+
         self.registry.reload()
-        active_dev = self.registry.get_active_device(self.nickname)
+        active_dev = self.registry.get_active_device("desktop")
         if active_dev is None or self.registry.is_spki_revoked(str(self.device_entry["spki_sha256"])):
             raise cc.ChaosSecurityError(
                 "DEVICE_SPKI_REVOKED",
                 f"Desktop device '{self.nickname}' has been revoked by owner",
             )
+        if active_dev.get("nickname") and active_dev["nickname"] != self.nickname:
+            self.update_local_nickname(str(active_dev["nickname"]))
 
         processed_results: list[dict[str, Any]] = []
         pending_files = sorted(
@@ -178,7 +355,7 @@ class StandaloneDesktopDaemon:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="ChaosControl v3.0.1 Standalone Desktop Daemon")
+    ap = argparse.ArgumentParser(description="ChaosControl v3.1.0 Standalone Desktop Daemon")
     ap.add_argument("--nickname", required=True, help="Enrolled desktop nickname")
     ap.add_argument(
         "--secrets-dir",
@@ -196,19 +373,55 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Allowed workspace root(s) for cli.exec_scoped",
     )
-    ap.add_argument("--once", action="store_true", help="Process pending tasks once and exit")
+    ap.add_argument(
+        "--relay-url",
+        default="",
+        help="Optional live ChaosControl Relay URL (e.g. https://chaos-control-relay.onrender.com) for 15s heartbeats",
+    )
+    ap.add_argument(
+        "--relay-secret-env",
+        default="CHAOS_RELAY_SECRET",
+        help="Environment variable holding Relay Bearer secret (falls back to pairing vault JSON)",
+    )
+    ap.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=15.0,
+        help="Heartbeat interval in seconds (default: 15.0)",
+    )
+    ap.add_argument(
+        "--reconnect",
+        action="store_true",
+        help="Clear remote user-disconnect flag on the relay upon startup",
+    )
+    ap.add_argument("--once", action="store_true", help="Send heartbeat / process pending tasks once and exit")
     args = ap.parse_args(argv)
 
     roots = args.workspace_root or [str(Path.cwd())]
+    explicit_sec = os.environ.get(args.relay_secret_env, "").strip()
     daemon = StandaloneDesktopDaemon(
         nickname=args.nickname,
         secrets_dir=args.secrets_dir,
         bus_root=args.bus_root,
         workspace_roots=roots,
+        relay_url=args.relay_url,
+        relay_secret=explicit_sec,
+        heartbeat_interval_s=args.heartbeat_interval,
+        reconnect_on_start=bool(args.reconnect),
     )
     if args.once:
         res = daemon.process_queue_once()
-        print(json.dumps({"ok": True, "processed": len(res)}, sort_keys=True))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "nickname": daemon.nickname,
+                    "disconnected_by_user": daemon.disconnected_by_user,
+                    "processed": len(res),
+                },
+                sort_keys=True,
+            )
+        )
         return 0
     daemon.serve_forever()
     return 0

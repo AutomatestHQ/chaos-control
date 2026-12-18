@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """
-chaos_control_relay.py - Pure-stdlib Python 3.11+ Cloud Relay for ChaosControl (v1.1.2 / Blind E2EE Profile v1.2.0).
+chaos_control_relay.py - Pure-stdlib Python 3.11+ Cloud Relay for ChaosControl (v1.3.0 / Blind E2EE Profile v1.2.0).
 
 Capabilities:
   - WSS/WS phone tunnel (/ws) with SHA-1 RFC 6455 upgrade + HMAC-SHA256 challenge-response
+  - Live Multi-Device Presence Registry (mobile + desktop slots), 45s desktop heartbeat TTL
+    (POST /devices/heartbeat), mobile device manager queries (GET /devices), live device
+    renaming (POST /devices/rename) with WS event notification, and remote disconnect /
+    reconnect (POST /devices/disconnect).
   - Unauthenticated Render health probe (GET/HEAD / and /healthz)
   - Bearer-authenticated single action RPC (POST /rpc), status check (GET /health),
     sequential multi-step runner (POST /batch), and bounded Gemini 2.5 Flash goal loop (POST /goal)
@@ -11,7 +15,7 @@ Capabilities:
     when a phone is connected and GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET / GDRIVE_REFRESH_TOKEN
     are configured, enforcing single-owner Drive metadata firewall (verify_drive_file_single_owner),
     single-claim DONE_ rename before execution, and uploading result-<task_id>.json.
-  - Zero-Knowledge Blind E2EE ChaosEnvelope v2 pass-through & optional edge ECDSA P-256
+  - Zero-Knowledge Blind E2EE ChaosEnvelope v2/v3 pass-through & optional edge ECDSA P-256
     signature/TTL pre-admission (OWNER_ECDSA_SPKI_B64) without holding decryption keys.
 """
 
@@ -24,15 +28,18 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import ssl
 import struct
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -47,11 +54,29 @@ try:
 except Exception:  # pragma: no cover - standalone single-file relay deployment fallback
     _chaos_crypto = None  # type: ignore[assignment]
 
-VERSION = "1.1.2"
+VERSION = "1.3.0"
 RELAY_VERSION = VERSION
 BLIND_E2EE_PROFILE = "1.2.0"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+
+DESKTOP_HEARTBEAT_TTL_MS = 45_000
+DEVICE_NICKNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
+VALID_DEVICE_SLOTS = ("mobile", "desktop")
+VALID_DESKTOP_PLATFORMS = ("linux", "windows", "macos")
+DEFAULT_MOBILE_CAPABILITIES = [
+    "android-ui",
+    "virtual-display",
+    "deeplink",
+    "shaft-mcp-mobile",
+]
+DEFAULT_DESKTOP_CAPABILITIES = [
+    "desktop-ui",
+    "browser",
+    "cli-scoped",
+    "shaft-cli",
+    "shaft-mcp",
+]
 
 GOOGLE_AGENT_UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
@@ -69,6 +94,7 @@ DEFAULT_GDRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
 DEFAULT_GDRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
 
 PHONE_DISCONNECTED_MSG = "Phone is not currently connected to ChaosControl Relay."
+DESKTOP_DISCONNECTED_MSG = "Desktop device is not currently online on ChaosControl Relay."
 
 PHONE_TOOL_NAMES = frozenset({
     "start_bg",
@@ -429,15 +455,30 @@ def verify_blind_envelope_at_edge(
     )
 
 
+def _default_devices_state_path() -> Path:
+    env_p = os.environ.get("CHAOS_DEVICES_STATE_FILE", "").strip()
+    if env_p:
+        return Path(env_p)
+    return Path(tempfile.gettempdir()) / "chaos_devices_state.json"
+
+
 class RelayState:
     bg_display_active: bool = False
     last_phone_activity: float = 0.0
     active_runs: int = 0
     idle_bg_timeout_s: float = 90.0
 
-    def __init__(self, secret_hex: str) -> None:
+    def __init__(
+        self,
+        secret_hex: str,
+        *,
+        devices_state_path: str | Path | None = None,
+        load_persisted_state: bool = False,
+        clock_ms: Callable[[], int] | None = None,
+    ) -> None:
         self.secret = secret_hex
         self.phone_writer: asyncio.StreamWriter | None = None
+        self.desktop_writer: asyncio.StreamWriter | None = None
         self.phone_meta: dict[str, Any] | None = None
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.write_lock = asyncio.Lock()
@@ -446,6 +487,176 @@ class RelayState:
         self.last_phone_activity: float = 0.0
         self.active_runs: int = 0
         self.idle_bg_timeout_s: float = float(os.environ.get("CHAOS_IDLE_BG_TIMEOUT_S", "90"))
+        self.desktop_heartbeat_ttl_ms: int = int(
+            os.environ.get("CHAOS_DESKTOP_HEARTBEAT_TTL_MS", str(DESKTOP_HEARTBEAT_TTL_MS))
+        )
+        self._clock_ms: Callable[[], int] = clock_ms or (lambda: int(round(time.time() * 1000)))
+        self.devices_state_path: Path = (
+            Path(devices_state_path) if devices_state_path is not None else _default_devices_state_path()
+        )
+
+        default_mobile_nick = os.environ.get("CHAOS_DEFAULT_MOBILE_NICKNAME", "s25").strip().lower()
+        if not DEVICE_NICKNAME_RE.fullmatch(default_mobile_nick):
+            default_mobile_nick = "s25"
+
+        self.devices: dict[str, dict[str, Any]] = {
+            "mobile": {
+                "slot": "mobile",
+                "nickname": default_mobile_nick,
+                "platform": "android",
+                "enrolled": True,
+                "last_seen_ms": 0,
+                "disconnected_by_user": False,
+                "device_id": "",
+                "capabilities": list(DEFAULT_MOBILE_CAPABILITIES),
+                "renamed_on_server": False,
+            },
+            "desktop": {
+                "slot": "desktop",
+                "nickname": "",
+                "platform": "",
+                "enrolled": False,
+                "last_seen_ms": 0,
+                "disconnected_by_user": False,
+                "device_id": "",
+                "capabilities": [],
+                "renamed_on_server": False,
+            },
+        }
+
+        should_load = (
+            load_persisted_state
+            or devices_state_path is not None
+            or bool(os.environ.get("CHAOS_DEVICES_STATE_FILE", "").strip())
+        )
+        if should_load:
+            self._load_devices_state()
+
+    def now_ms(self) -> int:
+        return int(self._clock_ms())
+
+    def set_clock_ms(self, fn: Callable[[], int]) -> None:
+        self._clock_ms = fn
+
+    def is_mobile_online(self) -> bool:
+        mob = self.devices["mobile"]
+        return bool(self.phone_writer is not None and not mob.get("disconnected_by_user", False))
+
+    def is_desktop_online(self, now_ms: int | None = None) -> bool:
+        desk = self.devices["desktop"]
+        if not desk.get("enrolled", False) or desk.get("disconnected_by_user", False):
+            return False
+        if self.desktop_writer is not None:
+            return True
+        ts = self.now_ms() if now_ms is None else int(now_ms)
+        last_seen = int(desk.get("last_seen_ms", 0) or 0)
+        return bool(last_seen > 0 and (ts - last_seen) <= self.desktop_heartbeat_ttl_ms)
+
+    def snapshot_devices(self, now_ms: int | None = None) -> list[dict[str, Any]]:
+        ts = self.now_ms() if now_ms is None else int(now_ms)
+        mob = self.devices["mobile"]
+        mob_online = self.is_mobile_online()
+        mob_disc = bool(mob.get("disconnected_by_user", False))
+        mob_entry: dict[str, Any] = {
+            "slot": "mobile",
+            "nickname": str(mob.get("nickname") or "s25"),
+            "platform": "android",
+            "paired": True,
+            "status": "online" if mob_online else ("disconnected" if mob_disc else "offline"),
+            "online": mob_online,
+            "last_seen_ms": int(mob.get("last_seen_ms", 0) or 0),
+            "disconnected_by_user": mob_disc,
+            "device_id": str(mob.get("device_id") or ""),
+            "capabilities": list(mob.get("capabilities") or DEFAULT_MOBILE_CAPABILITIES),
+        }
+
+        desk = self.devices["desktop"]
+        desk_enrolled = bool(desk.get("enrolled", False))
+        if not desk_enrolled:
+            desk_entry: dict[str, Any] = {
+                "slot": "desktop",
+                "nickname": str(desk.get("nickname") or ""),
+                "platform": str(desk.get("platform") or ""),
+                "paired": False,
+                "status": "unpaired",
+                "online": False,
+                "last_seen_ms": 0,
+                "disconnected_by_user": bool(desk.get("disconnected_by_user", False)),
+                "device_id": "",
+                "capabilities": [],
+            }
+        else:
+            desk_online = self.is_desktop_online(now_ms=ts)
+            desk_disc = bool(desk.get("disconnected_by_user", False))
+            desk_entry = {
+                "slot": "desktop",
+                "nickname": str(desk.get("nickname") or "rog"),
+                "platform": str(desk.get("platform") or "linux"),
+                "paired": True,
+                "status": "online" if desk_online else ("disconnected" if desk_disc else "offline"),
+                "online": desk_online,
+                "last_seen_ms": int(desk.get("last_seen_ms", 0) or 0),
+                "disconnected_by_user": desk_disc,
+                "device_id": str(desk.get("device_id") or ""),
+                "capabilities": list(desk.get("capabilities") or DEFAULT_DESKTOP_CAPABILITIES),
+            }
+
+        return [mob_entry, desk_entry]
+
+    def save_devices_state(self) -> None:
+        try:
+            self.devices_state_path.parent.mkdir(parents=True, exist_ok=True)
+            doc = {
+                "schema": "chaos-relay-devices-state/v1.3",
+                "updated_at_ms": self.now_ms(),
+                "devices": self.devices,
+            }
+            raw = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            tmp_p = self.devices_state_path.with_suffix(".tmp")
+            fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, raw)
+            finally:
+                os.close(fd)
+            os.replace(tmp_p, self.devices_state_path)
+        except Exception as exc:
+            print(f"[devices_state] save warning: {exc}", file=sys.stderr, flush=True)
+
+    def _load_devices_state(self) -> None:
+        try:
+            if not self.devices_state_path.is_file():
+                return
+            doc = json.loads(self.devices_state_path.read_text(encoding="utf-8"))
+            saved_devs = doc.get("devices") if isinstance(doc, dict) else None
+            if not isinstance(saved_devs, dict):
+                return
+            for slot in VALID_DEVICE_SLOTS:
+                src = saved_devs.get(slot)
+                if not isinstance(src, dict):
+                    continue
+                dst = self.devices[slot]
+                nick = str(src.get("nickname") or "").strip()
+                if nick and DEVICE_NICKNAME_RE.fullmatch(nick):
+                    dst["nickname"] = nick
+                plat = str(src.get("platform") or "").strip().lower()
+                if slot == "mobile":
+                    dst["platform"] = "android"
+                elif plat in VALID_DESKTOP_PLATFORMS:
+                    dst["platform"] = plat
+                if "enrolled" in src:
+                    dst["enrolled"] = bool(src["enrolled"])
+                if "last_seen_ms" in src:
+                    dst["last_seen_ms"] = int(src.get("last_seen_ms") or 0)
+                if "disconnected_by_user" in src:
+                    dst["disconnected_by_user"] = bool(src["disconnected_by_user"])
+                if "device_id" in src:
+                    dst["device_id"] = str(src.get("device_id") or "")[:128]
+                if isinstance(src.get("capabilities"), list):
+                    dst["capabilities"] = [str(c) for c in src["capabilities"] if str(c).strip()][:32]
+                if "renamed_on_server" in src:
+                    dst["renamed_on_server"] = bool(src["renamed_on_server"])
+        except Exception as exc:
+            print(f"[devices_state] load warning: {exc}", file=sys.stderr, flush=True)
 
 
 async def _ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: bytes) -> None:
@@ -488,7 +699,7 @@ async def send_phone_action(
     payload: dict[str, Any],
     timeout_s: float = 20.0,
 ) -> dict[str, Any]:
-    """Send a single JSON action command (or blind ChaosEnvelope v2) to the connected Android phone."""
+    """Send a single JSON action command (or blind ChaosEnvelope v2/v3) to the connected Android phone."""
     if state.phone_writer is None:
         return {"ok": False, "error": PHONE_DISCONNECTED_MSG}
 
@@ -511,6 +722,7 @@ async def send_phone_action(
             state.last_phone_activity = time.monotonic()
         res = await asyncio.wait_for(fut, timeout=eff_timeout)
         state.last_phone_activity = time.monotonic()
+        state.devices["mobile"]["last_seen_ms"] = state.now_ms()
         if isinstance(res, dict) and res.get("ok") is True:
             cmd_name = payload.get("cmd")
             if cmd_name == "start_bg":
@@ -970,15 +1182,29 @@ class DriveOAuthClient:
         task_id: str,
         result_payload: dict[str, Any],
     ) -> dict[str, Any]:
+        return self._upload_named_json(
+            access_token,
+            results_folder_id,
+            f"result-{task_id}.json",
+            result_payload,
+        )
+
+    def _upload_named_json(
+        self,
+        access_token: str,
+        folder_id: str,
+        file_name: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
         _, _, upload_url = self._resolve_urls()
         boundary = f"chaos_relay_{uuid.uuid4().hex}"
         metadata = {
-            "name": f"result-{task_id}.json",
-            "parents": [results_folder_id],
+            "name": file_name,
+            "parents": [folder_id],
             "mimeType": "application/json",
         }
         meta_bytes = json.dumps(metadata).encode("utf-8")
-        media_bytes = json.dumps(result_payload, indent=2, ensure_ascii=False).encode("utf-8")
+        media_bytes = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
         multipart_body = (
             f"--{boundary}\r\n"
             "Content-Type: application/json; charset=UTF-8\r\n\r\n"
@@ -999,6 +1225,43 @@ class DriveOAuthClient:
             timeout_s=30.0,
         )
         return json.loads(raw.decode("utf-8"))
+
+    def upsert_devices_registry(
+        self,
+        access_token: str,
+        folder_id: str,
+        registry_payload: dict[str, Any],
+    ) -> None:
+        if not folder_id or folder_id.startswith("REPLACE_WITH_"):
+            return
+        _, files_url, upload_url = self._resolve_urls()
+        qs = urllib.parse.urlencode({
+            "q": f"'{folder_id}' in parents and name = 'devices_registry.json' and trashed = false",
+            "fields": "files(id,name)",
+            "pageSize": "1",
+        })
+        _, raw = _http_request_bytes(
+            "GET",
+            f"{files_url}?{qs}",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+            timeout_s=20.0,
+        )
+        found = (json.loads(raw.decode("utf-8")).get("files") or [])
+        if found and isinstance(found[0], dict) and found[0].get("id"):
+            fid = urllib.parse.quote(str(found[0]["id"]), safe="")
+            _http_request_bytes(
+                "PATCH",
+                f"{upload_url}/{fid}?uploadType=media",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Accept": "application/json",
+                },
+                body=json.dumps(registry_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+                timeout_s=25.0,
+            )
+        else:
+            self._upload_named_json(access_token, folder_id, "devices_registry.json", registry_payload)
 
 
 def _derive_task_id(file_name: str, task_doc: dict[str, Any]) -> str:
@@ -1022,7 +1285,7 @@ async def _execute_drive_task_payload(
 ) -> dict[str, Any]:
     state.active_runs += 1
     try:
-        # Blind E2EE ChaosEnvelope v2 pass-through (+ optional edge ECDSA signature check)
+        # Blind E2EE ChaosEnvelope v2/v3 pass-through (+ optional edge ECDSA signature check)
         env_v2 = extract_chaos_envelope_v2(task_doc)
         if env_v2 is not None:
             verify_blind_envelope_at_edge(env_v2)
@@ -1136,6 +1399,28 @@ def _drive_credentials() -> tuple[str, str, str] | None:
     return None
 
 
+async def _sync_devices_registry_to_drive(state: RelayState) -> None:
+    creds = _drive_credentials()
+    if creds is None:
+        return
+    folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
+    if not folder_id or folder_id.startswith("REPLACE_WITH_"):
+        return
+    try:
+        client = DriveOAuthClient()
+        token = await asyncio.to_thread(client.get_access_token, *creds)
+        now_ms = state.now_ms()
+        payload = {
+            "schema": "chaos-devices-registry/v1.3",
+            "relay_version": RELAY_VERSION,
+            "updated_at_ms": now_ms,
+            "devices": state.snapshot_devices(now_ms=now_ms),
+        }
+        await asyncio.to_thread(client.upsert_devices_registry, token, folder_id, payload)
+    except Exception as exc:
+        print(f"[devices_drive_sync] warning: {exc}", file=sys.stderr, flush=True)
+
+
 async def process_drive_queue_once(
     state: RelayState,
     drive_client: DriveOAuthClient | None = None,
@@ -1243,12 +1528,67 @@ async def idle_display_watchdog_loop(state: RelayState, poll_interval_s: float =
             print(f"[watchdog] warning: {exc}", file=sys.stderr, flush=True)
 
 
+def _apply_ws_device_metadata(
+    state: RelayState,
+    *,
+    slot: str,
+    candidate_nick: str,
+    platform: str,
+    device_id: str,
+    capabilities: list[str] | None,
+    nickname_override: bool,
+) -> str:
+    rec = state.devices[slot]
+    now_ms = state.now_ms()
+    rec["enrolled"] = True
+    rec["disconnected_by_user"] = False
+    rec["last_seen_ms"] = now_ms
+    if slot == "mobile":
+        rec["platform"] = "android"
+    elif platform in VALID_DESKTOP_PLATFORMS:
+        rec["platform"] = platform
+    elif not rec["platform"]:
+        rec["platform"] = "linux"
+
+    if device_id:
+        rec["device_id"] = device_id[:128]
+    if capabilities is not None:
+        rec["capabilities"] = [str(c) for c in capabilities if str(c).strip()][:32]
+    elif not rec["capabilities"]:
+        rec["capabilities"] = list(
+            DEFAULT_MOBILE_CAPABILITIES if slot == "mobile" else DEFAULT_DESKTOP_CAPABILITIES
+        )
+
+    other_slot = "desktop" if slot == "mobile" else "mobile"
+    other_rec = state.devices[other_slot]
+    other_nick = str(other_rec.get("nickname") or "") if other_rec.get("enrolled") else ""
+
+    clean_cand = candidate_nick.strip()
+    if clean_cand and DEVICE_NICKNAME_RE.fullmatch(clean_cand):
+        if (not rec.get("renamed_on_server", False)) or nickname_override:
+            if clean_cand != other_nick:
+                rec["nickname"] = clean_cand
+                if nickname_override:
+                    rec["renamed_on_server"] = False
+
+    if not rec["nickname"]:
+        rec["nickname"] = "s25" if slot == "mobile" else "rog"
+    return str(rec["nickname"])
+
+
 async def _handle_ws(
     state: RelayState,
     headers: dict[str, str],
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
+    raw_target: str = "/ws",
 ) -> None:
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_target).query)
+    q_slot = (qs.get("slot", [""])[0] or "").strip().lower()
+    q_nick = (qs.get("nickname", [""])[0] or "").strip()
+    q_plat = (qs.get("platform", [""])[0] or "").strip().lower()
+    q_override = (qs.get("nickname_override", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+
     sec_key = headers.get("sec-websocket-key", "")
     accept = base64.b64encode(hashlib.sha1((sec_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
     resp = (
@@ -1263,12 +1603,19 @@ async def _handle_ws(
     nonce = secrets.token_hex(24)
     await _ws_send_frame(writer, 0x1, json.dumps({"type": "challenge", "nonce": nonce}).encode("utf-8"))
     authed = False
+    ws_slot = "desktop" if q_slot == "desktop" else "mobile"
     frag_buf = bytearray()
     frag_opcode = 0
 
     try:
         while True:
             fin, opcode, payload = await _ws_read_frame(reader)
+            if authed:
+                if ws_slot == "mobile" and state.phone_writer is writer:
+                    state.devices["mobile"]["last_seen_ms"] = state.now_ms()
+                elif ws_slot == "desktop" and state.desktop_writer is writer:
+                    state.devices["desktop"]["last_seen_ms"] = state.now_ms()
+
             # RFC 6455 Section 5.4: control frames (opcode >= 0x8) may arrive
             # interleaved between fragmented data frames without disturbing frag_buf.
             if opcode >= 0x8:
@@ -1341,22 +1688,80 @@ async def _handle_ws(
                         )
                     break
                 authed = True
+                msg_slot = str(msg.get("slot") or q_slot or "mobile").strip().lower()
+                ws_slot = "desktop" if msg_slot == "desktop" else "mobile"
+                cand_nick = str(msg.get("nickname") or q_nick or "").strip()
+                plat = str(msg.get("platform") or q_plat or ("android" if ws_slot == "mobile" else "linux")).strip().lower()
+                dev_id = str(msg.get("device_id") or msg.get("device") or "").strip()
+                caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
+                override = bool(msg.get("nickname_override", False)) or q_override
+
                 async with state.write_lock:
-                    if state.phone_writer and state.phone_writer is not writer:
-                        try:
-                            state.phone_writer.close()
-                        except Exception:
-                            pass
-                    state.phone_writer = writer
-                    state.phone_meta = {
-                        "device": msg.get("device", "Android"),
-                        "sdk": msg.get("sdk", 0),
-                    }
+                    if ws_slot == "mobile":
+                        if state.phone_writer and state.phone_writer is not writer:
+                            try:
+                                state.phone_writer.close()
+                            except Exception:
+                                pass
+                        state.phone_writer = writer
+                        eff_nick = _apply_ws_device_metadata(
+                            state,
+                            slot="mobile",
+                            candidate_nick=cand_nick,
+                            platform="android",
+                            device_id=dev_id,
+                            capabilities=caps,
+                            nickname_override=override,
+                        )
+                        state.phone_meta = {
+                            "device": msg.get("device", "Android"),
+                            "sdk": msg.get("sdk", 0),
+                            "nickname": eff_nick,
+                            "slot": "mobile",
+                        }
+                    else:
+                        if state.desktop_writer and state.desktop_writer is not writer:
+                            try:
+                                state.desktop_writer.close()
+                            except Exception:
+                                pass
+                        state.desktop_writer = writer
+                        eff_nick = _apply_ws_device_metadata(
+                            state,
+                            slot="desktop",
+                            candidate_nick=cand_nick,
+                            platform=plat,
+                            device_id=dev_id,
+                            capabilities=caps,
+                            nickname_override=override,
+                        )
+                    state.save_devices_state()
                     await _ws_send_frame(
                         writer,
                         0x1,
-                        json.dumps({"type": "authed", "protocol": 1}).encode("utf-8"),
+                        json.dumps({"type": "authed", "protocol": 1, "nickname": eff_nick}).encode("utf-8"),
                     )
+            elif mtype == "device_hello" and authed:
+                hello_slot = str(msg.get("slot") or ws_slot or "mobile").strip().lower()
+                if hello_slot not in VALID_DEVICE_SLOTS:
+                    hello_slot = ws_slot
+                cand_nick = str(msg.get("nickname") or "").strip()
+                plat = str(msg.get("platform") or ("android" if hello_slot == "mobile" else "linux")).strip().lower()
+                dev_id = str(msg.get("device_id") or msg.get("device") or "").strip()
+                caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
+                override = bool(msg.get("nickname_override", False))
+                eff_nick = _apply_ws_device_metadata(
+                    state,
+                    slot=hello_slot,
+                    candidate_nick=cand_nick,
+                    platform=plat,
+                    device_id=dev_id,
+                    capabilities=caps,
+                    nickname_override=override,
+                )
+                if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
+                    state.phone_meta["nickname"] = eff_nick
+                state.save_devices_state()
             elif mtype == "rpc_result" and authed and state.phone_writer is writer:
                 fut = state.pending.pop(str(msg.get("id", "")), None)
                 if fut and not fut.done():
@@ -1372,6 +1777,8 @@ async def _handle_ws(
                 if not fut.done():
                     fut.set_result({"ok": False, "error": "Phone disconnected mid-RPC"})
             state.pending.clear()
+        if state.desktop_writer is writer:
+            state.desktop_writer = None
         writer.close()
 
 
@@ -1409,6 +1816,304 @@ async def _read_http_json_body(
     return parsed
 
 
+async def _handle_devices_heartbeat(
+    state: RelayState,
+    body: dict[str, Any],
+    writer: asyncio.StreamWriter,
+) -> None:
+    slot = str(body.get("slot") or "desktop").strip().lower()
+    if slot not in VALID_DEVICE_SLOTS:
+        await _send_http_json(
+            writer,
+            400,
+            "Bad Request",
+            {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
+        )
+        return
+
+    rec = state.devices[slot]
+    reconnect = bool(body.get("reconnect", False))
+    now_ms = state.now_ms()
+
+    if rec.get("disconnected_by_user", False) and not reconnect:
+        curr_nick = str(rec.get("nickname") or body.get("nickname") or ("s25" if slot == "mobile" else "rog")).strip()
+        await _send_http_json(
+            writer,
+            200,
+            "OK",
+            {
+                "ok": True,
+                "slot": slot,
+                "online": False,
+                "disconnected_by_user": True,
+                "nickname": curr_nick,
+                "server_time_ms": now_ms,
+            },
+        )
+        return
+
+    if slot == "desktop":
+        plat = str(body.get("platform") or rec.get("platform") or "linux").strip().lower()
+        if plat not in VALID_DESKTOP_PLATFORMS:
+            await _send_http_json(
+                writer,
+                400,
+                "Bad Request",
+                {"ok": False, "error": f"Invalid desktop platform {plat!r}; expected linux, windows, or macos."},
+            )
+            return
+    else:
+        plat = "android"
+
+    incoming_nick = str(body.get("nickname") or "").strip()
+    override = bool(body.get("nickname_override", False))
+    other_slot = "desktop" if slot == "mobile" else "mobile"
+    other_rec = state.devices[other_slot]
+    other_nick = str(other_rec.get("nickname") or "") if other_rec.get("enrolled") else ""
+
+    if rec.get("enrolled") and rec.get("renamed_on_server") and rec.get("nickname") and not override:
+        auth_nick = str(rec["nickname"])
+    else:
+        cand = incoming_nick or str(rec.get("nickname") or ("s25" if slot == "mobile" else "rog"))
+        if not DEVICE_NICKNAME_RE.fullmatch(cand):
+            await _send_http_json(
+                writer,
+                400,
+                "Bad Request",
+                {"ok": False, "error": "Nickname must match ^[a-z0-9][a-z0-9_-]{1,23}$"},
+            )
+            return
+        if other_nick and cand == other_nick:
+            await _send_http_json(
+                writer,
+                409,
+                "Conflict",
+                {"ok": False, "error": f"Nickname '{cand}' is already used by {other_slot} device."},
+            )
+            return
+        auth_nick = cand
+        if override:
+            rec["renamed_on_server"] = False
+
+    rec["enrolled"] = True
+    rec["nickname"] = auth_nick
+    rec["platform"] = plat
+    rec["last_seen_ms"] = now_ms
+    rec["disconnected_by_user"] = False
+    if body.get("device_id") is not None:
+        rec["device_id"] = str(body.get("device_id") or "")[:128]
+    if isinstance(body.get("capabilities"), list):
+        rec["capabilities"] = [str(c) for c in body["capabilities"] if str(c).strip()][:32]
+    elif not rec["capabilities"]:
+        rec["capabilities"] = list(
+            DEFAULT_MOBILE_CAPABILITIES if slot == "mobile" else DEFAULT_DESKTOP_CAPABILITIES
+        )
+
+    state.save_devices_state()
+    online = state.is_mobile_online() if slot == "mobile" else state.is_desktop_online(now_ms=now_ms)
+    await _send_http_json(
+        writer,
+        200,
+        "OK",
+        {
+            "ok": True,
+            "slot": slot,
+            "online": online,
+            "disconnected_by_user": False,
+            "nickname": auth_nick,
+            "server_time_ms": now_ms,
+        },
+    )
+
+
+async def _handle_devices_rename(
+    state: RelayState,
+    body: dict[str, Any],
+    writer: asyncio.StreamWriter,
+) -> None:
+    slot = str(body.get("slot") or "").strip().lower()
+    if slot not in VALID_DEVICE_SLOTS:
+        await _send_http_json(
+            writer,
+            400,
+            "Bad Request",
+            {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
+        )
+        return
+
+    raw_nick = body.get("new_nickname") if "new_nickname" in body else body.get("nickname")
+    new_nick = str(raw_nick if raw_nick is not None else "").strip()
+    if not DEVICE_NICKNAME_RE.fullmatch(new_nick):
+        await _send_http_json(
+            writer,
+            400,
+            "Bad Request",
+            {"ok": False, "error": "Invalid new_nickname: must match ^[a-z0-9][a-z0-9_-]{1,23}$"},
+        )
+        return
+
+    other_slot = "desktop" if slot == "mobile" else "mobile"
+    other_rec = state.devices[other_slot]
+    if other_rec.get("nickname") and other_rec["nickname"] == new_nick:
+        await _send_http_json(
+            writer,
+            409,
+            "Conflict",
+            {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to {other_slot} device."},
+        )
+        return
+
+    rec = state.devices[slot]
+    rec["nickname"] = new_nick
+    rec["renamed_on_server"] = True
+    if slot == "mobile" and isinstance(state.phone_meta, dict):
+        state.phone_meta["nickname"] = new_nick
+
+    state.save_devices_state()
+    if _drive_credentials() is not None:
+        asyncio.create_task(_sync_devices_registry_to_drive(state))
+
+    evt_bytes = json.dumps({
+        "event": "device_renamed",
+        "slot": slot,
+        "nickname": new_nick,
+    }).encode("utf-8")
+    async with state.write_lock:
+        if state.phone_writer is not None:
+            try:
+                await _ws_send_frame(state.phone_writer, 0x1, evt_bytes)
+            except Exception:
+                pass
+        if state.desktop_writer is not None and state.desktop_writer is not state.phone_writer:
+            try:
+                await _ws_send_frame(state.desktop_writer, 0x1, evt_bytes)
+            except Exception:
+                pass
+
+    now_ms = state.now_ms()
+    await _send_http_json(
+        writer,
+        200,
+        "OK",
+        {
+            "ok": True,
+            "slot": slot,
+            "nickname": new_nick,
+            "relay_version": RELAY_VERSION,
+            "server_time_ms": now_ms,
+            "devices": state.snapshot_devices(now_ms=now_ms),
+        },
+    )
+
+
+async def _handle_devices_disconnect(
+    state: RelayState,
+    body: dict[str, Any],
+    writer: asyncio.StreamWriter,
+) -> None:
+    slot = str(body.get("slot") or "").strip().lower()
+    if slot not in VALID_DEVICE_SLOTS:
+        await _send_http_json(
+            writer,
+            400,
+            "Bad Request",
+            {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
+        )
+        return
+
+    action = str(body.get("action") or "disconnect").strip().lower()
+    if action not in ("disconnect", "reconnect"):
+        await _send_http_json(
+            writer,
+            400,
+            "Bad Request",
+            {"ok": False, "error": f"Invalid action {action!r}; expected 'disconnect' or 'reconnect'."},
+        )
+        return
+
+    rec = state.devices[slot]
+    if action == "reconnect":
+        rec["disconnected_by_user"] = False
+        state.save_devices_state()
+        if _drive_credentials() is not None:
+            asyncio.create_task(_sync_devices_registry_to_drive(state))
+        now_ms = state.now_ms()
+        await _send_http_json(
+            writer,
+            200,
+            "OK",
+            {
+                "ok": True,
+                "slot": slot,
+                "action": "reconnect",
+                "disconnected_by_user": False,
+                "relay_version": RELAY_VERSION,
+                "server_time_ms": now_ms,
+                "devices": state.snapshot_devices(now_ms=now_ms),
+            },
+        )
+        return
+
+    # action == "disconnect"
+    rec["disconnected_by_user"] = True
+    evt_bytes = json.dumps({"event": "remote_disconnect", "slot": slot}).encode("utf-8")
+
+    if slot == "mobile":
+        w = state.phone_writer
+        state.phone_writer = None
+        state.phone_meta = None
+        state.bg_display_active = False
+        for fut in list(state.pending.values()):
+            if not fut.done():
+                fut.set_result({"ok": False, "error": "Mobile device disconnected by user"})
+        state.pending.clear()
+        if w is not None:
+            async with state.write_lock:
+                try:
+                    await _ws_send_frame(w, 0x1, evt_bytes)
+                    await _ws_send_frame(w, 0x8, b"")
+                except Exception:
+                    pass
+                try:
+                    w.close()
+                except Exception:
+                    pass
+    else:
+        dw = state.desktop_writer
+        state.desktop_writer = None
+        if dw is not None:
+            async with state.write_lock:
+                try:
+                    await _ws_send_frame(dw, 0x1, evt_bytes)
+                    await _ws_send_frame(dw, 0x8, b"")
+                except Exception:
+                    pass
+                try:
+                    dw.close()
+                except Exception:
+                    pass
+
+    state.save_devices_state()
+    if _drive_credentials() is not None:
+        asyncio.create_task(_sync_devices_registry_to_drive(state))
+
+    now_ms = state.now_ms()
+    await _send_http_json(
+        writer,
+        200,
+        "OK",
+        {
+            "ok": True,
+            "slot": slot,
+            "action": "disconnect",
+            "disconnected_by_user": True,
+            "relay_version": RELAY_VERSION,
+            "server_time_ms": now_ms,
+            "devices": state.snapshot_devices(now_ms=now_ms),
+        },
+    )
+
+
 async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         req_line = (
@@ -1436,7 +2141,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 headers[k.strip().lower()] = v.strip()
 
         if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
-            await _handle_ws(state, headers, reader, writer)
+            await _handle_ws(state, headers, reader, writer, raw_target=raw_target)
             return
 
         if path in ("/", "/healthz") and method in ("GET", "HEAD"):
@@ -1451,7 +2156,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     "blind_e2ee_profile": BLIND_E2EE_PROFILE,
                     "e2ee_v2_supported": True,
                     "e2ee_v3_supported": True,
-                    "phone_connected": state.phone_writer is not None,
+                    "phone_connected": state.is_mobile_online(),
+                    "desktop_online": state.is_desktop_online(),
                     "bg_display_active": state.bg_display_active,
                     "idle_bg_timeout_s": state.idle_bg_timeout_s,
                 },
@@ -1466,18 +2172,58 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/health" and method == "GET":
+            now_ms = state.now_ms()
             await _send_http_json(writer, 200, "OK", {
                 "ok": True,
                 "version": RELAY_VERSION,
                 "blind_e2ee_profile": BLIND_E2EE_PROFILE,
                 "e2ee_v2_supported": True,
-                    "e2ee_v3_supported": True,
+                "e2ee_v3_supported": True,
                 "blind_pre_admission_enabled": bool(os.environ.get("OWNER_ECDSA_SPKI_B64", "").strip()),
-                "phone_connected": state.phone_writer is not None,
+                "phone_connected": state.is_mobile_online(),
+                "desktop_online": state.is_desktop_online(now_ms=now_ms),
                 "phone": state.phone_meta,
+                "devices": state.snapshot_devices(now_ms=now_ms),
                 "drive_worker_configured": _drive_credentials() is not None,
                 "gemini_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
             })
+            return
+
+        if path == "/devices" and method == "GET":
+            now_ms = state.now_ms()
+            await _send_http_json(writer, 200, "OK", {
+                "ok": True,
+                "relay_version": RELAY_VERSION,
+                "server_time_ms": now_ms,
+                "devices": state.snapshot_devices(now_ms=now_ms),
+            })
+            return
+
+        if path == "/devices/heartbeat" and method == "POST":
+            try:
+                body = await _read_http_json_body(reader, headers)
+            except Exception as exc:
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+                return
+            await _handle_devices_heartbeat(state, body, writer)
+            return
+
+        if path == "/devices/rename" and method == "POST":
+            try:
+                body = await _read_http_json_body(reader, headers)
+            except Exception as exc:
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+                return
+            await _handle_devices_rename(state, body, writer)
+            return
+
+        if path == "/devices/disconnect" and method == "POST":
+            try:
+                body = await _read_http_json_body(reader, headers)
+            except Exception as exc:
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+                return
+            await _handle_devices_disconnect(state, body, writer)
             return
 
         if path == "/rpc" and method == "POST":
@@ -1486,6 +2232,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             except Exception as exc:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
                 return
+
+            env_v3 = extract_chaos_envelope_v3(payload)
+            if env_v3 is not None and str(env_v3.get("target_slot") or "").strip().lower() == "desktop":
+                if not state.is_desktop_online():
+                    await _send_http_json(
+                        writer,
+                        503,
+                        "Unavailable",
+                        {"ok": False, "error": DESKTOP_DISCONNECTED_MSG},
+                    )
+                    return
 
             env_v2 = extract_chaos_envelope_v2(payload)
             if env_v2 is not None:
@@ -1508,7 +2265,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 )
                 return
 
-            if state.phone_writer is None:
+            if not state.is_mobile_online():
                 await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                 return
             timeout_s = min(30.0, max(3.0, float(payload.get("timeout_ms", 15000)) / 1000.0))
@@ -1523,6 +2280,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
                 return
 
+            env_v3 = extract_chaos_envelope_v3(body)
+            if env_v3 is not None and str(env_v3.get("target_slot") or "").strip().lower() == "desktop":
+                if not state.is_desktop_online():
+                    await _send_http_json(
+                        writer,
+                        503,
+                        "Unavailable",
+                        {"ok": False, "error": DESKTOP_DISCONNECTED_MSG},
+                    )
+                    return
+
             env_v2 = extract_chaos_envelope_v2(body)
             if env_v2 is not None:
                 try:
@@ -1535,7 +2303,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
                     )
                     return
-                if state.phone_writer is None:
+                if not state.is_mobile_online():
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
                 state.active_runs += 1
@@ -1556,7 +2324,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "error": "'steps' must be a JSON array."},
                 )
                 return
-            if state.phone_writer is None:
+            if not state.is_mobile_online():
                 await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                 return
             stop_bg = bool(body.get("stop_bg_on_complete", True))
@@ -1599,7 +2367,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "status": "error", "error": "GEMINI_API_KEY is not configured."},
                 )
                 return
-            if state.phone_writer is None:
+            if not state.is_mobile_online():
                 await _send_http_json(
                     writer,
                     503,
@@ -1639,7 +2407,7 @@ async def serve(
     tls_cert: str | None = None,
     tls_key: str | None = None,
 ) -> None:
-    state = RelayState(secret)
+    state = RelayState(secret, load_persisted_state=True)
     ssl_ctx = None
     if tls_cert and tls_key:
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -3,21 +3,27 @@ package org.automatest.chaoscontrol;
 import android.Manifest;
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -26,36 +32,103 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 /**
- * ChaosControl (by Automatest) control center.
- * Zero-XML layout with live in-place Dark/Light theming, 1-tap Shizuku VirtualDisplay self-test,
- * vault clipboard importer, Display-0 firewall toggle, and live RPC audit console.
+ * ChaosControl (by Automatest) v3.1.0 control center.
+ * Zero-XML layout with Android 15/16 edge-to-edge WindowInsets (systemBars + displayCutout),
+ * live in-place Dark/Light theming, conditional Open ChaosTerminal launcher, 2-slot Connected
+ * Devices manager (mobile + desktop live presence, rename, remote disconnect/reconnect),
+ * 1-tap Shizuku VirtualDisplay self-test, vault importer, Display-0 firewall, and RPC audit console.
  */
 public final class MainActivity extends Activity implements ShizukuBridgeManager.StatusListener {
+    private static final String CHAOSTERM_PKG_PRIMARY = "io.shafthq.chaosterm.android";
+    private static final String CHAOSTERM_PKG_FALLBACK = "org.automatest.chaosterminal";
+    private static final String GOOGLE_AGENT_UA =
+            "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)";
+    private static final Pattern NICKNAME_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9_-]{1,23}$");
+    private static final long DEVICES_POLL_INTERVAL_MS = 6_000L;
+
     private final List<LinearLayout> cards = new ArrayList<>();
+    private final List<LinearLayout> insetBoxes = new ArrayList<>();
     private final List<TextView> primaryTexts = new ArrayList<>();
     private final List<TextView> secondaryTexts = new ArrayList<>();
+    private final List<Button> secondaryButtons = new ArrayList<>();
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService deviceApiExec = Executors.newSingleThreadExecutor();
 
     private ScrollView rootScroll;
-    private TextView shizukuPill;
-    private TextView relayPill;
     private Button themeBtn;
+    private Button openChaosTerminalBtn;
+
+    private TextView shizukuPill;
     private Button grantShizukuBtn;
     private Button selfTestBtn;
     private Button releaseScreenBtn;
+
+    private TextView relayPill;
     private EditText wsUrlInput;
     private EditText secretInput;
     private Switch allowMainSwitch;
     private Button importVaultBtn;
     private Button connectToggleBtn;
+
+    // Card 3: Connected Devices (Mobile + Desktop slots)
+    private Button refreshDevicesBtn;
+    private TextView mobileNameView;
+    private TextView mobileSubtitleView;
+    private TextView mobileStatusPill;
+    private Button mobileRenameBtn;
+    private Button mobileActionBtn;
+
+    private TextView desktopNameView;
+    private TextView desktopSubtitleView;
+    private TextView desktopStatusPill;
+    private LinearLayout desktopActionsRow;
+    private Button desktopRenameBtn;
+    private Button desktopActionBtn;
+
+    private String liveMobileNickname = SealedConfig.DEVICE_NICKNAME;
+    private boolean liveMobileOnline = false;
+    private boolean liveMobileDisconnectedByUser = false;
+    private boolean hasServerSnapshot = false;
+
+    private boolean liveDesktopPaired = false;
+    private String liveDesktopNickname = "";
+    private String liveDesktopPlatform = "";
+    private boolean liveDesktopOnline = false;
+    private boolean liveDesktopDisconnectedByUser = false;
+    private long liveDesktopLastSeenMs = 0L;
+    private long liveServerTimeMs = 0L;
+
+    // Card 4: Live Gemini RPC Audit Log
     private TextView consoleView;
+
+    private final Runnable periodicDevicesPoller = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            fetchConnectedDevicesAsync(false);
+            uiHandler.postDelayed(this, DEVICES_POLL_INTERVAL_MS);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -64,6 +137,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             requestNotificationPermissionIfNeeded();
             buildDashboardUi();
             handleDeepLinkIfPresent(getIntent());
+            refreshChaosTerminalButton();
             applyThemeInPlace();
             refreshStatuses();
         } catch (Throwable t) {
@@ -75,7 +149,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         handleDeepLinkIfPresent(intent);
+        refreshChaosTerminalButton();
         refreshStatuses();
+        fetchConnectedDevicesAsync(false);
     }
 
     @Override
@@ -90,9 +166,32 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        refreshChaosTerminalButton();
+        refreshStatuses();
+        uiHandler.removeCallbacks(periodicDevicesPoller);
+        fetchConnectedDevicesAsync(false);
+        uiHandler.postDelayed(periodicDevicesPoller, DEVICES_POLL_INTERVAL_MS);
+    }
+
+    @Override
+    protected void onPause() {
+        uiHandler.removeCallbacks(periodicDevicesPoller);
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
         ShizukuBridgeManager.get(this).removeListener(this);
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null);
+        deviceApiExec.shutdownNow();
+        super.onDestroy();
     }
 
     @Override
@@ -102,14 +201,31 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private void buildDashboardUi() {
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        this.liveMobileNickname = cfg.deviceNickname();
+
+        final int baseLeft = dp(18);
+        final int baseRight = dp(18);
+        final int baseTop = dp(16);
+        final int baseBottom = dp(28);
 
         rootScroll = new ScrollView(this);
         rootScroll.setFillViewport(true);
+        rootScroll.setClipToPadding(false);
+        rootScroll.setPadding(baseLeft, baseTop, baseRight, baseBottom);
+        rootScroll.setOnApplyWindowInsetsListener((v, windowInsets) -> {
+            Insets sysInsets = windowInsets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            Insets imeInsets = windowInsets.getInsets(WindowInsets.Type.ime());
+            int leftPad = baseLeft + sysInsets.left;
+            int rightPad = baseRight + sysInsets.right;
+            int topPad = Math.max(dp(16), Math.max(baseTop + sysInsets.top, sysInsets.top + dp(16)));
+            int bottomPad = baseBottom + Math.max(sysInsets.bottom, imeInsets.bottom);
+            v.setPadding(leftPad, topPad, rightPad, bottomPad);
+            return windowInsets;
+        });
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(18);
-        page.setPadding(pad, dp(22), pad, dp(28));
 
         // Header Row
         LinearLayout header = new LinearLayout(this);
@@ -136,6 +252,20 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         header.addView(titleCol);
         header.addView(themeBtn);
         page.addView(header);
+
+        // Feature A: Conditional "Open ChaosTerminal" button (visible iff ChaosTerminal APK is installed)
+        openChaosTerminalBtn = new Button(this);
+        openChaosTerminalBtn.setText("Open ChaosTerminal");
+        openChaosTerminalBtn.setAllCaps(false);
+        openChaosTerminalBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        openChaosTerminalBtn.setPadding(dp(14), dp(11), dp(14), dp(11));
+        LinearLayout.LayoutParams ctLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ctLp.topMargin = dp(12);
+        openChaosTerminalBtn.setLayoutParams(ctLp);
+        openChaosTerminalBtn.setVisibility(View.GONE);
+        openChaosTerminalBtn.setOnClickListener(v -> launchChaosTerminalIfInstalled());
+        page.addView(openChaosTerminalBtn);
 
         // Card 1: Shizuku Privileged VirtualDisplay Engine
         LinearLayout card1 = makeCard();
@@ -229,24 +359,127 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         card2.addView(c2Btns);
         page.addView(card2);
 
-        // Card 3: Live RPC Console & Exit Diagnostics
-        LinearLayout card3 = makeCard();
-        LinearLayout c3Head = new LinearLayout(this);
-        c3Head.setOrientation(LinearLayout.HORIZONTAL);
-        c3Head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView c3Title = makeText("3. Live Gemini RPC Audit Log", 16, true, true);
-        c3Title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        // Card 3: Connected Devices (Mobile + Paired Desktop Management)
+        LinearLayout cardDevices = makeCard();
+        LinearLayout cdHead = new LinearLayout(this);
+        cdHead.setOrientation(LinearLayout.HORIZONTAL);
+        cdHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView cdTitle = makeText("3. Connected Devices", 16, true, true);
+        cdTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        refreshDevicesBtn = makeSecondaryButton("Refresh");
+        refreshDevicesBtn.setOnClickListener(v -> fetchConnectedDevicesAsync(true));
+        cdHead.addView(cdTitle);
+        cdHead.addView(refreshDevicesBtn);
+        cardDevices.addView(cdHead);
+
+        cardDevices.addView(makeText(
+                "Manage live nicknames and connection state for this phone and your paired computer.",
+                12.5f, false, false));
+
+        // Slot 1: Mobile Row ("This Phone (Android)")
+        LinearLayout mobileBox = makeInsetBox(dp(8));
+        LinearLayout mobTop = new LinearLayout(this);
+        mobTop.setOrientation(LinearLayout.HORIZONTAL);
+        mobTop.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout mobLabels = new LinearLayout(this);
+        mobLabels.setOrientation(LinearLayout.VERTICAL);
+        mobLabels.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        mobileNameView = makeText(liveMobileNickname, 14.5f, true, true);
+        mobileSubtitleView = makeText("Android • This Phone", 12f, false, false);
+        mobLabels.addView(mobileNameView);
+        mobLabels.addView(mobileSubtitleView);
+
+        mobileStatusPill = makePill("OFFLINE");
+        mobTop.addView(mobLabels);
+        mobTop.addView(mobileStatusPill);
+        mobileBox.addView(mobTop);
+
+        LinearLayout mobBtns = new LinearLayout(this);
+        mobBtns.setOrientation(LinearLayout.HORIZONTAL);
+        mobBtns.setPadding(0, dp(8), 0, 0);
+
+        mobileRenameBtn = makeSecondaryButton("Rename");
+        mobileRenameBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        mobileRenameBtn.setOnClickListener(v -> showRenameDeviceDialog("mobile", liveMobileNickname));
+
+        View mobSpacer = new View(this);
+        mobSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
+
+        mobileActionBtn = makeSecondaryButton("Reconnect");
+        mobileActionBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        mobileActionBtn.setOnClickListener(v -> onMobileConnectOrDisconnectClicked());
+
+        mobBtns.addView(mobileRenameBtn);
+        mobBtns.addView(mobSpacer);
+        mobBtns.addView(mobileActionBtn);
+        mobileBox.addView(mobBtns);
+        cardDevices.addView(mobileBox);
+
+        // Slot 2: Desktop Row ("Paired Computer (Desktop)")
+        LinearLayout desktopBox = makeInsetBox(dp(10));
+        LinearLayout deskTop = new LinearLayout(this);
+        deskTop.setOrientation(LinearLayout.HORIZONTAL);
+        deskTop.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout deskLabels = new LinearLayout(this);
+        deskLabels.setOrientation(LinearLayout.VERTICAL);
+        deskLabels.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        desktopNameView = makeText("No computer connected yet", 14.5f, true, true);
+        desktopSubtitleView = makeText("Run ./chaos-control enroll-desktop --nickname rog", 12f, false, false);
+        deskLabels.addView(desktopNameView);
+        deskLabels.addView(desktopSubtitleView);
+
+        desktopStatusPill = makePill("OFFLINE");
+        deskTop.addView(deskLabels);
+        deskTop.addView(desktopStatusPill);
+        desktopBox.addView(deskTop);
+
+        desktopActionsRow = new LinearLayout(this);
+        desktopActionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        desktopActionsRow.setPadding(0, dp(8), 0, 0);
+        desktopActionsRow.setVisibility(View.GONE);
+
+        desktopRenameBtn = makeSecondaryButton("Rename");
+        desktopRenameBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        desktopRenameBtn.setOnClickListener(v -> showRenameDeviceDialog("desktop", liveDesktopNickname));
+
+        View deskSpacer = new View(this);
+        deskSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
+
+        desktopActionBtn = makeSecondaryButton("Disconnect");
+        desktopActionBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        desktopActionBtn.setOnClickListener(v -> onDesktopDisconnectOrReconnectClicked());
+
+        desktopActionsRow.addView(desktopRenameBtn);
+        desktopActionsRow.addView(deskSpacer);
+        desktopActionsRow.addView(desktopActionBtn);
+        desktopBox.addView(desktopActionsRow);
+        cardDevices.addView(desktopBox);
+        page.addView(cardDevices);
+
+        // Card 4: Live RPC Console & Exit Diagnostics
+        LinearLayout card4 = makeCard();
+        LinearLayout c4Head = new LinearLayout(this);
+        c4Head.setOrientation(LinearLayout.HORIZONTAL);
+        c4Head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView c4Title = makeText("4. Live Gemini RPC Audit Log", 16, true, true);
+        c4Title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         Button exitInfoBtn = makeSecondaryButton("Exit Info");
         exitInfoBtn.setOnClickListener(v -> appendExitReasons());
 
+        View logSpacer = new View(this);
+        logSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(6), 1));
+
         Button clearBtn = makeSecondaryButton("Clear");
         clearBtn.setOnClickListener(v -> ShizukuBridgeManager.get(this).clearLogs());
 
-        c3Head.addView(c3Title);
-        c3Head.addView(exitInfoBtn);
-        c3Head.addView(clearBtn);
-        card3.addView(c3Head);
+        c4Head.addView(c4Title);
+        c4Head.addView(exitInfoBtn);
+        c4Head.addView(logSpacer);
+        c4Head.addView(clearBtn);
+        card4.addView(c4Head);
 
         consoleView = new TextView(this);
         consoleView.setTypeface(Typeface.MONOSPACE);
@@ -258,21 +491,481 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         conLp.topMargin = dp(8);
         consoleView.setLayoutParams(conLp);
-        card3.addView(consoleView);
-        page.addView(card3);
+        card4.addView(consoleView);
+        page.addView(card4);
 
         rootScroll.addView(page);
         setContentView(rootScroll);
+        rootScroll.requestApplyInsets();
+    }
+
+    private Intent resolveChaosTerminalLaunchIntent() {
+        try {
+            PackageManager pm = getPackageManager();
+            if (pm == null) return null;
+            Intent primary = pm.getLaunchIntentForPackage(CHAOSTERM_PKG_PRIMARY);
+            if (primary != null) return primary;
+            return pm.getLaunchIntentForPackage(CHAOSTERM_PKG_FALLBACK);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void refreshChaosTerminalButton() {
+        if (openChaosTerminalBtn == null) return;
+        Intent launchIntent = resolveChaosTerminalLaunchIntent();
+        openChaosTerminalBtn.setVisibility(launchIntent != null ? View.VISIBLE : View.GONE);
+    }
+
+    private void launchChaosTerminalIfInstalled() {
+        try {
+            Intent intent = resolveChaosTerminalLaunchIntent();
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+                ShizukuBridgeManager.get(this).appendLog("Launched ChaosTerminal.");
+            } else {
+                refreshChaosTerminalButton();
+                Toast.makeText(this, "ChaosTerminal is not installed", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Throwable t) {
+            ShizukuBridgeManager.get(this).appendLog("ChaosTerminal launch error: " + t.getMessage());
+        }
+    }
+
+    static String resolveRelayHttpBaseUrl(String rawWsUrl) {
+        if (rawWsUrl == null) return "";
+        String clean = rawWsUrl.trim();
+        int qIdx = clean.indexOf('?');
+        if (qIdx >= 0) {
+            clean = clean.substring(0, qIdx);
+        }
+        if (clean.startsWith("wss://")) {
+            clean = "https://" + clean.substring("wss://".length());
+        } else if (clean.startsWith("ws://")) {
+            clean = "http://" + clean.substring("ws://".length());
+        } else if (!clean.startsWith("https://") && !clean.startsWith("http://")) {
+            return "";
+        }
+        while (clean.endsWith("/")) {
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        if (clean.endsWith("/ws")) {
+            clean = clean.substring(0, clean.length() - "/ws".length());
+        }
+        while (clean.endsWith("/")) {
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        return clean;
+    }
+
+    private String activeWsUrlCandidate() {
+        if (wsUrlInput != null) {
+            String typed = wsUrlInput.getText().toString().trim();
+            if (!typed.isEmpty()) return typed;
+        }
+        return ChaosConfigStore.get(this).wsUrl();
+    }
+
+    private String activeSecretCandidate() {
+        if (secretInput != null) {
+            String typed = secretInput.getText().toString().trim();
+            if (!typed.isEmpty()) return typed;
+        }
+        return ChaosConfigStore.get(this).secretHex();
+    }
+
+    private JSONObject executeRelayRestCall(String method, String endpointPath, JSONObject bodyObj) throws Exception {
+        String baseUrl = resolveRelayHttpBaseUrl(activeWsUrlCandidate());
+        String secret = activeSecretCandidate();
+        if (baseUrl.isEmpty() || secret.length() < 16) {
+            throw new IllegalStateException("Relay URL or Pairing Secret not configured");
+        }
+        HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + endpointPath).openConnection();
+        try {
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(5_000);
+            conn.setReadTimeout(5_000);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("User-Agent", GOOGLE_AGENT_UA);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + secret);
+            if (bodyObj != null) {
+                byte[] payloadBytes = bodyObj.toString().getBytes(StandardCharsets.UTF_8);
+                conn.setDoOutput(true);
+                conn.setFixedLengthStreamingMode(payloadBytes.length);
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(payloadBytes);
+                }
+            }
+            int code = conn.getResponseCode();
+            InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            StringBuilder sb = new StringBuilder();
+            if (stream != null) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+            }
+            JSONObject parsed = sb.length() > 0 ? new JSONObject(sb.toString()) : new JSONObject();
+            parsed.put("_http_status", code);
+            return parsed;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private void fetchConnectedDevicesAsync(boolean userInitiated) {
+        final String baseUrl = resolveRelayHttpBaseUrl(activeWsUrlCandidate());
+        final String secret = activeSecretCandidate();
+        if (baseUrl.isEmpty() || secret.length() < 16) {
+            hasServerSnapshot = false;
+            renderConnectedDevicesUi();
+            return;
+        }
+        deviceApiExec.execute(() -> {
+            try {
+                JSONObject resp = executeRelayRestCall("GET", "/devices", null);
+                int status = resp.optInt("_http_status", 0);
+                if (status == 200 && resp.optBoolean("ok", false)) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        applyDevicesSnapshotFromJson(resp);
+                    });
+                } else if (userInitiated) {
+                    final String err = resp.optString("error", "HTTP " + status);
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        renderConnectedDevicesUi();
+                        Toast.makeText(this, "Devices refresh unavailable (" + err + ")", Toast.LENGTH_SHORT).show();
+                    });
+                }
+            } catch (Throwable t) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    hasServerSnapshot = false;
+                    renderConnectedDevicesUi();
+                    if (userInitiated) {
+                        Toast.makeText(this, "Offline — showing local phone status", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void applyDevicesSnapshotFromJson(JSONObject resp) {
+        JSONArray arr = resp.optJSONArray("devices");
+        if (arr == null) return;
+        hasServerSnapshot = true;
+        liveServerTimeMs = resp.optLong("server_time_ms", System.currentTimeMillis());
+        boolean sawDesktop = false;
+
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject d = arr.optJSONObject(i);
+            if (d == null) continue;
+            String slot = d.optString("slot", "");
+            if ("mobile".equals(slot)) {
+                String nick = d.optString("nickname", "").trim();
+                if (!nick.isEmpty()) {
+                    liveMobileNickname = nick;
+                    ChaosConfigStore.get(this).setDeviceNickname(nick);
+                }
+                liveMobileOnline = d.optBoolean("online", false);
+                liveMobileDisconnectedByUser = d.optBoolean("disconnected_by_user", false);
+            } else if ("desktop".equals(slot)) {
+                String status = d.optString("status", "");
+                boolean paired = d.optBoolean("paired", !"unpaired".equals(status)
+                        && !d.optString("nickname", "").trim().isEmpty());
+                if (paired) {
+                    sawDesktop = true;
+                    liveDesktopPaired = true;
+                    liveDesktopNickname = d.optString("nickname", "rog").trim();
+                    liveDesktopPlatform = d.optString("platform", "linux").trim();
+                    liveDesktopOnline = d.optBoolean("online", false);
+                    liveDesktopDisconnectedByUser = d.optBoolean("disconnected_by_user", false);
+                    liveDesktopLastSeenMs = d.optLong("last_seen_ms", 0L);
+                }
+            }
+        }
+        if (!sawDesktop) {
+            liveDesktopPaired = false;
+            liveDesktopOnline = false;
+            liveDesktopDisconnectedByUser = false;
+            liveDesktopNickname = "";
+            liveDesktopPlatform = "";
+            liveDesktopLastSeenMs = 0L;
+        }
+        renderConnectedDevicesUi();
+    }
+
+    private static String formatPlatformLabel(String raw) {
+        if (raw == null) return "Desktop";
+        String low = raw.trim().toLowerCase(Locale.ROOT);
+        if ("linux".equals(low)) return "Linux";
+        if ("windows".equals(low)) return "Windows";
+        if ("macos".equals(low) || "darwin".equals(low)) return "macOS";
+        if ("android".equals(low)) return "Android";
+        return raw.isEmpty() ? "Desktop" : raw;
+    }
+
+    private String formatRelativeLastSeen(long lastSeenMs, long refNowMs, boolean online, boolean disconnectedByUser) {
+        if (disconnectedByUser) return "Disconnected";
+        if (online) return "Active now";
+        if (lastSeenMs <= 0L) return "Offline";
+        long deltaSec = Math.max(0L, (refNowMs - lastSeenMs) / 1000L);
+        if (deltaSec < 60L) return "Last seen " + deltaSec + "s ago";
+        long mins = deltaSec / 60L;
+        if (mins < 60L) return "Last seen " + mins + "m ago";
+        long hrs = mins / 60L;
+        return "Last seen " + hrs + "h ago";
+    }
+
+    private void renderConnectedDevicesUi() {
+        if (mobileNameView == null || desktopNameView == null) return;
+        ThemePalette p = currentPalette();
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+
+        String localState = mgr.relayState();
+        boolean localConnected = "CONNECTED".equals(localState);
+        boolean localActiveOrConnecting = localConnected
+                || "CONNECTING".equals(localState)
+                || "RECONNECTING".equals(localState);
+
+        String shownMobNick = (liveMobileNickname == null || liveMobileNickname.isEmpty())
+                ? cfg.deviceNickname()
+                : liveMobileNickname;
+        boolean mobOnline = localConnected || (hasServerSnapshot && liveMobileOnline && !liveMobileDisconnectedByUser);
+
+        mobileNameView.setText(shownMobNick);
+        mobileSubtitleView.setText(liveMobileDisconnectedByUser && !localActiveOrConnecting
+                ? "Android • This Phone • Disconnected"
+                : "Android • This Phone");
+        if (mobOnline) {
+            stylePill(mobileStatusPill, "ONLINE", p.pillOkBg, p.pillOkFg);
+            mobileActionBtn.setText("Disconnect");
+        } else {
+            stylePill(mobileStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg);
+            mobileActionBtn.setText(localActiveOrConnecting ? "Disconnect" : "Reconnect");
+        }
+
+        if (liveDesktopPaired && !liveDesktopNickname.isEmpty()) {
+            desktopNameView.setText(liveDesktopNickname);
+            long refClock = liveServerTimeMs > 0L ? liveServerTimeMs : System.currentTimeMillis();
+            String platLabel = formatPlatformLabel(liveDesktopPlatform);
+            String seenLabel = formatRelativeLastSeen(
+                    liveDesktopLastSeenMs, refClock, liveDesktopOnline, liveDesktopDisconnectedByUser);
+            desktopSubtitleView.setText(platLabel + " • " + seenLabel);
+            if (liveDesktopOnline && !liveDesktopDisconnectedByUser) {
+                stylePill(desktopStatusPill, "ONLINE", p.pillOkBg, p.pillOkFg);
+            } else {
+                stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg);
+            }
+            desktopActionsRow.setVisibility(View.VISIBLE);
+            desktopActionBtn.setText(liveDesktopDisconnectedByUser ? "Allow Reconnect" : "Disconnect");
+        } else {
+            desktopNameView.setText("No computer connected yet");
+            desktopSubtitleView.setText("Run ./chaos-control enroll-desktop --nickname rog");
+            stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg);
+            desktopActionsRow.setVisibility(View.GONE);
+        }
+    }
+
+    private void showRenameDeviceDialog(final String slot, final String currentNickname) {
+        final EditText input = makeInput(currentNickname == null ? "" : currentNickname, false);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setHint("e.g. s25 or rog");
+        styleInput(input, currentPalette());
+        if (input.getText() != null) {
+            input.setSelection(input.getText().length());
+        }
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        container.setPadding(pad, dp(10), pad, dp(4));
+        container.addView(input);
+
+        String titleLabel = "mobile".equals(slot) ? "Rename This Phone" : "Rename Paired Computer";
+        new AlertDialog.Builder(this)
+                .setTitle(titleLabel)
+                .setMessage("Use 2-24 lowercase letters, digits, underscores, or hyphens.")
+                .setView(container)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Rename", (dialog, which) -> {
+                    String candidate = input.getText() == null
+                            ? ""
+                            : input.getText().toString().trim().toLowerCase(Locale.ROOT);
+                    if (!NICKNAME_PATTERN.matcher(candidate).matches()) {
+                        Toast.makeText(
+                                this,
+                                "Invalid nickname: must match ^[a-z0-9][a-z0-9_-]{1,23}$",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    performDeviceRenameAsync(slot, candidate);
+                })
+                .show();
+    }
+
+    private void performDeviceRenameAsync(final String slot, final String newNickname) {
+        deviceApiExec.execute(() -> {
+            try {
+                JSONObject req = new JSONObject()
+                        .put("slot", slot)
+                        .put("new_nickname", newNickname);
+                JSONObject resp = executeRelayRestCall("POST", "/devices/rename", req);
+                int code = resp.optInt("_http_status", 0);
+                if (code == 200 && resp.optBoolean("ok", false)) {
+                    if ("mobile".equals(slot)) {
+                        ChaosConfigStore.get(this).setDeviceNickname(newNickname);
+                    }
+                    ShizukuBridgeManager.get(this).appendLog(
+                            "Renamed " + slot + " device to '" + newNickname + "'.");
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if ("mobile".equals(slot)) {
+                            liveMobileNickname = newNickname;
+                        } else {
+                            liveDesktopNickname = newNickname;
+                        }
+                        applyDevicesSnapshotFromJson(resp);
+                        renderConnectedDevicesUi();
+                    });
+                } else {
+                    final String err = resp.optString("error", "Rename failed (HTTP " + code + ")");
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        Toast.makeText(this, err, Toast.LENGTH_LONG).show();
+                    });
+                }
+            } catch (Throwable t) {
+                if ("mobile".equals(slot)) {
+                    ChaosConfigStore.get(this).setDeviceNickname(newNickname);
+                    ShizukuBridgeManager.get(this).appendLog(
+                            "Renamed mobile device to '" + newNickname + "'.");
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        liveMobileNickname = newNickname;
+                        renderConnectedDevicesUi();
+                    });
+                } else {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        Toast.makeText(this, "Relay unreachable: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                    });
+                }
+            }
+        });
+    }
+
+    private void onMobileConnectOrDisconnectClicked() {
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        String rState = mgr.relayState();
+        boolean active = "CONNECTED".equals(rState)
+                || "CONNECTING".equals(rState)
+                || "RECONNECTING".equals(rState)
+                || (hasServerSnapshot && liveMobileOnline && !liveMobileDisconnectedByUser);
+
+        final String nick = (liveMobileNickname == null || liveMobileNickname.isEmpty())
+                ? ChaosConfigStore.get(this).deviceNickname()
+                : liveMobileNickname;
+
+        if (active) {
+            liveMobileOnline = false;
+            liveMobileDisconnectedByUser = true;
+            startService(new Intent(this, ChaosRelayService.class).setAction(ChaosRelayService.ACTION_STOP));
+            ShizukuBridgeManager.get(this).appendLog("Disconnected mobile device '" + nick + "'.");
+            renderConnectedDevicesUi();
+            deviceApiExec.execute(() -> {
+                try {
+                    JSONObject req = new JSONObject().put("slot", "mobile").put("action", "disconnect");
+                    JSONObject resp = executeRelayRestCall("POST", "/devices/disconnect", req);
+                    if (resp.optInt("_http_status", 0) == 200) {
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            applyDevicesSnapshotFromJson(resp);
+                        });
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+        } else {
+            liveMobileDisconnectedByUser = false;
+            deviceApiExec.execute(() -> {
+                try {
+                    JSONObject req = new JSONObject().put("slot", "mobile").put("action", "reconnect");
+                    executeRelayRestCall("POST", "/devices/disconnect", req);
+                } catch (Throwable ignored) {
+                }
+            });
+            startRelayFromInputsIfValid();
+            uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 1_500L);
+        }
+    }
+
+    private void onDesktopDisconnectOrReconnectClicked() {
+        if (!liveDesktopPaired || liveDesktopNickname.isEmpty()) return;
+        final String nick = liveDesktopNickname;
+        final String action = liveDesktopDisconnectedByUser ? "reconnect" : "disconnect";
+        if ("disconnect".equals(action)) {
+            liveDesktopOnline = false;
+            liveDesktopDisconnectedByUser = true;
+            renderConnectedDevicesUi();
+        }
+        deviceApiExec.execute(() -> {
+            try {
+                JSONObject req = new JSONObject()
+                        .put("slot", "desktop")
+                        .put("action", action);
+                JSONObject resp = executeRelayRestCall("POST", "/devices/disconnect", req);
+                int code = resp.optInt("_http_status", 0);
+                if (code == 200 && resp.optBoolean("ok", false)) {
+                    if ("disconnect".equals(action)) {
+                        ShizukuBridgeManager.get(this).appendLog(
+                                "Disconnected desktop device '" + nick + "'.");
+                    } else {
+                        ShizukuBridgeManager.get(this).appendLog(
+                                "Re-enabled desktop device '" + nick + "' for reconnect.");
+                    }
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        applyDevicesSnapshotFromJson(resp);
+                    });
+                } else {
+                    final String err = resp.optString("error", "HTTP " + code);
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        Toast.makeText(this, "Desktop action failed: " + err, Toast.LENGTH_LONG).show();
+                        fetchConnectedDevicesAsync(false);
+                    });
+                }
+            } catch (Throwable t) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(this, "Relay unreachable: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            }
+        });
     }
 
     private void toggleRelayService() {
-        ChaosConfigStore cfg = ChaosConfigStore.get(this);
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
         String state = mgr.relayState();
         if ("CONNECTED".equals(state) || "CONNECTING".equals(state) || "RECONNECTING".equals(state)) {
             startService(new Intent(this, ChaosRelayService.class).setAction(ChaosRelayService.ACTION_STOP));
+            uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 800L);
             return;
         }
+        startRelayFromInputsIfValid();
+        uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 1_500L);
+    }
+
+    private void startRelayFromInputsIfValid() {
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
         String url = wsUrlInput.getText().toString().trim();
         String sec = secretInput.getText().toString().trim();
         if (!url.startsWith("wss://") && !url.startsWith("ws://127.0.0.1")) {
@@ -323,8 +1016,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             wsUrlInput.setText(cfg.wsUrl());
             secretInput.setText(cfg.secretHex());
             allowMainSwitch.setChecked(cfg.allowMainDisplay());
+            liveMobileNickname = cfg.deviceNickname();
             ShizukuBridgeManager.get(this).appendLog("Imported pairing vault JSON from clipboard.");
             Toast.makeText(this, "Pairing Vault imported", Toast.LENGTH_SHORT).show();
+            fetchConnectedDevicesAsync(false);
         } else {
             Toast.makeText(this, "Clipboard does not contain a valid ChaosControl vault JSON", Toast.LENGTH_LONG).show();
         }
@@ -368,6 +1063,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (shizukuPill == null) return;
         ThemePalette p = currentPalette();
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        liveMobileNickname = cfg.deviceNickname();
 
         if (!mgr.isShizukuRunning()) {
             stylePill(shizukuPill, "SHIZUKU STOPPED", p.pillErrBg, p.pillErrFg);
@@ -395,6 +1092,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             connectToggleBtn.setText("Start Gemini Relay");
         }
 
+        renderConnectedDevicesUi();
         consoleView.setText(mgr.snapshotLogs());
     }
 
@@ -404,6 +1102,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (w != null) {
             w.setStatusBarColor(p.bgPage);
             w.setNavigationBarColor(p.bgPage);
+            WindowInsetsController insetsController = w.getInsetsController();
+            if (insetsController != null) {
+                int lightBarsMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                insetsController.setSystemBarsAppearance(p.dark ? 0 : lightBarsMask, lightBarsMask);
+            }
         }
         rootScroll.setBackgroundColor(p.bgPage);
         for (LinearLayout card : cards) {
@@ -413,8 +1117,17 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             gd.setStroke(dp(1), p.border);
             card.setBackground(gd);
         }
+        for (LinearLayout box : insetBoxes) {
+            GradientDrawable gd = new GradientDrawable();
+            gd.setColor(p.bgInput);
+            gd.setCornerRadius(dp(10));
+            gd.setStroke(dp(1), p.border);
+            box.setBackground(gd);
+        }
         for (TextView tv : primaryTexts) tv.setTextColor(p.textPrimary);
         for (TextView tv : secondaryTexts) tv.setTextColor(p.textSecondary);
+        for (Button sb : secondaryButtons) styleSecondaryButton(sb, p);
+        styleChaosTerminalButton(openChaosTerminalBtn, p);
         styleInput(wsUrlInput, p);
         styleInput(secretInput, p);
         allowMainSwitch.setTextColor(p.textPrimary);
@@ -426,6 +1139,22 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         consoleView.setBackground(conBg);
         consoleView.setTextColor(0xFFE2E8F0);
         refreshStatuses();
+    }
+
+    private void styleChaosTerminalButton(Button btn, ThemePalette p) {
+        if (btn == null) return;
+        GradientDrawable gd = new GradientDrawable();
+        if (p.dark) {
+            gd.setColor(0xFF083344);
+            gd.setStroke(dp(1), 0xFF06B6D4);
+            btn.setTextColor(0xFF67E8F9);
+        } else {
+            gd.setColor(0xFF0891B2);
+            gd.setStroke(dp(1), 0xFF06B6D4);
+            btn.setTextColor(0xFFFFFFFF);
+        }
+        gd.setCornerRadius(dp(11));
+        btn.setBackground(gd);
     }
 
     private ThemePalette currentPalette() {
@@ -445,6 +1174,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         card.setLayoutParams(lp);
         cards.add(card);
         return card;
+    }
+
+    private LinearLayout makeInsetBox(int topMarginPx) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(12);
+        box.setPadding(pad, pad, pad, pad);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = topMarginPx;
+        box.setLayoutParams(lp);
+        insetBoxes.add(box);
+        return box;
     }
 
     private TextView makeText(String text, float sp, boolean bold, boolean primary) {
@@ -523,14 +1265,25 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
-        b.setTextColor(0xFFE2E8F0);
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(0xFF1E293B);
-        gd.setCornerRadius(dp(10));
-        gd.setStroke(dp(1), 0xFF334155);
-        b.setBackground(gd);
         b.setPadding(dp(12), dp(8), dp(12), dp(8));
+        secondaryButtons.add(b);
+        styleSecondaryButton(b, currentPalette());
         return b;
+    }
+
+    private void styleSecondaryButton(Button b, ThemePalette p) {
+        GradientDrawable gd = new GradientDrawable();
+        if (p.dark) {
+            gd.setColor(0xFF1E293B);
+            gd.setStroke(dp(1), 0xFF334155);
+            b.setTextColor(0xFFE2E8F0);
+        } else {
+            gd.setColor(0xFFE2E8F0);
+            gd.setStroke(dp(1), 0xFFCBD5E1);
+            b.setTextColor(0xFF0F172A);
+        }
+        gd.setCornerRadius(dp(10));
+        b.setBackground(gd);
     }
 
     private void requestNotificationPermissionIfNeeded() {
@@ -549,7 +1302,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         tv.setPadding(dp(16), dp(24), dp(16), dp(24));
         tv.setBackgroundColor(0xFF0B1220);
         tv.setTextColor(0xFFFDA4AF);
-        tv.setText("ChaosControl Diagnostic Fallback (v1.0.0):\n\n" + sw);
+        tv.setText("ChaosControl Diagnostic Fallback (v3.1.0):\n\n" + sw);
         ScrollView sv = new ScrollView(this);
         sv.addView(tv);
         setContentView(sv);

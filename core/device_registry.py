@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-device_registry.py - Signed 2-Slot Multi-Device Vault Registry for ChaosControl v3.0.1.
+device_registry.py - Signed 2-Slot Multi-Device Vault Registry for ChaosControl v3.1.0.
 
 Enforces:
   - At most 1 active `mobile` (`android`) slot and 1 active `desktop` (`linux` | `windows` | `macos`)
@@ -8,6 +8,8 @@ Enforces:
   - Detached owner ECDSA P-256 signature over canonical `registry.json` (`version: "3.0"`).
   - Explicit `rotate=True` required to replace an occupied slot, atomically tombstoning the prior
     device's `spki_sha256` inside `revoked_spkis`.
+  - Live `rename_device(nickname_or_slot, new_nickname)` preserving hardware SPKI while updating
+    canonical nickname and queue/results bus subpaths.
   - Instant `revoke_device(nickname)` revocation tombstoning `spki_sha256`.
 """
 
@@ -310,6 +312,48 @@ class DeviceRegistry:
             "heartbeat_at_ms": ts_ms,
         }
         self._data["slots"][clean_slot] = entry
+        self._persist(now_ms=ts_ms)
+        return dict(entry)
+
+    def rename_device(
+        self,
+        nickname_or_slot: str,
+        new_nickname: str,
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        clean_new = validate_nickname(new_nickname)
+        dev = self.get_active_device(nickname_or_slot)
+        if dev is None:
+            raise cc.ChaosSecurityError(
+                "DEVICE_NOT_FOUND",
+                f"No active enrolled device matched {nickname_or_slot!r}",
+            )
+        slot_name = str(dev["slot"])
+        other_slot = "desktop" if slot_name == "mobile" else "mobile"
+        other_entry = self._data["slots"].get(other_slot)
+        if isinstance(other_entry, dict) and other_entry.get("status") == "active":
+            if other_entry.get("nickname") == clean_new:
+                raise cc.ChaosSecurityError(
+                    "NICKNAME_CONFLICT",
+                    f"Nickname '{clean_new}' is already bound to active '{other_slot}' device",
+                )
+
+        ts_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        entry = self._data["slots"][slot_name]
+        old_nick = str(entry.get("nickname", ""))
+        entry["nickname"] = clean_new
+        entry["queue_subpath"] = f"queue/{clean_new}"
+        entry["results_subpath"] = f"results/{clean_new}"
+        entry["aliases"] = [a for a in entry.get("aliases", []) if a != clean_new]
+        if old_nick != clean_new:
+            self._data.setdefault("history", []).append({
+                "event": "renamed",
+                "slot": slot_name,
+                "old_nickname": old_nick,
+                "new_nickname": clean_new,
+                "at_ms": ts_ms,
+            })
         self._persist(now_ms=ts_ms)
         return dict(entry)
 

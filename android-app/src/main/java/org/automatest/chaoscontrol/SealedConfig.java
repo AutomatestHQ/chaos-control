@@ -5,7 +5,7 @@ import java.security.MessageDigest;
 import java.util.Locale;
 
 /**
- * Compile-time Owner-Locked Admission Configuration for ChaosControl v2.0.0.
+ * Compile-time Owner-Locked Admission Configuration for ChaosControl v3.1.0.
  *
  * Committed git source MUST remain unsealed (SEALED_MODE = false, REPLACE_WITH_* placeholders).
  * Local sealed builds materialized by `scripts/chaos_control.py init-and-seal` inject the
@@ -14,6 +14,7 @@ import java.util.Locale;
  */
 public final class SealedConfig {
     public static final boolean SEALED_MODE = false;
+    public static final String DEVICE_NICKNAME = "s25";
 
     public static final String OWNER_SUB_PBKDF2_SHA256 = "REPLACE_WITH_OWNER_SUB_PBKDF2_SHA256";
     public static final String OWNER_ECDSA_SPKI_B64 = "REPLACE_WITH_OWNER_ECDSA_SPKI_B64";

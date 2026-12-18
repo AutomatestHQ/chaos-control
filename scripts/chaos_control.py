@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-chaos_control.py - ChaosControl v3.0.1 Multi-Device Zero-Popup Sealer, APK Builder & Task Router.
+chaos_control.py - ChaosControl v3.1.0 Multi-Device Zero-Popup Sealer, APK Builder & Task Router.
 
 Usage:
   ./chaos-control init-and-seal --owner-email <email> \
@@ -10,14 +10,18 @@ Usage:
       [--relay-spki-pin <sha256>] [--relay-next-spki-pin <sha256>] \
       [--relay-url <https_url>] [--device-nickname <nick>] \
       [--secrets-dir ~/.chaos-control/secrets] \
-      [--output dist/chaos-control-v3.0.1.apk] \
+      [--output dist/chaos-control-v3.1.0.apk] \
       [--bundle-sealed-source] [--verify-only]
 
   ./chaos-control pair-phone --request-file /tmp/phone-pair-req.json \
       [--output-ack /tmp/phone-pair-ack.json] [--rotate]
 
   ./chaos-control enroll-desktop --nickname rog --platform linux \
+      [--relay-url https://chaos-control-relay.onrender.com] [--reconnect] \
       [--aliases pc,workstation] [--rotate] [--service-manifest-out /tmp/cc.service]
+
+  ./chaos-control reconnect-desktop [--nickname rog] \
+      [--relay-url https://chaos-control-relay.onrender.com]
 
   ./chaos-control devices [--json]
   ./chaos-control dispatch --task-json '{"steps":[{"cmd":"browser.open"}]}' [--target rog]
@@ -40,6 +44,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -54,11 +60,26 @@ from security import chaos_crypto as cc  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 KEYSTORE_ALIAS = "chaoscontrol_owner"
+APP_VERSION = "3.1.0"
+APP_VERSION_CODE = 32
+GOOGLE_AGENT_UA = (
+    "Mozilla/5.0 (compatible; Google-Agent; "
+    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+)
 
 
 def _load_install_service_mod() -> Any:
     mod_path = REPO_ROOT / "desktop-agent" / "install_service.py"
     spec = importlib.util.spec_from_file_location("chaos_desktop_install_service", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_desktop_daemon_mod() -> Any:
+    mod_path = REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py"
+    spec = importlib.util.spec_from_file_location("chaos_desktop_daemon_cli", mod_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -358,14 +379,14 @@ def run_pre_packaging_security_self_test(vault: dict[str, Any]) -> dict[str, boo
         "task_id": "selftest-v3-batch",
         "steps": [
             {"cmd": "session.open"},
-            {"cmd": "ui.replace_text", "text": "ChaosControl v3.0.1"},
+            {"cmd": "ui.replace_text", "text": f"ChaosControl v{APP_VERSION}"},
             {"cmd": "session.close"},
         ],
     }
     env_v3 = cc.seal_task_envelope_v3(
         v3_task,
         vault,
-        target_nickname="phone",
+        target_nickname="s25",
         target_slot="mobile",
         target_device_spki_sha256=dev_spki_sha,
         batch_preauthorized=True,
@@ -379,7 +400,7 @@ def run_pre_packaging_security_self_test(vault: dict[str, Any]) -> dict[str, boo
         e2ee_key,
         owner_hash,
         replay,
-        expected_target_nickname="phone",
+        expected_target_nickname="s25",
         expected_target_slot="mobile",
         expected_device_spki_sha256=dev_spki_sha,
         now_ms=now_ms + 250,
@@ -398,6 +419,7 @@ def render_sealed_config_java(
     relay_spki_pin: str,
     relay_next_spki_pin: str,
     queue_folder_hash: str,
+    device_nickname: str = "s25",
 ) -> str:
     """Render SealedConfig.java with SEALED_MODE = true and zero placeholders or private keys."""
     for label, val in [
@@ -411,6 +433,7 @@ def render_sealed_config_java(
     base64.b64decode(owner_spki_b64, validate=True)
     if "REPLACE_WITH_" in owner_spki_b64 or "PRIVATE" in owner_spki_b64:
         raise ValueError("Refusing to inject placeholder or private key into SealedConfig.java")
+    clean_nick = validate_nickname(device_nickname or "s25")
 
     return f"""package org.automatest.chaoscontrol;
 
@@ -419,11 +442,12 @@ import java.security.MessageDigest;
 import java.util.Locale;
 
 /**
- * Generated Owner-Locked SealedConfig for ChaosControl v3.0.1.
+ * Generated Owner-Locked SealedConfig for ChaosControl v{APP_VERSION}.
  * Contains ONLY stretched digests and public SPKI pins (zero private keys).
  */
 public final class SealedConfig {{
     public static final boolean SEALED_MODE = true;
+    public static final String DEVICE_NICKNAME = "{clean_nick}";
 
     public static final String OWNER_SUB_PBKDF2_SHA256 = "{owner_hash}";
     public static final String OWNER_ECDSA_SPKI_B64 = "{owner_spki_b64}";
@@ -612,6 +636,7 @@ def _discover_android_toolchain() -> dict[str, str] | None:
         str(Path.home() / "Android" / "Sdk"),
         "/opt/android-sdk",
         "/usr/lib/android-sdk",
+        "/usr/local/lib/android/sdk",
     ):
         if raw and Path(raw).is_dir():
             p = Path(raw).resolve()
@@ -727,7 +752,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             else relay_http_url
         )
 
-    device_nick = validate_nickname(getattr(args, "device_nickname", "") or "phone")
+    device_nick = validate_nickname(getattr(args, "device_nickname", "") or "s25")
     device_spki_sha = cc.spki_sha256_hex(vault["device_ecdh_pub_spki_b64"])
 
     # Initialize signed v3 registry.json (`0600`) in secrets_dir if not yet created
@@ -782,6 +807,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             relay_spki_pin=relay_pin,
             relay_next_spki_pin=relay_next_pin,
             queue_folder_hash=queue_folder_hash,
+            device_nickname=device_nick,
         )
         pkg_target_dir = (
             scratch_android
@@ -869,7 +895,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
     queue_line = args.drive_queue_id or "<set-your-private-drive-queue-folder-id>"
     results_line = args.drive_results_id or "<set-your-private-drive-results-folder-id>"
     setup_card_md = (
-        "# ChaosControl v3.0.1 — Sealed Multi-Device Zero-Popup Setup Card\n\n"
+        f"# ChaosControl v{APP_VERSION} — Sealed Multi-Device Zero-Popup Setup Card\n\n"
         f"- **Owner Identity Digest (`PBKDF2-HMAC-SHA256`, 210k)**: `{vault['owner_hash']}`\n"
         f"- **Owner Signing Key ID (`SHA-256(SPKI)`)**: `{vault['kid']}`\n"
         f"- **Owner Public `ECDSA P-256` SPKI (`OWNER_ECDSA_SPKI_B64`)**: `{vault['owner_pub_spki_b64']}`\n"
@@ -897,7 +923,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         if built_signed_apk
         else f"Verified Sealed Source Bundle -> {emitted_artifacts[0]} (javac_verified={javac_verified})"
     )
-    print("=== ChaosControl v3.0.1 Owner-Locked Seal Complete ===")
+    print(f"=== ChaosControl v{APP_VERSION} Owner-Locked Seal Complete ===")
     print(f"  Pre-Packaging Security Self-Test : {len(self_test_results)}/6 PASSED")
     print(f"  Owner Key ID (SHA-256 SPKI)      : {vault['kid']}")
     print(f"  Owner PBKDF2-SHA256 (210k)       : {vault['owner_hash'][:16]}...{vault['owner_hash'][-8:]}")
@@ -962,6 +988,22 @@ def cmd_pair_phone(args: argparse.Namespace) -> int:
     return 0
 
 
+def _relay_post_json(relay_url: str, path: str, secret: str, payload: dict[str, Any]) -> dict[str, Any]:
+    req = urllib.request.Request(
+        f"{relay_url.rstrip('/')}{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "User-Agent": GOOGLE_AGENT_UA,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {secret}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def cmd_enroll_desktop(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
     vault = cc.generate_owner_vault(secrets_dir, owner_identifier=args.owner_email or "owner@example.com")
@@ -979,27 +1021,72 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
     else:
         spki_b64 = pub_path.read_text(encoding="utf-8").strip()
 
-    entry = registry.enroll_device(
-        slot="desktop",
-        nickname=clean_nick,
-        platform=args.platform,
-        device_spki_b64=spki_b64,
-        aliases=aliases,
-        rotate=bool(args.rotate),
+    existing_desk = registry.get_active_device("desktop")
+    if (
+        existing_desk is not None
+        and not args.rotate
+        and getattr(args, "reconnect", False)
+        and existing_desk.get("nickname") == clean_nick
+    ):
+        entry = existing_desk
+    else:
+        entry = registry.enroll_device(
+            slot="desktop",
+            nickname=clean_nick,
+            platform=args.platform,
+            device_spki_b64=spki_b64,
+            aliases=aliases,
+            rotate=bool(args.rotate),
+        )
+
+    relay_url_arg = (getattr(args, "relay_url", "") or os.environ.get("CHAOS_RELAY_URL", "")).strip()
+    if relay_url_arg:
+        _write_0600(
+            secrets_dir / "desktop_relay_config.json",
+            json.dumps({"relay_http_url": relay_url_arg.rstrip("/")}, indent=2, sort_keys=True) + "\n",
+        )
+
+    relay_heartbeat: dict[str, Any] | None = None
+    daemon_mod = _load_desktop_daemon_mod()
+    resolved_url, resolved_sec = daemon_mod.resolve_desktop_relay_credentials(
+        secrets_dir,
+        explicit_relay_url=relay_url_arg,
+        relay_secret_env=getattr(args, "relay_secret_env", "CHAOS_RELAY_SECRET"),
     )
+    if resolved_url and len(resolved_sec) >= 16:
+        try:
+            relay_heartbeat = _relay_post_json(
+                resolved_url,
+                "/devices/heartbeat",
+                resolved_sec,
+                {
+                    "slot": "desktop",
+                    "nickname": entry["nickname"],
+                    "platform": entry["platform"],
+                    "device_id": entry["device_id"],
+                    "capabilities": entry["capabilities"],
+                    "reconnect": True,
+                },
+            )
+            server_nick = str((relay_heartbeat or {}).get("nickname") or "").strip()
+            if server_nick and server_nick != entry["nickname"]:
+                entry = registry.rename_device("desktop", server_nick)
+        except Exception as exc:
+            relay_heartbeat = {"ok": False, "error": str(exc)}
 
     manifest_info = None
     if args.service_manifest_out or args.install_service:
         svc_mod = _load_install_service_mod()
         manifest_info = svc_mod.write_service_manifest(
             args.platform,
-            nickname=clean_nick,
+            nickname=entry["nickname"],
             secrets_dir=secrets_dir,
             workspace_root=args.workspace_root or str(Path.cwd()),
+            relay_url=resolved_url,
             output_path=args.service_manifest_out or None,
         )
 
-    out_summary = {
+    out_summary: dict[str, Any] = {
         "ok": True,
         "device": {
             "nickname": entry["nickname"],
@@ -1011,7 +1098,77 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
         },
         "service_manifest": manifest_info,
     }
+    if relay_heartbeat is not None:
+        out_summary["relay_heartbeat"] = relay_heartbeat
     print(json.dumps(out_summary, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_reconnect_desktop(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    vault = cc.generate_owner_vault(secrets_dir)
+    registry = DeviceRegistry(vault)
+    desk = (
+        registry.get_active_device(args.nickname)
+        if getattr(args, "nickname", "")
+        else registry.get_active_device("desktop")
+    )
+    if desk is None or desk.get("slot") != "desktop":
+        raise SystemExit("No enrolled desktop device found in registry.json; run `enroll-desktop` first.")
+
+    daemon_mod = _load_desktop_daemon_mod()
+    resolved_url, resolved_sec = daemon_mod.resolve_desktop_relay_credentials(
+        secrets_dir,
+        explicit_relay_url=(args.relay_url or "https://chaos-control-relay.onrender.com").strip(),
+        relay_secret_env=args.relay_secret_env,
+    )
+    if not resolved_url or len(resolved_sec) < 16:
+        raise SystemExit(
+            f"Relay secret missing; set {args.relay_secret_env} or import pairing vault JSON in {secrets_dir}."
+        )
+
+    try:
+        _relay_post_json(
+            resolved_url,
+            "/devices/disconnect",
+            resolved_sec,
+            {"slot": "desktop", "action": "reconnect"},
+        )
+        hb = _relay_post_json(
+            resolved_url,
+            "/devices/heartbeat",
+            resolved_sec,
+            {
+                "slot": "desktop",
+                "nickname": desk["nickname"],
+                "platform": desk["platform"],
+                "device_id": desk.get("device_id", ""),
+                "capabilities": desk.get("capabilities", []),
+                "reconnect": True,
+            },
+        )
+    except urllib.error.HTTPError as he:
+        err = he.read().decode("utf-8", errors="replace") if he.fp is not None else ""
+        raise SystemExit(f"Relay HTTP {he.code}: {err}") from he
+
+    server_nick = str(hb.get("nickname") or desk["nickname"]).strip()
+    if server_nick and server_nick != desk["nickname"]:
+        desk = registry.rename_device("desktop", server_nick)
+    registry.touch_heartbeat("desktop")
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "slot": "desktop",
+                "nickname": desk["nickname"],
+                "online": bool(hb.get("online", True)),
+                "disconnected_by_user": bool(hb.get("disconnected_by_user", False)),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
     return 0
 
 
@@ -1024,7 +1181,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
-                    "version": "3.0",
+                    "version": "3.1",
                     "active_count": len(devices),
                     "devices": devices,
                     "revoked_spki_count": len(registry.revoked_spkis),
@@ -1036,7 +1193,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
         )
         return 0
 
-    print(f"ChaosControl v3.0.1 Active Devices ({len(devices)}/2 slots):")
+    print(f"ChaosControl v{APP_VERSION} Active Devices ({len(devices)}/2 slots):")
     if not devices:
         print("  (no devices enrolled)")
     for d in devices:
@@ -1145,7 +1302,7 @@ def cmd_self_test(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="chaos-control",
-        description="ChaosControl v3.0.1 Multi-Device Zero-Popup Owner-Locked APK Builder & Task Router",
+        description=f"ChaosControl v{APP_VERSION} Multi-Device Zero-Popup Owner-Locked APK Builder & Task Router",
     )
     sub = p.add_subparsers(dest="subcmd", required=True)
 
@@ -1158,7 +1315,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--keystore-alias", default="", help="Optional key alias inside PKCS#12 keystore (password via env CHAOS_KS_PASS)")
     p_init.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint (e.g. wss://relay.example.com/ws) to embed in scratch APK")
     p_init.add_argument("--relay-secret-env", default="", help="Optional env var name (e.g. CHAOS_RELAY_SECRET) holding 64-hex relay HMAC secret")
-    p_init.add_argument("--device-nickname", default="phone", help="Nickname for the mobile slot in registry.json (default: phone)")
+    p_init.add_argument("--device-nickname", default="s25", help="Nickname for the mobile slot in registry.json (default: s25)")
     p_init.add_argument("--drive-queue-id", default="", help="Optional private Google Drive queue folder ID")
     p_init.add_argument("--drive-results-id", default="", help="Optional private Google Drive results folder ID")
     p_init.add_argument("--relay-spki-pin", default="", help="Optional 64-char SHA-256 hex leaf SPKI pin of relay")
@@ -1171,7 +1328,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument(
         "--output",
-        default="dist/chaos-control-v3.0.1.apk",
+        default=f"dist/chaos-control-v{APP_VERSION}.apk",
         help="Destination path for sealed signed APK (or bundle base path)",
     )
     p_init.add_argument(
@@ -1218,11 +1375,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_desk.add_argument("--platform", choices=["linux", "windows", "macos"], required=True)
     p_desk.add_argument("--aliases", default="", help="Comma-separated custom aliases")
     p_desk.add_argument("--rotate", action="store_true", help="Rotate existing desktop slot and tombstone old SPKI")
+    p_desk.add_argument("--reconnect", action="store_true", help="Re-enable desktop presence on live relay if previously disconnected")
+    p_desk.add_argument("--relay-url", default="", help="Optional HTTPS URL of live ChaosControl Relay for immediate heartbeat")
+    p_desk.add_argument("--relay-secret-env", default="CHAOS_RELAY_SECRET", help="Env var holding Relay Bearer secret")
     p_desk.add_argument("--install-service", action="store_true", help="Write user-level OS background daemon manifest")
     p_desk.add_argument("--service-manifest-out", default="", help="Optional custom output path for service manifest")
     p_desk.add_argument("--workspace-root", default="", help="Allowed workspace root for cli.exec_scoped")
     p_desk.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
     p_desk.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_reconn = sub.add_parser(
+        "reconnect-desktop",
+        help="Re-enable a paired desktop node on ChaosControl Relay after a mobile disconnect.",
+    )
+    p_reconn.add_argument("--nickname", default="", help="Optional desktop nickname (defaults to active desktop slot)")
+    p_reconn.add_argument("--relay-url", default="", help="HTTPS URL of ChaosControl Relay")
+    p_reconn.add_argument("--relay-secret-env", default="CHAOS_RELAY_SECRET", help="Env var holding Relay Bearer secret")
+    p_reconn.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
     p_devs = sub.add_parser("devices", help="List enrolled mobile and desktop devices from signed registry.json.")
     p_devs.add_argument("--json", action="store_true", help="Output machine-readable JSON")
@@ -1263,6 +1432,7 @@ def main(argv: list[str] | None = None) -> int:
         "seal-task": cmd_seal_task,
         "pair-phone": cmd_pair_phone,
         "enroll-desktop": cmd_enroll_desktop,
+        "reconnect-desktop": cmd_reconnect_desktop,
         "devices": cmd_devices,
         "dispatch": cmd_dispatch,
         "revoke": cmd_revoke,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deterministic zero-Gradle / pure-CLI Android API 35 APK builder for org.automatest.chaoscontrol (ChaosControl v3.0.1).
+# Deterministic zero-Gradle / pure-CLI Android API 35 APK builder for org.automatest.chaoscontrol (ChaosControl v3.1.0).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,7 +66,7 @@ with zipfile.ZipFile(apk, "a") as zf:
 echo "[6/6] Signing with RSA-4096 PKCS#12 release certificate (APK Signature Scheme v2 + v3)..."
 : "${SIGNING_P12_PATH:?SIGNING_P12_PATH is required}"
 : "${SIGNING_KS_PASS:?SIGNING_KS_PASS is required}"
-OUT_APK="${OUTPUT_APK_PATH:-$BUILD_DIR/chaos-control-v3.0.1.apk}"
+OUT_APK="${OUTPUT_APK_PATH:-$BUILD_DIR/chaos-control-v3.1.0.apk}"
 ALIAS_ARGS=()
 if [[ -n "${SIGNING_KS_ALIAS:-}" ]]; then
   ALIAS_ARGS=(--ks-key-alias "$SIGNING_KS_ALIAS")

@@ -15,6 +15,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -26,7 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Android 14-17 hardened Foreground Service holding the outbound TLS 1.3 WebSocket
  * to the ChaosControl Relay so Gemini can execute background VirtualDisplay tasks anytime.
- * Supports ChaosEnvelope v2 and v3 Zero-Trust E2EE owner-locked admission + shaft-mcp mobile actions.
+ * Supports ChaosEnvelope v2 and v3 Zero-Trust E2EE owner-locked admission, shaft-mcp mobile actions,
+ * and Relay v1.3.0 multi-device presence (`device_hello`), rename, and remote disconnect events.
  */
 public final class ChaosRelayService extends Service {
     static final String ACTION_START = "org.automatest.chaoscontrol.START_RELAY";
@@ -99,7 +102,11 @@ public final class ChaosRelayService extends Service {
                 try {
                     mgr.setRelayState("CONNECTING");
                     updateNotification("Connecting to Gemini Relay...");
-                    URI uri = URI.create(url.contains("?") ? (url + "&role=phone") : (url + "?role=phone"));
+                    String nick = cfg.deviceNickname();
+                    String encNick = URLEncoder.encode(nick, StandardCharsets.UTF_8.name());
+                    String sep = url.contains("?") ? "&" : "?";
+                    URI uri = URI.create(
+                            url + sep + "role=phone&slot=mobile&nickname=" + encNick + "&platform=android");
                     Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
                     activeSocket = ws;
                     ws.connect(12_000);
@@ -157,6 +164,28 @@ public final class ChaosRelayService extends Service {
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
         try {
             JSONObject msg = new JSONObject(rawText);
+
+            // Handle Relay v1.3.0+ informational event frames safely without touching RPC id parsing
+            String event = msg.optString("event", "");
+            if (!event.isEmpty()) {
+                String slot = msg.optString("slot", "mobile");
+                if ("device_renamed".equals(event)) {
+                    String renamed = msg.optString("nickname", "").trim();
+                    if ("mobile".equals(slot) && !renamed.isEmpty()) {
+                        cfg.setDeviceNickname(renamed);
+                        mgr.appendLog("Renamed mobile device to '" + renamed + "'.");
+                    }
+                } else if ("remote_disconnect".equals(event)) {
+                    if ("mobile".equals(slot)) {
+                        running.set(false);
+                        mgr.appendLog("Disconnected from mobile device manager.");
+                        stopEverything();
+                        stopSelf();
+                    }
+                }
+                return;
+            }
+
             String type = msg.optString("type", "");
             if ("challenge".equals(type)) {
                 String nonce = msg.getString("nonce");
@@ -164,6 +193,8 @@ public final class ChaosRelayService extends Service {
                 JSONObject auth = new JSONObject()
                         .put("type", "auth")
                         .put("hmac", hmac)
+                        .put("slot", "mobile")
+                        .put("platform", "android")
                         .put("device", Build.MANUFACTURER + " " + Build.MODEL)
                         .put("nickname", cfg.deviceNickname())
                         .put("sdk", Build.VERSION.SDK_INT)
@@ -171,10 +202,22 @@ public final class ChaosRelayService extends Service {
                         .put("sealed", SealedConfig.SEALED_MODE);
                 ws.sendText(auth.toString());
             } else if ("authed".equals(type)) {
+                String serverNick = msg.optString("nickname", "").trim();
+                if (!serverNick.isEmpty() && !serverNick.equals(cfg.deviceNickname())) {
+                    cfg.setDeviceNickname(serverNick);
+                }
+                JSONObject hello = new JSONObject()
+                        .put("type", "device_hello")
+                        .put("slot", "mobile")
+                        .put("nickname", cfg.deviceNickname())
+                        .put("platform", "android")
+                        .put("device", Build.MANUFACTURER + " " + Build.MODEL);
+                ws.sendText(hello.toString());
+
                 mgr.setRelayState("CONNECTED");
                 mgr.appendLog("Authenticated with Gemini Relay (TLS + HMAC-SHA256"
                         + (SealedConfig.SEALED_MODE ? " + Sealed E2EE v3" : "") + ").");
-                updateNotification("Connected - Ready for Gemini background tasks");
+                updateNotification("Connected (" + cfg.deviceNickname() + ") - Ready for Gemini tasks");
             } else if ("error".equals(type)) {
                 mgr.appendLog("Relay error: " + msg.optString("error"));
             } else if ("rpc".equals(type)) {

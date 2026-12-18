@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-install_service.py - Least-Privilege User-Level Background Service Installer for ChaosControl v3.0.1.
+install_service.py - Least-Privilege User-Level Background Service Installer for ChaosControl v3.1.0.
 
 Generates zero-root / zero-UAC user service manifests across:
   - Linux   (`systemd --user`: `~/.config/systemd/user/chaos-control-desktop.service`)
@@ -41,6 +41,7 @@ def render_service_manifest(
     nickname: str,
     secrets_dir: str | Path,
     workspace_root: str | Path,
+    relay_url: str = "",
     python_executable: str | None = None,
     daemon_script: str | Path | None = None,
 ) -> str:
@@ -54,16 +55,18 @@ def render_service_manifest(
     )
     sec_dir = str(Path(secrets_dir).expanduser().resolve())
     ws_root = str(Path(workspace_root).expanduser().resolve())
+    clean_relay = (relay_url or "").strip()
+    relay_tail = f' --relay-url "{clean_relay}"' if clean_relay else ""
 
     if plat == "linux":
         return (
             "[Unit]\n"
-            "Description=ChaosControl v3.0.1 Zero-Popup Standalone Desktop Agent\n"
+            "Description=ChaosControl v3.1.0 Zero-Popup Standalone Desktop Agent\n"
             "After=network-online.target\n\n"
             "[Service]\n"
             "Type=simple\n"
             f'ExecStart="{py_exe}" "{daemon_py}" --nickname "{clean_nick}" '
-            f'--secrets-dir "{sec_dir}" --workspace-root "{ws_root}"\n'
+            f'--secrets-dir "{sec_dir}" --workspace-root "{ws_root}"{relay_tail}\n'
             "Restart=on-failure\n"
             "RestartSec=5\n"
             "NoNewPrivileges=true\n"
@@ -75,7 +78,7 @@ def render_service_manifest(
     if plat == "windows":
         esc_py = html.escape(py_exe, quote=True)
         args_str = html.escape(
-            f'"{daemon_py}" --nickname "{clean_nick}" --secrets-dir "{sec_dir}" --workspace-root "{ws_root}"',
+            f'"{daemon_py}" --nickname "{clean_nick}" --secrets-dir "{sec_dir}" --workspace-root "{ws_root}"{relay_tail}',
             quote=True,
         )
         esc_ws = html.escape(ws_root, quote=True)
@@ -121,6 +124,8 @@ def render_service_manifest(
             "--workspace-root",
             ws_root,
         ]
+        if clean_relay:
+            items.extend(["--relay-url", clean_relay])
         xml_args = "\n".join(f"      <string>{html.escape(it)}</string>" for it in items)
         return (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -153,6 +158,7 @@ def write_service_manifest(
     nickname: str,
     secrets_dir: str | Path,
     workspace_root: str | Path,
+    relay_url: str = "",
     output_path: str | Path | None = None,
 ) -> dict[str, Any]:
     target = (
@@ -165,6 +171,7 @@ def write_service_manifest(
         nickname=nickname,
         secrets_dir=secrets_dir,
         workspace_root=workspace_root,
+        relay_url=relay_url,
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
