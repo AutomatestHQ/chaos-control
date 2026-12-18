@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import secrets
 import time
 from typing import Any, Callable
@@ -379,8 +380,8 @@ class CampaignRunner:
             raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "CampaignApprovalLease required")
         self.budget_guard.lock_from_lease(lease)
 
-        containers = [k for k in ("steps", "item_groups", "waves") if plan.get(k) is not None]
-        if len(containers) > 1 or ("cmd" in plan and ("steps" in plan or "item_groups" in plan or "waves" in plan)):
+        containers = [k for k in ("cmd", "steps", "item_groups", "waves") if k in plan]
+        if len(containers) > 1:
             raise cc.ChaosSecurityError(
                 "PAYLOAD_INVALID",
                 f"Campaign plan cannot mix action containers {containers}",
@@ -457,7 +458,7 @@ class CampaignRunner:
 
         executed_actions: list[dict[str, Any]] = []
         unexpected_findings: list[dict[str, Any]] = []
-        seen_wave_indices: set[int] = set()
+        last_wave_index: int | None = None
         stop_bg_calls = 0
         transport_aborted = False
 
@@ -466,7 +467,11 @@ class CampaignRunner:
                 raw_w_idx = wave.get("wave_index", w_pos)
                 if isinstance(raw_w_idx, bool):
                     raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "wave_index cannot be boolean")
+                if not isinstance(raw_w_idx, (int, float, str)):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
                 if isinstance(raw_w_idx, float) and (not math.isfinite(raw_w_idx) or not raw_w_idx.is_integer()):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                if isinstance(raw_w_idx, str) and not re.fullmatch(r"-?[0-9]+", raw_w_idx.strip()):
                     raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
                 try:
                     w_idx = int(raw_w_idx)
@@ -474,9 +479,14 @@ class CampaignRunner:
                     raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}") from exc
                 if w_idx < 0 or w_idx >= lease.max_waves:
                     raise cc.ChaosSecurityError("WAVE_BUDGET_EXCEEDED", f"wave_index {w_idx} out of bounds")
-                if w_idx in seen_wave_indices:
-                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Duplicate wave_index: {w_idx}")
-                seen_wave_indices.add(w_idx)
+                if last_wave_index is not None and w_idx <= last_wave_index:
+                    if w_idx == last_wave_index:
+                        raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Duplicate wave_index: {w_idx}")
+                    raise cc.ChaosSecurityError(
+                        "CAMPAIGN_LEASE_INVALID",
+                        f"wave_index must be strictly ascending: {w_idx} <= {last_wave_index}",
+                    )
+                last_wave_index = w_idx
                 scroll_steps = wave.get("scroll_steps") or []
                 scroll_failed = False
                 if scroll_steps:

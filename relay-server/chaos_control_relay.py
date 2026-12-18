@@ -702,11 +702,6 @@ def _strict_duration_ms(val: Any) -> int:
         if not math.isfinite(val) or not val.is_integer():
             raise ValueError("non-integral or non-finite duration_ms")
         return int(val)
-    if isinstance(val, str):
-        s = val.strip()
-        if not re.fullmatch(r"[+-]?[0-9]+", s):
-            raise ValueError("non-integral duration_ms string")
-        return int(s)
     raise ValueError("invalid duration_ms type")
 
 
@@ -914,7 +909,7 @@ def _verify_plaintext_lease_digests(
             else _canonical_steps_sha256_fallback(doc["item_groups"])
         )
         if not lease_steps_sha or not hmac.compare_digest(
-            lease_steps_sha.encode("ascii"), actual_steps_sha.encode("ascii")
+            lease_steps_sha.encode("utf-8"), actual_steps_sha.encode("utf-8")
         ):
             raise ValueError("STEPS_DIGEST_MISMATCH: item_groups digest does not match campaign_lease.steps_sha256")
     elif isinstance(doc.get("waves"), list):
@@ -924,7 +919,7 @@ def _verify_plaintext_lease_digests(
             else _canonical_steps_sha256_fallback(doc["waves"])
         )
         if not lease_steps_sha or not hmac.compare_digest(
-            lease_steps_sha.encode("ascii"), actual_steps_sha.encode("ascii")
+            lease_steps_sha.encode("utf-8"), actual_steps_sha.encode("utf-8")
         ):
             raise ValueError("STEPS_DIGEST_MISMATCH: waves digest does not match campaign_lease.steps_sha256")
     elif isinstance(doc.get("steps"), list):
@@ -934,19 +929,20 @@ def _verify_plaintext_lease_digests(
             else _canonical_steps_sha256_fallback(doc["steps"])
         )
         if not lease_steps_sha or not hmac.compare_digest(
-            lease_steps_sha.encode("ascii"), actual_steps_sha.encode("ascii")
+            lease_steps_sha.encode("utf-8"), actual_steps_sha.encode("utf-8")
         ):
             raise ValueError("STEPS_DIGEST_MISMATCH: steps digest does not match campaign_lease.steps_sha256")
     if "approved_items" in doc:
+        approved_items = doc.get("approved_items")
+        if approved_items is None:
+            approved_items = doc.get("waves") or doc.get("item_groups") or doc.get("steps") or []
         pdig = str(lease_obj.get("plan_digest_sha256") or "").strip().lower()
         actual_pdig = (
-            _chaos_crypto.compute_plan_digest_sha256(doc["approved_items"])
+            _chaos_crypto.compute_plan_digest_sha256(approved_items)
             if _chaos_crypto is not None
-            else _canonical_steps_sha256_fallback(
-                doc["approved_items"] if doc["approved_items"] is not None else []
-            )
+            else _canonical_steps_sha256_fallback(approved_items)
         )
-        if not hmac.compare_digest(pdig.encode("ascii"), actual_pdig.encode("ascii")):
+        if not hmac.compare_digest(pdig.encode("utf-8"), actual_pdig.encode("utf-8")):
             raise ValueError("PLAN_DIGEST_MISMATCH: approved_items digest does not match campaign_lease.plan_digest_sha256")
 
 
@@ -955,10 +951,14 @@ def _validate_phase0_relay_payload(payload: dict[str, Any]) -> None:
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: contains_mutations=True rejected in INVESTIGATE")
     if "waves" in payload:
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] forbidden in INVESTIGATE")
+    if "cmd" in payload and any(k in payload for k in ("steps", "item_groups", "waves")):
+        raise Phase0MutationForbiddenError(
+            "PHASE0_MUTATION_FORBIDDEN: cannot mix 'cmd' with 'steps', 'item_groups', or 'waves' in INVESTIGATE"
+        )
     if _chaos_crypto is not None:
         if any(k in payload for k in ("cmd", "steps", "item_groups", "waves")):
             try:
-                _chaos_crypto.validate_phase0_investigate_steps(payload)
+                _chaos_crypto.validate_phase0_investigate_steps(payload, slot="mobile")
             except _chaos_crypto.ReadOnlyViolationError as exc:
                 raise Phase0MutationForbiddenError(str(exc)) from exc
         return
@@ -966,10 +966,6 @@ def _validate_phase0_relay_payload(payload: dict[str, Any]) -> None:
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] forbidden in INVESTIGATE")
     if _FALLBACK_FORBIDDEN_KEYS.intersection(str(k).strip().lower() for k in payload.keys()):
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: forbidden shell key in INVESTIGATE")
-    if "cmd" in payload and any(k in payload for k in ("steps", "item_groups", "waves")):
-        raise Phase0MutationForbiddenError(
-            "PHASE0_MUTATION_FORBIDDEN: cannot mix 'cmd' with 'steps', 'item_groups', or 'waves' in INVESTIGATE"
-        )
     if "steps" in payload:
         raw_steps = payload.get("steps")
         if not isinstance(raw_steps, list) or not raw_steps or not all(_fallback_check_readonly_step(s) for s in raw_steps):
@@ -2728,6 +2724,7 @@ async def _handle_devices_heartbeat(
     other_rec = state.devices[other_slot]
     other_nick = str(other_rec.get("nickname") or "") if other_rec.get("enrolled") else ""
 
+    clear_renamed = False
     if rec.get("enrolled") and rec.get("renamed_on_server") and rec.get("nickname") and not override:
         auth_nick = str(rec["nickname"])
     else:
@@ -2749,23 +2746,11 @@ async def _handle_devices_heartbeat(
             )
             return
         auth_nick = cand
-        if override:
-            rec["renamed_on_server"] = False
+        clear_renamed = override
 
-    rec["enrolled"] = True
-    rec["nickname"] = auth_nick
-    rec["platform"] = plat
-    rec["last_seen_ms"] = now_ms
-    rec["disconnected_by_user"] = False
-    if body.get("device_id") is not None:
-        rec["device_id"] = str(body.get("device_id") or "")[:128]
-    if isinstance(body.get("capabilities"), list):
-        rec["capabilities"] = [str(c) for c in body["capabilities"] if str(c).strip()][:32]
-    elif not rec["capabilities"]:
-        rec["capabilities"] = list(
-            DEFAULT_MOBILE_CAPABILITIES if slot == "mobile" else DEFAULT_DESKTOP_CAPABILITIES
-        )
-    if isinstance(body.get("readiness"), dict):
+    sanitized_readiness: Any = None
+    has_readiness = isinstance(body.get("readiness"), dict)
+    if has_readiness:
         _READINESS_SECRET_SUBSTRS = (
             "secret",
             "password",
@@ -2803,7 +2788,7 @@ async def _handle_devices_heartbeat(
             "pem",
         )
         _READINESS_SECRET_VAL_RE = re.compile(
-            r"(?i)(?:bearer\s+\S{8,}|basic\s+\S{8,}|\bsk-[A-Za-z0-9_-]{12,}|\bxox[baprs]-[A-Za-z0-9-]{8,}|-----BEGIN\s+|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)"
+            r"(?i)(?:bearer\s+\S{8,}|\bbasic\s+(?-i:(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[a-z][A-Z]|[A-Z][a-z]))[A-Za-z0-9+/=]{12,})|\bsk-[A-Za-z0-9_-]{12,}|\bxox[baprs]-[A-Za-z0-9-]{8,}|-----BEGIN\s+|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)"
         )
 
         def _sanitize_readiness(obj: Any, depth: int = 0) -> Any:
@@ -2847,6 +2832,23 @@ async def _handle_devices_heartbeat(
                 {"ok": False, "error": "readiness payload exceeds 16 KiB limit"},
             )
             return
+
+    if clear_renamed:
+        rec["renamed_on_server"] = False
+    rec["enrolled"] = True
+    rec["nickname"] = auth_nick
+    rec["platform"] = plat
+    rec["last_seen_ms"] = now_ms
+    rec["disconnected_by_user"] = False
+    if body.get("device_id") is not None:
+        rec["device_id"] = str(body.get("device_id") or "")[:128]
+    if isinstance(body.get("capabilities"), list):
+        rec["capabilities"] = [str(c) for c in body["capabilities"] if str(c).strip()][:32]
+    elif not rec["capabilities"]:
+        rec["capabilities"] = list(
+            DEFAULT_MOBILE_CAPABILITIES if slot == "mobile" else DEFAULT_DESKTOP_CAPABILITIES
+        )
+    if has_readiness:
         rec["readiness"] = sanitized_readiness
 
     state.save_devices_state()

@@ -1567,16 +1567,11 @@ def compute_steps_sha256(steps_or_task: list[dict[str, Any]] | dict[str, Any] | 
     Matches Java 17 ChaosEnvelopeVerifier.computeCanonicalStepsSha256 byte-for-byte.
     """
     if isinstance(steps_or_task, dict):
-        containers = [k for k in ("steps", "item_groups", "waves") if steps_or_task.get(k) is not None]
+        containers = [k for k in ("cmd", "steps", "item_groups", "waves") if k in steps_or_task]
         if len(containers) > 1:
             raise ChaosSecurityError(
                 "PAYLOAD_INVALID",
                 f"Task payload cannot mix action containers {containers}",
-            )
-        if "cmd" in steps_or_task and any(k in steps_or_task for k in ("steps", "item_groups", "waves")):
-            raise ChaosSecurityError(
-                "PAYLOAD_INVALID",
-                "Task payload cannot mix top-level 'cmd' with 'steps', 'item_groups', or 'waves'",
             )
         raw_steps = steps_or_task.get("steps")
         if isinstance(raw_steps, list):
@@ -1621,6 +1616,12 @@ def _extract_step_list(steps_or_task: list[dict[str, Any]] | dict[str, Any]) -> 
             out_list.append(s)
         return out_list
     if isinstance(steps_or_task, dict):
+        if "item_groups" in steps_or_task:
+            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating item_groups[]")
+        if "waves" in steps_or_task:
+            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating waves[]")
+        if "cmd" in steps_or_task and "steps" in steps_or_task:
+            raise ReadOnlyViolationError("Phase 0 INVESTIGATE cannot mix top-level 'cmd' with 'steps'")
         out: list[dict[str, Any]] = []
         if "cmd" in steps_or_task:
             out.append(steps_or_task)
@@ -1632,10 +1633,6 @@ def _extract_step_list(steps_or_task: list[dict[str, Any]] | dict[str, Any]) -> 
                 if not isinstance(s, dict):
                     raise ReadOnlyViolationError("Phase 0 step must be a JSON object")
                 out.append(s)
-        if "item_groups" in steps_or_task:
-            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating item_groups[]")
-        if "waves" in steps_or_task:
-            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating waves[]")
         return out
     raise ReadOnlyViolationError("Phase 0 payload must be a dict or list of step dicts")
 
@@ -1792,8 +1789,8 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
         )
 
     allowed_for_slot = MOBILE_ALLOWED_V3_COMMANDS if slot == "mobile" else DESKTOP_ALLOWED_V3_COMMANDS
-    containers = [k for k in ("steps", "item_groups", "waves") if task_dict.get(k) is not None]
-    if len(containers) > 1 or ("cmd" in task_dict and any(k in task_dict for k in ("steps", "item_groups", "waves"))):
+    containers = [k for k in ("cmd", "steps", "item_groups", "waves") if k in task_dict]
+    if len(containers) > 1:
         raise ChaosSecurityError(
             "PAYLOAD_INVALID",
             "Task payload cannot mix 'cmd', 'steps', 'item_groups', or 'waves'",
@@ -2833,7 +2830,7 @@ def open_and_verify_envelope_v3_with_lease(
         if clean_env_phase != "INVESTIGATE" and not batch_preauthorized:
             check_steps = list(task_dict["steps"]) if isinstance(task_dict.get("steps"), list) else []
             if "cmd" in task_dict:
-                check_steps.append({"cmd": task_dict["cmd"]})
+                check_steps.append(task_dict)
             if any(is_mutating_step(s) for s in check_steps if isinstance(s, dict)):
                 raise UnleasedMutationError(
                     "UNLEASED_MUTATION_FORBIDDEN: mutating v3 payload requires CampaignApprovalLease or batch_preauthorized=True"

@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.ArrayList;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -72,6 +73,8 @@ public final class ChaosEnvelopeVerifier {
     public static final String CAMPAIGN_SCHEMA_VERSION = "3.2";
     public static final double MIN_SCROLL_SWIPE_DIST_PX = 120.0;
     public static final long MIN_SCROLL_SWIPE_DURATION_MS = 180L;
+    private static final Pattern STRICT_DECIMAL_DOUBLE_RE =
+            Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
     public static final String KEYSTORE_ALIAS_DEVICE_EC = "chaos_control_device_p256_v2";
 
     private static final byte[] SIG_DOMAIN_PREFIX =
@@ -889,18 +892,28 @@ public final class ChaosEnvelopeVerifier {
         if (taskMap == null) {
             throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: null investigation payload");
         }
-        if (taskMap.containsKey("item_groups")) {
+        boolean hasCmd = taskMap.containsKey("cmd");
+        boolean hasSteps = taskMap.containsKey("steps");
+        boolean hasGroups = taskMap.containsKey("item_groups");
+        boolean hasWaves = taskMap.containsKey("waves");
+        if (hasCmd && (hasSteps || hasGroups || hasWaves)) {
+            throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: cannot mix cmd with steps, item_groups, or waves in INVESTIGATE");
+        }
+        if (hasGroups) {
             throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: item_groups forbidden in INVESTIGATE");
         }
-        if (taskMap.containsKey("waves")) {
+        if (hasWaves) {
             throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: waves forbidden in INVESTIGATE");
         }
         List<Map<String, Object>> steps = new ArrayList<>();
-        if (taskMap.containsKey("cmd")) {
+        if (hasCmd) {
             steps.add(taskMap);
         }
-        Object rawSteps = taskMap.get("steps");
-        if (rawSteps instanceof List) {
+        if (hasSteps) {
+            Object rawSteps = taskMap.get("steps");
+            if (!(rawSteps instanceof List)) {
+                throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: steps must be an array");
+            }
             for (Object item : (List<?>) rawSteps) {
                 if (!(item instanceof Map)) {
                     throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: step must be an object");
@@ -948,7 +961,7 @@ public final class ChaosEnvelopeVerifier {
         }
         int waveIndex = (int) waveIndexLong;
         int maxWaves = (int) maxWavesLong;
-        strictLeaseLong(leaseMap, "issued_at_ms", 0L);
+        long issuedAtMs = strictLeaseLong(leaseMap, "issued_at_ms", 0L);
         long expiresAtMs = strictLeaseLong(leaseMap, "expires_at_ms", 0L);
 
         if (cid.isEmpty() || planDigest.length() != 64) {
@@ -962,6 +975,9 @@ public final class ChaosEnvelopeVerifier {
         }
         if (!leaseStepsSha.isEmpty() && !constantTimeEqualsAscii(envelopeStepsSha256, leaseStepsSha)) {
             throw new SecurityException("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 mismatch");
+        }
+        if (issuedAtMs < 0L || expiresAtMs <= issuedAtMs || (expiresAtMs - issuedAtMs) > MAX_CAMPAIGN_TTL_MS) {
+            throw new SecurityException("TTL_WINDOW_INVALID: campaign_lease TTL window out of range");
         }
         if (nowMs > expiresAtMs) {
             throw new SecurityException("TTL_EXPIRED: campaign_lease expired");
@@ -1005,7 +1021,7 @@ public final class ChaosEnvelopeVerifier {
         existing.lastWaveIndex = waveIndex;
     }
 
-    private static String validateReadOnlySwipe(Map<String, Object> step) {
+    static String validateReadOnlySwipe(Map<String, Object> step) {
         final double dx;
         final double dy;
         if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
@@ -1050,7 +1066,7 @@ public final class ChaosEnvelopeVerifier {
         if (!leaseMap.containsKey(field)) {
             return defaultValue;
         }
-        Long parsed = parseStrictIntegralLongOrNull(leaseMap.get(field));
+        Long parsed = parseStrictIntegralLongOrNull(leaseMap.get(field), true);
         if (parsed == null) {
             throw new SecurityException("CAMPAIGN_LEASE_INVALID: " + field + " must be a finite integer");
         }
@@ -1065,8 +1081,8 @@ public final class ChaosEnvelopeVerifier {
         if (val instanceof Number) {
             d = ((Number) val).doubleValue();
         } else if (val instanceof String) {
-            String s = ((String) val).trim();
-            if (s.isEmpty()) {
+            String s = (String) val;
+            if (!STRICT_DECIMAL_DOUBLE_RE.matcher(s).matches()) {
                 return null;
             }
             try {
@@ -1081,6 +1097,10 @@ public final class ChaosEnvelopeVerifier {
     }
 
     private static Long parseStrictIntegralLongOrNull(Object val) {
+        return parseStrictIntegralLongOrNull(val, false);
+    }
+
+    private static Long parseStrictIntegralLongOrNull(Object val, boolean allowString) {
         if (val == null || val instanceof Boolean) {
             return null;
         }
@@ -1108,7 +1128,7 @@ public final class ChaosEnvelopeVerifier {
             }
             return (long) d;
         }
-        if (val instanceof String) {
+        if (allowString && val instanceof String) {
             String s = ((String) val).trim();
             if (s.isEmpty() || s.charAt(0) == '+') {
                 return null;
@@ -1174,13 +1194,12 @@ public final class ChaosEnvelopeVerifier {
 
     @SuppressWarnings("unchecked")
     public static String computeCanonicalStepsSha256(Map<String, Object> taskMap) {
-        int containerCount = 0;
         if (taskMap != null) {
-            if (taskMap.get("steps") != null) containerCount++;
-            if (taskMap.get("item_groups") != null) containerCount++;
-            if (taskMap.get("waves") != null) containerCount++;
-            if (containerCount > 1 || (taskMap.containsKey("cmd")
-                    && (taskMap.containsKey("steps") || taskMap.containsKey("item_groups") || taskMap.containsKey("waves")))) {
+            boolean hasSteps = taskMap.containsKey("steps");
+            boolean hasGroups = taskMap.containsKey("item_groups");
+            boolean hasWaves = taskMap.containsKey("waves");
+            int containerCount = (hasSteps ? 1 : 0) + (hasGroups ? 1 : 0) + (hasWaves ? 1 : 0);
+            if (containerCount > 1 || (taskMap.containsKey("cmd") && containerCount > 0)) {
                 throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
             }
         }

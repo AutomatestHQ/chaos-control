@@ -1,5 +1,7 @@
 package org.automatest.chaoscontrol;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -10,6 +12,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 
 /**
  * Pure-JDK-17 `shaft-mcp` v3 Mobile Action Adapter & Password-Node Scrubber for ChaosControl v3.0.1.
@@ -667,6 +670,11 @@ public final class ShaftMcpMobileAdapter {
             ))
     );
 
+    private static final double MIN_SCROLL_SWIPE_DIST_PX = 120.0;
+    private static final long MIN_SCROLL_SWIPE_DURATION_MS = 180L;
+    private static final Pattern STRICT_DECIMAL_DOUBLE_RE =
+            Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+
     private static void runRecoveryNavSafe(List<Map<String, Object>> recNav, StepExecutor executor) throws Exception {
         if (recNav == null || recNav.isEmpty()) return;
         for (Map<String, Object> rStep : recNav) {
@@ -675,19 +683,110 @@ public final class ShaftMcpMobileAdapter {
                 throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: non-readonly recovery_nav op '" + cmd + "'");
             }
             if ("swipe".equals(cmd) || "ui.swipe".equals(cmd)) {
-                double dx = rStep.containsKey("x1") && rStep.containsKey("x2")
-                        ? (double) (toLong(rStep.get("x2"), 0L) - toLong(rStep.get("x1"), 0L))
-                        : (double) toLong(rStep.get("dx"), 0L);
-                double dy = rStep.containsKey("y1") && rStep.containsKey("y2")
-                        ? (double) (toLong(rStep.get("y2"), 0L) - toLong(rStep.get("y1"), 0L))
-                        : (double) toLong(rStep.get("dy"), 0L);
-                long dur = toLong(rStep.get("duration_ms"), 0L);
-                if (Math.hypot(dx, dy) < 120.0 || dur < 180L) {
-                    throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: short/zero-delta swipe in recovery_nav");
+                String swipeErr = validateReadOnlySwipe(rStep);
+                if (swipeErr != null) {
+                    throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: " + swipeErr);
                 }
             }
             executor.execute(normalizeStepMap(rStep));
         }
+    }
+
+    // Mirrors ChaosEnvelopeVerifier.validateReadOnlySwipe without cross-class org.json coupling
+    // (pure-JDK standalone compilation verified by test_v3_multidevice.py).
+    static String validateReadOnlySwipe(Map<String, Object> step) {
+        final double dx;
+        final double dy;
+        if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
+            Double x1 = parseFiniteDoubleOrNull(step.get("x1"));
+            Double y1 = parseFiniteDoubleOrNull(step.get("y1"));
+            Double x2 = parseFiniteDoubleOrNull(step.get("x2"));
+            Double y2 = parseFiniteDoubleOrNull(step.get("y2"));
+            if (x1 == null || y1 == null || x2 == null || y2 == null) {
+                return "invalid swipe coordinates in recovery_nav";
+            }
+            dx = x2 - x1;
+            dy = y2 - y1;
+        } else if (step.containsKey("dx") || step.containsKey("dy")) {
+            Double dxObj = step.containsKey("dx") ? parseFiniteDoubleOrNull(step.get("dx")) : Double.valueOf(0.0);
+            Double dyObj = step.containsKey("dy") ? parseFiniteDoubleOrNull(step.get("dy")) : Double.valueOf(0.0);
+            if (dxObj == null || dyObj == null) {
+                return "invalid swipe coordinates in recovery_nav";
+            }
+            dx = dxObj;
+            dy = dyObj;
+        } else {
+            dx = 0.0;
+            dy = 0.0;
+        }
+        if (!Double.isFinite(dx) || !Double.isFinite(dy)) {
+            return "non-finite swipe delta in recovery_nav";
+        }
+        Long durMs = step.containsKey("duration_ms")
+                ? parseStrictIntegralLongOrNull(step.get("duration_ms"))
+                : Long.valueOf(0L);
+        if (durMs == null) {
+            return "invalid swipe duration_ms in recovery_nav";
+        }
+        double dist = Math.hypot(dx, dy);
+        if (!Double.isFinite(dist) || dist < MIN_SCROLL_SWIPE_DIST_PX || durMs < MIN_SCROLL_SWIPE_DURATION_MS) {
+            return "short/zero-delta swipe rejected in recovery_nav";
+        }
+        return null;
+    }
+
+    private static Double parseFiniteDoubleOrNull(Object val) {
+        if (val == null || val instanceof Boolean) {
+            return null;
+        }
+        final double d;
+        if (val instanceof Number) {
+            d = ((Number) val).doubleValue();
+        } else if (val instanceof String) {
+            String s = (String) val;
+            if (!STRICT_DECIMAL_DOUBLE_RE.matcher(s).matches()) {
+                return null;
+            }
+            try {
+                d = Double.parseDouble(s);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        } else {
+            return null;
+        }
+        return Double.isFinite(d) ? d : null;
+    }
+
+    private static Long parseStrictIntegralLongOrNull(Object val) {
+        if (val == null || val instanceof Boolean) {
+            return null;
+        }
+        if (val instanceof Byte || val instanceof Short || val instanceof Integer || val instanceof Long) {
+            return ((Number) val).longValue();
+        }
+        if (val instanceof BigInteger) {
+            try {
+                return ((BigInteger) val).longValueExact();
+            } catch (ArithmeticException ignored) {
+                return null;
+            }
+        }
+        if (val instanceof BigDecimal) {
+            try {
+                return ((BigDecimal) val).longValueExact();
+            } catch (ArithmeticException ignored) {
+                return null;
+            }
+        }
+        if (val instanceof Float || val instanceof Double) {
+            double d = ((Number) val).doubleValue();
+            if (!Double.isFinite(d) || Math.rint(d) != d || d < Long.MIN_VALUE || d >= 0x1.0p63) {
+                return null;
+            }
+            return (long) d;
+        }
+        return null;
     }
 
     // -------------------------------------------------------------------------

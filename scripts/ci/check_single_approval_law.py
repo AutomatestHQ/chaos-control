@@ -60,12 +60,20 @@ def _extract_python_frozenset(py_src: str, const_name: str) -> set[str]:
             return _eval(bindings[expr.id], seen | {expr.id})
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
             return _eval(expr.left, seen) | _eval(expr.right, seen)
-        if isinstance(expr, ast.Call) and len(expr.args) == 1 and isinstance(expr.args[0], (ast.Set, ast.List, ast.Tuple)):
-            return {
-                elt.value
-                for elt in expr.args[0].elts
-                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            }
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in ("frozenset", "set")
+            and len(expr.args) == 1
+            and not expr.keywords
+            and isinstance(expr.args[0], (ast.Set, ast.List, ast.Tuple))
+        ):
+            vals: set[str] = set()
+            for elt in expr.args[0].elts:
+                if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                    raise ValueError(f"Non-string element in {const_name}")
+                vals.add(elt.value)
+            return vals
         raise ValueError(f"Unsupported frozenset expression in {const_name}")
 
     if const_name not in bindings:

@@ -1000,9 +1000,18 @@ public final class V32ParityHarness {
                 {"steps": ok_steps, "approved_items": None},
                 {
                     "steps_sha256": relay_mod._canonical_steps_sha256_fallback(ok_steps),
-                    "plan_digest_sha256": relay_mod._canonical_steps_sha256_fallback([]),
+                    "plan_digest_sha256": relay_mod._canonical_steps_sha256_fallback(ok_steps),
                 },
             )
+            with self.assertRaises(ValueError) as r3_pd_fb:
+                relay_mod._verify_plaintext_lease_digests(
+                    {"steps": ok_steps, "approved_items": None},
+                    {
+                        "steps_sha256": relay_mod._canonical_steps_sha256_fallback(ok_steps),
+                        "plan_digest_sha256": relay_mod._canonical_steps_sha256_fallback([]),
+                    },
+                )
+            self.assertEqual(relay_mod._lease_err_code(str(r3_pd_fb.exception)), "PLAN_DIGEST_MISMATCH")
         finally:
             relay_mod._chaos_crypto = saved_cc
 
@@ -1240,7 +1249,7 @@ public final class V32ParityHarness {
             self.assertEqual(bd_ctx.exception.code, "PLAN_DIGEST_MISMATCH")
 
             # F9: CLI desktop campaign execute forwards epoch_guard=executor.epoch_guard
-            cli_plan = {"steps": [{"cmd": "ping", "generation_epoch": 0}]}
+            cli_plan = {"steps": [{"cmd": "ping", "generation_epoch": 1}]}
             cli_lease = runner.seal_lease(
                 cli_plan,
                 campaign_id="camp-f9-cli",
@@ -1319,6 +1328,27 @@ public final class V32ParityHarness {
                             session_id=f"s-f5-{idx}",
                         )
                     )
+                r3_ttl_envs = []
+                for idx, patch in enumerate((
+                    {"issued_at_ms": now_ms + 10_000, "expires_at_ms": now_ms + 5_000},
+                    {"issued_at_ms": now_ms, "expires_at_ms": now_ms + 900_001},
+                )):
+                    bad_lw = {**f5_base_lease, **patch}
+                    r3_ttl_envs.append(
+                        _raw_seal_v3(
+                            vault,
+                            f1_ig,
+                            target_nickname="s25",
+                            target_slot="mobile",
+                            target_spki=dev_spki,
+                            steps_sha=cc.compute_steps_sha256(f1_ig),
+                            lease_wire=bad_lw,
+                            batch_preauthorized=True,
+                            phase="EXECUTE_SILENTLY",
+                            seq=30 + idx,
+                            session_id=f"s-r3-ttl-{idx}",
+                        )
+                    )
 
                 td_p = Path(td) / "java_r2"
                 td_p.mkdir()
@@ -1326,6 +1356,8 @@ public final class V32ParityHarness {
                 (td_p / "f1_ig.json").write_text(json.dumps(f1_ig_env), encoding="utf-8")
                 for idx, fe in enumerate(f5_envs):
                     (td_p / f"f5_{idx}.json").write_text(json.dumps(fe), encoding="utf-8")
+                for idx, te in enumerate(r3_ttl_envs):
+                    (td_p / f"r3_ttl_{idx}.json").write_text(json.dumps(te), encoding="utf-8")
 
                 bg_src = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java").read_text(encoding="utf-8")
                 m_launcher = re.search(r"static boolean isLauncherPackage\(String pkg\)\s*\{.*?\n    \}", bg_src, re.S)
@@ -1457,6 +1489,100 @@ public final class R2RegressionHarness {{
             if (isLauncherPackage(nl)) throw new AssertionError("F14 unexpected launcher: " + nl);
         }}
 
+        // R3 #1: verifyReadOnlyInvestigationSteps rejects cmd + steps
+        Map<String, Object> r3MixedInv = new LinkedHashMap<>();
+        r3MixedInv.put("cmd", "ping");
+        r3MixedInv.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "ping")));
+        expectThrows("R3 #1 inv cmd+steps", "PHASE0_MUTATION_FORBIDDEN", () ->
+                ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(r3MixedInv));
+
+        // R3 #2: campaign_lease invalid TTL windows throw TTL_WINDOW_INVALID
+        for (int i = 0; i < 2; i++) {{
+            String ttlEnv = Files.readString(Paths.get(dir, "r3_ttl_" + i + ".json"), StandardCharsets.UTF_8);
+            expectThrows("R3 #2 ttl " + i, "TTL_WINDOW_INVALID", () ->
+                    v.verifyAndOpenV3Json(ttlEnv, e2eeKey, "s25", devSpki, nowMs));
+        }}
+
+        // R3 #4: executeItemGroups recovery_nav rejects malformed swipe and accepts finite integral swipe
+        Map<String, Object> r3BadRecSwipe = new LinkedHashMap<>();
+        r3BadRecSwipe.put("cmd", "ui.swipe");
+        r3BadRecSwipe.put("x1", 100.9);
+        r3BadRecSwipe.put("x2", 220.1);
+        r3BadRecSwipe.put("y1", "NaN");
+        r3BadRecSwipe.put("y2", 0);
+        r3BadRecSwipe.put("duration_ms", 180.5);
+        Map<String, Object> r3GrpBad = new LinkedHashMap<>();
+        r3GrpBad.put("item_id", "g_bad_rec");
+        r3GrpBad.put("preconditions", Collections.singletonMap("expect_header", "A"));
+        r3GrpBad.put("observed_state", Collections.singletonMap("header", "B"));
+        r3GrpBad.put("steps", Collections.emptyList());
+        r3GrpBad.put("recovery_nav", Collections.singletonList(r3BadRecSwipe));
+        expectThrows("R3 #4 bad recovery_nav swipe", "PHASE0_MUTATION_FORBIDDEN", () ->
+                ShaftMcpMobileAdapter.executeItemGroups(
+                        Collections.singletonList(r3GrpBad),
+                        step -> Collections.singletonMap("ok", Boolean.TRUE),
+                        null,
+                        null,
+                        0,
+                        nowMs));
+        Map<String, Object> r3GoodRecSwipe = new LinkedHashMap<>();
+        r3GoodRecSwipe.put("cmd", "ui.swipe");
+        r3GoodRecSwipe.put("x1", 100);
+        r3GoodRecSwipe.put("y1", 0);
+        r3GoodRecSwipe.put("x2", 240);
+        r3GoodRecSwipe.put("y2", 0);
+        r3GoodRecSwipe.put("duration_ms", 200);
+        Map<String, Object> r3GrpGood = new LinkedHashMap<>();
+        r3GrpGood.put("item_id", "g_good_rec");
+        r3GrpGood.put("preconditions", Collections.singletonMap("expect_header", "A"));
+        r3GrpGood.put("observed_state", Collections.singletonMap("header", "B"));
+        r3GrpGood.put("steps", Collections.emptyList());
+        r3GrpGood.put("recovery_nav", Collections.singletonList(r3GoodRecSwipe));
+        List<String> r3RecSeen = new ArrayList<>();
+        Map<String, Object> r3GoodRes = ShaftMcpMobileAdapter.executeItemGroups(
+                Collections.singletonList(r3GrpGood),
+                step -> {{
+                    r3RecSeen.add(String.valueOf(step.get("cmd")));
+                    return Collections.singletonMap("ok", Boolean.TRUE);
+                }},
+                null,
+                null,
+                0,
+                nowMs);
+        if (!Boolean.TRUE.equals(r3GoodRes.get("ok")) || r3RecSeen.isEmpty()) {{
+            throw new AssertionError("R3 #4 valid recovery_nav swipe failed: " + r3GoodRes + " seen=" + r3RecSeen);
+        }}
+
+        // R3 #7: reject string duration_ms and non-decimal x1 strings in Java
+        List<Map<String, Object>> r3BadSwipes = new ArrayList<>();
+        for (Object durVal : new Object[]{{"250", "+250"}}) {{
+            Map<String, Object> sw = new LinkedHashMap<>();
+            sw.put("cmd", "ui.swipe");
+            sw.put("x1", 0); sw.put("y1", 0); sw.put("x2", 500); sw.put("y2", 0);
+            sw.put("duration_ms", durVal);
+            r3BadSwipes.add(sw);
+        }}
+        for (String badX : new String[]{{"0x1p10", "200d", "200f"}}) {{
+            Map<String, Object> sw = new LinkedHashMap<>();
+            sw.put("cmd", "ui.swipe");
+            sw.put("x1", badX); sw.put("y1", 0); sw.put("x2", 500); sw.put("y2", 0);
+            sw.put("duration_ms", 250);
+            r3BadSwipes.add(sw);
+        }}
+        for (int i = 0; i < r3BadSwipes.size(); i++) {{
+            Map<String, Object> sw = r3BadSwipes.get(i);
+            expectThrows("R3 #7 swipe " + i, "PHASE0_MUTATION_FORBIDDEN", () ->
+                    ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(
+                            Collections.singletonMap("steps", Collections.singletonList(sw))));
+        }}
+
+        // R3 #9: steps + explicit null item_groups rejected in computeCanonicalStepsSha256
+        Map<String, Object> r3MixedNull = new LinkedHashMap<>();
+        r3MixedNull.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "ping")));
+        r3MixedNull.put("item_groups", null);
+        expectThrows("R3 #9 sha steps+item_groups:null", "CWE78_CMD_REJECTED", () ->
+                ChaosEnvelopeVerifier.computeCanonicalStepsSha256(r3MixedNull));
+
         System.out.println("R2_JAVA_REGRESSIONS_OK");
     }}
 }}
@@ -1529,14 +1655,15 @@ public final class R2RegressionHarness {{
                 st_w, b_w = await asyncio.to_thread(_post, "/batch", {"waves": ok_waves, "campaign_lease": w_lease})
                 drv_w = await relay_mod._execute_drive_task_payload(st, "t-f8", {"waves": ok_waves, "campaign_lease": w_lease})
 
-                # F12: extended _sanitize_readiness checks
+                # F12: extended _sanitize_readiness checks (benign fields survive; secrets & non-bool restore_token_present dropped)
                 st_hb, _ = await asyncio.to_thread(_post, "/devices/heartbeat", {
                     "slot": "desktop",
                     "nickname": "rog",
                     "platform": "linux",
                     "readiness": {
                         "background_ready": True,
-                        "restore_token_present": "yes",
+                        "restore_token_present": True,
+                        "v_basic_benign": "basic configuration",
                         "passphrase": "DROP_ME",
                         "privkey": "DROP_ME",
                         "sshkey": "DROP_ME",
@@ -1554,15 +1681,27 @@ public final class R2RegressionHarness {{
                     },
                 })
                 sanitized_f12 = dict(st.devices["desktop"]["readiness"])
+                prior_rec = dict(st.devices["desktop"])
 
-                # F13: >16 KiB readiness payload returns real HTTP 400
+                # F13: >16 KiB readiness payload returns real HTTP 400 without mutating prior rec
                 big_readiness = {f"k{i:02d}": "a" * 256 for i in range(64)}
                 st_big, b_big = await asyncio.to_thread(_post, "/devices/heartbeat", {
                     "slot": "desktop",
-                    "nickname": "rog",
-                    "platform": "linux",
+                    "nickname": "rog-overwritten",
+                    "platform": "macos",
+                    "device_id": "bad-dev",
+                    "override": True,
                     "readiness": big_readiness,
                 })
+                rec_after_big = dict(st.devices["desktop"])
+
+                st_hb_str, _ = await asyncio.to_thread(_post, "/devices/heartbeat", {
+                    "slot": "desktop",
+                    "nickname": "rog",
+                    "platform": "linux",
+                    "readiness": {"restore_token_present": "yes"},
+                })
+                sanitized_str_tok = dict(st.devices["desktop"]["readiness"])
 
                 return {
                     "shell": (st_shell, b_shell),
@@ -1570,7 +1709,11 @@ public final class R2RegressionHarness {{
                     "batch_w": (st_w, b_w),
                     "drv_w": drv_w,
                     "hb_status": st_hb,
+                    "hb_str_status": st_hb_str,
                     "sanitized": sanitized_f12,
+                    "sanitized_str_tok": sanitized_str_tok,
+                    "prior_rec": prior_rec,
+                    "rec_after_big": rec_after_big,
                     "big": (st_big, b_big),
                 }
             finally:
@@ -1592,15 +1735,239 @@ public final class R2RegressionHarness {{
         self.assertEqual(h["drv_w"]["error_code"], "UNSUPPORTED_CONTAINER")
 
         self.assertEqual(h["hb_status"], 200)
+        self.assertEqual(h["hb_str_status"], 200)
         san = h["sanitized"]
         dumped_san = json.dumps(san)
-        self.assertNotIn("restore_token_present", san)
+        self.assertTrue(san["background_ready"])
+        self.assertTrue(san["restore_token_present"])
+        self.assertEqual(san["v_basic_benign"], "basic configuration")
+        self.assertEqual(san["v_basic"], "[REDACTED]")
+        self.assertNotIn("restore_token_present", h["sanitized_str_tok"])
         self.assertNotIn("DROP_ME", dumped_san)
         self.assertNotIn("DROP_KEY", dumped_san)
         for leak in ("dXNlcjpwYXNz", "sk-abcdefghijkl1234", "xoxb-12345678-abc", ("-" * 5) + "BEGIN"):
             self.assertNotIn(leak, dumped_san)
         self.assertEqual(h["big"][0], 400)
         self.assertIn("16 KiB", h["big"][1]["error"])
+        self.assertEqual(h["rec_after_big"], h["prior_rec"])
+
+    def test_12_r3_delta_regressions(self) -> None:
+        import base64
+        import secrets as _secrets
+        import time as _time
+        import chaos_control_relay as relay_mod
+
+        now_ms = int(_time.time() * 1000)
+        runner = campaign_runner.CampaignRunner()
+
+        # R3 #1: _validate_phase0_relay_payload with _chaos_crypto loaded rejects cmd+steps and desktop op on mobile
+        self.assertIsNotNone(relay_mod._chaos_crypto)
+        with self.assertRaises(relay_mod.Phase0MutationForbiddenError):
+            relay_mod._validate_phase0_relay_payload(
+                {"phase": "INVESTIGATE", "cmd": "ping", "steps": [{"cmd": "ping"}]}
+            )
+        with self.assertRaises(relay_mod.Phase0MutationForbiddenError):
+            relay_mod._validate_phase0_relay_payload({"phase": "INVESTIGATE", "cmd": "browser.open"})
+
+        # R3 #3 & #8: Relay _verify_plaintext_lease_digests approved_items=None precedence & non-ASCII digests
+        ok_steps = [{"cmd": "ping"}]
+        ok_steps_sha = cc.compute_steps_sha256({"steps": ok_steps})
+        relay_mod._verify_plaintext_lease_digests(
+            {"steps": ok_steps, "approved_items": None},
+            {
+                "steps_sha256": ok_steps_sha,
+                "plan_digest_sha256": cc.compute_plan_digest_sha256(ok_steps),
+            },
+        )
+        with self.assertRaises(ValueError) as r3_pd_empty:
+            relay_mod._verify_plaintext_lease_digests(
+                {"steps": ok_steps, "approved_items": None},
+                {
+                    "steps_sha256": ok_steps_sha,
+                    "plan_digest_sha256": cc.compute_plan_digest_sha256([]),
+                },
+            )
+        self.assertEqual(relay_mod._lease_err_code(str(r3_pd_empty.exception)), "PLAN_DIGEST_MISMATCH")
+        with self.assertRaises(ValueError) as r3_na_steps:
+            relay_mod._verify_plaintext_lease_digests(
+                {"steps": ok_steps},
+                {"steps_sha256": "é" * 64},
+            )
+        self.assertEqual(relay_mod._lease_err_code(str(r3_na_steps.exception)), "STEPS_DIGEST_MISMATCH")
+        with self.assertRaises(ValueError) as r3_na_plan:
+            relay_mod._verify_plaintext_lease_digests(
+                {"steps": ok_steps, "approved_items": ok_steps},
+                {"steps_sha256": ok_steps_sha, "plan_digest_sha256": "é" * 64},
+            )
+        self.assertEqual(relay_mod._lease_err_code(str(r3_na_plan.exception)), "PLAN_DIGEST_MISMATCH")
+
+        # R3 #5: Desktop waves[] & item_groups[] report teardown_stop_bg_verified=False when stop_bg returns {ok: False}
+        with tempfile.TemporaryDirectory() as td:
+            vault = cc.generate_owner_vault(Path(td) / "secrets")
+            dev_spki = "e" * 64
+            for label, task_dict in (
+                ("waves", {"waves": [{"wave_index": 0, "steps": [{"cmd": "ping"}]}]}),
+                ("item_groups", {"item_groups": [{"item_id": "g1", "steps": [{"cmd": "ping"}]}]}),
+            ):
+                desk_exe = bridge_mod.DesktopBatchExecutor(
+                    nickname="rog",
+                    device_spki_sha256=dev_spki,
+                    allowed_workspace_roots=[td],
+                    platform_name="linux",
+                )
+                orig_exec = desk_exe.execute_step
+                desk_exe.execute_step = (  # type: ignore[method-assign]
+                    lambda st, _o=orig_exec: {"ok": False} if str(st.get("cmd") or "") == "stop_bg" else _o(st)
+                )
+                lease = runner.seal_lease(
+                    task_dict,
+                    campaign_id=f"camp-r3-stop-{label}",
+                    target_nickname="rog",
+                    target_slot="desktop",
+                    target_device_spki_sha256=dev_spki,
+                    owner_kid=vault["kid"],
+                    now_ms=now_ms,
+                )
+                env = cc.seal_task_envelope_v3(
+                    task_dict,
+                    vault,
+                    target_nickname="rog",
+                    target_slot="desktop",
+                    target_device_spki_sha256=dev_spki,
+                    campaign_lease=lease,
+                    strict_cmd_check=True,
+                    now_ms=now_ms,
+                )
+                res = desk_exe.execute_verified_envelope_v3(
+                    env,
+                    owner_pub_spki_b64=vault["owner_pub_spki_b64"],
+                    e2ee_key=vault["e2ee_master_key"],
+                    expected_owner_hash=vault["owner_hash"],
+                    replay_cache=cc.BoundedReplayCache(),
+                    now_ms=now_ms,
+                )
+                self.assertFalse(res["teardown_stop_bg_verified"], f"{label} should report stop_bg failure")
+
+            # R3 #6: unleased non-INVESTIGATE top-level valid scroll swipe accepted
+            scroll_task = {"cmd": "ui.swipe", "x1": 0, "y1": 0, "x2": 500, "y2": 0, "duration_ms": 300}
+            nonce = _secrets.token_bytes(16)
+            iv = _secrets.token_bytes(12)
+            nonce_b64 = base64.b64encode(nonce).decode("ascii")
+            tid = f"task-r3-scroll-{_secrets.token_hex(4)}"
+            exp_ms = now_ms + 60_000
+            aad = cc._build_canonical_aad_v3(
+                v=cc.ENVELOPE_V3,
+                alg=cc.ENVELOPE_ALG,
+                kid=str(vault["kid"]).lower(),
+                owner_hash=str(vault["owner_hash"]).lower(),
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256=dev_spki,
+                batch_preauthorized=False,
+                steps_sha256=cc.compute_steps_sha256(scroll_task),
+                session_id="s-r3-scroll",
+                task_id=tid,
+                issued_at_ms=now_ms,
+                expires_at_ms=exp_ms,
+                seq=1,
+                nonce_b64=nonce_b64,
+                phase="EXECUTE_SILENTLY",
+                campaign_lease=None,
+            )
+            key = cc._derive_envelope_aes_key_v3(cc._coerce_e2ee_key(vault["e2ee_master_key"]), nonce, "rog", tid)
+            pt = json.dumps(scroll_task, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ct, tag = cc.aes256_gcm_encrypt(key, iv, pt, aad)
+            sig = cc.ecdsa_p256_sign(str(vault["signing_priv_pem"]), cc._build_signature_transcript_v3(aad, iv, ct, tag))
+            scroll_env = {
+                "version": cc.ENVELOPE_V3_VERSION,
+                "v": cc.ENVELOPE_V3,
+                "alg": cc.ENVELOPE_ALG,
+                "kid": str(vault["kid"]).lower(),
+                "owner_hash": str(vault["owner_hash"]).lower(),
+                "target_nickname": "rog",
+                "target_slot": "desktop",
+                "target_device_spki_sha256": dev_spki,
+                "batch_preauthorized": False,
+                "steps_sha256": cc.compute_steps_sha256(scroll_task),
+                "session_id": "s-r3-scroll",
+                "task_id": tid,
+                "issued_at_ms": now_ms,
+                "expires_at_ms": exp_ms,
+                "seq": 1,
+                "nonce_b64": nonce_b64,
+                "iv_b64": base64.b64encode(iv).decode("ascii"),
+                "aad_b64": base64.b64encode(aad).decode("ascii"),
+                "ciphertext_b64": base64.b64encode(ct).decode("ascii"),
+                "tag_b64": base64.b64encode(tag).decode("ascii"),
+                "sig_b64": base64.b64encode(sig).decode("ascii"),
+                "schema_version": cc.CAMPAIGN_SCHEMA_VERSION,
+                "phase": "EXECUTE_SILENTLY",
+            }
+            opened_scroll, scroll_lease = cc.open_and_verify_envelope_v3_with_lease(
+                scroll_env,
+                vault["owner_pub_spki_b64"],
+                vault["e2ee_master_key"],
+                vault["owner_hash"],
+                cc.BoundedReplayCache(),
+                expected_target_nickname="rog",
+                expected_target_slot="desktop",
+                expected_device_spki_sha256=dev_spki,
+                now_ms=now_ms,
+            )
+            self.assertIsNone(scroll_lease)
+            self.assertEqual(opened_scroll["cmd"], "ui.swipe")
+
+        # R3 #7: string duration_ms rejected in Python and Relay fallback
+        saved_cc = relay_mod._chaos_crypto
+        try:
+            relay_mod._chaos_crypto = None
+            for bad_dur in ("250", "+250"):
+                sw = {"cmd": "ui.swipe", "x1": 0, "y1": 0, "x2": 500, "y2": 0, "duration_ms": bad_dur}
+                with self.assertRaises(cc.ReadOnlyViolationError):
+                    cc.validate_phase0_investigate_steps([sw])
+                with self.assertRaises(relay_mod.Phase0MutationForbiddenError):
+                    relay_mod._validate_phase0_relay_payload({"phase": "INVESTIGATE", **sw})
+        finally:
+            relay_mod._chaos_crypto = saved_cc
+
+        # R3 #9: {"steps": [{"cmd": "ping"}], "item_groups": None} rejected in compute_steps_sha256 and CampaignRunner
+        mixed_null_ig = {"steps": [{"cmd": "ping"}], "item_groups": None}
+        with self.assertRaises(cc.ChaosSecurityError) as r3_cs_ctx:
+            cc.compute_steps_sha256(mixed_null_ig)
+        self.assertEqual(r3_cs_ctx.exception.code, "PAYLOAD_INVALID")
+        with self.assertRaises(cc.ChaosSecurityError) as r3_cr_ctx:
+            runner.run_preapproved_campaign(
+                mixed_null_ig,
+                runner.seal_lease({"steps": [{"cmd": "ping"}]}, campaign_id="camp-r3-mix", target_slot="desktop", now_ms=now_ms),
+                step_executor=lambda s, w, i: {"ok": True},
+                stop_bg_fn=lambda: None,
+                now_ms=now_ms,
+            )
+        self.assertEqual(r3_cr_ctx.exception.code, "PAYLOAD_INVALID")
+
+        # R3 #10: CampaignRunner rejects out-of-order [1, 0] and "1_0" wave_index
+        for label, bad_waves in (
+            ("out_of_order", [{"wave_index": 1, "steps": [{"cmd": "ping"}]}, {"wave_index": 0, "steps": [{"cmd": "ping"}]}]),
+            ("underscore", [{"wave_index": "1_0", "steps": [{"cmd": "ping"}]}]),
+        ):
+            bad_plan = {"waves": bad_waves}
+            with self.assertRaises(cc.ChaosSecurityError) as r3_wi_ctx:
+                runner.run_preapproved_campaign(
+                    bad_plan,
+                    runner.seal_lease(bad_plan, campaign_id=f"camp-r3-{label}", target_slot="desktop", now_ms=now_ms),
+                    step_executor=lambda s, w, i: {"ok": True},
+                    stop_bg_fn=lambda: None,
+                    now_ms=now_ms,
+                )
+            self.assertEqual(r3_wi_ctx.exception.code, "CAMPAIGN_LEASE_INVALID")
+
+        # R3 #12: check_single_approval_law._extract_python_frozenset rejects arbitrary 1-arg calls
+        sal_mod = _load_module("chaos_v32_check_sal", REPO_ROOT / "scripts/ci/check_single_approval_law.py")
+        with self.assertRaises(ValueError):
+            sal_mod._extract_python_frozenset('X = evil(["a"])\n', "X")
+        with self.assertRaises(ValueError):
+            sal_mod._extract_python_frozenset('X = frozenset(["a", 123])\n', "X")
+        self.assertEqual(sal_mod._extract_python_frozenset('X = frozenset({"a", "b"})\n', "X"), {"a", "b"})
 
 
 if __name__ == "__main__":
