@@ -35,7 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.campaign_runner import execute_item_groups_with_deferral  # noqa: E402
+from core.campaign_runner import CampaignRunner, execute_item_groups_with_deferral  # noqa: E402
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
@@ -731,7 +731,10 @@ class DesktopBatchExecutor:
         stop_bg = bool(
             task_dict.get(
                 "stop_bg_on_complete",
-                isinstance(lease, cc.CampaignApprovalLease) or env_phase == "INVESTIGATE" or ("item_groups" in task_dict),
+                isinstance(lease, cc.CampaignApprovalLease)
+                or env_phase == "INVESTIGATE"
+                or ("item_groups" in task_dict)
+                or ("waves" in task_dict),
             )
         )
         if env_phase == "INVESTIGATE":
@@ -795,53 +798,37 @@ class DesktopBatchExecutor:
             }
 
         if isinstance(task_dict.get("waves"), list):
-            waves = task_dict["waves"]
-            all_actions: list[dict[str, Any]] = []
-            all_findings: list[dict[str, Any]] = []
-            aborted = False
-            try:
-                for w_pos, wave in enumerate(waves):
-                    w_idx = int(wave.get("wave_index", w_pos))
-                    scroll_steps = wave.get("scroll_steps") or []
-                    if scroll_steps:
-                        cc.validate_phase0_investigate_steps(scroll_steps, slot="desktop")
-                        for sc_step in scroll_steps:
-                            self.epoch_guard.validate_step(sc_step)
-                            self.execute_step(sc_step)
-                    w_groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else (
-                        [{"item_id": f"wave_{w_idx}", "preconditions": {}, "steps": wave["steps"]}]
-                        if isinstance(wave.get("steps"), list)
-                        else []
-                    )
-                    acts, finds, wave_aborted = execute_item_groups_with_deferral(
-                        w_groups,
-                        step_executor=lambda step, _w, _s: self.execute_step(step),
-                        wave_index=w_idx,
-                        now_ms=now_ms,
-                        slot="desktop",
-                        epoch_guard=self.epoch_guard,
-                    )
-                    all_actions.extend(acts)
-                    all_findings.extend(finds)
-                    if wave_aborted:
-                        aborted = True
-                        break
-            finally:
-                self.execute_step({"cmd": "stop_bg"})
+            if not isinstance(lease, cc.CampaignApprovalLease):
+                raise cc.UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: waves[] requires CampaignApprovalLease")
+            plan_for_runner = dict(task_dict)
+            if "approved_items" not in plan_for_runner:
+                plan_for_runner["approved_items"] = task_dict["waves"]
+            if lease.plan_digest_sha256 != cc.compute_plan_digest_sha256(plan_for_runner["approved_items"]):
+                # Align with CampaignApprovalLease sealed directly over task_dict["waves"]
+                raise cc.ChaosSecurityError("PLAN_DIGEST_MISMATCH", "waves[] plan_digest_sha256 mismatch")
+            runner = CampaignRunner(budget_guard=self.budget_guard)
+            rep = runner.run_preapproved_campaign(
+                plan_for_runner,
+                lease,
+                step_executor=lambda step, _w, _s: self.execute_step(step),
+                stop_bg_fn=lambda: self.execute_step({"cmd": "stop_bg"}) if stop_bg else None,
+                now_ms=now_ms,
+                epoch_guard=self.epoch_guard,
+            )
             return {
-                "ok": not aborted,
-                "status": "COMPLETED_WITH_SKIPS" if (all_findings or aborted) else "COMPLETED",
+                "ok": bool(rep["ok"]),
+                "status": rep["status"],
                 "task_id": lease.task_id,
                 "target_nickname": lease.target_nickname,
                 "target_slot": lease.target_slot,
-                "approvals_before_execution": 1,
+                "approvals_before_execution": rep["approvals_before_execution"],
                 "approvals_during_execution": 0,
                 "approvals_after_execution": 0,
                 "hitl_prompts_triggered": 0,
-                "teardown_stop_bg_verified": True,
-                "steps_executed": len(all_actions),
-                "executed_actions": all_actions,
-                "unexpected_findings": all_findings,
+                "teardown_stop_bg_verified": bool(stop_bg and rep["teardown_stop_bg_verified"]),
+                "steps_executed": len(rep["executed_actions"]),
+                "executed_actions": rep["executed_actions"],
+                "unexpected_findings": rep["unexpected_findings"],
             }
 
         steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else (

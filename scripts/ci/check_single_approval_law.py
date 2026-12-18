@@ -103,6 +103,12 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         java_mut = _extract_java_string_set(java_verifier_src, "MUTATING_OPS")
         java_adapter_for_ops = (repo_root / JAVA_ADAPTER_REL).read_text(encoding="utf-8")
         java_recovery_ro = _extract_java_string_set(java_adapter_for_ops, "READONLY_RECOVERY_OPS")
+        py_mobile_v3 = _extract_python_frozenset(crypto_src, "SHARED_V3_COMMANDS")
+        py_desktop_v3 = _extract_python_frozenset(crypto_src, "DESKTOP_ONLY_V3_COMMANDS")
+        java_mobile_v3 = _extract_java_string_set(java_verifier_src, "ALLOWED_V3_MOBILE_COMMANDS")
+        java_desktop_v3 = _extract_java_string_set(java_verifier_src, "DESKTOP_ONLY_V3_COMMANDS")
+        java_adapter_mobile_v3 = _extract_java_string_set(java_adapter_for_ops, "MOBILE_ALLOWED_V3_COMMANDS")
+        java_adapter_desktop_v3 = _extract_java_string_set(java_adapter_for_ops, "DESKTOP_ONLY_COMMANDS")
     except Exception as exc:
         errors.append(f"Opcode set extraction failed: {exc}")
         return errors
@@ -126,6 +132,16 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         errors.append(
             f"Java READONLY_RECOVERY_OPS parity drift: "
             f"verifier_only={sorted(java_ro - java_recovery_ro)}, adapter_only={sorted(java_recovery_ro - java_ro)}"
+        )
+    if py_mobile_v3 != java_mobile_v3 or py_mobile_v3 != java_adapter_mobile_v3:
+        errors.append(
+            f"v3 mobile allowlist parity drift: py={sorted(py_mobile_v3)}, "
+            f"verifier={sorted(java_mobile_v3)}, adapter={sorted(java_adapter_mobile_v3)}"
+        )
+    if py_desktop_v3 != java_desktop_v3 or py_desktop_v3 != java_adapter_desktop_v3:
+        errors.append(
+            f"v3 desktop-only allowlist parity drift: py={sorted(py_desktop_v3)}, "
+            f"verifier={sorted(java_desktop_v3)}, adapter={sorted(java_adapter_desktop_v3)}"
         )
     if py_mutating != java_mut:
         errors.append(

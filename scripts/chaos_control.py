@@ -2111,6 +2111,11 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         cc.validate_task_commands_v3(plan, lease.target_slot or "desktop")
 
         if lease.target_slot == "mobile":
+            if isinstance(plan.get("waves"), list):
+                raise RuntimeError(
+                    "UNSUPPORTED_CONTAINER: mobile target does not execute multi-wave waves[] directly; "
+                    "dispatch item_groups[] or per-wave envelopes instead"
+                )
             if not args.bus_root and not args.relay_url:
                 raise RuntimeError(
                     "Mobile CampaignApprovalLease requires --bus-root or --relay-url; "

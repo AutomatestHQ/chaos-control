@@ -348,6 +348,12 @@ public final class ChaosRelayService extends Service {
             boolean v3Preauthorized
     ) throws Exception {
         boolean stopBg = taskObj.optBoolean("stop_bg_on_complete", true);
+        if (taskObj.has("waves")) {
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("error_code", "UNSUPPORTED_CONTAINER")
+                    .put("error", "waves[] execution requires per-wave dispatch; send item_groups[] or steps[].");
+        }
         mgr.beginBatchLease();
         if (taskObj.has("item_groups")) {
             Object parsedTask = ShaftMcpMobileAdapter.MiniJson.parse(taskObj.toString());
@@ -378,19 +384,6 @@ public final class ChaosRelayService extends Service {
                     System.currentTimeMillis()
             );
             return new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(campRep, false));
-        }
-
-        if (taskObj.has("waves")) {
-            try {
-                return new JSONObject()
-                        .put("ok", false)
-                        .put("error_code", "UNSUPPORTED_CONTAINER")
-                        .put("error", "waves[] execution requires per-wave dispatch; send item_groups[] or steps[].");
-            } finally {
-                if (stopBg) {
-                    ensureStopBgSafe(mgr);
-                }
-            }
         }
 
         JSONArray steps = taskObj.getJSONArray("steps");
@@ -453,6 +446,8 @@ public final class ChaosRelayService extends Service {
         try {
             mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
         } catch (Throwable ignored) {
+        } finally {
+            mgr.clearBatchLeaseState();
         }
     }
 

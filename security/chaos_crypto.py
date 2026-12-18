@@ -1615,22 +1615,27 @@ def compute_plan_digest_sha256(approved_items: Any) -> str:
 
 def _extract_step_list(steps_or_task: list[dict[str, Any]] | dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(steps_or_task, list):
-        return [s for s in steps_or_task if isinstance(s, dict)]
+        out_list: list[dict[str, Any]] = []
+        for s in steps_or_task:
+            if not isinstance(s, dict):
+                raise ReadOnlyViolationError("Phase 0 step must be a JSON object")
+            out_list.append(s)
+        return out_list
     if isinstance(steps_or_task, dict):
         out: list[dict[str, Any]] = []
         if "cmd" in steps_or_task:
             out.append(steps_or_task)
-        raw_steps = steps_or_task.get("steps")
-        if isinstance(raw_steps, list):
+        if "steps" in steps_or_task:
+            raw_steps = steps_or_task.get("steps")
+            if not isinstance(raw_steps, list):
+                raise ReadOnlyViolationError("Phase 0 'steps' must be a list of JSON objects")
             for s in raw_steps:
                 if not isinstance(s, dict):
                     raise ReadOnlyViolationError("Phase 0 step must be a JSON object")
                 out.append(s)
-        raw_groups = steps_or_task.get("item_groups")
-        if isinstance(raw_groups, list):
+        if "item_groups" in steps_or_task:
             raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating item_groups[]")
-        raw_waves = steps_or_task.get("waves")
-        if raw_waves is not None:
+        if "waves" in steps_or_task:
             raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating waves[]")
         return out
     raise ReadOnlyViolationError("Phase 0 payload must be a dict or list of step dicts")
@@ -2120,23 +2125,36 @@ class CampaignApprovalLease:
     ) -> "CampaignApprovalLease":
         if not isinstance(raw, dict):
             raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_lease must be a JSON object")
+
+        def _strict_int(field: str, default: int) -> int:
+            val = raw.get(field, default)
+            if isinstance(val, bool) or isinstance(val, float):
+                if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+                    raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be a finite integer")
+                if isinstance(val, bool):
+                    raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be an integer, not bool")
+            try:
+                return int(val)
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid integer for {field}: {val!r}") from exc
+
         return cls(
             campaign_id=str(raw.get("campaign_id") or ""),
             plan_digest_sha256=str(raw.get("plan_digest_sha256") or ""),
             steps_sha256=str(raw.get("steps_sha256") or ""),
-            issued_at_ms=int(raw.get("issued_at_ms", 0)),
-            expires_at_ms=int(raw.get("expires_at_ms", 0)),
+            issued_at_ms=_strict_int("issued_at_ms", 0),
+            expires_at_ms=_strict_int("expires_at_ms", 0),
             target_nickname=target_nickname,
             target_slot=target_slot,
             target_device_spki_sha256=target_device_spki_sha256,
             owner_kid=owner_kid,
             task_id=task_id,
-            wave_index=int(raw.get("wave_index", 0)),
-            max_waves=int(raw.get("max_waves", DEFAULT_MAX_WAVES)),
+            wave_index=_strict_int("wave_index", 0),
+            max_waves=_strict_int("max_waves", DEFAULT_MAX_WAVES),
             schema_version=str(raw.get("schema_version") or CAMPAIGN_SCHEMA_VERSION),
             phase=phase,
-            max_approval_budget=int(raw.get("max_approval_budget", MAX_APPROVALS)),
-            approvals_consumed=int(raw.get("approvals_consumed", 1)),
+            max_approval_budget=_strict_int("max_approval_budget", MAX_APPROVALS),
+            approvals_consumed=_strict_int("approvals_consumed", 1),
             mid_run_approval_policy=str(raw.get("mid_run_approval_policy") or ""),
             post_run_approval_policy=str(raw.get("post_run_approval_policy") or ""),
             unexpected_policy=str(raw.get("unexpected_policy") or ""),
@@ -2562,7 +2580,7 @@ def _verify_outer_headers_and_signature_v3(
             CampaignApprovalLease.from_dict(raw_campaign_lease, phase=env_phase or "EXECUTE_SILENTLY")
         except ChaosSecurityError:
             raise
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid campaign_lease field: {exc}") from exc
 
     expected_aad = _build_canonical_aad_v3(

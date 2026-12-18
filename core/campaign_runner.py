@@ -162,6 +162,8 @@ def execute_item_groups_with_deferral(
             if recovery_nav:
                 cc.validate_phase0_investigate_steps(recovery_nav, slot=slot)
                 for r_idx, r_step in enumerate(recovery_nav):
+                    if epoch_guard is not None:
+                        epoch_guard.validate_step(r_step)
                     step_executor(r_step, wave_index, r_idx)
             unexpected_findings.append({
                 "item_id": item_id,
@@ -228,6 +230,8 @@ def execute_item_groups_with_deferral(
                     if recovery_nav:
                         cc.validate_phase0_investigate_steps(recovery_nav, slot=slot)
                         for r_idx, r_step in enumerate(recovery_nav):
+                            if epoch_guard is not None:
+                                epoch_guard.validate_step(r_step)
                             step_executor(r_step, wave_index, r_idx)
                     break
                 executed_actions.append({
@@ -457,16 +461,38 @@ class CampaignRunner:
 
         try:
             for w_pos, wave in enumerate(waves):
-                w_idx = int(wave.get("wave_index", w_pos))
+                raw_w_idx = wave.get("wave_index", w_pos)
+                if isinstance(raw_w_idx, bool):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "wave_index cannot be boolean")
+                try:
+                    w_idx = int(raw_w_idx)
+                except (ValueError, TypeError) as exc:
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}") from exc
                 if w_idx < 0 or w_idx >= lease.max_waves:
                     raise cc.ChaosSecurityError("WAVE_BUDGET_EXCEEDED", f"wave_index {w_idx} out of bounds")
                 scroll_steps = wave.get("scroll_steps") or []
                 if scroll_steps:
                     cc.validate_phase0_investigate_steps(scroll_steps, slot=lease.target_slot or None)
                     for s_idx, sc_step in enumerate(scroll_steps):
-                        _checked_step_executor(sc_step, w_idx, s_idx)
+                        sc_res = _checked_step_executor(sc_step, w_idx, s_idx)
+                        if isinstance(sc_res, dict) and sc_res.get("ok") is False:
+                            unexpected_findings.append({
+                                "item_id": f"wave_{w_idx}_scroll",
+                                "wave_index": w_idx,
+                                "step_index": s_idx,
+                                "reason": f"STEP_FAILED:{sc_res.get('error', 'unknown')}",
+                                "expected_state": {},
+                                "observed_state": {},
+                                "action": "SKIPPED_LEFT_UNTOUCHED",
+                                "timestamp_ms": int(now_ms if now_ms is not None else round(time.time() * 1000)),
+                            })
+                            break
 
-                groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
+                groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else (
+                    [{"item_id": f"wave_{w_idx}", "preconditions": {}, "steps": wave["steps"]}]
+                    if isinstance(wave.get("steps"), list)
+                    else []
+                )
                 acts, finds, aborted = execute_item_groups_with_deferral(
                     groups,
                     step_executor=_checked_step_executor,

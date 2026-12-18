@@ -816,8 +816,8 @@ public final class ChaosEnvelopeVerifier {
             }
         }
         Object rawGroups = taskMap.get("item_groups");
-        if (rawGroups instanceof List) {
-            if (itemGroupsHaveMutation((List<?>) rawGroups)) {
+        if (rawGroups != null) {
+            if (!(rawGroups instanceof List) || itemGroupsHaveMutation((List<?>) rawGroups)) {
                 return true;
             }
         }
@@ -827,18 +827,25 @@ public final class ChaosEnvelopeVerifier {
             for (Object wObj : (List<?>) rawWaves) {
                 if (!(wObj instanceof Map)) return true;
                 Map<String, Object> wave = (Map<String, Object>) wObj;
-                if (wave.get("scroll_steps") instanceof List) {
-                    for (Object scObj : (List<?>) wave.get("scroll_steps")) {
+                Object scObjList = wave.get("scroll_steps");
+                if (scObjList != null) {
+                    if (!(scObjList instanceof List)) return true;
+                    for (Object scObj : (List<?>) scObjList) {
                         if (!(scObj instanceof Map) || isMutatingStepMap((Map<String, Object>) scObj)) {
                             return true;
                         }
                     }
                 }
-                if (wave.get("item_groups") instanceof List && itemGroupsHaveMutation((List<?>) wave.get("item_groups"))) {
-                    return true;
+                Object wgObj = wave.get("item_groups");
+                if (wgObj != null) {
+                    if (!(wgObj instanceof List) || itemGroupsHaveMutation((List<?>) wgObj)) {
+                        return true;
+                    }
                 }
-                if (wave.get("steps") instanceof List) {
-                    for (Object sObj : (List<?>) wave.get("steps")) {
+                Object wsObj = wave.get("steps");
+                if (wsObj != null) {
+                    if (!(wsObj instanceof List)) return true;
+                    for (Object sObj : (List<?>) wsObj) {
                         if (!(sObj instanceof Map) || isMutatingStepMap((Map<String, Object>) sObj)) {
                             return true;
                         }
@@ -855,9 +862,17 @@ public final class ChaosEnvelopeVerifier {
             if (!(grpObj instanceof Map)) return true;
             Map<String, Object> grp = (Map<String, Object>) grpObj;
             Object gSteps = grp.get("steps");
-            if (gSteps instanceof List) {
-                for (Object sObj : (List<?>) gSteps) {
-                    if (!(sObj instanceof Map) || isMutatingStepMap((Map<String, Object>) sObj)) {
+            if (!(gSteps instanceof List)) return true;
+            for (Object sObj : (List<?>) gSteps) {
+                if (!(sObj instanceof Map) || isMutatingStepMap((Map<String, Object>) sObj)) {
+                    return true;
+                }
+            }
+            Object recNav = grp.get("recovery_nav");
+            if (recNav != null) {
+                if (!(recNav instanceof List)) return true;
+                for (Object rObj : (List<?>) recNav) {
+                    if (!(rObj instanceof Map) || isMutatingStepMap((Map<String, Object>) rObj)) {
                         return true;
                     }
                 }
@@ -1068,7 +1083,7 @@ public final class ChaosEnvelopeVerifier {
             if (taskMap.get("steps") != null) containerCount++;
             if (taskMap.get("item_groups") != null) containerCount++;
             if (taskMap.get("waves") != null) containerCount++;
-            if (containerCount > 1 || (taskMap.containsKey("cmd") && (taskMap.get("item_groups") != null || taskMap.get("waves") != null))) {
+            if (containerCount > 1 || (taskMap.containsKey("cmd") && (taskMap.containsKey("item_groups") || taskMap.containsKey("waves")))) {
                 throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
             }
         }
