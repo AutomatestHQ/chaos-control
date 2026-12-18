@@ -60,6 +60,13 @@ public final class ChaosEnvelopeVerifier {
     public static final long MAX_CAMPAIGN_TTL_MS = 900_000L;
     public static final long MAX_FUTURE_SKEW_MS = 30_000L;
     public static final int MAX_APPROVALS = 1;
+    public static final int MAX_UPFRONT_APPROVALS = 1;
+    public static final int MID_RUN_APPROVALS_ALLOWED = 0;
+    public static final int POST_RUN_APPROVALS_ALLOWED = 0;
+    public static final String UNKNOWN_NO_RETRY = "UNKNOWN_NO_RETRY";
+    public static final Set<String> VALID_EXECUTION_SURFACES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("background", "foreground", "guide"))
+    );
     public static final String CAMPAIGN_SCHEMA_VERSION = "3.2";
     public static final double MIN_SCROLL_SWIPE_DIST_PX = 120.0;
     public static final long MIN_SCROLL_SWIPE_DURATION_MS = 180L;
@@ -106,6 +113,9 @@ public final class ChaosEnvelopeVerifier {
                     "browser.close",
                     "desktop.window_list",
                     "desktop.focus_window",
+                    "desktop.act_background",
+                    "desktop.guide_annotate",
+                    "desktop.readiness",
                     "cli.exec_scoped"
             ))
     );
@@ -136,7 +146,14 @@ public final class ChaosEnvelopeVerifier {
                     "ui.type",
                     "ui.replace_text",
                     "ui.key",
-                    "ui.screenshot"
+                    "ui.screenshot",
+                    "ui.assert_header",
+                    "ui.scroll_until_visible",
+                    "ui.if_present_tap",
+                    "ui.wait_tree_settle",
+                    "ui.observe_state",
+                    "guide.annotate",
+                    "guide.clear"
             ))
     );
 
@@ -158,7 +175,11 @@ public final class ChaosEnvelopeVerifier {
                     "screenshot",
                     "ui.screenshot",
                     "stop_bg",
-                    "session.close"
+                    "session.close",
+                    "ui.assert_header",
+                    "ui.scroll_until_visible",
+                    "ui.wait_tree_settle",
+                    "ui.observe_state"
             ))
     );
 
@@ -181,6 +202,11 @@ public final class ChaosEnvelopeVerifier {
                     "browser.act",
                     "browser.navigate",
                     "desktop.focus_window",
+                    "desktop.act_background",
+                    "desktop.guide_annotate",
+                    "ui.if_present_tap",
+                    "guide.annotate",
+                    "guide.clear",
                     "cli.exec_scoped"
             ))
     );
@@ -260,6 +286,28 @@ public final class ChaosEnvelopeVerifier {
                 && ENVELOPE_ALG.equals(obj.optString("alg", ""))
                 && obj.has("ciphertext_b64")
                 && obj.has("sig_b64");
+    }
+
+    /**
+     * Enforce monotonic generation_epoch permit against local user takeover.
+     */
+    public static void validateGenerationEpoch(long stepEpoch, long currentEpoch) {
+        if (stepEpoch < currentEpoch) {
+            throw new SecurityException(
+                    "GENERATION_EPOCH_STALE: step generation_epoch=" + stepEpoch
+                            + " invalidated by current epoch=" + currentEpoch);
+        }
+    }
+
+    /**
+     * Non-idempotent steps with uncertain transport outcomes MUST return UNKNOWN_NO_RETRY
+     * rather than auto-retrying side effects.
+     */
+    public static String resolveRetryPolicy(boolean idempotent, boolean transportUncertain) {
+        if (!idempotent && transportUncertain) {
+            return UNKNOWN_NO_RETRY;
+        }
+        return transportUncertain ? "SAFE_RETRY" : "COMPLETED";
     }
 
     public static boolean isChaosEnvelopeV3(JSONObject obj) {

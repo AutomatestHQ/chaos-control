@@ -894,6 +894,7 @@ class RelayState:
             "disconnected_by_user": mob_disc,
             "device_id": str(mob.get("device_id") or ""),
             "capabilities": list(mob.get("capabilities") or DEFAULT_MOBILE_CAPABILITIES),
+            "readiness": dict(mob.get("readiness") or {"platform": "android", "background_ready": mob_online, "guide_ready": True}),
         }
 
         desk = self.devices["desktop"]
@@ -910,6 +911,7 @@ class RelayState:
                 "disconnected_by_user": bool(desk.get("disconnected_by_user", False)),
                 "device_id": "",
                 "capabilities": [],
+                "readiness": {},
             }
         else:
             desk_online = self.is_desktop_online(now_ms=ts)
@@ -925,6 +927,7 @@ class RelayState:
                 "disconnected_by_user": desk_disc,
                 "device_id": str(desk.get("device_id") or ""),
                 "capabilities": list(desk.get("capabilities") or DEFAULT_DESKTOP_CAPABILITIES),
+                "readiness": dict(desk.get("readiness") or {"platform": str(desk.get("platform") or "linux"), "background_ready": desk_online}),
             }
 
         return [mob_entry, desk_entry]
@@ -2534,6 +2537,20 @@ async def _handle_devices_heartbeat(
         rec["capabilities"] = list(
             DEFAULT_MOBILE_CAPABILITIES if slot == "mobile" else DEFAULT_DESKTOP_CAPABILITIES
         )
+    if isinstance(body.get("readiness"), dict):
+        def _sanitize_readiness(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                clean: dict[str, Any] = {}
+                for k, v in obj.items():
+                    kl = str(k).lower()
+                    if any(s in kl for s in ("secret", "password", "bearer", "cookie", "private_key", "raw_token", "token_value")):
+                        continue
+                    clean[str(k)] = _sanitize_readiness(v)
+                return clean
+            if isinstance(obj, list):
+                return [_sanitize_readiness(x) for x in obj[:32]]
+            return obj
+        rec["readiness"] = _sanitize_readiness(body["readiness"])
 
     state.save_devices_state()
     online = state.is_mobile_online() if slot == "mobile" else state.is_desktop_online(now_ms=now_ms)

@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   verify:
-    name: CWE-798 Zero-PII Hygiene, Relay v1.3.0, Zero-Trust v2.0.0 & Multi-Device v3.1.1 + API 35 APK Tests
+    name: CWE-798 Zero-PII Hygiene, Relay v1.3.0, Zero-Trust v2.0.0 & Autonomy v3.2.0 + API 35 APK Tests
     runs-on: ubuntu-latest
     env:
       PYTHONPATH: .:relay-server
@@ -52,3 +52,4 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -v
           python3 -m unittest tests/test_v3_1_device_management.py -v
+          python3 -m unittest tests/test_v3_2_autonomy_program.py -v

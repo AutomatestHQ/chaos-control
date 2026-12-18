@@ -40,6 +40,9 @@ public final class ShaftMcpMobileAdapter {
                     "browser.close",
                     "desktop.window_list",
                     "desktop.focus_window",
+                    "desktop.act_background",
+                    "desktop.guide_annotate",
+                    "desktop.readiness",
                     "cli.exec_scoped"
             ))
     );
@@ -70,7 +73,14 @@ public final class ShaftMcpMobileAdapter {
                     "ui.type",
                     "ui.replace_text",
                     "ui.key",
-                    "ui.screenshot"
+                    "ui.screenshot",
+                    "ui.assert_header",
+                    "ui.scroll_until_visible",
+                    "ui.if_present_tap",
+                    "ui.wait_tree_settle",
+                    "ui.observe_state",
+                    "guide.annotate",
+                    "guide.clear"
             ))
     );
 
@@ -209,6 +219,23 @@ public final class ShaftMcpMobileAdapter {
                 out.put("cmd", "screenshot");
                 break;
 
+            case "ui.assert_header":
+            case "ui.scroll_until_visible":
+            case "ui.if_present_tap":
+            case "ui.wait_tree_settle":
+            case "ui.observe_state":
+                out.put("cmd", cmd);
+                if (!out.containsKey("execution_surface")) {
+                    out.put("execution_surface", "background");
+                }
+                break;
+
+            case "guide.annotate":
+            case "guide.clear":
+                out.put("cmd", cmd);
+                out.put("execution_surface", "guide");
+                break;
+
             default:
                 // Already a valid v2 base command
                 break;
@@ -223,6 +250,57 @@ public final class ShaftMcpMobileAdapter {
     public static String applyAtomicReplaceText(String existingDraft, String replacementText) {
         // existingDraft is intentionally discarded in full; ACTION_SET_TEXT replaces buffer atomically.
         return replacementText == null ? "" : replacementText;
+    }
+
+    /**
+     * Compute structural node diff (`changed_nodes`) between two compact `@n1..@nK` snapshots.
+     */
+    @SuppressWarnings("unchecked")
+    public static List<Map<String, Object>> computeChangedNodes(
+            List<Map<String, Object>> previousNodes,
+            List<Map<String, Object>> currentNodes
+    ) {
+        Set<String> prevFingerprints = new HashSet<>();
+        if (previousNodes != null) {
+            for (Map<String, Object> n : previousNodes) {
+                prevFingerprints.add(MiniJson.canonicalize(n));
+            }
+        }
+        List<Map<String, Object>> changed = new ArrayList<>();
+        if (currentNodes != null) {
+            for (Map<String, Object> n : currentNodes) {
+                if (!prevFingerprints.contains(MiniJson.canonicalize(n))) {
+                    changed.add(n);
+                }
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * Mask any Set-of-Mark box belonging to a package in `excludePackages`.
+     */
+    public static List<Map<String, Object>> maskExcludedPackages(
+            List<Map<String, Object>> somBoxes,
+            Set<String> excludePackages
+    ) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (somBoxes == null) return out;
+        Set<String> excluded = excludePackages == null ? Collections.emptySet() : excludePackages;
+        for (Map<String, Object> box : somBoxes) {
+            String pkg = String.valueOf(box.getOrDefault("package", "")).trim();
+            if (!pkg.isEmpty() && excluded.contains(pkg)) {
+                Map<String, Object> masked = new LinkedHashMap<>();
+                masked.put("ref", box.getOrDefault("ref", ""));
+                masked.put("package", pkg);
+                masked.put("masked", Boolean.TRUE);
+                masked.put("text", "[MASKED_PACKAGE]");
+                out.add(masked);
+            } else {
+                out.add(new LinkedHashMap<>(box));
+            }
+        }
+        return out;
     }
 
     /**

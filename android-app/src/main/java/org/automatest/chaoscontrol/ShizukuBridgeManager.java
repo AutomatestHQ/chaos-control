@@ -29,6 +29,7 @@ import rikka.shizuku.Shizuku;
 final class ShizukuBridgeManager {
     static final int SHIZUKU_REQ_CODE = 4201;
     private static final int MAX_LOG_LINES = 100;
+    static final long BATCH_LEASE_WATCHDOG_MS = 90_000L;
     private static volatile ShizukuBridgeManager instance;
 
     interface StatusListener {
@@ -43,8 +44,17 @@ final class ShizukuBridgeManager {
 
     private volatile IChaosBgService userService;
     private volatile boolean binding = false;
+    private volatile boolean batchLeaseWarm = false;
+    private volatile long lastBatchActivityMs = 0L;
     private volatile String relayState = "DISCONNECTED";
     private volatile CountDownLatch bindLatch;
+    private final Runnable batchWatchdogTask = () -> {
+        if (batchLeaseWarm && (System.currentTimeMillis() - lastBatchActivityMs) >= BATCH_LEASE_WATCHDOG_MS) {
+            batchLeaseWarm = false;
+            appendLog("90s warm UserService lease watchdog triggered; releasing background displays.");
+            releaseBackgroundScreensNow();
+        }
+    };
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override
@@ -203,10 +213,40 @@ final class ShizukuBridgeManager {
         return userService;
     }
 
+    void beginBatchLease() {
+        batchLeaseWarm = true;
+        touchBatchLease();
+        ensureBoundAsync();
+    }
+
+    void touchBatchLease() {
+        lastBatchActivityMs = System.currentTimeMillis();
+        mainHandler.removeCallbacks(batchWatchdogTask);
+        mainHandler.postDelayed(batchWatchdogTask, BATCH_LEASE_WATCHDOG_MS);
+    }
+
+    void endBatchLease() {
+        batchLeaseWarm = false;
+        mainHandler.removeCallbacks(batchWatchdogTask);
+        releaseBackgroundScreensNow();
+    }
+
+    boolean isBatchLeaseWarm() {
+        return batchLeaseWarm && isUserServiceBound();
+    }
+
     JSONObject executeRpc(JSONObject req) {
         try {
             String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
-            boolean wantsMain = "main".equalsIgnoreCase(req.optString("screen", "background"))
+            String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+            if ("guide.annotate".equals(cmd) || ("guide".equals(surface) && "annotate".equals(cmd))) {
+                return ChaosGuideOverlayManager.get(appCtx).annotate(req);
+            }
+            if ("guide.clear".equals(cmd) || ("guide".equals(surface) && "clear".equals(cmd))) {
+                return ChaosGuideOverlayManager.get(appCtx).clear();
+            }
+            boolean wantsMain = "foreground".equals(surface)
+                    || "main".equalsIgnoreCase(req.optString("screen", "background"))
                     || req.optInt("display_id", -1) == 0;
             if (wantsMain && !"ping".equals(cmd) && !ChaosConfigStore.get(appCtx).allowMainDisplay()) {
                 appendLog("BLOCKED Display-0 request (" + cmd + "): Allow Main Screen is OFF.");
@@ -215,9 +255,19 @@ final class ShizukuBridgeManager {
                         .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
             }
 
+            touchBatchLease();
+            boolean warmHit = isUserServiceBound();
+            long t0 = System.nanoTime();
             IChaosBgService svc = awaitService(6_000L);
+            long binderMs = (System.nanoTime() - t0) / 1_000_000L;
             String raw = svc.executeJson(req.toString());
             JSONObject resp = new JSONObject(raw);
+            resp.put("warm_binder_hit", warmHit);
+            resp.put("binder_ms", binderMs);
+            if ("stop_bg".equals(cmd) || "release".equals(cmd)) {
+                batchLeaseWarm = false;
+                mainHandler.removeCallbacks(batchWatchdogTask);
+            }
             appendLog("RPC " + cmd + " -> ok=" + resp.optBoolean("ok", false)
                     + (resp.has("display_id") ? " (display " + resp.optInt("display_id") + ")" : ""));
             return resp;

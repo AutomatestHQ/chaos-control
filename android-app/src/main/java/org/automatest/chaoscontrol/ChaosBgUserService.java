@@ -57,7 +57,9 @@ import java.util.regex.Pattern;
  * and strict argv-array display-scoped input/activity commands.
  */
 public final class ChaosBgUserService extends IChaosBgService.Stub {
-    public static final int ENGINE_VERSION = 1;
+    public static final int ENGINE_VERSION = 2;
+    private static final String TRAMPOLINE_DELIVERED_WARNING =
+            "Warning: Activity not started, intent has been delivered to currently running top-most instance";
     private static final long IDLE_RELEASE_MS = 15L * 60L * 1000L;
     private static final int DONT_SUPPRESS_A11Y = 1;
     private static final int MAX_TREE_SCAN = 4500;
@@ -182,10 +184,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 List<String> argv = Arrays.asList(
                         "/system/bin/am", "start", "--display", String.valueOf(displayId), "-n", component);
                 String out = execProcess(argv, 10_000L);
+                boolean trampolineRecovered = false;
+                if (displayId != 0 && out.contains(TRAMPOLINE_DELIVERED_WARNING)) {
+                    execProcess(Arrays.asList("/system/bin/am", "force-stop", pkgOnly), 6_000L);
+                    out = execProcess(Arrays.asList(
+                            "/system/bin/am", "start", "-S", "--display", String.valueOf(displayId), "-n", component), 10_000L);
+                    trampolineRecovered = !out.contains("Error:") && !out.contains("Exception");
+                }
                 return new JSONObject()
                         .put("ok", !out.contains("Error:") && !out.contains("Exception"))
                         .put("display_id", displayId)
                         .put("component", component)
+                        .put("trampoline_recovered", trampolineRecovered)
                         .put("stdout", out.trim());
             }
 
@@ -270,6 +280,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (displayId != 0 && "3".equals(code)) {
                     return err("HOME has no launcher on an isolated background VirtualDisplay; use launch <package>.");
                 }
+                if ("4".equals(code) && req.optBoolean("forbid_root_back", false)) {
+                    String fg = queryForegroundPackageOnDisplay(displayId);
+                    if (fg.isEmpty() || fg.contains("launcher") || fg.equals("com.android.systemui")) {
+                        return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
+                    }
+                }
                 pulseIfManaged(displayId);
                 execProcess(Arrays.asList(
                         "/system/bin/input", "-d", String.valueOf(displayId), "keyevent", code), 6_000L);
@@ -292,6 +308,55 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int maxLong = req.optInt("max_long", 1568);
                 int quality = req.optInt("quality", 80);
                 return s.captureJpegJson(maxShort, maxLong, quality).put("ok", true);
+            }
+
+            case "ui.assert_header": {
+                int displayId = resolveTargetDisplayId(req);
+                String expected = req.optString("expect_header", req.optString("text", "")).trim();
+                JSONObject tree = buildCompactTree(displayId, 60);
+                JSONArray nodes = tree.optJSONArray("nodes");
+                boolean matched = false;
+                if (nodes != null && !expected.isEmpty()) {
+                    for (int i = 0; i < nodes.length(); i++) {
+                        JSONObject n = nodes.optJSONObject(i);
+                        if (n != null && (n.optString("text", "").contains(expected) || n.optString("desc", "").contains(expected))) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                return new JSONObject().put("ok", matched).put("cmd", cmd).put("display_id", displayId).put("matched", matched);
+            }
+
+            case "ui.wait_tree_settle": {
+                int displayId = resolveTargetDisplayId(req);
+                int pollMs = Math.max(50, Math.min(500, req.optInt("poll_ms", 120)));
+                JSONObject prev = buildCompactTree(displayId, 60);
+                Thread.sleep(pollMs);
+                JSONObject curr = buildCompactTree(displayId, 60);
+                boolean settled = prev.optInt("returned_nodes", -1) == curr.optInt("returned_nodes", -2);
+                return new JSONObject().put("ok", true).put("cmd", cmd).put("display_id", displayId).put("settled", settled);
+            }
+
+            case "ui.observe_state": {
+                long tStart = System.nanoTime();
+                int displayId = resolveTargetDisplayId(req);
+                long tA11y0 = System.nanoTime();
+                JSONObject tree = buildCompactTree(displayId, Math.max(10, Math.min(250, req.optInt("max_nodes", 80))));
+                long a11yMs = (System.nanoTime() - tA11y0) / 1_000_000L;
+                long totalMs = (System.nanoTime() - tStart) / 1_000_000L;
+                JSONObject clocks = new JSONObject()
+                        .put("dispatch_ms", 0)
+                        .put("binder_ms", 0)
+                        .put("a11y_ms", a11yMs)
+                        .put("capture_ms", 0)
+                        .put("mask_ms", 0)
+                        .put("total_ms", totalMs);
+                JSONObject devState = new JSONObject()
+                        .put("display_id", displayId)
+                        .put("foreground_package", queryForegroundPackageOnDisplay(displayId))
+                        .put("sdk", Build.VERSION.SDK_INT);
+                return tree.put("ok", true).put("cmd", cmd).put("device_state", devState).put("clocks_ms", clocks);
             }
 
             default:
