@@ -458,7 +458,7 @@ public final class ShaftMcpMobileAdapter {
             }
             if (n instanceof Map) {
                 Map<?, ?> nm = (Map<?, ?>) n;
-                for (String k : Arrays.asList("id", "text", "desc", "contentDescription", "content_description")) {
+                for (String k : Arrays.asList("id", "text", "desc", "contentDescription", "content_description", "resource_id")) {
                     Object v = nm.get(k);
                     if (v != null && String.valueOf(v).contains(needle)) {
                         return true;
@@ -546,6 +546,8 @@ public final class ShaftMcpMobileAdapter {
                     }
                 }
             }
+        } catch (SecurityException se) {
+            throw se;
         } catch (Exception exc) {
             transportAborted = true;
             unexpectedFindings.add(new UnexpectedFinding(

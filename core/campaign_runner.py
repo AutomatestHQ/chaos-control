@@ -13,6 +13,9 @@ Enforces the permanent ChaosControl Single-Approval Law:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import secrets
 import time
 from typing import Any, Callable
@@ -337,10 +340,22 @@ class CampaignRunner:
         if approved_items is None:
             approved_items = plan.get("waves") or plan.get("item_groups") or plan.get("steps") or []
         expected_plan_digest = cc.compute_plan_digest_sha256(approved_items)
-        if expected_plan_digest != lease.plan_digest_sha256:
+        if not hmac.compare_digest(expected_plan_digest.encode("ascii"), lease.plan_digest_sha256.encode("ascii")):
             raise cc.ChaosSecurityError(
                 "PLAN_DIGEST_MISMATCH",
                 "Campaign plan does not match signed CampaignApprovalLease plan_digest_sha256",
+            )
+
+        if not lease.steps_sha256:
+            raise cc.ChaosSecurityError(
+                "STEPS_DIGEST_MISMATCH",
+                "CampaignApprovalLease requires steps_sha256 bound to approved plan",
+            )
+        expected_steps_digest = cc.compute_steps_sha256(plan)
+        if not hmac.compare_digest(expected_steps_digest.encode("ascii"), lease.steps_sha256.encode("ascii")):
+            raise cc.ChaosSecurityError(
+                "STEPS_DIGEST_MISMATCH",
+                "Campaign plan steps/item_groups/waves do not match signed lease steps_sha256",
             )
 
         curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
@@ -358,6 +373,26 @@ class CampaignRunner:
                 }]
             else:
                 waves = []
+
+        target_slot = lease.target_slot or "desktop"
+        for wave in waves:
+            w_groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
+            if w_groups:
+                cc.validate_task_commands_v3({"item_groups": w_groups}, target_slot)
+
+        allowed_step_digests = set(getattr(lease, "_step_digests", ()))
+
+        def _checked_step_executor(step: dict[str, Any], w_idx: int, s_idx: int) -> dict[str, Any]:
+            step_now = int(now_ms if now_ms is not None else round(time.time() * 1000))
+            if step_now > lease.expires_at_ms:
+                raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease expired mid-wave")
+            if allowed_step_digests:
+                cand = hashlib.sha256(
+                    json.dumps(step, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+                if cand not in allowed_step_digests:
+                    raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "Step not present in CampaignApprovalLease")
+            return step_executor(step, w_idx, s_idx)
 
         if len(waves) > lease.max_waves:
             raise cc.ChaosSecurityError(
@@ -379,12 +414,12 @@ class CampaignRunner:
                 if scroll_steps:
                     cc.validate_phase0_investigate_steps(scroll_steps, slot=lease.target_slot or None)
                     for s_idx, sc_step in enumerate(scroll_steps):
-                        step_executor(sc_step, w_idx, s_idx)
+                        _checked_step_executor(sc_step, w_idx, s_idx)
 
                 groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
                 acts, finds, aborted = execute_item_groups_with_deferral(
                     groups,
-                    step_executor=step_executor,
+                    step_executor=_checked_step_executor,
                     observe_state=observe_state,
                     wave_index=w_idx,
                     now_ms=now_ms,

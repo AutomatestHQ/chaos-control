@@ -1290,9 +1290,15 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     )
 
     if bool(args.no_batch_lease):
-        raw_steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else (
+        raw_steps = list(task_dict.get("steps")) if isinstance(task_dict.get("steps"), list) else (
             [task_dict] if "cmd" in task_dict else []
         )
+        raw_groups = task_dict.get("item_groups") if isinstance(task_dict.get("item_groups"), list) else []
+        raw_waves = task_dict.get("waves") if isinstance(task_dict.get("waves"), list) else []
+        if raw_groups or raw_waves:
+            raise cc.UnleasedMutationError(
+                "UNLEASED_MUTATION_FORBIDDEN: item_groups/waves dispatch cannot use --no-batch-lease without CampaignApprovalLease"
+            )
         if any(cc.is_mutating_step(s) for s in raw_steps if isinstance(s, dict)):
             raise cc.UnleasedMutationError(
                 "UNLEASED_MUTATION_FORBIDDEN: mutating dispatch cannot use --no-batch-lease without CampaignApprovalLease"
@@ -2025,21 +2031,132 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         return 0
 
     if action == "execute":
+        target_meta: dict[str, Any] = {}
+        envelope_v3: dict[str, Any] | None = None
         if args.plan_bundle:
             bundle = json.loads(Path(args.plan_bundle).read_text(encoding="utf-8"))
             lease_raw = bundle.get("campaign_lease") or bundle
             plan = bundle.get("plan") or bundle
+            if isinstance(bundle.get("target"), dict):
+                target_meta = bundle["target"]
+            if isinstance(bundle.get("envelope_v3"), dict):
+                envelope_v3 = bundle["envelope_v3"]
         else:
             lease_doc = json.loads(Path(args.lease).read_text(encoding="utf-8"))
             lease_raw = lease_doc.get("campaign_lease") if isinstance(lease_doc.get("campaign_lease"), dict) else lease_doc
             plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
-            target_meta = lease_doc.get("target") if isinstance(lease_doc.get("target"), dict) else {}
+            if isinstance(lease_doc.get("target"), dict):
+                target_meta = lease_doc["target"]
+            if isinstance(lease_doc.get("envelope_v3"), dict):
+                envelope_v3 = lease_doc["envelope_v3"]
+
+        resolved_slot = str(
+            plan.get("target_slot")
+            or target_meta.get("slot")
+            or (lease_raw.get("target_slot") if isinstance(lease_raw, dict) else "")
+            or "desktop"
+        ).strip().lower()
+        resolved_nick = str(
+            plan.get("target_nickname")
+            or target_meta.get("nickname")
+            or (lease_raw.get("target_nickname") if isinstance(lease_raw, dict) else "")
+            or ""
+        ).strip().lower()
+        resolved_spki = str(
+            plan.get("target_device_spki_sha256")
+            or target_meta.get("spki_sha256")
+            or (lease_raw.get("target_device_spki_sha256") if isinstance(lease_raw, dict) else "")
+            or ""
+        ).strip().lower()
+
         lease = cc.CampaignApprovalLease.from_dict(
             lease_raw,
-            target_nickname=str(plan.get("target_nickname") or (locals().get("target_meta") or {}).get("nickname") or ""),
-            target_slot=str(plan.get("target_slot") or (locals().get("target_meta") or {}).get("slot") or "desktop"),
-            target_device_spki_sha256=str(plan.get("target_device_spki_sha256") or (locals().get("target_meta") or {}).get("spki_sha256") or ""),
+            target_nickname=resolved_nick,
+            target_slot=resolved_slot,
+            target_device_spki_sha256=resolved_spki,
         )
+        if not lease.steps_sha256:
+            raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "CampaignApprovalLease requires steps_sha256")
+        expected_steps_sha = cc.compute_steps_sha256(plan)
+        if not hmac.compare_digest(lease.steps_sha256.encode("ascii"), expected_steps_sha.encode("ascii")):
+            raise cc.ChaosSecurityError(
+                "STEPS_DIGEST_MISMATCH",
+                "Plan steps/item_groups/waves do not match CampaignApprovalLease steps_sha256",
+            )
+        if envelope_v3 is not None:
+            env_meta = cc.verify_envelope_v3_signature_only(
+                envelope_v3,
+                owner_pub_spki_b64=vault["owner_pub_spki_b64"],
+                expected_owner_hash=vault["owner_hash"],
+            )
+            if not hmac.compare_digest(
+                str(env_meta.get("steps_sha256") or "").lower().encode("ascii"),
+                expected_steps_sha.encode("ascii"),
+            ):
+                raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "envelope_v3 steps_sha256 mismatch")
+
+        if isinstance(plan.get("waves"), list):
+            for w_obj in plan["waves"]:
+                cc.validate_task_commands_v3(
+                    {"item_groups": w_obj.get("item_groups") or []},
+                    lease.target_slot or "desktop",
+                )
+        else:
+            cc.validate_task_commands_v3(plan, lease.target_slot or "desktop")
+
+        if lease.target_slot == "mobile":
+            if not args.bus_root and not args.relay_url:
+                raise RuntimeError(
+                    "Mobile CampaignApprovalLease requires --bus-root or --relay-url; "
+                    "refusing to run mobile actions on DesktopBatchExecutor"
+                )
+            env_out = envelope_v3 or cc.seal_task_envelope_v3(
+                plan,
+                vault,
+                target_nickname=lease.target_nickname or "s25",
+                target_slot="mobile",
+                target_device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
+                batch_preauthorized=True,
+                phase="EXECUTE_SILENTLY",
+                campaign_lease=lease,
+                ttl_ms=max(1000, lease.expires_at_ms - lease.issued_at_ms),
+                now_ms=lease.issued_at_ms,
+                strict_cmd_check=True,
+            )
+            if args.bus_root:
+                bus_root_p = Path(args.bus_root).expanduser().resolve()
+                subpath = f"queue/mobile/{lease.target_nickname or 's25'}"
+                bus_p = bus_root_p / subpath / f"task-{env_out['task_id']}.json"
+                for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
+                    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    os.chmod(d, 0o700)
+                _write_0600(bus_p, json.dumps(env_out, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+                out_res = {
+                    "ok": True,
+                    "phase": "EXECUTE_SILENTLY",
+                    "target_slot": "mobile",
+                    "queued_path": str(bus_p),
+                    "approvals_before_execution": 1,
+                    "approvals_during_execution": 0,
+                    "approvals_after_execution": 0,
+                }
+            else:
+                relay_secret = os.environ.get("CHAOS_RELAY_SECRET", "").strip()
+                req_body = json.dumps(env_out).encode("utf-8")
+                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                if relay_secret:
+                    headers["Authorization"] = f"Bearer {relay_secret}"
+                req = urllib.request.Request(
+                    f"{args.relay_url.rstrip('/')}/batch",
+                    data=req_body,
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30.0) as resp:
+                    out_res = json.loads(resp.read().decode("utf-8"))
+            sys.stdout.write(json.dumps(out_res, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+            return 0 if out_res.get("ok") else 1
+
         daemon_mod = _load_desktop_daemon_mod()
         bridge_mod = daemon_mod._bridge
         ws_root = str(Path(args.workspace_root or Path.cwd()).expanduser().resolve())
@@ -2241,6 +2358,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cexe.add_argument("--plan", default="", help="Path to campaign plan JSON")
     p_cexe.add_argument("--plan-bundle", default="", help="Combined sealed plan bundle JSON")
     p_cexe.add_argument("--workspace-root", default="", help="Allowed workspace root for desktop execution")
+    p_cexe.add_argument("--bus-root", default="", help="Optional bus root for mobile target_slot dispatch")
+    p_cexe.add_argument("--relay-url", default="", help="Optional relay HTTP URL for mobile target_slot dispatch")
     p_cexe.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
     return p
 

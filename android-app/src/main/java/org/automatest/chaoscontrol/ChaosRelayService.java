@@ -241,6 +241,7 @@ public final class ChaosRelayService extends Service {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private JSONObject dispatchAuthenticatedPayload(ShizukuBridgeManager mgr, JSONObject payload) {
         try {
             ChaosConfigStore cfg = ChaosConfigStore.get(this);
@@ -265,6 +266,8 @@ public final class ChaosRelayService extends Service {
 
             if (envV3 != null) {
                 byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
+                boolean v3Preauth = envV3.optBoolean("batch_preauthorized", false)
+                        || envV3.optJSONObject("campaign_lease") != null;
                 JSONObject innerTask = envelopeVerifier.verifyAndOpenV3(
                         envV3,
                         e2eeKey,
@@ -273,7 +276,10 @@ public final class ChaosRelayService extends Service {
                         System.currentTimeMillis()
                 );
                 if (innerTask.has("steps") || innerTask.has("item_groups")) {
-                    return executeVerifiedBatchSteps(mgr, innerTask, true);
+                    return executeVerifiedBatchSteps(mgr, innerTask, v3Preauth);
+                }
+                if (!v3Preauth && ChaosEnvelopeVerifier.hasAnyMutatingJson(innerTask)) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased v3 mutating RPC");
                 }
                 return executeSingleNormalizedRpc(mgr, innerTask);
             }
@@ -281,12 +287,26 @@ public final class ChaosRelayService extends Service {
             if (envV2 != null) {
                 byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
                 JSONObject innerTask = envelopeVerifier.openAndVerify(envV2, e2eeKey);
+                if (ChaosEnvelopeVerifier.hasAnyMutatingJson(innerTask)) {
+                    throw new SecurityException(
+                            "UNLEASED_MUTATION_FORBIDDEN: ChaosEnvelope v2 cannot carry unleased mutations");
+                }
                 if (innerTask.has("steps")) {
                     return executeVerifiedBatchSteps(mgr, innerTask, false);
                 }
                 return executeSingleNormalizedRpc(mgr, innerTask);
             }
 
+            if ("INVESTIGATE".equalsIgnoreCase(payload.optString("phase", ""))) {
+                Object parsedPayload = ShaftMcpMobileAdapter.MiniJson.parse(payload.toString());
+                if (parsedPayload instanceof java.util.Map) {
+                    ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(
+                            (java.util.Map<String, Object>) parsedPayload);
+                }
+            }
+            if (ChaosEnvelopeVerifier.hasAnyMutatingJson(payload) && payload.optJSONObject("campaign_lease") == null) {
+                throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: mutating RPC requires CampaignApprovalLease");
+            }
             ChaosEnvelopeVerifier.validateAllowlistedCommands(payload);
             return executeSingleNormalizedRpc(mgr, payload);
         } catch (Throwable t) {
@@ -353,6 +373,9 @@ public final class ChaosRelayService extends Service {
                 JSONObject step = v3Preauthorized
                         ? new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()))
                         : rawStep;
+                if (!v3Preauthorized && ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased mutating step at index " + i);
+                }
                 String cmd = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
                 if ("wait_ms".equals(cmd)) {
                     long ms = Math.max(0L, Math.min(60_000L, step.optLong("ms", 1000L)));

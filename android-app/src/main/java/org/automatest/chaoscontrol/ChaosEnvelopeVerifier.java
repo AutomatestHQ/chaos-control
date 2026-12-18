@@ -206,12 +206,14 @@ public final class ChaosEnvelopeVerifier {
         final String planDigestSha256;
         final long expiresAtMs;
         final int maxWaves;
+        int lastWaveIndex;
         final Set<Integer> seenWaves = new HashSet<>();
 
         CampaignBudgetRecord(String planDigestSha256, long expiresAtMs, int maxWaves) {
             this.planDigestSha256 = planDigestSha256;
             this.expiresAtMs = expiresAtMs;
             this.maxWaves = maxWaves;
+            this.lastWaveIndex = 0;
         }
     }
 
@@ -249,12 +251,7 @@ public final class ChaosEnvelopeVerifier {
                 return size() > cap;
             }
         };
-        this.activeCampaignBudgetCache = new LinkedHashMap<String, CampaignBudgetRecord>(64, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, CampaignBudgetRecord> eldest) {
-                return size() > 128;
-            }
-        };
+        this.activeCampaignBudgetCache = new LinkedHashMap<String, CampaignBudgetRecord>(64, 0.75f, false);
     }
 
     public static boolean isChaosEnvelopeV2(JSONObject obj) {
@@ -714,10 +711,83 @@ public final class ChaosEnvelopeVerifier {
             }
             if (campaignLeaseMap != null) {
                 registerOrVerifyCampaignLeaseLocked(campaignLeaseMap, stepsSha256, nowMs);
+            } else {
+                if (taskMap.containsKey("item_groups")) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: item_groups requires CampaignApprovalLease");
+                }
+                if (!"INVESTIGATE".equals(cleanPhase) && !batchPreauthorized && hasAnyMutatingAction(taskMap)) {
+                    throw new SecurityException(
+                            "UNLEASED_MUTATION_FORBIDDEN: mutating v3 payload requires CampaignApprovalLease or batch_preauthorized=true");
+                }
             }
             commitReplayLocked(nonceB64, scopedSession, seq);
             return VerifierJson.canonicalize(taskMap);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean isMutatingStepMap(Map<String, Object> step) {
+        if (step == null) return true;
+        String cmd = strVal(step.get("cmd"), "").trim().toLowerCase(Locale.ROOT);
+        if (cmd.isEmpty() || MUTATING_OPS.contains(cmd) || !PHASE0_READONLY_OPS.contains(cmd)) {
+            return true;
+        }
+        if ("swipe".equals(cmd) || "ui.swipe".equals(cmd) || "swipe_scroll".equals(cmd)) {
+            double dx = 0.0;
+            double dy = 0.0;
+            if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
+                dx = toDoubleVal(step.get("x2"), 0.0) - toDoubleVal(step.get("x1"), 0.0);
+                dy = toDoubleVal(step.get("y2"), 0.0) - toDoubleVal(step.get("y1"), 0.0);
+            } else if (step.containsKey("dx") || step.containsKey("dy")) {
+                dx = toDoubleVal(step.get("dx"), 0.0);
+                dy = toDoubleVal(step.get("dy"), 0.0);
+            }
+            long durMs = (long) toDoubleVal(step.get("duration_ms"), 0.0);
+            if (Math.hypot(dx, dy) < MIN_SCROLL_SWIPE_DIST_PX || durMs < MIN_SCROLL_SWIPE_DURATION_MS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean hasAnyMutatingAction(Map<String, Object> taskMap) {
+        if (taskMap == null) return true;
+        if (taskMap.containsKey("cmd") && isMutatingStepMap(taskMap)) {
+            return true;
+        }
+        Object rawSteps = taskMap.get("steps");
+        if (rawSteps instanceof List) {
+            for (Object item : (List<?>) rawSteps) {
+                if (!(item instanceof Map) || isMutatingStepMap((Map<String, Object>) item)) {
+                    return true;
+                }
+            }
+        }
+        Object rawGroups = taskMap.get("item_groups");
+        if (rawGroups instanceof List) {
+            for (Object grpObj : (List<?>) rawGroups) {
+                if (!(grpObj instanceof Map)) return true;
+                Map<String, Object> grp = (Map<String, Object>) grpObj;
+                Object gSteps = grp.get("steps");
+                if (gSteps instanceof List) {
+                    for (Object sObj : (List<?>) gSteps) {
+                        if (!(sObj instanceof Map) || isMutatingStepMap((Map<String, Object>) sObj)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static boolean hasAnyMutatingJson(JSONObject obj) {
+        if (obj == null) return true;
+        Object parsed = VerifierJson.parse(obj.toString());
+        if (!(parsed instanceof Map)) return true;
+        return hasAnyMutatingAction((Map<String, Object>) parsed);
     }
 
     @SuppressWarnings("unchecked")
@@ -806,20 +876,39 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("CAMPAIGN_LEASE_INVALID: wave_index out of bounds");
         }
 
+        java.util.Iterator<Map.Entry<String, CampaignBudgetRecord>> it = activeCampaignBudgetCache.entrySet().iterator();
+        while (it.hasNext()) {
+            if (nowMs > it.next().getValue().expiresAtMs) {
+                it.remove();
+            }
+        }
+
         CampaignBudgetRecord existing = activeCampaignBudgetCache.get(cid);
-        if (existing == null || nowMs > existing.expiresAtMs) {
+        if (existing == null) {
+            if (waveIndex != 0) {
+                throw new SecurityException("CAMPAIGN_LEASE_INVALID: first wave must have wave_index == 0, got " + waveIndex);
+            }
+            if (activeCampaignBudgetCache.size() >= 128) {
+                throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: active campaign lease capacity reached");
+            }
             CampaignBudgetRecord rec = new CampaignBudgetRecord(planDigest, expiresAtMs, maxWaves);
             rec.seenWaves.add(waveIndex);
+            rec.lastWaveIndex = 0;
             activeCampaignBudgetCache.put(cid, rec);
             return;
         }
         if (!constantTimeEqualsAscii(existing.planDigestSha256, planDigest)) {
             throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: plan_digest_sha256 mismatch across waves");
         }
-        if (waveIndex == 0 || existing.seenWaves.contains(waveIndex)) {
-            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: duplicate wave/approval registration for " + cid);
+        if (maxWaves != existing.maxWaves) {
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: max_waves mismatch across waves");
+        }
+        if (waveIndex == 0 || waveIndex <= existing.lastWaveIndex || waveIndex >= existing.maxWaves
+                || existing.seenWaves.contains(waveIndex)) {
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: duplicate or non-monotonic wave/approval registration for " + cid);
         }
         existing.seenWaves.add(waveIndex);
+        existing.lastWaveIndex = waveIndex;
     }
 
     private static double toDoubleVal(Object val, double fallback) {

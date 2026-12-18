@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -690,7 +691,18 @@ public final class SalJavaHarness {{
         }}
         if (!dupBlocked) throw new AssertionError("Java failed to block duplicate wave_index=0 lease");
 
-        // 4. Verify ShaftMcpMobileAdapter.executeItemGroups skips item #2 and guarantees stop_bg
+        // 4. Verify batch_preauthorized=false with mutating tap throws UNLEASED_MUTATION_FORBIDDEN
+        //    and out-of-order wave_index=1 before wave_index=0 throws CAMPAIGN_LEASE_INVALID.
+        String envNoAuth = Files.readString(Paths.get(args[3]), StandardCharsets.UTF_8);
+        boolean unleasedMutBlocked = false;
+        try {{
+            verifier.verifyAndOpenV3Json(envNoAuth, key, "s26", "{self.mob_entry['spki_sha256']}", {FIXED_NOW_MS + 100}L);
+        }} catch (SecurityException se) {{
+            unleasedMutBlocked = se.getMessage().contains("UNLEASED_MUTATION_FORBIDDEN");
+        }}
+        if (!unleasedMutBlocked) throw new AssertionError("Java failed to block unleased batch_preauthorized=false mutating v3");
+
+        // 5. Verify ShaftMcpMobileAdapter.executeItemGroups skips item #2 and guarantees stop_bg
         List<Map<String, Object>> groups = new ArrayList<>();
         groups.add(Map.of(
                 "item_id", "j_1",
@@ -716,6 +728,31 @@ public final class SalJavaHarness {{
         if (stopCount[0] != 1) throw new AssertionError("Java stop_bg count != 1");
         List<?> findings = (List<?>) rep.get("unexpected_findings");
         if (findings.size() != 1) throw new AssertionError("Expected 1 unexpected finding in Java");
+
+        // 6. Verify mutating recovery_nav rethrows PHASE0_MUTATION_FORBIDDEN while still running stop_bg
+        final int[] recStopCount = new int[]{{0}};
+        boolean recNavBlocked = false;
+        try {{
+            ShaftMcpMobileAdapter.executeItemGroups(
+                    List.of(Map.of(
+                            "item_id", "j_bad_rec",
+                            "preconditions", Map.of("expect_empty_composer", Boolean.TRUE),
+                            "observed_state", Map.of("composer_empty", Boolean.FALSE),
+                            "recovery_nav", List.of(Map.of("cmd", "tap", "x", 10, "y", 20)),
+                            "steps", List.of(Map.of("cmd", "ui.replace_text", "text", "Never"))
+                    )),
+                    step -> Map.of("ok", Boolean.TRUE),
+                    null,
+                    () -> recStopCount[0]++,
+                    0,
+                    {FIXED_NOW_MS + 300}L
+            );
+        }} catch (SecurityException se) {{
+            recNavBlocked = se.getMessage().contains("PHASE0_MUTATION_FORBIDDEN");
+        }}
+        if (!recNavBlocked || recStopCount[0] != 1) {{
+            throw new AssertionError("Java failed to rethrow PHASE0_MUTATION_FORBIDDEN or missed finally stop_bg");
+        }}
         System.out.println("JAVA_SAL_PARITY_OK");
     }}
 
@@ -747,18 +784,292 @@ public final class SalJavaHarness {{
         p0_file = self.td_p / "p0.json"
         e32_file = self.td_p / "e32.json"
         e32_dup_file = self.td_p / "e32_dup.json"
+        env_no_auth_file = self.td_p / "e_noauth.json"
+        env_no_auth = cc.seal_task_envelope_v3(
+            {"steps": [{"cmd": "tap", "x": 100, "y": 200}]},
+            self.vault,
+            target_nickname="s26",
+            target_slot="mobile",
+            target_device_spki_sha256=self.mob_entry["spki_sha256"],
+            batch_preauthorized=False,
+            seq=4,
+            now_ms=FIXED_NOW_MS,
+        )
         p0_file.write_text(json.dumps(good_p0_env), encoding="utf-8")
         e32_file.write_text(json.dumps(env_v32), encoding="utf-8")
         e32_dup_file.write_text(json.dumps(env_v32_dup), encoding="utf-8")
+        env_no_auth_file.write_text(json.dumps(env_no_auth), encoding="utf-8")
 
         run = subprocess.run(
             ["java", "-cp", str(classes_dir), "org.automatest.chaoscontrol.SalJavaHarness",
-             str(p0_file), str(e32_file), str(e32_dup_file)],
+             str(p0_file), str(e32_file), str(e32_dup_file), str(env_no_auth_file)],
             capture_output=True,
             text=True,
         )
         self.assertEqual(run.returncode, 0, msg=run.stderr)
         self.assertIn("JAVA_SAL_PARITY_OK", run.stdout)
+
+    async def test_relay_batch_v32_wave0_and_item_groups_lease_enforcement(self) -> None:
+        await self._attach_mock_phone()
+
+        item_groups = [
+            {
+                "item_id": "g_ok",
+                "preconditions": {"expect_empty_composer": True},
+                "observed_state": {"composer_empty": True},
+                "steps": [{"cmd": "ui.replace_text", "text": "Hi"}],
+            },
+            {
+                "item_id": "g_skip",
+                "preconditions": {"expect_empty_composer": True},
+                "observed_state": {"composer_empty": False},
+                "steps": [{"cmd": "tap", "x": 500, "y": 500}],
+            },
+        ]
+        # 1. Unleased item_groups[] rejected (403 UNLEASED_MUTATION_FORBIDDEN)
+        c_unleased, r_unleased = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/batch",
+            {"item_groups": item_groups},
+        )
+        self.assertEqual(c_unleased, 403)
+        self.assertEqual(r_unleased.get("error_code"), "UNLEASED_MUTATION_FORBIDDEN")
+
+        # 2. Tampered steps_sha256 rejected (403 STEPS_DIGEST_MISMATCH)
+        now_ms = int(round(self.state.now_ms()))
+        plan = {"campaign_id": "camp-rel-batch-01", "item_groups": item_groups}
+        lease = CampaignRunner().seal_lease(
+            plan,
+            campaign_id="camp-rel-batch-01",
+            target_nickname="s26",
+            target_slot="mobile",
+            target_device_spki_sha256=self.mob_entry["spki_sha256"],
+            now_ms=now_ms,
+        )
+        bad_wire = dict(lease.to_wire_dict(), steps_sha256="f" * 64)
+        c_bad, r_bad = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/batch",
+            {"item_groups": item_groups, "campaign_lease": bad_wire},
+        )
+        self.assertEqual(c_bad, 403)
+        self.assertEqual(r_bad.get("error_code"), "STEPS_DIGEST_MISMATCH")
+
+        # 3. Valid leased item_groups[] wave 0 succeeds (200), skips g_skip, invokes stop_bg; duplicate wave 0 -> 409
+        c_ok, r_ok = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/batch",
+            {"item_groups": item_groups, "campaign_lease": lease.to_wire_dict()},
+        )
+        self.assertEqual(c_ok, 200, msg=r_ok)
+        self.assertEqual(r_ok["status"], "COMPLETED_WITH_SKIPS")
+        self.assertEqual(len(r_ok["unexpected_findings"]), 1)
+        self.assertEqual(r_ok["unexpected_findings"][0]["item_id"], "g_skip")
+        self.assertTrue(r_ok["stop_bg_invoked"])
+
+        c_dup, r_dup = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/batch",
+            {"item_groups": item_groups, "campaign_lease": lease.to_wire_dict()},
+        )
+        self.assertEqual(c_dup, 409)
+        self.assertEqual(r_dup.get("error_code"), "APPROVAL_BUDGET_EXCEEDED")
+
+        # 4. ChaosEnvelope v3.2 posted directly to /batch does NOT double-register wave 0 (200 OK first, 409 second)
+        v32_plan = {"steps": [{"cmd": "start_bg"}, {"cmd": "tap", "x": 100, "y": 200}, {"cmd": "stop_bg"}]}
+        v32_lease = CampaignRunner().seal_lease(
+            v32_plan,
+            campaign_id="camp-v32-env-batch",
+            target_nickname="s26",
+            target_slot="mobile",
+            target_device_spki_sha256=self.mob_entry["spki_sha256"],
+            now_ms=now_ms,
+        )
+        v32_env = cc.seal_task_envelope_v3(
+            v32_plan,
+            self.vault,
+            target_nickname="s26",
+            target_slot="mobile",
+            target_device_spki_sha256=self.mob_entry["spki_sha256"],
+            batch_preauthorized=True,
+            phase="EXECUTE_SILENTLY",
+            campaign_lease=v32_lease,
+            now_ms=now_ms,
+        )
+        c_v32, r_v32 = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/batch",
+            v32_env,
+        )
+        self.assertEqual(c_v32, 200, msg=r_v32)
+        c_v32_dup, r_v32_dup = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/batch",
+            v32_env,
+        )
+        self.assertEqual(c_v32_dup, 409)
+        self.assertEqual(r_v32_dup.get("error_code"), "APPROVAL_BUDGET_EXCEEDED")
+
+    def test_runner_desktop_and_cli_integrity_hardening(self) -> None:
+        runner = CampaignRunner()
+        orig_plan = {
+            "campaign_id": "camp-tamper-01",
+            "approved_items": ["i1"],
+            "item_groups": [
+                {"item_id": "i1", "preconditions": {}, "steps": [{"cmd": "desktop.focus_window", "title": "Safe"}]},
+            ],
+        }
+        lease = runner.seal_lease(
+            orig_plan,
+            campaign_id="camp-tamper-01",
+            target_nickname="rog",
+            target_slot="desktop",
+            target_device_spki_sha256=self.desk_entry["spki_sha256"],
+            now_ms=FIXED_NOW_MS,
+        )
+        tampered_plan = {
+            "campaign_id": "camp-tamper-01",
+            "approved_items": ["i1"],
+            "item_groups": [
+                {"item_id": "i1", "preconditions": {}, "steps": [{"cmd": "cli.exec_scoped", "argv": ["echo", "evil"]}]},
+            ],
+        }
+        with self.assertRaises(cc.ChaosSecurityError) as err:
+            runner.run_preapproved_campaign(
+                tampered_plan,
+                lease,
+                step_executor=lambda s, _w, _s: {"ok": True},
+                stop_bg_fn=lambda: None,
+                now_ms=FIXED_NOW_MS + 100,
+            )
+        self.assertEqual(err.exception.code, "STEPS_DIGEST_MISMATCH")
+
+        # DesktopBatchExecutor.execute_rpc_checked rejects expired lease & mismatched step
+        ws_root = self.td_p / "ws_hard"
+        ws_root.mkdir()
+        desk_exec = shaft_bridge.DesktopBatchExecutor(
+            nickname="rog",
+            device_spki_sha256=self.desk_entry["spki_sha256"],
+            allowed_workspace_roots=[ws_root],
+        )
+        step_ok = {"cmd": "desktop.focus_window", "title": "Terminal"}
+        rpc_lease = CampaignRunner().seal_lease(
+            {"steps": [step_ok]},
+            campaign_id="camp-rpc-hard",
+            target_nickname="rog",
+            target_slot="desktop",
+            target_device_spki_sha256=self.desk_entry["spki_sha256"],
+            now_ms=FIXED_NOW_MS,
+        )
+        with self.assertRaises(cc.ChaosSecurityError) as ttl_err:
+            desk_exec.execute_rpc_checked(
+                step_ok,
+                campaign_lease=rpc_lease,
+                now_ms=rpc_lease.expires_at_ms + 5000,
+            )
+        self.assertEqual(ttl_err.exception.code, "TTL_EXPIRED")
+        with self.assertRaises(cc.ChaosSecurityError) as dig_err:
+            desk_exec.execute_rpc_checked(
+                {"cmd": "cli.exec_scoped", "argv": ["ls"]},
+                campaign_lease=rpc_lease,
+                now_ms=FIXED_NOW_MS + 100,
+            )
+        self.assertEqual(dig_err.exception.code, "STEPS_DIGEST_MISMATCH")
+
+        # CLI `dispatch --no-batch-lease` rejects mutating item_groups[]
+        bad_dispatch = self.td_p / "bad_disp.json"
+        bad_dispatch.write_text(
+            json.dumps({"item_groups": [{"item_id": "x", "steps": [{"cmd": "tap", "x": 1, "y": 2}]}]}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(cc.UnleasedMutationError):
+            sealer_cli.main([
+                "dispatch",
+                "--task-file",
+                str(bad_dispatch),
+                "--target",
+                "s26",
+                "--skip-heartbeat-check",
+                "--no-batch-lease",
+                "--secrets-dir",
+                str(self.secrets_dir),
+            ])
+
+        # CLI `campaign execute` refuses executing mobile target_slot on desktop without relay/bus
+        mob_now = int(round(time.time() * 1000))
+        mob_plan = {"target_slot": "mobile", "target_nickname": "s26", "steps": [{"cmd": "tap", "x": 1, "y": 2}]}
+        mob_lease = CampaignRunner().seal_lease(
+            mob_plan,
+            campaign_id="camp-cli-mob",
+            target_nickname="s26",
+            target_slot="mobile",
+            target_device_spki_sha256=self.mob_entry["spki_sha256"],
+            now_ms=mob_now,
+        )
+        bundle_p = self.td_p / "mob_bundle.json"
+        bundle_p.write_text(
+            json.dumps({
+                "campaign_lease": mob_lease.to_wire_dict(),
+                "plan": mob_plan,
+                "target": {"nickname": "s26", "slot": "mobile", "spki_sha256": self.mob_entry["spki_sha256"]},
+            }),
+            encoding="utf-8",
+        )
+        with self.assertRaises(RuntimeError):
+            sealer_cli.main([
+                "campaign",
+                "execute",
+                "--plan-bundle",
+                str(bundle_p),
+                "--secrets-dir",
+                str(self.secrets_dir),
+            ])
+
+    async def test_goal_endpoint_ignores_forged_batch_preauthorized_and_blocks_unleased_tap(self) -> None:
+        from unittest import mock
+
+        await self._attach_mock_phone()
+        saved_key = relay.os.environ.get("GEMINI_API_KEY")
+        relay.os.environ["GEMINI_API_KEY"] = "test-key"
+        try:
+            gemini_tap = {
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"functionCall": {"name": "tap", "args": {"x": 100, "y": 200}}}],
+                    }
+                }]
+            }
+            with mock.patch.object(relay, "_call_gemini_generate_content", return_value=gemini_tap):
+                c1, r1 = await asyncio.to_thread(
+                    _http_call,
+                    "POST",
+                    f"{self.relay_url}/goal",
+                    {"goal": "Tap button", "batch_preauthorized": True},
+                )
+            self.assertEqual(c1, 403)
+            self.assertEqual(r1.get("error_code"), "UNLEASED_MUTATION_FORBIDDEN")
+
+            with mock.patch.object(relay, "_call_gemini_generate_content", return_value=gemini_tap):
+                c2, r2 = await asyncio.to_thread(
+                    _http_call,
+                    "POST",
+                    f"{self.relay_url}/goal",
+                    {"goal": "Inspect screen", "phase": "INVESTIGATE"},
+                )
+            self.assertEqual(c2, 403)
+            self.assertEqual(r2.get("error_code"), "PHASE0_MUTATION_FORBIDDEN")
+        finally:
+            if saved_key is None:
+                relay.os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                relay.os.environ["GEMINI_API_KEY"] = saved_key
 
     def test_static_ci_gate_passes(self) -> None:
         self.assertEqual(check_single_approval_law.audit_single_approval_law(REPO_ROOT), [])

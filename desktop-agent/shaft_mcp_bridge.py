@@ -18,6 +18,9 @@ Capabilities:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import platform
 import shutil
@@ -439,6 +442,8 @@ class DesktopBatchExecutor:
         *,
         phase: str | None = None,
         campaign_lease: cc.CampaignApprovalLease | None = None,
+        step_index: int | None = None,
+        now_ms: int | None = None,
     ) -> dict[str, Any]:
         clean_phase = str(phase or "").strip().upper()
         if clean_phase == "INVESTIGATE":
@@ -449,7 +454,41 @@ class DesktopBatchExecutor:
                 raise cc.UnleasedMutationError(
                     "UNLEASED_MUTATION_FORBIDDEN: desktop mutating /rpc requires active CampaignApprovalLease"
                 )
+            curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+            if curr_ms > campaign_lease.expires_at_ms:
+                raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease has expired")
+            if campaign_lease.target_slot and campaign_lease.target_slot != "desktop":
+                raise cc.ChaosSecurityError(
+                    "SLOT_INVALID",
+                    f"CampaignApprovalLease target_slot '{campaign_lease.target_slot}' is not 'desktop'",
+                )
             self.budget_guard.lock_from_lease(campaign_lease)
+            if campaign_lease.steps:
+                if step_index is not None:
+                    campaign_lease.authorize_step(step_index, step, now_ms=curr_ms)
+                else:
+                    cand = hashlib.sha256(
+                        json.dumps(step, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()
+                    if cand not in set(getattr(campaign_lease, "_step_digests", ())):
+                        raise cc.ChaosSecurityError(
+                            "STEPS_DIGEST_MISMATCH",
+                            "Desktop mutating step is not bound in CampaignApprovalLease.steps",
+                        )
+            elif campaign_lease.steps_sha256:
+                single_digest = cc.compute_steps_sha256([step])
+                if not hmac.compare_digest(
+                    single_digest.encode("ascii"), campaign_lease.steps_sha256.encode("ascii")
+                ):
+                    raise cc.ChaosSecurityError(
+                        "STEPS_DIGEST_MISMATCH",
+                        "Desktop mutating step digest does not match CampaignApprovalLease.steps_sha256",
+                    )
+            else:
+                raise cc.ChaosSecurityError(
+                    "STEPS_DIGEST_MISMATCH",
+                    "CampaignApprovalLease lacks steps/steps_sha256 binding for single-RPC execution",
+                )
         return self.execute_step(step)
 
     def execute_step(self, step: dict[str, Any]) -> dict[str, Any]:
@@ -598,7 +637,11 @@ class DesktopBatchExecutor:
                 "unexpected_findings": unexpected_findings,
             }
 
-        steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else []
+        steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else (
+            [{"cmd": task_dict["cmd"], **{k: v for k, v in task_dict.items() if k not in ("cmd", "task_id", "stop_bg_on_complete")}}]
+            if "cmd" in task_dict
+            else []
+        )
         results = []
         try:
             for idx, step in enumerate(steps):

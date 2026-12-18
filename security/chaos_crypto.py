@@ -1548,6 +1548,8 @@ def compute_steps_sha256(steps_or_task: list[dict[str, Any]] | dict[str, Any] | 
             steps_list = raw_steps
         elif isinstance(steps_or_task.get("item_groups"), list):
             steps_list = steps_or_task["item_groups"]
+        elif isinstance(steps_or_task.get("waves"), list):
+            steps_list = steps_or_task["waves"]
         else:
             steps_list = []
     elif isinstance(steps_or_task, list):
@@ -1638,19 +1640,21 @@ def validate_phase0_investigate_steps(
                 f"Mutating or non-readonly opcode '{cmd}' forbidden in Phase 0 INVESTIGATE (step {idx})"
             )
         if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
-            if all(k in step for k in ("x1", "y1", "x2", "y2")):
-                dx = float(step["x2"]) - float(step["x1"])
-                dy = float(step["y2"]) - float(step["y1"])
-            elif "dx" in step or "dy" in step:
-                dx = float(step.get("dx", 0.0))
-                dy = float(step.get("dy", 0.0))
-            else:
-                dx = 0.0
-                dy = 0.0
             try:
+                if all(k in step for k in ("x1", "y1", "x2", "y2")):
+                    dx = float(step["x2"]) - float(step["x1"])
+                    dy = float(step["y2"]) - float(step["y1"])
+                elif "dx" in step or "dy" in step:
+                    dx = float(step.get("dx", 0.0))
+                    dy = float(step.get("dy", 0.0))
+                else:
+                    dx = 0.0
+                    dy = 0.0
                 dur_ms = int(step.get("duration_ms", 0))
             except (TypeError, ValueError) as exc:
-                raise ReadOnlyViolationError(f"Phase 0 scroll swipe step {idx} has invalid duration_ms") from exc
+                raise ReadOnlyViolationError(
+                    f"Phase 0 scroll swipe step {idx} has invalid coordinates or duration_ms"
+                ) from exc
             dist = math.hypot(dx, dy)
             if dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
                 raise ReadOnlyViolationError(
@@ -1920,12 +1924,10 @@ class CampaignApprovalLease:
             raise ApprovalBudgetExceededError(
                 f"max_approval_budget must equal MAX_APPROVALS={MAX_APPROVALS}, got {self.max_approval_budget}"
             )
-        if self.approvals_consumed not in (0, 1) or self.approvals_consumed > MAX_APPROVALS:
-            raise ApprovalBudgetExceededError(
-                f"approvals_consumed ({self.approvals_consumed}) exceeds MAX_APPROVALS={MAX_APPROVALS}"
-            )
-        if self.phase == "EXECUTE_SILENTLY" and self.approvals_consumed != 1:
-            raise UnleasedMutationError("EXECUTE_SILENTLY lease requires approvals_consumed == 1")
+        if self.phase == "INVESTIGATE":
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "Phase 0 INVESTIGATE cannot hold a CampaignApprovalLease")
+        if self.approvals_consumed != 1:
+            raise UnleasedMutationError("CampaignApprovalLease requires approvals_consumed == 1")
         if self.mid_run_approval_policy != "FORBIDDEN":
             raise ApprovalBudgetExceededError("mid_run_approval_policy must be FORBIDDEN")
         if self.post_run_approval_policy != "FORBIDDEN":
@@ -2158,7 +2160,7 @@ def _build_canonical_aad_v3(
         aad_obj["phase"] = phase
     if campaign_lease is not None:
         aad_obj["campaign_lease"] = campaign_lease
-    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
 def _build_signature_transcript_v3(aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -2270,6 +2272,11 @@ def seal_task_envelope_v3(
 
     lease_wire: dict[str, Any] | None = None
     if campaign_lease is not None:
+        if clean_phase == "INVESTIGATE":
+            raise ChaosSecurityError(
+                "CAMPAIGN_LEASE_INVALID",
+                "Phase 0 INVESTIGATE envelopes must not include a CampaignApprovalLease",
+            )
         if isinstance(campaign_lease, CampaignApprovalLease):
             lease_obj = campaign_lease
         else:
@@ -2659,13 +2666,26 @@ def open_and_verify_envelope_v3_with_lease(
 
     validate_task_commands_v3(task_dict, target_slot)
     env_phase = envelope_dict.get("phase")
-    if isinstance(env_phase, str) and env_phase.strip().upper() == "INVESTIGATE":
+    clean_env_phase = env_phase.strip().upper() if isinstance(env_phase, str) else ""
+    if clean_env_phase == "INVESTIGATE":
         validate_phase0_investigate_steps(task_dict, slot=target_slot)
 
-    _check_replay_generic(replay_cache, nonce_b64, scoped_session, seq, commit=True)
+    raw_campaign_lease = envelope_dict.get("campaign_lease")
+    if not isinstance(raw_campaign_lease, dict):
+        if isinstance(task_dict.get("item_groups"), list):
+            raise UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: item_groups[] requires CampaignApprovalLease")
+        if clean_env_phase != "INVESTIGATE" and not batch_preauthorized:
+            check_steps = (
+                task_dict.get("steps")
+                if isinstance(task_dict.get("steps"), list)
+                else ([{"cmd": task_dict["cmd"]}] if "cmd" in task_dict else [])
+            )
+            if any(is_mutating_step(s) for s in check_steps if isinstance(s, dict)):
+                raise UnleasedMutationError(
+                    "UNLEASED_MUTATION_FORBIDDEN: mutating v3 payload requires CampaignApprovalLease or batch_preauthorized=True"
+                )
 
     lease: BatchApprovalLease | CampaignApprovalLease | None = None
-    raw_campaign_lease = envelope_dict.get("campaign_lease")
     if isinstance(raw_campaign_lease, dict):
         raw_steps = task_dict.get("steps")
         lease_steps = (
@@ -2681,7 +2701,7 @@ def open_and_verify_envelope_v3_with_lease(
             owner_kid=got_kid,
             task_id=task_id,
             steps=lease_steps,
-            phase=str(env_phase or "EXECUTE_SILENTLY").strip().upper(),
+            phase=clean_env_phase or "EXECUTE_SILENTLY",
         )
         if lease_obj.steps_sha256 and not hmac.compare_digest(
             lease_obj.steps_sha256.encode("ascii"), steps_sha256.encode("ascii")
@@ -2706,6 +2726,7 @@ def open_and_verify_envelope_v3_with_lease(
             issued_at_ms=issued_at_ms,
             expires_at_ms=expires_at_ms,
         )
+    _check_replay_generic(replay_cache, nonce_b64, scoped_session, seq, commit=True)
     return task_dict, lease
 
 
