@@ -2534,6 +2534,42 @@ async def _ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: byt
     await writer.drain()
 
 
+def _unmask_ws_payload(data: bytes, mask: bytes, chunk_size: int = 262_144) -> bytes:
+    if len(mask) != 4:
+        raise ValueError("WebSocket mask must be 4 bytes")
+    if chunk_size <= 0 or (chunk_size % 4) != 0:
+        raise ValueError("chunk_size must be a positive multiple of 4")
+    n = len(data)
+    if n == 0:
+        return b""
+    out = bytearray(n)
+    mv_in = memoryview(data)
+    mv_out = memoryview(out)
+    full_reps = min(n, chunk_size) // 4
+    full_span = full_reps * 4
+    full_mask_int = int.from_bytes(mask * full_reps, "big") if full_reps > 0 else 0
+    offset = 0
+    while offset < n:
+        end = min(n, offset + chunk_size)
+        span = end - offset
+        if span == full_span:
+            val = int.from_bytes(mv_in[offset:end], "big") ^ full_mask_int
+            mv_out[offset:end] = val.to_bytes(span, "big")
+            offset = end
+        else:
+            full_words = span // 4
+            if full_words > 0:
+                w_end = offset + full_words * 4
+                w_mask = int.from_bytes(mask * full_words, "big")
+                val = int.from_bytes(mv_in[offset:w_end], "big") ^ w_mask
+                mv_out[offset:w_end] = val.to_bytes(full_words * 4, "big")
+                offset = w_end
+            for i in range(offset, end):
+                mv_out[i] = mv_in[i] ^ mask[i & 3]
+            break
+    return bytes(out)
+
+
 async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes]:
     b0, b1 = await reader.readexactly(2)
     if b0 & 0x70:
@@ -2551,11 +2587,10 @@ async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes
     if length > MAX_MESSAGE_BYTES:
         raise ValueError("Frame too large")
     mask = await reader.readexactly(4) if masked else b""
-    data = bytearray(await reader.readexactly(length))
+    raw_data = await reader.readexactly(length)
     if masked:
-        for i in range(length):
-            data[i] ^= mask[i & 3]
-    return fin, opcode, bytes(data)
+        return fin, opcode, _unmask_ws_payload(raw_data, mask)
+    return fin, opcode, raw_data
 
 
 async def _send_ws_frame_locked(
@@ -2638,7 +2673,7 @@ async def send_phone_action(
 
 
 def _redact_large_fields(res: dict[str, Any]) -> dict[str, Any]:
-    if "jpeg_base64" not in res:
+    if res.get("jpeg_base64") is None:
         return res
     copy = dict(res)
     b64 = str(copy.get("jpeg_base64", ""))

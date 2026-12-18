@@ -46,10 +46,8 @@ jobs:
 
       - name: Run Relay v1.3.0 unit and integration tests
         run: |
-          python3 -m unittest discover -s relay-server/tests -v
+          python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v
 
-      - name: Run ChaosControl v2.0.0, v3.0.1 & v3.1.1 Device Management, Upgrade Sync & API 35 APK tests
+      - name: Run ChaosControl v2.0.0, v3.0.1, v3.1.1 & v3.2.0 + API 35 APK tests
         run: |
-          python3 -m unittest discover -s tests -v
-          python3 -m unittest tests/test_v3_1_device_management.py -v
-          python3 -m unittest tests/test_v3_2_autonomy_program.py -v
+          python3 -W error::SyntaxWarning -m unittest discover -s tests -v

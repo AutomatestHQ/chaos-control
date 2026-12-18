@@ -1214,6 +1214,26 @@ def seal_task_envelope(
     }
 
 
+def _safe_digest_eq(a: Any, b: Any) -> bool:
+    """UTF-8 constant-time equality that rejects non-strings without raising UnicodeEncodeError."""
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _require_non_bool_int(val: Any, field: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{field} must be a JSON integer")
+    return val
+
+
+def _require_non_negative_int(val: Any, field: str) -> int:
+    n = _require_non_bool_int(val, field)
+    if n < 0:
+        raise ValueError(f"{field} must be >= 0")
+    return n
+
+
 def _verify_outer_headers_and_signature(
     envelope_dict: dict[str, Any],
     owner_pub_spki_b64: str,
@@ -1238,24 +1258,24 @@ def _verify_outer_headers_and_signature(
     except Exception as exc:
         raise ChaosSecurityError("SPKI_INVALID", "Malformed owner_pub_spki_b64") from exc
     expected_kid = hashlib.sha256(spki_der).hexdigest()
-    got_kid = str(envelope_dict.get("kid", "")).strip().lower()
+    raw_kid = envelope_dict.get("kid", "")
+    got_kid = raw_kid.strip().lower() if isinstance(raw_kid, str) else ""
 
     # Step 1: Constant-time kid & owner_hash check
-    if not got_kid or not hmac.compare_digest(expected_kid.encode("ascii"), got_kid.encode("ascii")):
+    if not got_kid or not _safe_digest_eq(expected_kid, got_kid):
         raise ChaosSecurityError("KID_MISMATCH", "Envelope key ID does not match pinned owner SPKI")
 
-    got_owner_hash = str(envelope_dict.get("owner_hash", "")).strip().lower()
+    raw_oh = envelope_dict.get("owner_hash", "")
+    got_owner_hash = raw_oh.strip().lower() if isinstance(raw_oh, str) else ""
     if expected_owner_hash:
         exp_oh = expected_owner_hash.strip().lower()
-        if not got_owner_hash or not hmac.compare_digest(
-            exp_oh.encode("ascii"), got_owner_hash.encode("ascii")
-        ):
+        if not got_owner_hash or not _safe_digest_eq(exp_oh, got_owner_hash):
             raise ChaosSecurityError("OWNER_HASH_MISMATCH", "Owner identity digest mismatch")
 
     try:
-        issued_at_ms = int(envelope_dict["issued_at_ms"])
-        expires_at_ms = int(envelope_dict["expires_at_ms"])
-        seq = int(envelope_dict["seq"])
+        issued_at_ms = _require_non_bool_int(envelope_dict["issued_at_ms"], "issued_at_ms")
+        expires_at_ms = _require_non_bool_int(envelope_dict["expires_at_ms"], "expires_at_ms")
+        seq = _require_non_negative_int(envelope_dict["seq"], "seq")
         task_id = str(envelope_dict["task_id"]).strip()
         session_id = str(envelope_dict.get("session_id", "default")).strip()
         nonce_b64 = str(envelope_dict["nonce_b64"]).strip()
@@ -2436,9 +2456,7 @@ def seal_task_envelope_v3(
             if not raw_lease.get("expires_at_ms"):
                 raw_lease["expires_at_ms"] = expires_ms
             lease_obj = CampaignApprovalLease.from_dict(raw_lease, phase=clean_phase or "EXECUTE_SILENTLY")
-        if lease_obj.steps_sha256 and not hmac.compare_digest(
-            lease_obj.steps_sha256.encode("ascii"), steps_digest.encode("ascii")
-        ):
+        if lease_obj.steps_sha256 and not _safe_digest_eq(lease_obj.steps_sha256, steps_digest):
             raise ChaosSecurityError("STEPS_DIGEST_MISMATCH", "campaign_lease steps_sha256 does not match task steps")
         lease_wire = lease_obj.to_wire_dict()
         if clean_phase is None:
@@ -2536,23 +2554,23 @@ def _verify_outer_headers_and_signature_v3(
     except Exception as exc:
         raise ChaosSecurityError("SPKI_INVALID", "Malformed owner_pub_spki_b64") from exc
     expected_kid = hashlib.sha256(spki_der).hexdigest()
-    got_kid = str(envelope_dict.get("kid", "")).strip().lower()
+    raw_kid = envelope_dict.get("kid", "")
+    got_kid = raw_kid.strip().lower() if isinstance(raw_kid, str) else ""
 
-    if not got_kid or not hmac.compare_digest(expected_kid.encode("ascii"), got_kid.encode("ascii")):
+    if not got_kid or not _safe_digest_eq(expected_kid, got_kid):
         raise ChaosSecurityError("KID_MISMATCH", "Envelope key ID does not match pinned owner SPKI")
 
-    got_owner_hash = str(envelope_dict.get("owner_hash", "")).strip().lower()
+    raw_oh = envelope_dict.get("owner_hash", "")
+    got_owner_hash = raw_oh.strip().lower() if isinstance(raw_oh, str) else ""
     if expected_owner_hash:
         exp_oh = expected_owner_hash.strip().lower()
-        if not got_owner_hash or not hmac.compare_digest(
-            exp_oh.encode("ascii"), got_owner_hash.encode("ascii")
-        ):
+        if not got_owner_hash or not _safe_digest_eq(exp_oh, got_owner_hash):
             raise ChaosSecurityError("OWNER_HASH_MISMATCH", "Owner identity digest mismatch")
 
     try:
-        issued_at_ms = int(envelope_dict["issued_at_ms"])
-        expires_at_ms = int(envelope_dict["expires_at_ms"])
-        seq = int(envelope_dict["seq"])
+        issued_at_ms = _require_non_bool_int(envelope_dict["issued_at_ms"], "issued_at_ms")
+        expires_at_ms = _require_non_bool_int(envelope_dict["expires_at_ms"], "expires_at_ms")
+        seq = _require_non_negative_int(envelope_dict["seq"], "seq")
         task_id = str(envelope_dict["task_id"]).strip()
         session_id = str(envelope_dict.get("session_id", "default")).strip()
         target_nickname = str(envelope_dict["target_nickname"]).strip().lower()
@@ -2641,7 +2659,7 @@ def _verify_outer_headers_and_signature_v3(
 
     if expected_target_slot:
         exp_slot = expected_target_slot.strip().lower()
-        if not hmac.compare_digest(exp_slot.encode("ascii"), target_slot.encode("ascii")):
+        if not _safe_digest_eq(exp_slot, target_slot):
             raise ChaosSecurityError(
                 "TARGET_DEVICE_MISMATCH",
                 f"Envelope target_slot '{target_slot}' != '{exp_slot}'",
@@ -2649,7 +2667,7 @@ def _verify_outer_headers_and_signature_v3(
 
     if expected_device_spki_sha256:
         exp_spki = expected_device_spki_sha256.strip().lower()
-        if not hmac.compare_digest(exp_spki.encode("ascii"), target_dev_spki.encode("ascii")):
+        if not _safe_digest_eq(exp_spki, target_dev_spki):
             raise ChaosSecurityError(
                 "TARGET_DEVICE_MISMATCH",
                 "Envelope target_device_spki_sha256 does not match this device's hardware SPKI",
@@ -2811,7 +2829,7 @@ def open_and_verify_envelope_v3_with_lease(
         raise ChaosSecurityError("PAYLOAD_INVALID", "Decrypted payload is not valid UTF-8 JSON") from exc
 
     actual_steps_sha256 = compute_steps_sha256(task_dict)
-    if not hmac.compare_digest(steps_sha256.encode("ascii"), actual_steps_sha256.encode("ascii")):
+    if not _safe_digest_eq(steps_sha256, actual_steps_sha256):
         raise ChaosSecurityError(
             "STEPS_DIGEST_MISMATCH",
             "Decrypted steps[] digest does not match signed outer steps_sha256",
@@ -2855,9 +2873,7 @@ def open_and_verify_envelope_v3_with_lease(
             steps=lease_steps,
             phase=clean_env_phase or "EXECUTE_SILENTLY",
         )
-        if lease_obj.steps_sha256 and not hmac.compare_digest(
-            lease_obj.steps_sha256.encode("ascii"), steps_sha256.encode("ascii")
-        ):
+        if lease_obj.steps_sha256 and not _safe_digest_eq(lease_obj.steps_sha256, steps_sha256):
             raise ChaosSecurityError("STEPS_DIGEST_MISMATCH", "campaign_lease steps_sha256 mismatch")
         lease = lease_obj
     elif batch_preauthorized:
@@ -2992,7 +3008,7 @@ def verify_zero_pc_pairing_request(
 
     spki_der = base64.b64decode(dev_spki_b64)
     actual_sha = hashlib.sha256(spki_der).hexdigest()
-    if not hmac.compare_digest(actual_sha.encode("ascii"), dev_spki_sha256.encode("ascii")):
+    if not _safe_digest_eq(actual_sha, dev_spki_sha256):
         raise ChaosSecurityError("SPKI_INVALID", "device_spki_sha256 mismatch against device_spki_b64")
 
     curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
