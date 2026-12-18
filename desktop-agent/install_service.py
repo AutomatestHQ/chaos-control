@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import html
 import os
+import shutil
+import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +24,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.device_registry import validate_nickname  # noqa: E402
+
+LEGACY_V1_SYSTEMD_UNITS: tuple[str, ...] = (
+    "chaos-control-relay.service",
+    "chaos-control-tunnel.service",
+)
 
 
 def default_service_manifest_path(platform_name: str, home_dir: Path | None = None) -> Path:
@@ -185,4 +193,121 @@ def write_service_manifest(
         "platform": platform_name.strip().lower(),
         "manifest_path": str(target),
         "requires_elevation": False,
+    }
+
+
+def detect_legacy_v1_artifacts(home_dir: Path | None = None) -> dict[str, Any]:
+    """Detect legacy ChaosControl v1.0.0 systemd user units and relay data directory."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    unit_dir = home / ".config" / "systemd" / "user"
+    found_units: list[str] = []
+    found_unit_names: list[str] = []
+    for unit_name in LEGACY_V1_SYSTEMD_UNITS:
+        unit_path = unit_dir / unit_name
+        if unit_path.exists() or unit_path.is_symlink():
+            found_units.append(str(unit_path))
+            found_unit_names.append(unit_name)
+
+    legacy_relay_dir = home / ".local" / "share" / "chaos-control-relay"
+    relay_dir_present = legacy_relay_dir.exists() or legacy_relay_dir.is_symlink()
+
+    return {
+        "detected": bool(found_units or relay_dir_present),
+        "systemd_units": found_units,
+        "unit_names": found_unit_names,
+        "relay_dir": str(legacy_relay_dir) if relay_dir_present else None,
+    }
+
+
+def _invoke_systemctl(
+    cmd: list[str],
+    *,
+    systemctl_runner: Callable[[list[str]], Any] | None,
+) -> dict[str, Any]:
+    if systemctl_runner is not None:
+        res = systemctl_runner(cmd)
+        rc = getattr(res, "returncode", 0) if res is not None else 0
+        return {"cmd": cmd, "returncode": int(rc) if isinstance(rc, int) else 0}
+    if shutil.which("systemctl") is None:
+        return {"cmd": cmd, "returncode": None, "skipped": "systemctl_not_found"}
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return {
+        "cmd": cmd,
+        "returncode": proc.returncode,
+        "stderr": (proc.stderr or "").strip(),
+    }
+
+
+def migrate_legacy_v1_artifacts(
+    home_dir: Path | None = None,
+    *,
+    dry_run: bool = False,
+    run_systemctl: bool = True,
+    systemctl_runner: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Disable/stop ONLY legacy v1.0.0 relay/tunnel units and remove their unit files plus
+    ~/.local/share/chaos-control-relay/. Unconditionally preserves chaos-terminal.service,
+    tmux, ~/.chaos-control/secrets, and ~/.config/chaos-control/.secrets/.
+    """
+    home = (home_dir or Path.home()).expanduser().resolve()
+    detected = detect_legacy_v1_artifacts(home_dir=home)
+    unit_dir = home / ".config" / "systemd" / "user"
+
+    removed_units: list[str] = []
+    systemctl_calls: list[dict[str, Any]] = []
+
+    for unit_name in LEGACY_V1_SYSTEMD_UNITS:
+        # Strict allowlist guard: never operate on chaos-terminal.service or any other unit.
+        assert unit_name in LEGACY_V1_SYSTEMD_UNITS
+        unit_path = unit_dir / unit_name
+        if not (unit_path.exists() or unit_path.is_symlink()):
+            continue
+        if not dry_run:
+            if run_systemctl:
+                systemctl_calls.append(
+                    _invoke_systemctl(
+                        ["systemctl", "--user", "stop", unit_name],
+                        systemctl_runner=systemctl_runner,
+                    )
+                )
+                systemctl_calls.append(
+                    _invoke_systemctl(
+                        ["systemctl", "--user", "disable", unit_name],
+                        systemctl_runner=systemctl_runner,
+                    )
+                )
+            unit_path.unlink()
+        removed_units.append(str(unit_path))
+
+    daemon_reloaded = False
+    if removed_units and run_systemctl and not dry_run:
+        systemctl_calls.append(
+            _invoke_systemctl(
+                ["systemctl", "--user", "daemon-reload"],
+                systemctl_runner=systemctl_runner,
+            )
+        )
+        daemon_reloaded = True
+
+    legacy_relay_dir = home / ".local" / "share" / "chaos-control-relay"
+    removed_relay_dir: str | None = None
+    if legacy_relay_dir.exists() or legacy_relay_dir.is_symlink():
+        if legacy_relay_dir.name != "chaos-control-relay":
+            raise ValueError(f"Refusing to remove unexpected directory: {legacy_relay_dir}")
+        if not dry_run:
+            if legacy_relay_dir.is_symlink() or not legacy_relay_dir.is_dir():
+                legacy_relay_dir.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(legacy_relay_dir)
+        removed_relay_dir = str(legacy_relay_dir)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "detected": detected["detected"],
+        "removed_units": removed_units,
+        "removed_relay_dir": removed_relay_dir,
+        "daemon_reloaded": daemon_reloaded,
+        "systemctl_calls": systemctl_calls,
     }

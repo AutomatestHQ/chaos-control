@@ -34,11 +34,13 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -46,6 +48,7 @@ import tarfile
 import tempfile
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +56,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.device_registry import DeviceRegistry, validate_nickname  # noqa: E402
+from core.device_registry import (  # noqa: E402
+    REGISTRY_SCHEMA,
+    REGISTRY_SIG_DOMAIN,
+    REGISTRY_VERSION,
+    VALID_SLOTS,
+    DeviceRegistry,
+    validate_nickname,
+)
 from core.learning_engine import LearningEngine  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
@@ -80,6 +90,15 @@ def _load_install_service_mod() -> Any:
 def _load_desktop_daemon_mod() -> Any:
     mod_path = REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py"
     spec = importlib.util.spec_from_file_location("chaos_desktop_daemon_cli", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_verify_bundle_mod() -> Any:
+    mod_path = REPO_ROOT / "scripts" / "ci" / "verify_desktop_bundle.py"
+    spec = importlib.util.spec_from_file_location("chaos_verify_desktop_bundle", mod_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -1025,8 +1044,12 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
     if (
         existing_desk is not None
         and not args.rotate
-        and getattr(args, "reconnect", False)
         and existing_desk.get("nickname") == clean_nick
+        and (
+            getattr(args, "reconnect", False)
+            or getattr(args, "migrate_legacy", False)
+            or getattr(args, "install_service", False)
+        )
     ):
         entry = existing_desk
     else:
@@ -1074,9 +1097,16 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
         except Exception as exc:
             relay_heartbeat = {"ok": False, "error": str(exc)}
 
+    svc_mod = _load_install_service_mod()
+    legacy_detected = svc_mod.detect_legacy_v1_artifacts()
+    legacy_migration = (
+        svc_mod.migrate_legacy_v1_artifacts()
+        if getattr(args, "migrate_legacy", False)
+        else None
+    )
+
     manifest_info = None
     if args.service_manifest_out or args.install_service:
-        svc_mod = _load_install_service_mod()
         manifest_info = svc_mod.write_service_manifest(
             args.platform,
             nickname=entry["nickname"],
@@ -1097,7 +1127,10 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
             "results_subpath": entry["results_subpath"],
         },
         "service_manifest": manifest_info,
+        "legacy_v1_detected": legacy_detected,
     }
+    if legacy_migration is not None:
+        out_summary["legacy_v1_migration"] = legacy_migration
     if relay_heartbeat is not None:
         out_summary["relay_heartbeat"] = relay_heartbeat
     print(json.dumps(out_summary, indent=2, sort_keys=True))
@@ -1299,6 +1332,549 @@ def cmd_self_test(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bundle_desktop(args: argparse.Namespace) -> int:
+    bundle_mod = _load_verify_bundle_mod()
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    if args.verify_only:
+        res = bundle_mod.verify_bundle_manifest(out_dir)
+    else:
+        build_res = bundle_mod.build_desktop_bundle(REPO_ROOT, out_dir)
+        verify_res = bundle_mod.verify_bundle_manifest(out_dir)
+        res = {**build_res, "verified_count": verify_res["verified_count"]}
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0
+
+
+_DOCTOR_SENSITIVE_FILES: tuple[str, ...] = (
+    "owner_signing_key.pem",
+    "e2ee_master_key.hex",
+    "owner_e2ee_master.key",
+    "owner_device_ecdh_key.pem",
+    "relay_hmac_secret.hex",
+    "registry.json",
+    "mobile_pairing_vault_v2.json",
+    "android_release_keystore.p12",
+    "android_keystore_pass.key",
+)
+_DOCTOR_SENSITIVE_GLOBS: tuple[str, ...] = ("*.pem", "*.key", "*.hex", "*.p12")
+
+
+def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
+    q_sec = shlex.quote(str(sec_dir))
+    if not sec_dir.is_dir():
+        return {
+            "name": "secrets_permissions",
+            "status": "fail",
+            "detail": f"Secrets directory missing: {sec_dir}",
+            "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {q_sec}",
+        }
+
+    if os.name == "nt":
+        return {
+            "name": "secrets_permissions",
+            "status": "pass",
+            "detail": f"Secrets directory {sec_dir} exists (POSIX st_mode permission check skipped on Windows).",
+        }
+
+    bad_modes: list[str] = []
+    dir_mode = sec_dir.stat().st_mode & 0o777
+    if (dir_mode & 0o077) != 0:
+        bad_modes.append(f"{sec_dir} (mode {oct(dir_mode)}, expected 0o700)")
+
+    checked_paths: list[Path] = [sec_dir / name for name in _DOCTOR_SENSITIVE_FILES]
+    for pattern in _DOCTOR_SENSITIVE_GLOBS:
+        checked_paths.extend(sorted(sec_dir.glob(pattern)))
+
+    seen: set[Path] = set()
+    checked_count = 0
+    for fpath in checked_paths:
+        if fpath in seen or not fpath.is_file():
+            continue
+        seen.add(fpath)
+        checked_count += 1
+        fmode = fpath.stat().st_mode & 0o777
+        if (fmode & 0o077) != 0:
+            bad_modes.append(f"{fpath.name} (mode {oct(fmode)}, expected 0o600)")
+
+    if bad_modes:
+        return {
+            "name": "secrets_permissions",
+            "status": "fail",
+            "detail": f"Insecure permissions on: {', '.join(bad_modes)}",
+            "fix": f"chmod 0700 {q_sec} && find {q_sec} -maxdepth 1 -type f -exec chmod 0600 {{}} +",
+        }
+
+    return {
+        "name": "secrets_permissions",
+        "status": "pass",
+        "detail": f"Secrets directory {sec_dir} and {checked_count} sensitive file(s) are owner-only.",
+    }
+
+
+def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | None]:
+    q_sec = shlex.quote(str(sec_dir))
+    pub_path = sec_dir / "owner_signing_pub.spki.b64"
+    priv_path = sec_dir / "owner_signing_key.pem"
+    id_lock_path = sec_dir / "owner_identity_lock.json"
+    reg_path = sec_dir / "registry.json"
+
+    missing = [
+        p.name
+        for p in (priv_path, pub_path, id_lock_path, reg_path)
+        if not p.is_file()
+    ]
+    if missing:
+        return (
+            {
+                "name": "spki_and_vault",
+                "status": "fail",
+                "detail": f"Missing owner vault/registry file(s): {', '.join(missing)}",
+                "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {q_sec}",
+            },
+            None,
+        )
+
+    try:
+        owner_spki_b64 = pub_path.read_text(encoding="utf-8").strip()
+        owner_spki_der = base64.b64decode(owner_spki_b64, validate=True)
+        if len(owner_spki_der) < 65:
+            raise ValueError("Owner SPKI DER shorter than 65 bytes")
+        expected_kid = hashlib.sha256(owner_spki_der).hexdigest()
+    except Exception as exc:
+        return (
+            {
+                "name": "spki_and_vault",
+                "status": "fail",
+                "detail": f"Invalid owner SPKI in {pub_path.name}: {exc}",
+                "fix": f"Re-initialize vault or restore valid {shlex.quote(pub_path.name)} in {q_sec}",
+            },
+            None,
+        )
+
+    try:
+        lock_doc = json.loads(id_lock_path.read_text(encoding="utf-8"))
+        expected_owner_hash = str(lock_doc.get("owner_hash", "")).strip().lower()
+        if not HEX64_RE.fullmatch(expected_owner_hash):
+            raise ValueError("owner_hash is not a 64-char hex digest")
+    except Exception as exc:
+        return (
+            {
+                "name": "spki_and_vault",
+                "status": "fail",
+                "detail": f"Malformed {id_lock_path.name}: {exc}",
+                "fix": f"Restore or regenerate {shlex.quote(str(id_lock_path))} via init-and-seal/enroll-desktop",
+            },
+            None,
+        )
+
+    try:
+        reg_doc = json.loads(reg_path.read_text(encoding="utf-8"))
+        if not isinstance(reg_doc, dict):
+            raise ValueError("registry.json is not a JSON object")
+        if str(reg_doc.get("version", "")) != REGISTRY_VERSION or reg_doc.get("schema") != REGISTRY_SCHEMA:
+            raise ValueError("Unsupported registry.json schema/version")
+        got_kid = str(reg_doc.get("owner_kid", "")).strip().lower()
+        if not got_kid or not hmac.compare_digest(expected_kid.encode("ascii"), got_kid.encode("ascii")):
+            raise ValueError("registry.json owner_kid mismatch")
+        got_oh = str(reg_doc.get("owner_hash", "")).strip().lower()
+        if not got_oh or not hmac.compare_digest(expected_owner_hash.encode("ascii"), got_oh.encode("ascii")):
+            raise ValueError("registry.json owner_hash mismatch")
+
+        sig_b64 = str(reg_doc.get("sig_b64", "")).strip()
+        if not sig_b64:
+            raise ValueError("Missing sig_b64 in registry.json")
+        sig_der = base64.b64decode(sig_b64, validate=True)
+        unsigned = {k: v for k, v in reg_doc.items() if k != "sig_b64"}
+        unsigned_bytes = json.dumps(
+            unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        if not cc.ecdsa_p256_verify(owner_spki_der, REGISTRY_SIG_DOMAIN + unsigned_bytes, sig_der):
+            raise ValueError("ECDSA P-256 signature verification failed on registry.json")
+
+        slots = reg_doc.get("slots")
+        if not isinstance(slots, dict) or any(k not in VALID_SLOTS for k in slots.keys()):
+            raise ValueError("Invalid slots map in registry.json")
+
+        revoked = {
+            str(x).strip().lower()
+            for x in reg_doc.get("revoked_spkis", [])
+            if str(x).strip()
+        }
+        active_devices: list[str] = []
+        active_desktop_nick: str | None = None
+        for slot_name in VALID_SLOTS:
+            entry = slots.get(slot_name)
+            if entry is None:
+                continue
+            if not isinstance(entry, dict):
+                raise ValueError(f"Slot {slot_name} entry is malformed")
+            if entry.get("status") != "active":
+                continue
+            nick = str(entry.get("nickname", "")).strip()
+            dev_spki_b64 = str(entry.get("device_spki_b64", "")).strip()
+            dev_spki_der = base64.b64decode(dev_spki_b64, validate=True)
+            if len(dev_spki_der) < 65:
+                raise ValueError(f"Device '{nick}' SPKI DER shorter than 65 bytes")
+            computed_sha = hashlib.sha256(dev_spki_der).hexdigest()
+            recorded_sha = str(entry.get("spki_sha256", "")).strip().lower()
+            if not hmac.compare_digest(computed_sha.encode("ascii"), recorded_sha.encode("ascii")):
+                raise ValueError(f"Device '{nick}' spki_sha256 does not match device_spki_b64")
+            if recorded_sha in revoked:
+                raise ValueError(f"Active device '{nick}' SPKI is listed in revoked_spkis")
+            active_devices.append(f"{slot_name}:{nick}")
+            if slot_name == "desktop":
+                active_desktop_nick = nick
+    except Exception as exc:
+        return (
+            {
+                "name": "spki_and_vault",
+                "status": "fail",
+                "detail": f"Vault/registry verification failed: {exc}",
+                "fix": f"Inspect {shlex.quote(str(reg_path))} or re-enroll device cleanly",
+            },
+            None,
+        )
+
+    pins_file = sec_dir / "relay_spki_pins.json"
+    if pins_file.is_file():
+        try:
+            pins_doc = json.loads(pins_file.read_text(encoding="utf-8"))
+            if not isinstance(pins_doc, dict):
+                raise ValueError("relay_spki_pins.json must be a JSON object")
+            for key in ("relay_spki_pin_sha256", "relay_next_spki_pin_sha256"):
+                val = str(pins_doc.get(key, "")).strip()
+                if not HEX64_RE.fullmatch(val):
+                    raise ValueError(f"Pin '{key}' must match ^[0-9a-f]{{64}}$")
+        except Exception as exc:
+            return (
+                {
+                    "name": "spki_and_vault",
+                    "status": "fail",
+                    "detail": f"Invalid {pins_file.name}: {exc}",
+                    "fix": f"Regenerate {shlex.quote(str(pins_file))} via ./chaos-control init-and-seal",
+                },
+                active_desktop_nick,
+            )
+
+    dev_summary = ", ".join(active_devices) if active_devices else "none"
+    return (
+        {
+            "name": "spki_and_vault",
+            "status": "pass",
+            "detail": f"Owner vault & registry signature valid (kid={expected_kid[:16]}..., active={dev_summary}).",
+        },
+        active_desktop_nick,
+    )
+
+
+def _doctor_check_queue_bus(bus_path: Path, active_desktop_nick: str | None) -> dict[str, Any]:
+    targets: list[Path] = [bus_path]
+    if active_desktop_nick:
+        targets.append(bus_path / "queue" / active_desktop_nick)
+        targets.append(bus_path / "results" / active_desktop_nick)
+
+    missing: list[str] = []
+    unwritable: list[str] = []
+    loose_perms: list[str] = []
+
+    for tgt in targets:
+        if not tgt.is_dir():
+            missing.append(str(tgt))
+            continue
+        if not os.access(tgt, os.W_OK | os.X_OK):
+            unwritable.append(str(tgt))
+        if os.name != "nt":
+            mode = tgt.stat().st_mode & 0o777
+            if (mode & 0o022) != 0:
+                loose_perms.append(f"{tgt} (mode {oct(mode)})")
+
+    if missing or unwritable or loose_perms:
+        problems: list[str] = []
+        if missing:
+            problems.append(f"missing: {', '.join(missing)}")
+        if unwritable:
+            problems.append(f"not writable: {', '.join(unwritable)}")
+        if loose_perms:
+            problems.append(f"group/world writable: {', '.join(loose_perms)}")
+        mkdir_targets = " ".join(shlex.quote(str(p)) for p in targets)
+        return {
+            "name": "queue_bus",
+            "status": "fail",
+            "detail": "; ".join(problems),
+            "fix": f"mkdir -p {mkdir_targets} && chmod 0700 {mkdir_targets}",
+        }
+
+    return {
+        "name": "queue_bus",
+        "status": "pass",
+        "detail": f"Queue bus {bus_path} is writable with owner-only write permissions.",
+    }
+
+
+def _doctor_check_systemd_service(
+    *,
+    home: Path,
+    manifest_path: Path,
+    skip_systemd: bool,
+    svc_mod: Any,
+    systemctl_runner: Callable[[list[str]], Any] | None,
+    active_desktop_nick: str | None = None,
+) -> dict[str, Any]:
+    nick_token = shlex.quote(active_desktop_nick) if active_desktop_nick else "<nick>"
+    legacy = svc_mod.detect_legacy_v1_artifacts(home_dir=home)
+    legacy_warn = (
+        f"Legacy v1.0.0 artifacts detected ({', '.join(legacy['unit_names']) or legacy['relay_dir']})"
+        if legacy.get("detected")
+        else ""
+    )
+
+    if skip_systemd or not sys.platform.startswith("linux"):
+        if legacy_warn:
+            return {
+                "name": "systemd_service",
+                "status": "warn",
+                "detail": f"Systemd activation check skipped; {legacy_warn}.",
+                "fix": f"./chaos-control enroll-desktop --nickname {nick_token} --platform linux --reconnect --migrate-legacy",
+            }
+        return {
+            "name": "systemd_service",
+            "status": "pass",
+            "detail": "Systemd check skipped (--skip-systemd or non-Linux platform).",
+        }
+
+    if not manifest_path.is_file():
+        detail = f"Service manifest missing: {manifest_path}"
+        if legacy_warn:
+            detail = f"{detail}; {legacy_warn}"
+        return {
+            "name": "systemd_service",
+            "status": "fail",
+            "detail": detail,
+            "fix": f"./chaos-control enroll-desktop --nickname {nick_token} --platform linux --reconnect --install-service",
+        }
+
+    cmd = ["systemctl", "--user", "is-active", "chaos-control-desktop.service"]
+    if systemctl_runner is not None:
+        proc = systemctl_runner(cmd)
+        rc = int(getattr(proc, "returncode", 1))
+        out = str(getattr(proc, "stdout", "") or "").strip()
+    elif shutil.which("systemctl") is None:
+        return {
+            "name": "systemd_service",
+            "status": "fail",
+            "detail": "systemctl binary not found in PATH",
+            "fix": "Ensure systemd user session is available or run doctor with --skip-systemd",
+        }
+    else:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        rc = proc.returncode
+        out = (proc.stdout or "").strip()
+
+    if rc != 0 or (out and out != "active"):
+        detail = f"chaos-control-desktop.service is not active (state={out or f'rc={rc}'})"
+        if legacy_warn:
+            detail = f"{detail}; {legacy_warn}"
+        return {
+            "name": "systemd_service",
+            "status": "fail",
+            "detail": detail,
+            "fix": "systemctl --user daemon-reload && systemctl --user enable --now chaos-control-desktop.service",
+        }
+
+    if legacy_warn:
+        return {
+            "name": "systemd_service",
+            "status": "warn",
+            "detail": f"chaos-control-desktop.service is active, but {legacy_warn}.",
+            "fix": f"./chaos-control enroll-desktop --nickname {nick_token} --platform linux --reconnect --migrate-legacy",
+        }
+
+    return {
+        "name": "systemd_service",
+        "status": "pass",
+        "detail": f"Service manifest present ({manifest_path}) and chaos-control-desktop.service is active.",
+    }
+
+
+def _doctor_check_path_wrapper(
+    *,
+    bin_path: Path,
+    install_path: Path,
+    path_env: str | None,
+) -> dict[str, Any]:
+    wrapper = bin_path / "chaos-control"
+    q_inst = shlex.quote(str(install_path))
+    q_bin = shlex.quote(str(bin_path))
+    q_wrap = shlex.quote(str(wrapper))
+    resolved_target: Path | None = None
+    in_bin_dir = False
+
+    if wrapper.is_symlink() or wrapper.exists():
+        in_bin_dir = True
+        try:
+            resolved_target = wrapper.resolve(strict=True)
+        except OSError:
+            return {
+                "name": "path_wrapper",
+                "status": "fail",
+                "detail": f"Broken wrapper symlink: {wrapper}",
+                "fix": f"./upgrade-desktop.sh --dest {q_inst} --bin-dir {q_bin}",
+            }
+        if not resolved_target.is_file() or not os.access(wrapper, os.X_OK):
+            q_target = shlex.quote(str(resolved_target))
+            return {
+                "name": "path_wrapper",
+                "status": "fail",
+                "detail": f"Wrapper {wrapper} is not an executable file",
+                "fix": f"chmod +x {q_target} && ln -sfn {q_target} {q_wrap}",
+            }
+    else:
+        which_path = shutil.which("chaos-control", path=path_env)
+        if which_path:
+            w_p = Path(which_path)
+            try:
+                resolved_target = w_p.resolve(strict=True)
+            except OSError:
+                resolved_target = None
+            if resolved_target is None or not resolved_target.is_file() or not os.access(w_p, os.X_OK):
+                resolved_target = None
+        if resolved_target is None:
+            return {
+                "name": "path_wrapper",
+                "status": "fail",
+                "detail": f"Executable wrapper not found at {wrapper} or in PATH",
+                "fix": f"./upgrade-desktop.sh --dest {q_inst} --bin-dir {q_bin}",
+            }
+
+    raw_path = os.environ.get("PATH", "") if path_env is None else path_env
+    path_entries: set[Path] = set()
+    for seg in raw_path.split(os.pathsep):
+        if not seg.strip():
+            continue
+        try:
+            path_entries.add(Path(seg).expanduser().resolve())
+        except OSError:
+            continue
+
+    bin_resolved = bin_path.expanduser().resolve()
+    if bin_resolved not in path_entries:
+        return {
+            "name": "path_wrapper",
+            "status": "warn",
+            "detail": f"Wrapper resolves ({resolved_target}), but {bin_path} is missing from $PATH.",
+            "fix": f'export PATH={q_bin}:"$PATH"',
+        }
+    if not in_bin_dir:
+        q_target = shlex.quote(str(resolved_target))
+        return {
+            "name": "path_wrapper",
+            "status": "warn",
+            "detail": f"chaos-control resolved via PATH ({resolved_target}), but {wrapper} is absent.",
+            "fix": f"ln -sfn {q_target} {q_wrap}",
+        }
+
+    return {
+        "name": "path_wrapper",
+        "status": "pass",
+        "detail": f"Wrapper {wrapper} -> {resolved_target} is executable and in $PATH.",
+    }
+
+
+def run_doctor_checks(
+    *,
+    secrets_dir: str | Path | None = None,
+    bus_root: str | Path | None = None,
+    install_dir: str | Path | None = None,
+    bin_dir: str | Path | None = None,
+    service_manifest: str | Path | None = None,
+    skip_systemd: bool = False,
+    home_dir: Path | None = None,
+    systemctl_runner: Callable[[list[str]], Any] | None = None,
+    path_env: str | None = None,
+) -> dict[str, Any]:
+    """Run read-only local node health diagnostics across permissions, vault/SPKI, bus, systemd, and PATH."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    sec_dir = (
+        Path(secrets_dir).expanduser().resolve()
+        if secrets_dir
+        else (home / ".chaos-control" / "secrets").resolve()
+    )
+    bus_path = (
+        Path(bus_root).expanduser().resolve()
+        if bus_root
+        else (home / ".chaos-control" / "bus").resolve()
+    )
+    inst_path = (
+        Path(install_dir).expanduser().resolve()
+        if install_dir
+        else Path(os.environ.get("CHAOS_CONTROL_HOME") or (home / ".local" / "share" / "chaos-control"))
+        .expanduser()
+        .resolve()
+    )
+    bin_path = (
+        Path(bin_dir).expanduser().resolve()
+        if bin_dir
+        else Path(os.environ.get("CHAOS_CONTROL_BIN_DIR") or (home / ".local" / "bin"))
+        .expanduser()
+        .resolve()
+    )
+
+    svc_mod = _load_install_service_mod()
+    manifest_path = (
+        Path(service_manifest).expanduser().resolve()
+        if service_manifest
+        else svc_mod.default_service_manifest_path("linux", home_dir=home)
+    )
+
+    c_perms = _doctor_check_secrets_permissions(sec_dir)
+    c_vault, active_desktop_nick = _doctor_check_spki_and_vault(sec_dir)
+    c_bus = _doctor_check_queue_bus(bus_path, active_desktop_nick)
+    c_systemd = _doctor_check_systemd_service(
+        home=home,
+        manifest_path=manifest_path,
+        skip_systemd=skip_systemd,
+        svc_mod=svc_mod,
+        systemctl_runner=systemctl_runner,
+        active_desktop_nick=active_desktop_nick,
+    )
+    c_path = _doctor_check_path_wrapper(
+        bin_path=bin_path,
+        install_path=inst_path,
+        path_env=path_env,
+    )
+
+    checks = [c_perms, c_vault, c_bus, c_systemd, c_path]
+    has_fail = any(c["status"] == "fail" for c in checks)
+    has_warn = any(c["status"] == "warn" for c in checks)
+    overall = "fail" if has_fail else ("warn" if has_warn else "pass")
+    return {
+        "ok": not has_fail,
+        "status": overall,
+        "checks": checks,
+    }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor_checks(
+        secrets_dir=args.secrets_dir or None,
+        bus_root=args.bus_root or None,
+        install_dir=args.install_dir or None,
+        bin_dir=args.bin_dir or None,
+        service_manifest=args.service_manifest or None,
+        skip_systemd=bool(args.skip_systemd),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"ChaosControl v{APP_VERSION} Doctor ({report['status'].upper()}):")
+        for chk in report["checks"]:
+            tag = chk["status"].upper()
+            print(f"  [{tag}] {chk['name']}: {chk['detail']}")
+            if chk.get("fix"):
+                print(f"         fix: {chk['fix']}")
+    return 0 if report["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="chaos-control",
@@ -1381,6 +1957,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_desk.add_argument("--install-service", action="store_true", help="Write user-level OS background daemon manifest")
     p_desk.add_argument("--service-manifest-out", default="", help="Optional custom output path for service manifest")
     p_desk.add_argument("--workspace-root", default="", help="Allowed workspace root for cli.exec_scoped")
+    p_desk.add_argument(
+        "--migrate-legacy",
+        action="store_true",
+        help="Disable and remove legacy v1.0.0 relay/tunnel systemd units and data dir (preserving chaos-terminal.service and secrets)",
+    )
     p_desk.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
     p_desk.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
@@ -1421,6 +2002,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_learn.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
     sub.add_parser("self-test", help="Run standalone ChaosEnvelope v2 + v3 cryptographic self-test.")
+
+    p_bundle = sub.add_parser(
+        "bundle-desktop",
+        help="Build or verify deterministic SHA-256 desktop release bundle.",
+    )
+    p_bundle.add_argument(
+        "--output-dir",
+        default=str(REPO_ROOT / "dist" / "desktop-bundle"),
+        help="Bundle output directory (default: dist/desktop-bundle)",
+    )
+    p_bundle.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Verify SHA256SUMS.txt in --output-dir without rebuilding",
+    )
+
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Run local node diagnostics (secrets permissions, SPKI/vault, bus, systemd, PATH wrapper).",
+    )
+    p_doc.add_argument("--secrets-dir", default="", help="Owner secrets directory (default: ~/.chaos-control/secrets)")
+    p_doc.add_argument("--bus-root", default="", help="Local queue/results bus directory (default: ~/.chaos-control/bus)")
+    p_doc.add_argument("--install-dir", default="", help="Desktop install dir (default: $CHAOS_CONTROL_HOME or ~/.local/share/chaos-control)")
+    p_doc.add_argument("--bin-dir", default="", help="CLI wrapper bin dir (default: $CHAOS_CONTROL_BIN_DIR or ~/.local/bin)")
+    p_doc.add_argument("--service-manifest", default="", help="Optional path to desktop systemd user service manifest")
+    p_doc.add_argument("--skip-systemd", action="store_true", help="Skip systemd user unit activation check")
+    p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     return p
 
 
@@ -1438,6 +2046,8 @@ def main(argv: list[str] | None = None) -> int:
         "revoke": cmd_revoke,
         "learn-digest": cmd_learn_digest,
         "self-test": cmd_self_test,
+        "bundle-desktop": cmd_bundle_desktop,
+        "doctor": cmd_doctor,
     }
     fn = handlers.get(args.subcmd)
     return fn(args) if fn is not None else 1
