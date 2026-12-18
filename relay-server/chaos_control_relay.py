@@ -27,6 +27,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -670,9 +671,159 @@ class CampaignLeaseLedger:
 _FALLBACK_READONLY_OPS: frozenset[str] = frozenset({
     "ping", "start_bg", "session.open", "launch", "app.launch",
     "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree",
-    "swipe_scroll", "swipe", "ui.swipe", "screenshot", "ui.screenshot",
+    "swipe", "ui.swipe", "screenshot", "ui.screenshot",
     "stop_bg", "session.close",
+    "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state",
 })
+_FALLBACK_FORBIDDEN_KEYS: frozenset[str] = frozenset({
+    "shell", "exec", "sh", "bash", "raw_cmd", "su", "command_line",
+})
+_FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset({
+    "tap", "ui.tap", "type", "ui.type", "ui.replace_text", "deeplink", "app.deeplink",
+    "key", "ui.key", "ui.if_present_tap", "guide.annotate", "guide.clear",
+})
+
+
+def _finite_coord_float(val: Any) -> float:
+    if isinstance(val, bool):
+        raise ValueError("bool coordinate forbidden")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError("non-finite coordinate forbidden")
+    return f
+
+
+def _strict_duration_ms(val: Any) -> int:
+    if isinstance(val, bool):
+        raise ValueError("bool duration_ms forbidden")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError("non-integral or non-finite duration_ms")
+        return int(val)
+    raise ValueError("invalid duration_ms type")
+
+
+def _fallback_check_readonly_step(step: Any) -> bool:
+    if not isinstance(step, dict):
+        return False
+    if _FALLBACK_FORBIDDEN_KEYS.intersection(str(k).strip().lower() for k in step.keys()):
+        return False
+    cmd = str(step.get("cmd") or "").strip().lower()
+    if not cmd or cmd not in _FALLBACK_READONLY_OPS:
+        return False
+    if cmd in ("swipe", "ui.swipe"):
+        try:
+            if all(k in step for k in ("x1", "y1", "x2", "y2")):
+                x1 = _finite_coord_float(step["x1"])
+                y1 = _finite_coord_float(step["y1"])
+                x2 = _finite_coord_float(step["x2"])
+                y2 = _finite_coord_float(step["y2"])
+                dx = x2 - x1
+                dy = y2 - y1
+            elif "dx" in step or "dy" in step:
+                dx = _finite_coord_float(step.get("dx", 0.0))
+                dy = _finite_coord_float(step.get("dy", 0.0))
+            else:
+                dx = 0.0
+                dy = 0.0
+            dur_ms = _strict_duration_ms(step.get("duration_ms", 0))
+            dist = math.hypot(dx, dy)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dist)):
+            return False
+        if dist < 120.0 or dur_ms < 180:
+            return False
+    return True
+
+
+def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
+    if not isinstance(doc, dict):
+        raise ValueError("CWE78_CMD_REJECTED: task payload must be an object")
+    if _FALLBACK_FORBIDDEN_KEYS.intersection(str(k).strip().lower() for k in doc.keys()):
+        raise ValueError("CWE78_CMD_REJECTED: forbidden shell key in payload")
+
+    containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
+    if len(containers) > 1 or ("cmd" in doc and containers):
+        raise ValueError("PAYLOAD_INVALID: Task payload cannot mix 'cmd', 'steps', 'item_groups', or 'waves'")
+    has_action = False
+
+    def _chk_step(s: Any, label: str) -> None:
+        if not isinstance(s, dict):
+            raise ValueError(f"CWE78_CMD_REJECTED: {label} must be an object")
+        if _FALLBACK_FORBIDDEN_KEYS.intersection(str(k).strip().lower() for k in s.keys()):
+            raise ValueError(f"CWE78_CMD_REJECTED: forbidden shell key in {label}")
+        scmd = str(s.get("cmd") or "").strip()
+        if not scmd:
+            raise ValueError(f"CWE78_CMD_REJECTED: missing 'cmd' in {label}")
+        if scmd.startswith(("browser.", "desktop.")) or scmd == "cli.exec_scoped":
+            raise ValueError(f"SLOT_CMD_FORBIDDEN: desktop command '{scmd}' forbidden on mobile slot in {label}")
+        if scmd not in _FALLBACK_ALLOWED_MOBILE_V3:
+            raise ValueError(f"CWE78_CMD_REJECTED: disallowed command '{scmd}' in {label}")
+
+    def _chk_groups(groups: Any, label: str) -> None:
+        if not isinstance(groups, list) or not groups:
+            raise ValueError(f"CWE78_CMD_REJECTED: {label} must be a non-empty list")
+        for g_idx, grp in enumerate(groups):
+            if not isinstance(grp, dict):
+                raise ValueError(f"CWE78_CMD_REJECTED: {label}[{g_idx}] must be an object")
+            if _FALLBACK_FORBIDDEN_KEYS.intersection(str(k).strip().lower() for k in grp.keys()):
+                raise ValueError(f"CWE78_CMD_REJECTED: forbidden key in {label}[{g_idx}]")
+            g_steps = grp.get("steps")
+            if not isinstance(g_steps, list) or not g_steps:
+                raise ValueError(f"CWE78_CMD_REJECTED: {label}[{g_idx}].steps must be non-empty")
+            for s_idx, step in enumerate(g_steps):
+                _chk_step(step, f"{label}[{g_idx}].steps[{s_idx}]")
+            rec = grp.get("recovery_nav")
+            if rec is not None:
+                if not isinstance(rec, list) or not all(_fallback_check_readonly_step(r) for r in rec):
+                    raise ValueError(f"PHASE0_MUTATION_FORBIDDEN: invalid recovery_nav in {label}[{g_idx}]")
+
+    if "cmd" in doc:
+        _chk_step(doc, "cmd")
+        has_action = True
+    if "steps" in doc:
+        raw_steps = doc.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise ValueError("CWE78_CMD_REJECTED: 'steps' must be a non-empty list")
+        for idx, s in enumerate(raw_steps):
+            _chk_step(s, f"steps[{idx}]")
+        has_action = True
+    if "item_groups" in doc:
+        _chk_groups(doc.get("item_groups"), "item_groups")
+        has_action = True
+    if "waves" in doc:
+        raw_waves = doc.get("waves")
+        if not isinstance(raw_waves, list) or not raw_waves:
+            raise ValueError("CWE78_CMD_REJECTED: waves must be non-empty")
+        for w_idx, w in enumerate(raw_waves):
+            if not isinstance(w, dict):
+                raise ValueError(f"CWE78_CMD_REJECTED: waves[{w_idx}] must be an object")
+            if _FALLBACK_FORBIDDEN_KEYS.intersection(str(k).strip().lower() for k in w.keys()):
+                raise ValueError(f"CWE78_CMD_REJECTED: forbidden key in waves[{w_idx}]")
+            sc = w.get("scroll_steps")
+            if sc is not None and (not isinstance(sc, list) or not all(_fallback_check_readonly_step(r) for r in sc)):
+                raise ValueError(f"PHASE0_MUTATION_FORBIDDEN: invalid scroll_steps in waves[{w_idx}]")
+            has_g = w.get("item_groups") is not None
+            has_s = w.get("steps") is not None
+            if has_g and has_s:
+                raise ValueError(f"PAYLOAD_INVALID: waves[{w_idx}] cannot mix item_groups and steps")
+            if has_g:
+                _chk_groups(w["item_groups"], f"waves[{w_idx}].item_groups")
+            elif has_s:
+                if not isinstance(w["steps"], list) or not w["steps"]:
+                    raise ValueError(f"CWE78_CMD_REJECTED: waves[{w_idx}].steps must be non-empty")
+                for s_idx, s in enumerate(w["steps"]):
+                    _chk_step(s, f"waves[{w_idx}].steps[{s_idx}]")
+            else:
+                raise ValueError(f"CWE78_CMD_REJECTED: waves[{w_idx}] must contain item_groups or steps")
+        has_action = True
+    if isinstance(doc.get("goal"), str) and doc["goal"].strip():
+        has_action = True
+    if not has_action:
+        raise ValueError("CWE78_CMD_REJECTED: Task payload must contain an allowlisted 'cmd', 'steps', or 'goal'")
 
 
 def _is_mutating_rpc_payload(payload: dict[str, Any], *, slot: str | None = "mobile") -> bool:
@@ -682,10 +833,7 @@ def _is_mutating_rpc_payload(payload: dict[str, Any], *, slot: str | None = "mob
             return False
         except _chaos_crypto.ReadOnlyViolationError:
             return True
-    cmd = str(payload.get("cmd") or "").strip().lower()
-    if not cmd:
-        return True
-    return cmd not in _FALLBACK_READONLY_OPS
+    return not _fallback_check_readonly_step(payload)
 
 
 def _canonical_steps_sha256_fallback(steps_list: list[Any]) -> str:
@@ -696,6 +844,10 @@ def _canonical_steps_sha256_fallback(steps_list: list[Any]) -> str:
 def _lease_err_code(msg: str) -> str:
     if "PHASE0_MUTATION_FORBIDDEN" in msg:
         return "PHASE0_MUTATION_FORBIDDEN"
+    if "CWE78_CMD_REJECTED" in msg:
+        return "CWE78_CMD_REJECTED"
+    if "SLOT_CMD_FORBIDDEN" in msg:
+        return "SLOT_CMD_FORBIDDEN"
     if "STEPS_DIGEST_MISMATCH" in msg or "PAYLOAD_INVALID" in msg:
         return "STEPS_DIGEST_MISMATCH"
     if "PLAN_DIGEST_MISMATCH" in msg:
@@ -739,51 +891,86 @@ def _verify_plaintext_lease_digests(
     lease_obj: dict[str, Any],
 ) -> None:
     """Verify steps_sha256 (and plan_digest_sha256 when approved_items given) on plaintext /batch or Drive tasks."""
-    containers = [k for k in ("steps", "item_groups", "waves") if doc.get(k) is not None]
-    if len(containers) > 1:
-        raise ValueError(f"STEPS_DIGEST_MISMATCH: payload cannot mix action containers {containers}")
+    containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
+    if len(containers) > 1 or ("cmd" in doc and containers):
+        mixed = ["cmd", *containers] if "cmd" in doc else containers
+        raise ValueError(f"STEPS_DIGEST_MISMATCH: payload cannot mix action containers {mixed}")
+    if _chaos_crypto is not None:
+        if any(k in doc for k in ("cmd", "steps", "item_groups", "waves")):
+            _chaos_crypto.validate_task_commands_v3(doc, "mobile")
+    else:
+        _fallback_validate_mobile_task(doc)
+
     lease_steps_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
     if isinstance(doc.get("item_groups"), list):
-        if _chaos_crypto is not None:
-            _chaos_crypto.validate_task_commands_v3({"item_groups": doc["item_groups"]}, "mobile")
-            actual_steps_sha = _chaos_crypto.compute_steps_sha256({"item_groups": doc["item_groups"]})
-        else:
-            actual_steps_sha = _canonical_steps_sha256_fallback(doc["item_groups"])
+        actual_steps_sha = (
+            _chaos_crypto.compute_steps_sha256({"item_groups": doc["item_groups"]})
+            if _chaos_crypto is not None
+            else _canonical_steps_sha256_fallback(doc["item_groups"])
+        )
         if not lease_steps_sha or not hmac.compare_digest(
-            lease_steps_sha.encode("ascii"), actual_steps_sha.encode("ascii")
+            lease_steps_sha.encode("utf-8"), actual_steps_sha.encode("utf-8")
         ):
             raise ValueError("STEPS_DIGEST_MISMATCH: item_groups digest does not match campaign_lease.steps_sha256")
-    elif isinstance(doc.get("steps"), list):
-        if _chaos_crypto is not None:
-            actual_steps_sha = _chaos_crypto.compute_steps_sha256({"steps": doc["steps"]})
-        else:
-            actual_steps_sha = _canonical_steps_sha256_fallback(doc["steps"])
+    elif isinstance(doc.get("waves"), list):
+        actual_steps_sha = (
+            _chaos_crypto.compute_steps_sha256({"waves": doc["waves"]})
+            if _chaos_crypto is not None
+            else _canonical_steps_sha256_fallback(doc["waves"])
+        )
         if not lease_steps_sha or not hmac.compare_digest(
-            lease_steps_sha.encode("ascii"), actual_steps_sha.encode("ascii")
+            lease_steps_sha.encode("utf-8"), actual_steps_sha.encode("utf-8")
+        ):
+            raise ValueError("STEPS_DIGEST_MISMATCH: waves digest does not match campaign_lease.steps_sha256")
+    elif isinstance(doc.get("steps"), list):
+        actual_steps_sha = (
+            _chaos_crypto.compute_steps_sha256({"steps": doc["steps"]})
+            if _chaos_crypto is not None
+            else _canonical_steps_sha256_fallback(doc["steps"])
+        )
+        if not lease_steps_sha or not hmac.compare_digest(
+            lease_steps_sha.encode("utf-8"), actual_steps_sha.encode("utf-8")
         ):
             raise ValueError("STEPS_DIGEST_MISMATCH: steps digest does not match campaign_lease.steps_sha256")
-    if "approved_items" in doc and _chaos_crypto is not None:
+    if "approved_items" in doc:
+        approved_items = doc.get("approved_items")
+        if approved_items is None:
+            approved_items = doc.get("waves") or doc.get("item_groups") or doc.get("steps") or []
         pdig = str(lease_obj.get("plan_digest_sha256") or "").strip().lower()
-        actual_pdig = _chaos_crypto.compute_plan_digest_sha256(doc["approved_items"])
-        if not hmac.compare_digest(pdig.encode("ascii"), actual_pdig.encode("ascii")):
+        actual_pdig = (
+            _chaos_crypto.compute_plan_digest_sha256(approved_items)
+            if _chaos_crypto is not None
+            else _canonical_steps_sha256_fallback(approved_items)
+        )
+        if not hmac.compare_digest(pdig.encode("utf-8"), actual_pdig.encode("utf-8")):
             raise ValueError("PLAN_DIGEST_MISMATCH: approved_items digest does not match campaign_lease.plan_digest_sha256")
 
 
 def _validate_phase0_relay_payload(payload: dict[str, Any]) -> None:
     if bool(payload.get("contains_mutations", False)):
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: contains_mutations=True rejected in INVESTIGATE")
+    if "waves" in payload:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] forbidden in INVESTIGATE")
+    if "cmd" in payload and any(k in payload for k in ("steps", "item_groups", "waves")):
+        raise Phase0MutationForbiddenError(
+            "PHASE0_MUTATION_FORBIDDEN: cannot mix 'cmd' with 'steps', 'item_groups', or 'waves' in INVESTIGATE"
+        )
     if _chaos_crypto is not None:
-        if any(k in payload for k in ("cmd", "steps", "item_groups")):
+        if any(k in payload for k in ("cmd", "steps", "item_groups", "waves")):
             try:
-                _chaos_crypto.validate_phase0_investigate_steps(payload)
+                _chaos_crypto.validate_phase0_investigate_steps(payload, slot="mobile")
             except _chaos_crypto.ReadOnlyViolationError as exc:
                 raise Phase0MutationForbiddenError(str(exc)) from exc
         return
-    if "steps" in payload and isinstance(payload["steps"], list):
-        for s in payload["steps"]:
-            if not isinstance(s, dict) or _is_mutating_rpc_payload(s):
-                raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: mutating step rejected in INVESTIGATE")
-    elif "cmd" in payload and _is_mutating_rpc_payload(payload):
+    if "item_groups" in payload:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] forbidden in INVESTIGATE")
+    if _FALLBACK_FORBIDDEN_KEYS.intersection(str(k).strip().lower() for k in payload.keys()):
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: forbidden shell key in INVESTIGATE")
+    if "steps" in payload:
+        raw_steps = payload.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps or not all(_fallback_check_readonly_step(s) for s in raw_steps):
+            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: mutating or invalid step rejected in INVESTIGATE")
+    if "cmd" in payload and not _fallback_check_readonly_step(payload):
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: mutating cmd rejected in INVESTIGATE")
 
 
@@ -1883,6 +2070,43 @@ async def _execute_drive_task_payload(
                 }
 
         lease_doc = task_doc.get("campaign_lease")
+        if task_doc.get("waves") is not None:
+            if not isinstance(lease_doc, dict):
+                return {
+                    "task_id": task_id,
+                    "status": "error",
+                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                    "summary": "UNLEASED_MUTATION_FORBIDDEN: Drive waves[] task requires CampaignApprovalLease",
+                    "steps_executed": 0,
+                    "approvals_during_execution": 0,
+                    "approvals_after_execution": 0,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            try:
+                _verify_plaintext_lease_digests(task_doc, lease_doc)
+            except Exception as exc:
+                msg = str(exc)
+                return {
+                    "task_id": task_id,
+                    "status": "error",
+                    "error_code": _lease_err_code(msg),
+                    "summary": msg,
+                    "steps_executed": 0,
+                    "approvals_during_execution": 0,
+                    "approvals_after_execution": 0,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                }
+            return {
+                "task_id": task_id,
+                "status": "error",
+                "error_code": "UNSUPPORTED_CONTAINER",
+                "summary": "Plaintext Drive waves[] execution is unsupported on relay; send item_groups[] or per-wave sealed ChaosEnvelope v3 envelopes (not waves[] on mobile).",
+                "steps_executed": 0,
+                "approvals_during_execution": 0,
+                "approvals_after_execution": 0,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+
         if isinstance(lease_doc, dict):
             try:
                 _verify_plaintext_lease_digests(task_doc, lease_doc)
@@ -1897,7 +2121,7 @@ async def _execute_drive_task_payload(
                 return {
                     "task_id": task_id,
                     "status": "error",
-                    "error_code": getattr(exc, "code", "APPROVAL_BUDGET_EXCEEDED"),
+                    "error_code": getattr(exc, "code", _lease_err_code(str(exc))),
                     "summary": str(exc),
                     "steps_executed": 0,
                     "approvals_during_execution": 0,
@@ -2500,6 +2724,7 @@ async def _handle_devices_heartbeat(
     other_rec = state.devices[other_slot]
     other_nick = str(other_rec.get("nickname") or "") if other_rec.get("enrolled") else ""
 
+    clear_renamed = False
     if rec.get("enrolled") and rec.get("renamed_on_server") and rec.get("nickname") and not override:
         auth_nick = str(rec["nickname"])
     else:
@@ -2521,9 +2746,95 @@ async def _handle_devices_heartbeat(
             )
             return
         auth_nick = cand
-        if override:
-            rec["renamed_on_server"] = False
+        clear_renamed = override
 
+    sanitized_readiness: Any = None
+    has_readiness = isinstance(body.get("readiness"), dict)
+    if has_readiness:
+        _READINESS_SECRET_SUBSTRS = (
+            "secret",
+            "password",
+            "passwd",
+            "pwd",
+            "bearer",
+            "cookie",
+            "privatekey",
+            "signingkey",
+            "masterkey",
+            "e2eekey",
+            "keyhex",
+            "keyb64",
+            "apikey",
+            "accesstoken",
+            "refreshtoken",
+            "authtoken",
+            "idtoken",
+            "sessiontoken",
+            "rawtoken",
+            "tokenvalue",
+            "authorization",
+            "credential",
+            "oauth",
+            "jwt",
+            "hmac",
+            "passphrase",
+            "privkey",
+            "sshkey",
+            "enckey",
+            "sessionkey",
+            "tokenhex",
+            "tokenb64",
+            "tokens",
+            "pem",
+        )
+        _READINESS_SECRET_VAL_RE = re.compile(
+            r"(?i)(?:bearer\s+\S{8,}|\bbasic\s+(?-i:(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[a-z][A-Z]|[A-Z][a-z]))[A-Za-z0-9+/=]{12,})|\bsk-[A-Za-z0-9_-]{12,}|\bxox[baprs]-[A-Za-z0-9-]{8,}|-----BEGIN\s+|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)"
+        )
+
+        def _sanitize_readiness(obj: Any, depth: int = 0) -> Any:
+            if depth > 5:
+                return None
+            if isinstance(obj, dict):
+                clean: dict[str, Any] = {}
+                for k, v in list(obj.items())[:64]:
+                    ks = str(k)
+                    if _READINESS_SECRET_VAL_RE.search(ks):
+                        continue
+                    kn = re.sub(r"[^a-z0-9]", "", ks.lower())
+                    if any(s in kn for s in _READINESS_SECRET_SUBSTRS):
+                        continue
+                    if kn == "token" or (kn.endswith("token") and kn != "restoretokenpresent"):
+                        continue
+                    if kn == "restoretokenpresent" and not isinstance(v, bool):
+                        continue
+                    clean[ks[:64]] = _sanitize_readiness(v, depth + 1)
+                return clean
+            if isinstance(obj, list):
+                return [_sanitize_readiness(x, depth + 1) for x in obj[:32]]
+            if isinstance(obj, bool) or obj is None:
+                return obj
+            if isinstance(obj, int):
+                return obj if abs(obj) <= 10**15 else None
+            if isinstance(obj, float):
+                return obj if math.isfinite(obj) else None
+            if isinstance(obj, str):
+                if _READINESS_SECRET_VAL_RE.search(obj):
+                    return "[REDACTED]"
+                return obj[:256]
+            return None
+
+        sanitized_readiness = _sanitize_readiness(body["readiness"])
+        if len(json.dumps(sanitized_readiness, allow_nan=False).encode("utf-8")) > 16384:
+            await _send_http_json(
+                writer,
+                400,
+                "Bad Request",
+                {"ok": False, "error": "readiness payload exceeds 16 KiB limit"},
+            )
+            return
+
+    if clear_renamed:
+        rec["renamed_on_server"] = False
     rec["enrolled"] = True
     rec["nickname"] = auth_nick
     rec["platform"] = plat
@@ -2537,20 +2848,8 @@ async def _handle_devices_heartbeat(
         rec["capabilities"] = list(
             DEFAULT_MOBILE_CAPABILITIES if slot == "mobile" else DEFAULT_DESKTOP_CAPABILITIES
         )
-    if isinstance(body.get("readiness"), dict):
-        def _sanitize_readiness(obj: Any) -> Any:
-            if isinstance(obj, dict):
-                clean: dict[str, Any] = {}
-                for k, v in obj.items():
-                    kl = str(k).lower()
-                    if any(s in kl for s in ("secret", "password", "bearer", "cookie", "private_key", "raw_token", "token_value")):
-                        continue
-                    clean[str(k)] = _sanitize_readiness(v)
-                return clean
-            if isinstance(obj, list):
-                return [_sanitize_readiness(x) for x in obj[:32]]
-            return obj
-        rec["readiness"] = _sanitize_readiness(body["readiness"])
+    if has_readiness:
+        rec["readiness"] = sanitized_readiness
 
     state.save_devices_state()
     online = state.is_mobile_online() if slot == "mobile" else state.is_desktop_online(now_ms=now_ms)
@@ -3094,6 +3393,37 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 return
 
             lease_obj = body.get("campaign_lease")
+            if body.get("waves") is not None:
+                if not isinstance(lease_obj, dict):
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {
+                            "ok": False,
+                            "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                            "error": "403 UNLEASED_MUTATION_FORBIDDEN: /batch waves[] requires CampaignApprovalLease",
+                        },
+                    )
+                    return
+                try:
+                    _verify_plaintext_lease_digests(body, lease_obj)
+                except Exception as exc:
+                    msg = str(exc)
+                    await _send_http_json(writer, 403, "Forbidden", {"ok": False, "error_code": _lease_err_code(msg), "error": msg})
+                    return
+                await _send_http_json(
+                    writer,
+                    400,
+                    "Bad Request",
+                    {
+                        "ok": False,
+                        "error_code": "UNSUPPORTED_CONTAINER",
+                        "error": "Plaintext /batch waves[] execution is unsupported on relay; send item_groups[] or per-wave sealed ChaosEnvelope v3 envelopes (not waves[] on mobile).",
+                    },
+                )
+                return
+
             if isinstance(body.get("item_groups"), list):
                 if not isinstance(lease_obj, dict):
                     await _send_http_json(
@@ -3127,12 +3457,12 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     return
                 except Exception as exc:
                     msg = str(exc)
-                    err_code = "PHASE0_MUTATION_FORBIDDEN" if "PHASE0_MUTATION_FORBIDDEN" in msg else (
-                        "STEPS_DIGEST_MISMATCH" if "STEPS_DIGEST_MISMATCH" in msg else (
-                            "PLAN_DIGEST_MISMATCH" if "PLAN_DIGEST_MISMATCH" in msg else "UNLEASED_MUTATION_FORBIDDEN"
-                        )
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
                     )
-                    await _send_http_json(writer, 403, "Forbidden", {"ok": False, "error_code": err_code, "error": msg})
                     return
 
                 if not state.is_mobile_online():

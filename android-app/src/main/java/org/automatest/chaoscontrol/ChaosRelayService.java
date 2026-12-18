@@ -275,7 +275,7 @@ public final class ChaosRelayService extends Service {
                         cfg.deviceSpkiSha256(),
                         System.currentTimeMillis()
                 );
-                if (innerTask.has("steps") || innerTask.has("item_groups")) {
+                if (innerTask.has("steps") || innerTask.has("item_groups") || innerTask.has("waves")) {
                     return executeVerifiedBatchSteps(mgr, innerTask, v3Preauth);
                 }
                 if (!v3Preauth && ChaosEnvelopeVerifier.hasAnyMutatingJson(innerTask)) {
@@ -334,7 +334,8 @@ public final class ChaosRelayService extends Service {
     private JSONObject executeSingleNormalizedRpc(ShizukuBridgeManager mgr, JSONObject stepObj) throws Exception {
         JSONObject normalized = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(stepObj.toString()));
         JSONObject rawRes = mgr.executeRpc(normalized);
-        if ("tree".equals(normalized.optString("cmd", ""))) {
+        String cmd = normalized.optString("cmd", "");
+        if ("tree".equals(cmd) || "ui.observe_state".equals(cmd)) {
             return new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawRes.toString()));
         }
         return rawRes;
@@ -347,6 +348,13 @@ public final class ChaosRelayService extends Service {
             boolean v3Preauthorized
     ) throws Exception {
         boolean stopBg = taskObj.optBoolean("stop_bg_on_complete", true);
+        if (taskObj.has("waves")) {
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("error_code", "UNSUPPORTED_CONTAINER")
+                    .put("error", "waves[] execution requires per-wave dispatch; send item_groups[] or steps[].");
+        }
+        mgr.beginBatchLease();
         if (taskObj.has("item_groups")) {
             Object parsedTask = ShaftMcpMobileAdapter.MiniJson.parse(taskObj.toString());
             java.util.Map<String, Object> taskMap = (java.util.Map<String, Object>) parsedTask;
@@ -357,14 +365,19 @@ public final class ChaosRelayService extends Service {
                     stepMap -> {
                         JSONObject stepJson = new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(stepMap, false));
                         JSONObject res = mgr.executeRpc(stepJson);
-                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(res.toString());
+                        String stepCmd = stepJson.optString("cmd", "");
+                        String resRaw = ("tree".equals(stepCmd) || "ui.observe_state".equals(stepCmd))
+                                ? ShaftMcpMobileAdapter.redactSensitiveNodes(res.toString())
+                                : res.toString();
+                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(resRaw);
                     },
                     (grp, _w) -> {
                         if (grp.get("observed_state") instanceof java.util.Map) {
                             return (java.util.Map<String, Object>) grp.get("observed_state");
                         }
                         JSONObject treeRes = mgr.executeRpc(new JSONObject().put("cmd", "tree").put("max_nodes", 80));
-                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(treeRes.toString());
+                        String scrubbedTree = ShaftMcpMobileAdapter.redactSensitiveNodes(treeRes.toString());
+                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(scrubbedTree);
                     },
                     stopBg ? () -> ensureStopBgSafe(mgr) : null,
                     0,
@@ -394,7 +407,7 @@ public final class ChaosRelayService extends Service {
                     continue;
                 }
                 JSONObject stepRes = mgr.executeRpc(step);
-                if ("tree".equals(cmd)) {
+                if ("tree".equals(cmd) || "ui.observe_state".equals(cmd)) {
                     stepRes = new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(stepRes.toString()));
                 }
                 results.put(stepRes);
@@ -433,6 +446,8 @@ public final class ChaosRelayService extends Service {
         try {
             mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
         } catch (Throwable ignored) {
+        } finally {
+            mgr.clearBatchLeaseState();
         }
     }
 

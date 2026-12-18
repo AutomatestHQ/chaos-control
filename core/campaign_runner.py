@@ -16,6 +16,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
+import re
 import secrets
 import time
 from typing import Any, Callable
@@ -162,6 +164,8 @@ def execute_item_groups_with_deferral(
             if recovery_nav:
                 cc.validate_phase0_investigate_steps(recovery_nav, slot=slot)
                 for r_idx, r_step in enumerate(recovery_nav):
+                    if epoch_guard is not None:
+                        epoch_guard.validate_step(r_step)
                     step_executor(r_step, wave_index, r_idx)
             unexpected_findings.append({
                 "item_id": item_id,
@@ -228,6 +232,8 @@ def execute_item_groups_with_deferral(
                     if recovery_nav:
                         cc.validate_phase0_investigate_steps(recovery_nav, slot=slot)
                         for r_idx, r_step in enumerate(recovery_nav):
+                            if epoch_guard is not None:
+                                epoch_guard.validate_step(r_step)
                             step_executor(r_step, wave_index, r_idx)
                     break
                 executed_actions.append({
@@ -363,6 +369,7 @@ class CampaignRunner:
         observe_state: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
         stop_bg_fn: Callable[[], Any],
         now_ms: int | None = None,
+        epoch_guard: cc.GenerationEpochGuard | None = None,
     ) -> dict[str, Any]:
         """
         Phase 2 + Phase 3 single-process multi-wave executor.
@@ -373,8 +380,8 @@ class CampaignRunner:
             raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "CampaignApprovalLease required")
         self.budget_guard.lock_from_lease(lease)
 
-        containers = [k for k in ("steps", "item_groups", "waves") if plan.get(k) is not None]
-        if len(containers) > 1 or ("cmd" in plan and ("item_groups" in plan or "waves" in plan)):
+        containers = [k for k in ("cmd", "steps", "item_groups", "waves") if k in plan]
+        if len(containers) > 1:
             raise cc.ChaosSecurityError(
                 "PAYLOAD_INVALID",
                 f"Campaign plan cannot mix action containers {containers}",
@@ -419,10 +426,13 @@ class CampaignRunner:
                 waves = []
 
         target_slot = lease.target_slot or "desktop"
-        for wave in waves:
-            w_groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
-            if w_groups:
-                cc.validate_task_commands_v3({"item_groups": w_groups}, target_slot)
+        if isinstance(plan.get("waves"), list):
+            cc.validate_task_commands_v3({"waves": plan["waves"]}, target_slot)
+        else:
+            for wave in waves:
+                w_groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
+                if w_groups:
+                    cc.validate_task_commands_v3({"item_groups": w_groups}, target_slot)
 
         allowed_step_digests = set(getattr(lease, "_step_digests", ()))
 
@@ -430,6 +440,8 @@ class CampaignRunner:
             step_now = int(now_ms if now_ms is not None else round(time.time() * 1000))
             if step_now > lease.expires_at_ms:
                 raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease expired mid-wave")
+            if epoch_guard is not None:
+                epoch_guard.validate_step(step)
             if allowed_step_digests:
                 cand = hashlib.sha256(
                     json.dumps(step, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -446,21 +458,62 @@ class CampaignRunner:
 
         executed_actions: list[dict[str, Any]] = []
         unexpected_findings: list[dict[str, Any]] = []
+        last_wave_index: int | None = None
         stop_bg_calls = 0
         transport_aborted = False
 
         try:
             for w_pos, wave in enumerate(waves):
-                w_idx = int(wave.get("wave_index", w_pos))
+                raw_w_idx = wave.get("wave_index", w_pos)
+                if isinstance(raw_w_idx, bool):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "wave_index cannot be boolean")
+                if not isinstance(raw_w_idx, (int, float, str)):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                if isinstance(raw_w_idx, float) and (not math.isfinite(raw_w_idx) or not raw_w_idx.is_integer()):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                if isinstance(raw_w_idx, str) and not re.fullmatch(r"-?[0-9]+", raw_w_idx.strip()):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                try:
+                    w_idx = int(raw_w_idx)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}") from exc
                 if w_idx < 0 or w_idx >= lease.max_waves:
                     raise cc.ChaosSecurityError("WAVE_BUDGET_EXCEEDED", f"wave_index {w_idx} out of bounds")
+                if last_wave_index is not None and w_idx <= last_wave_index:
+                    if w_idx == last_wave_index:
+                        raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Duplicate wave_index: {w_idx}")
+                    raise cc.ChaosSecurityError(
+                        "CAMPAIGN_LEASE_INVALID",
+                        f"wave_index must be strictly ascending: {w_idx} <= {last_wave_index}",
+                    )
+                last_wave_index = w_idx
                 scroll_steps = wave.get("scroll_steps") or []
+                scroll_failed = False
                 if scroll_steps:
                     cc.validate_phase0_investigate_steps(scroll_steps, slot=lease.target_slot or None)
                     for s_idx, sc_step in enumerate(scroll_steps):
-                        _checked_step_executor(sc_step, w_idx, s_idx)
+                        sc_res = _checked_step_executor(sc_step, w_idx, s_idx)
+                        if isinstance(sc_res, dict) and sc_res.get("ok") is False:
+                            unexpected_findings.append({
+                                "item_id": f"wave_{w_idx}_scroll",
+                                "wave_index": w_idx,
+                                "step_index": s_idx,
+                                "reason": f"STEP_FAILED:{sc_res.get('error', 'unknown')}",
+                                "expected_state": {},
+                                "observed_state": {},
+                                "action": "SKIPPED_LEFT_UNTOUCHED",
+                                "timestamp_ms": int(now_ms if now_ms is not None else round(time.time() * 1000)),
+                            })
+                            scroll_failed = True
+                            break
+                if scroll_failed:
+                    continue
 
-                groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else []
+                groups = wave.get("item_groups") if isinstance(wave.get("item_groups"), list) else (
+                    [{"item_id": f"wave_{w_idx}", "preconditions": {}, "steps": wave["steps"]}]
+                    if isinstance(wave.get("steps"), list)
+                    else []
+                )
                 acts, finds, aborted = execute_item_groups_with_deferral(
                     groups,
                     step_executor=_checked_step_executor,
@@ -468,6 +521,7 @@ class CampaignRunner:
                     wave_index=w_idx,
                     now_ms=now_ms,
                     slot=lease.target_slot or None,
+                    epoch_guard=epoch_guard,
                 )
                 executed_actions.extend(acts)
                 unexpected_findings.extend(finds)

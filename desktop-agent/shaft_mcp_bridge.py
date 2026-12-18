@@ -35,7 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from core.campaign_runner import execute_item_groups_with_deferral  # noqa: E402
+from core.campaign_runner import CampaignRunner, execute_item_groups_with_deferral  # noqa: E402
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
@@ -569,6 +569,7 @@ class DesktopBatchExecutor:
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         clean_phase = str(phase or "").strip().upper()
+        self.epoch_guard.validate_step(step)
         if clean_phase == "INVESTIGATE":
             cc.validate_phase0_investigate_steps([step], slot="desktop")
             return self.execute_step(step)
@@ -730,7 +731,10 @@ class DesktopBatchExecutor:
         stop_bg = bool(
             task_dict.get(
                 "stop_bg_on_complete",
-                isinstance(lease, cc.CampaignApprovalLease) or env_phase == "INVESTIGATE" or ("item_groups" in task_dict),
+                isinstance(lease, cc.CampaignApprovalLease)
+                or env_phase == "INVESTIGATE"
+                or ("item_groups" in task_dict)
+                or ("waves" in task_dict),
             )
         )
         if env_phase == "INVESTIGATE":
@@ -739,12 +743,15 @@ class DesktopBatchExecutor:
                 [task_dict] if "cmd" in task_dict else []
             )
             results: list[dict[str, Any]] = []
+            teardown_stop_bg_verified = False
             try:
                 for step in steps:
+                    self.epoch_guard.validate_step(step)
                     results.append(self.execute_step(step))
             finally:
                 if stop_bg:
-                    self.execute_step({"cmd": "stop_bg"})
+                    stop_res = self.execute_step({"cmd": "stop_bg"})
+                    teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
             return {
                 "ok": True,
                 "status": "completed",
@@ -752,7 +759,7 @@ class DesktopBatchExecutor:
                 "approvals_before_execution": 0,
                 "approvals_during_execution": 0,
                 "approvals_after_execution": 0,
-                "teardown_stop_bg_verified": True,
+                "teardown_stop_bg_verified": teardown_stop_bg_verified,
                 "hitl_prompts_triggered": 0,
                 "steps_executed": len(results),
                 "results": results,
@@ -765,6 +772,7 @@ class DesktopBatchExecutor:
             self.budget_guard.lock_from_lease(lease)
 
         if isinstance(task_dict.get("item_groups"), list):
+            teardown_stop_bg_verified = False
             try:
                 executed_actions, unexpected_findings, aborted = execute_item_groups_with_deferral(
                     task_dict["item_groups"],
@@ -772,9 +780,11 @@ class DesktopBatchExecutor:
                     wave_index=lease.wave_index if isinstance(lease, cc.CampaignApprovalLease) else 0,
                     now_ms=now_ms,
                     slot="desktop",
+                    epoch_guard=self.epoch_guard,
                 )
             finally:
-                self.execute_step({"cmd": "stop_bg"})
+                stop_res = self.execute_step({"cmd": "stop_bg"})
+                teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
             return {
                 "ok": not aborted,
                 "status": "COMPLETED_WITH_SKIPS" if unexpected_findings else "COMPLETED",
@@ -785,10 +795,53 @@ class DesktopBatchExecutor:
                 "approvals_during_execution": 0,
                 "approvals_after_execution": 0,
                 "hitl_prompts_triggered": 0,
-                "teardown_stop_bg_verified": True,
+                "teardown_stop_bg_verified": teardown_stop_bg_verified,
                 "steps_executed": len(executed_actions),
                 "executed_actions": executed_actions,
                 "unexpected_findings": unexpected_findings,
+            }
+
+        if isinstance(task_dict.get("waves"), list):
+            if not isinstance(lease, cc.CampaignApprovalLease):
+                raise cc.UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: waves[] requires CampaignApprovalLease")
+            plan_for_runner = dict(task_dict)
+            if plan_for_runner.get("approved_items") is None:
+                plan_for_runner["approved_items"] = task_dict["waves"] or []
+            expected_plan_digest = cc.compute_plan_digest_sha256(plan_for_runner["approved_items"])
+            if not isinstance(lease.plan_digest_sha256, str) or not hmac.compare_digest(
+                lease.plan_digest_sha256.encode("utf-8"),
+                expected_plan_digest.encode("utf-8"),
+            ):
+                # Align with CampaignApprovalLease sealed directly over task_dict["waves"]
+                raise cc.ChaosSecurityError("PLAN_DIGEST_MISMATCH", "waves[] plan_digest_sha256 mismatch")
+            runner = CampaignRunner(budget_guard=self.budget_guard)
+            teardown_stop_bg_verified = False
+            try:
+                rep = runner.run_preapproved_campaign(
+                    plan_for_runner,
+                    lease,
+                    step_executor=lambda step, _w, _s: self.execute_step(step),
+                    stop_bg_fn=lambda: None,
+                    now_ms=now_ms,
+                    epoch_guard=self.epoch_guard,
+                )
+            finally:
+                stop_res = self.execute_step({"cmd": "stop_bg"})
+                teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
+            return {
+                "ok": bool(rep["ok"]),
+                "status": rep["status"],
+                "task_id": lease.task_id,
+                "target_nickname": lease.target_nickname,
+                "target_slot": lease.target_slot,
+                "approvals_before_execution": rep["approvals_before_execution"],
+                "approvals_during_execution": 0,
+                "approvals_after_execution": 0,
+                "hitl_prompts_triggered": 0,
+                "teardown_stop_bg_verified": teardown_stop_bg_verified,
+                "steps_executed": len(rep["executed_actions"]),
+                "executed_actions": rep["executed_actions"],
+                "unexpected_findings": rep["unexpected_findings"],
             }
 
         steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else (
@@ -797,14 +850,17 @@ class DesktopBatchExecutor:
             else []
         )
         results = []
+        teardown_stop_bg_verified = False
         try:
             for idx, step in enumerate(steps):
+                self.epoch_guard.validate_step(step)
                 lease.authorize_step(idx, step, now_ms=now_ms)
                 res = self.execute_step(step)
                 results.append(res if isinstance(res, dict) else {"ok": True, "result": res})
         finally:
             if stop_bg:
-                self.execute_step({"cmd": "stop_bg"})
+                stop_res = self.execute_step({"cmd": "stop_bg"})
+                teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
         return {
             "ok": True,
             "status": "completed",
@@ -816,7 +872,7 @@ class DesktopBatchExecutor:
             "approvals_during_execution": 0,
             "approvals_after_execution": 0,
             "hitl_prompts_triggered": 0,
-            "teardown_stop_bg_verified": True,
+            "teardown_stop_bg_verified": teardown_stop_bg_verified,
             "steps_sha256": lease.steps_sha256,
             "steps_executed": len(results),
             "results": results,

@@ -1222,14 +1222,14 @@ public final class UpgradeSyncHarness {
             # Seed pre-existing v3.0.1 / v3.1.0 SharedPreferences (stale keys, empty ws_url, custom user prefs, NO sealed_owner_spki_b64)
             prefs_file = td_p / "chaos_control_prefs.properties"
             prefs_file.write_text(
-                f"S\:ws_url=\n"
-                f"S\:secret_hex={'11' * 32}\n"
-                f"S\:e2ee_key_hex={vault_legacy['e2ee_master_key_hex']}\n"
-                f"S\:device_spki_sha256={legacy_dev_spki}\n"
-                f"S\:device_nickname=mohab_s25\n"
-                f"S\:theme_mode=light\n"
-                f"B\:allow_main_display=true\n"
-                f"B\:notifications_enabled=false\n",
+                rf"S\:ws_url=" + "\n"
+                + rf"S\:secret_hex={'11' * 32}" + "\n"
+                + rf"S\:e2ee_key_hex={vault_legacy['e2ee_master_key_hex']}" + "\n"
+                + rf"S\:device_spki_sha256={legacy_dev_spki}" + "\n"
+                + rf"S\:device_nickname=mohab_s25" + "\n"
+                + rf"S\:theme_mode=light" + "\n"
+                + rf"B\:allow_main_display=true" + "\n"
+                + rf"B\:notifications_enabled=false" + "\n",
                 encoding="utf-8",
             )
 

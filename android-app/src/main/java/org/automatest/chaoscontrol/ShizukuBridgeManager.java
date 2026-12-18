@@ -85,7 +85,7 @@ final class ShizukuBridgeManager {
                 .daemon(false)
                 .processNameSuffix("chaosbg")
                 .debuggable(false)
-                .version(1);
+                .version(ChaosBgUserService.ENGINE_VERSION);
 
         Shizuku.addBinderReceivedListenerSticky(() -> {
             appendLog("Shizuku binder received (uid=" + safeShizukuUid() + ").");
@@ -225,9 +225,13 @@ final class ShizukuBridgeManager {
         mainHandler.postDelayed(batchWatchdogTask, BATCH_LEASE_WATCHDOG_MS);
     }
 
-    void endBatchLease() {
+    void clearBatchLeaseState() {
         batchLeaseWarm = false;
         mainHandler.removeCallbacks(batchWatchdogTask);
+    }
+
+    void endBatchLease() {
+        clearBatchLeaseState();
         releaseBackgroundScreensNow();
     }
 
@@ -246,7 +250,7 @@ final class ShizukuBridgeManager {
                 return ChaosGuideOverlayManager.get(appCtx).clear();
             }
             boolean wantsMain = "foreground".equals(surface)
-                    || "main".equalsIgnoreCase(req.optString("screen", "background"))
+                    || "main".equalsIgnoreCase(req.optString("screen", "background").trim())
                     || req.optInt("display_id", -1) == 0;
             if (wantsMain && !"ping".equals(cmd) && !ChaosConfigStore.get(appCtx).allowMainDisplay()) {
                 appendLog("BLOCKED Display-0 request (" + cmd + "): Allow Main Screen is OFF.");

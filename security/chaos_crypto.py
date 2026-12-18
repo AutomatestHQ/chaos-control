@@ -1432,7 +1432,6 @@ MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
     "ui.wait_idle",
     "tree",
     "ui.tree",
-    "swipe_scroll",
     "swipe",
     "ui.swipe",
     "screenshot",
@@ -1568,16 +1567,11 @@ def compute_steps_sha256(steps_or_task: list[dict[str, Any]] | dict[str, Any] | 
     Matches Java 17 ChaosEnvelopeVerifier.computeCanonicalStepsSha256 byte-for-byte.
     """
     if isinstance(steps_or_task, dict):
-        containers = [k for k in ("steps", "item_groups", "waves") if steps_or_task.get(k) is not None]
+        containers = [k for k in ("cmd", "steps", "item_groups", "waves") if k in steps_or_task]
         if len(containers) > 1:
             raise ChaosSecurityError(
                 "PAYLOAD_INVALID",
                 f"Task payload cannot mix action containers {containers}",
-            )
-        if "cmd" in steps_or_task and ("item_groups" in steps_or_task or "waves" in steps_or_task):
-            raise ChaosSecurityError(
-                "PAYLOAD_INVALID",
-                "Task payload cannot mix top-level 'cmd' with 'item_groups' or 'waves'",
             )
         raw_steps = steps_or_task.get("steps")
         if isinstance(raw_steps, list):
@@ -1615,20 +1609,30 @@ def compute_plan_digest_sha256(approved_items: Any) -> str:
 
 def _extract_step_list(steps_or_task: list[dict[str, Any]] | dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(steps_or_task, list):
-        return [s for s in steps_or_task if isinstance(s, dict)]
+        out_list: list[dict[str, Any]] = []
+        for s in steps_or_task:
+            if not isinstance(s, dict):
+                raise ReadOnlyViolationError("Phase 0 step must be a JSON object")
+            out_list.append(s)
+        return out_list
     if isinstance(steps_or_task, dict):
+        if "item_groups" in steps_or_task:
+            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating item_groups[]")
+        if "waves" in steps_or_task:
+            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating waves[]")
+        if "cmd" in steps_or_task and "steps" in steps_or_task:
+            raise ReadOnlyViolationError("Phase 0 INVESTIGATE cannot mix top-level 'cmd' with 'steps'")
         out: list[dict[str, Any]] = []
         if "cmd" in steps_or_task:
             out.append(steps_or_task)
-        raw_steps = steps_or_task.get("steps")
-        if isinstance(raw_steps, list):
+        if "steps" in steps_or_task:
+            raw_steps = steps_or_task.get("steps")
+            if not isinstance(raw_steps, list):
+                raise ReadOnlyViolationError("Phase 0 'steps' must be a list of JSON objects")
             for s in raw_steps:
                 if not isinstance(s, dict):
                     raise ReadOnlyViolationError("Phase 0 step must be a JSON object")
                 out.append(s)
-        raw_groups = steps_or_task.get("item_groups")
-        if isinstance(raw_groups, list):
-            raise ReadOnlyViolationError("Phase 0 INVESTIGATE forbids mutating item_groups[]")
         return out
     raise ReadOnlyViolationError("Phase 0 payload must be a dict or list of step dicts")
 
@@ -1642,7 +1646,7 @@ def is_mutating_step(step: dict[str, Any]) -> bool:
         return True
     if cmd in MUTATING_OPS or cmd not in PHASE0_READONLY_OPS:
         return True
-    if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
+    if cmd in ("swipe", "ui.swipe"):
         try:
             validate_phase0_investigate_steps([step])
         except ReadOnlyViolationError:
@@ -1675,24 +1679,48 @@ def validate_phase0_investigate_steps(
             raise ReadOnlyViolationError(
                 f"Mutating or non-readonly opcode '{cmd}' forbidden in Phase 0 INVESTIGATE (step {idx})"
             )
-        if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
+        if cmd in ("swipe", "ui.swipe"):
+            def _parse_coord(val: Any) -> float:
+                if isinstance(val, bool):
+                    raise ValueError("boolean coordinate rejected")
+                fval = float(val)
+                if not math.isfinite(fval):
+                    raise ValueError("non-finite coordinate rejected")
+                return fval
+
             try:
                 if all(k in step for k in ("x1", "y1", "x2", "y2")):
-                    dx = float(step["x2"]) - float(step["x1"])
-                    dy = float(step["y2"]) - float(step["y1"])
+                    x1 = _parse_coord(step["x1"])
+                    y1 = _parse_coord(step["y1"])
+                    x2 = _parse_coord(step["x2"])
+                    y2 = _parse_coord(step["y2"])
+                    dx = x2 - x1
+                    dy = y2 - y1
                 elif "dx" in step or "dy" in step:
-                    dx = float(step.get("dx", 0.0))
-                    dy = float(step.get("dy", 0.0))
+                    dx = _parse_coord(step.get("dx", 0.0))
+                    dy = _parse_coord(step.get("dy", 0.0))
                 else:
                     dx = 0.0
                     dy = 0.0
-                dur_ms = int(step.get("duration_ms", 0))
-            except (TypeError, ValueError) as exc:
+                if not (math.isfinite(dx) and math.isfinite(dy)):
+                    raise ValueError("non-finite delta rejected")
+                raw_dur = step.get("duration_ms", 0)
+                if isinstance(raw_dur, bool):
+                    raise ValueError("boolean duration_ms rejected")
+                if isinstance(raw_dur, int):
+                    dur_ms = raw_dur
+                elif isinstance(raw_dur, float):
+                    if not math.isfinite(raw_dur) or not raw_dur.is_integer():
+                        raise ValueError("non-integral or non-finite duration_ms rejected")
+                    dur_ms = int(raw_dur)
+                else:
+                    raise ValueError("duration_ms must be an integer")
+            except (TypeError, ValueError, OverflowError) as exc:
                 raise ReadOnlyViolationError(
                     f"Phase 0 scroll swipe step {idx} has invalid coordinates or duration_ms"
                 ) from exc
             dist = math.hypot(dx, dy)
-            if dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
+            if not math.isfinite(dist) or dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
                 raise ReadOnlyViolationError(
                     f"Phase 0 swipe step {idx} rejected (dist={dist:.1f}px < {MIN_SCROLL_SWIPE_DIST_PX}, "
                     f"duration_ms={dur_ms} < {MIN_SCROLL_SWIPE_DURATION_MS}); zero-delta/short swipes cannot synthesize taps"
@@ -1761,8 +1789,8 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
         )
 
     allowed_for_slot = MOBILE_ALLOWED_V3_COMMANDS if slot == "mobile" else DESKTOP_ALLOWED_V3_COMMANDS
-    containers = [k for k in ("steps", "item_groups", "waves") if task_dict.get(k) is not None]
-    if len(containers) > 1 or ("cmd" in task_dict and ("item_groups" in task_dict or "waves" in task_dict)):
+    containers = [k for k in ("cmd", "steps", "item_groups", "waves") if k in task_dict]
+    if len(containers) > 1:
         raise ChaosSecurityError(
             "PAYLOAD_INVALID",
             "Task payload cannot mix 'cmd', 'steps', 'item_groups', or 'waves'",
@@ -1809,34 +1837,99 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
             _check_single_cmd(scmd, step, idx)
         has_action = True
 
-    if "item_groups" in task_dict:
-        groups = task_dict.get("item_groups")
+    def _validate_item_groups_v3(groups: Any, label: str) -> None:
         if not isinstance(groups, list) or not groups:
-            raise ChaosSecurityError("CWE78_CMD_REJECTED", "'item_groups' must be a non-empty list")
+            raise ChaosSecurityError("CWE78_CMD_REJECTED", f"'{label}' must be a non-empty list")
         for g_idx, grp in enumerate(groups):
             if not isinstance(grp, dict):
-                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}] must be a JSON object")
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"{label}[{g_idx}] must be a JSON object")
+            bad_grp_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
+                k.strip().lower() for k in grp.keys()
+            )
+            if bad_grp_keys:
+                raise ChaosSecurityError(
+                    "CWE78_CMD_REJECTED",
+                    f"Forbidden field(s) in {label}[{g_idx}]: {sorted(bad_grp_keys)}",
+                )
             grp_steps = grp.get("steps")
             if not isinstance(grp_steps, list) or not grp_steps:
-                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].steps must be a non-empty list")
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"{label}[{g_idx}].steps must be a non-empty list")
             for s_idx, step in enumerate(grp_steps):
                 if not isinstance(step, dict):
-                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].steps[{s_idx}] must be a JSON object")
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"{label}[{g_idx}].steps[{s_idx}] must be a JSON object")
                 bad_step_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
                     k.strip().lower() for k in step.keys()
                 )
                 if bad_step_keys:
                     raise ChaosSecurityError(
                         "CWE78_CMD_REJECTED",
-                        f"Forbidden field(s) in item_groups[{g_idx}].steps[{s_idx}]: {sorted(bad_step_keys)}",
+                        f"Forbidden field(s) in {label}[{g_idx}].steps[{s_idx}]: {sorted(bad_step_keys)}",
                     )
                 scmd = str(step.get("cmd") or "").strip()
                 _check_single_cmd(scmd, step, s_idx)
             rec_nav = grp.get("recovery_nav")
             if rec_nav is not None:
                 if not isinstance(rec_nav, list):
-                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"item_groups[{g_idx}].recovery_nav must be a list")
-                validate_phase0_investigate_steps(rec_nav, slot=slot)
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"{label}[{g_idx}].recovery_nav must be a list")
+                if rec_nav:
+                    validate_phase0_investigate_steps(rec_nav, slot=slot)
+
+    if "item_groups" in task_dict:
+        _validate_item_groups_v3(task_dict.get("item_groups"), "item_groups")
+        has_action = True
+
+    if "waves" in task_dict:
+        waves = task_dict.get("waves")
+        if not isinstance(waves, list) or not waves:
+            raise ChaosSecurityError("CWE78_CMD_REJECTED", "'waves' must be a non-empty list")
+        for w_idx, wave in enumerate(waves):
+            if not isinstance(wave, dict):
+                raise ChaosSecurityError("CWE78_CMD_REJECTED", f"waves[{w_idx}] must be a JSON object")
+            bad_wave_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
+                k.strip().lower() for k in wave.keys()
+            )
+            if bad_wave_keys:
+                raise ChaosSecurityError(
+                    "CWE78_CMD_REJECTED",
+                    f"Forbidden field(s) in waves[{w_idx}]: {sorted(bad_wave_keys)}",
+                )
+            scroll_steps = wave.get("scroll_steps")
+            if scroll_steps is not None:
+                if not isinstance(scroll_steps, list):
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"waves[{w_idx}].scroll_steps must be a list")
+                if scroll_steps:
+                    validate_phase0_investigate_steps(scroll_steps, slot=slot)
+            has_w_groups = wave.get("item_groups") is not None
+            has_w_steps = wave.get("steps") is not None
+            if has_w_groups and has_w_steps:
+                raise ChaosSecurityError(
+                    "PAYLOAD_INVALID",
+                    f"waves[{w_idx}] cannot mix 'item_groups' and 'steps'",
+                )
+            if has_w_groups:
+                _validate_item_groups_v3(wave.get("item_groups"), f"waves[{w_idx}].item_groups")
+            elif has_w_steps:
+                w_steps = wave.get("steps")
+                if not isinstance(w_steps, list) or not w_steps:
+                    raise ChaosSecurityError("CWE78_CMD_REJECTED", f"waves[{w_idx}].steps must be a non-empty list")
+                for s_idx, step in enumerate(w_steps):
+                    if not isinstance(step, dict):
+                        raise ChaosSecurityError("CWE78_CMD_REJECTED", f"waves[{w_idx}].steps[{s_idx}] must be a JSON object")
+                    bad_step_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(
+                        k.strip().lower() for k in step.keys()
+                    )
+                    if bad_step_keys:
+                        raise ChaosSecurityError(
+                            "CWE78_CMD_REJECTED",
+                            f"Forbidden field(s) in waves[{w_idx}].steps[{s_idx}]: {sorted(bad_step_keys)}",
+                        )
+                    scmd = str(step.get("cmd") or "").strip()
+                    _check_single_cmd(scmd, step, s_idx)
+            else:
+                raise ChaosSecurityError(
+                    "CWE78_CMD_REJECTED",
+                    f"waves[{w_idx}] must contain non-empty 'item_groups' or 'steps'",
+                )
         has_action = True
 
     if isinstance(task_dict.get("goal"), str) and task_dict["goal"].strip():
@@ -2052,23 +2145,36 @@ class CampaignApprovalLease:
     ) -> "CampaignApprovalLease":
         if not isinstance(raw, dict):
             raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_lease must be a JSON object")
+
+        def _strict_int(field: str, default: int) -> int:
+            val = raw.get(field, default)
+            if isinstance(val, bool) or isinstance(val, float):
+                if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+                    raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be a finite integer")
+                if isinstance(val, bool):
+                    raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be an integer, not bool")
+            try:
+                return int(val)
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid integer for {field}: {val!r}") from exc
+
         return cls(
             campaign_id=str(raw.get("campaign_id") or ""),
             plan_digest_sha256=str(raw.get("plan_digest_sha256") or ""),
             steps_sha256=str(raw.get("steps_sha256") or ""),
-            issued_at_ms=int(raw.get("issued_at_ms", 0)),
-            expires_at_ms=int(raw.get("expires_at_ms", 0)),
+            issued_at_ms=_strict_int("issued_at_ms", 0),
+            expires_at_ms=_strict_int("expires_at_ms", 0),
             target_nickname=target_nickname,
             target_slot=target_slot,
             target_device_spki_sha256=target_device_spki_sha256,
             owner_kid=owner_kid,
             task_id=task_id,
-            wave_index=int(raw.get("wave_index", 0)),
-            max_waves=int(raw.get("max_waves", DEFAULT_MAX_WAVES)),
+            wave_index=_strict_int("wave_index", 0),
+            max_waves=_strict_int("max_waves", DEFAULT_MAX_WAVES),
             schema_version=str(raw.get("schema_version") or CAMPAIGN_SCHEMA_VERSION),
             phase=phase,
-            max_approval_budget=int(raw.get("max_approval_budget", MAX_APPROVALS)),
-            approvals_consumed=int(raw.get("approvals_consumed", 1)),
+            max_approval_budget=_strict_int("max_approval_budget", MAX_APPROVALS),
+            approvals_consumed=_strict_int("approvals_consumed", 1),
             mid_run_approval_policy=str(raw.get("mid_run_approval_policy") or ""),
             post_run_approval_policy=str(raw.get("post_run_approval_policy") or ""),
             unexpected_policy=str(raw.get("unexpected_policy") or ""),
@@ -2490,7 +2596,12 @@ def _verify_outer_headers_and_signature_v3(
     if raw_campaign_lease is not None:
         if not isinstance(raw_campaign_lease, dict):
             raise ChaosSecurityError("ENVELOPE_MALFORMED", "campaign_lease must be a JSON object")
-        CampaignApprovalLease.from_dict(raw_campaign_lease, phase=env_phase or "EXECUTE_SILENTLY")
+        try:
+            CampaignApprovalLease.from_dict(raw_campaign_lease, phase=env_phase or "EXECUTE_SILENTLY")
+        except ChaosSecurityError:
+            raise
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid campaign_lease field: {exc}") from exc
 
     expected_aad = _build_canonical_aad_v3(
         v=ENVELOPE_V3,
@@ -2714,14 +2825,12 @@ def open_and_verify_envelope_v3_with_lease(
 
     raw_campaign_lease = envelope_dict.get("campaign_lease")
     if not isinstance(raw_campaign_lease, dict):
-        if isinstance(task_dict.get("item_groups"), list):
-            raise UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: item_groups[] requires CampaignApprovalLease")
+        if isinstance(task_dict.get("item_groups"), list) or isinstance(task_dict.get("waves"), list):
+            raise UnleasedMutationError("UNLEASED_MUTATION_FORBIDDEN: item_groups[]/waves[] requires CampaignApprovalLease")
         if clean_env_phase != "INVESTIGATE" and not batch_preauthorized:
-            check_steps = (
-                task_dict.get("steps")
-                if isinstance(task_dict.get("steps"), list)
-                else ([{"cmd": task_dict["cmd"]}] if "cmd" in task_dict else [])
-            )
+            check_steps = list(task_dict["steps"]) if isinstance(task_dict.get("steps"), list) else []
+            if "cmd" in task_dict:
+                check_steps.append(task_dict)
             if any(is_mutating_step(s) for s in check_steps if isinstance(s, dict)):
                 raise UnleasedMutationError(
                     "UNLEASED_MUTATION_FORBIDDEN: mutating v3 payload requires CampaignApprovalLease or batch_preauthorized=True"
@@ -2988,7 +3097,26 @@ class GenerationEpochGuard:
         if not isinstance(step, dict):
             return
         if "generation_epoch" in step and step["generation_epoch"] is not None:
-            step_epoch = int(step["generation_epoch"])
+            raw_epoch = step["generation_epoch"]
+            if isinstance(raw_epoch, bool):
+                raise ChaosSecurityError(
+                    "GENERATION_EPOCH_INVALID",
+                    f"Step generation_epoch cannot be boolean: {raw_epoch!r}",
+                )
+            if isinstance(raw_epoch, int):
+                step_epoch = raw_epoch
+            elif isinstance(raw_epoch, float):
+                if not math.isfinite(raw_epoch) or not raw_epoch.is_integer():
+                    raise ChaosSecurityError(
+                        "GENERATION_EPOCH_INVALID",
+                        f"Step generation_epoch must be a finite integer: {raw_epoch!r}",
+                    )
+                step_epoch = int(raw_epoch)
+            else:
+                raise ChaosSecurityError(
+                    "GENERATION_EPOCH_INVALID",
+                    f"Step generation_epoch must be a finite integer: {raw_epoch!r}",
+                )
             if step_epoch < self._epoch:
                 raise ChaosSecurityError(
                     "GENERATION_EPOCH_STALE",
