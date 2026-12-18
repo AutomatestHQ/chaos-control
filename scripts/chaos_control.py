@@ -40,6 +40,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1043,8 +1044,12 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
     if (
         existing_desk is not None
         and not args.rotate
-        and getattr(args, "reconnect", False)
         and existing_desk.get("nickname") == clean_nick
+        and (
+            getattr(args, "reconnect", False)
+            or getattr(args, "migrate_legacy", False)
+            or getattr(args, "install_service", False)
+        )
     ):
         entry = existing_desk
     else:
@@ -1355,12 +1360,13 @@ _DOCTOR_SENSITIVE_GLOBS: tuple[str, ...] = ("*.pem", "*.key", "*.hex", "*.p12")
 
 
 def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
+    q_sec = shlex.quote(str(sec_dir))
     if not sec_dir.is_dir():
         return {
             "name": "secrets_permissions",
             "status": "fail",
             "detail": f"Secrets directory missing: {sec_dir}",
-            "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {sec_dir}",
+            "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {q_sec}",
         }
 
     if os.name == "nt":
@@ -1395,7 +1401,7 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
             "name": "secrets_permissions",
             "status": "fail",
             "detail": f"Insecure permissions on: {', '.join(bad_modes)}",
-            "fix": f"chmod 0700 {sec_dir} && find {sec_dir} -maxdepth 1 -type f -exec chmod 0600 {{}} +",
+            "fix": f"chmod 0700 {q_sec} && find {q_sec} -maxdepth 1 -type f -exec chmod 0600 {{}} +",
         }
 
     return {
@@ -1406,6 +1412,7 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
 
 
 def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | None]:
+    q_sec = shlex.quote(str(sec_dir))
     pub_path = sec_dir / "owner_signing_pub.spki.b64"
     priv_path = sec_dir / "owner_signing_key.pem"
     id_lock_path = sec_dir / "owner_identity_lock.json"
@@ -1422,7 +1429,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
                 "name": "spki_and_vault",
                 "status": "fail",
                 "detail": f"Missing owner vault/registry file(s): {', '.join(missing)}",
-                "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {sec_dir}",
+                "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {q_sec}",
             },
             None,
         )
@@ -1439,7 +1446,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
                 "name": "spki_and_vault",
                 "status": "fail",
                 "detail": f"Invalid owner SPKI in {pub_path.name}: {exc}",
-                "fix": f"Re-initialize vault or restore valid {pub_path.name} in {sec_dir}",
+                "fix": f"Re-initialize vault or restore valid {shlex.quote(pub_path.name)} in {q_sec}",
             },
             None,
         )
@@ -1455,7 +1462,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
                 "name": "spki_and_vault",
                 "status": "fail",
                 "detail": f"Malformed {id_lock_path.name}: {exc}",
-                "fix": f"Restore or regenerate {id_lock_path.name} via init-and-seal/enroll-desktop",
+                "fix": f"Restore or regenerate {shlex.quote(str(id_lock_path))} via init-and-seal/enroll-desktop",
             },
             None,
         )
@@ -1523,7 +1530,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
                 "name": "spki_and_vault",
                 "status": "fail",
                 "detail": f"Vault/registry verification failed: {exc}",
-                "fix": f"Inspect {reg_path} or re-enroll device cleanly",
+                "fix": f"Inspect {shlex.quote(str(reg_path))} or re-enroll device cleanly",
             },
             None,
         )
@@ -1544,7 +1551,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
                     "name": "spki_and_vault",
                     "status": "fail",
                     "detail": f"Invalid {pins_file.name}: {exc}",
-                    "fix": f"Regenerate {pins_file.name} via ./chaos-control init-and-seal",
+                    "fix": f"Regenerate {shlex.quote(str(pins_file))} via ./chaos-control init-and-seal",
                 },
                 active_desktop_nick,
             )
@@ -1589,7 +1596,7 @@ def _doctor_check_queue_bus(bus_path: Path, active_desktop_nick: str | None) -> 
             problems.append(f"not writable: {', '.join(unwritable)}")
         if loose_perms:
             problems.append(f"group/world writable: {', '.join(loose_perms)}")
-        mkdir_targets = " ".join(str(p) for p in targets)
+        mkdir_targets = " ".join(shlex.quote(str(p)) for p in targets)
         return {
             "name": "queue_bus",
             "status": "fail",
@@ -1611,7 +1618,9 @@ def _doctor_check_systemd_service(
     skip_systemd: bool,
     svc_mod: Any,
     systemctl_runner: Callable[[list[str]], Any] | None,
+    active_desktop_nick: str | None = None,
 ) -> dict[str, Any]:
+    nick_token = shlex.quote(active_desktop_nick) if active_desktop_nick else "<nick>"
     legacy = svc_mod.detect_legacy_v1_artifacts(home_dir=home)
     legacy_warn = (
         f"Legacy v1.0.0 artifacts detected ({', '.join(legacy['unit_names']) or legacy['relay_dir']})"
@@ -1625,7 +1634,7 @@ def _doctor_check_systemd_service(
                 "name": "systemd_service",
                 "status": "warn",
                 "detail": f"Systemd activation check skipped; {legacy_warn}.",
-                "fix": "./chaos-control enroll-desktop --nickname <nick> --platform linux --migrate-legacy",
+                "fix": f"./chaos-control enroll-desktop --nickname {nick_token} --platform linux --reconnect --migrate-legacy",
             }
         return {
             "name": "systemd_service",
@@ -1641,7 +1650,7 @@ def _doctor_check_systemd_service(
             "name": "systemd_service",
             "status": "fail",
             "detail": detail,
-            "fix": "./chaos-control enroll-desktop --nickname <nick> --platform linux --install-service",
+            "fix": f"./chaos-control enroll-desktop --nickname {nick_token} --platform linux --reconnect --install-service",
         }
 
     cmd = ["systemctl", "--user", "is-active", "chaos-control-desktop.service"]
@@ -1677,7 +1686,7 @@ def _doctor_check_systemd_service(
             "name": "systemd_service",
             "status": "warn",
             "detail": f"chaos-control-desktop.service is active, but {legacy_warn}.",
-            "fix": "./chaos-control enroll-desktop --nickname <nick> --platform linux --migrate-legacy",
+            "fix": f"./chaos-control enroll-desktop --nickname {nick_token} --platform linux --reconnect --migrate-legacy",
         }
 
     return {
@@ -1694,6 +1703,9 @@ def _doctor_check_path_wrapper(
     path_env: str | None,
 ) -> dict[str, Any]:
     wrapper = bin_path / "chaos-control"
+    q_inst = shlex.quote(str(install_path))
+    q_bin = shlex.quote(str(bin_path))
+    q_wrap = shlex.quote(str(wrapper))
     resolved_target: Path | None = None
     in_bin_dir = False
 
@@ -1706,14 +1718,15 @@ def _doctor_check_path_wrapper(
                 "name": "path_wrapper",
                 "status": "fail",
                 "detail": f"Broken wrapper symlink: {wrapper}",
-                "fix": f"./upgrade-desktop.sh --dest {install_path} --bin-dir {bin_path}",
+                "fix": f"./upgrade-desktop.sh --dest {q_inst} --bin-dir {q_bin}",
             }
         if not resolved_target.is_file() or not os.access(wrapper, os.X_OK):
+            q_target = shlex.quote(str(resolved_target))
             return {
                 "name": "path_wrapper",
                 "status": "fail",
                 "detail": f"Wrapper {wrapper} is not an executable file",
-                "fix": f"chmod +x {resolved_target} && ln -sfn {resolved_target} {wrapper}",
+                "fix": f"chmod +x {q_target} && ln -sfn {q_target} {q_wrap}",
             }
     else:
         which_path = shutil.which("chaos-control", path=path_env)
@@ -1730,7 +1743,7 @@ def _doctor_check_path_wrapper(
                 "name": "path_wrapper",
                 "status": "fail",
                 "detail": f"Executable wrapper not found at {wrapper} or in PATH",
-                "fix": f"./upgrade-desktop.sh --dest {install_path} --bin-dir {bin_path}",
+                "fix": f"./upgrade-desktop.sh --dest {q_inst} --bin-dir {q_bin}",
             }
 
     raw_path = os.environ.get("PATH", "") if path_env is None else path_env
@@ -1749,14 +1762,15 @@ def _doctor_check_path_wrapper(
             "name": "path_wrapper",
             "status": "warn",
             "detail": f"Wrapper resolves ({resolved_target}), but {bin_path} is missing from $PATH.",
-            "fix": f'export PATH="{bin_path}:$PATH"',
+            "fix": f'export PATH={q_bin}:"$PATH"',
         }
     if not in_bin_dir:
+        q_target = shlex.quote(str(resolved_target))
         return {
             "name": "path_wrapper",
             "status": "warn",
             "detail": f"chaos-control resolved via PATH ({resolved_target}), but {wrapper} is absent.",
-            "fix": f"ln -sfn {resolved_target} {wrapper}",
+            "fix": f"ln -sfn {q_target} {q_wrap}",
         }
 
     return {
@@ -1821,6 +1835,7 @@ def run_doctor_checks(
         skip_systemd=skip_systemd,
         svc_mod=svc_mod,
         systemctl_runner=systemctl_runner,
+        active_desktop_nick=active_desktop_nick,
     )
     c_path = _doctor_check_path_wrapper(
         bin_path=bin_path,

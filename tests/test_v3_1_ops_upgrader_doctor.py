@@ -224,6 +224,10 @@ class DesktopUpgraderAndBundleTests(unittest.TestCase):
             self.assertNotEqual(p_extra.returncode, 0)
             self.assertIn("Unverified payload file", p_extra.stderr)
 
+            # verify_bundle_manifest() also rejects the unmanifested extra file in scripts/
+            with self.assertRaisesRegex(ValueError, "Unverified payload file"):
+                verify_bundle.verify_bundle_manifest(extra_dir)
+
 
 class LegacyV1MigrationTests(unittest.TestCase):
     def test_03_enroll_desktop_preflight_detection_and_migrate_legacy_safety(self) -> None:
@@ -345,6 +349,51 @@ class LegacyV1MigrationTests(unittest.TestCase):
             self.assertTrue(mig_file["ok"])
             self.assertFalse(legacy_relay_dir.exists())
             self.assertTrue(terminal_unit.exists())
+
+            # Regression: enroll-desktop --migrate-legacy (WITHOUT --reconnect) on already-enrolled desktop
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                relay_unit.write_text("[Unit]\nDescription=LegacyRelay\n", encoding="utf-8")
+                legacy_relay_dir.mkdir(parents=True)
+                buf_mig_only = io.StringIO()
+                with redirect_stdout(buf_mig_only):
+                    rc_mig_only = sealer_cli.main([
+                        "enroll-desktop",
+                        "--nickname",
+                        "rog",
+                        "--platform",
+                        "linux",
+                        "--migrate-legacy",
+                        "--secrets-dir",
+                        str(sec_a),
+                    ])
+                self.assertEqual(rc_mig_only, 0)
+                mig_only_doc = json.loads(buf_mig_only.getvalue())
+                self.assertTrue(mig_only_doc["legacy_v1_migration"]["ok"])
+                self.assertFalse(relay_unit.exists())
+                self.assertFalse(legacy_relay_dir.exists())
+                self.assertTrue(terminal_unit.exists())
+                self.assertEqual((sec_b / "keep.token").read_text(encoding="utf-8"), "KEEP_ME")
+
+                # Regression: enroll-desktop --install-service (WITHOUT --reconnect) on already-enrolled desktop
+                manifest_out.unlink()
+                buf_inst_only = io.StringIO()
+                with redirect_stdout(buf_inst_only):
+                    rc_inst_only = sealer_cli.main([
+                        "enroll-desktop",
+                        "--nickname",
+                        "rog",
+                        "--platform",
+                        "linux",
+                        "--install-service",
+                        "--secrets-dir",
+                        str(sec_a),
+                        "--workspace-root",
+                        str(ws_root),
+                    ])
+                self.assertEqual(rc_inst_only, 0)
+                inst_only_doc = json.loads(buf_inst_only.getvalue())
+                self.assertTrue(inst_only_doc["service_manifest"]["ok"])
+                self.assertTrue(manifest_out.is_file())
 
 
 class DoctorDiagnosticsTests(unittest.TestCase):
@@ -540,7 +589,8 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             self.assertEqual(rep_warn["status"], "warn")
             sys_warn_chk = next(c for c in rep_warn["checks"] if c["name"] == "systemd_service")
             self.assertEqual(sys_warn_chk["status"], "warn")
-            self.assertIn("--migrate-legacy", sys_warn_chk["fix"])
+            self.assertIn("--nickname rog", sys_warn_chk["fix"])
+            self.assertIn("--reconnect --migrate-legacy", sys_warn_chk["fix"])
             legacy_unit.unlink()
 
             # 6. Missing PATH wrapper -> FAIL (and CLI exit code 1)

@@ -52,6 +52,14 @@ EXCLUDED_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
 
 
+def _is_excluded_rel(parts: tuple[str, ...]) -> bool:
+    if not parts:
+        return True
+    if any(part in EXCLUDED_DIRS for part in parts):
+        return True
+    return parts[-1].endswith(EXCLUDED_SUFFIXES)
+
+
 def sha256_file(path: Path) -> str:
     """Compute lowercase SHA-256 hex digest for a regular file."""
     h = hashlib.sha256()
@@ -165,6 +173,28 @@ def verify_bundle_manifest(bundle_dir: Path) -> dict[str, Any]:
             raise ValueError(f"Missing required core file in bundle: {req}")
         if req not in verified:
             raise ValueError(f"Required core file missing from SHA256SUMS.txt: {req}")
+
+    for fname in BUNDLE_TOP_FILES:
+        if (root / fname).is_file() and fname not in verified:
+            raise ValueError(f"Unverified payload file missing from SHA256SUMS.txt: {fname}")
+
+    for dname in BUNDLE_DIRS:
+        dir_root = root / dname
+        if not dir_root.is_dir():
+            continue
+        for cur_root, dirnames, filenames in os.walk(dir_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+            cur_p = Path(cur_root)
+            for fn in sorted(filenames):
+                src_f = cur_p / fn
+                if not src_f.is_file():
+                    continue
+                rel = src_f.relative_to(root)
+                if _is_excluded_rel(rel.parts):
+                    continue
+                rel_posix = rel.as_posix()
+                if rel_posix not in verified:
+                    raise ValueError(f"Unverified payload file missing from SHA256SUMS.txt: {rel_posix}")
 
     return {
         "ok": True,
