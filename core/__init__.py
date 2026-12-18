@@ -22,8 +22,11 @@ from .nickname_router import (
     DeviceRoutingError,
     resolve_target_device,
 )
+from .version import APP_VERSION, APP_VERSION_CODE
 
 __all__ = [
+    "APP_VERSION",
+    "APP_VERSION_CODE",
     "AmbiguousDeviceTargetError",
     "DEFAULT_HEARTBEAT_TTL_MS",
     "DESKTOP_PLATFORMS",

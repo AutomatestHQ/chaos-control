@@ -34,6 +34,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.device_registry import DeviceRegistry, validate_nickname  # noqa: E402
 from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
+from core.version import APP_VERSION  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
 GOOGLE_AGENT_UA = (
@@ -57,6 +58,7 @@ DesktopBatchExecutor = _bridge.DesktopBatchExecutor
 
 def _write_0600(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
     raw = text.encode("utf-8")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -64,6 +66,18 @@ def _write_0600(path: Path, text: str) -> None:
     finally:
         os.close(fd)
     os.chmod(path, 0o600)
+
+
+def _ensure_0700_bus_tree(bus_root: Path, nickname: str) -> tuple[Path, Path]:
+    clean_nick = validate_nickname(nickname)
+    queue_parent = bus_root / "queue"
+    results_parent = bus_root / "results"
+    queue_dir = queue_parent / clean_nick
+    results_dir = results_parent / clean_nick
+    for d in (bus_root, queue_parent, results_parent, queue_dir, results_dir):
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(d, 0o700)
+    return queue_dir, results_dir
 
 
 def resolve_desktop_relay_credentials(
@@ -151,10 +165,7 @@ class StandaloneDesktopDaemon:
         self.nickname = str(dev["nickname"])
         self.device_entry = dev
         self.bus_root = Path(bus_root).expanduser().resolve()
-        self.queue_dir = self.bus_root / "queue" / self.nickname
-        self.results_dir = self.bus_root / "results" / self.nickname
-        self.queue_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.results_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.queue_dir, self.results_dir = _ensure_0700_bus_tree(self.bus_root, self.nickname)
 
         self.replay_cache = cc.BoundedReplayCache(max_entries=1024)
         self.learning = LearningEngine(self.secrets_dir / "learning")
@@ -184,15 +195,13 @@ class StandaloneDesktopDaemon:
             return clean_new
 
         old_queue_dir = self.queue_dir
+        old_results_dir = self.results_dir
         updated_entry = self.registry.rename_device("desktop", clean_new)
         self.nickname = clean_new
         self.device_entry = updated_entry
         self.executor.nickname = clean_new
 
-        new_queue_dir = self.bus_root / "queue" / clean_new
-        new_results_dir = self.bus_root / "results" / clean_new
-        new_queue_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        new_results_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        new_queue_dir, new_results_dir = _ensure_0700_bus_tree(self.bus_root, clean_new)
 
         if old_queue_dir.is_dir() and old_queue_dir != new_queue_dir:
             for pending in sorted(old_queue_dir.glob("task-*.json")):
@@ -200,6 +209,17 @@ class StandaloneDesktopDaemon:
                     dest = new_queue_dir / pending.name
                     if not dest.exists():
                         pending.rename(dest)
+            if not any(old_queue_dir.iterdir()):
+                old_queue_dir.rmdir()
+
+        if old_results_dir.is_dir() and old_results_dir != new_results_dir:
+            for artifact in sorted(old_results_dir.iterdir()):
+                if artifact.is_file() and not artifact.name.startswith("DONE_"):
+                    dest = new_results_dir / artifact.name
+                    if not dest.exists():
+                        artifact.rename(dest)
+            if not any(old_results_dir.iterdir()):
+                old_results_dir.rmdir()
 
         self.queue_dir = new_queue_dir
         self.results_dir = new_results_dir
@@ -256,20 +276,45 @@ class StandaloneDesktopDaemon:
         return {"ok": False, "error": "Malformed heartbeat response"}
 
     def reconnect(self) -> dict[str, Any]:
-        self._pending_reconnect = False
-        self._last_heartbeat_mono = time.monotonic()
-        return self.send_heartbeat_once(reconnect=True)
+        resp = self.send_heartbeat_once(reconnect=True)
+        if isinstance(resp, dict) and resp.get("ok") is True and not bool(resp.get("disconnected_by_user", False)):
+            self._pending_reconnect = False
+            self._last_heartbeat_mono = time.monotonic()
+        return resp
+
+    def _probe_relay_heartbeat(self) -> bool:
+        resp = self.send_heartbeat_once(reconnect=self._pending_reconnect)
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            self._last_heartbeat_mono = time.monotonic()
+            if not bool(resp.get("disconnected_by_user", False)):
+                self._pending_reconnect = False
+            return True
+        return False
+
+    def _list_pending_task_files(self) -> list[Path]:
+        if not self.queue_dir.is_dir():
+            return []
+        return sorted(
+            p
+            for p in self.queue_dir.glob("task-*.json")
+            if p.is_file() and not p.name.startswith("DONE_")
+        )
 
     def process_queue_once(self, *, now_ms: int | None = None) -> list[dict[str, Any]]:
-        if self.relay_url and len(self.relay_secret) >= 16:
+        has_relay = bool(self.relay_url and len(self.relay_secret) >= 16)
+        probed_this_tick = False
+        heartbeat_ok = True
+        if has_relay:
             now_mono = time.monotonic()
-            if self._last_heartbeat_mono == 0.0 or (now_mono - self._last_heartbeat_mono) >= self.heartbeat_interval_s:
-                use_reconnect = self._pending_reconnect
-                self._pending_reconnect = False
-                self._last_heartbeat_mono = now_mono
-                self.send_heartbeat_once(reconnect=use_reconnect)
+            if (
+                self._last_heartbeat_mono == 0.0
+                or self._pending_reconnect
+                or (now_mono - self._last_heartbeat_mono) >= self.heartbeat_interval_s
+            ):
+                probed_this_tick = True
+                heartbeat_ok = self._probe_relay_heartbeat()
 
-        if self.disconnected_by_user:
+        if self.disconnected_by_user or self._pending_reconnect:
             self.executor.reap_if_idle(idle_timeout_s=0.0)
             return []
 
@@ -284,11 +329,18 @@ class StandaloneDesktopDaemon:
             self.update_local_nickname(str(active_dev["nickname"]))
 
         processed_results: list[dict[str, Any]] = []
-        pending_files = sorted(
-            p
-            for p in self.queue_dir.glob("task-*.json")
-            if p.is_file() and not p.name.startswith("DONE_")
-        )
+        pending_files = self._list_pending_task_files()
+        if pending_files and has_relay:
+            if not probed_this_tick:
+                heartbeat_ok = self._probe_relay_heartbeat()
+                pending_files = self._list_pending_task_files()
+            if not heartbeat_ok or self.disconnected_by_user or self._pending_reconnect:
+                self.executor.reap_if_idle(idle_timeout_s=0.0)
+                return []
+
+        if not pending_files and has_relay and not heartbeat_ok:
+            self.executor.reap_if_idle(idle_timeout_s=self.idle_timeout_s)
+            return []
 
         for task_file in pending_files:
             claimed_path = task_file.with_name(f"DONE_{task_file.name}")
@@ -355,7 +407,7 @@ class StandaloneDesktopDaemon:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="ChaosControl v3.1.0 Standalone Desktop Daemon")
+    ap = argparse.ArgumentParser(description=f"ChaosControl v{APP_VERSION} Standalone Desktop Daemon")
     ap.add_argument("--nickname", required=True, help="Enrolled desktop nickname")
     ap.add_argument(
         "--secrets-dir",

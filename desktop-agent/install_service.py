@@ -24,8 +24,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.device_registry import validate_nickname  # noqa: E402
+from core.version import APP_VERSION  # noqa: E402
 
 LEGACY_V1_SYSTEMD_UNITS: tuple[str, ...] = (
+    "chaos-control.service",
     "chaos-control-relay.service",
     "chaos-control-tunnel.service",
 )
@@ -69,7 +71,7 @@ def render_service_manifest(
     if plat == "linux":
         return (
             "[Unit]\n"
-            "Description=ChaosControl v3.1.0 Zero-Popup Standalone Desktop Agent\n"
+            f"Description=ChaosControl v{APP_VERSION} Zero-Popup Standalone Desktop Agent\n"
             "After=network-online.target\n\n"
             "[Service]\n"
             "Type=simple\n"

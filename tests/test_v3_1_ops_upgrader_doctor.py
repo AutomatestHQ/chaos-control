@@ -611,5 +611,115 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             self.assertEqual(path_chk["status"], "fail")
 
 
+class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
+    def test_06_bus_0700_permissions_stale_rename_cleanup_and_v3_1_alignment(self) -> None:
+        daemon_mod = _load_mod("cc_ops_desktop_daemon", "desktop-agent/chaos_desktop_daemon.py")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            secrets_dir = tmp / "secrets"
+            bus_root = tmp / "bus"
+            ws_root = tmp / "ws"
+            ws_root.mkdir(parents=True)
+
+            vault = cc.generate_owner_vault(secrets_dir, owner_identifier="ops-v311@example.com")
+            with redirect_stdout(io.StringIO()):
+                rc = sealer_cli.main([
+                    "enroll-desktop",
+                    "--nickname",
+                    "rog_old",
+                    "--platform",
+                    "linux",
+                    "--secrets-dir",
+                    str(secrets_dir),
+                    "--workspace-root",
+                    str(ws_root),
+                ])
+            self.assertEqual(rc, 0)
+
+            old_umask = os.umask(0o022)
+            try:
+                daemon = daemon_mod.StandaloneDesktopDaemon(
+                    nickname="rog_old",
+                    secrets_dir=secrets_dir,
+                    bus_root=bus_root,
+                    workspace_roots=[ws_root],
+                )
+                for expected_dir in (
+                    bus_root,
+                    bus_root / "queue",
+                    bus_root / "results",
+                    bus_root / "queue" / "rog_old",
+                    bus_root / "results" / "rog_old",
+                ):
+                    self.assertTrue(expected_dir.is_dir())
+                    self.assertEqual(expected_dir.stat().st_mode & 0o777, 0o700, msg=str(expected_dir))
+
+                # Seed pending task and non-DONE result artifact before rename
+                pending_task = bus_root / "queue" / "rog_old" / "task-rename-1.json"
+                pending_task.write_text('{"task_id":"rename-1"}\n', encoding="utf-8")
+                pending_res = bus_root / "results" / "rog_old" / "result-prev-1.json"
+                pending_res.write_text('{"ok":true}\n', encoding="utf-8")
+
+                new_nick = daemon.update_local_nickname("rog_new")
+                self.assertEqual(new_nick, "rog_new")
+                self.assertTrue((bus_root / "queue" / "rog_new" / "task-rename-1.json").is_file())
+                self.assertTrue((bus_root / "results" / "rog_new" / "result-prev-1.json").is_file())
+                self.assertFalse((bus_root / "queue" / "rog_old").exists())
+                self.assertFalse((bus_root / "results" / "rog_old").exists())
+            finally:
+                os.umask(old_umask)
+
+            # Version alignment across install_service, daemon CLI, upgrade-desktop.sh, and APP_VERSION
+            manifest_txt = install_service.render_service_manifest(
+                "linux",
+                nickname="rog_new",
+                secrets_dir=secrets_dir,
+                workspace_root=ws_root,
+            )
+            self.assertIn(f"Description=ChaosControl v{sealer_cli.APP_VERSION} ", manifest_txt)
+
+            daemon_help = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py"), "--help"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(daemon_help.returncode, 0)
+            self.assertIn(f"ChaosControl v{sealer_cli.APP_VERSION}", daemon_help.stdout)
+
+            bundle_dir = tmp / "bundle"
+            verify_bundle.build_desktop_bundle(REPO_ROOT, bundle_dir)
+            upg_ver = subprocess.run(
+                ["bash", str(bundle_dir / "upgrade-desktop.sh"), "--source-dir", str(bundle_dir), "--verify-only"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(upg_ver.returncode, 0, msg=upg_ver.stderr)
+            self.assertIn(f"ChaosControl v{sealer_cli.APP_VERSION}", upg_ver.stdout)
+
+            # Legacy chaos-control.service migration -> chaos-control-desktop.service preserving chaos-terminal.service
+            fake_home = tmp / "home_mig"
+            unit_dir = fake_home / ".config" / "systemd" / "user"
+            unit_dir.mkdir(parents=True)
+            old_svc = unit_dir / "chaos-control.service"
+            term_svc = unit_dir / "chaos-terminal.service"
+            old_svc.write_text("[Unit]\nDescription=LegacyControl\n", encoding="utf-8")
+            term_svc.write_text("[Unit]\nDescription=ChaosTerminal\n", encoding="utf-8")
+
+            det = install_service.detect_legacy_v1_artifacts(home_dir=fake_home)
+            self.assertTrue(det["detected"])
+            self.assertIn("chaos-control.service", det["unit_names"])
+
+            recorded: list[list[str]] = []
+            mig = install_service.migrate_legacy_v1_artifacts(
+                home_dir=fake_home,
+                systemctl_runner=lambda cmd: (recorded.append(cmd), SimpleNamespace(returncode=0))[1],
+            )
+            self.assertTrue(mig["ok"])
+            self.assertFalse(old_svc.exists())
+            self.assertTrue(term_svc.exists())
+            self.assertTrue(any("chaos-control.service" in " ".join(c) for c in recorded))
+            self.assertFalse(any("chaos-terminal" in " ".join(c) for c in recorded))
+
+
 if __name__ == "__main__":
     unittest.main()

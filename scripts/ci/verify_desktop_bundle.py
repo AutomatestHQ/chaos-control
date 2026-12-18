@@ -26,6 +26,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "chaos-control",
     "scripts/chaos_control.py",
     "core/device_registry.py",
+    "core/version.py",
     "security/chaos_crypto.py",
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",

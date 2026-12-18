@@ -66,12 +66,11 @@ from core.device_registry import (  # noqa: E402
 )
 from core.learning_engine import LearningEngine  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
+from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 KEYSTORE_ALIAS = "chaoscontrol_owner"
-APP_VERSION = "3.1.1"
-APP_VERSION_CODE = 33
 GOOGLE_AGENT_UA = (
     "Mozilla/5.0 (compatible; Google-Agent; "
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
@@ -1312,11 +1311,11 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             f"{resolved_dev['nickname']} [{resolved_dev['slot']}] @ {out_p}"
         )
     elif args.bus_root:
-        bus_p = (
-            Path(args.bus_root).expanduser().resolve()
-            / resolved_dev["queue_subpath"]
-            / f"task-{envelope_v3['task_id']}.json"
-        )
+        bus_root_p = Path(args.bus_root).expanduser().resolve()
+        bus_p = bus_root_p / resolved_dev["queue_subpath"] / f"task-{envelope_v3['task_id']}.json"
+        for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(d, 0o700)
         _write_0600(bus_p, rendered)
         print(
             f"Queued ChaosEnvelope v3 ({envelope_v3['task_id']}) -> "
@@ -1600,8 +1599,12 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
 def _doctor_check_queue_bus(bus_path: Path, active_desktop_nick: str | None) -> dict[str, Any]:
     targets: list[Path] = [bus_path]
     if active_desktop_nick:
-        targets.append(bus_path / "queue" / active_desktop_nick)
-        targets.append(bus_path / "results" / active_desktop_nick)
+        targets.extend([
+            bus_path / "queue",
+            bus_path / "results",
+            bus_path / "queue" / active_desktop_nick,
+            bus_path / "results" / active_desktop_nick,
+        ])
 
     missing: list[str] = []
     unwritable: list[str] = []
