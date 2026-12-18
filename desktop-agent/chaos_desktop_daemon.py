@@ -235,6 +235,7 @@ class StandaloneDesktopDaemon:
             "platform": str(self.device_entry.get("platform") or "linux"),
             "device_id": str(self.device_entry.get("device_id") or ""),
             "capabilities": list(self.device_entry.get("capabilities") or []),
+            "readiness": self.executor.get_readiness(),
             "reconnect": bool(reconnect),
         }
         req = urllib.request.Request(

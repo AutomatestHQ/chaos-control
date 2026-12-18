@@ -131,6 +131,7 @@ def execute_item_groups_with_deferral(
     wave_index: int = 0,
     now_ms: int | None = None,
     slot: str | None = None,
+    epoch_guard: cc.GenerationEpochGuard | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """
     Execute pre-approved item_groups[] sequentially.
@@ -176,7 +177,41 @@ def execute_item_groups_with_deferral(
 
         for s_idx, step in enumerate(steps):
             try:
+                if epoch_guard is not None:
+                    epoch_guard.validate_step(step)
+                step_pre = step.get("preconditions") if isinstance(step.get("preconditions"), dict) else None
+                if step_pre:
+                    step_obs = step.get("observed_state") if isinstance(step.get("observed_state"), dict) else obs_state
+                    s_ok, s_reason, s_exp, s_obs = evaluate_item_preconditions(step_pre, step_obs)
+                    if not s_ok:
+                        unexpected_findings.append({
+                            "item_id": item_id,
+                            "wave_index": wave_index,
+                            "step_index": s_idx,
+                            "reason": s_reason or "STEP_PRECONDITION_MISMATCH",
+                            "expected_state": s_exp,
+                            "observed_state": s_obs,
+                            "action": "SKIPPED_LEFT_UNTOUCHED",
+                            "timestamp_ms": _ts(),
+                        })
+                        if str(step.get("on_fail") or "").strip().lower() == "skip_and_record":
+                            continue
+                        break
                 res = step_executor(step, wave_index, s_idx)
+                if isinstance(res, dict) and res.get("transport_uncertain"):
+                    policy = cc.resolve_step_retry_policy(step, transport_uncertain=True)
+                    if policy == cc.UNKNOWN_NO_RETRY:
+                        unexpected_findings.append({
+                            "item_id": item_id,
+                            "wave_index": wave_index,
+                            "step_index": s_idx,
+                            "reason": cc.UNKNOWN_NO_RETRY,
+                            "expected_state": exp_state,
+                            "observed_state": obs_state,
+                            "action": "SKIPPED_LEFT_UNTOUCHED",
+                            "timestamp_ms": _ts(),
+                        })
+                        break
                 if isinstance(res, dict) and res.get("ok") is False:
                     unexpected_findings.append({
                         "item_id": item_id,
@@ -188,6 +223,8 @@ def execute_item_groups_with_deferral(
                         "action": "SKIPPED_LEFT_UNTOUCHED",
                         "timestamp_ms": _ts(),
                     })
+                    if str(step.get("on_fail") or "").strip().lower() == "skip_and_record":
+                        continue
                     if recovery_nav:
                         cc.validate_phase0_investigate_steps(recovery_nav, slot=slot)
                         for r_idx, r_step in enumerate(recovery_nav):

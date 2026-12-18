@@ -1404,6 +1404,11 @@ ENVELOPE_V3_VERSION = "3.0"
 ENVELOPE_V3 = 3
 CAMPAIGN_SCHEMA_VERSION = "3.2"
 MAX_APPROVALS = 1
+MAX_UPFRONT_APPROVALS = MAX_APPROVALS
+MID_RUN_APPROVALS_ALLOWED = 0
+POST_RUN_APPROVALS_ALLOWED = 0
+UNKNOWN_NO_RETRY = "UNKNOWN_NO_RETRY"
+VALID_EXECUTION_SURFACES: frozenset[str] = frozenset({"background", "foreground", "guide"})
 DEFAULT_CAMPAIGN_LEASE_TTL_MS = 300_000
 MAX_CAMPAIGN_LEASE_TTL_MS = 900_000
 DEFAULT_MAX_WAVES = 16
@@ -1434,10 +1439,15 @@ MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
     "ui.screenshot",
     "stop_bg",
     "session.close",
+    "ui.assert_header",
+    "ui.scroll_until_visible",
+    "ui.wait_tree_settle",
+    "ui.observe_state",
 })
 
 DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
     "desktop.window_list",
+    "desktop.readiness",
     "browser.open",
     "browser.dom",
     "browser.close",
@@ -1463,6 +1473,11 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "browser.act",
     "browser.navigate",
     "desktop.focus_window",
+    "desktop.act_background",
+    "desktop.guide_annotate",
+    "ui.if_present_tap",
+    "guide.annotate",
+    "guide.clear",
     "cli.exec_scoped",
 })
 
@@ -1500,6 +1515,13 @@ SHARED_V3_COMMANDS: frozenset[str] = frozenset({
     "ui.replace_text",
     "ui.key",
     "ui.screenshot",
+    "ui.assert_header",
+    "ui.scroll_until_visible",
+    "ui.if_present_tap",
+    "ui.wait_tree_settle",
+    "ui.observe_state",
+    "guide.annotate",
+    "guide.clear",
 })
 
 DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
@@ -1510,6 +1532,9 @@ DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
     "browser.close",
     "desktop.window_list",
     "desktop.focus_window",
+    "desktop.act_background",
+    "desktop.guide_annotate",
+    "desktop.readiness",
     "cli.exec_scoped",
 })
 
@@ -2936,4 +2961,143 @@ def sign_zero_pc_pairing_ack(
     return {
         **ack_core,
         "owner_sig_b64": base64.b64encode(sig_der).decode("ascii"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# ChaosControl v3.2 Protocol Primitives (Generation Epoch, Retry Permit, 3-Layer Observation)
+# ---------------------------------------------------------------------------
+
+
+class GenerationEpochGuard:
+    """Tracks monotonic takeover epochs; any step carrying a stale generation_epoch fails closed."""
+
+    def __init__(self, initial_epoch: int = 1) -> None:
+        self._epoch = max(1, int(initial_epoch))
+
+    @property
+    def current_epoch(self) -> int:
+        return self._epoch
+
+    def bump_takeover(self) -> int:
+        """Advance epoch when local user takes over Display 0 or desktop focus."""
+        self._epoch += 1
+        return self._epoch
+
+    def validate_step(self, step: dict[str, Any]) -> None:
+        if not isinstance(step, dict):
+            return
+        if "generation_epoch" in step and step["generation_epoch"] is not None:
+            step_epoch = int(step["generation_epoch"])
+            if step_epoch < self._epoch:
+                raise ChaosSecurityError(
+                    "GENERATION_EPOCH_STALE",
+                    f"Step generation_epoch={step_epoch} invalidated by current takeover epoch={self._epoch}",
+                )
+
+
+def resolve_step_retry_policy(step: dict[str, Any], *, transport_uncertain: bool) -> str:
+    """
+    Non-idempotent steps (`idempotent: false`) with uncertain transport outcomes MUST return
+    `UNKNOWN_NO_RETRY` so side-effect actions are never double-executed.
+    """
+    is_idempotent = bool(step.get("idempotent", True)) if isinstance(step, dict) else True
+    if not is_idempotent and transport_uncertain:
+        return UNKNOWN_NO_RETRY
+    return "SAFE_RETRY" if transport_uncertain else "COMPLETED"
+
+
+def _scrub_password_node(node: dict[str, Any]) -> dict[str, Any]:
+    is_pw = bool(
+        node.get("password")
+        or node.get("isPassword")
+        or node.get("is_password")
+        or str(node.get("input_type") or "").strip().lower() == "password"
+    )
+    out = dict(node)
+    if is_pw:
+        for field in ("text", "value", "hint", "desc", "contentDescription", "content_description"):
+            if out.get(field):
+                out[field] = "[REDACTED_PASSWORD]"
+    return out
+
+
+def build_three_layer_observation(
+    *,
+    device_state: dict[str, Any],
+    nodes: list[dict[str, Any]],
+    prev_nodes: list[dict[str, Any]] | None = None,
+    clocks_ms: dict[str, Any] | None = None,
+    exclude_packages: set[str] | list[str] | tuple[str, ...] | None = None,
+    som_boxes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Construct the ChaosControl v3.2 3-layer Gemini observation payload:
+      - Layer 1: `device_state` + 6-clock `clocks_ms` telemetry
+      - Layer 2: `@n1..@nK` password-scrubbed nodes + `changed_nodes` diff vs `prev_nodes`
+      - Layer 3: `som_masked` Set-of-Mark boxes with `exclude_packages` redacted
+    """
+    raw_clocks = dict(clocks_ms or {})
+    six_clocks = {
+        "dispatch_ms": float(raw_clocks.get("dispatch_ms", 0.0)),
+        "binder_ms": float(raw_clocks.get("binder_ms", 0.0)),
+        "a11y_ms": float(raw_clocks.get("a11y_ms", 0.0)),
+        "capture_ms": float(raw_clocks.get("capture_ms", 0.0)),
+        "mask_ms": float(raw_clocks.get("mask_ms", 0.0)),
+        "total_ms": float(raw_clocks.get("total_ms", 0.0)),
+    }
+    if six_clocks["total_ms"] == 0.0:
+        six_clocks["total_ms"] = round(
+            six_clocks["dispatch_ms"]
+            + six_clocks["binder_ms"]
+            + six_clocks["a11y_ms"]
+            + six_clocks["capture_ms"]
+            + six_clocks["mask_ms"],
+            2,
+        )
+
+    scrubbed_nodes: list[dict[str, Any]] = []
+    for idx, n in enumerate(nodes or [], start=1):
+        clean = _scrub_password_node(dict(n))
+        if not clean.get("ref"):
+            clean["ref"] = f"@n{idx}"
+        scrubbed_nodes.append(clean)
+
+    prev_fps = {
+        json.dumps(_scrub_password_node(dict(p)), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        for p in (prev_nodes or [])
+    }
+    changed_nodes = [
+        n
+        for n in scrubbed_nodes
+        if json.dumps(n, sort_keys=True, separators=(",", ":"), ensure_ascii=False) not in prev_fps
+    ]
+
+    excluded = {str(p).strip() for p in (exclude_packages or []) if str(p).strip()}
+    masked_boxes: list[dict[str, Any]] = []
+    masked_count = 0
+    for box in (som_boxes or []):
+        pkg = str(box.get("package") or "").strip()
+        if pkg and pkg in excluded:
+            masked_count += 1
+            masked_boxes.append({
+                "ref": box.get("ref", ""),
+                "package": pkg,
+                "masked": True,
+                "text": "[MASKED_PACKAGE]",
+            })
+        else:
+            masked_boxes.append(dict(box))
+
+    return {
+        "schema": "chaos-observation/v3.2",
+        "device_state": dict(device_state or {}),
+        "clocks_ms": six_clocks,
+        "nodes": scrubbed_nodes,
+        "changed_nodes": changed_nodes,
+        "som_masked": {
+            "exclude_packages": sorted(excluded),
+            "masked_count": masked_count,
+            "boxes": masked_boxes,
+        },
     }

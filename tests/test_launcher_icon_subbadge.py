@@ -30,9 +30,9 @@ class LauncherIconSubBadgeTests(unittest.TestCase):
         self.assertEqual(root.attrib.get("package"), "org.automatest.chaoscontrol")
         version_code = int(root.attrib.get(f"{ANDROID_NS}versionCode", "0"))
         version_name = root.attrib.get(f"{ANDROID_NS}versionName", "")
-        self.assertEqual(version_code, 33)
+        self.assertEqual(version_code, 34)
         self.assertGreater(version_code, 20)
-        self.assertEqual(version_name, "3.1.1")
+        self.assertEqual(version_name, "3.2.0")
 
         app_el = root.find("application")
         self.assertIsNotNone(app_el)

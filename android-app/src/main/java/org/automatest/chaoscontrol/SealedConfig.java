@@ -5,7 +5,7 @@ import java.security.MessageDigest;
 import java.util.Locale;
 
 /**
- * Compile-time Owner-Locked Admission Configuration for ChaosControl v3.1.1.
+ * Compile-time Owner-Locked Admission Configuration for ChaosControl v3.2.0.
  *
  * Committed git source MUST remain unsealed (SEALED_MODE = false, REPLACE_WITH_* placeholders).
  * Local sealed builds materialized by `scripts/chaos_control.py init-and-seal` inject the

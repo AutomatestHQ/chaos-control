@@ -750,8 +750,8 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
     def test_05_android_manifest_window_insets_chaosterminal_button_and_connected_devices_ui_contract(self) -> None:
         manifest_path = REPO_ROOT / "android-app" / "src" / "main" / "AndroidManifest.xml"
         root = ET.parse(manifest_path).getroot()
-        self.assertEqual(int(root.attrib.get(f"{ANDROID_NS}versionCode", "0")), 33)
-        self.assertEqual(root.attrib.get(f"{ANDROID_NS}versionName", ""), "3.1.1")
+        self.assertEqual(int(root.attrib.get(f"{ANDROID_NS}versionCode", "0")), 34)
+        self.assertEqual(root.attrib.get(f"{ANDROID_NS}versionName", ""), "3.2.0")
 
         queries_el = root.find("queries")
         self.assertIsNotNone(queries_el, "Missing top-level <queries> in AndroidManifest.xml")
@@ -829,7 +829,7 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             secrets_dir = td_p / "secrets"
-            out_apk = td_p / "dist" / "chaos-control-v3.1.1.apk"
+            out_apk = td_p / "dist" / "chaos-control-v3.2.0.apk"
 
             saved_env = dict(os.environ)
             try:
@@ -872,8 +872,8 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
                 text=True,
             )
             self.assertIn("package: name='org.automatest.chaoscontrol'", badging)
-            self.assertIn("versionCode='33'", badging)
-            self.assertIn("versionName='3.1.1'", badging)
+            self.assertIn("versionCode='34'", badging)
+            self.assertIn("versionName='3.2.0'", badging)
             self.assertIn("targetSdkVersion:'35'", badging)
 
             xmltree = subprocess.check_output(

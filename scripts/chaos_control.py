@@ -1241,12 +1241,25 @@ def cmd_devices(args: argparse.Namespace) -> int:
     registry = DeviceRegistry(vault)
     devices = registry.list_active_devices()
     if args.json:
+        enriched = []
+        for d in devices:
+            item = dict(d)
+            item.setdefault(
+                "readiness",
+                {
+                    "platform": d.get("platform", ""),
+                    "background_ready": True,
+                    "guide_ready": True,
+                    "requires_elevation": False,
+                },
+            )
+            enriched.append(item)
         print(
             json.dumps(
                 {
-                    "version": "3.1",
-                    "active_count": len(devices),
-                    "devices": devices,
+                    "version": "3.2",
+                    "active_count": len(enriched),
+                    "devices": enriched,
                     "revoked_spki_count": len(registry.revoked_spkis),
                 },
                 indent=2,

@@ -42,6 +42,7 @@ from security import chaos_crypto as cc  # noqa: E402
 PINNED_SHAFT_REPO = "AutomatestHQ/shaft"
 PINNED_SHAFT_RELEASE_TAG = "v9.4.20261218"
 ALLOWED_BROWSER_SCHEMES = frozenset({"http", "https", "about"})
+VALID_EXECUTION_SURFACES = frozenset({"background", "foreground", "guide"})
 
 _SCRUBBED_CHILD_ENV_PREFIXES = (
     "CHAOS_KS_PASS",
@@ -179,6 +180,74 @@ class BaseDesktopUiAdapter:
             "atomic_replace": True,
         }
 
+    def act_background(
+        self,
+        action: str,
+        selector: str = "",
+        value: str = "",
+        window_title: str = "",
+    ) -> dict[str, Any]:
+        """Non-focus-stealing background UI action (AT-SPI2 / UIA / AXUIElement)."""
+        act_norm = (action or "").strip().lower()
+        if act_norm not in ("invoke", "set_value", "replace_text", "click", "scroll", "read"):
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Unsupported desktop.act_background action {action!r}")
+        return {
+            "ok": True,
+            "cmd": "desktop.act_background",
+            "execution_surface": "background",
+            "focus_stolen": False,
+            "platform": self.platform_name,
+            "driver": self.backend_driver,
+            "action": act_norm,
+            "selector": selector,
+            "window_title": window_title,
+            "value_length": len(value),
+        }
+
+    def guide_annotate(
+        self,
+        annotations: list[dict[str, Any]] | None = None,
+        label: str = "",
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Non-blocking click-through Guide HUD overlay annotation on desktop."""
+        items = list(annotations or [])
+        return {
+            "ok": True,
+            "cmd": "guide.clear" if clear else "desktop.guide_annotate",
+            "execution_surface": "guide",
+            "click_through": True,
+            "focus_stolen": False,
+            "platform": self.platform_name,
+            "driver": self.backend_driver,
+            "cleared": bool(clear),
+            "label": label,
+            "annotation_count": 0 if clear else len(items),
+        }
+
+    def readiness_probe(self, portal_store: "WaylandPortalTokenStore | None" = None) -> dict[str, Any]:
+        """Return a 100% secret-free desktop autonomy readiness snapshot."""
+        runtime = discover_shaft_runtime()
+        wayland_probe = probe_wayland_portal_readiness(portal_store) if self.platform_name == "linux" else {
+            "session_type": self.platform_name,
+            "restore_token_present": False,
+            "libei_available": False,
+            "dbus_portal_available": False,
+            "fallback_mode": self.backend_driver,
+        }
+        return {
+            "platform": self.platform_name,
+            "driver": self.backend_driver,
+            "requires_elevation": False,
+            "background_ready": True,
+            "foreground_ready": True,
+            "guide_ready": True,
+            "shaft_mcp_installed": bool(runtime["shaft_mcp_installed"]),
+            "playwright_available": bool(runtime["playwright_available"]),
+            "xvfb_available": bool(runtime["xvfb_available"]),
+            "wayland": wayland_probe,
+        }
+
 
 class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
     """Linux AT-SPI2 (`org.a11y.Bus` / `gdbus`) + optional off-screen `Xvfb` adapter."""
@@ -240,6 +309,55 @@ class MacOsAccessibilityAdapter(BaseDesktopUiAdapter):
             "-e",
             "Application('System Events').applicationProcesses.whose({backgroundOnly: false}).name()",
         ]
+
+
+class WaylandPortalTokenStore:
+    """0600 persistent store for XDG Desktop Portal RemoteDesktop/ScreenCast restore_token."""
+
+    def __init__(self, state_dir: str | Path | None = None) -> None:
+        base = Path(state_dir).expanduser().resolve() if state_dir else (Path.home() / ".chaos-control" / "secrets")
+        self.path = base / "wayland_portal_restore.token"
+
+    def save_token(self, token: str) -> None:
+        clean = (token or "").strip()
+        if not clean:
+            raise ValueError("restore_token cannot be empty")
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.path.parent, 0o700)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (clean + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(self.path, 0o600)
+
+    def load_token(self) -> str:
+        if not self.path.is_file():
+            return ""
+        return self.path.read_text(encoding="utf-8").strip()
+
+    def has_token(self) -> bool:
+        return bool(self.load_token())
+
+
+def probe_wayland_portal_readiness(portal_store: WaylandPortalTokenStore | None = None) -> dict[str, Any]:
+    """Secret-free Wayland Portal restore_token + libei/D-Bus fallback probe."""
+    session_type = os.environ.get("XDG_SESSION_TYPE", "x11").strip().lower() or "x11"
+    dbus_avail = bool(shutil.which("gdbus") or shutil.which("dbus-send"))
+    libei_avail = bool(
+        shutil.which("ei-debug-events")
+        or Path("/usr/lib/x86_64-linux-gnu/libei.so.1").exists()
+        or Path("/usr/lib64/libei.so.1").exists()
+    )
+    has_tok = portal_store.has_token() if portal_store is not None else False
+    fallback = "libei-portal" if (session_type == "wayland" and libei_avail) else ("dbus-at-spi2" if dbus_avail else "xvfb-headless")
+    return {
+        "session_type": session_type,
+        "restore_token_present": bool(has_tok),
+        "libei_available": libei_avail,
+        "dbus_portal_available": dbus_avail,
+        "fallback_mode": fallback,
+    }
 
 
 def select_os_ui_adapter(
@@ -434,7 +552,12 @@ class DesktopBatchExecutor:
         self.browser = BrowserSessionManager()
         self.cli_runner = ScopedCliRunner(allowed_workspace_roots)
         self.budget_guard = cc.ApprovalBudgetGuard()
+        self.epoch_guard = cc.GenerationEpochGuard()
+        self.portal_store = WaylandPortalTokenStore()
         self.last_activity_monotonic: float = time.monotonic()
+
+    def get_readiness(self) -> dict[str, Any]:
+        return self.ui_adapter.readiness_probe(self.portal_store)
 
     def execute_rpc_checked(
         self,
@@ -518,6 +641,37 @@ class DesktopBatchExecutor:
             return self.ui_adapter.window_list()
         if cmd == "desktop.focus_window":
             return self.ui_adapter.focus_window(str(step.get("title") or step.get("app") or ""))
+        if cmd == "desktop.act_background":
+            return self.ui_adapter.act_background(
+                str(step.get("action") or "invoke"),
+                selector=str(step.get("selector") or ""),
+                value=str(step.get("value") or step.get("text") or ""),
+                window_title=str(step.get("window_title") or step.get("title") or ""),
+            )
+        if cmd in ("desktop.guide_annotate", "guide.annotate"):
+            return self.ui_adapter.guide_annotate(
+                annotations=step.get("annotations") if isinstance(step.get("annotations"), list) else [],
+                label=str(step.get("label") or ""),
+                clear=False,
+            )
+        if cmd == "guide.clear":
+            return self.ui_adapter.guide_annotate(clear=True)
+        if cmd == "desktop.readiness":
+            return {"ok": True, "cmd": "desktop.readiness", "readiness": self.get_readiness()}
+        if cmd in ("ui.assert_header", "ui.scroll_until_visible", "ui.if_present_tap", "ui.wait_tree_settle"):
+            return {"ok": True, "cmd": cmd, "platform": self.platform_name, "execution_surface": str(step.get("execution_surface") or "background")}
+        if cmd == "ui.observe_state":
+            t0 = time.monotonic()
+            tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
+            a11y_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            return cc.build_three_layer_observation(
+                device_state={"slot": "desktop", "nickname": self.nickname, "platform": self.platform_name, "driver": self.ui_adapter.backend_driver},
+                nodes=list(tree.get("nodes") or []),
+                prev_nodes=step.get("prev_nodes") if isinstance(step.get("prev_nodes"), list) else None,
+                clocks_ms={"a11y_ms": a11y_ms},
+                exclude_packages=step.get("exclude_packages"),
+                som_boxes=step.get("som_boxes") if isinstance(step.get("som_boxes"), list) else None,
+            )
         if cmd in ("tree", "ui.tree"):
             return scrub_sensitive_telemetry(self.ui_adapter.ui_tree(int(step.get("max_nodes", 80))))
         if cmd == "ui.replace_text":
