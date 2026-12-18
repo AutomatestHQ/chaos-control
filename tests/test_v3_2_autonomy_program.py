@@ -1969,6 +1969,841 @@ public final class R2RegressionHarness {{
             sal_mod._extract_python_frozenset('X = frozenset(["a", 123])\n', "X")
         self.assertEqual(sal_mod._extract_python_frozenset('X = frozenset({"a", "b"})\n', "X"), {"a", "b"})
 
+    def test_13_android_v32_opcodes_stop_guide_and_worker_deprecation(self) -> None:
+        import re
+
+        # 1. Issue #15: cloudflare-worker/ deprecation (deploy.sh, ESM 410, README.md)
+        deploy_res = subprocess.run(
+            ["bash", str(REPO_ROOT / "cloudflare-worker/deploy.sh")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(deploy_res.returncode, 0)
+        self.assertIn("deprecated", deploy_res.stderr.lower())
+        self.assertIn("relay-server/", deploy_res.stderr)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            worker_uri = (REPO_ROOT / "cloudflare-worker/src/index.mjs").resolve().as_uri()
+            node_script = (
+                f"import mod, {{ ChaosControlRoom }} from {json.dumps(worker_uri)};\n"
+                "const checks = [\n"
+                "  ['default:/ws', () => mod.fetch(new Request('https://example.invalid/ws'))],\n"
+                "  ['default:/rpc', () => mod.fetch(new Request('https://example.invalid/rpc'))],\n"
+                "  ['default:/health', () => mod.fetch(new Request('https://example.invalid/health'))],\n"
+                "  ['default:/', () => mod.fetch(new Request('https://example.invalid/'))],\n"
+                "  ['room:/ws', () => new ChaosControlRoom().fetch(new Request('https://example.invalid/ws'))],\n"
+                "];\n"
+                "for (const [label, call] of checks) {\n"
+                "  const res = await call();\n"
+                "  if (res.status !== 410) throw new Error(`${label}: status=${res.status}`);\n"
+                "  if (res.headers.get('Cache-Control') !== 'no-store') throw new Error(`${label}: cache=${res.headers.get('Cache-Control')}`);\n"
+                "  if (res.headers.get('X-Content-Type-Options') !== 'nosniff') throw new Error(`${label}: xcto=${res.headers.get('X-Content-Type-Options')}`);\n"
+                "  const body = await res.json();\n"
+                "  if (body.error_code !== 'DEPRECATED_RELAY') throw new Error(`${label}: code=${body.error_code}`);\n"
+                "}\n"
+                "console.log('WORKER_410_OK');\n"
+            )
+            node_res = subprocess.run(
+                [node_bin, "--input-type=module", "-e", node_script],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(node_res.returncode, 0, f"node worker check failed:\n{node_res.stderr}\n{node_res.stdout}")
+            self.assertIn("WORKER_410_OK", node_res.stdout)
+
+        readme_lines = [
+            line for line in (REPO_ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+            if "cloudflare-worker/" in line
+        ]
+        self.assertTrue(
+            any("deprecated" in line.lower() and "relay-server/" in line for line in readme_lines),
+            f"Expected README.md cloudflare-worker/ deprecation pointing to relay-server/, got: {readme_lines}",
+        )
+        wrangler_comment_text = "\n".join(
+            line for line in (REPO_ROOT / "cloudflare-worker/wrangler.toml").read_text(encoding="utf-8").splitlines()
+            if line.lstrip().startswith("#")
+        )
+        self.assertTrue(
+            "deprecated" in wrangler_comment_text.lower() and "relay-server/" in wrangler_comment_text,
+            f"Expected wrangler.toml deprecation comment referencing relay-server/, got: {wrangler_comment_text!r}",
+        )
+
+        # 2 & 3. Source wiring assertions for ChaosBgUserService, ShizukuBridgeManager, ChaosRelayService
+        java_dir = REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol"
+        bg_src = (java_dir / "ChaosBgUserService.java").read_text(encoding="utf-8")
+        shizuku_src = (java_dir / "ShizukuBridgeManager.java").read_text(encoding="utf-8")
+        relay_src = (java_dir / "ChaosRelayService.java").read_text(encoding="utf-8")
+        guide_src = (java_dir / "ChaosGuideOverlayManager.java").read_text(encoding="utf-8")
+
+        self.assertIn('case "ui.scroll_until_visible"', bg_src)
+        self.assertIn('case "ui.if_present_tap"', bg_src)
+
+        m_collect = re.search(r"private static void collectCompactNodes\(.*?\n    \}", bg_src, re.S)
+        self.assertIsNotNone(m_collect)
+        for token in (
+            "String inheritedPkg",
+            "rawPkg.isEmpty() ? safeTrim(inheritedPkg) : rawPkg",
+            'item.put("package", pkg)',
+            'item.put("resource_id", resId)',
+            'item.put("enabled", false)',
+            'flags.put("enabled")',
+            "collectCompactNodes(child, pkg,",
+        ):
+            self.assertIn(token, m_collect.group(0))
+
+        m_observe = re.search(r'case "ui\.observe_state":.*?(?=\n            case "|\n            default:)', bg_src, re.S)
+        self.assertIsNotNone(m_observe)
+        for token in (
+            "buildCompactTree(displayId,",
+            "fgOut",
+            "redactSensitiveNodes",
+            "computeChangedNodes",
+            "maskExcludedOrUnknownPackages",
+            "excludedPkgs.contains(safeTrim(fgPkg))",
+            '"[MASKED_PACKAGE]"',
+            '"[UNKNOWN_PACKAGE]"',
+            '.put("foreground_package", reportedFg)',
+        ):
+            self.assertIn(token, m_observe.group(0))
+        self.assertNotIn("queryForegroundPackageOnDisplay", m_observe.group(0))
+
+        m_mask_fn = re.search(r"private static List<Map<String, Object>> maskExcludedOrUnknownPackages\(.*?\n    \}", bg_src, re.S)
+        self.assertIsNotNone(m_mask_fn)
+        self.assertIn("ShaftMcpMobileAdapter.maskExcludedPackages(", m_mask_fn.group(0))
+
+        m_scroll = re.search(r'case "ui\.scroll_until_visible":.*?(?=\n            case "|\n            default:)', bg_src, re.S)
+        self.assertIsNotNone(m_scroll)
+        scroll_src = m_scroll.group(0)
+        for token in (
+            "startCancelGen = cancelGen.get()",
+            "cancelGen.get() != startCancelGen",
+            "sleepUntilCancelled(startCancelGen, settleMs)",
+            "scrollCancelledResult(",
+            '"INVALID_SELECTOR"',
+        ):
+            self.assertIn(token, scroll_src)
+        resolve_pos = scroll_src.find("resolveTargetDisplayId(req)")
+        self.assertGreater(resolve_pos, -1)
+        self.assertLess(scroll_src.find("Invalid scroll direction"), resolve_pos)
+        self.assertLess(scroll_src.find("cancelGen.get() != startCancelGen"), resolve_pos)
+        self.assertGreaterEqual(scroll_src.count('if (matched != null)'), 2)
+        self.assertGreaterEqual(scroll_src.count("cancelGen.get() != startCancelGen"), 5)
+
+        m_if_tap = re.search(r'case "ui\.if_present_tap":.*?(?=\n            case "|\n            default:)', bg_src, re.S)
+        self.assertIsNotNone(m_if_tap)
+        self.assertIn('"INVALID_SELECTOR"', m_if_tap.group(0))
+        m_stop_bg_case = re.search(r'case "stop_bg":\s*case "release":.*?(?=\n            case "|\n            default:)', bg_src, re.S)
+        self.assertIsNotNone(m_stop_bg_case)
+        self.assertIn("cancelGen.incrementAndGet()", m_stop_bg_case.group(0))
+        m_sleep_cancel_bg = re.search(r"private boolean sleepUntilCancelled\(long startCancelGen, long ms\)\s*\{.*?\n    \}", bg_src, re.S)
+        self.assertIsNotNone(m_sleep_cancel_bg)
+        for token in ("System.nanoTime()", "Thread.currentThread().interrupt();"):
+            self.assertIn(token, m_sleep_cancel_bg.group(0))
+
+        self.assertRegex(shizuku_src, r"ChaosGuideOverlayManager\.get\([^)]*\)\.setOnUserStopCallback\(")
+        self.assertRegex(relay_src, r"ChaosGuideOverlayManager\.get\([^)]*\)\.setOnUserStopCallback\(")
+
+        m_stop = re.search(r"void onUserStopGuide\(\)\s*\{.*?\n    \}", shizuku_src, re.S)
+        self.assertIsNotNone(m_stop)
+        for token in ("bumpTakeover()", "clearBatchLeaseState()", "stopCleanupExec.execute(", "isStopCleanupCurrent(stopEpoch)"):
+            self.assertIn(token, m_stop.group(0))
+        m_bump = re.search(r"long bumpTakeover\(\)\s*\{.*?\n    \}", shizuku_src, re.S)
+        self.assertIsNotNone(m_bump)
+        self.assertIn("generationEpoch.incrementAndGet()", m_bump.group(0))
+
+        m_gate = re.search(r"private long enforceEpochOrStopGate\(JSONObject req, boolean isTeardown\)\s*\{.*?\n    \}", shizuku_src, re.S)
+        self.assertIsNotNone(m_gate)
+        self.assertNotIn("!req.isNull(", m_gate.group(0))
+        self.assertIn('req.isNull("generation_epoch") ? null : req.opt("generation_epoch")', m_gate.group(0))
+
+        m_exec_rpc = re.search(r"JSONObject executeRpc\(JSONObject req\)\s*\{.*?\n    \}", shizuku_src, re.S)
+        self.assertIsNotNone(m_exec_rpc)
+        exec_rpc_src = m_exec_rpc.group(0)
+        await_pos = exec_rpc_src.find("awaitService(")
+        recheck_pos = exec_rpc_src.find("generationEpoch.get() != entryEpoch")
+        re_gate_pos = exec_rpc_src.find("enforceEpochOrStopGate(req, false)")
+        self.assertGreater(await_pos, -1)
+        self.assertGreater(recheck_pos, await_pos)
+        self.assertGreater(re_gate_pos, recheck_pos)
+        self.assertIn("isTeardownCmd(cmd, surface)", exec_rpc_src)
+        self.assertIn("if (!isTeardown && !userStopRequested.get())", exec_rpc_src)
+        self.assertIn("() -> !isBatchCancelled(entryEpoch)", exec_rpc_src)
+        exec_json_pos = exec_rpc_src.find("svc.executeJson(")
+        post_cancel_pos = exec_rpc_src.find("if (!isTeardown && isBatchCancelled(entryEpoch))")
+        self.assertGreater(exec_json_pos, -1)
+        self.assertGreater(post_cancel_pos, exec_json_pos)
+        self.assertIn("isStopCleanupCurrent(stopEpoch) || (generationEpoch.get() > entryEpoch && !batchLeaseWarm)", exec_rpc_src[post_cancel_pos:])
+        self.assertIn("stopBgBlocking();", exec_rpc_src[post_cancel_pos:])
+
+        m_annotate = re.search(r"JSONObject annotate\(JSONObject req, BooleanSupplier isStillActive\)\s*\{.*?\n    \}", guide_src, re.S)
+        self.assertIsNotNone(m_annotate)
+        ann_src = m_annotate.group(0)
+        guard_pos = ann_src.find("isStillActive != null && !isStillActive.getAsBoolean()")
+        attach_pos = ann_src.find("ensureWindowsAttached(")
+        self.assertGreater(guard_pos, -1)
+        self.assertGreater(attach_pos, guard_pos)
+        self.assertIn('"USER_STOPPED_GUIDE"', ann_src)
+
+        m_single_rpc = re.search(r"private JSONObject executeSingleNormalizedRpc\(.*?\n    \}", relay_src, re.S)
+        self.assertIsNotNone(m_single_rpc)
+        self.assertIn("if (!isTeardown && mgr.isBatchCancelled(entryEpoch))", m_single_rpc.group(0))
+        self.assertIn("ensureStopBgSafe(mgr);", m_single_rpc.group(0))
+
+        self.assertIn("isBatchCancelled(startEpoch)", relay_src)
+        self.assertIn("USER_STOPPED_GUIDE", relay_src)
+        self.assertNotIn("buildUserStoppedGuideResult(mgr, new JSONArray()", relay_src)
+        m_exec_batch = re.search(r"private JSONObject executeVerifiedBatchSteps\(.*?\n    \}", relay_src, re.S)
+        self.assertIsNotNone(m_exec_batch)
+        batch_src = m_exec_batch.group(0)
+        begin_gen_pos = batch_src.find("mgr.beginBatchGeneration(requiredEpoch)")
+        self.assertGreater(begin_gen_pos, -1)
+        preflight_src = batch_src[:begin_gen_pos]
+        for token in (
+            'taskObj.has("item_groups")',
+            "validateGroupMapEpochs(mgr, grp)",
+            'taskObj.getJSONArray("steps")',
+            "validateTaskEpochIfPresent(mgr, rawStep)",
+            "UNLEASED_MUTATION_FORBIDDEN",
+        ):
+            self.assertIn(token, preflight_src)
+        self.assertIn("mgr.appendLog(\"Failed to record group step result:", batch_src)
+        self.assertRegex(
+            batch_src,
+            r'if \(se\.getMessage\(\) != null && se\.getMessage\(\)\.startsWith\("USER_STOPPED_GUIDE"\)\) \{\s*cancelled = true;\s*\} else \{\s*throw se;\s*\}',
+        )
+        try_pos = batch_src.find("try {")
+        lease_pos = batch_src.find("mgr.beginBatchLease();")
+        finally_pos = batch_src.rfind("} finally {")
+        self.assertGreater(try_pos, -1)
+        self.assertGreater(lease_pos, try_pos)
+        self.assertGreater(finally_pos, lease_pos)
+        self.assertIn("mgr.clearBatchLeaseState();", batch_src[finally_pos:])
+        self.assertGreaterEqual(
+            batch_src.count("buildUserStoppedGuideResult(mgr, snapshotJsonArray(groupStepResults)"),
+            2,
+        )
+        self.assertIn("buildUserStoppedGuideResult(mgr, results, v3Preauthorized, stopBgVerified)", batch_src)
+        m_stop_safe = re.search(r"private boolean ensureStopBgSafe\(ShizukuBridgeManager mgr\)\s*\{.*?\n    \}", relay_src, re.S)
+        self.assertIsNotNone(m_stop_safe)
+        self.assertIn('resp != null && resp.optBoolean("ok", false)', m_stop_safe.group(0))
+        self.assertIn("mgr.clearBatchLeaseState();", m_stop_safe.group(0))
+
+        # 2, 3 & 4. Pure-JDK-17 behavioral tests for ChaosBgUserService, ShizukuBridgeManager,
+        # ChaosRelayService.sleepCancellable, ShaftMcpMobileAdapter, and ChaosEnvelopeVerifier
+        if shutil.which("javac") and shutil.which("java"):
+            bg_patterns = (
+                ("maskExcludedOrUnknownPackages", r"private static List<Map<String, Object>> maskExcludedOrUnknownPackages\(.*?\n    \}"),
+                ("optStrictString", r"static String optStrictString\(JSONObject req, String key\)\s*\{.*?\n    \}"),
+                ("extractExcludedPackages", r"static Set<String> extractExcludedPackages\(JSONObject req\)\s*\{.*?\n    \}"),
+                ("jsonArrayToNodeMaps", r"static List<Map<String, Object>> jsonArrayToNodeMaps\(JSONArray arr\)\s*\{.*?\n    \}"),
+                ("hasSelector", r"static boolean hasSelector\(.*?\)\s*\{.*?\n    \}"),
+                ("findMatchingNode_6", r"static Map<String, Object> findMatchingNode\(\s*List<Map<String, Object>> nodes,\s*String text,\s*String target,\s*String contentDesc,\s*String resourceId,\s*String nodeRef\)\s*\{.*?\n    \}"),
+                ("findMatchingNode_7", r"static Map<String, Object> findMatchingNode\(\s*List<Map<String, Object>> nodes,\s*String text,\s*String target,\s*String contentDesc,\s*String resourceId,\s*String nodeRef,\s*boolean forTap\)\s*\{.*?\n    \}"),
+                ("computeScrollSwipe", r"static int\[\] computeScrollSwipe\(.*?\n    \}"),
+                ("computeAxisSpan", r"private static int\[\] computeAxisSpan\(int dim\)\s*\{.*?\n    \}"),
+                ("extractCenterFromBounds", r"static int\[\] extractCenterFromBounds\(Map<String, Object> node\)\s*\{.*?\n    \}"),
+                ("safeTrim", r"private static String safeTrim\(String s\)\s*\{.*?\n    \}"),
+                ("nodeStr", r"private static String nodeStr\(Map<String, Object> node, String key\)\s*\{.*?\n    \}"),
+                ("firstNonEmpty", r"private static String firstNonEmpty\(String\.\.\. vals\)\s*\{.*?\n    \}"),
+            )
+            extracted_bg: list[str] = []
+            for label, pat in bg_patterns:
+                m = re.search(pat, bg_src, re.S)
+                self.assertIsNotNone(m, f"Could not locate {label} in ChaosBgUserService.java")
+                extracted_bg.append(m.group(0))
+
+            shizuku_patterns = (
+                ("bumpTakeover", r"long bumpTakeover\(\)\s*\{.*?\n    \}"),
+                ("beginBatchGeneration", r"long beginBatchGeneration\(Long requiredEpoch\)\s*\{.*?\n    \}"),
+                ("isBatchCancelled", r"boolean isBatchCancelled\(long startEpoch\)\s*\{.*?\n    \}"),
+                ("isTeardownCmd", r"static boolean isTeardownCmd\(String cmd, String surface\)\s*\{.*?\n    \}"),
+                ("isStopCleanupCurrent", r"private boolean isStopCleanupCurrent\(long stopEpoch\)\s*\{.*?\n    \}"),
+                ("enforceEpochOrStopGate", r"private long enforceEpochOrStopGate\(JSONObject req, boolean isTeardown\)\s*\{.*?\n    \}"),
+                ("parseStrictGenerationEpoch", r"static long parseStrictGenerationEpoch\(Object raw\)\s*\{.*?\n    \}"),
+            )
+            extracted_shizuku: list[str] = []
+            for label, pat in shizuku_patterns:
+                m = re.search(pat, shizuku_src, re.S)
+                self.assertIsNotNone(m, f"Could not locate {label} in ShizukuBridgeManager.java")
+                extracted_shizuku.append(m.group(0))
+
+            m_sleep_cancellable = re.search(
+                r"private static boolean sleepCancellable\(ShizukuBridgeManager mgr, long startEpoch, long ms\)\s*\{.*?\n    \}",
+                relay_src,
+                re.S,
+            )
+            self.assertIsNotNone(m_sleep_cancellable, "Could not locate sleepCancellable in ChaosRelayService.java")
+
+            harness_template = r"""
+package org.automatest.chaoscontrol;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class V32Issue16Harness {
+    __BG_HELPERS__
+
+    static final class ShizukuBridgeManager {
+        private final Object takeoverLock = new Object();
+        private final AtomicLong generationEpoch = new AtomicLong(1L);
+        private final AtomicLong userStopCancelSeq = new AtomicLong(0L);
+        private final AtomicBoolean userStopRequested = new AtomicBoolean(false);
+
+        __SHIZUKU_HELPERS__
+    }
+
+    __RELAY_SLEEP_HELPER__
+
+    private static void expectSecurityErr(String label, String needle, Runnable fn) {
+        try {
+            fn.run();
+            throw new AssertionError(label + ": expected SecurityException containing " + needle);
+        } catch (SecurityException se) {
+            String msg = String.valueOf(se.getMessage());
+            if (!msg.contains(needle)) {
+                throw new AssertionError(label + ": expected '" + needle + "', got: " + msg);
+            }
+        }
+    }
+
+    private static void expectIllegalArg(String label, String needle, Runnable fn) {
+        try {
+            fn.run();
+            throw new AssertionError(label + ": expected IllegalArgumentException containing " + needle);
+        } catch (IllegalArgumentException iae) {
+            String msg = String.valueOf(iae.getMessage());
+            if (!msg.contains(needle)) {
+                throw new AssertionError(label + ": expected '" + needle + "', got: " + msg);
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        // optStrictString + extractExcludedPackages (fail-closed)
+        if (!"".equals(optStrictString(null, "text"))
+                || !"".equals(optStrictString(new JSONObject(), "text"))
+                || !"".equals(optStrictString(new JSONObject().put("text", JSONObject.NULL), "text"))
+                || !"Hello".equals(optStrictString(new JSONObject().put("text", "Hello"), "text"))) {
+            throw new AssertionError("optStrictString valid/null cases failed");
+        }
+        for (Object badSel : new Object[]{123, Boolean.TRUE, new JSONArray()}) {
+            expectIllegalArg("optStrictString(" + badSel + ")", "INVALID_SELECTOR",
+                    () -> optStrictString(new JSONObject().put("text", badSel), "text"));
+        }
+        if (!extractExcludedPackages(null).isEmpty()
+                || !extractExcludedPackages(new JSONObject()).isEmpty()
+                || !extractExcludedPackages(new JSONObject().put("exclude_packages", JSONObject.NULL)).isEmpty()) {
+            throw new AssertionError("extractExcludedPackages empty/null cases failed");
+        }
+        Set<String> parsedExcl = extractExcludedPackages(
+                new JSONObject().put("exclude_packages", new JSONArray().put("com.bank.vault").put(" com.other ")));
+        if (!parsedExcl.equals(new LinkedHashSet<>(Arrays.asList("com.bank.vault", "com.other")))) {
+            throw new AssertionError("extractExcludedPackages unexpected: " + parsedExcl);
+        }
+        for (JSONObject badReq : Arrays.asList(
+                new JSONObject().put("exclude_packages", "com.bank.vault"),
+                new JSONObject().put("exclude_packages", new JSONArray().put(JSONObject.NULL)),
+                new JSONObject().put("exclude_packages", new JSONArray().put(42)),
+                new JSONObject().put("exclude_packages", new JSONArray().put("   ")))) {
+            expectIllegalArg("extractExcludedPackages bad input", "EXCLUDE_PACKAGES_INVALID",
+                    () -> extractExcludedPackages(badReq));
+        }
+
+        // jsonArrayToNodeMaps
+        if (!jsonArrayToNodeMaps(null).isEmpty()) {
+            throw new AssertionError("jsonArrayToNodeMaps(null) should be empty");
+        }
+        List<Map<String, Object>> parsed = jsonArrayToNodeMaps(
+                new JSONArray("[{\"ref\":\"@n1\",\"text\":\"Hello\"}]"));
+        if (parsed.size() != 1 || !"Hello".equals(parsed.get(0).get("text"))) {
+            throw new AssertionError("jsonArrayToNodeMaps unexpected: " + parsed);
+        }
+
+        // hasSelector
+        if (hasSelector(null, "", "   ", "\t", null)) {
+            throw new AssertionError("hasSelector should reject blank selectors");
+        }
+        for (int i = 0; i < 5; i++) {
+            String[] sel = new String[]{"", "", "", "", ""};
+            sel[i] = "x";
+            if (!hasSelector(sel[0], sel[1], sel[2], sel[3], sel[4])) {
+                throw new AssertionError("hasSelector should accept arg index " + i);
+            }
+        }
+
+        // findMatchingNode: masked skip, password text/desc skip, AND semantics, qualified resource_id, forTap
+        Map<String, Object> maskedNode = new LinkedHashMap<>();
+        maskedNode.put("ref", "@m1");
+        maskedNode.put("masked", Boolean.TRUE);
+        maskedNode.put("text", "Submit");
+        maskedNode.put("resource_id", "com.example.app:id/btn_submit");
+
+        Map<String, Object> pwNode = new LinkedHashMap<>();
+        pwNode.put("ref", "@p1");
+        pwNode.put("password", Boolean.TRUE);
+        pwNode.put("text", "TopSecret99");
+        pwNode.put("content_desc", "SecretDesc");
+        pwNode.put("resource_id", "com.example.app:id/pw_field");
+
+        Map<String, Object> okNode = new LinkedHashMap<>();
+        okNode.put("ref", "@n2");
+        okNode.put("text", "Submit Form");
+        okNode.put("desc", "Primary action");
+        okNode.put("resource_id", "com.example.app:id/btn_submit");
+
+        Map<String, Object> shortIdNode = new LinkedHashMap<>();
+        shortIdNode.put("ref", "@n3");
+        shortIdNode.put("text", "Cancel");
+        shortIdNode.put("id", "btn_cancel");
+
+        Map<String, Object> qualifiedCancelNode = new LinkedHashMap<>();
+        qualifiedCancelNode.put("ref", "@n4");
+        qualifiedCancelNode.put("text", "Cancel Qualified");
+        qualifiedCancelNode.put("resource_id", "com.example.app:id/btn_cancel");
+
+        Map<String, Object> disabledNode = new LinkedHashMap<>();
+        disabledNode.put("ref", "@d1");
+        disabledNode.put("text", "DisabledBtn");
+        disabledNode.put("resource_id", "com.example.app:id/btn_disabled");
+        disabledNode.put("enabled", Boolean.FALSE);
+
+        List<Map<String, Object>> nodes = Arrays.asList(maskedNode, pwNode, okNode, shortIdNode, disabledNode);
+        Map<String, Object> hitFull = findMatchingNode(nodes, "submit", null, "primary", "com.example.app:id/btn_submit", null);
+        if (hitFull != okNode) {
+            throw new AssertionError("Expected okNode for full resource_id (skipping maskedNode), got: " + hitFull);
+        }
+        Map<String, Object> hitShort = findMatchingNode(nodes, "submit", null, null, "btn_submit", null);
+        if (hitShort != okNode) {
+            throw new AssertionError("Expected okNode for short resource_id, got: " + hitShort);
+        }
+        if (findMatchingNode(nodes, null, null, null, "com.example.app:id/btn_cancel", null) != null) {
+            throw new AssertionError("Qualified selector must not match short-only id node (cross-package hijack)");
+        }
+        if (findMatchingNode(nodes, null, null, null, "btn_cancel", null) != shortIdNode) {
+            throw new AssertionError("Short selector should still match short-only id node");
+        }
+        List<Map<String, Object>> nodesWithQualified = Arrays.asList(shortIdNode, qualifiedCancelNode);
+        if (findMatchingNode(nodesWithQualified, null, null, null, "com.example.app:id/btn_cancel", null) != qualifiedCancelNode) {
+            throw new AssertionError("Qualified selector should match exact resource_id");
+        }
+        if (findMatchingNode(nodesWithQualified, null, null, null, "com.other.app:id/btn_cancel", null) != null) {
+            throw new AssertionError("Qualified selector must reject mismatched package");
+        }
+        if (findMatchingNode(nodes, "TopSecret99", null, null, null, null) != null) {
+            throw new AssertionError("Password text must not match");
+        }
+        if (findMatchingNode(nodes, null, null, "SecretDesc", null, null) != null) {
+            throw new AssertionError("Password content_desc must not match");
+        }
+        if (findMatchingNode(nodes, null, "TopSecret99", null, null, null) != null) {
+            throw new AssertionError("Password text must not match via target");
+        }
+        if (findMatchingNode(nodes, "Submit", null, null, "com.example.app:id/wrong_id", null) != null) {
+            throw new AssertionError("AND semantics violated for mismatched resource_id");
+        }
+        if (findMatchingNode(nodes, null, null, null, "com.example.app:id/pw_field", null, false) != pwNode) {
+            throw new AssertionError("forTap=false should still locate password node by resource_id");
+        }
+        if (findMatchingNode(nodes, null, null, null, "com.example.app:id/pw_field", null, true) != null) {
+            throw new AssertionError("forTap=true must skip password node");
+        }
+        if (findMatchingNode(nodes, "DisabledBtn", null, null, null, null, false) != disabledNode) {
+            throw new AssertionError("forTap=false should still locate disabled node");
+        }
+        if (findMatchingNode(nodes, "DisabledBtn", null, null, null, null, true) != null) {
+            throw new AssertionError("forTap=true must skip disabled node");
+        }
+
+        // computeScrollSwipe: 1080x2340 >= 120px & >= 180ms; 100x100 clamped in [1, 98]; dim <= 2 throws
+        for (int[] dims : new int[][]{{1080, 2340}, {100, 100}}) {
+            for (String dir : new String[]{"down", "up", "left", "right"}) {
+                int[] sw = computeScrollSwipe(dims[0], dims[1], dir, 50);
+                int dist = Math.abs(sw[2] - sw[0]) + Math.abs(sw[3] - sw[1]);
+                if (dims[0] == 1080 && dist < 120) {
+                    throw new AssertionError("Short swipe for " + dir + " " + dims[0] + "x" + dims[1] + ": dist=" + dist);
+                }
+                if (dims[0] == 100) {
+                    for (int idx = 0; idx < 4; idx++) {
+                        if (sw[idx] < 1 || sw[idx] > 98) {
+                            throw new AssertionError("100x100 coord out of [1, 98]: " + Arrays.toString(sw));
+                        }
+                    }
+                }
+                if (sw[4] < 180) {
+                    throw new AssertionError("Short duration for " + dir + ": " + sw[4]);
+                }
+                if ("down".equals(dir) && !(sw[1] > sw[3])) throw new AssertionError("down direction inverted");
+                if ("up".equals(dir) && !(sw[1] < sw[3])) throw new AssertionError("up direction inverted");
+                if ("right".equals(dir) && !(sw[0] > sw[2])) throw new AssertionError("right direction inverted");
+                if ("left".equals(dir) && !(sw[0] < sw[2])) throw new AssertionError("left direction inverted");
+            }
+        }
+        expectIllegalArg("computeScrollSwipe(bad dir)", "Invalid scroll direction",
+                () -> computeScrollSwipe(1080, 2340, "diagonal", 300));
+        expectIllegalArg("computeScrollSwipe(w=3)", "too small",
+                () -> computeScrollSwipe(3, 100, "down", 200));
+        expectIllegalArg("computeScrollSwipe(h=3)", "too small",
+                () -> computeScrollSwipe(100, 3, "left", 200));
+        expectIllegalArg("computeScrollSwipe(w=2)", "too small",
+                () -> computeScrollSwipe(2, 100, "down", 200));
+        expectIllegalArg("computeScrollSwipe(h=1)", "too small",
+                () -> computeScrollSwipe(100, 1, "left", 200));
+        int[] sw4 = computeScrollSwipe(4, 4, "down", 200);
+        if (sw4[1] == sw4[3]) {
+            throw new AssertionError("4x4 swipe produced zero delta: " + Arrays.toString(sw4));
+        }
+
+        // extractCenterFromBounds: valid 4-number list bounds; reject invalid/degenerate/negative/overflow bounds
+        Map<String, Object> validBounds = Collections.singletonMap("bounds", Arrays.asList(10, 20, 110, 80));
+        int[] c = extractCenterFromBounds(validBounds);
+        if (c == null || c[0] != 60 || c[1] != 50) {
+            throw new AssertionError("Unexpected center: " + Arrays.toString(c));
+        }
+        Map<String, Object> validFloatBounds = Collections.singletonMap("bounds", Arrays.asList(10.0, 20.0, 110.0, 80.0));
+        int[] cf = extractCenterFromBounds(validFloatBounds);
+        if (cf == null || cf[0] != 60 || cf[1] != 50) {
+            throw new AssertionError("Unexpected float center: " + Arrays.toString(cf));
+        }
+        int[] cMax = extractCenterFromBounds(Collections.singletonMap("bounds", Arrays.asList(Integer.MAX_VALUE - 10, 0, Integer.MAX_VALUE, 10)));
+        if (cMax == null || cMax[0] != Integer.MAX_VALUE - 5 || cMax[1] != 5) {
+            throw new AssertionError("Unexpected near-max center: " + Arrays.toString(cMax));
+        }
+        if (extractCenterFromBounds(null) != null) throw new AssertionError("null node should return null");
+        for (Object bad : Arrays.asList(
+                "[10,20][110,80]",
+                Arrays.asList(10, 20, 110),
+                Arrays.asList(10, "20", 110, 80),
+                Arrays.asList(Double.NaN, 20.0, 110.0, 80.0),
+                Arrays.asList(10.0, 20.0, Double.POSITIVE_INFINITY, 80.0),
+                Arrays.asList(10, 20, 10, 80),
+                Arrays.asList(10, 20, 110, 20),
+                Arrays.asList(110, 20, 10, 80),
+                Arrays.asList(-10, 20, 110, 80),
+                Arrays.asList(0, -1, 100, 100),
+                Arrays.asList(0, 0, (long) Integer.MAX_VALUE + 1L, 100),
+                Arrays.asList(1e20, 0, 2e20, 100))) {
+            if (extractCenterFromBounds(Collections.singletonMap("bounds", bad)) != null) {
+                throw new AssertionError("Invalid/degenerate/overflow bounds should return null: " + bad);
+            }
+        }
+
+        // ShaftMcpMobileAdapter redaction (incl content_desc) + computeChangedNodes + maskExcludedOrUnknownPackages pipeline
+        String prevJson = "[{\"ref\":\"@n1\",\"package\":\"com.example.app\",\"text\":\"Home\"}]";
+        String currJson = "["
+                + "{\"ref\":\"@n1\",\"package\":\"com.example.app\",\"text\":\"Home\"},"
+                + "{\"ref\":\"@n2\",\"package\":\"com.example.app\",\"password\":true,\"text\":\"SuperSecretPw99\",\"content_desc\":\"SecretCd99\"},"
+                + "{\"ref\":\"@n3\",\"package\":\"com.bank.vault\",\"text\":\"VaultSecret42\"},"
+                + "{\"ref\":\"@n4\",\"text\":\"MysteryPkgSecret77\"}"
+                + "]";
+        Set<String> excluded = Collections.singleton("com.bank.vault");
+        String currRedacted = ShaftMcpMobileAdapter.redactSensitiveNodes(currJson);
+        if (currRedacted.contains("SuperSecretPw99") || currRedacted.contains("SecretCd99")) {
+            throw new AssertionError("redactSensitiveNodes leaked password text or content_desc: " + currRedacted);
+        }
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> parsedRedacted = (List<Map<String, Object>>) ShaftMcpMobileAdapter.MiniJson.parse(currRedacted);
+        if (!"[REDACTED_PASSWORD]".equals(parsedRedacted.get(1).get("content_desc"))) {
+            throw new AssertionError("Expected content_desc redacted, got: " + parsedRedacted.get(1));
+        }
+        List<Map<String, Object>> prevSafe = maskExcludedOrUnknownPackages(
+                jsonArrayToNodeMaps(new JSONArray(ShaftMcpMobileAdapter.redactSensitiveNodes(prevJson))), excluded);
+        List<Map<String, Object>> currSafe = maskExcludedOrUnknownPackages(
+                jsonArrayToNodeMaps(new JSONArray(currRedacted)), excluded);
+        List<Map<String, Object>> changed = ShaftMcpMobileAdapter.computeChangedNodes(prevSafe, currSafe);
+        String changedStr = String.valueOf(changed);
+        String maskedStr = String.valueOf(currSafe);
+        if (changed.size() != 3 || changedStr.contains("SuperSecretPw99") || changedStr.contains("SecretCd99")
+                || changedStr.contains("VaultSecret42") || changedStr.contains("MysteryPkgSecret77")) {
+            throw new AssertionError("changed_nodes leaked secret or wrong count: " + changedStr);
+        }
+        if (!changedStr.contains("[REDACTED_PASSWORD]") || !changedStr.contains("[MASKED_PACKAGE]")
+                || !changedStr.contains("[UNKNOWN_PACKAGE]")) {
+            throw new AssertionError("changed_nodes missing redaction markers: " + changedStr);
+        }
+        if (maskedStr.contains("SuperSecretPw99") || maskedStr.contains("SecretCd99")
+                || maskedStr.contains("VaultSecret42") || maskedStr.contains("MysteryPkgSecret77")) {
+            throw new AssertionError("som_masked leaked secret: " + maskedStr);
+        }
+
+        // maskExcludedPackages & maskExcludedOrUnknownPackages: null element + non-string package
+        Map<String, Object> nonStrPkg = new LinkedHashMap<>();
+        nonStrPkg.put("ref", "@ns1");
+        nonStrPkg.put("package", Integer.valueOf(12345));
+        nonStrPkg.put("text", "NonStrPkgSecret99");
+        List<Map<String, Object>> withNullAndNonStr = Arrays.asList(null, nonStrPkg);
+        List<Map<String, Object>> directMasked = ShaftMcpMobileAdapter.maskExcludedPackages(withNullAndNonStr, Collections.singleton("12345"));
+        if (directMasked.size() != 1 || Boolean.TRUE.equals(directMasked.get(0).get("masked"))) {
+            throw new AssertionError("maskExcludedPackages failed null skip or non-string package handling: " + directMasked);
+        }
+        List<Map<String, Object>> wrappedMasked = maskExcludedOrUnknownPackages(withNullAndNonStr, excluded);
+        String wrappedStr = String.valueOf(wrappedMasked);
+        if (wrappedMasked.size() != 1 || wrappedStr.contains("NonStrPkgSecret99")
+                || !"[UNKNOWN_PACKAGE]".equals(wrappedMasked.get(0).get("package"))
+                || !Boolean.TRUE.equals(wrappedMasked.get(0).get("masked"))) {
+            throw new AssertionError("maskExcludedOrUnknownPackages leaked non-string package node: " + wrappedStr);
+        }
+
+        // MiniJson.parse BigInteger > Long.MAX_VALUE and < Long.MIN_VALUE + negative exponents
+        String overLong = "9223372036854775808";
+        String underLong = "-9223372036854775809";
+        Object parsedOver = ShaftMcpMobileAdapter.MiniJson.parse(overLong);
+        Object parsedUnder = ShaftMcpMobileAdapter.MiniJson.parse(underLong);
+        if (!(parsedOver instanceof BigInteger) || !parsedOver.equals(new BigInteger(overLong))) {
+            throw new AssertionError("MiniJson.parse did not return BigInteger for > Long.MAX_VALUE: " + parsedOver);
+        }
+        if (!(parsedUnder instanceof BigInteger) || !parsedUnder.equals(new BigInteger(underLong))) {
+            throw new AssertionError("MiniJson.parse did not return BigInteger for < Long.MIN_VALUE: " + parsedUnder);
+        }
+        Object parsedNegExp = ShaftMcpMobileAdapter.MiniJson.parse("1e-5");
+        if (!(parsedNegExp instanceof Double) || Math.abs(((Double) parsedNegExp) - 1e-5d) > 1e-12d) {
+            throw new AssertionError("MiniJson.parse failed on 1e-5: " + parsedNegExp);
+        }
+        Object parsedNegExpUpper = ShaftMcpMobileAdapter.MiniJson.parse("-2.5E-10");
+        if (!(parsedNegExpUpper instanceof Double) || Math.abs(((Double) parsedNegExpUpper) - (-2.5e-10d)) > 1e-20d) {
+            throw new AssertionError("MiniJson.parse failed on -2.5E-10: " + parsedNegExpUpper);
+        }
+
+        // VerifierJson.parse BigInteger > Long.MAX_VALUE and < Long.MIN_VALUE
+        try {
+            Class<?> vj = null;
+            for (Class<?> cls : ChaosEnvelopeVerifier.class.getDeclaredClasses()) {
+                if ("VerifierJson".equals(cls.getSimpleName())) {
+                    vj = cls;
+                    break;
+                }
+            }
+            if (vj == null) throw new AssertionError("VerifierJson class not found");
+            java.lang.reflect.Method parseM = vj.getDeclaredMethod("parse", String.class);
+            parseM.setAccessible(true);
+            Object vOver = parseM.invoke(null, overLong);
+            Object vUnder = parseM.invoke(null, underLong);
+            if (!(vOver instanceof BigInteger) || !vOver.equals(new BigInteger(overLong))) {
+                throw new AssertionError("VerifierJson.parse did not return BigInteger for > Long.MAX_VALUE: " + vOver);
+            }
+            if (!(vUnder instanceof BigInteger) || !vUnder.equals(new BigInteger(underLong))) {
+                throw new AssertionError("VerifierJson.parse did not return BigInteger for < Long.MIN_VALUE: " + vUnder);
+            }
+        } catch (ReflectiveOperationException roe) {
+            throw new AssertionError("Failed to reflect VerifierJson.parse", roe);
+        }
+
+        // ShizukuBridgeManager: parseStrictGenerationEpoch, isTeardownCmd, bumpTakeover, beginBatchGeneration,
+        // isStopCleanupCurrent, enforceEpochOrStopGate
+        if (ShizukuBridgeManager.parseStrictGenerationEpoch(2) != 2L
+                || ShizukuBridgeManager.parseStrictGenerationEpoch(3L) != 3L
+                || ShizukuBridgeManager.parseStrictGenerationEpoch(new BigDecimal("4.0")) != 4L
+                || ShizukuBridgeManager.parseStrictGenerationEpoch(BigInteger.valueOf(5L)) != 5L) {
+            throw new AssertionError("parseStrictGenerationEpoch failed on valid integer inputs");
+        }
+        for (Object badEpoch : new Object[]{
+                Boolean.TRUE,
+                1.5d,
+                1.5f,
+                "2",
+                null,
+                new BigDecimal("1.5"),
+                BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE)}) {
+            expectSecurityErr("parseStrictGenerationEpoch(" + badEpoch + ")", "GENERATION_EPOCH_INVALID",
+                    () -> ShizukuBridgeManager.parseStrictGenerationEpoch(badEpoch));
+        }
+        if (!ShizukuBridgeManager.isTeardownCmd("stop_bg", "")
+                || !ShizukuBridgeManager.isTeardownCmd("release", "")
+                || !ShizukuBridgeManager.isTeardownCmd("guide.clear", "")
+                || !ShizukuBridgeManager.isTeardownCmd("clear", "guide")
+                || ShizukuBridgeManager.isTeardownCmd("clear", "background")
+                || ShizukuBridgeManager.isTeardownCmd("guide.annotate", "guide")) {
+            throw new AssertionError("isTeardownCmd mismatch");
+        }
+        ShizukuBridgeManager mgr = new ShizukuBridgeManager();
+        if (mgr.beginBatchGeneration(null) != 1L) {
+            throw new AssertionError("Expected initial epoch 1");
+        }
+        long stopE1 = mgr.bumpTakeover();
+        if (stopE1 != 2L || !mgr.isStopCleanupCurrent(stopE1) || mgr.isStopCleanupCurrent(stopE1 - 1L)) {
+            throw new AssertionError("isStopCleanupCurrent failed after bumpTakeover");
+        }
+        expectSecurityErr("beginBatchGeneration(null) after stop", "USER_STOPPED_GUIDE",
+                () -> mgr.beginBatchGeneration(null));
+        expectSecurityErr("beginBatchGeneration(stale)", "GENERATION_EPOCH_STALE",
+                () -> mgr.beginBatchGeneration(stopE1 - 1L));
+        expectSecurityErr("beginBatchGeneration(future while stopped)", "USER_STOPPED_GUIDE",
+                () -> mgr.beginBatchGeneration(stopE1 + 1L));
+        if (!mgr.isStopCleanupCurrent(stopE1)) {
+            throw new AssertionError("Failed future beginBatchGeneration must not clear stop flag");
+        }
+        expectSecurityErr("enforceEpochOrStopGate(null epoch)", "GENERATION_EPOCH_INVALID",
+                () -> mgr.enforceEpochOrStopGate(new JSONObject().put("generation_epoch", JSONObject.NULL), false));
+        expectSecurityErr("enforceEpochOrStopGate(no epoch after stop)", "USER_STOPPED_GUIDE",
+                () -> mgr.enforceEpochOrStopGate(new JSONObject(), false));
+        expectSecurityErr("enforceEpochOrStopGate(stale epoch)", "GENERATION_EPOCH_STALE",
+                () -> mgr.enforceEpochOrStopGate(new JSONObject().put("generation_epoch", stopE1 - 1L), false));
+        if (mgr.enforceEpochOrStopGate(new JSONObject(), true) != stopE1) {
+            throw new AssertionError("enforceEpochOrStopGate should allow teardown during stop");
+        }
+        long stopE2 = mgr.bumpTakeover();
+        if (mgr.isStopCleanupCurrent(stopE1) || !mgr.isStopCleanupCurrent(stopE2)) {
+            throw new AssertionError("isStopCleanupCurrent failed on superseded stop epoch");
+        }
+        if (mgr.beginBatchGeneration(stopE2) != stopE2 || mgr.isStopCleanupCurrent(stopE2)) {
+            throw new AssertionError("beginBatchGeneration(fresh) should clear stop flag");
+        }
+        if (mgr.enforceEpochOrStopGate(new JSONObject().put("generation_epoch", stopE2), false) != stopE2) {
+            throw new AssertionError("enforceEpochOrStopGate should allow fresh epoch");
+        }
+
+        // ChaosRelayService.sleepCancellable: normal, cancelled, interrupted (restores flag)
+        if (sleepCancellable(mgr, stopE2, 20L)) {
+            throw new AssertionError("sleepCancellable should return false when not cancelled");
+        }
+        mgr.bumpTakeover();
+        if (!sleepCancellable(mgr, stopE2, 5000L)) {
+            throw new AssertionError("sleepCancellable should abort when batch cancelled");
+        }
+        long activeEpoch = mgr.beginBatchGeneration(mgr.generationEpoch.get());
+        Thread.currentThread().interrupt();
+        try {
+            expectSecurityErr("sleepCancellable(interrupted)", "USER_STOPPED_GUIDE",
+                    () -> sleepCancellable(mgr, activeEpoch, 5000L));
+            if (!Thread.currentThread().isInterrupted()) {
+                throw new AssertionError("sleepCancellable must restore interrupt flag");
+            }
+        } finally {
+            Thread.interrupted();
+        }
+
+        // ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap explicit-null mixing & nested null rejections
+        Map<String, Object> mixStepsNullIg = new LinkedHashMap<>();
+        mixStepsNullIg.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "ping")));
+        mixStepsNullIg.put("item_groups", null);
+        expectSecurityErr("steps+item_groups:null", "CWE78_CMD_REJECTED",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(mixStepsNullIg));
+
+        Map<String, Object> mixCmdNullWaves = new LinkedHashMap<>();
+        mixCmdNullWaves.put("cmd", "ping");
+        mixCmdNullWaves.put("waves", null);
+        expectSecurityErr("cmd+waves:null", "CWE78_CMD_REJECTED",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(mixCmdNullWaves));
+
+        Map<String, Object> wScrollNull = new LinkedHashMap<>();
+        wScrollNull.put("scroll_steps", null);
+        wScrollNull.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "ping")));
+        expectSecurityErr("waves[0].scroll_steps:null", "CWE78_CMD_REJECTED",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(
+                        Collections.singletonMap("waves", Collections.singletonList(wScrollNull))));
+
+        Map<String, Object> wIgNull = new LinkedHashMap<>();
+        wIgNull.put("item_groups", null);
+        expectSecurityErr("waves[0].item_groups:null", "CWE78_CMD_REJECTED",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(
+                        Collections.singletonMap("waves", Collections.singletonList(wIgNull))));
+
+        Map<String, Object> wStepsNull = new LinkedHashMap<>();
+        wStepsNull.put("steps", null);
+        expectSecurityErr("waves[0].steps:null", "CWE78_CMD_REJECTED",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(
+                        Collections.singletonMap("waves", Collections.singletonList(wStepsNull))));
+
+        Map<String, Object> wMixIgNullSteps = new LinkedHashMap<>();
+        wMixIgNullSteps.put("item_groups", null);
+        wMixIgNullSteps.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "ping")));
+        expectSecurityErr("waves[0].item_groups:null+steps", "CWE78_CMD_REJECTED",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(
+                        Collections.singletonMap("waves", Collections.singletonList(wMixIgNullSteps))));
+
+        Map<String, Object> igRecNavNull = new LinkedHashMap<>();
+        igRecNavNull.put("steps", Collections.singletonList(Collections.singletonMap("cmd", "ping")));
+        igRecNavNull.put("recovery_nav", null);
+        expectSecurityErr("item_groups[0].recovery_nav:null", "CWE78_CMD_REJECTED",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(
+                        Collections.singletonMap("item_groups", Collections.singletonList(igRecNavNull))));
+        expectSecurityErr("waves[0].item_groups[0].recovery_nav:null", "CWE78_CMD_REJECTED",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(
+                        Collections.singletonMap("waves", Collections.singletonList(
+                                Collections.singletonMap("item_groups", Collections.singletonList(igRecNavNull))))));
+
+        System.out.println("V32_ISSUE16_HARNESS_OK");
+    }
+}
+"""
+            harness_src = (
+                harness_template
+                .replace("__BG_HELPERS__", "\n\n    ".join(extracted_bg))
+                .replace("__SHIZUKU_HELPERS__", "\n\n        ".join(extracted_shizuku))
+                .replace("__RELAY_SLEEP_HELPER__", m_sleep_cancellable.group(0))
+            )
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                org_json = td_p / "org/json"
+                org_json.mkdir(parents=True)
+                (org_json / "JSONObject.java").write_text(
+                    "package org.json; import java.util.*;"
+                    " public class JSONObject {"
+                    " public static final Object NULL = new Object();"
+                    " private final Map<String, Object> fields = new LinkedHashMap<>();"
+                    " public JSONObject() {} public JSONObject(String s) {}"
+                    " public JSONObject put(String k, Object v) { fields.put(k, v); return this; }"
+                    " public boolean has(String k) { return fields.containsKey(k); }"
+                    " public boolean isNull(String k) { Object v = fields.get(k); return v == null || v == NULL; }"
+                    " public Object opt(String k) { return fields.get(k); }"
+                    " public int optInt(String k, int d) { Object v = fields.get(k); return v instanceof Number ? ((Number) v).intValue() : d; }"
+                    " public long getLong(String k) { return fields.get(k) instanceof Number ? ((Number) fields.get(k)).longValue() : 0L; }"
+                    " public String getString(String k) { Object v = fields.get(k); return v instanceof String ? (String) v : \"\"; }"
+                    " public String optString(String k, String d) { Object v = fields.get(k); return v instanceof String ? (String) v : d; }"
+                    " public JSONObject optJSONObject(String k) { Object v = fields.get(k); return v instanceof JSONObject ? (JSONObject) v : null; }"
+                    " public JSONArray optJSONArray(String k) { Object v = fields.get(k); return v instanceof JSONArray ? (JSONArray) v : null; }"
+                    " public Iterator<String> keys() { return fields.keySet().iterator(); }"
+                    " }",
+                    encoding="utf-8",
+                )
+                (org_json / "JSONArray.java").write_text(
+                    "package org.json; import java.util.*;"
+                    " public class JSONArray {"
+                    " private final String raw;"
+                    " private final List<Object> items = new ArrayList<>();"
+                    " public JSONArray() { this.raw = \"[]\"; }"
+                    " public JSONArray(String s) { this.raw = s == null ? \"[]\" : s; }"
+                    " public JSONArray put(Object v) { items.add(v); return this; }"
+                    " public int length() { return items.size(); }"
+                    " public boolean isNull(int i) { Object v = opt(i); return v == null || v == JSONObject.NULL; }"
+                    " public JSONObject optJSONObject(int i) { Object v = opt(i); return v instanceof JSONObject ? (JSONObject) v : null; }"
+                    " public Object opt(int i) { return (i >= 0 && i < items.size()) ? items.get(i) : null; }"
+                    " @Override public String toString() { return raw; }"
+                    " }",
+                    encoding="utf-8",
+                )
+                harness_file = td_p / "V32Issue16Harness.java"
+                harness_file.write_text(harness_src, encoding="utf-8")
+                classes_dir = td_p / "classes"
+                classes_dir.mkdir()
+                c = subprocess.run(
+                    [
+                        "javac", "--release", "17", "-encoding", "UTF-8", "-d", str(classes_dir),
+                        str(org_json / "JSONObject.java"),
+                        str(org_json / "JSONArray.java"),
+                        str(java_dir / "SealedConfig.java"),
+                        str(java_dir / "ChaosEnvelopeVerifier.java"),
+                        str(java_dir / "ShaftMcpMobileAdapter.java"),
+                        str(harness_file),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(c.returncode, 0, f"javac failed:\n{c.stderr}")
+                r = subprocess.run(
+                    ["java", "-cp", str(classes_dir), "org.automatest.chaoscontrol.V32Issue16Harness"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r.returncode, 0, f"java harness failed:\n{r.stderr}\n{r.stdout}")
+                self.assertIn("V32_ISSUE16_HARNESS_OK", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

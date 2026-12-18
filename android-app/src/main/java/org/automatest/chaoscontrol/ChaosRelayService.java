@@ -50,6 +50,8 @@ public final class ChaosRelayService extends Service {
     public void onCreate() {
         super.onCreate();
         ensureChannel();
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        ChaosGuideOverlayManager.get(this).setOnUserStopCallback(mgr::onUserStopGuide);
     }
 
     @Override
@@ -332,9 +334,16 @@ public final class ChaosRelayService extends Service {
     }
 
     private JSONObject executeSingleNormalizedRpc(ShizukuBridgeManager mgr, JSONObject stepObj) throws Exception {
+        validateTaskEpochIfPresent(mgr, stepObj);
         JSONObject normalized = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(stepObj.toString()));
+        String cmd = normalized.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+        String surface = normalized.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+        boolean isTeardown = ShizukuBridgeManager.isTeardownCmd(cmd, surface);
+        long entryEpoch = mgr.currentGenerationEpoch();
         JSONObject rawRes = mgr.executeRpc(normalized);
-        String cmd = normalized.optString("cmd", "");
+        if (!isTeardown && mgr.isBatchCancelled(entryEpoch)) {
+            ensureStopBgSafe(mgr);
+        }
         if ("tree".equals(cmd) || "ui.observe_state".equals(cmd)) {
             return new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawRes.toString()));
         }
@@ -354,98 +363,301 @@ public final class ChaosRelayService extends Service {
                     .put("error_code", "UNSUPPORTED_CONTAINER")
                     .put("error", "waves[] execution requires per-wave dispatch; send item_groups[] or steps[].");
         }
-        mgr.beginBatchLease();
+        Long requiredEpoch = extractStrictEpochIfPresent(taskObj);
+        // Pre-validate container type, all epochs, and mutation leases before clearing userStopRequested.
+        java.util.List<java.util.Map<String, Object>> prevalidatedGroups = null;
+        JSONArray prevalidatedRawSteps = null;
+        java.util.List<JSONObject> prevalidatedSteps = null;
         if (taskObj.has("item_groups")) {
             Object parsedTask = ShaftMcpMobileAdapter.MiniJson.parse(taskObj.toString());
+            if (!(parsedTask instanceof java.util.Map)) {
+                throw new IllegalArgumentException("INVALID_ITEM_GROUPS: batch payload must be a JSON object");
+            }
             java.util.Map<String, Object> taskMap = (java.util.Map<String, Object>) parsedTask;
-            java.util.List<java.util.Map<String, Object>> groups =
-                    (java.util.List<java.util.Map<String, Object>>) taskMap.get("item_groups");
-            java.util.Map<String, Object> campRep = ShaftMcpMobileAdapter.executeItemGroups(
-                    groups,
-                    stepMap -> {
-                        JSONObject stepJson = new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(stepMap, false));
-                        JSONObject res = mgr.executeRpc(stepJson);
-                        String stepCmd = stepJson.optString("cmd", "");
-                        String resRaw = ("tree".equals(stepCmd) || "ui.observe_state".equals(stepCmd))
-                                ? ShaftMcpMobileAdapter.redactSensitiveNodes(res.toString())
-                                : res.toString();
-                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(resRaw);
-                    },
-                    (grp, _w) -> {
-                        if (grp.get("observed_state") instanceof java.util.Map) {
-                            return (java.util.Map<String, Object>) grp.get("observed_state");
-                        }
-                        JSONObject treeRes = mgr.executeRpc(new JSONObject().put("cmd", "tree").put("max_nodes", 80));
-                        String scrubbedTree = ShaftMcpMobileAdapter.redactSensitiveNodes(treeRes.toString());
-                        return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(scrubbedTree);
-                    },
-                    stopBg ? () -> ensureStopBgSafe(mgr) : null,
-                    0,
-                    System.currentTimeMillis()
-            );
-            return new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(campRep, false));
-        }
-
-        JSONArray steps = taskObj.getJSONArray("steps");
-        boolean continueOnError = taskObj.optBoolean("continue_on_error", false);
-        JSONArray results = new JSONArray();
-        boolean allOk = true;
-        String errorMsg = null;
-
-        try {
-            for (int i = 0; i < steps.length(); i++) {
-                JSONObject rawStep = steps.getJSONObject(i);
+            Object rawGroups = taskMap.get("item_groups");
+            if (!(rawGroups instanceof java.util.List)) {
+                throw new IllegalArgumentException("INVALID_ITEM_GROUPS: item_groups must be a JSON array");
+            }
+            java.util.List<?> rawGroupList = (java.util.List<?>) rawGroups;
+            prevalidatedGroups = new java.util.ArrayList<>(rawGroupList.size());
+            for (Object item : rawGroupList) {
+                if (!(item instanceof java.util.Map)) {
+                    throw new IllegalArgumentException("INVALID_ITEM_GROUPS: each item_group must be a JSON object");
+                }
+                java.util.Map<String, Object> grp = (java.util.Map<String, Object>) item;
+                validateGroupMapEpochs(mgr, grp);
+                prevalidatedGroups.add(grp);
+            }
+        } else {
+            prevalidatedRawSteps = taskObj.getJSONArray("steps");
+            prevalidatedSteps = new java.util.ArrayList<>(prevalidatedRawSteps.length());
+            for (int i = 0; i < prevalidatedRawSteps.length(); i++) {
+                JSONObject rawStep = prevalidatedRawSteps.getJSONObject(i);
+                validateTaskEpochIfPresent(mgr, rawStep);
                 JSONObject step = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()));
                 if (!v3Preauthorized && ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
                     throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased mutating step at index " + i);
                 }
-                String cmd = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
-                if ("wait_ms".equals(cmd)) {
-                    long ms = Math.max(0L, Math.min(60_000L, step.optLong("ms", 1000L)));
-                    Thread.sleep(ms);
-                    results.put(new JSONObject().put("ok", true).put("cmd", "wait_ms").put("waited_ms", ms));
-                    continue;
-                }
-                JSONObject stepRes = mgr.executeRpc(step);
-                if ("tree".equals(cmd) || "ui.observe_state".equals(cmd)) {
-                    stepRes = new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(stepRes.toString()));
-                }
-                results.put(stepRes);
-                if (!stepRes.optBoolean("ok", false)
-                        && !continueOnError
-                        && !step.optBoolean("continue_on_error", false)) {
-                    allOk = false;
-                    errorMsg = stepRes.optString("error", "Step " + i + " failed");
-                    break;
-                }
-            }
-        } finally {
-            if (stopBg) {
-                ensureStopBgSafe(mgr);
+                prevalidatedSteps.add(step);
             }
         }
 
-        JSONObject out = new JSONObject()
-                .put("ok", allOk)
-                .put("status", allOk ? "completed" : "error")
-                .put("batch_preauthorized", v3Preauthorized)
-                .put("hitl_prompts_triggered", 0)
-                .put("approvals_during_execution", 0)
-                .put("approvals_after_execution", 0)
-                .put("teardown_stop_bg_verified", stopBg)
-                .put("unexpected_findings", new JSONArray())
-                .put("steps_executed", results.length())
-                .put("results", results);
-        if (errorMsg != null) {
-            out.put("error", errorMsg);
+        final long startEpoch = mgr.beginBatchGeneration(requiredEpoch);
+        boolean batchCompletedNormally = false;
+        try {
+            mgr.beginBatchLease();
+            if (prevalidatedGroups != null) {
+                final JSONArray groupStepResults = new JSONArray();
+                final AtomicBoolean stopBgVerifiedRef = new AtomicBoolean(false);
+                try {
+                    java.util.Map<String, Object> campRep = ShaftMcpMobileAdapter.executeItemGroups(
+                            prevalidatedGroups,
+                            stepMap -> {
+                                if (mgr.isBatchCancelled(startEpoch)) {
+                                    throw new SecurityException("USER_STOPPED_GUIDE: batch cancelled by user Stop Guide tap");
+                                }
+                                JSONObject stepJson = new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(stepMap, false));
+                                validateTaskEpochIfPresent(mgr, stepJson);
+                                JSONObject res = mgr.executeRpc(stepJson);
+                                String stepCmd = stepJson.optString("cmd", "");
+                                String resRaw = ("tree".equals(stepCmd) || "ui.observe_state".equals(stepCmd))
+                                        ? ShaftMcpMobileAdapter.redactSensitiveNodes(res.toString())
+                                        : res.toString();
+                                synchronized (groupStepResults) {
+                                    try {
+                                        groupStepResults.put(new JSONObject(resRaw));
+                                    } catch (Exception e) {
+                                        mgr.appendLog("Failed to record group step result: " + e.getMessage());
+                                    }
+                                }
+                                return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(resRaw);
+                            },
+                            (grp, _w) -> {
+                                if (mgr.isBatchCancelled(startEpoch)) {
+                                    throw new SecurityException("USER_STOPPED_GUIDE: batch cancelled by user Stop Guide tap");
+                                }
+                                validateMapEpochIfPresent(mgr, grp, false);
+                                if (grp.get("observed_state") instanceof java.util.Map) {
+                                    return (java.util.Map<String, Object>) grp.get("observed_state");
+                                }
+                                JSONObject treeRes = mgr.executeRpc(new JSONObject().put("cmd", "tree").put("max_nodes", 80));
+                                String scrubbedTree = ShaftMcpMobileAdapter.redactSensitiveNodes(treeRes.toString());
+                                return (java.util.Map<String, Object>) ShaftMcpMobileAdapter.MiniJson.parse(scrubbedTree);
+                            },
+                            stopBg ? () -> stopBgVerifiedRef.set(ensureStopBgSafe(mgr)) : null,
+                            0,
+                            System.currentTimeMillis()
+                    );
+                    if (mgr.isBatchCancelled(startEpoch)) {
+                        boolean stoppedOk = stopBgVerifiedRef.get() || ensureStopBgSafe(mgr);
+                        return buildUserStoppedGuideResult(mgr, snapshotJsonArray(groupStepResults), v3Preauthorized, stoppedOk);
+                    }
+                    JSONObject out = new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(campRep, false));
+                    out.put("teardown_stop_bg_verified", stopBg && stopBgVerifiedRef.get());
+                    batchCompletedNormally = true;
+                    return out;
+                } catch (SecurityException se) {
+                    if (se.getMessage() != null && se.getMessage().startsWith("USER_STOPPED_GUIDE")) {
+                        boolean stoppedOk = stopBgVerifiedRef.get() || ensureStopBgSafe(mgr);
+                        return buildUserStoppedGuideResult(mgr, snapshotJsonArray(groupStepResults), v3Preauthorized, stoppedOk);
+                    }
+                    ensureStopBgSafe(mgr);
+                    throw se;
+                }
+            }
+
+            boolean continueOnError = taskObj.optBoolean("continue_on_error", false);
+            JSONArray results = new JSONArray();
+            boolean allOk = true;
+            boolean cancelled = false;
+            boolean stopBgVerified = false;
+            String errorMsg = null;
+
+            try {
+                for (int i = 0; i < prevalidatedSteps.size(); i++) {
+                    if (mgr.isBatchCancelled(startEpoch)) {
+                        cancelled = true;
+                        break;
+                    }
+                    validateTaskEpochIfPresent(mgr, prevalidatedRawSteps.getJSONObject(i));
+                    JSONObject step = prevalidatedSteps.get(i);
+                    String cmd = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+                    if ("wait_ms".equals(cmd)) {
+                        long ms = Math.max(0L, Math.min(60_000L, step.optLong("ms", 1000L)));
+                        if (sleepCancellable(mgr, startEpoch, ms)) {
+                            cancelled = true;
+                            break;
+                        }
+                        results.put(new JSONObject().put("ok", true).put("cmd", "wait_ms").put("waited_ms", ms));
+                        continue;
+                    }
+                    JSONObject stepRes = mgr.executeRpc(step);
+                    if ("tree".equals(cmd) || "ui.observe_state".equals(cmd)) {
+                        stepRes = new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(stepRes.toString()));
+                    }
+                    results.put(stepRes);
+                    if (mgr.isBatchCancelled(startEpoch)) {
+                        cancelled = true;
+                        break;
+                    }
+                    if (!stepRes.optBoolean("ok", false)
+                            && !continueOnError
+                            && !step.optBoolean("continue_on_error", false)) {
+                        allOk = false;
+                        errorMsg = stepRes.optString("error", "Step " + i + " failed");
+                        break;
+                    }
+                }
+            } catch (SecurityException se) {
+                if (se.getMessage() != null && se.getMessage().startsWith("USER_STOPPED_GUIDE")) {
+                    cancelled = true;
+                } else {
+                    throw se;
+                }
+            } finally {
+                if (stopBg || cancelled) {
+                    stopBgVerified = ensureStopBgSafe(mgr);
+                }
+            }
+
+            if (cancelled) {
+                return buildUserStoppedGuideResult(mgr, results, v3Preauthorized, stopBgVerified);
+            }
+
+            JSONObject out = new JSONObject()
+                    .put("ok", allOk)
+                    .put("status", allOk ? "completed" : "error")
+                    .put("batch_preauthorized", v3Preauthorized)
+                    .put("hitl_prompts_triggered", 0)
+                    .put("approvals_during_execution", 0)
+                    .put("approvals_after_execution", 0)
+                    .put("teardown_stop_bg_verified", stopBg && stopBgVerified)
+                    .put("unexpected_findings", new JSONArray())
+                    .put("steps_executed", results.length())
+                    .put("results", results);
+            if (errorMsg != null) {
+                out.put("error", errorMsg);
+            }
+            batchCompletedNormally = true;
+            return out;
+        } finally {
+            if (!batchCompletedNormally) {
+                mgr.clearBatchLeaseState();
+            }
         }
-        return out;
     }
 
-    private void ensureStopBgSafe(ShizukuBridgeManager mgr) {
+    private static Long extractStrictEpochIfPresent(JSONObject obj) {
+        if (obj == null || !obj.has("generation_epoch")) {
+            return null;
+        }
+        Object raw = obj.isNull("generation_epoch") ? null : obj.opt("generation_epoch");
+        return ShizukuBridgeManager.parseStrictGenerationEpoch(raw);
+    }
+
+    private static void validateTaskEpochIfPresent(ShizukuBridgeManager mgr, JSONObject obj) {
+        if (obj == null) {
+            return;
+        }
+        String cmd = obj.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+        String surface = obj.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+        if (ShizukuBridgeManager.isTeardownCmd(cmd, surface)) {
+            return;
+        }
+        Long stepEpoch = extractStrictEpochIfPresent(obj);
+        if (stepEpoch != null) {
+            ChaosEnvelopeVerifier.validateGenerationEpoch(stepEpoch, mgr.currentGenerationEpoch());
+        }
+    }
+
+    private static void validateMapEpochIfPresent(
+            ShizukuBridgeManager mgr,
+            java.util.Map<String, Object> map,
+            boolean checkTeardown
+    ) {
+        if (map == null || !map.containsKey("generation_epoch")) {
+            return;
+        }
+        if (checkTeardown) {
+            String cmd = String.valueOf(map.getOrDefault("cmd", "")).trim().toLowerCase(Locale.ROOT);
+            String surface = String.valueOf(map.getOrDefault("execution_surface", "")).trim().toLowerCase(Locale.ROOT);
+            if (ShizukuBridgeManager.isTeardownCmd(cmd, surface)) {
+                return;
+            }
+        }
+        long stepEpoch = ShizukuBridgeManager.parseStrictGenerationEpoch(map.get("generation_epoch"));
+        ChaosEnvelopeVerifier.validateGenerationEpoch(stepEpoch, mgr.currentGenerationEpoch());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void validateGroupMapEpochs(ShizukuBridgeManager mgr, java.util.Map<String, Object> grp) {
+        validateMapEpochIfPresent(mgr, grp, false);
+        for (String key : new String[]{"steps", "recovery_nav"}) {
+            Object rawList = grp.get(key);
+            if (rawList instanceof java.util.List) {
+                for (Object elem : (java.util.List<?>) rawList) {
+                    if (elem instanceof java.util.Map) {
+                        validateMapEpochIfPresent(mgr, (java.util.Map<String, Object>) elem, true);
+                    }
+                }
+            }
+        }
+    }
+
+    private static JSONArray snapshotJsonArray(JSONArray src) {
+        JSONArray copy = new JSONArray();
+        synchronized (src) {
+            for (int i = 0; i < src.length(); i++) {
+                copy.put(src.opt(i));
+            }
+        }
+        return copy;
+    }
+
+    private static boolean sleepCancellable(ShizukuBridgeManager mgr, long startEpoch, long ms) {
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, ms));
+        while (true) {
+            if (mgr.isBatchCancelled(startEpoch)) {
+                return true;
+            }
+            long remainingNs = deadlineNs - System.nanoTime();
+            if (remainingNs <= 0L) {
+                return false;
+            }
+            long sleepMs = Math.min(100L, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNs)));
+            try {
+                Thread.sleep(sleepMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new SecurityException("USER_STOPPED_GUIDE: interrupted");
+            }
+        }
+    }
+
+    private static JSONObject buildUserStoppedGuideResult(
+            ShizukuBridgeManager mgr,
+            JSONArray results,
+            boolean v3Preauthorized,
+            boolean teardownStopBgVerified
+    ) throws Exception {
+        return new JSONObject()
+                .put("ok", false)
+                .put("status", "cancelled")
+                .put("error_code", "USER_STOPPED_GUIDE")
+                .put("error", "User stopped Guide HUD; batch aborted and background display released.")
+                .put("generation_epoch", mgr.currentGenerationEpoch())
+                .put("batch_preauthorized", v3Preauthorized)
+                .put("teardown_stop_bg_verified", teardownStopBgVerified)
+                .put("steps_executed", results.length())
+                .put("results", results);
+    }
+
+    private boolean ensureStopBgSafe(ShizukuBridgeManager mgr) {
         try {
-            mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+            JSONObject resp = mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+            return resp != null && resp.optBoolean("ok", false);
         } catch (Throwable ignored) {
+            return false;
         } finally {
             mgr.clearBatchLeaseState();
         }

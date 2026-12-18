@@ -291,7 +291,11 @@ public final class ShaftMcpMobileAdapter {
         if (somBoxes == null) return out;
         Set<String> excluded = excludePackages == null ? Collections.emptySet() : excludePackages;
         for (Map<String, Object> box : somBoxes) {
-            String pkg = String.valueOf(box.getOrDefault("package", "")).trim();
+            if (box == null) {
+                continue;
+            }
+            Object rawPkg = box.get("package");
+            String pkg = rawPkg instanceof String ? ((String) rawPkg).trim() : "";
             if (!pkg.isEmpty() && excluded.contains(pkg)) {
                 Map<String, Object> masked = new LinkedHashMap<>();
                 masked.put("ref", box.getOrDefault("ref", ""));
@@ -373,6 +377,7 @@ public final class ShaftMcpMobileAdapter {
                 || "value".equals(low)
                 || "hint".equals(low)
                 || "desc".equals(low)
+                || "content_desc".equals(low)
                 || "contentdescription".equals(low)
                 || "content_description".equals(low);
     }
@@ -1051,13 +1056,20 @@ public final class ShaftMcpMobileAdapter {
                     } else if (c == '.' || c == 'e' || c == 'E' || c == '+') {
                         isFloat = true;
                         pos++;
+                    } else if (c == '-' && pos > start && (src.charAt(pos - 1) == 'e' || src.charAt(pos - 1) == 'E')) {
+                        isFloat = true;
+                        pos++;
                     } else {
                         break;
                     }
                 }
                 String tok = src.substring(start, pos);
                 if (isFloat) { return Double.valueOf(tok); }
-                return Long.valueOf(tok);
+                try {
+                    return Long.valueOf(tok);
+                } catch (NumberFormatException ignored) {
+                    return new BigInteger(tok);
+                }
             }
         }
     }

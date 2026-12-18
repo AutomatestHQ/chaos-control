@@ -1,3 +1,6 @@
+# DEPRECATED (pre-ADR-003): legacy Cloudflare Worker relay is disabled (HTTP 410).
+# Deploy relay-server/chaos_control_relay.py (v1.3.0+, ADR-003 MAX_APPROVALS=1) instead.
+
 name = "chaos-control"
 main = "src/index.mjs"
 compatibility_date = "2026-12-01"

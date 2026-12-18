@@ -42,12 +42,16 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
@@ -85,6 +89,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private final Context shellCtx;
     private final Map<Integer, VirtualScreen> screens = new HashMap<>();
+    private final AtomicLong cancelGen = new AtomicLong(0L);
     private volatile Integer primaryBgDisplayId = null;
     private volatile long lastCommandAt = System.currentTimeMillis();
 
@@ -108,6 +113,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     @Override
     public void destroy() throws RemoteException {
+        cancelGen.incrementAndGet();
         releaseAllDisplays();
         System.exit(0);
     }
@@ -161,6 +167,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
             case "stop_bg":
             case "release": {
+                cancelGen.incrementAndGet();
                 int releasedCount = releaseAllDisplays();
                 return new JSONObject().put("ok", true).put("released_count", releasedCount);
             }
@@ -239,10 +246,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int displayId = resolveTargetDisplayId(req);
                 int x = req.getInt("x");
                 int y = req.getInt("y");
-                pulseIfManaged(displayId);
-                execProcess(Arrays.asList(
-                        "/system/bin/input", "-d", String.valueOf(displayId),
-                        "tap", String.valueOf(x), String.valueOf(y)), 6_000L);
+                execTap(displayId, x, y);
                 return new JSONObject()
                         .put("ok", true)
                         .put("display_id", displayId)
@@ -256,11 +260,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int x2 = req.getInt("x2");
                 int y2 = req.getInt("y2");
                 int dur = Math.max(50, Math.min(5000, req.optInt("duration_ms", 300)));
-                pulseIfManaged(displayId);
-                execProcess(Arrays.asList(
-                        "/system/bin/input", "-d", String.valueOf(displayId),
-                        "swipe", String.valueOf(x1), String.valueOf(y1),
-                        String.valueOf(x2), String.valueOf(y2), String.valueOf(dur)), 8_000L);
+                execSwipe(displayId, x1, y1, x2, y2, dur);
                 return new JSONObject().put("ok", true).put("display_id", displayId);
             }
 
@@ -339,24 +339,210 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 return new JSONObject().put("ok", true).put("cmd", cmd).put("display_id", displayId).put("settled", settled);
             }
 
+            case "ui.scroll_until_visible": {
+                final long startCancelGen = cancelGen.get();
+                final String selText, selTarget, selDesc, selResId, selRef, direction;
+                final Set<String> excludedPkgs;
+                try {
+                    selText = optStrictString(req, "text");
+                    selTarget = optStrictString(req, "target");
+                    selDesc = optStrictString(req, "content_desc");
+                    selResId = optStrictString(req, "resource_id");
+                    selRef = optStrictString(req, "node_ref");
+                    String rawDir = optStrictString(req, "direction").trim().toLowerCase(Locale.ROOT);
+                    direction = rawDir.isEmpty() ? "down" : rawDir;
+                    excludedPkgs = extractExcludedPackages(req);
+                } catch (IllegalArgumentException iae) {
+                    String msg = String.valueOf(iae.getMessage());
+                    String code = msg.startsWith("EXCLUDE_PACKAGES_INVALID") ? "EXCLUDE_PACKAGES_INVALID" : "INVALID_SELECTOR";
+                    return errWithCode(cmd, code, msg);
+                }
+                if (!"down".equals(direction) && !"up".equals(direction)
+                        && !"left".equals(direction) && !"right".equals(direction)) {
+                    return err("Invalid scroll direction: " + direction);
+                }
+                if (!hasSelector(selText, selTarget, selDesc, selResId, selRef)) {
+                    return errWithCode(cmd, "INVALID_SELECTOR", "Missing target selector for ui.scroll_until_visible.");
+                }
+                if (cancelGen.get() != startCancelGen) {
+                    return scrollCancelledResult(cmd, req.optInt("display_id", -1), 0);
+                }
+                int displayId = resolveTargetDisplayId(req);
+                int maxScrolls = Math.max(1, Math.min(12, req.optInt("max_scrolls", 6)));
+                int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
+                int settleMs = Math.max(100, Math.min(1000, req.optInt("settle_ms", 250)));
+                int[] metrics = queryDisplayMetrics(displayId);
+                final int[] swipe;
+                try {
+                    swipe = computeScrollSwipe(metrics[0], metrics[1], direction, req.optInt("duration_ms", 300));
+                } catch (IllegalArgumentException iae) {
+                    return err(iae.getMessage());
+                }
+                if (cancelGen.get() != startCancelGen) {
+                    return scrollCancelledResult(cmd, displayId, 0);
+                }
+                List<Map<String, Object>> nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
+                Map<String, Object> matched = findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef);
+                if (cancelGen.get() != startCancelGen) {
+                    return scrollCancelledResult(cmd, displayId, 0);
+                }
+                if (matched != null) {
+                    return new JSONObject()
+                            .put("ok", true)
+                            .put("cmd", cmd)
+                            .put("display_id", displayId)
+                            .put("found", true)
+                            .put("scrolls_performed", 0)
+                            .put("matched_node", nodeMapToJson(matched));
+                }
+                for (int k = 1; k <= maxScrolls; k++) {
+                    if (cancelGen.get() != startCancelGen) {
+                        return scrollCancelledResult(cmd, displayId, k - 1);
+                    }
+                    execSwipe(displayId, swipe[0], swipe[1], swipe[2], swipe[3], swipe[4]);
+                    if (sleepUntilCancelled(startCancelGen, settleMs) || cancelGen.get() != startCancelGen) {
+                        return scrollCancelledResult(cmd, displayId, k);
+                    }
+                    nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
+                    matched = findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef);
+                    if (cancelGen.get() != startCancelGen) {
+                        return scrollCancelledResult(cmd, displayId, k);
+                    }
+                    if (matched != null) {
+                        return new JSONObject()
+                                .put("ok", true)
+                                .put("cmd", cmd)
+                                .put("display_id", displayId)
+                                .put("found", true)
+                                .put("scrolls_performed", k)
+                                .put("matched_node", nodeMapToJson(matched));
+                    }
+                }
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("cmd", cmd)
+                        .put("display_id", displayId)
+                        .put("found", false)
+                        .put("scrolls_performed", maxScrolls)
+                        .put("error_code", "ELEMENT_NOT_FOUND")
+                        .put("error", "Target element not found after " + maxScrolls + " scrolls.");
+            }
+
+            case "ui.if_present_tap": {
+                final String selText, selTarget, selDesc, selResId, selRef;
+                final Set<String> excludedPkgs;
+                try {
+                    selText = optStrictString(req, "text");
+                    selTarget = optStrictString(req, "target");
+                    selDesc = optStrictString(req, "content_desc");
+                    selResId = optStrictString(req, "resource_id");
+                    selRef = optStrictString(req, "node_ref");
+                    excludedPkgs = extractExcludedPackages(req);
+                } catch (IllegalArgumentException iae) {
+                    String msg = String.valueOf(iae.getMessage());
+                    String code = msg.startsWith("EXCLUDE_PACKAGES_INVALID") ? "EXCLUDE_PACKAGES_INVALID" : "INVALID_SELECTOR";
+                    return errWithCode(cmd, code, msg);
+                }
+                if (!hasSelector(selText, selTarget, selDesc, selResId, selRef)) {
+                    return errWithCode(cmd, "INVALID_SELECTOR", "Missing target selector for ui.if_present_tap.");
+                }
+                int displayId = resolveTargetDisplayId(req);
+                int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
+                List<Map<String, Object>> nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
+                Map<String, Object> matched = findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true);
+                int[] center = matched == null ? null : extractCenterFromBounds(matched);
+                if (matched == null || center == null) {
+                    return new JSONObject()
+                            .put("ok", true)
+                            .put("cmd", cmd)
+                            .put("display_id", displayId)
+                            .put("present", false)
+                            .put("tapped", false)
+                            .put("skipped", true);
+                }
+                execTap(displayId, center[0], center[1]);
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", cmd)
+                        .put("display_id", displayId)
+                        .put("present", true)
+                        .put("tapped", true)
+                        .put("x", center[0])
+                        .put("y", center[1])
+                        .put("matched_node", nodeMapToJson(matched));
+            }
+
             case "ui.observe_state": {
                 long tStart = System.nanoTime();
+                final Set<String> excludedPkgs;
+                try {
+                    excludedPkgs = extractExcludedPackages(req);
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "EXCLUDE_PACKAGES_INVALID", String.valueOf(iae.getMessage()));
+                }
                 int displayId = resolveTargetDisplayId(req);
+                pulseIfManaged(displayId);
                 long tA11y0 = System.nanoTime();
-                JSONObject tree = buildCompactTree(displayId, Math.max(10, Math.min(250, req.optInt("max_nodes", 80))));
+                String[] fgOut = {""};
+                JSONObject rawTree = buildCompactTree(displayId, Math.max(10, Math.min(250, req.optInt("max_nodes", 80))), fgOut);
                 long a11yMs = (System.nanoTime() - tA11y0) / 1_000_000L;
+
+                long tMask0 = System.nanoTime();
+                JSONObject tree = new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawTree.toString()));
+                List<Map<String, Object>> currentNodes = jsonArrayToNodeMaps(tree.optJSONArray("nodes"));
+                List<Map<String, Object>> effectiveCurr = excludedPkgs.isEmpty()
+                        ? currentNodes
+                        : maskExcludedOrUnknownPackages(currentNodes, excludedPkgs);
+                if (!excludedPkgs.isEmpty()) {
+                    tree.put("nodes", nodeMapsToJsonArray(effectiveCurr));
+                    tree.put("returned_nodes", effectiveCurr.size());
+                }
+                JSONArray prevArr = req.optJSONArray("prev_nodes");
+                if (prevArr != null) {
+                    JSONArray redactedPrev = new JSONArray(ShaftMcpMobileAdapter.redactSensitiveNodes(prevArr.toString()));
+                    List<Map<String, Object>> prevNodes = jsonArrayToNodeMaps(redactedPrev);
+                    List<Map<String, Object>> effectivePrev = excludedPkgs.isEmpty()
+                            ? prevNodes
+                            : maskExcludedOrUnknownPackages(prevNodes, excludedPkgs);
+                    List<Map<String, Object>> changed = ShaftMcpMobileAdapter.computeChangedNodes(effectivePrev, effectiveCurr);
+                    tree.put("changed_nodes", nodeMapsToJsonArray(changed));
+                }
+                if (!excludedPkgs.isEmpty()) {
+                    JSONArray rawSom = req.optJSONArray("som_nodes");
+                    List<Map<String, Object>> somSource = rawSom != null
+                            ? jsonArrayToNodeMaps(new JSONArray(ShaftMcpMobileAdapter.redactSensitiveNodes(rawSom.toString())))
+                            : currentNodes;
+                    List<Map<String, Object>> maskedBoxes = maskExcludedOrUnknownPackages(somSource, excludedPkgs);
+                    int maskedCount = 0;
+                    for (Map<String, Object> b : maskedBoxes) {
+                        if (Boolean.TRUE.equals(b.get("masked"))) {
+                            maskedCount++;
+                        }
+                    }
+                    tree.put("som_masked", new JSONObject()
+                            .put("boxes", nodeMapsToJsonArray(maskedBoxes))
+                            .put("masked_count", maskedCount)
+                            .put("exclude_packages", new JSONArray(excludedPkgs)));
+                }
+                long maskMs = (System.nanoTime() - tMask0) / 1_000_000L;
+                String fgPkg = fgOut[0] == null ? "" : fgOut[0];
+                String reportedFg = excludedPkgs.isEmpty()
+                        ? fgPkg
+                        : (safeTrim(fgPkg).isEmpty()
+                                ? "[UNKNOWN_PACKAGE]"
+                                : (excludedPkgs.contains(safeTrim(fgPkg)) ? "[MASKED_PACKAGE]" : fgPkg));
+                JSONObject devState = new JSONObject()
+                        .put("display_id", displayId)
+                        .put("foreground_package", reportedFg)
+                        .put("sdk", Build.VERSION.SDK_INT);
                 long totalMs = (System.nanoTime() - tStart) / 1_000_000L;
                 JSONObject clocks = new JSONObject()
                         .put("dispatch_ms", 0)
                         .put("binder_ms", 0)
                         .put("a11y_ms", a11yMs)
                         .put("capture_ms", 0)
-                        .put("mask_ms", 0)
+                        .put("mask_ms", maskMs)
                         .put("total_ms", totalMs);
-                JSONObject devState = new JSONObject()
-                        .put("display_id", displayId)
-                        .put("foreground_package", queryForegroundPackageOnDisplay(displayId))
-                        .put("sdk", Build.VERSION.SDK_INT);
                 return tree.put("ok", true).put("cmd", cmd).put("device_state", devState).put("clocks_ms", clocks);
             }
 
@@ -467,6 +653,298 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return candidate;
     }
 
+    private void execTap(int displayId, int x, int y) throws Exception {
+        pulseIfManaged(displayId);
+        execProcess(Arrays.asList(
+                "/system/bin/input", "-d", String.valueOf(displayId),
+                "tap", String.valueOf(x), String.valueOf(y)), 6_000L);
+    }
+
+    private void execSwipe(int displayId, int x1, int y1, int x2, int y2, int durationMs) throws Exception {
+        pulseIfManaged(displayId);
+        execProcess(Arrays.asList(
+                "/system/bin/input", "-d", String.valueOf(displayId),
+                "swipe", String.valueOf(x1), String.valueOf(y1),
+                String.valueOf(x2), String.valueOf(y2), String.valueOf(durationMs)), 8_000L);
+    }
+
+    private boolean sleepUntilCancelled(long startCancelGen, long ms) {
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, ms));
+        while (true) {
+            if (cancelGen.get() != startCancelGen) {
+                return true;
+            }
+            long remainingNs = deadlineNs - System.nanoTime();
+            if (remainingNs <= 0L) {
+                return false;
+            }
+            long sleepMs = Math.min(100L, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNs)));
+            try {
+                Thread.sleep(sleepMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return true;
+            }
+        }
+    }
+
+    private static JSONObject scrollCancelledResult(String cmd, int displayId, int scrollsPerformed) throws Exception {
+        return new JSONObject()
+                .put("ok", false)
+                .put("cmd", cmd)
+                .put("display_id", displayId)
+                .put("found", false)
+                .put("scrolls_performed", scrollsPerformed)
+                .put("error_code", "USER_STOPPED_GUIDE")
+                .put("error", "User stopped Guide HUD; scroll loop aborted.");
+    }
+
+    private List<Map<String, Object>> querySafeNodes(int displayId, int maxNodes, Set<String> excludedPkgs) throws Exception {
+        pulseIfManaged(displayId);
+        JSONObject rawTree = buildCompactTree(displayId, maxNodes);
+        JSONObject safeTree = new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawTree.toString()));
+        List<Map<String, Object>> nodes = jsonArrayToNodeMaps(safeTree.optJSONArray("nodes"));
+        return excludedPkgs.isEmpty() ? nodes : maskExcludedOrUnknownPackages(nodes, excludedPkgs);
+    }
+
+    private static List<Map<String, Object>> maskExcludedOrUnknownPackages(
+            List<Map<String, Object>> nodes,
+            Set<String> excludedPkgs) {
+        if (excludedPkgs.isEmpty()) {
+            return nodes;
+        }
+        List<Map<String, Object>> masked = ShaftMcpMobileAdapter.maskExcludedPackages(nodes, excludedPkgs);
+        for (int i = 0; i < masked.size(); i++) {
+            Map<String, Object> m = masked.get(i);
+            if (m == null || Boolean.TRUE.equals(m.get("masked"))) continue;
+            if (nodeStr(m, "package").isEmpty()) {
+                Map<String, Object> redacted = new LinkedHashMap<>();
+                redacted.put("ref", m.getOrDefault("ref", ""));
+                redacted.put("package", "[UNKNOWN_PACKAGE]");
+                redacted.put("masked", Boolean.TRUE);
+                redacted.put("text", "[MASKED_PACKAGE]");
+                masked.set(i, redacted);
+            }
+        }
+        return masked;
+    }
+
+    private static JSONArray nodeMapsToJsonArray(List<Map<String, Object>> nodes) throws Exception {
+        return new JSONArray(ShaftMcpMobileAdapter.MiniJson.stringify(nodes, false));
+    }
+
+    private static JSONObject nodeMapToJson(Map<String, Object> node) throws Exception {
+        return new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(node, false));
+    }
+
+    static String optStrictString(JSONObject req, String key) {
+        if (req == null || !req.has(key) || req.isNull(key)) {
+            return "";
+        }
+        Object raw = req.opt(key);
+        if (!(raw instanceof String)) {
+            throw new IllegalArgumentException("INVALID_SELECTOR: '" + key + "' must be a string");
+        }
+        return (String) raw;
+    }
+
+    static Set<String> extractExcludedPackages(JSONObject req) {
+        Set<String> out = new LinkedHashSet<>();
+        if (req == null || !req.has("exclude_packages") || req.isNull("exclude_packages")) {
+            return out;
+        }
+        Object raw = req.opt("exclude_packages");
+        if (!(raw instanceof JSONArray)) {
+            throw new IllegalArgumentException(
+                    "EXCLUDE_PACKAGES_INVALID: exclude_packages must be a JSON array of non-empty package strings");
+        }
+        JSONArray arr = (JSONArray) raw;
+        for (int i = 0; i < arr.length(); i++) {
+            if (arr.isNull(i)) {
+                throw new IllegalArgumentException(
+                        "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] must be a non-empty string");
+            }
+            Object v = arr.opt(i);
+            if (!(v instanceof String)) {
+                throw new IllegalArgumentException(
+                        "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] must be a non-empty string");
+            }
+            String pkg = ((String) v).trim();
+            if (pkg.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] must not be blank");
+            }
+            out.add(pkg);
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> jsonArrayToNodeMaps(JSONArray arr) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (arr == null) return out;
+        Object parsed = ShaftMcpMobileAdapter.MiniJson.parse(arr.toString());
+        if (parsed instanceof List) {
+            for (Object item : (List<?>) parsed) {
+                if (item instanceof Map) {
+                    out.add((Map<String, Object>) item);
+                }
+            }
+        }
+        return out;
+    }
+
+    static boolean hasSelector(String text, String target, String contentDesc, String resourceId, String nodeRef) {
+        return !safeTrim(text).isEmpty()
+                || !safeTrim(target).isEmpty()
+                || !safeTrim(contentDesc).isEmpty()
+                || !safeTrim(resourceId).isEmpty()
+                || !safeTrim(nodeRef).isEmpty();
+    }
+
+    static Map<String, Object> findMatchingNode(
+            List<Map<String, Object>> nodes,
+            String text,
+            String target,
+            String contentDesc,
+            String resourceId,
+            String nodeRef) {
+        return findMatchingNode(nodes, text, target, contentDesc, resourceId, nodeRef, false);
+    }
+
+    static Map<String, Object> findMatchingNode(
+            List<Map<String, Object>> nodes,
+            String text,
+            String target,
+            String contentDesc,
+            String resourceId,
+            String nodeRef,
+            boolean forTap) {
+        String wantTextLow = safeTrim(text).toLowerCase(Locale.ROOT);
+        String wantTarget = safeTrim(target);
+        String wantTargetLow = wantTarget.toLowerCase(Locale.ROOT);
+        String wantDescLow = safeTrim(contentDesc).toLowerCase(Locale.ROOT);
+        String wantRes = safeTrim(resourceId);
+        String wantRef = safeTrim(nodeRef);
+        if (nodes == null || (wantTextLow.isEmpty() && wantTarget.isEmpty()
+                && wantDescLow.isEmpty() && wantRes.isEmpty() && wantRef.isEmpty())) {
+            return null;
+        }
+        for (Map<String, Object> n : nodes) {
+            if (n == null || Boolean.TRUE.equals(n.get("masked"))) continue;
+            boolean isPw = Boolean.TRUE.equals(n.get("password"))
+                    || Boolean.TRUE.equals(n.get("isPassword"))
+                    || Boolean.TRUE.equals(n.get("is_password"))
+                    || "password".equalsIgnoreCase(nodeStr(n, "input_type"));
+            if (forTap && (isPw || Boolean.FALSE.equals(n.get("enabled")))) continue;
+            String nRef = nodeStr(n, "ref");
+            String nId = nodeStr(n, "id");
+            String nResId = nodeStr(n, "resource_id");
+            String nTextLow = isPw ? "" : nodeStr(n, "text").toLowerCase(Locale.ROOT);
+            String nDesc = isPw ? "" : firstNonEmpty(
+                    nodeStr(n, "desc"), nodeStr(n, "content_desc"), nodeStr(n, "contentDescription"));
+            String nDescLow = nDesc.toLowerCase(Locale.ROOT);
+
+            if (!wantRef.isEmpty() && !wantRef.equals(nRef)) continue;
+            if (!wantRes.isEmpty()) {
+                boolean qualified = wantRes.contains(":id/");
+                boolean resMatch = qualified
+                        ? nResId.equals(wantRes)
+                        : (nId.equals(wantRes) || nResId.equals(wantRes) || nResId.endsWith(":id/" + wantRes));
+                if (!resMatch) {
+                    continue;
+                }
+            }
+            if (!wantDescLow.isEmpty() && !nDescLow.contains(wantDescLow)) continue;
+            if (!wantTextLow.isEmpty() && !nTextLow.contains(wantTextLow)) continue;
+            if (!wantTarget.isEmpty() && !(nTextLow.contains(wantTargetLow)
+                    || nDescLow.contains(wantTargetLow)
+                    || nId.toLowerCase(Locale.ROOT).contains(wantTargetLow)
+                    || nResId.toLowerCase(Locale.ROOT).contains(wantTargetLow)
+                    || nRef.equals(wantTarget))) {
+                continue;
+            }
+            return n;
+        }
+        return null;
+    }
+
+    static int[] computeScrollSwipe(int width, int height, String direction, int requestedDurationMs) {
+        String dir = safeTrim(direction).toLowerCase(Locale.ROOT);
+        int w = width > 0 ? width : 1080;
+        int h = height > 0 ? height : 2340;
+        int dur = Math.max(180, Math.min(5000, requestedDurationMs));
+        int[] ySpan = computeAxisSpan(h);
+        int[] xSpan = computeAxisSpan(w);
+        int cx = Math.max(1, Math.min(Math.max(1, w - 2), w / 2));
+        int cy = Math.max(1, Math.min(Math.max(1, h - 2), h / 2));
+        switch (dir) {
+            case "down":
+                return new int[]{cx, ySpan[1], cx, ySpan[0], dur};
+            case "up":
+                return new int[]{cx, ySpan[0], cx, ySpan[1], dur};
+            case "right":
+                return new int[]{xSpan[1], cy, xSpan[0], cy, dur};
+            case "left":
+                return new int[]{xSpan[0], cy, xSpan[1], cy, dur};
+            default:
+                throw new IllegalArgumentException("Invalid scroll direction: " + direction);
+        }
+    }
+
+    private static int[] computeAxisSpan(int dim) {
+        if (dim <= 3) {
+            throw new IllegalArgumentException("Display dimension too small for scroll swipe: " + dim);
+        }
+        int maxCoord = Math.max(1, dim - 2);
+        int usable = Math.max(1, maxCoord - 1);
+        int span = Math.min(usable, Math.max(120, (int) Math.round(dim * 0.50)));
+        int low = Math.max(1, (dim - span) / 2);
+        int high = Math.min(maxCoord, low + span);
+        if (high <= low) {
+            low = 1;
+            high = maxCoord;
+        }
+        return new int[]{low, high};
+    }
+
+    static int[] extractCenterFromBounds(Map<String, Object> node) {
+        if (node == null) return null;
+        Object raw = node.get("bounds");
+        if (!(raw instanceof List)) return null;
+        List<?> b = (List<?>) raw;
+        if (b.size() != 4) return null;
+        long[] v = new long[4];
+        for (int i = 0; i < 4; i++) {
+            Object item = b.get(i);
+            if (!(item instanceof Number)) return null;
+            double d = ((Number) item).doubleValue();
+            if (!Double.isFinite(d) || d < 0.0 || d > Integer.MAX_VALUE) return null;
+            v[i] = Math.round(d);
+        }
+        if (v[2] <= v[0] || v[3] <= v[1]) return null;
+        long cx = v[0] + (v[2] - v[0]) / 2L;
+        long cy = v[1] + (v[3] - v[1]) / 2L;
+        if (cx < 0L || cy < 0L || cx > Integer.MAX_VALUE || cy > Integer.MAX_VALUE) return null;
+        return new int[]{(int) cx, (int) cy};
+    }
+
+    private static String safeTrim(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static String nodeStr(Map<String, Object> node, String key) {
+        Object v = node.get(key);
+        return v instanceof String ? ((String) v).trim() : "";
+    }
+
+    private static String firstNonEmpty(String... vals) {
+        for (String v : vals) {
+            if (v != null && !v.isEmpty()) return v;
+        }
+        return "";
+    }
+
     private static String execProcess(List<String> argv, long timeoutMs) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(argv);
         pb.redirectErrorStream(true);
@@ -543,29 +1021,38 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
+    private static String findForegroundPackage(List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return "";
+        }
+        for (AccessibilityWindowInfo w : windows) {
+            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root != null && root.getPackageName() != null) {
+                    return root.getPackageName().toString();
+                }
+            }
+        }
+        return "";
+    }
+
     private String queryForegroundPackageOnDisplay(int displayId) {
         try {
-            return withDisplayWindows(displayId, windows -> {
-                if (windows == null) {
-                    return "";
-                }
-                for (AccessibilityWindowInfo w : windows) {
-                    if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                        AccessibilityNodeInfo root = w.getRoot();
-                        if (root != null && root.getPackageName() != null) {
-                            return root.getPackageName().toString();
-                        }
-                    }
-                }
-                return "";
-            });
+            return withDisplayWindows(displayId, ChaosBgUserService::findForegroundPackage);
         } catch (Throwable ignored) {
             return "";
         }
     }
 
     private JSONObject buildCompactTree(int displayId, int maxNodes) throws Exception {
+        return buildCompactTree(displayId, maxNodes, null);
+    }
+
+    private JSONObject buildCompactTree(int displayId, int maxNodes, String[] fgPkgOut) throws Exception {
         return withDisplayWindows(displayId, windows -> {
+            if (fgPkgOut != null && fgPkgOut.length > 0) {
+                fgPkgOut[0] = findForegroundPackage(windows);
+            }
             JSONArray items = new JSONArray();
             int[] totalVisited = {0};
             int[] labeledCount = {0};
@@ -574,7 +1061,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 for (int i = windows.size() - 1; i >= 0; i--) {
                     AccessibilityNodeInfo root = windows.get(i).getRoot();
                     if (root != null) {
-                        collectCompactNodes(root, 0, maxNodes, items, totalVisited, labeledCount);
+                        String rootPkg = root.getPackageName() == null ? "" : root.getPackageName().toString().trim();
+                        collectCompactNodes(root, rootPkg, 0, maxNodes, items, totalVisited, labeledCount);
                     }
                 }
             }
@@ -598,6 +1086,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private static void collectCompactNodes(
             AccessibilityNodeInfo n,
+            String inheritedPkg,
             int depth,
             int maxNodes,
             JSONArray items,
@@ -609,6 +1098,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         String text = n.getText() == null ? "" : n.getText().toString().trim();
         String desc = n.getContentDescription() == null ? "" : n.getContentDescription().toString().trim();
         String resId = n.getViewIdResourceName() == null ? "" : n.getViewIdResourceName().trim();
+        String rawPkg = n.getPackageName() == null ? "" : n.getPackageName().toString().trim();
+        String pkg = rawPkg.isEmpty() ? safeTrim(inheritedPkg) : rawPkg;
         String clsFull = n.getClassName() == null ? "" : n.getClassName().toString();
         boolean clickable = n.isClickable();
         boolean editable = n.isEditable() || clsFull.contains("EditText");
@@ -624,12 +1115,15 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 JSONObject item = new JSONObject();
                 item.put("ref", "@n" + (items.length() + 1));
                 item.put("class", shortCls);
+                if (!pkg.isEmpty()) item.put("package", pkg);
                 item.put("center", new JSONArray().put((b.left + b.right) / 2).put((b.top + b.bottom) / 2));
                 item.put("bounds", new JSONArray().put(b.left).put(b.top).put(b.right).put(b.bottom));
                 boolean isPw = n.isPassword();
                 if (isPw) item.put("password", true);
+                if (!n.isEnabled()) item.put("enabled", false);
                 if (!text.isEmpty()) item.put("text", isPw ? "[REDACTED_PASSWORD]" : text);
                 if (!desc.isEmpty()) item.put("desc", isPw ? "[REDACTED_PASSWORD]" : desc);
+                if (!resId.isEmpty()) item.put("resource_id", resId);
                 if (!shortId.isEmpty()) item.put("id", shortId);
 
                 JSONArray flags = new JSONArray();
@@ -652,7 +1146,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         for (int i = 0; i < count && items.length() < maxNodes; i++) {
             AccessibilityNodeInfo child = n.getChild(i);
             if (child != null) {
-                collectCompactNodes(child, depth + 1, maxNodes, items, totalVisited, labeledCount);
+                collectCompactNodes(child, pkg, depth + 1, maxNodes, items, totalVisited, labeledCount);
             }
         }
     }
@@ -1019,5 +1513,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private static JSONObject err(String message) throws Exception {
         return new JSONObject().put("ok", false).put("error", message);
+    }
+
+    private static JSONObject errWithCode(String cmd, String code, String message) throws Exception {
+        return new JSONObject().put("ok", false).put("cmd", cmd).put("error_code", code).put("error", message);
     }
 }

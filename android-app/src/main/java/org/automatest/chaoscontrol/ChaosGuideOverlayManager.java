@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 
 /**
  * Display-0 Click-Through Guide HUD (`execution_surface == "guide"`).
@@ -84,6 +85,10 @@ final class ChaosGuideOverlayManager {
     }
 
     JSONObject annotate(JSONObject req) {
+        return annotate(req, () -> true);
+    }
+
+    JSONObject annotate(JSONObject req, BooleanSupplier isStillActive) {
         long startNs = System.nanoTime();
         try {
             if (!canDrawOverlays()) {
@@ -95,15 +100,28 @@ final class ChaosGuideOverlayManager {
             List<GuideBox> boxes = parseBoxes(req.optJSONArray("annotations"));
             String label = req.optString("label", "ChaosControl Guide");
 
+            final AtomicBoolean cancelled = new AtomicBoolean(false);
             CountDownLatch latch = new CountDownLatch(1);
             mainHandler.post(() -> {
                 try {
+                    if (isStillActive != null && !isStillActive.getAsBoolean()) {
+                        cancelled.set(true);
+                        return;
+                    }
                     ensureWindowsAttached(boxes, label);
                 } finally {
                     latch.countDown();
                 }
             });
             latch.await(1_500L, TimeUnit.MILLISECONDS);
+            if (cancelled.get()) {
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("cmd", "guide.annotate")
+                        .put("execution_surface", "guide")
+                        .put("error_code", "USER_STOPPED_GUIDE")
+                        .put("error", "User stopped Guide HUD; annotation aborted.");
+            }
 
             double elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0;
             return new JSONObject()
