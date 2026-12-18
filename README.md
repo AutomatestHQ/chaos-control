@@ -86,6 +86,8 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 | `relay-server/` | Blind E2EE Cloud Relay (`v1.3.0`) | Pure-stdlib `asyncio` WSS/HTTPS relay with live multi-device presence (`/devices`, `/devices/heartbeat`, `/devices/rename`, `/devices/disconnect`). |
 | `scripts/ci/check_zero_pii.py` | CWE-798 & SHA-Pin Gate | Blocks tracked secrets/keystores/APKs/registries, non-example emails, hardcoded Drive IDs, `SEALED_MODE = true` in templates, and unpinned GitHub Actions. |
 
+> **Deprecated (`cloudflare-worker/`):** The legacy pre-ADR-003 single-phone Cloudflare Worker relay is disabled (`HTTP 410 Gone`, `DEPRECATED_RELAY`) because it lacks E2EE v2/v3, multi-device presence, and ADR-003 `MAX_APPROVALS=1` enforcement. Deploy `relay-server/chaos_control_relay.py` (`v1.3.0+`) via `relay-server/render.yaml` or `relay-server/install-rog-relay.sh` instead.
+
 ## Verification & Test Suite
 
 ```bash

@@ -1225,12 +1225,11 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("CWE78_CMD_REJECTED: null decrypted v3 task");
         }
         checkNoForbiddenKeysMap(taskMap);
-        int containerCount = 0;
-        if (taskMap.get("steps") != null) containerCount++;
-        if (taskMap.get("item_groups") != null) containerCount++;
-        if (taskMap.get("waves") != null) containerCount++;
-        if (containerCount > 1 || (taskMap.containsKey("cmd")
-                && (taskMap.containsKey("steps") || taskMap.containsKey("item_groups") || taskMap.containsKey("waves")))) {
+        int containerCount = (taskMap.containsKey("cmd") ? 1 : 0)
+                + (taskMap.containsKey("steps") ? 1 : 0)
+                + (taskMap.containsKey("item_groups") ? 1 : 0)
+                + (taskMap.containsKey("waves") ? 1 : 0);
+        if (containerCount > 1) {
             throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
         }
 
@@ -1275,8 +1274,8 @@ public final class ChaosEnvelopeVerifier {
                 }
                 Map<String, Object> wMap = (Map<String, Object>) wObj;
                 checkNoForbiddenKeysMap(wMap);
-                Object rawScroll = wMap.get("scroll_steps");
-                if (rawScroll != null) {
+                if (wMap.containsKey("scroll_steps")) {
+                    Object rawScroll = wMap.get("scroll_steps");
                     if (!(rawScroll instanceof List)) {
                         throw new SecurityException("CWE78_CMD_REJECTED: waves[" + w + "].scroll_steps must be an array");
                     }
@@ -1286,8 +1285,8 @@ public final class ChaosEnvelopeVerifier {
                         verifyReadOnlyInvestigationSteps(scWrap);
                     }
                 }
-                boolean hasWGroups = wMap.get("item_groups") != null;
-                boolean hasWSteps = wMap.get("steps") != null;
+                boolean hasWGroups = wMap.containsKey("item_groups");
+                boolean hasWSteps = wMap.containsKey("steps");
                 if (hasWGroups && hasWSteps) {
                     throw new SecurityException("CWE78_CMD_REJECTED: waves[" + w + "] cannot mix item_groups and steps");
                 }
@@ -1345,8 +1344,8 @@ public final class ChaosEnvelopeVerifier {
                 checkNoForbiddenKeysMap(sMap);
                 checkMobileV3Command(strVal(sMap.get("cmd"), "").trim());
             }
-            Object recNavObj = gMap.get("recovery_nav");
-            if (recNavObj != null) {
+            if (gMap.containsKey("recovery_nav")) {
+                Object recNavObj = gMap.get("recovery_nav");
                 if (!(recNavObj instanceof List)) {
                     throw new SecurityException("CWE78_CMD_REJECTED: " + label + "[" + g + "].recovery_nav must be an array");
                 }

@@ -10,6 +10,8 @@ import android.os.Looper;
 
 import org.json.JSONObject;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -18,7 +20,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import rikka.shizuku.Shizuku;
 
@@ -41,6 +47,15 @@ final class ShizukuBridgeManager {
     private final CopyOnWriteArrayList<StatusListener> listeners = new CopyOnWriteArrayList<>();
     private final ArrayDeque<String> logs = new ArrayDeque<>();
     private final Shizuku.UserServiceArgs serviceArgs;
+    private final Object takeoverLock = new Object();
+    private final AtomicLong generationEpoch = new AtomicLong(1L);
+    private final AtomicLong userStopCancelSeq = new AtomicLong(0L);
+    private final AtomicBoolean userStopRequested = new AtomicBoolean(false);
+    private final ExecutorService stopCleanupExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "chaoscontrol-stop-cleanup");
+        t.setDaemon(true);
+        return t;
+    });
 
     private volatile IChaosBgService userService;
     private volatile boolean binding = false;
@@ -106,6 +121,7 @@ final class ShizukuBridgeManager {
                 notifyListeners();
             }
         });
+        ChaosGuideOverlayManager.get(appCtx).setOnUserStopCallback(this::onUserStopGuide);
     }
 
     static ShizukuBridgeManager get(Context ctx) {
@@ -239,10 +255,132 @@ final class ShizukuBridgeManager {
         return batchLeaseWarm && isUserServiceBound();
     }
 
+    long currentGenerationEpoch() {
+        return generationEpoch.get();
+    }
+
+    long currentCancelSeq() {
+        return userStopCancelSeq.get();
+    }
+
+    long bumpTakeover() {
+        synchronized (takeoverLock) {
+            userStopRequested.set(true);
+            userStopCancelSeq.incrementAndGet();
+            return generationEpoch.incrementAndGet();
+        }
+    }
+
+    long beginBatchGeneration(Long requiredEpoch) {
+        synchronized (takeoverLock) {
+            long current = generationEpoch.get();
+            if (requiredEpoch != null && requiredEpoch < current) {
+                throw new SecurityException(
+                        "GENERATION_EPOCH_STALE: batch generation_epoch=" + requiredEpoch
+                                + " invalidated by current epoch=" + current);
+            }
+            if (userStopRequested.get() && requiredEpoch == null) {
+                throw new SecurityException(
+                        "USER_STOPPED_GUIDE: explicit resume with fresh generation_epoch required after Stop Guide");
+            }
+            userStopRequested.set(false);
+            return current;
+        }
+    }
+
+    boolean isUserStopRequested() {
+        return userStopRequested.get();
+    }
+
+    boolean isBatchCancelled(long startEpoch) {
+        synchronized (takeoverLock) {
+            return userStopRequested.get() || generationEpoch.get() != startEpoch;
+        }
+    }
+
+    static boolean isTeardownCmd(String cmd, String surface) {
+        return "stop_bg".equals(cmd)
+                || "release".equals(cmd)
+                || "guide.clear".equals(cmd)
+                || ("guide".equals(surface) && "clear".equals(cmd));
+    }
+
+    private boolean isStopCleanupCurrent(long stopEpoch) {
+        synchronized (takeoverLock) {
+            return userStopRequested.get() && generationEpoch.get() == stopEpoch;
+        }
+    }
+
+    private long enforceEpochOrStopGate(JSONObject req, boolean isTeardown) {
+        synchronized (takeoverLock) {
+            long current = generationEpoch.get();
+            if (isTeardown) {
+                return current;
+            }
+            if (req.has("generation_epoch")) {
+                Object rawEpoch = req.isNull("generation_epoch") ? null : req.opt("generation_epoch");
+                long stepEpoch = parseStrictGenerationEpoch(rawEpoch);
+                ChaosEnvelopeVerifier.validateGenerationEpoch(stepEpoch, current);
+            } else if (userStopRequested.get()) {
+                throw new SecurityException(
+                        "USER_STOPPED_GUIDE: explicit resume with fresh generation_epoch required after Stop Guide");
+            }
+            return current;
+        }
+    }
+
+    static long parseStrictGenerationEpoch(Object raw) {
+        if (raw == null || raw instanceof Boolean) {
+            throw new SecurityException("GENERATION_EPOCH_INVALID: generation_epoch must be an integer");
+        }
+        if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+            return ((Number) raw).longValue();
+        }
+        if (raw instanceof BigInteger) {
+            try {
+                return ((BigInteger) raw).longValueExact();
+            } catch (ArithmeticException ae) {
+                throw new SecurityException("GENERATION_EPOCH_INVALID: generation_epoch out of range");
+            }
+        }
+        if (raw instanceof BigDecimal) {
+            try {
+                return ((BigDecimal) raw).longValueExact();
+            } catch (ArithmeticException ae) {
+                throw new SecurityException("GENERATION_EPOCH_INVALID: generation_epoch must be an integer");
+            }
+        }
+        throw new SecurityException("GENERATION_EPOCH_INVALID: generation_epoch must be an integer");
+    }
+
+    void onUserStopGuide() {
+        final long stopEpoch = bumpTakeover();
+        clearBatchLeaseState();
+        appendLog("USER_STOPPED_GUIDE: generation_epoch=" + stopEpoch
+                + "; aborting active batch and releasing background displays.");
+        stopCleanupExec.execute(() -> {
+            if (!isStopCleanupCurrent(stopEpoch)) {
+                appendLog("Skipped stale Stop Guide cleanup for epoch=" + stopEpoch
+                        + " (current=" + generationEpoch.get() + ").");
+                return;
+            }
+            try {
+                ChaosGuideOverlayManager.get(appCtx).clear();
+            } catch (Throwable ignored) {
+            }
+            if (!isStopCleanupCurrent(stopEpoch)) {
+                return;
+            }
+            stopBgBlocking();
+        });
+    }
+
     JSONObject executeRpc(JSONObject req) {
         try {
             String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
             String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+            boolean isTeardown = isTeardownCmd(cmd, surface);
+            final long entryEpoch = enforceEpochOrStopGate(req, isTeardown);
             if ("guide.annotate".equals(cmd) || ("guide".equals(surface) && "annotate".equals(cmd))) {
                 return ChaosGuideOverlayManager.get(appCtx).annotate(req);
             }
@@ -259,18 +397,29 @@ final class ShizukuBridgeManager {
                         .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
             }
 
-            touchBatchLease();
+            if (!isTeardown) {
+                touchBatchLease();
+            }
             boolean warmHit = isUserServiceBound();
             long t0 = System.nanoTime();
             IChaosBgService svc = awaitService(6_000L);
             long binderMs = (System.nanoTime() - t0) / 1_000_000L;
+            if (!isTeardown) {
+                synchronized (takeoverLock) {
+                    if (generationEpoch.get() != entryEpoch) {
+                        throw new SecurityException(
+                                "GENERATION_EPOCH_STALE: step invalidated during bind (entry="
+                                        + entryEpoch + ", current=" + generationEpoch.get() + ")");
+                    }
+                    enforceEpochOrStopGate(req, false);
+                }
+            }
             String raw = svc.executeJson(req.toString());
             JSONObject resp = new JSONObject(raw);
             resp.put("warm_binder_hit", warmHit);
             resp.put("binder_ms", binderMs);
             if ("stop_bg".equals(cmd) || "release".equals(cmd)) {
-                batchLeaseWarm = false;
-                mainHandler.removeCallbacks(batchWatchdogTask);
+                clearBatchLeaseState();
             }
             appendLog("RPC " + cmd + " -> ok=" + resp.optBoolean("ok", false)
                     + (resp.has("display_id") ? " (display " + resp.optInt("display_id") + ")" : ""));
@@ -286,17 +435,19 @@ final class ShizukuBridgeManager {
     }
 
     void releaseBackgroundScreensNow() {
-        new Thread(() -> {
-            IChaosBgService svc = userService;
-            if (svc != null && svc.asBinder().pingBinder()) {
-                try {
-                    svc.executeJson("{\"cmd\":\"stop_bg\"}");
-                    appendLog("Released all background VirtualDisplays.");
-                } catch (Throwable t) {
-                    appendLog("stop_bg failed: " + t.getMessage());
-                }
+        stopCleanupExec.execute(this::stopBgBlocking);
+    }
+
+    private void stopBgBlocking() {
+        IChaosBgService svc = userService;
+        if (svc != null && svc.asBinder().pingBinder()) {
+            try {
+                svc.executeJson("{\"cmd\":\"stop_bg\"}");
+                appendLog("Released all background VirtualDisplays.");
+            } catch (Throwable t) {
+                appendLog("stop_bg failed: " + t.getMessage());
             }
-        }, "chaoscontrol-stop-bg").start();
+        }
     }
 
     void unbindCleanly() {

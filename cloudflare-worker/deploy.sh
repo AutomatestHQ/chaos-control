@@ -1,13 +1,5 @@
 #!/usr/bin/env bash
-# Deploy ChaosControl Durable Object Relay to Cloudflare Workers
+# Deprecated: pre-ADR-003 single-phone Cloudflare Worker relay is disabled.
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
-VAULT_JSON="${1:-../chaos-control-pairing-vault.json}"
-if [ -f "$VAULT_JSON" ]; then
-  SECRET="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["relay_secret_hex"])' "$VAULT_JSON")"
-  npx wrangler deploy
-  printf '%s' "$SECRET" | npx wrangler secret put RELAY_SECRET
-else
-  echo "Usage: ./deploy.sh <path-to-chaos-control-pairing-vault.json>" >&2
-  exit 1
-fi
+echo "ERROR: cloudflare-worker/ is deprecated and disabled (pre-ADR-003). Deploy relay-server/chaos_control_relay.py via relay-server/render.yaml or relay-server/install-rog-relay.sh instead." >&2
+exit 1
