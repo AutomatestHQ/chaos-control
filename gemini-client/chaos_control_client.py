@@ -166,7 +166,8 @@ def main(argv: list[str] | None = None) -> int:
         spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
         if _cc is not None:
             _cc.validate_phase0_investigate_steps(spec)
-        body = {"phase": "INVESTIGATE", "steps": spec.get("steps", spec if isinstance(spec, list) else [spec]), "stop_bg_on_complete": True}
+        ro_steps = spec if isinstance(spec, list) else spec.get("steps", [spec])
+        body = {"phase": "INVESTIGATE", "steps": ro_steps, "stop_bg_on_complete": True}
         res = _http_json("POST", f"{base_url}/batch", secret, payload=body, ca_file=args.ca_cert)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1

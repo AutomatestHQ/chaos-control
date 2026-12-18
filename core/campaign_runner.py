@@ -336,6 +336,13 @@ class CampaignRunner:
             raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "CampaignApprovalLease required")
         self.budget_guard.lock_from_lease(lease)
 
+        containers = [k for k in ("steps", "item_groups", "waves") if plan.get(k) is not None]
+        if len(containers) > 1 or ("cmd" in plan and ("item_groups" in plan or "waves" in plan)):
+            raise cc.ChaosSecurityError(
+                "PAYLOAD_INVALID",
+                f"Campaign plan cannot mix action containers {containers}",
+            )
+
         approved_items = plan.get("approved_items")
         if approved_items is None:
             approved_items = plan.get("waves") or plan.get("item_groups") or plan.get("steps") or []

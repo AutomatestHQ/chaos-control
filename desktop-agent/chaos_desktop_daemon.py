@@ -359,12 +359,14 @@ class StandaloneDesktopDaemon:
                     now_ms=now_ms,
                 )
                 scrubbed_out = scrub_sensitive_telemetry(exec_res)
+                exec_status = str(exec_res.get("status") or "completed")
+                exec_ok = bool(exec_res.get("ok", True))
                 result_doc = {
                     "task_id": task_id,
                     "target_nickname": self.nickname,
                     "target_slot": "desktop",
-                    "status": "completed",
-                    "ok": True,
+                    "status": exec_status,
+                    "ok": exec_ok,
                     "hitl_prompts_triggered": 0,
                     "approvals_during_execution": int(exec_res.get("approvals_during_execution", 0)),
                     "approvals_after_execution": int(exec_res.get("approvals_after_execution", 0)),

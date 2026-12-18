@@ -612,6 +612,7 @@ class CampaignLeaseLedger:
         device_id: str = "mobile",
         session_id: str = "",
         now_ms: int | None = None,
+        approved_steps: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Verify an active lease for an individual /rpc step within the current wave."""
         if not isinstance(lease_dict, dict):
@@ -622,13 +623,24 @@ class CampaignLeaseLedger:
         cid = str(lease_dict.get("campaign_id") or "").strip()
         existing = self._entries.get((dev_key, cid))
         if existing is None:
-            return self.register_or_verify_wave(
+            rec = self.register_or_verify_wave(
                 lease_dict,
                 device_id=device_id,
                 session_id=session_id,
                 now_ms=ts,
                 source="rpc",
             )
+            existing = self._entries[(dev_key, cid)]
+            existing["steps_sha256"] = str(lease_dict.get("steps_sha256") or "").strip().lower()
+            if isinstance(approved_steps, list):
+                existing["approved_step_digests"] = {
+                    hashlib.sha256(
+                        json.dumps(s, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()
+                    for s in approved_steps
+                    if isinstance(s, dict)
+                }
+            return {k: v for k, v in existing.items() if k != "executed_waves"}
         pdig = str(lease_dict.get("plan_digest_sha256") or "").strip().lower()
         wave_idx = int(lease_dict.get("wave_index", 0))
         max_waves = int(lease_dict.get("max_waves", 16))
@@ -676,28 +688,81 @@ def _is_mutating_rpc_payload(payload: dict[str, Any], *, slot: str | None = "mob
     return cmd not in _FALLBACK_READONLY_OPS
 
 
+def _canonical_steps_sha256_fallback(steps_list: list[Any]) -> str:
+    canonical = json.dumps(steps_list, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _lease_err_code(msg: str) -> str:
+    if "PHASE0_MUTATION_FORBIDDEN" in msg:
+        return "PHASE0_MUTATION_FORBIDDEN"
+    if "STEPS_DIGEST_MISMATCH" in msg or "PAYLOAD_INVALID" in msg:
+        return "STEPS_DIGEST_MISMATCH"
+    if "PLAN_DIGEST_MISMATCH" in msg:
+        return "PLAN_DIGEST_MISMATCH"
+    return "UNLEASED_MUTATION_FORBIDDEN"
+
+
+def _verify_plaintext_rpc_step_digest(
+    payload: dict[str, Any],
+    lease_obj: dict[str, Any],
+    ledger_rec: dict[str, Any] | None = None,
+) -> None:
+    """Bind plaintext /rpc payload to campaign_lease.steps_sha256 (or pre-verified approved_step_digests)."""
+    lease_steps_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
+    if len(lease_steps_sha) != 64:
+        raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex steps_sha256")
+    rpc_step = {
+        k: v
+        for k, v in payload.items()
+        if k not in ("campaign_lease", "target_nickname", "session_id", "timeout_ms", "phase")
+    }
+    single_sha = (
+        _chaos_crypto.compute_steps_sha256([rpc_step])
+        if _chaos_crypto is not None
+        else _canonical_steps_sha256_fallback([rpc_step])
+    )
+    if hmac.compare_digest(lease_steps_sha.encode("ascii"), single_sha.encode("ascii")):
+        return
+    approved_digests = (ledger_rec or {}).get("approved_step_digests")
+    if isinstance(approved_digests, set):
+        step_sha = hashlib.sha256(
+            json.dumps(rpc_step, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        if step_sha in approved_digests:
+            return
+    raise ValueError("STEPS_DIGEST_MISMATCH: /rpc payload does not match campaign_lease.steps_sha256")
+
+
 def _verify_plaintext_lease_digests(
     doc: dict[str, Any],
     lease_obj: dict[str, Any],
 ) -> None:
     """Verify steps_sha256 (and plan_digest_sha256 when approved_items given) on plaintext /batch or Drive tasks."""
-    if _chaos_crypto is None:
-        return
+    containers = [k for k in ("steps", "item_groups", "waves") if doc.get(k) is not None]
+    if len(containers) > 1:
+        raise ValueError(f"STEPS_DIGEST_MISMATCH: payload cannot mix action containers {containers}")
     lease_steps_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
     if isinstance(doc.get("item_groups"), list):
-        _chaos_crypto.validate_task_commands_v3({"item_groups": doc["item_groups"]}, "mobile")
-        actual_steps_sha = _chaos_crypto.compute_steps_sha256({"item_groups": doc["item_groups"]})
+        if _chaos_crypto is not None:
+            _chaos_crypto.validate_task_commands_v3({"item_groups": doc["item_groups"]}, "mobile")
+            actual_steps_sha = _chaos_crypto.compute_steps_sha256({"item_groups": doc["item_groups"]})
+        else:
+            actual_steps_sha = _canonical_steps_sha256_fallback(doc["item_groups"])
         if not lease_steps_sha or not hmac.compare_digest(
             lease_steps_sha.encode("ascii"), actual_steps_sha.encode("ascii")
         ):
             raise ValueError("STEPS_DIGEST_MISMATCH: item_groups digest does not match campaign_lease.steps_sha256")
     elif isinstance(doc.get("steps"), list):
-        actual_steps_sha = _chaos_crypto.compute_steps_sha256({"steps": doc["steps"]})
-        if lease_steps_sha and not hmac.compare_digest(
+        if _chaos_crypto is not None:
+            actual_steps_sha = _chaos_crypto.compute_steps_sha256({"steps": doc["steps"]})
+        else:
+            actual_steps_sha = _canonical_steps_sha256_fallback(doc["steps"])
+        if not lease_steps_sha or not hmac.compare_digest(
             lease_steps_sha.encode("ascii"), actual_steps_sha.encode("ascii")
         ):
             raise ValueError("STEPS_DIGEST_MISMATCH: steps digest does not match campaign_lease.steps_sha256")
-    if "approved_items" in doc:
+    if "approved_items" in doc and _chaos_crypto is not None:
         pdig = str(lease_obj.get("plan_digest_sha256") or "").strip().lower()
         actual_pdig = _chaos_crypto.compute_plan_digest_sha256(doc["approved_items"])
         if not hmac.compare_digest(pdig.encode("ascii"), actual_pdig.encode("ascii")):
@@ -1866,7 +1931,6 @@ async def _execute_drive_task_payload(
         steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
         if (
             not isinstance(lease_doc, dict)
-            and os.environ.get("CHAOS_TEST_LOOPBACK_ONLY") != "1"
             and any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
         ):
             return {
@@ -2891,12 +2955,14 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 lease_obj = payload.get("campaign_lease")
                 if isinstance(lease_obj, dict):
                     try:
-                        state.campaign_ledger.verify_active_step_lease(
+                        ledger_rec = state.campaign_ledger.verify_active_step_lease(
                             lease_obj,
                             device_id=str(payload.get("target_nickname") or "mobile"),
                             session_id=str(payload.get("session_id") or ""),
                             now_ms=state.now_ms(),
                         )
+                        if _is_mutating_rpc_payload(payload, slot="mobile"):
+                            _verify_plaintext_rpc_step_digest(payload, lease_obj, ledger_rec)
                     except CampaignBudgetConflictError as exc:
                         await _send_http_json(
                             writer,
@@ -2906,14 +2972,15 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         )
                         return
                     except Exception as exc:
+                        msg = str(exc)
                         await _send_http_json(
                             writer,
                             403,
                             "Forbidden",
-                            {"ok": False, "error_code": "UNLEASED_MUTATION_FORBIDDEN", "error": str(exc)},
+                            {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
                         )
                         return
-                elif _is_mutating_rpc_payload(payload, slot="mobile") and os.environ.get("CHAOS_TEST_LOOPBACK_ONLY") != "1":
+                elif _is_mutating_rpc_payload(payload, slot="mobile"):
                     await _send_http_json(
                         writer,
                         403,
@@ -3087,7 +3154,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 )
                 return
             has_mut = any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
-            if has_mut and not isinstance(lease_obj, dict) and os.environ.get("CHAOS_TEST_LOOPBACK_ONLY") != "1":
+            if has_mut and not isinstance(lease_obj, dict):
                 await _send_http_json(
                     writer,
                     403,
@@ -3120,8 +3187,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     return
                 except Exception as exc:
                     msg = str(exc)
-                    err_code = "STEPS_DIGEST_MISMATCH" if "STEPS_DIGEST_MISMATCH" in msg else "UNLEASED_MUTATION_FORBIDDEN"
-                    await _send_http_json(writer, 403, "Forbidden", {"ok": False, "error_code": err_code, "error": msg})
+                    await _send_http_json(writer, 403, "Forbidden", {"ok": False, "error_code": _lease_err_code(msg), "error": msg})
                     return
 
             if not state.is_mobile_online():

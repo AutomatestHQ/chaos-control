@@ -1543,6 +1543,17 @@ def compute_steps_sha256(steps_or_task: list[dict[str, Any]] | dict[str, Any] | 
     Matches Java 17 ChaosEnvelopeVerifier.computeCanonicalStepsSha256 byte-for-byte.
     """
     if isinstance(steps_or_task, dict):
+        containers = [k for k in ("steps", "item_groups", "waves") if steps_or_task.get(k) is not None]
+        if len(containers) > 1:
+            raise ChaosSecurityError(
+                "PAYLOAD_INVALID",
+                f"Task payload cannot mix action containers {containers}",
+            )
+        if "cmd" in steps_or_task and ("item_groups" in steps_or_task or "waves" in steps_or_task):
+            raise ChaosSecurityError(
+                "PAYLOAD_INVALID",
+                "Task payload cannot mix top-level 'cmd' with 'item_groups' or 'waves'",
+            )
         raw_steps = steps_or_task.get("steps")
         if isinstance(raw_steps, list):
             steps_list = raw_steps
@@ -1725,6 +1736,12 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
         )
 
     allowed_for_slot = MOBILE_ALLOWED_V3_COMMANDS if slot == "mobile" else DESKTOP_ALLOWED_V3_COMMANDS
+    containers = [k for k in ("steps", "item_groups", "waves") if task_dict.get(k) is not None]
+    if len(containers) > 1 or ("cmd" in task_dict and ("item_groups" in task_dict or "waves" in task_dict)):
+        raise ChaosSecurityError(
+            "PAYLOAD_INVALID",
+            "Task payload cannot mix 'cmd', 'steps', 'item_groups', or 'waves'",
+        )
     has_action = False
 
     def _check_single_cmd(cmd_val: str, obj: dict[str, Any], step_idx: int) -> None:
@@ -2686,13 +2703,14 @@ def open_and_verify_envelope_v3_with_lease(
                 )
 
     lease: BatchApprovalLease | CampaignApprovalLease | None = None
+    single_cmd_step = (
+        [{"cmd": task_dict["cmd"], **{k: v for k, v in task_dict.items() if k not in ("cmd", "task_id", "stop_bg_on_complete")}}]
+        if "cmd" in task_dict
+        else []
+    )
     if isinstance(raw_campaign_lease, dict):
         raw_steps = task_dict.get("steps")
-        lease_steps = (
-            raw_steps
-            if isinstance(raw_steps, list)
-            else ([{"cmd": task_dict["cmd"]}] if "cmd" in task_dict else [])
-        )
+        lease_steps = raw_steps if isinstance(raw_steps, list) else single_cmd_step
         lease_obj = CampaignApprovalLease.from_dict(
             raw_campaign_lease,
             target_nickname=target_nickname,
@@ -2710,11 +2728,7 @@ def open_and_verify_envelope_v3_with_lease(
         lease = lease_obj
     elif batch_preauthorized:
         raw_steps = task_dict.get("steps")
-        lease_steps = (
-            raw_steps
-            if isinstance(raw_steps, list)
-            else ([{"cmd": task_dict["cmd"]}] if "cmd" in task_dict else [])
-        )
+        lease_steps = raw_steps if isinstance(raw_steps, list) else single_cmd_step
         lease = BatchApprovalLease(
             task_id=task_id,
             target_nickname=target_nickname,

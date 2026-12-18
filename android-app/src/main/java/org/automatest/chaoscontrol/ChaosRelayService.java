@@ -297,15 +297,27 @@ public final class ChaosRelayService extends Service {
                 return executeSingleNormalizedRpc(mgr, innerTask);
             }
 
+            Object parsedUnsealed = ShaftMcpMobileAdapter.MiniJson.parse(payload.toString());
+            java.util.Map<String, Object> unsealedMap = (parsedUnsealed instanceof java.util.Map)
+                    ? (java.util.Map<String, Object>) parsedUnsealed
+                    : java.util.Collections.emptyMap();
             if ("INVESTIGATE".equalsIgnoreCase(payload.optString("phase", ""))) {
-                Object parsedPayload = ShaftMcpMobileAdapter.MiniJson.parse(payload.toString());
-                if (parsedPayload instanceof java.util.Map) {
-                    ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(
-                            (java.util.Map<String, Object>) parsedPayload);
-                }
+                ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(unsealedMap);
             }
-            if (ChaosEnvelopeVerifier.hasAnyMutatingJson(payload) && payload.optJSONObject("campaign_lease") == null) {
-                throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: mutating RPC requires CampaignApprovalLease");
+            if (ChaosEnvelopeVerifier.hasAnyMutatingJson(payload)) {
+                Object rawLease = unsealedMap.get("campaign_lease");
+                if (!(rawLease instanceof java.util.Map)) {
+                    throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: mutating RPC requires CampaignApprovalLease");
+                }
+                java.util.Map<String, Object> stepOnly = new java.util.LinkedHashMap<>(unsealedMap);
+                stepOnly.remove("campaign_lease");
+                stepOnly.remove("phase");
+                String stepDigest = ChaosEnvelopeVerifier.computeCanonicalStepsSha256(
+                        java.util.Collections.singletonMap("steps", java.util.Collections.singletonList(stepOnly)));
+                envelopeVerifier.verifyCampaignLeaseOnly(
+                        (java.util.Map<String, Object>) rawLease,
+                        stepDigest,
+                        System.currentTimeMillis());
             }
             ChaosEnvelopeVerifier.validateAllowlistedCommands(payload);
             return executeSingleNormalizedRpc(mgr, payload);
@@ -370,9 +382,7 @@ public final class ChaosRelayService extends Service {
         try {
             for (int i = 0; i < steps.length(); i++) {
                 JSONObject rawStep = steps.getJSONObject(i);
-                JSONObject step = v3Preauthorized
-                        ? new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()))
-                        : rawStep;
+                JSONObject step = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(rawStep.toString()));
                 if (!v3Preauthorized && ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
                     throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased mutating step at index " + i);
                 }

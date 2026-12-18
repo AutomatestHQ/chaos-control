@@ -707,6 +707,9 @@ public final class ChaosEnvelopeVerifier {
 
             validateAllowlistedV3MobileMap(taskMap);
             if ("INVESTIGATE".equals(cleanPhase)) {
+                if (campaignLeaseMap != null) {
+                    throw new SecurityException("CAMPAIGN_LEASE_INVALID: Phase 0 INVESTIGATE must not include campaign_lease");
+                }
                 verifyReadOnlyInvestigationSteps(taskMap);
             }
             if (campaignLeaseMap != null) {
@@ -968,14 +971,31 @@ public final class ChaosEnvelopeVerifier {
         return VerifierJson.canonicalize(aadMap).getBytes(StandardCharsets.UTF_8);
     }
 
+    public void verifyCampaignLeaseOnly(Map<String, Object> leaseMap, String payloadStepsSha256, long nowMs) {
+        synchronized (replayLock) {
+            registerOrVerifyCampaignLeaseLocked(leaseMap, payloadStepsSha256 == null ? "" : payloadStepsSha256, nowMs);
+        }
+    }
+
     @SuppressWarnings("unchecked")
     public static String computeCanonicalStepsSha256(Map<String, Object> taskMap) {
+        int containerCount = 0;
+        if (taskMap != null) {
+            if (taskMap.get("steps") != null) containerCount++;
+            if (taskMap.get("item_groups") != null) containerCount++;
+            if (taskMap.get("waves") != null) containerCount++;
+            if (containerCount > 1 || (taskMap.containsKey("cmd") && (taskMap.get("item_groups") != null || taskMap.get("waves") != null))) {
+                throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
+            }
+        }
         Object stepsObj = taskMap == null ? null : taskMap.get("steps");
         List<?> stepsList;
         if (stepsObj instanceof List) {
             stepsList = (List<?>) stepsObj;
         } else if (taskMap != null && taskMap.get("item_groups") instanceof List) {
             stepsList = (List<?>) taskMap.get("item_groups");
+        } else if (taskMap != null && taskMap.get("waves") instanceof List) {
+            stepsList = (List<?>) taskMap.get("waves");
         } else {
             stepsList = Collections.emptyList();
         }
@@ -990,6 +1010,13 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("CWE78_CMD_REJECTED: null decrypted v3 task");
         }
         checkNoForbiddenKeysMap(taskMap);
+        int containerCount = 0;
+        if (taskMap.get("steps") != null) containerCount++;
+        if (taskMap.get("item_groups") != null) containerCount++;
+        if (taskMap.get("waves") != null) containerCount++;
+        if (containerCount > 1 || (taskMap.containsKey("cmd") && (taskMap.get("item_groups") != null || taskMap.get("waves") != null))) {
+            throw new SecurityException("CWE78_CMD_REJECTED: cannot mix cmd, steps, item_groups, and waves");
+        }
 
         boolean hasAction = false;
         if (taskMap.containsKey("cmd")) {

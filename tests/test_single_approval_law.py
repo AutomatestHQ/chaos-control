@@ -1071,6 +1071,103 @@ public final class SalJavaHarness {{
             else:
                 relay.os.environ["GEMINI_API_KEY"] = saved_key
 
+    async def test_r2_mixed_container_and_relay_rpc_steps_digest_enforcement(self) -> None:
+        await self._attach_mock_phone()
+
+        # 1. Mixed action containers (steps + item_groups / waves) rejected in crypto + runner
+        mixed_plan = {
+            "campaign_id": "camp-mixed-01",
+            "steps": [{"cmd": "ping"}],
+            "item_groups": [{"item_id": "x", "steps": [{"cmd": "tap", "x": 1, "y": 2}]}],
+        }
+        with self.assertRaises(cc.ChaosSecurityError) as mix_err:
+            cc.compute_steps_sha256(mixed_plan)
+        self.assertEqual(mix_err.exception.code, "PAYLOAD_INVALID")
+
+        ok_plan = {"campaign_id": "camp-mixed-02", "steps": [{"cmd": "ping"}]}
+        ok_lease = CampaignRunner().seal_lease(
+            ok_plan,
+            campaign_id="camp-mixed-02",
+            target_nickname="rog",
+            target_slot="desktop",
+            target_device_spki_sha256=self.desk_entry["spki_sha256"],
+            now_ms=FIXED_NOW_MS,
+        )
+        with self.assertRaises(cc.ChaosSecurityError):
+            CampaignRunner().run_preapproved_campaign(
+                {**mixed_plan, "approved_items": ok_plan["steps"]},
+                ok_lease,
+                step_executor=lambda s, _w, _s: {"ok": True},
+                stop_bg_fn=lambda: None,
+                now_ms=FIXED_NOW_MS + 100,
+            )
+
+        # 2. Plaintext /rpc rejects mutating tap under a ping-only lease (403 STEPS_DIGEST_MISMATCH)
+        now_ms = int(round(self.state.now_ms()))
+        ping_lease = CampaignRunner().seal_lease(
+            {"steps": [{"cmd": "ping"}]},
+            campaign_id="camp-rpc-ping",
+            target_nickname="s26",
+            target_slot="mobile",
+            target_device_spki_sha256=self.mob_entry["spki_sha256"],
+            now_ms=now_ms,
+        )
+        c_sw, r_sw = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/rpc",
+            {"cmd": "tap", "x": 100, "y": 200, "campaign_lease": ping_lease.to_wire_dict()},
+        )
+        self.assertEqual(c_sw, 403)
+        self.assertEqual(r_sw.get("error_code"), "STEPS_DIGEST_MISMATCH")
+
+        # Valid matching /rpc lease succeeds (200 OK)
+        tap_step = {"cmd": "tap", "x": 100, "y": 200}
+        tap_lease = CampaignRunner().seal_lease(
+            {"steps": [tap_step]},
+            campaign_id="camp-rpc-tap",
+            target_nickname="s26",
+            target_slot="mobile",
+            target_device_spki_sha256=self.mob_entry["spki_sha256"],
+            now_ms=now_ms,
+        )
+        c_tap, r_tap = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/rpc",
+            {**tap_step, "campaign_lease": tap_lease.to_wire_dict()},
+        )
+        self.assertEqual(c_tap, 200, msg=r_tap)
+
+        # 3. Plaintext /batch steps[] rejects empty steps_sha256 (403 STEPS_DIGEST_MISMATCH)
+        bad_wire = dict(tap_lease.to_wire_dict(), steps_sha256="")
+        c_empty_sha, r_empty_sha = await asyncio.to_thread(
+            _http_call,
+            "POST",
+            f"{self.relay_url}/batch",
+            {"steps": [tap_step], "campaign_lease": bad_wire},
+        )
+        self.assertEqual(c_empty_sha, 403)
+        self.assertEqual(r_empty_sha.get("error_code"), "STEPS_DIGEST_MISMATCH")
+
+        # 4. CHAOS_TEST_LOOPBACK_ONLY=1 does NOT bypass unleased /rpc
+        saved_lb = relay.os.environ.get("CHAOS_TEST_LOOPBACK_ONLY")
+        relay.os.environ["CHAOS_TEST_LOOPBACK_ONLY"] = "1"
+        try:
+            c_lb, r_lb = await asyncio.to_thread(
+                _http_call,
+                "POST",
+                f"{self.relay_url}/rpc",
+                {"cmd": "tap", "x": 5, "y": 5},
+            )
+            self.assertEqual(c_lb, 403)
+            self.assertEqual(r_lb.get("error_code"), "UNLEASED_MUTATION_FORBIDDEN")
+        finally:
+            if saved_lb is None:
+                relay.os.environ.pop("CHAOS_TEST_LOOPBACK_ONLY", None)
+            else:
+                relay.os.environ["CHAOS_TEST_LOOPBACK_ONLY"] = saved_lb
+
     def test_static_ci_gate_passes(self) -> None:
         self.assertEqual(check_single_approval_law.audit_single_approval_law(REPO_ROOT), [])
 
