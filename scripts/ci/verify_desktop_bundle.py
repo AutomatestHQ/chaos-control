@@ -261,6 +261,17 @@ def run_verify_temp(repo_root: Path) -> dict[str, Any]:
             if any(dest_dir.rglob(forbidden_dir)):
                 raise RuntimeError(f"Forbidden directory {forbidden_dir} found inside {dest_dir}")
 
+        p_cli = subprocess.run(
+            [str(symlink_path), "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if p_cli.returncode != 0:
+            raise RuntimeError(
+                f"Installed symlink wrapper {symlink_path} --help failed:\n{p_cli.stdout}\n{p_cli.stderr}"
+            )
+
         return {
             "ok": True,
             "bundled_files": build_info["file_count"],

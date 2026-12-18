@@ -72,10 +72,12 @@ if [[ ! -f "$MANIFEST" ]] || [[ ! -s "$MANIFEST" ]]; then
   exit 1
 fi
 
-# Fail-closed verification: SHA256SUMS.txt integrity, path traversal guard, and required core files.
+# Fail-closed verification: SHA256SUMS.txt integrity, path traversal guard,
+# required core files, and zero unverified payload files.
 python3 - "$SOURCE_DIR" "$MANIFEST" <<'PY'
 import hashlib
 import hmac
+import os
 import re
 import sys
 from pathlib import Path
@@ -91,6 +93,23 @@ REQUIRED_CORE_FILES = (
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",
 )
+
+PAYLOAD_FILES = (
+    "chaos-control",
+    "upgrade-desktop.sh",
+    "LICENSE",
+    "README.md",
+)
+PAYLOAD_DIRS = (
+    "scripts",
+    "core",
+    "security",
+    "desktop-agent",
+    "relay-server",
+    "docs",
+)
+EXCLUDED_DIRS = {"__pycache__", ".secrets", "secrets", ".pytest_cache"}
+EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 
 LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
 
@@ -160,6 +179,33 @@ for req in REQUIRED_CORE_FILES:
         print(f"[ERROR] Required core file not covered by SHA256SUMS.txt: {req}", file=sys.stderr)
         sys.exit(1)
 
+# Fail closed if any non-excluded payload file is missing from SHA256SUMS.txt.
+for fname in PAYLOAD_FILES:
+    if (source_dir / fname).is_file() and fname not in verified_paths:
+        print(f"[ERROR] Unverified payload file missing from SHA256SUMS.txt: {fname}", file=sys.stderr)
+        sys.exit(1)
+
+for dname in PAYLOAD_DIRS:
+    src_root = source_dir / dname
+    if not src_root.is_dir():
+        continue
+    for cur_root, dirnames, filenames in os.walk(src_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        cur_p = Path(cur_root)
+        for fn in sorted(filenames):
+            if fn.endswith(EXCLUDED_SUFFIXES):
+                continue
+            src_file = cur_p / fn
+            if not src_file.is_file():
+                continue
+            rel_posix = src_file.relative_to(source_dir).as_posix()
+            if rel_posix not in verified_paths:
+                print(
+                    f"[ERROR] Unverified payload file missing from SHA256SUMS.txt: {rel_posix}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
 print(f"[OK] Verified {len(verified_paths)} bundle file(s) and all {len(REQUIRED_CORE_FILES)} core modules.")
 PY
 
@@ -171,10 +217,12 @@ mkdir -p "$DEST" "$BIN_DIR"
 DEST="$(cd "$DEST" && pwd -P)"
 BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
 
-# Idempotently copy payload without --delete, excluding __pycache__, *.pyc, .secrets, secrets.
+# Idempotently copy ONLY verified payload files + SHA256SUMS.txt without --delete,
+# excluding __pycache__, *.pyc, .secrets, secrets.
 # Preserves ~/.chaos-control/secrets, ~/.config/chaos-control/.secrets/, chaos-terminal.service, and tmux unconditionally.
-python3 - "$SOURCE_DIR" "$DEST" <<'PY'
+python3 - "$SOURCE_DIR" "$DEST" "$MANIFEST" <<'PY'
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -182,24 +230,38 @@ from pathlib import Path
 
 source_dir = Path(sys.argv[1]).resolve()
 dest_dir = Path(sys.argv[2]).resolve()
+manifest_path = Path(sys.argv[3]).resolve()
 
-PAYLOAD_FILES = (
+PAYLOAD_FILES = {
     "chaos-control",
     "upgrade-desktop.sh",
     "LICENSE",
     "README.md",
-    "SHA256SUMS.txt",
-)
-PAYLOAD_DIRS = (
+}
+PAYLOAD_DIRS = {
     "scripts",
     "core",
     "security",
     "desktop-agent",
     "relay-server",
     "docs",
-)
+}
 EXCLUDED_DIRS = {"__pycache__", ".secrets", "secrets", ".pytest_cache"}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
+LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
+
+
+def _is_allowed_payload_rel(rel: str) -> bool:
+    parts = Path(rel).parts
+    if not parts:
+        return False
+    if any(part in EXCLUDED_DIRS for part in parts):
+        return False
+    if parts[-1].endswith(EXCLUDED_SUFFIXES):
+        return False
+    if len(parts) == 1:
+        return parts[0] in PAYLOAD_FILES
+    return parts[0] in PAYLOAD_DIRS
 
 
 def _copy_file_atomic(src: Path, dst: Path) -> None:
@@ -219,31 +281,30 @@ def _copy_file_atomic(src: Path, dst: Path) -> None:
         raise
 
 
+verified_rels: list[str] = []
+for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
+    line = raw_line.strip()
+    if not line:
+        continue
+    m = LINE_RE.fullmatch(line)
+    if not m:
+        continue
+    rel = "/".join(Path(m.group(2)).parts)
+    if _is_allowed_payload_rel(rel):
+        verified_rels.append(rel)
+
 copied = 0
-for fname in PAYLOAD_FILES:
-    src = source_dir / fname
-    if src.is_file():
-        _copy_file_atomic(src, dest_dir / fname)
+for rel in sorted(set(verified_rels)):
+    src_file = source_dir / rel
+    if src_file.is_file():
+        _copy_file_atomic(src_file, dest_dir / rel)
         copied += 1
 
-for dname in PAYLOAD_DIRS:
-    src_root = source_dir / dname
-    if not src_root.is_dir():
-        continue
-    for cur_root, dirnames, filenames in os.walk(src_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
-        cur_p = Path(cur_root)
-        for fn in sorted(filenames):
-            if fn.endswith(EXCLUDED_SUFFIXES):
-                continue
-            src_file = cur_p / fn
-            if not src_file.is_file():
-                continue
-            rel = src_file.relative_to(source_dir)
-            _copy_file_atomic(src_file, dest_dir / rel)
-            copied += 1
+if manifest_path.is_file():
+    _copy_file_atomic(manifest_path, dest_dir / "SHA256SUMS.txt")
+    copied += 1
 
-print(f"[OK] Synced {copied} payload file(s) into {dest_dir}")
+print(f"[OK] Synced {copied} verified payload file(s) into {dest_dir}")
 PY
 
 chmod +x "$DEST/chaos-control" "$DEST/upgrade-desktop.sh"

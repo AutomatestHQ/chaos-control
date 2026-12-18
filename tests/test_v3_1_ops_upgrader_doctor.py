@@ -133,6 +133,26 @@ class DesktopUpgraderAndBundleTests(unittest.TestCase):
             self.assertTrue(os.access(dest_dir / "chaos-control", os.X_OK))
             self.assertTrue(os.access(dest_dir / "upgrade-desktop.sh", os.X_OK))
 
+            # Execute installed symlinked wrapper from $BIN_DIR to prove portable symlink resolution
+            p_wrap = subprocess.run(
+                [str(link), "--help"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_wrap.returncode, 0, msg=p_wrap.stderr)
+            self.assertIn("doctor", p_wrap.stdout)
+
+            p_doc = subprocess.run(
+                [str(link), "doctor", "--skip-systemd", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn(p_doc.returncode, (0, 1))
+            doc_json = json.loads(p_doc.stdout)
+            self.assertIn("checks", doc_json)
+
             # Secrets, chaos-terminal.service, and tmux preserved unconditionally
             self.assertEqual((sec_a / "owner_signing_key.pem").read_text(encoding="utf-8"), "KEEP_A")
             self.assertEqual((sec_b / "legacy_config_secret").read_text(encoding="utf-8"), "KEEP_B")
@@ -189,6 +209,20 @@ class DesktopUpgraderAndBundleTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(p_abs.returncode, 0)
+
+            # Unmanifested extra payload file in scripts/ aborts non-zero (fail-closed)
+            extra_dir = tmp / "unverified_extra"
+            shutil.copytree(bundle_dir, extra_dir)
+            (extra_dir / "scripts" / "unverified_dropin.py").write_text(
+                "print('rogue')\n", encoding="utf-8"
+            )
+            p_extra = subprocess.run(
+                ["bash", str(upgrader), "--source-dir", str(extra_dir), "--verify-only"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_extra.returncode, 0)
+            self.assertIn("Unverified payload file", p_extra.stderr)
 
 
 class LegacyV1MigrationTests(unittest.TestCase):
@@ -301,6 +335,16 @@ class LegacyV1MigrationTests(unittest.TestCase):
                 self.assertFalse(legacy_relay_dir.exists())
                 self.assertTrue(terminal_unit.exists())
                 self.assertEqual((sec_b / "keep.token").read_text(encoding="utf-8"), "KEEP_ME")
+
+            # Non-directory regular file at ~/.local/share/chaos-control-relay is removed cleanly
+            legacy_relay_dir.write_text("stale_regular_file", encoding="utf-8")
+            mig_file = install_service.migrate_legacy_v1_artifacts(
+                home_dir=fake_home,
+                systemctl_runner=_fake_systemctl,
+            )
+            self.assertTrue(mig_file["ok"])
+            self.assertFalse(legacy_relay_dir.exists())
+            self.assertTrue(terminal_unit.exists())
 
 
 class DoctorDiagnosticsTests(unittest.TestCase):
@@ -439,14 +483,25 @@ class DoctorDiagnosticsTests(unittest.TestCase):
                 path_env=f"{paths['bin_dir']}{os.pathsep}/usr/bin",
             )
 
-            # 1. Loose secret file permissions -> FAIL
+            # 1. Loose secret file permissions -> FAIL (safe find-based fix hint + *.pem glob coverage)
             os.chmod(paths["secrets_dir"] / "owner_signing_key.pem", 0o644)
             rep_perm = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=active_runner)
             self.assertFalse(rep_perm["ok"])
             perm_chk = next(c for c in rep_perm["checks"] if c["name"] == "secrets_permissions")
             self.assertEqual(perm_chk["status"], "fail")
-            self.assertIn("chmod 0600", perm_chk["fix"])
+            self.assertIn("-maxdepth 1 -type f -exec chmod 0600", perm_chk["fix"])
+            self.assertNotIn("/*", perm_chk["fix"])
             os.chmod(paths["secrets_dir"] / "owner_signing_key.pem", 0o600)
+
+            leaf_pem = paths["secrets_dir"] / "relay_leaf_primary.pem"
+            leaf_pem.write_text("DUMMY_LEAF_CERT\n", encoding="utf-8")
+            os.chmod(leaf_pem, 0o644)
+            rep_leaf = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=active_runner)
+            self.assertFalse(rep_leaf["ok"])
+            leaf_chk = next(c for c in rep_leaf["checks"] if c["name"] == "secrets_permissions")
+            self.assertEqual(leaf_chk["status"], "fail")
+            self.assertIn("relay_leaf_primary.pem", leaf_chk["detail"])
+            os.chmod(leaf_pem, 0o600)
 
             # 2. Tampered registry.json -> FAIL
             reg_path = paths["secrets_dir"] / "registry.json"

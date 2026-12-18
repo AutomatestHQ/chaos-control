@@ -1351,6 +1351,7 @@ _DOCTOR_SENSITIVE_FILES: tuple[str, ...] = (
     "android_release_keystore.p12",
     "android_keystore_pass.key",
 )
+_DOCTOR_SENSITIVE_GLOBS: tuple[str, ...] = ("*.pem", "*.key", "*.hex", "*.p12")
 
 
 def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
@@ -1362,18 +1363,26 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
             "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {sec_dir}",
         }
 
+    if os.name == "nt":
+        return {
+            "name": "secrets_permissions",
+            "status": "pass",
+            "detail": f"Secrets directory {sec_dir} exists (POSIX st_mode permission check skipped on Windows).",
+        }
+
     bad_modes: list[str] = []
     dir_mode = sec_dir.stat().st_mode & 0o777
     if (dir_mode & 0o077) != 0:
         bad_modes.append(f"{sec_dir} (mode {oct(dir_mode)}, expected 0o700)")
 
     checked_paths: list[Path] = [sec_dir / name for name in _DOCTOR_SENSITIVE_FILES]
-    checked_paths.extend(sorted(sec_dir.glob("desktop_*_key.pem")))
+    for pattern in _DOCTOR_SENSITIVE_GLOBS:
+        checked_paths.extend(sorted(sec_dir.glob(pattern)))
 
     seen: set[Path] = set()
     checked_count = 0
     for fpath in checked_paths:
-        if fpath in seen or not fpath.exists():
+        if fpath in seen or not fpath.is_file():
             continue
         seen.add(fpath)
         checked_count += 1
@@ -1386,7 +1395,7 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
             "name": "secrets_permissions",
             "status": "fail",
             "detail": f"Insecure permissions on: {', '.join(bad_modes)}",
-            "fix": f"chmod 0700 {sec_dir} && chmod 0600 {sec_dir}/*",
+            "fix": f"chmod 0700 {sec_dir} && find {sec_dir} -maxdepth 1 -type f -exec chmod 0600 {{}} +",
         }
 
     return {
@@ -1567,9 +1576,10 @@ def _doctor_check_queue_bus(bus_path: Path, active_desktop_nick: str | None) -> 
             continue
         if not os.access(tgt, os.W_OK | os.X_OK):
             unwritable.append(str(tgt))
-        mode = tgt.stat().st_mode & 0o777
-        if (mode & 0o022) != 0:
-            loose_perms.append(f"{tgt} (mode {oct(mode)})")
+        if os.name != "nt":
+            mode = tgt.stat().st_mode & 0o777
+            if (mode & 0o022) != 0:
+                loose_perms.append(f"{tgt} (mode {oct(mode)})")
 
     if missing or unwritable or loose_perms:
         problems: list[str] = []

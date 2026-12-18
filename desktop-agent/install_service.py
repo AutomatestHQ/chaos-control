@@ -296,8 +296,8 @@ def migrate_legacy_v1_artifacts(
         if legacy_relay_dir.name != "chaos-control-relay":
             raise ValueError(f"Refusing to remove unexpected directory: {legacy_relay_dir}")
         if not dry_run:
-            if legacy_relay_dir.is_symlink():
-                legacy_relay_dir.unlink()
+            if legacy_relay_dir.is_symlink() or not legacy_relay_dir.is_dir():
+                legacy_relay_dir.unlink(missing_ok=True)
             else:
                 shutil.rmtree(legacy_relay_dir)
         removed_relay_dir = str(legacy_relay_dir)
