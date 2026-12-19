@@ -1802,6 +1802,14 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writes_after, [])
         td.cleanup()
 
+    async def test_drive_unleased_waves_case_insensitive_rejected(self) -> None:
+        for key in ("waves", "WAVES", " waves "):
+            res = await relay._execute_drive_task_payload(
+                self.state, f"t-uw-{key.strip()}", {key: [{"steps": [{"cmd": "ping"}]}]}
+            )
+            self.assertEqual(res["status"], "error")
+            self.assertEqual(res["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
 
 if __name__ == "__main__":
     unittest.main()

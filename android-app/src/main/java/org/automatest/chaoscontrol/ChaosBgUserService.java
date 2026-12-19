@@ -209,8 +209,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (displayId != 0 && !forceMove) {
                     String fg0 = queryForegroundPackageOnDisplay(0);
                     if (pkgOnly.equals(fg0)) {
-                        return err("App '" + pkgOnly + "' is currently open on your main screen (Display 0). "
-                                + "Pass force_move=true or switch away on Display 0 so your active session is not interrupted.");
+                        return errWithCode(cmd, "ACTIVE_ON_MAIN_DISPLAY",
+                                "App '" + pkgOnly + "' is currently open on your main screen (Display 0). "
+                                        + "Pass force_move=true or switch away on Display 0 so your active session is not interrupted.");
                     }
                 }
                 String component = target.contains("/") ? target : resolveLauncherComponent(pkgOnly);

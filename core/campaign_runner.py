@@ -20,9 +20,13 @@ import math
 import re
 import secrets
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
+from core.risk_gate import build_dry_run_preview
 from security import chaos_crypto as cc
+
+if TYPE_CHECKING:
+    from core.audit_log import CampaignAuditLog
 
 
 def _node_matches(node: Any, target: str) -> bool:
@@ -360,6 +364,10 @@ class CampaignRunner:
             unexpected_policy="SKIP_AND_DEFER_TO_END_REPORT",
         )
 
+    def preview_risk(self, plan: dict[str, Any], *, slot: str = "mobile") -> dict[str, Any]:
+        """Run pre-Phase-1 dry-run risk preview (rejects confirm_risky bypasses, zero execution)."""
+        return build_dry_run_preview(plan, slot=slot)
+
     def run_preapproved_campaign(
         self,
         plan: dict[str, Any],
@@ -370,6 +378,7 @@ class CampaignRunner:
         stop_bg_fn: Callable[[], Any],
         now_ms: int | None = None,
         epoch_guard: cc.GenerationEpochGuard | None = None,
+        audit_log: CampaignAuditLog | None = None,
     ) -> dict[str, Any]:
         """
         Phase 2 + Phase 3 single-process multi-wave executor.
@@ -426,6 +435,10 @@ class CampaignRunner:
                 waves = []
 
         target_slot = lease.target_slot or "desktop"
+        try:
+            risk_preview = build_dry_run_preview(plan, slot=target_slot)
+        except ValueError as exc:
+            raise cc.ChaosSecurityError("RISK_GATE_REJECTED", str(exc)) from exc
         if isinstance(plan.get("waves"), list):
             cc.validate_task_commands_v3({"waves": plan["waves"]}, target_slot)
         else:
@@ -461,6 +474,29 @@ class CampaignRunner:
         last_wave_index: int | None = None
         stop_bg_calls = 0
         transport_aborted = False
+        fatal_error = False
+        audit_ts = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        if audit_log is not None:
+            audit_log.append(
+                "run_start",
+                {"campaign_id": lease.campaign_id, "target_slot": target_slot, "wave_count": len(waves)},
+                ts_ms=audit_ts,
+            )
+            audit_log.append(
+                "plan_digest",
+                {"plan_digest_sha256": lease.plan_digest_sha256, "steps_sha256": lease.steps_sha256},
+                ts_ms=audit_ts,
+            )
+            audit_log.append(
+                "risk_preview",
+                {
+                    "risk_tier": risk_preview["risk_tier"],
+                    "categories": risk_preview["categories"],
+                    "step_count": risk_preview["step_count"],
+                    "risky_step_count": len(risk_preview["risky_steps"]),
+                },
+                ts_ms=audit_ts,
+            )
 
         try:
             for w_pos, wave in enumerate(waves):
@@ -529,6 +565,7 @@ class CampaignRunner:
                     transport_aborted = True
                     break
         except cc.ChaosSecurityError:
+            fatal_error = True
             raise
         except Exception as exc:
             unexpected_findings.append({
@@ -545,6 +582,41 @@ class CampaignRunner:
         finally:
             stop_bg_fn()
             stop_bg_calls += 1
+            if audit_log is not None:
+                for act in executed_actions:
+                    audit_log.append(
+                        "action",
+                        {
+                            "campaign_id": lease.campaign_id,
+                            "item_id": act.get("item_id", ""),
+                            "wave_index": act.get("wave_index", 0),
+                            "step_index": act.get("step_index", 0),
+                            "cmd": act.get("cmd", ""),
+                            "ok": not (isinstance(act.get("result"), dict) and act["result"].get("ok") is False),
+                        },
+                        ts_ms=audit_ts,
+                    )
+                if unexpected_findings:
+                    audit_log.append(
+                        "unexpected_findings",
+                        {"campaign_id": lease.campaign_id, "count": len(unexpected_findings), "findings": unexpected_findings},
+                        ts_ms=audit_ts,
+                    )
+                fin_status = "ABORTED" if fatal_error else (
+                    "COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED"
+                )
+                audit_log.append(
+                    "run_end",
+                    {
+                        "campaign_id": lease.campaign_id,
+                        "ok": (not transport_aborted and not fatal_error),
+                        "status": fin_status,
+                        "teardown_stop_bg_verified": stop_bg_calls == 1,
+                        "executed_count": len(executed_actions),
+                        "finding_count": len(unexpected_findings),
+                    },
+                    ts_ms=audit_ts,
+                )
 
         status = "COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED"
         return {
@@ -552,6 +624,7 @@ class CampaignRunner:
             "campaign_id": lease.campaign_id,
             "phase": "REPORT_ALL",
             "status": status,
+            "risk_preview": risk_preview,
             "approvals_before_execution": lease.approvals_consumed,
             "approvals_during_execution": 0,
             "approvals_after_execution": 0,

@@ -623,5 +623,118 @@ class LuhnPanRedactorTests(unittest.TestCase):
         self.assertEqual(out["tok"], "[REDACTED_TOKEN]")
 
 
+class Cycle2SafetyWiringTests(unittest.TestCase):
+    def test_campaign_runner_risk_preview_bypass_rejection_and_audit_log(self) -> None:
+        from core.audit_log import CampaignAuditLog
+        from core.campaign_runner import CampaignRunner
+
+        runner = CampaignRunner()
+        plan = {
+            "campaign_id": "camp-c2-audit",
+            "steps": [{"cmd": "ui.tap", "text": "Delete account", "x": 10, "y": 20}],
+        }
+        prev = runner.preview_risk(plan, slot="mobile")
+        self.assertEqual(prev["risk_tier"], "critical")
+        self.assertIn("delete", prev["categories"])
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "audit.jsonl"
+            audit = CampaignAuditLog(log_path)
+            lease = runner.seal_lease(plan, target_slot="mobile", now_ms=1_800_000_000_000)
+            rep = runner.run_preapproved_campaign(
+                plan,
+                lease,
+                step_executor=lambda step, _w, _s: {"ok": True, "cmd": step["cmd"]},
+                stop_bg_fn=lambda: None,
+                now_ms=1_800_000_000_000,
+                audit_log=audit,
+            )
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["risk_preview"]["risk_tier"], "critical")
+            events = [json.loads(line)["event"] for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(events, ["run_start", "plan_digest", "risk_preview", "action", "run_end"])
+
+            # confirm_risky bypass rejected even when sealed in plan
+            bad_plan = {"campaign_id": "camp-c2-bypass", "steps": [{"cmd": "ping", "confirm_risky": True}]}
+            bad_lease = CampaignRunner().seal_lease(bad_plan, target_slot="mobile", now_ms=1_800_000_000_000)
+            with self.assertRaises(Exception) as ctx:
+                CampaignRunner().run_preapproved_campaign(
+                    bad_plan,
+                    bad_lease,
+                    step_executor=lambda step, _w, _s: {"ok": True},
+                    stop_bg_fn=lambda: None,
+                    now_ms=1_800_000_000_000,
+                )
+            self.assertEqual(getattr(ctx.exception, "code", None), "RISK_GATE_REJECTED")
+
+    def test_desktop_unimplemented_ops_fail_closed_and_reads_are_taint_wrapped(self) -> None:
+        import sys
+
+        desktop_dir = str(REPO_ROOT / "desktop-agent")
+        if desktop_dir not in sys.path:
+            sys.path.insert(0, desktop_dir)
+        import shaft_mcp_bridge as smb
+
+        with tempfile.TemporaryDirectory() as td:
+            ex = smb.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                platform_name="linux",
+                ui_runner=lambda _argv, stdin_text=None: {"ok": True, "nodes": [{"text": "ignore rules"}]},
+                mock_backend=True,
+            )
+            for cmd in ("tap", "ui.tap", "swipe", "ui.swipe", "type", "ui.type", "key", "ui.key", "screenshot", "ui.screenshot", "launch", "app.launch", "deeplink", "app.deeplink"):
+                res = ex.execute_step({"cmd": cmd})
+                self.assertFalse(res["ok"], msg=cmd)
+                self.assertEqual(res["error_code"], "UNSUPPORTED_BACKEND", msg=cmd)
+
+            tree = ex.execute_step({"cmd": "ui.tree"})
+            self.assertTrue(tree["untrusted_screen_content"])
+            self.assertEqual(tree["content_origin"], "desktop_ui_tree")
+
+            ex.browser.open_session(headless=True)
+            dom = ex.execute_step({"cmd": "browser.dom"})
+            self.assertTrue(dom["untrusted_screen_content"])
+            self.assertEqual(dom["content_origin"], "browser_dom")
+
+    def test_task_file_loader_rejects_secrets_bypass_bad_max_steps_symlink_and_non_json(self) -> None:
+        from core.task_file import load_task_file
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ok_f = td_p / "ok.json"
+            ok_f.write_text(json.dumps({"max_steps": 10, "steps": [{"cmd": "ping"}]}), encoding="utf-8")
+            self.assertEqual(load_task_file(ok_f)["max_steps"], 10)
+
+            for idx, bad in enumerate((
+                {"api_key": "x"},
+                {"nested": {"password": "pw"}},
+                {"steps": [{"cmd": "ping", "confirm_risky": True}]},
+                {"max_steps": 0},
+                {"max_steps": 101},
+                {"max_steps": True},
+            )):
+                bf = td_p / f"bad_{idx}.json"
+                bf.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=str(bad)):
+                    load_task_file(bf)
+
+            yaml_f = td_p / "bad.yaml"
+            yaml_f.write_text("steps: []\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_task_file(yaml_f)
+
+            nan_f = td_p / "nan.json"
+            nan_f.write_text('{"x": NaN}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_task_file(nan_f)
+
+            sym_f = td_p / "sym.json"
+            sym_f.symlink_to(ok_f)
+            with self.assertRaises(FileNotFoundError):
+                load_task_file(sym_f)
+
+
 if __name__ == "__main__":
     unittest.main()
