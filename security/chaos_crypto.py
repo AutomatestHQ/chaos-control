@@ -249,7 +249,12 @@ def _asn1_read_tlv(buf: bytes, idx: int = 0) -> tuple[int, bytes, int]:
         nbytes = b1 & 0x7F
         if nbytes == 0 or nbytes > 4 or pos + nbytes > len(buf):
             raise ChaosSecurityError("ASN1_PARSE_ERROR", "Invalid DER length")
-        length = int.from_bytes(buf[pos : pos + nbytes], "big")
+        len_bytes = buf[pos : pos + nbytes]
+        if len_bytes[0] == 0x00:
+            raise ChaosSecurityError("ASN1_PARSE_ERROR", "Non-canonical leading zero in DER length")
+        length = int.from_bytes(len_bytes, "big")
+        if length < 0x80:
+            raise ChaosSecurityError("ASN1_PARSE_ERROR", "Overlong DER length encoding")
         pos += nbytes
     if pos + length > len(buf):
         raise ChaosSecurityError("ASN1_PARSE_ERROR", "DER value exceeds buffer")
@@ -296,17 +301,9 @@ def _stdlib_encode_spki_der(pub_pt: tuple[int, int]) -> bytes:
 
 
 def _stdlib_decode_spki_der(spki_der: bytes) -> tuple[int, int]:
-    if len(spki_der) == 91 and spki_der.startswith(_P256_SPKI_PREFIX) and spki_der[26] == 0x04:
-        raw_pt = spki_der[26:]
-    else:
-        tag, seq, end = _asn1_read_tlv(spki_der, 0)
-        if tag != 0x30 or end != len(spki_der):
-            raise ChaosSecurityError("SPKI_INVALID", "Invalid SPKI SEQUENCE")
-        _, _alg, pos = _asn1_read_tlv(seq, 0)
-        btag, bitstr, end2 = _asn1_read_tlv(seq, pos)
-        if btag != 0x03 or end2 != len(seq) or len(bitstr) != 66 or bitstr[0] != 0x00 or bitstr[1] != 0x04:
-            raise ChaosSecurityError("SPKI_INVALID", "Unsupported EC SPKI point encoding")
-        raw_pt = bitstr[1:]
+    if len(spki_der) != 91 or not spki_der.startswith(_P256_SPKI_PREFIX) or spki_der[26] != 0x04:
+        raise ChaosSecurityError("SPKI_INVALID", "Expected 91-byte uncompressed NIST P-256 SPKI DER")
+    raw_pt = spki_der[26:]
     x = int.from_bytes(raw_pt[1:33], "big")
     y = int.from_bytes(raw_pt[33:65], "big")
     pt = (x, y)
@@ -653,6 +650,24 @@ def ecdsa_p256_sign(priv_pem: str, message: bytes, backend: str | None = None) -
 
 def ecdsa_p256_verify(spki_der: bytes, message: bytes, sig_der: bytes, backend: str | None = None) -> bool:
     """Verify an ASN.1 DER ECDSA-P256-SHA256 signature against SPKI DER public key."""
+    if (
+        not isinstance(spki_der, (bytes, bytearray))
+        or not isinstance(message, (bytes, bytearray))
+        or not isinstance(sig_der, (bytes, bytearray))
+    ):
+        return False
+    spki_bytes = bytes(spki_der)
+    message = bytes(message)
+    sig_bytes = bytes(sig_der)
+    try:
+        _stdlib_decode_spki_der(spki_bytes)
+        r, s = _decode_ecdsa_der_sig(sig_bytes)
+    except (ChaosSecurityError, TypeError):
+        return False
+    if not (1 <= r < _P256_N and 1 <= s < _P256_N):
+        return False
+    spki_der = spki_bytes
+    sig_der = sig_bytes
     mode = _resolve_backend(backend)
     if mode == "cryptography":
         try:
@@ -1105,9 +1120,9 @@ def _build_canonical_aad(
         "v": v,
     }
     try:
-        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope v2 header contains invalid Unicode surrogate") from exc
+        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, TypeError) as exc:
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope v2 header is not strict JSON") from exc
 
 
 def _build_signature_transcript(aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -1237,6 +1252,140 @@ def _require_non_negative_int(val: Any, field: str) -> int:
     return n
 
 
+def _is_hex64(val: str) -> bool:
+    return len(val) == 64 and all(c in "0123456789abcdef" for c in val)
+
+
+def _decode_strict_b64(
+    raw: Any,
+    field: str,
+    *,
+    exact_len: int | None = None,
+    max_len: int | None = None,
+) -> bytes:
+    if not isinstance(raw, str):
+        raise ValueError(f"{field} must be a base64 string")
+    if exact_len is not None and len(raw) != exact_len:
+        raise ValueError(f"{field} must be exactly {exact_len} base64 chars")
+    if max_len is not None and len(raw) > max_len:
+        raise ValueError(f"{field} exceeds maximum length ({max_len} base64 chars)")
+    if not raw or len(raw) % 4 != 0:
+        raise ValueError(f"{field} must be valid padded base64")
+    decoded = base64.b64decode(raw, validate=True)
+    if not decoded or base64.b64encode(decoded).decode("ascii") != raw:
+        raise ValueError(f"{field} must be canonical padded base64")
+    return decoded
+
+
+def _decode_and_check_owner_spki(owner_pub_spki_b64: Any) -> tuple[bytes, str]:
+    if not isinstance(owner_pub_spki_b64, str):
+        raise ChaosSecurityError("SPKI_INVALID", "owner_pub_spki_b64 must be a string")
+    try:
+        spki_der = _decode_strict_b64(owner_pub_spki_b64.strip(), "owner_pub_spki_b64", exact_len=124)
+        _stdlib_decode_spki_der(spki_der)
+    except ChaosSecurityError:
+        raise
+    except (ValueError, TypeError) as exc:
+        raise ChaosSecurityError("SPKI_INVALID", f"Malformed owner_pub_spki_b64: {exc}") from exc
+    return spki_der, hashlib.sha256(spki_der).hexdigest()
+
+
+_REQUIRED_CAMPAIGN_LEASE_KEYS: tuple[str, ...] = (
+    "campaign_id",
+    "plan_digest_sha256",
+    "steps_sha256",
+    "issued_at_ms",
+    "expires_at_ms",
+    "wave_index",
+    "max_waves",
+    "max_approval_budget",
+    "approvals_consumed",
+    "mid_run_approval_policy",
+    "post_run_approval_policy",
+    "unexpected_policy",
+)
+
+
+def _validate_campaign_lease_header_v3(
+    raw_lease: Any,
+    env_phase: str,
+    *,
+    env_steps_sha256: str,
+    now_ms: int,
+) -> int:
+    if not isinstance(raw_lease, dict):
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "campaign_lease must be a JSON object")
+    missing = [k for k in _REQUIRED_CAMPAIGN_LEASE_KEYS if k not in raw_lease]
+    if missing:
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Missing required campaign_lease key(s): {missing}")
+    if "schema_version" in raw_lease and not isinstance(raw_lease["schema_version"], str):
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "schema_version must be a string")
+    campaign_id = raw_lease["campaign_id"]
+    if not isinstance(campaign_id, str) or not campaign_id.strip():
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_id is required")
+    raw_plan = raw_lease["plan_digest_sha256"]
+    plan_digest = raw_plan.strip().lower() if isinstance(raw_plan, str) else ""
+    if not _is_hex64(plan_digest):
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "plan_digest_sha256 must be 64-char hex")
+    raw_steps = raw_lease["steps_sha256"]
+    if not isinstance(raw_steps, str):
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "steps_sha256 must be a string")
+    steps_sha = raw_steps.strip().lower()
+    if not _is_hex64(steps_sha):
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "steps_sha256 must be 64-char hex")
+    if env_steps_sha256 and not _safe_digest_eq(env_steps_sha256, steps_sha):
+        raise ChaosSecurityError(
+            "STEPS_DIGEST_MISMATCH",
+            "campaign_lease.steps_sha256 does not match envelope steps_sha256",
+        )
+    try:
+        issued_at_ms = _require_non_bool_int(raw_lease["issued_at_ms"], "campaign_lease.issued_at_ms")
+        expires_at_ms = _require_non_bool_int(raw_lease["expires_at_ms"], "campaign_lease.expires_at_ms")
+        wave_index = _require_non_bool_int(raw_lease["wave_index"], "campaign_lease.wave_index")
+        max_waves = _require_non_bool_int(raw_lease["max_waves"], "campaign_lease.max_waves")
+        max_budget = _require_non_bool_int(raw_lease["max_approval_budget"], "campaign_lease.max_approval_budget")
+        consumed = _require_non_bool_int(raw_lease["approvals_consumed"], "campaign_lease.approvals_consumed")
+    except ValueError as exc:
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", str(exc)) from exc
+    if max_budget != MAX_APPROVALS:
+        raise ApprovalBudgetExceededError(
+            f"max_approval_budget must equal MAX_APPROVALS={MAX_APPROVALS}, got {max_budget}"
+        )
+    if env_phase == "INVESTIGATE":
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "Phase 0 INVESTIGATE cannot hold a CampaignApprovalLease")
+    if consumed != 1:
+        raise UnleasedMutationError("CampaignApprovalLease requires approvals_consumed == 1")
+    if not isinstance(raw_lease["mid_run_approval_policy"], str) or raw_lease["mid_run_approval_policy"] != "FORBIDDEN":
+        raise ApprovalBudgetExceededError("mid_run_approval_policy must be FORBIDDEN")
+    if not isinstance(raw_lease["post_run_approval_policy"], str) or raw_lease["post_run_approval_policy"] != "FORBIDDEN":
+        raise ApprovalBudgetExceededError("post_run_approval_policy must be FORBIDDEN")
+    if not isinstance(raw_lease["unexpected_policy"], str) or raw_lease["unexpected_policy"] != "SKIP_AND_DEFER_TO_END_REPORT":
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "unexpected_policy must be SKIP_AND_DEFER_TO_END_REPORT")
+    if max_waves < 1 or max_waves > 64:
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"max_waves ({max_waves}) out of [1, 64]")
+    if wave_index < 0 or wave_index >= max_waves:
+        raise ChaosSecurityError(
+            "CAMPAIGN_LEASE_INVALID",
+            f"wave_index ({wave_index}) must satisfy 0 <= wave_index < max_waves ({max_waves})",
+        )
+    if issued_at_ms < 0:
+        raise ChaosSecurityError("TTL_WINDOW_INVALID", "CampaignApprovalLease issued_at_ms must be >= 0")
+    ttl = expires_at_ms - issued_at_ms
+    if ttl <= 0 or ttl > MAX_CAMPAIGN_LEASE_TTL_MS:
+        raise ChaosSecurityError(
+            "TTL_WINDOW_INVALID",
+            f"CampaignApprovalLease TTL {ttl}ms outside (0, {MAX_CAMPAIGN_LEASE_TTL_MS}]ms",
+        )
+    if now_ms > expires_at_ms:
+        raise ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease has expired")
+    if issued_at_ms > now_ms + MAX_FUTURE_SKEW_MS:
+        raise ChaosSecurityError(
+            "CLOCK_SKEW_EXCEEDED",
+            "CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound",
+        )
+    return expires_at_ms
+
+
 def _verify_outer_headers_and_signature(
     envelope_dict: dict[str, Any],
     owner_pub_spki_b64: str,
@@ -1251,16 +1400,20 @@ def _verify_outer_headers_and_signature(
         raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope must be a JSON object")
 
     v = envelope_dict.get("v")
-    ver_str = str(envelope_dict.get("version", ENVELOPE_VERSION))
-    alg = str(envelope_dict.get("alg", ""))
-    if v != ENVELOPE_V or ver_str != ENVELOPE_VERSION or alg != ENVELOPE_ALG:
+    raw_ver = envelope_dict["version"] if "version" in envelope_dict else ENVELOPE_VERSION
+    alg = envelope_dict.get("alg")
+    if (
+        not isinstance(v, int)
+        or isinstance(v, bool)
+        or v != ENVELOPE_V
+        or not isinstance(raw_ver, str)
+        or raw_ver != ENVELOPE_VERSION
+        or not isinstance(alg, str)
+        or alg != ENVELOPE_ALG
+    ):
         raise ChaosSecurityError("ALG_UNSUPPORTED", f"Unsupported envelope v={v} alg={alg!r}")
 
-    try:
-        spki_der = base64.b64decode(owner_pub_spki_b64.strip())
-    except Exception as exc:
-        raise ChaosSecurityError("SPKI_INVALID", "Malformed owner_pub_spki_b64") from exc
-    expected_kid = hashlib.sha256(spki_der).hexdigest()
+    spki_der, expected_kid = _decode_and_check_owner_spki(owner_pub_spki_b64)
     raw_kid = envelope_dict.get("kid", "")
     got_kid = raw_kid.strip().lower() if isinstance(raw_kid, str) else ""
 
@@ -1268,8 +1421,10 @@ def _verify_outer_headers_and_signature(
     if not got_kid or not _safe_digest_eq(expected_kid, got_kid):
         raise ChaosSecurityError("KID_MISMATCH", "Envelope key ID does not match pinned owner SPKI")
 
+    if "owner_hash" in envelope_dict and not isinstance(envelope_dict["owner_hash"], str):
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "owner_hash must be a string")
     raw_oh = envelope_dict.get("owner_hash", "")
-    got_owner_hash = raw_oh.strip().lower() if isinstance(raw_oh, str) else ""
+    got_owner_hash = raw_oh.strip().lower()
     if expected_owner_hash:
         exp_oh = expected_owner_hash.strip().lower()
         if not got_owner_hash or not _safe_digest_eq(exp_oh, got_owner_hash):
@@ -1279,15 +1434,21 @@ def _verify_outer_headers_and_signature(
         issued_at_ms = _require_non_bool_int(envelope_dict["issued_at_ms"], "issued_at_ms")
         expires_at_ms = _require_non_bool_int(envelope_dict["expires_at_ms"], "expires_at_ms")
         seq = _require_non_negative_int(envelope_dict["seq"], "seq")
-        task_id = str(envelope_dict["task_id"]).strip()
-        session_id = str(envelope_dict.get("session_id", "default")).strip()
-        nonce_b64 = str(envelope_dict["nonce_b64"]).strip()
-        nonce_bytes = base64.b64decode(nonce_b64, validate=True)
-        iv_bytes = base64.b64decode(str(envelope_dict["iv_b64"]).strip(), validate=True)
-        aad_bytes = base64.b64decode(str(envelope_dict["aad_b64"]).strip(), validate=True)
-        ciphertext = base64.b64decode(str(envelope_dict["ciphertext_b64"]).strip(), validate=True)
-        tag = base64.b64decode(str(envelope_dict["tag_b64"]).strip(), validate=True)
-        sig_der = base64.b64decode(str(envelope_dict["sig_b64"]).strip(), validate=True)
+        raw_task_id = envelope_dict["task_id"]
+        if not isinstance(raw_task_id, str):
+            raise ValueError("task_id must be a string")
+        task_id = raw_task_id.strip()
+        raw_session_id = envelope_dict.get("session_id", "default")
+        if not isinstance(raw_session_id, str):
+            raise ValueError("session_id must be a string")
+        session_id = raw_session_id.strip()
+        nonce_b64 = envelope_dict["nonce_b64"]
+        nonce_bytes = _decode_strict_b64(nonce_b64, "nonce_b64", max_len=256)
+        iv_bytes = _decode_strict_b64(envelope_dict["iv_b64"], "iv_b64", exact_len=16)
+        aad_bytes = _decode_strict_b64(envelope_dict["aad_b64"], "aad_b64", max_len=16384)
+        ciphertext = _decode_strict_b64(envelope_dict["ciphertext_b64"], "ciphertext_b64", max_len=2_097_152)
+        tag = _decode_strict_b64(envelope_dict["tag_b64"], "tag_b64", exact_len=24)
+        sig_der = _decode_strict_b64(envelope_dict["sig_b64"], "sig_b64", max_len=128)
     except (KeyError, ValueError, TypeError) as exc:
         raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid envelope field encoding: {exc}") from exc
 
@@ -2171,20 +2332,22 @@ class CampaignApprovalLease:
 
         def _strict_int(field: str, default: int) -> int:
             val = raw.get(field, default)
-            if isinstance(val, bool) or isinstance(val, float):
-                if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
-                    raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be a finite integer")
-                if isinstance(val, bool):
-                    raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be an integer, not bool")
-            try:
-                return int(val)
-            except (ValueError, TypeError, OverflowError) as exc:
-                raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid integer for {field}: {val!r}") from exc
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be an integer")
+            return val
+
+        def _strict_str(field: str, default: str = "") -> str:
+            if field not in raw or raw[field] is None:
+                return default
+            val = raw[field]
+            if not isinstance(val, str):
+                raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be a string")
+            return val
 
         return cls(
-            campaign_id=str(raw.get("campaign_id") or ""),
-            plan_digest_sha256=str(raw.get("plan_digest_sha256") or ""),
-            steps_sha256=str(raw.get("steps_sha256") or ""),
+            campaign_id=_strict_str("campaign_id"),
+            plan_digest_sha256=_strict_str("plan_digest_sha256"),
+            steps_sha256=_strict_str("steps_sha256"),
             issued_at_ms=_strict_int("issued_at_ms", 0),
             expires_at_ms=_strict_int("expires_at_ms", 0),
             target_nickname=target_nickname,
@@ -2194,13 +2357,13 @@ class CampaignApprovalLease:
             task_id=task_id,
             wave_index=_strict_int("wave_index", 0),
             max_waves=_strict_int("max_waves", DEFAULT_MAX_WAVES),
-            schema_version=str(raw.get("schema_version") or CAMPAIGN_SCHEMA_VERSION),
+            schema_version=_strict_str("schema_version", CAMPAIGN_SCHEMA_VERSION) or CAMPAIGN_SCHEMA_VERSION,
             phase=phase,
             max_approval_budget=_strict_int("max_approval_budget", MAX_APPROVALS),
             approvals_consumed=_strict_int("approvals_consumed", 1),
-            mid_run_approval_policy=str(raw.get("mid_run_approval_policy") or ""),
-            post_run_approval_policy=str(raw.get("post_run_approval_policy") or ""),
-            unexpected_policy=str(raw.get("unexpected_policy") or ""),
+            mid_run_approval_policy=_strict_str("mid_run_approval_policy"),
+            post_run_approval_policy=_strict_str("post_run_approval_policy"),
+            unexpected_policy=_strict_str("unexpected_policy"),
             steps=tuple(dict(s) for s in steps),
         )
 
@@ -2332,9 +2495,11 @@ def _build_canonical_aad_v3(
     if campaign_lease is not None:
         aad_obj["campaign_lease"] = campaign_lease
     try:
-        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope v3 header contains invalid Unicode surrogate") from exc
+        return json.dumps(
+            aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    except (UnicodeEncodeError, ValueError, TypeError) as exc:
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope v3 header is not strict JSON") from exc
 
 
 def _build_signature_transcript_v3(aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -2419,7 +2584,7 @@ def seal_task_envelope_v3(
     if strict_cmd_check:
         validate_task_commands_v3(task_dict, clean_slot)
 
-    ttl_bound = MAX_CAMPAIGN_LEASE_TTL_MS if (campaign_lease is not None or clean_phase is not None) else MAX_ENVELOPE_TTL_MS
+    ttl_bound = MAX_CAMPAIGN_LEASE_TTL_MS if campaign_lease is not None else MAX_ENVELOPE_TTL_MS
     if not (0 < ttl_ms <= ttl_bound):
         raise ChaosSecurityError(
             "TTL_WINDOW_INVALID",
@@ -2454,16 +2619,25 @@ def seal_task_envelope_v3(
         if isinstance(campaign_lease, CampaignApprovalLease):
             lease_obj = campaign_lease
         else:
+            if not isinstance(campaign_lease, dict):
+                raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_lease must be a JSON object")
             raw_lease = dict(campaign_lease)
-            if not raw_lease.get("steps_sha256"):
+            if raw_lease.get("steps_sha256") is None or (
+                isinstance(raw_lease.get("steps_sha256"), str) and not raw_lease["steps_sha256"].strip()
+            ):
                 raw_lease["steps_sha256"] = steps_digest
-            if not raw_lease.get("issued_at_ms"):
+            if raw_lease.get("issued_at_ms") is None:
                 raw_lease["issued_at_ms"] = issued_ms
-            if not raw_lease.get("expires_at_ms"):
+            if raw_lease.get("expires_at_ms") is None:
                 raw_lease["expires_at_ms"] = expires_ms
             lease_obj = CampaignApprovalLease.from_dict(raw_lease, phase=clean_phase or "EXECUTE_SILENTLY")
-        if lease_obj.steps_sha256 and not _safe_digest_eq(lease_obj.steps_sha256, steps_digest):
+        if not lease_obj.steps_sha256 or not _safe_digest_eq(lease_obj.steps_sha256, steps_digest):
             raise ChaosSecurityError("STEPS_DIGEST_MISMATCH", "campaign_lease steps_sha256 does not match task steps")
+        if lease_obj.issued_at_ms < 0 or expires_ms > lease_obj.expires_at_ms:
+            raise ChaosSecurityError(
+                "TTL_WINDOW_INVALID",
+                "campaign_lease issued_at_ms must be >= 0 and cover envelope expires_at_ms",
+            )
         lease_wire = lease_obj.to_wire_dict()
         if clean_phase is None:
             clean_phase = "EXECUTE_SILENTLY"
@@ -2550,24 +2724,30 @@ def _verify_outer_headers_and_signature_v3(
         raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope must be a JSON object")
 
     v = envelope_dict.get("v")
-    ver_str = str(envelope_dict.get("version", ENVELOPE_V3_VERSION))
-    alg = str(envelope_dict.get("alg", ""))
-    if v != ENVELOPE_V3 or ver_str != ENVELOPE_V3_VERSION or alg != ENVELOPE_ALG:
+    raw_ver = envelope_dict["version"] if "version" in envelope_dict else ENVELOPE_V3_VERSION
+    alg = envelope_dict.get("alg")
+    if (
+        not isinstance(v, int)
+        or isinstance(v, bool)
+        or v != ENVELOPE_V3
+        or not isinstance(raw_ver, str)
+        or raw_ver != ENVELOPE_V3_VERSION
+        or not isinstance(alg, str)
+        or alg != ENVELOPE_ALG
+    ):
         raise ChaosSecurityError("ALG_UNSUPPORTED", f"Unsupported v3 envelope v={v} alg={alg!r}")
 
-    try:
-        spki_der = base64.b64decode(owner_pub_spki_b64.strip())
-    except Exception as exc:
-        raise ChaosSecurityError("SPKI_INVALID", "Malformed owner_pub_spki_b64") from exc
-    expected_kid = hashlib.sha256(spki_der).hexdigest()
+    spki_der, expected_kid = _decode_and_check_owner_spki(owner_pub_spki_b64)
     raw_kid = envelope_dict.get("kid", "")
     got_kid = raw_kid.strip().lower() if isinstance(raw_kid, str) else ""
 
     if not got_kid or not _safe_digest_eq(expected_kid, got_kid):
         raise ChaosSecurityError("KID_MISMATCH", "Envelope key ID does not match pinned owner SPKI")
 
+    if "owner_hash" in envelope_dict and not isinstance(envelope_dict["owner_hash"], str):
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "owner_hash must be a string")
     raw_oh = envelope_dict.get("owner_hash", "")
-    got_owner_hash = raw_oh.strip().lower() if isinstance(raw_oh, str) else ""
+    got_owner_hash = raw_oh.strip().lower()
     if expected_owner_hash:
         exp_oh = expected_owner_hash.strip().lower()
         if not got_owner_hash or not _safe_digest_eq(exp_oh, got_owner_hash):
@@ -2577,23 +2757,35 @@ def _verify_outer_headers_and_signature_v3(
         issued_at_ms = _require_non_bool_int(envelope_dict["issued_at_ms"], "issued_at_ms")
         expires_at_ms = _require_non_bool_int(envelope_dict["expires_at_ms"], "expires_at_ms")
         seq = _require_non_negative_int(envelope_dict["seq"], "seq")
-        task_id = str(envelope_dict["task_id"]).strip()
-        session_id = str(envelope_dict.get("session_id", "default")).strip()
-        target_nickname = str(envelope_dict["target_nickname"]).strip().lower()
-        target_slot = str(envelope_dict["target_slot"]).strip().lower()
-        target_dev_spki = str(envelope_dict["target_device_spki_sha256"]).strip().lower()
+        raw_task_id = envelope_dict["task_id"]
+        if not isinstance(raw_task_id, str):
+            raise ValueError("task_id must be a string")
+        task_id = raw_task_id.strip()
+        raw_session_id = envelope_dict.get("session_id", "default")
+        if not isinstance(raw_session_id, str):
+            raise ValueError("session_id must be a string")
+        session_id = raw_session_id.strip()
+        raw_nick = envelope_dict["target_nickname"]
+        raw_slot = envelope_dict["target_slot"]
+        raw_dev_spki = envelope_dict["target_device_spki_sha256"]
+        raw_steps_sha = envelope_dict["steps_sha256"]
+        if not all(isinstance(x, str) for x in (raw_nick, raw_slot, raw_dev_spki, raw_steps_sha)):
+            raise ValueError("target_nickname, target_slot, target_device_spki_sha256, and steps_sha256 must be strings")
+        target_nickname = raw_nick.strip().lower()
+        target_slot = raw_slot.strip().lower()
+        target_dev_spki = raw_dev_spki.strip().lower()
         raw_preauth = envelope_dict["batch_preauthorized"]
         if not isinstance(raw_preauth, bool):
             raise ValueError("batch_preauthorized must be a boolean")
         batch_preauthorized = raw_preauth
-        steps_sha256 = str(envelope_dict["steps_sha256"]).strip().lower()
-        nonce_b64 = str(envelope_dict["nonce_b64"]).strip()
-        nonce_bytes = base64.b64decode(nonce_b64, validate=True)
-        iv_bytes = base64.b64decode(str(envelope_dict["iv_b64"]).strip(), validate=True)
-        aad_bytes = base64.b64decode(str(envelope_dict["aad_b64"]).strip(), validate=True)
-        ciphertext = base64.b64decode(str(envelope_dict["ciphertext_b64"]).strip(), validate=True)
-        tag = base64.b64decode(str(envelope_dict["tag_b64"]).strip(), validate=True)
-        sig_der = base64.b64decode(str(envelope_dict["sig_b64"]).strip(), validate=True)
+        steps_sha256 = raw_steps_sha.strip().lower()
+        nonce_b64 = envelope_dict["nonce_b64"]
+        nonce_bytes = _decode_strict_b64(nonce_b64, "nonce_b64", max_len=256)
+        iv_bytes = _decode_strict_b64(envelope_dict["iv_b64"], "iv_b64", exact_len=16)
+        aad_bytes = _decode_strict_b64(envelope_dict["aad_b64"], "aad_b64", max_len=16384)
+        ciphertext = _decode_strict_b64(envelope_dict["ciphertext_b64"], "ciphertext_b64", max_len=2_097_152)
+        tag = _decode_strict_b64(envelope_dict["tag_b64"], "tag_b64", exact_len=24)
+        sig_der = _decode_strict_b64(envelope_dict["sig_b64"], "sig_b64", max_len=128)
     except (KeyError, ValueError, TypeError) as exc:
         raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid v3 envelope field encoding: {exc}") from exc
 
@@ -2604,28 +2796,30 @@ def _verify_outer_headers_and_signature_v3(
         or not task_id
         or not target_nickname
         or target_slot not in VALID_V3_SLOTS
-        or len(target_dev_spki) != 64
-        or len(steps_sha256) != 64
+        or not _is_hex64(target_dev_spki)
+        or not _is_hex64(steps_sha256)
     ):
-        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Invalid v3 envelope field lengths or slot")
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Invalid v3 envelope field lengths, hex digest, or slot")
 
     raw_phase = envelope_dict.get("phase")
     env_phase: str | None = None
     if raw_phase is not None:
-        env_phase = str(raw_phase).strip().upper()
+        if not isinstance(raw_phase, str):
+            raise ChaosSecurityError("ENVELOPE_MALFORMED", "envelope phase must be a string")
+        env_phase = raw_phase.strip().upper()
         if env_phase not in VALID_CAMPAIGN_PHASES:
             raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid envelope phase: {raw_phase!r}")
 
+    curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
     raw_campaign_lease = envelope_dict.get("campaign_lease")
+    lease_expires_at_ms: int | None = None
     if raw_campaign_lease is not None:
-        if not isinstance(raw_campaign_lease, dict):
-            raise ChaosSecurityError("ENVELOPE_MALFORMED", "campaign_lease must be a JSON object")
-        try:
-            CampaignApprovalLease.from_dict(raw_campaign_lease, phase=env_phase or "EXECUTE_SILENTLY")
-        except ChaosSecurityError:
-            raise
-        except (ValueError, TypeError, OverflowError) as exc:
-            raise ChaosSecurityError("ENVELOPE_MALFORMED", f"Invalid campaign_lease field: {exc}") from exc
+        lease_expires_at_ms = _validate_campaign_lease_header_v3(
+            raw_campaign_lease,
+            env_phase or "EXECUTE_SILENTLY",
+            env_steps_sha256=steps_sha256,
+            now_ms=curr_ms,
+        )
 
     expected_aad = _build_canonical_aad_v3(
         v=ENVELOPE_V3,
@@ -2680,13 +2874,17 @@ def _verify_outer_headers_and_signature_v3(
             )
 
     # Strict TTL & clock-skew check
-    curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
     ttl = expires_at_ms - issued_at_ms
-    ttl_bound = MAX_CAMPAIGN_LEASE_TTL_MS if (env_phase is not None or raw_campaign_lease is not None) else MAX_ENVELOPE_TTL_MS
+    ttl_bound = MAX_CAMPAIGN_LEASE_TTL_MS if raw_campaign_lease is not None else MAX_ENVELOPE_TTL_MS
     if ttl <= 0 or ttl > ttl_bound:
         raise ChaosSecurityError(
             "TTL_WINDOW_INVALID",
             f"Envelope TTL {ttl}ms outside allowed (0, {ttl_bound}]ms window",
+        )
+    if lease_expires_at_ms is not None and expires_at_ms > lease_expires_at_ms:
+        raise ChaosSecurityError(
+            "TTL_WINDOW_INVALID",
+            "Envelope expires_at_ms exceeds CampaignApprovalLease expires_at_ms",
         )
     if curr_ms > expires_at_ms:
         raise ChaosSecurityError("TTL_EXPIRED", "Envelope has expired")
