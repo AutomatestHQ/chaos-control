@@ -426,7 +426,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         deskLabels.setOrientation(LinearLayout.VERTICAL);
         deskLabels.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         desktopNameView = makeText("No computer connected yet", 14.5f, true, true);
-        desktopSubtitleView = makeText("Run ./chaos-control enroll-desktop --nickname rog", 12f, false, false);
+        desktopSubtitleView = makeText("Run ./chaos-control enroll-desktop --nickname desktop", 12f, false, false);
         deskLabels.addView(desktopNameView);
         deskLabels.addView(desktopSubtitleView);
 
@@ -682,7 +682,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 if (paired) {
                     sawDesktop = true;
                     liveDesktopPaired = true;
-                    liveDesktopNickname = d.optString("nickname", "rog").trim();
+                    liveDesktopNickname = d.optString("nickname", "desktop").trim();
                     liveDesktopPlatform = d.optString("platform", "linux").trim();
                     liveDesktopOnline = d.optBoolean("online", false);
                     liveDesktopDisconnectedByUser = d.optBoolean("disconnected_by_user", false);
@@ -768,7 +768,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             desktopActionBtn.setText(liveDesktopDisconnectedByUser ? "Allow Reconnect" : "Disconnect");
         } else {
             desktopNameView.setText("No computer connected yet");
-            desktopSubtitleView.setText("Run ./chaos-control enroll-desktop --nickname rog");
+            desktopSubtitleView.setText("Run ./chaos-control enroll-desktop --nickname desktop");
             stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg);
             desktopActionsRow.setVisibility(View.GONE);
         }
@@ -777,7 +777,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void showRenameDeviceDialog(final String slot, final String currentNickname) {
         final EditText input = makeInput(currentNickname == null ? "" : currentNickname, false);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        input.setHint("e.g. s25 or rog");
+        input.setHint("e.g. phone or desktop");
         styleInput(input, currentPalette());
         if (input.getText() != null) {
             input.setSelection(input.getText().length());

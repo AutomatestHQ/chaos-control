@@ -89,6 +89,7 @@ _TASK_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 WS_SEND_TIMEOUT_S = 5.0
+MAX_BLIND_BATCH_TIMEOUT_S = 60.0
 _ACTION_CONTAINER_KEYS: frozenset[str] = frozenset({"steps", "item_groups", "waves"})
 _DIRECT_ENVELOPE_DISALLOWED_KEYS: frozenset[str] = (
     frozenset({"cmd", "goal"}) | _ACTION_CONTAINER_KEYS | _FORBIDDEN_PAYLOAD_KEYS
@@ -1540,6 +1541,8 @@ class CampaignLeaseLedger:
             raise CampaignBudgetConflictError(
                 "APPROVAL_BUDGET_EXCEEDED: MAX_APPROVALS=1 and mid/post FORBIDDEN required"
             )
+        if "schema_version" in lease_dict and not isinstance(lease_dict["schema_version"], str):
+            raise ValueError("CAMPAIGN_LEASE_INVALID: schema_version must be a string")
         if lease_dict.get("unexpected_policy") != "SKIP_AND_DEFER_TO_END_REPORT":
             raise ValueError("CAMPAIGN_LEASE_INVALID: unexpected_policy must be SKIP_AND_DEFER_TO_END_REPORT")
         if issued_at_ms < 0:
@@ -2234,7 +2237,10 @@ def _validate_plaintext_container_keys(doc: dict[str, Any], label: str, *, requi
             raise ValueError("PAYLOAD_INVALID: 'item_groups' must be a JSON array.")
         if kn == "steps" and require_list_steps and not isinstance(v, list):
             raise ValueError("PAYLOAD_INVALID: 'steps' must be a JSON array.")
-    if len(seen_containers) > 1 or (any(str(k).strip().lower() == "cmd" for k in doc.keys()) and seen_containers):
+    has_cmd = any(str(k).strip().lower() == "cmd" for k in doc.keys())
+    if len(seen_containers) > 1 and not has_cmd:
+        raise ValueError(f"PAYLOAD_INVALID: {label} cannot mix container key(s) {seen_containers}.")
+    if has_cmd and seen_containers:
         raise ValueError(
             f"PAYLOAD_INVALID: {label} cannot mix 'cmd' with container key(s) {seen_containers}."
         )
@@ -2327,6 +2333,8 @@ def _verify_plaintext_lease_digests(
     if not _HEX64_RE.fullmatch(lease_steps_sha):
         raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease requires 64-hex steps_sha256")
     if isinstance(doc.get("item_groups"), list):
+        if not doc["item_groups"]:
+            raise ValueError("PAYLOAD_INVALID: 'item_groups' must be a non-empty JSON array")
         actual_steps_sha = (
             _chaos_crypto.compute_steps_sha256({"item_groups": doc["item_groups"]})
             if _chaos_crypto is not None
@@ -2407,6 +2415,45 @@ def _resolve_envelope_session_id(outer: dict[str, Any], env_v2: dict[str, Any]) 
     return inner_sid or outer_sid
 
 
+def _validate_timeout_ms_s(raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("Invalid timeout_ms")
+    try:
+        ms = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid timeout_ms") from exc
+    if not math.isfinite(ms) or ms <= 0:
+        raise ValueError("Invalid timeout_ms")
+    return ms / 1000.0
+
+
+def _parse_blind_batch_timeout_s(
+    outer: dict[str, Any],
+    env_v2: dict[str, Any],
+    *,
+    default_s: float = 30.0,
+    max_s: float = MAX_BLIND_BATCH_TIMEOUT_S,
+) -> float:
+    has_outer = outer is not env_v2 and "timeout_ms" in outer
+    has_inner = "timeout_ms" in env_v2
+    if not has_outer and not has_inner:
+        return min(max_s, max(1.0, float(default_s)))
+    outer_s = _validate_timeout_ms_s(outer["timeout_ms"]) if has_outer else None
+    inner_s = _validate_timeout_ms_s(env_v2["timeout_ms"]) if has_inner else None
+    if outer_s is not None and inner_s is not None and abs(outer_s - inner_s) > 1e-6:
+        raise ValueError("Conflicting outer and envelope timeout_ms")
+    chosen_s = inner_s if inner_s is not None else outer_s
+    assert chosen_s is not None
+    return min(max_s, max(1.0, chosen_s))
+
+
+def _safe_steps_executed(slot_res: dict[str, Any], default: int) -> int:
+    raw = slot_res.get("steps_executed")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return default
+
+
 def _verify_goal_lease_binding(goal: str, lease_obj: dict[str, Any]) -> None:
     lease_steps_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
     if not _HEX64_RE.fullmatch(lease_steps_sha):
@@ -2438,33 +2485,51 @@ def _reject_mixed_envelope_fields(outer: dict[str, Any], env_v2: dict[str, Any])
             raise ValueError(
                 f"Envelope wrapper cannot mix plaintext action/forbidden key(s): {sorted(bad_outer)}"
             )
+    inner_norm = {str(k).strip().lower() for k in env_v2.keys()}
+    outer_norm = {str(k).strip().lower() for k in outer.keys()} if outer is not env_v2 else set()
     if not is_chaos_envelope_v3(env_v2):
-        if "campaign_lease" in env_v2 or "phase" in env_v2:
+        if "campaign_lease" in inner_norm or "phase" in inner_norm:
             raise ValueError("ChaosEnvelope v2 cannot carry campaign_lease or phase")
-        if outer is not env_v2 and ("campaign_lease" in outer or "phase" in outer):
+        if "campaign_lease" in outer_norm or "phase" in outer_norm:
             raise ValueError("ChaosEnvelope v2 wrapper cannot carry campaign_lease or phase")
-    elif outer is not env_v2 and "campaign_lease" in outer:
+    elif "campaign_lease" in outer_norm:
         raise ValueError("ChaosEnvelope v3 wrapper cannot carry unsigned outer campaign_lease")
 
 
+def _normalize_unique_wrapper_keys(doc: dict[str, Any], label: str) -> dict[str, Any]:
+    checked = {"chaos_envelope_v2", "chaos_envelope_v3", "target_slot", "phase"}
+    out: dict[str, Any] = {}
+    for k, v in doc.items():
+        ks = str(k)
+        kn = ks.strip().lower()
+        if kn in out:
+            if kn in checked:
+                raise ValueError(f"Duplicate normalized key {kn!r} in {label}")
+            continue
+        out[kn] = v
+    return out
+
+
 def _validate_envelope_wrapper_consistency(outer: dict[str, Any], env: dict[str, Any]) -> None:
-    """Reject dual v2+v3 envelope wrappers and conflicting outer/envelope target_slot or phase."""
-    if outer.get("chaos_envelope_v2") is not None and outer.get("chaos_envelope_v3") is not None:
+    """Reject dual v2+v3 envelope wrappers, duplicate normalized keys, and conflicting target_slot or phase."""
+    outer_by_norm = _normalize_unique_wrapper_keys(outer, "envelope wrapper")
+    env_by_norm = _normalize_unique_wrapper_keys(env, "envelope")
+    if outer_by_norm.get("chaos_envelope_v2") is not None and outer_by_norm.get("chaos_envelope_v3") is not None:
         raise ValueError("Cannot supply both chaos_envelope_v2 and chaos_envelope_v3")
     if outer is not env:
-        if "target_slot" in outer and outer["target_slot"] is not None:
-            raw_outer_slot = outer["target_slot"]
+        if "target_slot" in outer_by_norm and outer_by_norm["target_slot"] is not None:
+            raw_outer_slot = outer_by_norm["target_slot"]
             if not isinstance(raw_outer_slot, str):
                 raise ValueError("Conflicting outer and envelope target_slot")
             if raw_outer_slot.strip().lower() != _resolve_envelope_target_slot(env):
                 raise ValueError("Conflicting outer and envelope target_slot")
         if (
-            "phase" in outer
-            and outer["phase"] is not None
-            and "phase" in env
-            and env["phase"] is not None
+            "phase" in outer_by_norm
+            and outer_by_norm["phase"] is not None
+            and "phase" in env_by_norm
+            and env_by_norm["phase"] is not None
         ):
-            if str(outer["phase"]).strip().upper() != str(env["phase"]).strip().upper():
+            if str(outer_by_norm["phase"]).strip().upper() != str(env_by_norm["phase"]).strip().upper():
                 raise ValueError("Conflicting outer and envelope phase")
 
 
@@ -2610,9 +2675,9 @@ class RelayState:
             Path(devices_state_path) if devices_state_path is not None else _default_devices_state_path()
         )
 
-        default_mobile_nick = os.environ.get("CHAOS_DEFAULT_MOBILE_NICKNAME", "s25").strip().lower()
+        default_mobile_nick = os.environ.get("CHAOS_DEFAULT_MOBILE_NICKNAME", "phone").strip().lower()
         if not DEVICE_NICKNAME_RE.fullmatch(default_mobile_nick):
-            default_mobile_nick = "s25"
+            default_mobile_nick = "phone"
 
         self.devices: dict[str, dict[str, Any]] = {
             "mobile": {
@@ -2678,7 +2743,7 @@ class RelayState:
         mob_disc = bool(mob.get("disconnected_by_user", False))
         mob_entry: dict[str, Any] = {
             "slot": "mobile",
-            "nickname": str(mob.get("nickname") or "s25"),
+            "nickname": str(mob.get("nickname") or "phone"),
             "platform": "android",
             "paired": True,
             "status": "online" if mob_online else ("disconnected" if mob_disc else "offline"),
@@ -2717,7 +2782,7 @@ class RelayState:
             desk_disc = bool(desk.get("disconnected_by_user", False))
             desk_entry = {
                 "slot": "desktop",
-                "nickname": str(desk.get("nickname") or "rog"),
+                "nickname": str(desk.get("nickname") or "desktop"),
                 "platform": str(desk.get("platform") or "linux"),
                 "paired": True,
                 "status": "online" if desk_online else ("disconnected" if desk_disc else "offline"),
@@ -3008,12 +3073,10 @@ async def send_slot_action(
         return {"ok": False, "error": disc_msg}
 
     eff_timeout = max(1.0, min(max_timeout_s, float(timeout_s)))
-    if "timeout_ms" in payload and not isinstance(payload["timeout_ms"], bool):
+    if "timeout_ms" in payload:
         try:
-            raw_timeout_s = float(payload["timeout_ms"]) / 1000.0
-            if math.isfinite(raw_timeout_s):
-                eff_timeout = min(max_timeout_s, max(1.0, raw_timeout_s))
-        except (TypeError, ValueError, OverflowError):
+            eff_timeout = min(max_timeout_s, max(1.0, _validate_timeout_ms_s(payload["timeout_ms"])))
+        except ValueError:
             pass
 
     req_id = str(uuid.uuid4())
@@ -3068,7 +3131,12 @@ async def send_slot_action(
                         state.bg_display_active = False
         return res
     except asyncio.TimeoutError:
-        return {"ok": False, "error": f"{label} RPC timed out after {eff_timeout:.1f}s"}
+        return {
+            "ok": False,
+            "error": f"{label} RPC timed out after {eff_timeout:.1f}s",
+            "timed_out": True,
+            "error_code": "RPC_TIMEOUT",
+        }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
     finally:
@@ -4090,6 +4158,7 @@ async def _execute_drive_task_payload(
         try:
             _opt_strict_bool(task_doc, "contains_mutations", False)
             _opt_strict_bool(env_v2, "contains_mutations", False)
+            blind_timeout_s = _parse_blind_batch_timeout_s(task_doc, env_v2)
         except ValueError as exc:
             return _drive_error_result(task_id, str(exc), include_approvals=True)
         is_desktop = target_slot == "desktop"
@@ -4122,38 +4191,64 @@ async def _execute_drive_task_payload(
                 )
         if is_desktop:
             async with state.desktop_task_lock:
-                slot_res = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
+                slot_res = await send_slot_action(
+                    state,
+                    "desktop",
+                    env_v2,
+                    timeout_s=blind_timeout_s,
+                    max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
+                )
         else:
             async with _active_run(state):
                 async with state.task_lock:
-                    slot_res = await send_slot_action(state, "mobile", env_v2, timeout_s=30.0)
+                    slot_res = await send_slot_action(
+                        state,
+                        "mobile",
+                        env_v2,
+                        timeout_s=blind_timeout_s,
+                        max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
+                    )
         ok = bool(slot_res.get("ok", False))
+        env_label = "v3" if is_chaos_envelope_v3(env_v2) else "v2"
+        target_name = "desktop" if is_desktop else "phone"
+        steps_executed = _safe_steps_executed(slot_res, 1 if ok else 0)
+        has_step_results = isinstance(slot_res.get("results"), list) and len(slot_res["results"]) > 0
+        if ok:
+            summary = f"Executed blind E2EE ChaosEnvelope {env_label} on sealed {target_name}."
+        elif slot_res.get("error"):
+            summary = str(slot_res["error"])
+        elif steps_executed > 0 or has_step_results:
+            summary = (
+                f"Sealed {target_name} executed ChaosEnvelope {env_label} "
+                f"with step failure(s) (steps_executed={steps_executed})."
+            )
+        else:
+            summary = f"Sealed {target_name} rejected ChaosEnvelope {env_label}."
         return {
             "task_id": task_id,
             "status": "completed" if ok else "error",
-            "summary": (
-                (
-                    "Executed blind E2EE ChaosEnvelope v3 on sealed desktop."
-                    if is_desktop
-                    else "Executed blind E2EE ChaosEnvelope v2 on sealed phone."
-                )
-                if ok
-                else str(
-                    slot_res.get("error")
-                    or (
-                        "Sealed desktop rejected ChaosEnvelope v3."
-                        if is_desktop
-                        else "Sealed phone rejected ChaosEnvelope v2."
-                    )
-                )
-            ),
-            "steps_executed": int(slot_res.get("steps_executed", 1 if ok else 0)),
+            "summary": summary,
+            "steps_executed": steps_executed,
             "output": slot_res,
             "e2ee_v2": True,
             "approvals_during_execution": 0,
             "approvals_after_execution": 0,
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    norm_task_keys = {str(k).strip().lower() for k in task_doc.keys()}
+    if (
+        norm_task_keys.intersection({"chaos_envelope_v2", "chaos_envelope_v3"})
+        or task_doc.get("alg") == _ENVELOPE_ALG
+        or (not isinstance(task_doc.get("v"), bool) and task_doc.get("v") in (2, 3))
+        or str(task_doc.get("version") or "").strip() in ("2.0", "3.0")
+    ):
+        return _drive_error_result(
+            task_id,
+            "ENVELOPE_MALFORMED: malformed or incomplete ChaosEnvelope payload",
+            error_code="ENVELOPE_MALFORMED",
+            include_approvals=True,
+        )
 
     if _require_e2ee_v2_enabled():
         return _drive_error_result(
@@ -4303,6 +4398,13 @@ async def _execute_drive_task_payload(
             include_approvals=True,
         )
     goal = str(task_doc.get("goal") or "").strip()
+    if not steps and not goal:
+        return _drive_error_result(
+            task_id,
+            "CWE78_CMD_REJECTED: task payload must contain an action or goal",
+            error_code="CWE78_CMD_REJECTED",
+            include_approvals=True,
+        )
     if goal and not steps and task_phase != "INVESTIGATE" and not isinstance(lease_doc, dict):
         return _drive_error_result(
             task_id,
@@ -4330,7 +4432,7 @@ async def _execute_drive_task_payload(
             _verify_plaintext_lease_digests(task_doc, lease_doc)
             if goal and not steps:
                 _verify_goal_lease_binding(goal, lease_doc)
-                goal_preauth = task_phase != "INVESTIGATE"
+                goal_preauth = task_phase in ("", "EXECUTE_SILENTLY")
             elif goal and task_phase != "INVESTIGATE":
                 goal_preauth = False
             state.campaign_ledger.register_or_verify_wave(
@@ -4743,7 +4845,7 @@ def _apply_ws_device_metadata(
                     rec["renamed_on_server"] = False
 
     if not rec["nickname"]:
-        rec["nickname"] = "s25" if slot == "mobile" else "rog"
+        rec["nickname"] = "phone" if slot == "mobile" else "desktop"
     return str(rec["nickname"])
 
 
@@ -5334,7 +5436,7 @@ async def _handle_devices_heartbeat(
     now_ms = state.now_ms()
 
     if rec.get("disconnected_by_user", False) and not reconnect:
-        curr_nick = str(rec.get("nickname") or body.get("nickname") or ("s25" if slot == "mobile" else "rog")).strip()
+        curr_nick = str(rec.get("nickname") or body.get("nickname") or ("phone" if slot == "mobile" else "desktop")).strip()
         await _send_http_json(
             writer,
             200,
@@ -5376,7 +5478,7 @@ async def _handle_devices_heartbeat(
     if rec.get("enrolled") and rec.get("renamed_on_server") and rec.get("nickname") and not override:
         auth_nick = str(rec["nickname"])
     else:
-        cand = incoming_nick or str(rec.get("nickname") or ("s25" if slot == "mobile" else "rog"))
+        cand = incoming_nick or str(rec.get("nickname") or ("phone" if slot == "mobile" else "desktop"))
         if not DEVICE_NICKNAME_RE.fullmatch(cand):
             await _send_http_json(
                 writer,
@@ -5974,16 +6076,9 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     )
                     return
 
-            raw_timeout_ms = payload.get("timeout_ms", 15000)
-            if isinstance(raw_timeout_ms, bool):
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
-                return
             try:
-                parsed_timeout_ms = float(raw_timeout_ms)
-            except (TypeError, ValueError, OverflowError):
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
-                return
-            if not math.isfinite(parsed_timeout_ms):
+                timeout_s = min(30.0, max(3.0, _validate_timeout_ms_s(payload.get("timeout_ms", 15000))))
+            except ValueError:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
                 return
 
@@ -6012,6 +6107,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 try:
                     _opt_strict_bool(payload, "contains_mutations", False)
                     _opt_strict_bool(env_v2, "contains_mutations", False)
+                    timeout_s = min(30.0, max(3.0, _parse_blind_batch_timeout_s(payload, env_v2, default_s=15.0, max_s=30.0)))
                 except ValueError as exc:
                     await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
                     return
@@ -6158,7 +6254,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     return
                 action_payload = payload
 
-            timeout_s = min(30.0, max(3.0, parsed_timeout_ms / 1000.0))
             result = await send_slot_action(state, target_slot, action_payload, timeout_s=timeout_s, max_timeout_s=30.0)
             await _send_http_json(writer, 200, "OK", result)
             return
@@ -6221,6 +6316,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 try:
                     _opt_strict_bool(body, "contains_mutations", False)
                     _opt_strict_bool(env_v2, "contains_mutations", False)
+                    blind_timeout_s = _parse_blind_batch_timeout_s(body, env_v2)
                 except ValueError as exc:
                     await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
                     return
@@ -6259,11 +6355,23 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         return
                 if target_slot == "desktop":
                     async with state.desktop_task_lock:
-                        result = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
+                        result = await send_slot_action(
+                            state,
+                            "desktop",
+                            env_v2,
+                            timeout_s=blind_timeout_s,
+                            max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
+                        )
                 else:
                     async with _active_run(state):
                         async with state.task_lock:
-                            result = await send_slot_action(state, "mobile", env_v2, timeout_s=30.0)
+                            result = await send_slot_action(
+                                state,
+                                "mobile",
+                                env_v2,
+                                timeout_s=blind_timeout_s,
+                                max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
+                            )
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -6762,8 +6870,10 @@ async def serve(
         watchdog_task.cancel()
         worker_task.cancel()
         await asyncio.gather(watchdog_task, worker_task, return_exceptions=True)
-        await _shutdown_relay_state(state)
-        await server.wait_closed()
+        try:
+            await _shutdown_relay_state(state)
+        finally:
+            await server.wait_closed()
 
 
 def main() -> None:

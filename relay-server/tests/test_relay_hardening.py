@@ -1810,6 +1810,113 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["status"], "error")
             self.assertEqual(res["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
 
+    async def test_edffde8_sync_wrappers_timeouts_drive_and_parity(self) -> None:
+        # Duplicate normalized wrapper keys rejected
+        v3_env = {"v": 3, "version": "3.0", "alg": relay._ENVELOPE_ALG, "target_slot": "mobile", "ciphertext_b64": "AA==", "sig_b64": "BB=="}
+        with self.assertRaisesRegex(ValueError, "Duplicate normalized key"):
+            relay._validate_envelope_wrapper_consistency(
+                {"chaos_envelope_v3": v3_env, "target_slot": "mobile", "TARGET_SLOT": "desktop"},
+                v3_env,
+            )
+        with self.assertRaisesRegex(ValueError, "Duplicate normalized key"):
+            relay._validate_envelope_wrapper_consistency(
+                {"chaos_envelope_v3": v3_env},
+                {**v3_env, "phase": "INVESTIGATE", "PHASE": "EXECUTE_SILENTLY"},
+            )
+        # Case-insensitive v2 campaign_lease / phase rejection
+        v2_env = {"v": 2, "alg": relay._ENVELOPE_ALG, "ciphertext_b64": "AA==", "sig_b64": "BB=="}
+        with self.assertRaisesRegex(ValueError, "v2 cannot carry"):
+            relay._reject_mixed_envelope_fields(v2_env, {**v2_env, "PHASE": "EXECUTE_SILENTLY"})
+
+        # String, bool, zero, negative, non-finite, and conflicting timeout_ms rejected
+        for bad_tm in ("15000", True, 0, -5, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "Invalid timeout_ms"):
+                relay._validate_timeout_ms_s(bad_tm)
+        with self.assertRaisesRegex(ValueError, "Conflicting outer and envelope timeout_ms"):
+            relay._parse_blind_batch_timeout_s({"timeout_ms": 5000}, {"timeout_ms": 6000})
+        self.assertEqual(relay._parse_blind_batch_timeout_s({}, {"timeout_ms": 90_000}), relay.MAX_BLIND_BATCH_TIMEOUT_S)
+        self.assertEqual(relay._safe_steps_executed({"steps_executed": -1}, 2), 2)
+        self.assertEqual(relay._safe_steps_executed({"steps_executed": True}, 3), 3)
+        self.assertEqual(relay._safe_steps_executed({"steps_executed": 4}, 0), 4)
+
+        # Malformed envelope and empty Drive docs fail closed
+        mal = await relay._execute_drive_task_payload(self.state, "t-mal-env", {"v": 3, "alg": relay._ENVELOPE_ALG})
+        self.assertEqual(mal["error_code"], "ENVELOPE_MALFORMED")
+        r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"sync-drv-ws-key1")
+        self._spawn_phone_echo(r1, w1, [])
+        await _wait_until(self.state.is_mobile_online)
+        try:
+            empty_doc = await relay._execute_drive_task_payload(self.state, "t-empty-doc", {})
+            self.assertEqual(empty_doc["error_code"], "CWE78_CMD_REJECTED")
+            # Drive goal_preauth denies APPROVE_ONCE / REPORT_ALL
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            for ph in ("APPROVE_ONCE", "REPORT_ALL"):
+                g_text = f"inspect {ph}"
+                g_lease = _make_test_campaign_lease(f"drv-gp-{ph.lower()}", [{"cmd": "goal", "goal": g_text}], now_ms=self.fake_now_ms)
+                seen: list[bool] = []
+
+                async def _cap_goal(*_a: Any, batch_preauthorized: bool = False, **_kw: Any) -> dict[str, Any]:
+                    seen.append(batch_preauthorized)
+                    return {"ok": True, "status": "completed", "summary": "ok", "steps_executed": 0}
+
+                with mock.patch.object(relay, "run_goal_loop", side_effect=_cap_goal):
+                    res_gp = await relay._execute_drive_task_payload(
+                        self.state, f"t-gp-{ph}", {"goal": g_text, "phase": ph, "campaign_lease": g_lease}
+                    )
+                self.assertEqual(res_gp["status"], "completed")
+                self.assertEqual(seen, [False])
+        finally:
+            w1.close()
+
+        # serve() still calls server.wait_closed() if _shutdown_relay_state raises
+        orig_start_server = asyncio.start_server
+        srv_ready: asyncio.Future[asyncio.Server] = asyncio.get_running_loop().create_future()
+
+        async def _cap_srv(*a: Any, **kw: Any) -> asyncio.Server:
+            srv = await orig_start_server(*a, **kw)
+            if not srv_ready.done():
+                srv_ready.set_result(srv)
+            return srv
+
+        async def _boom_shutdown(_st: relay.RelayState) -> None:
+            raise RuntimeError("shutdown boom")
+
+        with (
+            mock.patch.object(asyncio, "start_server", side_effect=_cap_srv),
+            mock.patch.object(relay, "_shutdown_relay_state", side_effect=_boom_shutdown),
+        ):
+            st_task = asyncio.create_task(relay.serve("127.0.0.1", 0, TEST_SECRET))
+            srv_obj = await asyncio.wait_for(srv_ready, timeout=2.0)
+            st_task.cancel()
+            with self.assertRaisesRegex(RuntimeError, "shutdown boom"):
+                await asyncio.wait_for(st_task, timeout=4.0)
+            self.assertFalse(srv_obj.is_serving())
+
+        # check_relay_parity.py --include-private detects constant drift
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[2]
+        ci_dir = str(repo_root / "scripts" / "ci")
+        added_ci = ci_dir not in sys.path
+        if added_ci:
+            sys.path.insert(0, ci_dir)
+        try:
+            import check_relay_parity as parity_mod
+        finally:
+            if added_ci and ci_dir in sys.path:
+                sys.path.remove(ci_dir)
+
+        relay_p = repo_root / "relay-server" / "chaos_control_relay.py"
+        with tempfile.TemporaryDirectory() as td:
+            mut_p = Path(td) / "upstream_mut.py"
+            mut_p.write_text(
+                relay_p.read_text(encoding="utf-8").replace("MAX_BLIND_BATCH_TIMEOUT_S = 60.0", "MAX_BLIND_BATCH_TIMEOUT_S = 45.0", 1),
+                encoding="utf-8",
+            )
+            rep = parity_mod.check_parity(relay_p, upstream_path=mut_p, include_private=True)
+            self.assertFalse(rep["ok"])
+            self.assertTrue(any("MAX_BLIND_BATCH_TIMEOUT_S" in d for d in rep["drift"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,16 +16,16 @@ Usage:
   ./chaos-control pair-phone --request-file /tmp/phone-pair-req.json \
       [--output-ack /tmp/phone-pair-ack.json] [--rotate]
 
-  ./chaos-control enroll-desktop --nickname rog --platform linux \
-      [--relay-url https://chaos-control-relay.onrender.com] [--reconnect] \
+  ./chaos-control enroll-desktop --nickname desktop --platform linux \
+      [--relay-url https://your-relay.example.com] [--reconnect] \
       [--aliases pc,workstation] [--rotate] [--service-manifest-out /tmp/cc.service]
 
-  ./chaos-control reconnect-desktop [--nickname rog] \
-      [--relay-url https://chaos-control-relay.onrender.com]
+  ./chaos-control reconnect-desktop [--nickname desktop] \
+      [--relay-url https://your-relay.example.com]
 
   ./chaos-control devices [--json]
-  ./chaos-control dispatch --task-json '{"steps":[{"cmd":"browser.open"}]}' [--target rog]
-  ./chaos-control revoke --nickname rog
+  ./chaos-control dispatch --task-json '{"steps":[{"cmd":"browser.open"}]}' [--target desktop]
+  ./chaos-control revoke --nickname desktop
   ./chaos-control learn-digest
 """
 
@@ -417,7 +417,7 @@ def run_pre_packaging_security_self_test(vault: dict[str, Any]) -> dict[str, boo
     env_v3 = cc.seal_task_envelope_v3(
         v3_task,
         vault,
-        target_nickname="s25",
+        target_nickname="phone",
         target_slot="mobile",
         target_device_spki_sha256=dev_spki_sha,
         batch_preauthorized=True,
@@ -431,7 +431,7 @@ def run_pre_packaging_security_self_test(vault: dict[str, Any]) -> dict[str, boo
         e2ee_key,
         owner_hash,
         replay,
-        expected_target_nickname="s25",
+        expected_target_nickname="phone",
         expected_target_slot="mobile",
         expected_device_spki_sha256=dev_spki_sha,
         now_ms=now_ms + 250,
@@ -450,7 +450,7 @@ def render_sealed_config_java(
     relay_spki_pin: str,
     relay_next_spki_pin: str,
     queue_folder_hash: str,
-    device_nickname: str = "s25",
+    device_nickname: str = "phone",
 ) -> str:
     """Render SealedConfig.java with SEALED_MODE = true and zero placeholders or private keys."""
     for label, val in [
@@ -464,7 +464,7 @@ def render_sealed_config_java(
     base64.b64decode(owner_spki_b64, validate=True)
     if "REPLACE_WITH_" in owner_spki_b64 or "PRIVATE" in owner_spki_b64:
         raise ValueError("Refusing to inject placeholder or private key into SealedConfig.java")
-    clean_nick = validate_nickname(device_nickname or "s25")
+    clean_nick = validate_nickname(device_nickname or "phone")
 
     return f"""package org.automatest.chaoscontrol;
 
@@ -805,8 +805,20 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         f"ChaosControl-QueueLock-v2|{vault['owner_hash']}|{queue_raw}".encode("utf-8")
     ).hexdigest()
 
-    relay_http_url = (args.relay_url or "https://chaos-control-relay.onrender.com").strip().rstrip("/")
     explicit_ws_url = (getattr(args, "relay_ws_url", "") or "").strip()
+    raw_relay_url = (args.relay_url or "").strip().rstrip("/")
+    if not raw_relay_url and not explicit_ws_url:
+        raise SystemExit(
+            "Missing relay URL: pass --relay-url (or CHAOS_RELAY_URL) or --relay-ws-url."
+        )
+    if raw_relay_url:
+        relay_http_url = raw_relay_url
+    elif explicit_ws_url.startswith("wss://"):
+        relay_http_url = "https://" + explicit_ws_url[len("wss://") :].split("/", 1)[0]
+    elif explicit_ws_url.startswith("ws://"):
+        relay_http_url = "http://" + explicit_ws_url[len("ws://") :].split("/", 1)[0]
+    else:
+        relay_http_url = explicit_ws_url
     if explicit_ws_url:
         relay_ws_url = explicit_ws_url
     else:
@@ -816,7 +828,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             else relay_http_url
         )
 
-    device_nick = validate_nickname(getattr(args, "device_nickname", "") or "s25")
+    device_nick = validate_nickname(getattr(args, "device_nickname", "") or "phone")
     device_spki_sha = cc.spki_sha256_hex(vault["device_ecdh_pub_spki_b64"])
 
     # Initialize signed v3 registry.json (`0600`) in secrets_dir if not yet created
@@ -1200,7 +1212,7 @@ def cmd_reconnect_desktop(args: argparse.Namespace) -> int:
     daemon_mod = _load_desktop_daemon_mod()
     resolved_url, resolved_sec = daemon_mod.resolve_desktop_relay_credentials(
         secrets_dir,
-        explicit_relay_url=(args.relay_url or "https://chaos-control-relay.onrender.com").strip(),
+        explicit_relay_url=(args.relay_url or os.environ.get("CHAOS_RELAY_URL", "")).strip(),
         relay_secret_env=args.relay_secret_env,
     )
     if not resolved_url or len(resolved_sec) < 16:
@@ -2220,7 +2232,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             env_out = envelope_v3 or cc.seal_task_envelope_v3(
                 plan,
                 vault,
-                target_nickname=lease.target_nickname or "s25",
+                target_nickname=lease.target_nickname or "phone",
                 target_slot="mobile",
                 target_device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
                 batch_preauthorized=True,
@@ -2232,7 +2244,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             )
             if args.bus_root:
                 bus_root_p = Path(args.bus_root).expanduser().resolve()
-                safe_nick = validate_nickname(lease.target_nickname or "s25")
+                safe_nick = validate_nickname(lease.target_nickname or "phone")
                 subpath = f"queue/mobile/{safe_nick}"
                 bus_p = _safe_bus_task_path(bus_root_p, subpath, str(env_out["task_id"]))
                 for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
@@ -2302,12 +2314,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--keystore-alias", default="", help="Optional key alias inside PKCS#12 keystore (password via env CHAOS_KS_PASS)")
     p_init.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint (e.g. wss://relay.example.com/ws) to embed in scratch APK")
     p_init.add_argument("--relay-secret-env", default="", help="Optional env var name (e.g. CHAOS_RELAY_SECRET) holding 64-hex relay HMAC secret")
-    p_init.add_argument("--device-nickname", default="s25", help="Nickname for the mobile slot in registry.json (default: s25)")
+    p_init.add_argument("--device-nickname", default="phone", help="Nickname for the mobile slot in registry.json (default: phone)")
     p_init.add_argument("--drive-queue-id", default="", help="Optional private Google Drive queue folder ID")
     p_init.add_argument("--drive-results-id", default="", help="Optional private Google Drive results folder ID")
     p_init.add_argument("--relay-spki-pin", default="", help="Optional 64-char SHA-256 hex leaf SPKI pin of relay")
     p_init.add_argument("--relay-next-spki-pin", default="", help="Optional 64-char SHA-256 hex standby rotation SPKI pin")
-    p_init.add_argument("--relay-url", default="https://chaos-control-relay.onrender.com", help="HTTPS URL of relay")
+    p_init.add_argument("--relay-url", default=os.environ.get("CHAOS_RELAY_URL", ""), help="HTTPS URL of relay (or CHAOS_RELAY_URL env var)")
     p_init.add_argument(
         "--secrets-dir",
         default=str(Path.home() / ".chaos-control" / "secrets"),

@@ -1312,7 +1312,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--relay-url",
         default="",
-        help="Optional live ChaosControl Relay URL (e.g. https://chaos-control-relay.onrender.com) for 15s heartbeats and WS tunnel",
+        help="Optional live ChaosControl Relay URL (e.g. https://your-relay.example.com) for 15s heartbeats and WS tunnel",
     )
     ap.add_argument(
         "--relay-ws-url",
