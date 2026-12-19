@@ -48,6 +48,8 @@ public final class ShaftMcpMobileAdapter {
             ))
     );
 
+    public static final int MAX_PASTE_TEXT_LENGTH = 65_536;
+
     public static final Set<String> MOBILE_ALLOWED_V3_COMMANDS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
                     "ping",
@@ -73,6 +75,7 @@ public final class ShaftMcpMobileAdapter {
                     "ui.swipe",
                     "ui.type",
                     "ui.replace_text",
+                    "ui.paste_text",
                     "ui.key",
                     "ui.screenshot",
                     "ui.assert_header",
@@ -203,6 +206,29 @@ public final class ShaftMcpMobileAdapter {
                 out.put("replace_existing", Boolean.TRUE);
                 out.put("clear_first", Boolean.TRUE);
                 out.put("action", "ACTION_SET_TEXT");
+                break;
+            }
+
+            case "ui.paste_text": {
+                if (!out.containsKey("text") || !(out.get("text") instanceof String)) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.paste_text requires string 'text'");
+                }
+                String pasteText = (String) out.get("text");
+                if (pasteText.length() > MAX_PASTE_TEXT_LENGTH) {
+                    throw new SecurityException(
+                            "PAYLOAD_INVALID: ui.paste_text 'text' exceeds max length " + MAX_PASTE_TEXT_LENGTH);
+                }
+                if (out.containsKey("replace_existing") && !(out.get("replace_existing") instanceof Boolean)) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.paste_text 'replace_existing' must be boolean");
+                }
+                if (out.containsKey("clear_first") && !(out.get("clear_first") instanceof Boolean)) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.paste_text 'clear_first' must be boolean");
+                }
+                out.put("cmd", "ui.paste_text");
+                out.put("text", pasteText);
+                if (Boolean.TRUE.equals(out.get("replace_existing"))) {
+                    out.put("clear_first", Boolean.TRUE);
+                }
                 break;
             }
 
