@@ -1117,6 +1117,133 @@ class CryptoStrictnessParityTests(unittest.TestCase):
             cc.verify_envelope_v3_signature_only(bad_b64, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
         self.assertEqual(ctx.exception.code, "ENVELOPE_MALFORMED")
 
+        # Whitespace-padded base64 rejected
+        ws_b64 = copy.deepcopy(good_env)
+        ws_b64["iv_b64"] = "  " + ws_b64["iv_b64"] + "\n"
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(ws_b64, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+        self.assertEqual(ctx.exception.code, "ENVELOPE_MALFORMED")
+
+        # Float v=3.0 and bool v=True rejected
+        for bad_v in (3.0, True):
+            env_v = copy.deepcopy(good_env)
+            env_v["v"] = bad_v
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                cc.verify_envelope_v3_signature_only(env_v, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+            self.assertEqual(ctx.exception.code, "ALG_UNSUPPORTED")
+
+        # Negative issued_at_ms in lease rejected
+        neg_lease = copy.deepcopy(good_env)
+        neg_lease["campaign_lease"]["issued_at_ms"] = -1000
+        neg_lease["campaign_lease"]["expires_at_ms"] = 1000
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(neg_lease, self.vault["owner_pub_spki_b64"], now_ms=0)
+        self.assertEqual(ctx.exception.code, "TTL_WINDOW_INVALID")
+
+        # Outer envelope expiry exceeding lease expiry rejected
+        short_lease_env = copy.deepcopy(good_env)
+        short_lease_env["campaign_lease"]["expires_at_ms"] = self.now_ms + 1000
+        short_lease_env["expires_at_ms"] = self.now_ms + 600_000
+        self._raw_sign_v3(short_lease_env)
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(short_lease_env, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+        self.assertEqual(ctx.exception.code, "TTL_WINDOW_INVALID")
+
+        # Non-string schema_version and NaN in extra lease key rejected
+        bad_sv = copy.deepcopy(good_env)
+        bad_sv["campaign_lease"]["schema_version"] = 999
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(bad_sv, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+        self.assertEqual(ctx.exception.code, "CAMPAIGN_LEASE_INVALID")
+
+        nan_lease = copy.deepcopy(good_env)
+        nan_lease["campaign_lease"]["extra"] = float("nan")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(nan_lease, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+        self.assertEqual(ctx.exception.code, "ENVELOPE_MALFORMED")
+
+        # Phase 0 INVESTIGATE with campaign_lease rejected before decryption
+        inv_lease = copy.deepcopy(good_env)
+        inv_lease["phase"] = "INVESTIGATE"
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(inv_lease, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+        self.assertEqual(ctx.exception.code, "CAMPAIGN_LEASE_INVALID")
+
+        # open_and_verify_envelope_v3_with_lease rejects bad lease BEFORE AES-GCM decrypt (wrong key)
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.open_and_verify_envelope_v3_with_lease(
+                mismatch,
+                self.vault["owner_pub_spki_b64"],
+                b"\x00" * 32,
+                self.vault["owner_hash"],
+                cc.BoundedReplayCache(),
+                expected_target_nickname="s25",
+                expected_target_slot="mobile",
+                expected_device_spki_sha256=self.dev_spki,
+                now_ms=self.now_ms,
+            )
+        self.assertEqual(ctx.exception.code, "STEPS_DIGEST_MISMATCH")
+
+        # CampaignApprovalLease.from_dict rejects non-string fields & seal keeps explicit 0/False timestamps
+        bad_cid = dict(base_lease, campaign_id=123)
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.CampaignApprovalLease.from_dict(bad_cid)
+        self.assertEqual(ctx.exception.code, "CAMPAIGN_LEASE_INVALID")
+
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.seal_task_envelope_v3(
+                task,
+                self.vault,
+                target_nickname="s25",
+                target_slot="mobile",
+                target_device_spki_sha256=self.dev_spki,
+                phase="EXECUTE_SILENTLY",
+                campaign_lease=dict(base_lease, issued_at_ms=False),
+                ttl_ms=600_000,
+                now_ms=self.now_ms,
+            )
+        self.assertEqual(ctx.exception.code, "CAMPAIGN_LEASE_INVALID")
+
+    def test_v2_header_and_verify_non_bytes_strictness(self) -> None:
+        valid_der = base64.b64decode(self.vault["owner_pub_spki_b64"])
+        sig = cc.ecdsa_p256_sign(self.vault["signing_priv_pem"], b"msg", backend="stdlib")
+        for backend in ("stdlib", "cryptography", "openssl"):
+            if backend == "cryptography" and not cc._HAS_CRYPTOGRAPHY:
+                continue
+            if backend == "openssl" and not shutil.which("openssl"):
+                continue
+            self.assertFalse(cc.ecdsa_p256_verify(None, b"msg", sig, backend=backend))  # type: ignore[arg-type]
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, b"msg", None, backend=backend))  # type: ignore[arg-type]
+            self.assertFalse(cc.ecdsa_p256_verify("a" * 91, b"msg", sig, backend=backend))  # type: ignore[arg-type]
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, b"msg", "abc", backend=backend))  # type: ignore[arg-type]
+            # Overlong DER sig length & trailing byte
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, b"msg", sig + b"\x00", backend=backend))
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, b"msg", b"\x30\x81" + bytes([len(sig) - 2]) + sig[2:], backend=backend))
+            # High-S valid signature parity across backends
+            r, s = cc._decode_ecdsa_der_sig(sig)
+            high_s_sig = cc._encode_ecdsa_der_sig(r, cc._P256_N - s)
+            self.assertTrue(cc.ecdsa_p256_verify(valid_der, b"msg", high_s_sig, backend=backend))
+            # Out-of-range scalars r=0, s=N
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, b"msg", cc._encode_ecdsa_der_sig(0, s), backend=backend))
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, b"msg", cc._encode_ecdsa_der_sig(r, cc._P256_N), backend=backend))
+
+        v2 = cc.seal_task_envelope({"cmd": "ping"}, self.vault, seq=1, now_ms=self.now_ms)
+        for bad_v in (2.0, True):
+            ev = copy.deepcopy(v2)
+            ev["v"] = bad_v
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                cc.verify_envelope_signature_only(ev, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+            self.assertEqual(ctx.exception.code, "ALG_UNSUPPORTED")
+        for patch in (
+            {"owner_hash": 42},
+            {"iv_b64": v2["iv_b64"] + " "},
+            {"tag_b64": base64.b64encode(b"\x00" * 15).decode("ascii")},
+        ):
+            ev = {**v2, **patch}
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                cc.verify_envelope_signature_only(ev, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+            self.assertEqual(ctx.exception.code, "ENVELOPE_MALFORMED")
+
 
 if __name__ == "__main__":
     unittest.main()
