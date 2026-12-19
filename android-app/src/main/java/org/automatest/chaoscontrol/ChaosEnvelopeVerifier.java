@@ -62,6 +62,9 @@ public final class ChaosEnvelopeVerifier {
     public static final long MAX_FUTURE_SKEW_MS = 30_000L;
     public static final int MAX_APPROVALS = 1;
     public static final int MAX_UPFRONT_APPROVALS = 1;
+    public static final int MAX_DISCOVERY_GATE_APPROVALS = 1;
+    public static final int MAX_EXECUTION_GATE_APPROVALS = 1;
+    public static final int TOTAL_CAMPAIGN_APPROVALS_MAX = 2;
     public static final int MID_RUN_APPROVALS_ALLOWED = 0;
     public static final int POST_RUN_APPROVALS_ALLOWED = 0;
     public static final String UNKNOWN_NO_RETRY = "UNKNOWN_NO_RETRY";
@@ -158,7 +161,9 @@ public final class ChaosEnvelopeVerifier {
                     "ui.wait_tree_settle",
                     "ui.observe_state",
                     "guide.annotate",
-                    "guide.clear"
+                    "guide.clear",
+                    "device.capabilities",
+                    "device.guide"
             ))
     );
 
@@ -183,7 +188,9 @@ public final class ChaosEnvelopeVerifier {
                     "ui.assert_header",
                     "ui.scroll_until_visible",
                     "ui.wait_tree_settle",
-                    "ui.observe_state"
+                    "ui.observe_state",
+                    "device.capabilities",
+                    "device.guide"
             ))
     );
 

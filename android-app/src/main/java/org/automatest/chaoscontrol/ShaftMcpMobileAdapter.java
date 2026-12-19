@@ -87,7 +87,9 @@ public final class ShaftMcpMobileAdapter {
                     "ui.wait_tree_settle",
                     "ui.observe_state",
                     "guide.annotate",
-                    "guide.clear"
+                    "guide.clear",
+                    "device.capabilities",
+                    "device.guide"
             ))
     );
 
@@ -317,6 +319,11 @@ public final class ShaftMcpMobileAdapter {
             case "guide.clear":
                 out.put("cmd", cmd);
                 out.put("execution_surface", "guide");
+                break;
+
+            case "device.capabilities":
+            case "device.guide":
+                out.put("cmd", cmd);
                 break;
 
             default:
@@ -792,7 +799,8 @@ public final class ShaftMcpMobileAdapter {
                     "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree",
                     "swipe", "ui.swipe", "screenshot", "ui.screenshot",
                     "stop_bg", "session.close",
-                    "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state"
+                    "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state",
+                    "device.capabilities", "device.guide"
             ))
     );
 

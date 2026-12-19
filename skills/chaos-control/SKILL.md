@@ -6,13 +6,20 @@ license: "MIT"
 
 # ChaosControl v3.2 Execution Skill
 
-Canonical portable entry point for controlling paired **Android (`versionCode=34`) + Desktop (Linux/Windows/macOS)** nodes under the **Hard Single-Upfront-Approval Law** (`ADR-003` + `ADR-004`).
+Canonical portable entry point for controlling paired **Android (`versionCode=34`) + Desktop (Linux/Windows/macOS)** nodes under the **Hard Single-Upfront-Approval Law** (`ADR-003` + `ADR-004`, amended by `ADR-005` Two-Gate UX).
 
 Detailed protocol schemas, slot actions, and runtime guarantees live in [references/chaos-control-multidevice-v3.md](references/chaos-control-multidevice-v3.md).
 
-## Hard Single-Upfront-Approval Law (`MAX_APPROVALS = 1`)
+## Approval Contract (`ADR-003` / `ADR-005` Two-Gate UX)
 
-Every mutating campaign executes strictly across 4 phases:
+- Execution-gate lease cap (preserved): `MAX_APPROVALS = 1`
+- Gate 1 (Discovery scope): `MAX_DISCOVERY_GATE_APPROVALS = 1`
+- Gate 2 (Execution lease): `MAX_EXECUTION_GATE_APPROVALS = 1`
+- Total campaign cap: `TOTAL_CAMPAIGN_APPROVALS_MAX = 2`
+- Mid-run / post-run prompts: `MID_RUN_APPROVALS_ALLOWED = 0`, `POST_RUN_APPROVALS_ALLOWED = 0`
+- Budget overflow returns `409 APPROVAL_BUDGET_EXCEEDED`; unleased mutation returns `403 UNLEASED_MUTATION_FORBIDDEN`.
+
+Every mutating campaign executes strictly across 4 phases (with optional Gate 1 discovery confirmation before Phase 0):
 
 1. **Phase 0 (`INVESTIGATE`) — 0 Approvals:**
    - Silent read-only discovery only (`ui.tree`, `ui.observe_state`, `ui.assert_header`, `ui.scroll_until_visible`, `ui.wait_tree_settle`, `desktop.window_list`, `desktop.readiness`).

@@ -1,8 +1,9 @@
 # ADR-003: Hard Single-Upfront-Approval Law (`MAX_APPROVALS = 1`) & Deferred Unexpected Findings (`ChaosEnvelope v3.2`)
 
-- **Status**: Accepted
+- **Status**: Accepted (amended by [ADR-005: Two-Gate Approval UX & 6-Provider BYOK Planner Layer](ADR-005-two-gate-approval-and-byok-providers.md))
 - **Date**: 2026-12-18
 - **Extends**: [ADR-002: Multi-Device Zero-Popup Architecture & BatchApprovalLease](ADR-002-v3-multidevice-zero-popup-self-learning.md)
+- **Amended By**: [ADR-005](ADR-005-two-gate-approval-and-byok-providers.md) (`MAX_APPROVALS = 1` remains strictly enforced on every execution-gate `CampaignApprovalLease`; `ADR-005` adds Gate 1 discovery cap `MAX_DISCOVERY_GATE_APPROVALS = 1`, `MAX_EXECUTION_GATE_APPROVALS = 1`, `TOTAL_CAMPAIGN_APPROVALS_MAX = 2`, and `MID_RUN_APPROVALS_ALLOWED = 0` / `POST_RUN_APPROVALS_ALLOWED = 0`).
 
 ## Permanent Product Law
 

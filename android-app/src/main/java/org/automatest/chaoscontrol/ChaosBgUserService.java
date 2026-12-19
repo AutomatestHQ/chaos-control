@@ -200,7 +200,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private JSONObject dispatch(String cmd, JSONObject req) throws Exception {
         OwnerPolicy ownerPolicy = extractOwnerPolicy(req);
         boolean ownerPaused = req.optBoolean("owner_paused", false);
-        if (!"ping".equals(cmd) && !"stop_bg".equals(cmd) && !"release".equals(cmd) && !"session.close".equals(cmd)) {
+        if (!"ping".equals(cmd) && !"stop_bg".equals(cmd) && !"release".equals(cmd) && !"session.close".equals(cmd)
+                && !"device.capabilities".equals(cmd) && !"device.guide".equals(cmd)) {
             boolean wantsMainCheck = "main".equalsIgnoreCase(req.optString("screen", "background").trim())
                     || "foreground".equalsIgnoreCase(req.optString("execution_surface", "").trim())
                     || req.optInt("display_id", -1) == 0;
@@ -457,8 +458,21 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             case "tap":
             case "ui.tap": {
                 int displayId = resolveTargetDisplayId(req);
-                int x = req.getInt("x");
-                int y = req.getInt("y");
+                String coordSpace;
+                try {
+                    coordSpace = parseCoordSpaceOrThrow(req);
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "INVALID_COORD_SPACE", iae.getMessage());
+                }
+                int x;
+                int y;
+                try {
+                    int[] metrics = "px".equals(coordSpace) ? null : queryDisplayMetrics(displayId);
+                    x = resolveCoordPx(req.opt("x"), coordSpace, metrics == null ? 0 : metrics[0], metrics == null ? 160 : metrics[2], "x");
+                    y = resolveCoordPx(req.opt("y"), coordSpace, metrics == null ? 0 : metrics[1], metrics == null ? 160 : metrics[2], "y");
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "COORD_INVALID", iae.getMessage());
+                }
                 boolean doubleTap = req.optBoolean("double", false);
                 long longPressMs = 0L;
                 if (req.has("long_press_ms")) {
@@ -491,12 +505,31 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 return attachPostStateIfRequested(resp, req, displayId, ownerPolicy);
             }
 
-            case "swipe": {
+            case "swipe":
+            case "ui.swipe": {
                 int displayId = resolveTargetDisplayId(req);
-                int x1 = req.getInt("x1");
-                int y1 = req.getInt("y1");
-                int x2 = req.getInt("x2");
-                int y2 = req.getInt("y2");
+                String coordSpace;
+                try {
+                    coordSpace = parseCoordSpaceOrThrow(req);
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "INVALID_COORD_SPACE", iae.getMessage());
+                }
+                int x1;
+                int y1;
+                int x2;
+                int y2;
+                try {
+                    int[] metrics = "px".equals(coordSpace) ? null : queryDisplayMetrics(displayId);
+                    int w = metrics == null ? 0 : metrics[0];
+                    int h = metrics == null ? 0 : metrics[1];
+                    int dpi = metrics == null ? 160 : metrics[2];
+                    x1 = resolveCoordPx(req.opt("x1"), coordSpace, w, dpi, "x1");
+                    y1 = resolveCoordPx(req.opt("y1"), coordSpace, h, dpi, "y1");
+                    x2 = resolveCoordPx(req.opt("x2"), coordSpace, w, dpi, "x2");
+                    y2 = resolveCoordPx(req.opt("y2"), coordSpace, h, dpi, "y2");
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "COORD_INVALID", iae.getMessage());
+                }
                 int dur = Math.max(50, Math.min(5000, req.optInt("duration_ms", 300)));
                 execSwipe(displayId, x1, y1, x2, y2, dur);
                 return attachPostStateIfRequested(
@@ -875,6 +908,88 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         .put("mask_ms", maskMs)
                         .put("total_ms", totalMs);
                 return tree.put("ok", true).put("cmd", cmd).put("device_state", devState).put("clocks_ms", clocks);
+            }
+
+            case "device.capabilities": {
+                JSONArray allowedArr = new JSONArray();
+                java.util.List<String> sortedAllowed = new java.util.ArrayList<>(ChaosEnvelopeVerifier.ALLOWED_V3_MOBILE_COMMANDS);
+                java.util.Collections.sort(sortedAllowed);
+                for (String c : sortedAllowed) {
+                    allowedArr.put(c);
+                }
+                JSONArray roArr = new JSONArray();
+                java.util.List<String> sortedRo = new java.util.ArrayList<>(ChaosEnvelopeVerifier.PHASE0_READONLY_OPS);
+                java.util.Collections.sort(sortedRo);
+                for (String c : sortedRo) {
+                    roArr.put(c);
+                }
+                JSONObject approvalContract = new JSONObject()
+                        .put("adr", "ADR-005")
+                        .put("execution_lease_adr", "ADR-003")
+                        .put("max_approvals", ChaosEnvelopeVerifier.MAX_APPROVALS)
+                        .put("max_discovery_gate_approvals", ChaosEnvelopeVerifier.MAX_DISCOVERY_GATE_APPROVALS)
+                        .put("max_execution_gate_approvals", ChaosEnvelopeVerifier.MAX_EXECUTION_GATE_APPROVALS)
+                        .put("total_campaign_approvals_max", ChaosEnvelopeVerifier.TOTAL_CAMPAIGN_APPROVALS_MAX)
+                        .put("mid_run_approvals_allowed", ChaosEnvelopeVerifier.MID_RUN_APPROVALS_ALLOWED)
+                        .put("post_run_approvals_allowed", ChaosEnvelopeVerifier.POST_RUN_APPROVALS_ALLOWED)
+                        .put("unexpected_policy", "SKIP_AND_DEFER_TO_END_REPORT");
+                JSONObject caps = new JSONObject()
+                        .put("schema", "chaos-device-capabilities/v1")
+                        .put("slot", "mobile")
+                        .put("platform", "android")
+                        .put("version", ENGINE_VERSION)
+                        .put("sdk", Build.VERSION.SDK_INT)
+                        .put("driver", "shizuku-virtual-display")
+                        .put("coord_spaces", new JSONArray().put("px").put("dp").put("norm1000"))
+                        .put("execution_surfaces", new JSONArray().put("background").put("foreground").put("guide"))
+                        .put("capabilities", new JSONArray().put("android-ui").put("virtual-display").put("deeplink").put("shaft-mcp-mobile"))
+                        .put("allowed_commands", allowedArr)
+                        .put("readonly_commands", roArr)
+                        .put("approval_contract", approvalContract)
+                        .put("app_functions_note",
+                                "API 31-35 uses Shizuku/a11y core; API 36+ androidx.appfunctions is additive evaluation only.");
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", cmd)
+                        .put("capabilities", caps);
+            }
+
+            case "device.guide": {
+                java.util.List<String> sortedRo = new java.util.ArrayList<>(ChaosEnvelopeVerifier.PHASE0_READONLY_OPS);
+                java.util.Collections.sort(sortedRo);
+                StringBuilder md = new StringBuilder();
+                md.append("# ChaosControl Device Guide (`mobile` / `android`)\n\n");
+                md.append("- **Engine Version:** `").append(ENGINE_VERSION).append("`\n");
+                md.append("- **Android SDK:** `").append(Build.VERSION.SDK_INT).append("`\n");
+                md.append("- **Driver:** `shizuku-virtual-display`\n");
+                md.append("- **Coord spaces:** `px, dp, norm1000` (`norm1000` bounds: `0..1000`)\n");
+                md.append("- **Execution surfaces:** `background, foreground, guide`\n\n");
+                md.append("## ADR-005 Two-Gate Approval Contract\n\n");
+                md.append("- Gate 1 (Discovery): `MAX_DISCOVERY_GATE_APPROVALS = ")
+                        .append(ChaosEnvelopeVerifier.MAX_DISCOVERY_GATE_APPROVALS).append("`\n");
+                md.append("- Gate 2 (Execution): `MAX_EXECUTION_GATE_APPROVALS = ")
+                        .append(ChaosEnvelopeVerifier.MAX_EXECUTION_GATE_APPROVALS)
+                        .append("` (`MAX_APPROVALS = ").append(ChaosEnvelopeVerifier.MAX_APPROVALS)
+                        .append("` lease cap)\n");
+                md.append("- Total campaign cap: `TOTAL_CAMPAIGN_APPROVALS_MAX = ")
+                        .append(ChaosEnvelopeVerifier.TOTAL_CAMPAIGN_APPROVALS_MAX).append("`\n");
+                md.append("- Mid-run / post-run prompts: `")
+                        .append(ChaosEnvelopeVerifier.MID_RUN_APPROVALS_ALLOWED).append("` / `")
+                        .append(ChaosEnvelopeVerifier.POST_RUN_APPROVALS_ALLOWED).append("`\n");
+                md.append("- Unexpected drift policy: `SKIP_AND_DEFER_TO_END_REPORT`\n\n");
+                md.append("## Safe Read-Only Commands (Phase 0)\n\n");
+                for (int i = 0; i < sortedRo.size(); i++) {
+                    if (i > 0) md.append(", ");
+                    md.append("`").append(sortedRo.get(i)).append("`");
+                }
+                md.append("\n\n## Notes\n\n");
+                md.append("- API 31-35 uses Shizuku/a11y core; API 36+ androidx.appfunctions is additive evaluation only.\n");
+                md.append("- Mutating commands require a signed `CampaignApprovalLease`; unleased mutations fail closed with `UNLEASED_MUTATION_FORBIDDEN`.\n");
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", cmd)
+                        .put("format", "markdown")
+                        .put("guide_markdown", md.toString());
             }
 
             default:
@@ -2607,6 +2722,21 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    private static String parseCoordSpaceOrThrow(JSONObject req) {
+        if (!req.has("coord_space") || req.isNull("coord_space")) {
+            return "px";
+        }
+        Object raw = req.opt("coord_space");
+        if (!(raw instanceof String)) {
+            throw new IllegalArgumentException("coord_space must be a string");
+        }
+        return AndroidTreeCompact.normalizeCoordSpace((String) raw);
+    }
+
+    static int resolveCoordPx(Object rawVal, String coordSpace, int dim, int dpi, String fieldName) {
+        return AndroidTreeCompact.resolveCoordPx(rawVal, coordSpace, dim, dpi, fieldName);
     }
 
     private static int[] queryDisplayMetrics(int displayId) {

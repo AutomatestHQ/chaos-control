@@ -1658,6 +1658,9 @@ ENVELOPE_V3 = 3
 CAMPAIGN_SCHEMA_VERSION = "3.2"
 MAX_APPROVALS = 1
 MAX_UPFRONT_APPROVALS = MAX_APPROVALS
+MAX_DISCOVERY_GATE_APPROVALS = 1
+MAX_EXECUTION_GATE_APPROVALS = 1
+TOTAL_CAMPAIGN_APPROVALS_MAX = 2
 MID_RUN_APPROVALS_ALLOWED = 0
 POST_RUN_APPROVALS_ALLOWED = 0
 UNKNOWN_NO_RETRY = "UNKNOWN_NO_RETRY"
@@ -1695,6 +1698,8 @@ MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
     "ui.scroll_until_visible",
     "ui.wait_tree_settle",
     "ui.observe_state",
+    "device.capabilities",
+    "device.guide",
 })
 
 DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
@@ -1782,6 +1787,8 @@ SHARED_V3_COMMANDS: frozenset[str] = frozenset({
     "ui.observe_state",
     "guide.annotate",
     "guide.clear",
+    "device.capabilities",
+    "device.guide",
 })
 
 DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
@@ -3085,7 +3092,24 @@ def verify_envelope_v3_signature_only(
     backend: str | None = None,
 ) -> dict[str, Any]:
     """Blind Relay edge pre-admission verification for ChaosEnvelope v3 (zero decryption key)."""
-    _verify_outer_headers_and_signature_v3(
+    (
+        _nonce_bytes,
+        _iv_bytes,
+        _aad_bytes,
+        _ciphertext,
+        _tag,
+        _nonce_b64,
+        session_id,
+        seq,
+        target_nickname,
+        target_slot,
+        target_dev_spki,
+        batch_preauthorized,
+        steps_sha256,
+        _issued_at_ms,
+        _expires_at_ms,
+        _got_kid,
+    ) = _verify_outer_headers_and_signature_v3(
         envelope_dict,
         owner_pub_spki_b64=owner_pub_spki_b64,
         expected_owner_hash=expected_owner_hash,
@@ -3098,11 +3122,13 @@ def verify_envelope_v3_signature_only(
         "v": ENVELOPE_V3,
         "kid": str(envelope_dict["kid"]),
         "task_id": str(envelope_dict["task_id"]),
-        "target_nickname": str(envelope_dict["target_nickname"]),
-        "target_slot": str(envelope_dict["target_slot"]),
-        "batch_preauthorized": bool(envelope_dict["batch_preauthorized"]),
-        "steps_sha256": str(envelope_dict["steps_sha256"]),
-        "seq": int(envelope_dict["seq"]),
+        "session_id": session_id,
+        "target_nickname": target_nickname,
+        "target_slot": target_slot,
+        "target_device_spki_sha256": target_dev_spki,
+        "batch_preauthorized": batch_preauthorized,
+        "steps_sha256": steps_sha256,
+        "seq": seq,
     }
     if envelope_dict.get("phase") is not None:
         out["phase"] = str(envelope_dict["phase"]).strip().upper()

@@ -26,11 +26,28 @@ from pathlib import Path
 from typing import Any
 
 from core.safe_fs import atomic_write_regular_file, read_regular_file
+from core.version import APP_VERSION
 from security import chaos_crypto as cc
 
 REGISTRY_SCHEMA = "chaos-device-registry/v3"
 REGISTRY_VERSION = "3.0"
 REGISTRY_SIG_DOMAIN = b"ChaosDeviceRegistry-v3-SIG\x00"
+DEVICE_CAPABILITIES_SCHEMA = "chaos-device-capabilities/v1"
+_CAPABILITY_SECRET_SUBSTRS: tuple[str, ...] = (
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "apikey",
+    "api_key",
+    "private",
+    "bearer",
+    "authorization",
+    "cookie",
+    "credential",
+    "signing",
+    "master_key",
+)
 
 VALID_SLOTS: tuple[str, ...] = ("mobile", "desktop")
 MOBILE_PLATFORMS: tuple[str, ...] = ("android",)
@@ -46,6 +63,117 @@ DEFAULT_SLOT_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "mobile": ("android-ui", "virtual-display", "deeplink", "shaft-mcp-mobile"),
     "desktop": ("desktop-ui", "browser", "cli-scoped", "shaft-cli", "shaft-mcp"),
 }
+
+
+def _scrub_secret_fields(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = str(k).strip().lower()
+            if any(sub in kl for sub in _CAPABILITY_SECRET_SUBSTRS):
+                continue
+            cleaned[str(k)] = _scrub_secret_fields(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_scrub_secret_fields(item) for item in obj]
+    return obj
+
+
+def build_device_capabilities(
+    *,
+    slot: str = "desktop",
+    platform: str = "",
+    version: str = APP_VERSION,
+    driver: str = "",
+    readiness: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build secret-free JSON capabilities descriptor for `device.capabilities`."""
+    clean_slot = (slot or "desktop").strip().lower()
+    if clean_slot not in VALID_SLOTS:
+        raise cc.ChaosSecurityError("SLOT_INVALID", f"Invalid device slot {slot!r}")
+    clean_platform = (platform or ("android" if clean_slot == "mobile" else "desktop")).strip().lower()
+    allowed_cmds = sorted(
+        cc.MOBILE_ALLOWED_V3_COMMANDS if clean_slot == "mobile" else cc.DESKTOP_ALLOWED_V3_COMMANDS
+    )
+    readonly_cmds = sorted(
+        cc.MOBILE_PHASE0_READONLY_OPS if clean_slot == "mobile" else cc.PHASE0_READONLY_OPS
+    )
+    doc: dict[str, Any] = {
+        "schema": DEVICE_CAPABILITIES_SCHEMA,
+        "slot": clean_slot,
+        "platform": clean_platform,
+        "version": str(version),
+        "driver": str(driver or ("shizuku-virtual-display" if clean_slot == "mobile" else "shaft-mcp-bridge")),
+        "coord_spaces": ["px", "dp", "norm1000"],
+        "execution_surfaces": sorted(cc.VALID_EXECUTION_SURFACES),
+        "capabilities": list(DEFAULT_SLOT_CAPABILITIES[clean_slot]),
+        "allowed_commands": allowed_cmds,
+        "readonly_commands": readonly_cmds,
+        "approval_contract": {
+            "adr": "ADR-005",
+            "execution_lease_adr": "ADR-003",
+            "max_approvals": cc.MAX_APPROVALS,
+            "max_discovery_gate_approvals": cc.MAX_DISCOVERY_GATE_APPROVALS,
+            "max_execution_gate_approvals": cc.MAX_EXECUTION_GATE_APPROVALS,
+            "total_campaign_approvals_max": cc.TOTAL_CAMPAIGN_APPROVALS_MAX,
+            "mid_run_approvals_allowed": cc.MID_RUN_APPROVALS_ALLOWED,
+            "post_run_approvals_allowed": cc.POST_RUN_APPROVALS_ALLOWED,
+            "unexpected_policy": "SKIP_AND_DEFER_TO_END_REPORT",
+        },
+        "app_functions_note": (
+            "API 31-35 uses Shizuku/a11y core; API 36+ androidx.appfunctions is additive evaluation only."
+            if clean_slot == "mobile"
+            else "Desktop slot uses AT-SPI2/UIA/AXUIElement + Playwright/BiDi + shell=False cli.exec_scoped."
+        ),
+    }
+    if readiness is not None:
+        doc["readiness"] = _scrub_secret_fields(readiness)
+    return doc
+
+
+def build_device_guide(
+    *,
+    slot: str = "desktop",
+    platform: str = "",
+    version: str = APP_VERSION,
+    driver: str = "",
+    capabilities: dict[str, Any] | None = None,
+) -> str:
+    """Build secret-free Markdown operator guide for `device.guide`."""
+    caps = (
+        capabilities
+        if capabilities is not None
+        else build_device_capabilities(slot=slot, platform=platform, version=version, driver=driver)
+    )
+    ac = caps["approval_contract"]
+    lines = [
+        f"# ChaosControl Device Guide (`{caps['slot']}` / `{caps['platform']}`)",
+        "",
+        f"- **Version:** `{caps['version']}`",
+        f"- **Driver:** `{caps['driver']}`",
+        f"- **Coord spaces:** `{', '.join(caps['coord_spaces'])}` (`norm1000` bounds: `0..1000`)",
+        f"- **Execution surfaces:** `{', '.join(caps['execution_surfaces'])}`",
+        "",
+        "## ADR-005 Two-Gate Approval Contract",
+        "",
+        f"- Gate 1 (Discovery): `MAX_DISCOVERY_GATE_APPROVALS = {ac['max_discovery_gate_approvals']}`",
+        f"- Gate 2 (Execution): `MAX_EXECUTION_GATE_APPROVALS = {ac['max_execution_gate_approvals']}` (`MAX_APPROVALS = {ac['max_approvals']}` lease cap)",
+        f"- Total campaign cap: `TOTAL_CAMPAIGN_APPROVALS_MAX = {ac['total_campaign_approvals_max']}`",
+        f"- Mid-run / post-run prompts: `{ac['mid_run_approvals_allowed']}` / `{ac['post_run_approvals_allowed']}`",
+        f"- Unexpected drift policy: `{ac['unexpected_policy']}`",
+        "",
+        "## Safe Read-Only Commands (Phase 0)",
+        "",
+        ", ".join(f"`{cmd}`" for cmd in caps["readonly_commands"]),
+        "",
+        "## Notes",
+        "",
+        f"- {caps['app_functions_note']}",
+        "- Mutating commands require a signed `CampaignApprovalLease`; unleased mutations fail closed with `UNLEASED_MUTATION_FORBIDDEN`.",
+        "- Never include API keys, bearer tokens, or private keys in task files, URL query strings, or logs.",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 class SlotOccupiedError(cc.ChaosSecurityError):

@@ -456,6 +456,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         finally:
             w_ping.close()
 
+        os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
         c_ms, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/goal", {"goal": "x", "max_steps": "abc"})
         self.assertEqual(c_ms, 400)
         c_tm, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", {"cmd": "ping", "timeout_ms": "bad"})
@@ -567,6 +568,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             relay._verify_plaintext_lease_digests({"waves": []}, l0)
 
         # M-8: /goal rejects INVESTIGATE with campaign_lease and returns error_code
+        os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
         c_m8, b_m8 = await asyncio.to_thread(
             _http_call,
             "POST",
@@ -801,6 +803,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(self.state._writer_locks, weakref.WeakKeyDictionary)
 
         # M-7 & M-8: /goal rejects unbound campaign_lease; leased /rpc & /batch reject forbidden keys
+        os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
         c_goal_unbound, b_gu = await asyncio.to_thread(
             _http_call,
             "POST",
@@ -1190,6 +1193,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             c_inv, b_inv = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{ep}", body_inv)
             self.assertEqual(c_inv, 403)
             self.assertEqual(b_inv["error_code"], "PHASE0_MUTATION_FORBIDDEN")
+        os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
         d_inv_l = await relay._execute_drive_task_payload(
             self.state, "t2-inv-l", {"phase": "INVESTIGATE", "goal": "inspect", "campaign_lease": cl0}
         )
@@ -1410,6 +1414,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pages_seen, [None, "p2"])
 
         # MAJOR #2: Drive forbidden keys before branching & unleased validation with task_doc (incl. steps==[])
+        os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
         for tid, doc, exp_code in (
             ("r2-d1", {"waves": [{"steps": [{"cmd": "ping"}]}], "meta": {"shell": "id"}}, "PHASE0_MUTATION_FORBIDDEN"),
             ("r2-d2", {"steps": [{"cmd": "ping"}], "shell": "id", "cmd": "ping", "waves": None}, "PHASE0_MUTATION_FORBIDDEN"),
@@ -1872,6 +1877,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             empty_doc = await relay._execute_drive_task_payload(self.state, "t-empty-doc", {})
             self.assertEqual(empty_doc["error_code"], "CWE78_CMD_REJECTED")
             # Drive goal_preauth denies APPROVE_ONCE / REPORT_ALL
+            os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
             os.environ["GEMINI_API_KEY"] = "test-key"
             for ph in ("APPROVE_ONCE", "REPORT_ALL"):
                 g_text = f"inspect {ph}"

@@ -20,6 +20,9 @@ from pathlib import Path
 
 RUNTIME_PYTHON_FILES = (
     "core/campaign_runner.py",
+    "core/planner_adapter.py",
+    "core/tool_registry.py",
+    "mcp_server.py",
     "security/chaos_crypto.py",
     "scripts/chaos_control.py",
     "relay-server/chaos_control_relay.py",
@@ -31,6 +34,15 @@ RUNTIME_PYTHON_FILES = (
 JAVA_VERIFIER_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ChaosEnvelopeVerifier.java"
 JAVA_ADAPTER_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ShaftMcpMobileAdapter.java"
 JAVA_SERVICE_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ChaosRelayService.java"
+SKILL_MD_REL = "skills/chaos-control/SKILL.md"
+ADR005_INT_CONSTANTS = (
+    ("MAX_APPROVALS", 1),
+    ("MAX_DISCOVERY_GATE_APPROVALS", 1),
+    ("MAX_EXECUTION_GATE_APPROVALS", 1),
+    ("TOTAL_CAMPAIGN_APPROVALS_MAX", 2),
+    ("MID_RUN_APPROVALS_ALLOWED", 0),
+    ("POST_RUN_APPROVALS_ALLOWED", 0),
+)
 
 
 def _extract_java_string_set(java_src: str, const_name: str) -> set[str]:
@@ -103,6 +115,17 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         errors.append("security/chaos_crypto.py must define MAX_APPROVALS = 1")
     if not re.search(r"public static final int MAX_APPROVALS\s*=\s*1\s*;", java_verifier_src):
         errors.append(f"{JAVA_VERIFIER_REL} must define MAX_APPROVALS = 1")
+    skill_md_path = repo_root / SKILL_MD_REL
+    skill_md_src = skill_md_path.read_text(encoding="utf-8") if skill_md_path.is_file() else ""
+    if not skill_md_src:
+        errors.append(f"Missing {SKILL_MD_REL}")
+    for const_name, expected_val in ADR005_INT_CONSTANTS:
+        if not re.search(rf"^\s*{const_name}(?:\s*:\s*int)?\s*=\s*{expected_val}\b", crypto_src, flags=re.MULTILINE):
+            errors.append(f"security/chaos_crypto.py must define {const_name} = {expected_val}")
+        if not re.search(rf"public static final int {const_name}\s*=\s*{expected_val}\s*;", java_verifier_src):
+            errors.append(f"{JAVA_VERIFIER_REL} must define {const_name} = {expected_val}")
+        if skill_md_src and not re.search(rf"\b{const_name}\s*=\s*{expected_val}\b", skill_md_src):
+            errors.append(f"{SKILL_MD_REL} must document {const_name} = {expected_val}")
     if 'mid_run_approval_policy != "FORBIDDEN"' not in crypto_src:
         errors.append("CampaignApprovalLease must enforce mid_run_approval_policy == 'FORBIDDEN'")
     if 'post_run_approval_policy != "FORBIDDEN"' not in crypto_src:
@@ -115,6 +138,7 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         py_mutating = _extract_python_frozenset(crypto_src, "MUTATING_OPS")
         relay_src_for_ops = (repo_root / "relay-server/chaos_control_relay.py").read_text(encoding="utf-8")
         relay_fallback_ro = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_READONLY_OPS")
+        relay_fallback_mut = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_MUTATING_OPS")
         relay_fallback_mobile_v3 = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_ALLOWED_MOBILE_V3")
         java_ro = _extract_java_string_set(java_verifier_src, "PHASE0_READONLY_OPS")
         java_mut = _extract_java_string_set(java_verifier_src, "MUTATING_OPS")
@@ -171,6 +195,22 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
             f"Python/Java MUTATING_OPS parity drift: "
             f"py_only={sorted(py_mutating - java_mut)}, java_only={sorted(java_mut - py_mutating)}"
         )
+    if py_mutating != relay_fallback_mut:
+        errors.append(
+            f"Relay _FALLBACK_MUTATING_OPS parity drift: "
+            f"py_only={sorted(py_mutating - relay_fallback_mut)}, relay_only={sorted(relay_fallback_mut - py_mutating)}"
+        )
+
+    # 3b. Unified tool_registry.py 1:1 parity against security/chaos_crypto.py
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    try:
+        from core.tool_registry import verify_registry_parity
+
+        for reg_err in verify_registry_parity():
+            errors.append(f"core/tool_registry.py parity drift: {reg_err}")
+    except Exception as exc:
+        errors.append(f"core/tool_registry.py parity check failed: {exc}")
 
     # 4. Guaranteed finally stop_bg teardown & unexpected_findings reporting
     runner_src = (repo_root / "core/campaign_runner.py").read_text(encoding="utf-8")

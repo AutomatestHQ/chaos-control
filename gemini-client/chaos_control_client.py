@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import ssl
 import sys
@@ -23,12 +24,22 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from core.device_registry import build_device_capabilities, build_device_guide  # noqa: E402
+from core.planner_adapter import validate_norm1000_value  # noqa: E402
+from core.risk_gate import build_dry_run_preview  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
 from core.task_file import (  # noqa: E402
     MAX_TASK_FILE_BYTES,
     parse_json_strict_bytes,
     scan_bundle_payload,
     scan_task_payload,
+)
+from core.tool_registry import (  # noqa: E402
+    COORD_SPACES,
+    export_gemini_declarations,
+    export_mcp_tools,
+    export_openai_tools,
+    export_openapi_31,
 )
 from core.version import APP_VERSION  # noqa: E402
 
@@ -67,31 +78,19 @@ def _read_json_safe(
         raise ValueError(f"Refusing non-regular or oversized {label}: {path}")
     return parse_json_strict_bytes(raw, allow_list_root=allow_list_root)
 
-GEMINI_CAMPAIGN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
-    {
-        "name": "investigate_readonly",
-        "description": "Phase 0 silent read-only UI/device investigation (0 approvals; mutations forbidden).",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "steps": {"type": "ARRAY", "description": "Read-only inspection steps (ping, start_bg, tree, ui.wait_idle, scroll swipe, screenshot, stop_bg)."},
-            },
-            "required": ["steps"],
-        },
-    },
-    {
-        "name": "execute_approved_campaign",
-        "description": "Phase 2+3 single consolidated execution under 1 upfront CampaignApprovalLease with SKIP_AND_DEFER_TO_END_REPORT and guaranteed stop_bg.",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {
-                "campaign_lease": {"type": "OBJECT", "description": "Signed single-approval CampaignApprovalLease (MAX_APPROVALS=1)."},
-                "item_groups": {"type": "ARRAY", "description": "Approved item_groups[] with preconditions and steps."},
-            },
-            "required": ["campaign_lease", "item_groups"],
-        },
-    },
-]
+GEMINI_CAMPAIGN_TOOL_DECLARATIONS: list[dict[str, Any]] = export_gemini_declarations()
+
+
+def _export_schema_doc(fmt: str) -> Any:
+    if fmt == "gemini":
+        return export_gemini_declarations()
+    if fmt == "openapi":
+        return export_openapi_31()
+    if fmt == "mcp":
+        return export_mcp_tools()
+    if fmt == "openai":
+        return export_openai_tools()
+    raise ValueError(f"Unsupported schema format: {fmt!r}")
 
 
 def _load_config(vault_path: str | None) -> tuple[str, str]:
@@ -140,16 +139,40 @@ def _http_json(
             return {"ok": False, "status": he.code, "error": err_body}
 
 
+def _coerce_cli_coord(val: float, coord_space: str, name: str) -> int | float:
+    if not math.isfinite(val):
+        raise ValueError(f"COORD_INVALID: {name}={val!r} must be finite")
+    if coord_space == "norm1000":
+        return validate_norm1000_value(val, name)
+    if coord_space == "px":
+        if not val.is_integer():
+            raise ValueError(f"COORD_INVALID: {name}={val!r} must be an integer when coord_space=px")
+        return int(val)
+    return int(val) if val.is_integer() else val
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Gemini -> ChaosControl Phone HTTPS RPC Client")
     p.add_argument("--vault", help="Path to chaos-control-pairing-vault.json")
     p.add_argument("--ca-cert", help="Optional custom CA PEM (for local TLS tests)")
     p.add_argument("--screen", choices=("background", "main"), default="background")
+    p.add_argument("--coord-space", choices=COORD_SPACES, default="px", help="Coordinate space (px, dp, or norm1000).")
     p.add_argument("--campaign-lease", default="", help="Path to signed CampaignApprovalLease JSON for mutating RPCs")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("health", help="Check if the phone is connected to the ChaosControl Relay.")
     sub.add_parser("ping", help="Query Shizuku uid-2000 engine status and active virtual displays.")
+    p_caps = sub.add_parser("capabilities", help="Return secret-free device.capabilities JSON.")
+    p_caps.add_argument("--slot", choices=("mobile", "desktop"), default="mobile")
+    p_caps.add_argument("--local", action="store_true", help="Emit local capabilities descriptor without calling relay.")
+    p_guide = sub.add_parser("guide", help="Return secret-free device.guide Markdown.")
+    p_guide.add_argument("--slot", choices=("mobile", "desktop"), default="mobile")
+    p_guide.add_argument("--local", action="store_true", help="Emit local guide Markdown without calling relay.")
+    p_exp = sub.add_parser("export-schema", help="Export deterministic tool schemas from core/tool_registry.py.")
+    p_exp.add_argument("--format", choices=("gemini", "openapi", "mcp", "openai"), required=True)
+    p_dry = sub.add_parser("plan-dry-run", help="Run offline Phase 0->Gate 2 risk preview on a candidate plan JSON.")
+    p_dry.add_argument("--spec", required=True, help="Path to plan JSON file.")
+    p_dry.add_argument("--slot", choices=("mobile", "desktop"), default="mobile")
     sub.add_parser("start-bg", help="Create or attach to the off-screen background VirtualDisplay.")
     sub.add_parser("stop-bg", help="Release all background VirtualDisplays on the phone.")
 
@@ -165,14 +188,14 @@ def main(argv: list[str] | None = None) -> int:
     p_tree.add_argument("--max-nodes", type=int, default=80)
 
     p_tap = sub.add_parser("tap", help="Tap [x, y] on the target display.")
-    p_tap.add_argument("x", type=int)
-    p_tap.add_argument("y", type=int)
+    p_tap.add_argument("x", type=float)
+    p_tap.add_argument("y", type=float)
 
     p_sw = sub.add_parser("swipe", help="Swipe (x1,y1)->(x2,y2) on the target display.")
-    p_sw.add_argument("x1", type=int)
-    p_sw.add_argument("y1", type=int)
-    p_sw.add_argument("x2", type=int)
-    p_sw.add_argument("y2", type=int)
+    p_sw.add_argument("x1", type=float)
+    p_sw.add_argument("y1", type=float)
+    p_sw.add_argument("x2", type=float)
+    p_sw.add_argument("y2", type=float)
     p_sw.add_argument("--duration-ms", type=int, default=300)
 
     p_ty = sub.add_parser("type", help="Inject full Unicode text into the focused field.")
@@ -191,6 +214,34 @@ def main(argv: list[str] | None = None) -> int:
     p_exec.add_argument("--plan-bundle", required=True, help="Path to JSON with campaign_lease and item_groups/steps")
 
     args = p.parse_args(argv)
+
+    if args.cmd == "export-schema":
+        doc = _export_schema_doc(args.format)
+        print(json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "plan-dry-run":
+        spec_path = Path(args.spec)
+        if spec_path.suffix.lower() != ".json":
+            raise ValueError(f"Unsupported spec extension '{spec_path.suffix}'; only .json is supported")
+        plan = _read_json_safe(spec_path, limit=MAX_TASK_FILE_BYTES, label="plan spec", allow_list_root=False)
+        if not isinstance(plan, dict):
+            raise ValueError(f"Plan spec must be a JSON object: {spec_path}")
+        scan_task_payload(plan, "plan")
+        preview = build_dry_run_preview(plan, slot=args.slot)
+        print(json.dumps({"ok": True, "preview": preview}, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "capabilities" and args.local:
+        caps = build_device_capabilities(slot=args.slot)
+        print(json.dumps({"ok": True, "cmd": "device.capabilities", "capabilities": caps}, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "guide" and args.local:
+        guide = build_device_guide(slot=args.slot)
+        print(json.dumps({"ok": True, "cmd": "device.guide", "format": "markdown", "guide_markdown": guide}, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+
     base_url, secret = _load_config(args.vault)
 
     if args.cmd == "health":
@@ -247,8 +298,15 @@ def main(argv: list[str] | None = None) -> int:
         }))
         return 1
 
-    rpc_map = {"start-bg": "start_bg", "stop-bg": "stop_bg"}
+    rpc_map = {
+        "start-bg": "start_bg",
+        "stop-bg": "stop_bg",
+        "capabilities": "device.capabilities",
+        "guide": "device.guide",
+    }
     payload: dict[str, Any] = {"cmd": rpc_map.get(args.cmd, args.cmd), "screen": args.screen}
+    if args.coord_space != "px":
+        payload["coord_space"] = args.coord_space
     if args.cmd == "launch":
         payload["package"] = args.package
         payload["force_move"] = bool(args.force_move)
@@ -259,9 +317,16 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "tree":
         payload["max_nodes"] = args.max_nodes
     elif args.cmd == "tap":
-        payload["x"], payload["y"] = args.x, args.y
+        payload["x"] = _coerce_cli_coord(args.x, args.coord_space, "x")
+        payload["y"] = _coerce_cli_coord(args.y, args.coord_space, "y")
     elif args.cmd == "swipe":
-        payload.update(x1=args.x1, y1=args.y1, x2=args.x2, y2=args.y2, duration_ms=args.duration_ms)
+        payload.update(
+            x1=_coerce_cli_coord(args.x1, args.coord_space, "x1"),
+            y1=_coerce_cli_coord(args.y1, args.coord_space, "y1"),
+            x2=_coerce_cli_coord(args.x2, args.coord_space, "x2"),
+            y2=_coerce_cli_coord(args.y2, args.coord_space, "y2"),
+            duration_ms=args.duration_ms,
+        )
     elif args.cmd == "type":
         payload["text"] = args.text
     elif args.cmd == "key":

@@ -43,6 +43,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.campaign_runner import CampaignRunner, execute_item_groups_with_deferral  # noqa: E402
+from core.device_registry import build_device_capabilities, build_device_guide  # noqa: E402
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
 from core.risk_gate import _strip_invisible, wrap_untrusted_screen_content  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
@@ -3380,6 +3381,21 @@ class DesktopBatchExecutor:
             return self.ui_adapter.guide_annotate(clear=True)
         if cmd == "desktop.readiness":
             return {"ok": True, "cmd": "desktop.readiness", "readiness": self.get_readiness()}
+        if cmd == "device.capabilities":
+            caps = build_device_capabilities(
+                slot="desktop",
+                platform=self.platform_name,
+                driver=self.ui_adapter.backend_driver,
+                readiness=self.get_readiness(),
+            )
+            return {"ok": True, "cmd": cmd, "capabilities": scrub_sensitive_telemetry(caps)}
+        if cmd == "device.guide":
+            guide = build_device_guide(
+                slot="desktop",
+                platform=self.platform_name,
+                driver=self.ui_adapter.backend_driver,
+            )
+            return {"ok": True, "cmd": cmd, "format": "markdown", "guide_markdown": guide}
         if cmd == "ui.assert_header":
             blk = self._blocked_app_response(cmd, step, target_hint=str(step.get("window_title") or ""))
             if blk is not None:
