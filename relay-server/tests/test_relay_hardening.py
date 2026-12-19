@@ -1644,6 +1644,114 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(serve_task, timeout=4.0)
         self.assertTrue(shutdown_called)
 
+    async def test_snapshot_ws_connected_and_drive_hinted_slot_skip(self) -> None:
+        snaps = self.state.snapshot_devices()
+        by_slot = {d["slot"]: d for d in snaps}
+        self.assertIn("ws_connected", by_slot["mobile"])
+        self.assertIn("ws_connected", by_slot["desktop"])
+        self.assertIs(by_slot["desktop"]["ws_connected"], False)
+
+        # Fake live desktop writer so Drive worker enters the loop with mobile offline.
+        self.state.devices["desktop"]["enrolled"] = True
+        self.state.devices["desktop"]["disconnected_by_user"] = False
+        self.state.desktop_writer = mock.Mock()  # type: ignore[assignment]
+        self.state.phone_writer = None
+        claimed: list[str] = []
+        uploaded: dict[str, dict[str, Any]] = {}
+        pages_seen: list[str | None] = []
+        owner_hash = "a" * 64
+
+        class PagedHintedDrive:
+            def get_access_token(self, *_a: str) -> str:
+                return "tok"
+
+            def list_unclaimed_tasks_page(
+                self, _tok: str, _folder: str, page_token: str | None = None
+            ) -> tuple[list[dict[str, Any]], str | None]:
+                pages_seen.append(page_token)
+                if page_token is None:
+                    return (
+                        [
+                            {
+                                "id": "m-skip",
+                                "name": "task-mob-skip.json",
+                                "shared": False,
+                                "ownedByMe": True,
+                                "owners": [{"me": True}],
+                                "permissions": [{"type": "user", "role": "owner"}],
+                                "appProperties": {"owner_hash": owner_hash, "target_slot": "mobile"},
+                            },
+                            {
+                                "id": "bad-mob",
+                                "name": "task-bad-mob.json",
+                                "shared": True,
+                                "ownedByMe": False,
+                                "owners": [{"me": False}],
+                                "permissions": [{"type": "anyone", "role": "reader"}],
+                                "appProperties": {"owner_hash": "f" * 64, "target_slot": "mobile"},
+                            },
+                        ],
+                        "p2",
+                    )
+                return (
+                    [
+                        {
+                            "id": "d-run",
+                            "name": "task-desk-run.json",
+                            "shared": False,
+                            "ownedByMe": True,
+                            "owners": [{"me": True}],
+                            "permissions": [{"type": "user", "role": "owner"}],
+                            "appProperties": {"owner_hash": owner_hash, "target_slot": "desktop"},
+                        }
+                    ],
+                    None,
+                )
+
+            def claim_file(self, _tok: str, fid: str, name: str) -> dict[str, Any]:
+                claimed.append(fid)
+                return {"id": fid, "name": f"DONE_{name}"}
+
+            def download_json(self, _tok: str, _fid: str) -> dict[str, Any]:
+                return {"task_id": "d-run-t", "steps": [{"cmd": "ping"}]}
+
+            def upload_result(
+                self, _tok: str, _folder: str, task_id: str, payload: dict[str, Any]
+            ) -> dict[str, Any]:
+                uploaded[task_id] = payload
+                return {"id": f"up-{task_id}"}
+
+        try:
+            snaps_on = {d["slot"]: d for d in self.state.snapshot_devices()}
+            self.assertIs(snaps_on["desktop"]["ws_connected"], True)
+            self.state.devices["desktop"]["disconnected_by_user"] = True
+            self.assertIs(
+                next(d for d in self.state.snapshot_devices() if d["slot"] == "desktop")["ws_connected"],
+                False,
+            )
+            self.state.devices["desktop"]["disconnected_by_user"] = False
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GDRIVE_CLIENT_ID": "cid",
+                    "GDRIVE_CLIENT_SECRET": "csec",
+                    "GDRIVE_REFRESH_TOKEN": "rtok",
+                    "GDRIVE_QUEUE_FOLDER_ID": "mock-q-id",
+                    "GDRIVE_RESULTS_FOLDER_ID": "mock-r-id",
+                    "CHAOS_EXPECTED_OWNER_HASH": owner_hash,
+                },
+                clear=False,
+            ):
+                processed = await relay.process_drive_queue_once(self.state, drive_client=PagedHintedDrive())  # type: ignore[arg-type]
+            self.assertEqual(pages_seen, [None, "p2"])
+            self.assertIn("bad-mob", self.state._rejected_drive_files)
+            self.assertIn("bad-mob", uploaded)
+            self.assertEqual(claimed, ["d-run"])
+            self.assertEqual(processed, 2)
+        finally:
+            self.state.desktop_writer = None
+
 
 if __name__ == "__main__":
     unittest.main()

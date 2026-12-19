@@ -901,6 +901,7 @@ class DesktopNodeSelfLearningAndCliV3Tests(unittest.TestCase):
                 secrets_dir=secrets_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],
+                mock_backend=True,
             )
             daemon.executor.ui_adapter._runner = lambda _argv, env_extra=None: {
                 "returncode": 0,

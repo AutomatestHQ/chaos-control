@@ -20,13 +20,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib.util
 import inspect
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Iterable
@@ -93,6 +96,10 @@ def discover_shaft_runtime(runtime_root: str | Path | None = None) -> dict[str, 
     )
     shaft_mcp = shutil.which("shaft-mcp") or str(base / "bin" / "shaft-mcp")
     playwright_bin = shutil.which("playwright")
+    try:
+        playwright_py = importlib.util.find_spec("playwright") is not None
+    except (ImportError, ValueError):
+        playwright_py = False
     xvfb_bin = shutil.which("Xvfb")
 
     return {
@@ -103,7 +110,7 @@ def discover_shaft_runtime(runtime_root: str | Path | None = None) -> dict[str, 
         "shaft_cli_installed": Path(shaft_cli).is_file(),
         "shaft_mcp_path": shaft_mcp,
         "shaft_mcp_installed": Path(shaft_mcp).is_file(),
-        "playwright_available": bool(playwright_bin),
+        "playwright_available": bool(playwright_bin or playwright_py),
         "xvfb_available": bool(xvfb_bin),
         "non_interactive_lease_mode": True,
     }
@@ -919,28 +926,283 @@ def select_os_ui_adapter(
 # ---------------------------------------------------------------------------
 
 
+_ALLOWED_CDP_SCHEMES = frozenset({"http", "https", "ws", "wss"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_MAX_STORAGE_STATE_BYTES = 8 * 1024 * 1024
+_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _infer_shaft_locator(selector: str) -> tuple[str, str]:
+    clean = (selector or "").strip()
+    if clean.startswith("//") or clean.startswith("(//"):
+        return "xpath", clean
+    return "css", clean
+
+
+def _validate_storage_path(raw_path: str | Path) -> Path:
+    p = Path(raw_path).expanduser()
+    if os.path.islink(p):
+        raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", f"Refusing symlink storage state path: {p}")
+    return p.parent.resolve() / p.name
+
+
+def _load_storage_state_dict(path: Path) -> dict[str, Any]:
+    checked = _validate_storage_path(path)
+    raw = read_regular_file(checked, limit=_MAX_STORAGE_STATE_BYTES)
+    if raw is None:
+        raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", f"Missing or non-regular storage state: {checked}")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", f"Invalid storage state JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "Storage state JSON must be an object")
+    return doc
+
+
 class BrowserSessionManager:
     """Manages isolated headless or CDP/BiDi-attached browser sessions with 90s idle reaping."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        mock_backend: bool = False,
+        shaft_cli_path: str | None = None,
+        session_name: str = "chaos-desktop",
+        storage_state_path: str | Path | None = None,
+        extra_scrub_env: Iterable[str] = (),
+    ) -> None:
+        self.mock_backend: bool = bool(mock_backend)
+        self.shaft_cli_path: str | None = shaft_cli_path
+        clean_session = (session_name or "chaos-desktop").strip() or "chaos-desktop"
+        if not _SESSION_NAME_RE.fullmatch(clean_session):
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Invalid browser session name: {session_name!r}")
+        self.session_name: str = clean_session
+        self.storage_state_path: Path | None = (
+            _validate_storage_path(storage_state_path) if storage_state_path else None
+        )
+        self._extra_scrub_env: tuple[str, ...] = tuple(
+            s.strip() for s in extra_scrub_env if isinstance(s, str) and s.strip()
+        )
         self.active: bool = False
         self.headless: bool = True
         self.current_url: str = "about:blank"
         self.dom_state: dict[str, str] = {}
         self.last_activity_monotonic: float = 0.0
+        self._backend_kind: str = "mock" if self.mock_backend else ""
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
+        self._owns_browser: bool = False
+        self._owns_context: bool = False
+        self._owns_page: bool = False
+
+    def _resolve_shaft_cli(self) -> str | None:
+        if self.shaft_cli_path and Path(self.shaft_cli_path).is_file():
+            return self.shaft_cli_path
+        env_cli = os.environ.get("CHAOS_SHAFT_CLI_PATH", "").strip()
+        if env_cli and Path(env_cli).is_file():
+            return env_cli
+        return shutil.which("shaft-cli")
+
+    def _run_shaft_cli(self, args: list[str], *, timeout_s: float = 30.0) -> dict[str, Any]:
+        cli = self._resolve_shaft_cli()
+        if not cli:
+            raise cc.ChaosSecurityError("UNSUPPORTED_BACKEND", "shaft-cli binary is not available")
+        try:
+            res = _default_subprocess_runner(
+                [cli, *args],
+                timeout_s=timeout_s,
+                extra_scrub_env=self._extra_scrub_env,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise cc.ChaosSecurityError(
+                "BROWSER_BACKEND_FAILED",
+                f"shaft-cli invocation failed: {scrub_sensitive_telemetry(str(exc))}",
+            ) from exc
+        if int(res.get("returncode", 1)) != 0:
+            err = scrub_sensitive_telemetry(str(res.get("stderr") or res.get("stdout") or "").strip())
+            raise cc.ChaosSecurityError(
+                "BROWSER_BACKEND_FAILED",
+                err[:500] or f"shaft-cli exited with status {res.get('returncode')}",
+            )
+        stdout = str(res.get("stdout") or "").strip()
+        if not stdout:
+            return {"ok": True}
+        try:
+            parsed = json.loads(stdout)
+            if isinstance(parsed, dict):
+                if parsed.get("ok") is False or parsed.get("isError") is True:
+                    err = scrub_sensitive_telemetry(str(parsed.get("error") or parsed.get("message") or "shaft-cli returned error"))
+                    raise cc.ChaosSecurityError("BROWSER_BACKEND_FAILED", err[:500])
+                return parsed
+            return {"ok": True, "result": parsed}
+        except json.JSONDecodeError:
+            return {"ok": True, "raw": stdout[:4096]}
+
+    def _teardown_playwright(self) -> None:
+        for obj, owns, method in (
+            (self._page, self._owns_page, "close"),
+            (self._context, self._owns_context, "close"),
+            (self._browser, self._owns_browser, "close"),
+            (self._pw, True, "stop"),
+        ):
+            if obj is not None and owns:
+                try:
+                    getattr(obj, method)()
+                except Exception:
+                    pass
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._pw = None
+        self._owns_browser = False
+        self._owns_context = False
+        self._owns_page = False
 
     def open_session(self, *, headless: bool = True, attach_url: str = "") -> dict[str, Any]:
-        self.active = True
+        clean_attach = (attach_url or "").strip()
+        if clean_attach:
+            parsed = urllib.parse.urlparse(clean_attach)
+            host = (parsed.hostname or "").strip().lower()
+            allow_remote = os.environ.get("CHAOS_ALLOW_REMOTE_CDP", "").strip().lower() in ("1", "true", "yes")
+            if parsed.scheme.lower() not in _ALLOWED_CDP_SCHEMES or not host:
+                raise cc.ChaosSecurityError(
+                    "BROWSER_SCHEME_FORBIDDEN",
+                    f"Disallowed or invalid attach_url {clean_attach!r}",
+                )
+            if not allow_remote and host not in _LOOPBACK_HOSTS:
+                raise cc.ChaosSecurityError(
+                    "BROWSER_SCHEME_FORBIDDEN",
+                    f"Refusing non-loopback CDP attach host {host!r} without CHAOS_ALLOW_REMOTE_CDP=1",
+                )
+
+        if self.active and not self.mock_backend:
+            self.close_session()
+
         self.headless = bool(headless)
         self.current_url = "about:blank"
-        self.last_activity_monotonic = time.monotonic()
-        return {
-            "ok": True,
-            "cmd": "browser.open",
-            "headless": self.headless,
-            "attached": bool(attach_url),
-            "engine": "shaft-mcp-webdriver-bidi",
-        }
+
+        if self.mock_backend:
+            self.active = True
+            self._backend_kind = "mock"
+            self.last_activity_monotonic = time.monotonic()
+            return {
+                "ok": True,
+                "cmd": "browser.open",
+                "headless": self.headless,
+                "attached": bool(clean_attach),
+                "engine": "shaft-mcp-webdriver-bidi-mock",
+            }
+
+        pw_sync = None
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+            pw_sync = sync_playwright
+        except ImportError:
+            pw_sync = None
+
+        if pw_sync is not None:
+            try:
+                loaded_state: dict[str, Any] | None = None
+                if not clean_attach and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
+                    loaded_state = _load_storage_state_dict(self.storage_state_path)
+                self._pw = pw_sync().start()
+                if clean_attach:
+                    self._browser = self._pw.chromium.connect_over_cdp(clean_attach)
+                    self._owns_browser = False
+                    if self._browser.contexts:
+                        self._context = self._browser.contexts[0]
+                        self._owns_context = False
+                    else:
+                        self._context = self._browser.new_context(viewport={"width": 1440, "height": 900})
+                        self._owns_context = True
+                    if self._context.pages:
+                        self._page = self._context.pages[0]
+                        self._owns_page = False
+                    else:
+                        self._page = self._context.new_page()
+                        self._owns_page = True
+                else:
+                    self._browser = self._pw.chromium.launch(headless=self.headless)
+                    self._owns_browser = True
+                    ctx_kwargs: dict[str, Any] = {"viewport": {"width": 1440, "height": 900}}
+                    if loaded_state is not None:
+                        ctx_kwargs["storage_state"] = loaded_state
+                    self._context = self._browser.new_context(**ctx_kwargs)
+                    self._owns_context = True
+                    self._page = self._context.new_page()
+                    self._owns_page = True
+                self.current_url = str(self._page.url or "about:blank")
+                self._backend_kind = "playwright"
+                self.active = True
+                self.last_activity_monotonic = time.monotonic()
+                return {
+                    "ok": True,
+                    "cmd": "browser.open",
+                    "headless": self.headless,
+                    "attached": bool(clean_attach),
+                    "engine": "playwright-chromium",
+                }
+            except cc.ChaosSecurityError:
+                self._teardown_playwright()
+                raise
+            except Exception as exc:
+                self._teardown_playwright()
+                raise cc.ChaosSecurityError(
+                    "BROWSER_BACKEND_FAILED",
+                    f"Failed to launch Playwright browser session: {scrub_sensitive_telemetry(str(exc))}",
+                ) from exc
+
+        if self._resolve_shaft_cli() is not None:
+            mode_flag = "--headless" if self.headless else "--headed"
+            init_args = ["browser", "init", "--auto-session", f"--session={self.session_name}", mode_flag, "--json"]
+            if clean_attach:
+                init_args.extend(["--args", json.dumps({"attachUrl": clean_attach})])
+            self._run_shaft_cli(init_args)
+            try:
+                if not clean_attach and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
+                    state_doc = _load_storage_state_dict(self.storage_state_path)
+                    with tempfile.TemporaryDirectory() as td:
+                        os.chmod(td, 0o700)
+                        tmp_state = Path(td) / "state.json"
+                        atomic_write_regular_file(tmp_state, json.dumps(state_doc).encode("utf-8"), mode=0o600)
+                        self._run_shaft_cli(
+                            [
+                                "browser",
+                                "storage-load",
+                                "--auto-session",
+                                f"--session={self.session_name}",
+                                "--json",
+                                "--args",
+                                json.dumps({"filePath": str(tmp_state)}),
+                            ]
+                        )
+            except Exception:
+                try:
+                    self._run_shaft_cli(
+                        ["browser", "quit", "--auto-session", f"--session={self.session_name}", "--json"],
+                        timeout_s=15.0,
+                    )
+                except Exception:
+                    pass
+                raise
+            self._backend_kind = "shaft-cli"
+            self.active = True
+            self.last_activity_monotonic = time.monotonic()
+            return {
+                "ok": True,
+                "cmd": "browser.open",
+                "headless": self.headless,
+                "attached": bool(clean_attach),
+                "engine": "shaft-cli-webdriver-bidi",
+            }
+
+        raise cc.ChaosSecurityError(
+            "UNSUPPORTED_BACKEND",
+            "No real browser automation backend available (install playwright or shaft-cli, or pass mock_backend=True for tests)",
+        )
 
     def navigate(self, url: str) -> dict[str, Any]:
         clean = (url or "").strip()
@@ -951,8 +1213,40 @@ class BrowserSessionManager:
                 f"Disallowed browser URL scheme {parsed.scheme!r} (allowed: http, https, about)",
             )
         if not self.active:
-            self.open_session(headless=True)
-        self.current_url = clean
+            self.open_session(headless=self.headless)
+
+        if self._backend_kind == "playwright" and self._page is not None:
+            self._page.goto(clean, wait_until="domcontentloaded", timeout=30_000)
+            self.current_url = str(self._page.url or clean)
+        elif self._backend_kind == "shaft-cli":
+            self._run_shaft_cli(
+                [
+                    "browser",
+                    "navigate",
+                    "--auto-session",
+                    f"--session={self.session_name}",
+                    "--json",
+                    "--args",
+                    json.dumps({"targetUrl": clean}),
+                ]
+            )
+            url_res = self._run_shaft_cli(
+                ["browser", "url", "--auto-session", f"--session={self.session_name}", "--json"]
+            )
+            live_url = str(url_res.get("url") or url_res.get("result") or "").strip()
+            if not live_url and isinstance(url_res.get("content"), list) and url_res["content"]:
+                first_txt = url_res["content"][0].get("text") if isinstance(url_res["content"][0], dict) else ""
+                if isinstance(first_txt, str):
+                    try:
+                        decoded = json.loads(first_txt)
+                        live_url = str(decoded).strip()
+                    except json.JSONDecodeError:
+                        live_url = first_txt.strip()
+            live_scheme = urllib.parse.urlparse(live_url).scheme.lower() if live_url else ""
+            self.current_url = live_url if live_scheme in ALLOWED_BROWSER_SCHEMES else clean
+        else:
+            self.current_url = clean
+
         self.last_activity_monotonic = time.monotonic()
         return {
             "ok": True,
@@ -961,12 +1255,65 @@ class BrowserSessionManager:
         }
 
     def dom_snapshot(self, max_elements: int = 100) -> dict[str, Any]:
+        bounded = max(10, min(500, int(max_elements)))
+        if not self.active and not self.mock_backend:
+            raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
         self.last_activity_monotonic = time.monotonic()
+        if self._backend_kind == "playwright" and self._page is not None:
+            self.current_url = str(self._page.url or self.current_url)
+            elements = self._page.evaluate(
+                """(limit) => {
+                    const out = [];
+                    const nodes = document.querySelectorAll('a,button,input,textarea,select,[role="button"],h1,h2,h3');
+                    for (const el of nodes) {
+                        if (out.length >= limit) break;
+                        const tag = el.tagName.toLowerCase();
+                        const isPw = tag === 'input' && (el.type || '').toLowerCase() === 'password';
+                        out.push({
+                            tag,
+                            id: el.id || '',
+                            name: el.getAttribute('name') || '',
+                            role: el.getAttribute('role') || '',
+                            text: isPw ? '' : (el.innerText || '').trim().slice(0, 120),
+                        });
+                    }
+                    return out;
+                }""",
+                bounded,
+            )
+            return scrub_sensitive_telemetry({
+                "ok": True,
+                "cmd": "browser.dom",
+                "url": self.current_url,
+                "max_elements": bounded,
+                "elements": elements if isinstance(elements, list) else [],
+                "fields": {},
+            })
+        if self._backend_kind == "shaft-cli":
+            dom_res = self._run_shaft_cli(
+                [
+                    "browser",
+                    "dom",
+                    "--auto-session",
+                    f"--session={self.session_name}",
+                    "--json",
+                    "--args",
+                    json.dumps({"maxCharacters": bounded * 80}),
+                ]
+            )
+            return scrub_sensitive_telemetry({
+                "ok": True,
+                "cmd": "browser.dom",
+                "url": self.current_url,
+                "max_elements": bounded,
+                "dom": dom_res,
+                "fields": {},
+            })
         return scrub_sensitive_telemetry({
             "ok": True,
             "cmd": "browser.dom",
             "url": self.current_url,
-            "max_elements": max(10, min(500, int(max_elements))),
+            "max_elements": bounded,
             "fields": dict(self.dom_state),
         })
 
@@ -978,10 +1325,80 @@ class BrowserSessionManager:
                 f"Unsupported browser.act action {action!r}",
             )
         if not self.active:
-            self.open_session(headless=True)
-        if act_norm in ("fill", "replace_text") and selector:
-            # Atomic full replacement (never appends stale draft text)
-            self.dom_state[selector] = value
+            self.open_session(headless=self.headless)
+
+        if self._backend_kind == "playwright" and self._page is not None:
+            if act_norm == "click":
+                self._page.locator(selector).first.click(timeout=15_000)
+            elif act_norm in ("fill", "replace_text"):
+                loc = self._page.locator(selector).first
+                loc.fill("", timeout=15_000)
+                loc.fill(value, timeout=15_000)
+            elif act_norm == "press":
+                if selector:
+                    self._page.locator(selector).first.press(value, timeout=15_000)
+                else:
+                    self._page.keyboard.press(value)
+            elif act_norm == "hover":
+                self._page.locator(selector).first.hover(timeout=15_000)
+            elif act_norm == "select":
+                self._page.locator(selector).first.select_option(value, timeout=15_000)
+            self.current_url = str(self._page.url or self.current_url)
+        elif self._backend_kind == "shaft-cli":
+            strat, loc_val = _infer_shaft_locator(selector)
+            if act_norm == "click":
+                self._run_shaft_cli(
+                    [
+                        "call",
+                        "element_click",
+                        "--auto-session",
+                        f"--session={self.session_name}",
+                        "--json",
+                        "--args",
+                        json.dumps({"locatorStrategy": strat, "locatorValue": loc_val}),
+                    ]
+                )
+            elif act_norm in ("fill", "replace_text"):
+                self._run_shaft_cli(
+                    [
+                        "call",
+                        "element_type",
+                        "--auto-session",
+                        f"--session={self.session_name}",
+                        "--json",
+                        "--args",
+                        json.dumps(
+                            {
+                                "locatorStrategy": strat,
+                                "locatorValue": loc_val,
+                                "text": value,
+                                "clear": True,
+                                "append": False,
+                            }
+                        ),
+                    ]
+                )
+            elif act_norm == "hover":
+                self._run_shaft_cli(
+                    [
+                        "call",
+                        "element_hover",
+                        "--auto-session",
+                        f"--session={self.session_name}",
+                        "--json",
+                        "--args",
+                        json.dumps({"locatorStrategy": strat, "locatorValue": loc_val}),
+                    ]
+                )
+            else:
+                raise cc.ChaosSecurityError(
+                    "UNSUPPORTED_BACKEND",
+                    f"shaft-cli backend does not support browser.act action {act_norm!r}",
+                )
+        else:
+            if act_norm in ("fill", "replace_text") and selector:
+                self.dom_state[selector] = value
+
         self.last_activity_monotonic = time.monotonic()
         return scrub_sensitive_telemetry({
             "ok": True,
@@ -990,11 +1407,111 @@ class BrowserSessionManager:
             "selector": selector,
         })
 
+    def storage_save(self, path: str | Path) -> dict[str, Any]:
+        target = _validate_storage_path(path)
+        if self._backend_kind == "playwright" and self._context is not None:
+            raw_state = json.dumps(self._context.storage_state(), indent=2, sort_keys=True) + "\n"
+            atomic_write_regular_file(target, raw_state.encode("utf-8"), mode=0o600)
+        elif self._backend_kind == "shaft-cli":
+            with tempfile.TemporaryDirectory() as td:
+                os.chmod(td, 0o700)
+                tmp_out = Path(td) / "state.json"
+                self._run_shaft_cli(
+                    [
+                        "browser",
+                        "storage-save",
+                        "--auto-session",
+                        f"--session={self.session_name}",
+                        "--json",
+                        "--args",
+                        json.dumps({"filePath": str(tmp_out)}),
+                    ]
+                )
+                saved_bytes = read_regular_file(tmp_out, limit=_MAX_STORAGE_STATE_BYTES)
+                if saved_bytes is None:
+                    raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "shaft-cli did not produce a regular storage state file")
+                atomic_write_regular_file(target, saved_bytes, mode=0o600)
+        elif self.mock_backend:
+            raw_state = json.dumps({"cookies": [], "origins": []}, indent=2) + "\n"
+            atomic_write_regular_file(target, raw_state.encode("utf-8"), mode=0o600)
+        else:
+            raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
+        self.last_activity_monotonic = time.monotonic()
+        return {"ok": True, "cmd": "browser.storage_save", "path": str(target)}
+
+    def storage_load(self, path: str | Path) -> dict[str, Any]:
+        target = _validate_storage_path(path)
+        state_doc = _load_storage_state_dict(target)
+        if self._backend_kind == "shaft-cli":
+            if not self.active:
+                self.open_session(headless=self.headless)
+            with tempfile.TemporaryDirectory() as td:
+                os.chmod(td, 0o700)
+                tmp_in = Path(td) / "state.json"
+                atomic_write_regular_file(tmp_in, json.dumps(state_doc).encode("utf-8"), mode=0o600)
+                self._run_shaft_cli(
+                    [
+                        "browser",
+                        "storage-load",
+                        "--auto-session",
+                        f"--session={self.session_name}",
+                        "--json",
+                        "--args",
+                        json.dumps({"filePath": str(tmp_in)}),
+                    ]
+                )
+            self.storage_state_path = target
+        else:
+            if self._backend_kind == "playwright" and self._browser is not None:
+                # Create new context+page BEFORE closing the old ones so failure preserves active session.
+                new_ctx = self._browser.new_context(
+                    viewport={"width": 1440, "height": 900},
+                    storage_state=state_doc,
+                )
+                try:
+                    new_page = new_ctx.new_page()
+                except Exception:
+                    try:
+                        new_ctx.close()
+                    except Exception:
+                        pass
+                    raise
+                if self._page is not None and self._owns_page:
+                    try:
+                        self._page.close()
+                    except Exception:
+                        pass
+                if self._context is not None and self._owns_context:
+                    try:
+                        self._context.close()
+                    except Exception:
+                        pass
+                self._context = new_ctx
+                self._page = new_page
+                self._owns_context = True
+                self._owns_page = True
+            self.storage_state_path = target
+        self.last_activity_monotonic = time.monotonic()
+        return {"ok": True, "cmd": "browser.storage_load", "path": str(target)}
+
     def close_session(self) -> dict[str, Any]:
         was_active = self.active
+        backend = self._backend_kind
+        if backend == "playwright":
+            self._teardown_playwright()
+        elif backend == "shaft-cli" and was_active:
+            try:
+                self._run_shaft_cli(
+                    ["browser", "quit", "--auto-session", f"--session={self.session_name}", "--json"],
+                    timeout_s=15.0,
+                )
+            except Exception:
+                pass
         self.active = False
         self.current_url = "about:blank"
         self.dom_state.clear()
+        if not self.mock_backend:
+            self._backend_kind = ""
         return {"ok": True, "cmd": "browser.close", "was_active": was_active}
 
 
@@ -1102,6 +1619,7 @@ class DesktopBatchExecutor:
         ui_runner: Callable[..., dict[str, Any]] | None = None,
         which_fn: Callable[[str], str | None] | None = None,
         extra_scrub_env: Iterable[str] = (),
+        mock_backend: bool = False,
     ) -> None:
         self.nickname = nickname.strip().lower()
         self.device_spki_sha256 = device_spki_sha256.strip().lower()
@@ -1112,7 +1630,7 @@ class DesktopBatchExecutor:
             which_fn=which_fn,
             extra_scrub_env=extra_scrub_env,
         )
-        self.browser = BrowserSessionManager()
+        self.browser = BrowserSessionManager(mock_backend=mock_backend, extra_scrub_env=extra_scrub_env)
         self.cli_runner = ScopedCliRunner(allowed_workspace_roots, extra_scrub_env=extra_scrub_env)
         self.budget_guard = cc.ApprovalBudgetGuard()
         self.epoch_guard = cc.GenerationEpochGuard()
@@ -1586,7 +2104,8 @@ class DesktopBatchExecutor:
 
     def reap_if_idle(self, idle_timeout_s: float = 90.0, now_monotonic: float | None = None) -> bool:
         curr = now_monotonic if now_monotonic is not None else time.monotonic()
-        if self.browser.active and (curr - self.last_activity_monotonic) >= idle_timeout_s:
+        last_browser = self.browser.last_activity_monotonic or self.last_activity_monotonic
+        if self.browser.active and (curr - last_browser) >= idle_timeout_s:
             self.browser.close_session()
             return True
         return False
