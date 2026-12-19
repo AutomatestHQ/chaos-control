@@ -684,6 +684,12 @@ class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
                 relay_secret=TEST_SECRET,
                 heartbeat_interval_s=1.0,
             )
+            # Keep test deterministic on headless CI runners lacking AT-SPI2 / GUI session.
+            daemon.executor.ui_adapter._runner = lambda _argv, stdin_text=None: {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "windows": [{"app": "Code", "title": "Main"}]}),
+                "stderr": "",
+            }
 
             # 2. Rename desktop on relay -> daemon heartbeat automatically adopts & persists new nickname
             ren_code, _ = _http_json(
