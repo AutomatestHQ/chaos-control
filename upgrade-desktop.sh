@@ -75,6 +75,7 @@ fi
 # Fail-closed verification: SHA256SUMS.txt integrity, path traversal guard,
 # required core files, and zero unverified payload files.
 python3 - "$SOURCE_DIR" "$MANIFEST" <<'PY'
+import ast
 import hashlib
 import hmac
 import os
@@ -108,6 +109,8 @@ PAYLOAD_DIRS = (
     "desktop-agent",
     "relay-server",
     "docs",
+    "gemini-client",
+    "skills",
 )
 EXCLUDED_DIRS = {"__pycache__", ".secrets", "secrets", ".pytest_cache"}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
@@ -207,9 +210,27 @@ for dname in PAYLOAD_DIRS:
                 )
                 sys.exit(1)
 
-ver_ns: dict[str, object] = {}
-exec((source_dir / "core" / "version.py").read_text(encoding="utf-8"), ver_ns)
-app_version = str(ver_ns.get("APP_VERSION", "unknown"))
+version_path = source_dir / "core" / "version.py"
+tree = ast.parse(version_path.read_text(encoding="utf-8"), filename=str(version_path))
+found_versions: list[str] = []
+for node in tree.body:
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "APP_VERSION":
+                if not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
+                    print("[ERROR] APP_VERSION in core/version.py must be a string literal", file=sys.stderr)
+                    sys.exit(1)
+                found_versions.append(node.value.value)
+    elif isinstance(node, ast.AnnAssign):
+        if isinstance(node.target, ast.Name) and node.target.id == "APP_VERSION":
+            if node.value is None or not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
+                print("[ERROR] APP_VERSION in core/version.py must be a string literal", file=sys.stderr)
+                sys.exit(1)
+            found_versions.append(node.value.value)
+if len(found_versions) != 1 or not found_versions[0].strip():
+    print("[ERROR] Expected exactly one non-empty APP_VERSION literal in core/version.py", file=sys.stderr)
+    sys.exit(1)
+app_version = found_versions[0].strip()
 print(f"[OK] Verified ChaosControl v{app_version}: {len(verified_paths)} bundle file(s) and all {len(REQUIRED_CORE_FILES)} core modules.")
 PY
 
@@ -242,14 +263,16 @@ PAYLOAD_FILES = {
     "LICENSE",
     "README.md",
 }
-PAYLOAD_DIRS = {
+PAYLOAD_DIRS = (
     "scripts",
     "core",
     "security",
     "desktop-agent",
     "relay-server",
     "docs",
-}
+    "gemini-client",
+    "skills",
+)
 EXCLUDED_DIRS = {"__pycache__", ".secrets", "secrets", ".pytest_cache"}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")

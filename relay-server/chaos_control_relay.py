@@ -201,9 +201,9 @@ DEFAULT_DESKTOP_CAPABILITIES = [
     "shaft-mcp",
 ]
 
-GOOGLE_AGENT_UA = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+DEFAULT_USER_AGENT = (
+    os.environ.get("CHAOS_CONTROL_USER_AGENT", "").strip()
+    or f"ChaosControl-Relay/{RELAY_VERSION}"
 )
 
 DEFAULT_GDRIVE_QUEUE_FOLDER_ID = "REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID"
@@ -3349,7 +3349,7 @@ def _http_request_bytes(
         _url_origin(url)
     except ValueError as exc:
         raise RuntimeError(f"Refused unsafe URL on {method} {base_url}: {exc}") from exc
-    req_headers = {"User-Agent": GOOGLE_AGENT_UA, **headers}
+    req_headers = {"User-Agent": DEFAULT_USER_AGENT, **headers}
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     opener = urllib.request.build_opener(_SafeRedirectHandler())
     try:

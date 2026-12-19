@@ -42,6 +42,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -68,16 +69,47 @@ from core.device_registry import (  # noqa: E402
 )
 from core.learning_engine import LearningEngine  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
-from core.safe_fs import atomic_write_regular_file  # noqa: E402
+from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
+from core.task_file import load_task_file  # noqa: E402
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 KEYSTORE_ALIAS = "chaoscontrol_owner"
-GOOGLE_AGENT_UA = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+DEFAULT_USER_AGENT = (
+    os.environ.get("CHAOS_CONTROL_USER_AGENT", "").strip()
+    or f"ChaosControl/{APP_VERSION}"
 )
+
+
+def _read_text_safe(path: Path, *, limit: int = 262_144, label: str = "file") -> str:
+    raw = read_regular_file(path, limit=limit)
+    if raw is None:
+        if not os.path.lexists(path):
+            raise FileNotFoundError(f"{label} not found: {path}")
+        raise ValueError(f"Refusing non-regular or oversized {label}: {path}")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in {label}: {path}") from exc
+
+
+def _chmod_regular_0600(path: Path, *, label: str = "file") -> None:
+    if os.name != "posix":
+        return
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Refusing chmod on non-regular {label}: {path}")
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
 
 
 def _load_install_service_mod() -> Any:
@@ -146,8 +178,8 @@ def _resolve_signing_keystore(
         ks_pass = os.environ.get("CHAOS_KS_PASS", "").strip()
         if not ks_pass:
             pw_fallback = secrets_dir / "android_keystore_pass.key"
-            if pw_fallback.is_file():
-                ks_pass = pw_fallback.read_text(encoding="utf-8").strip()
+            if os.path.lexists(pw_fallback):
+                ks_pass = _read_text_safe(pw_fallback, limit=4_096, label="keystore password file").strip()
         if not ks_pass:
             raise RuntimeError(
                 "CHAOS_KS_PASS environment variable is required when --existing-p12 is specified"
@@ -163,9 +195,9 @@ def _ensure_rsa4096_keystore(secrets_dir: Path, alias: str = KEYSTORE_ALIAS) -> 
     pw_path = secrets_dir / "android_keystore_pass.key"
 
     env_override = os.environ.get("CHAOS_KS_PASS", "").strip()
-    if pw_path.is_file():
-        os.chmod(pw_path, 0o600)
-        ks_pass = pw_path.read_text(encoding="utf-8").strip()
+    if os.path.lexists(pw_path):
+        ks_pass = _read_text_safe(pw_path, limit=4_096, label="keystore password file").strip()
+        _chmod_regular_0600(pw_path, label="keystore password file")
     elif env_override:
         ks_pass = env_override
         _write_0600(pw_path, ks_pass + "\n")
@@ -271,10 +303,11 @@ def _resolve_relay_spki_pins(
 ) -> tuple[str, str]:
     pins_file = secrets_dir / "relay_spki_pins.json"
     saved: dict[str, str] = {}
-    if pins_file.is_file():
-        os.chmod(pins_file, 0o600)
+    if os.path.lexists(pins_file):
+        raw_pins = _read_text_safe(pins_file, limit=65_536, label="relay SPKI pins")
+        _chmod_regular_0600(pins_file, label="relay SPKI pins")
         try:
-            saved = json.loads(pins_file.read_text(encoding="utf-8"))
+            saved = json.loads(raw_pins)
         except Exception:
             saved = {}
 
@@ -794,9 +827,9 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             )
         relay_secret_hex = env_secret_val
         _write_0600(relay_sec_file, relay_secret_hex + "\n")
-    elif relay_sec_file.is_file():
-        os.chmod(relay_sec_file, 0o600)
-        relay_secret_hex = relay_sec_file.read_text(encoding="utf-8").strip()
+    elif os.path.lexists(relay_sec_file):
+        relay_secret_hex = _read_text_safe(relay_sec_file, limit=4_096, label="relay HMAC secret").strip()
+        _chmod_regular_0600(relay_sec_file, label="relay HMAC secret")
     else:
         relay_secret_hex = secrets.token_hex(32)
         _write_0600(relay_sec_file, relay_secret_hex + "\n")
@@ -894,6 +927,9 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         os.chmod(scratch_root, 0o700)
         scratch_android = scratch_root / "android-app"
         shutil.copytree(REPO_ROOT / "android-app", scratch_android)
+        scratch_core = scratch_root / "core"
+        scratch_core.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "core" / "version.py", scratch_core / "version.py")
 
         sealed_java_code = render_sealed_config_java(
             owner_hash=vault["owner_hash"],
@@ -928,7 +964,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
 
         # Audit scratch source: zero REPLACE_WITH_ placeholders, zero private keys
         for jf in scratch_android.rglob("*.java"):
-            txt = jf.read_text(encoding="utf-8")
+            txt = _read_text_safe(jf, limit=1_048_576, label="generated Java file")
             if re.search(r"REPLACE_WITH_[A-Z0-9_]+", txt):
                 raise RuntimeError(f"Unsealed placeholder leaked into scratch build file {jf.name}")
             if ("BEGIN " + "PRIVATE KEY") in txt or ("BEGIN EC " + "PRIVATE KEY") in txt:
@@ -1031,7 +1067,7 @@ def cmd_seal_task(args: argparse.Namespace) -> int:
         raise SystemExit(f"Vault not initialized in {secrets_dir}; run `init-and-seal` first.")
     vault = cc.generate_owner_vault(secrets_dir)
     task_dict = (
-        json.loads(Path(args.task_file).read_text(encoding="utf-8"))
+        load_task_file(args.task_file)
         if args.task_file
         else json.loads(args.task_json)
     )
@@ -1060,7 +1096,7 @@ def cmd_pair_phone(args: argparse.Namespace) -> int:
     registry = DeviceRegistry(vault)
     aliases = [a.strip() for a in (args.aliases or "").split(",") if a.strip()]
 
-    req_doc = json.loads(Path(args.request_file).expanduser().read_text(encoding="utf-8"))
+    req_doc = json.loads(_read_text_safe(Path(args.request_file).expanduser(), limit=65_536, label="pairing request"))
     verified = cc.verify_zero_pc_pairing_request(req_doc)
     entry = registry.enroll_device(
         slot="mobile",
@@ -1087,7 +1123,7 @@ def _relay_post_json(relay_url: str, path: str, secret: str, payload: dict[str, 
         f"{relay_url.rstrip('/')}{path}",
         data=json.dumps(payload).encode("utf-8"),
         headers={
-            "User-Agent": GOOGLE_AGENT_UA,
+            "User-Agent": DEFAULT_USER_AGENT,
             "Content-Type": "application/json",
             "Accept": "application/json",
             "Authorization": f"Bearer {secret}",
@@ -1113,7 +1149,7 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
         _write_0600(priv_path, priv_pem)
         _write_0600(pub_path, spki_b64 + "\n")
     else:
-        spki_b64 = pub_path.read_text(encoding="utf-8").strip()
+        spki_b64 = _read_text_safe(pub_path, limit=8_192, label="desktop public key").strip()
 
     existing_desk = registry.get_active_device("desktop")
     if (
@@ -1353,7 +1389,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     learning = LearningEngine(secrets_dir / "learning")
 
     task_dict = (
-        json.loads(Path(args.task_file).read_text(encoding="utf-8"))
+        load_task_file(args.task_file)
         if args.task_file
         else json.loads(args.task_json)
     )
@@ -1623,7 +1659,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
         )
 
     try:
-        owner_spki_b64 = pub_path.read_text(encoding="utf-8").strip()
+        owner_spki_b64 = _read_text_safe(pub_path, limit=65_536, label="owner public key").strip()
         owner_spki_der = base64.b64decode(owner_spki_b64, validate=True)
         if len(owner_spki_der) < 65:
             raise ValueError("Owner SPKI DER shorter than 65 bytes")
@@ -1640,7 +1676,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
         )
 
     try:
-        lock_doc = json.loads(id_lock_path.read_text(encoding="utf-8"))
+        lock_doc = json.loads(_read_text_safe(id_lock_path, limit=65_536, label="owner identity lock"))
         expected_owner_hash = str(lock_doc.get("owner_hash", "")).strip().lower()
         if not HEX64_RE.fullmatch(expected_owner_hash):
             raise ValueError("owner_hash is not a 64-char hex digest")
@@ -1656,7 +1692,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
         )
 
     try:
-        reg_doc = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg_doc = json.loads(_read_text_safe(reg_path, limit=262_144, label="device registry"))
         if not isinstance(reg_doc, dict):
             raise ValueError("registry.json is not a JSON object")
         if str(reg_doc.get("version", "")) != REGISTRY_VERSION or reg_doc.get("schema") != REGISTRY_SCHEMA:
@@ -1724,9 +1760,9 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
         )
 
     pins_file = sec_dir / "relay_spki_pins.json"
-    if pins_file.is_file():
+    if os.path.lexists(pins_file):
         try:
-            pins_doc = json.loads(pins_file.read_text(encoding="utf-8"))
+            pins_doc = json.loads(_read_text_safe(pins_file, limit=65_536, label="relay SPKI pins"))
             if not isinstance(pins_doc, dict):
                 raise ValueError("relay_spki_pins.json must be a JSON object")
             for key in ("relay_spki_pin_sha256", "relay_next_spki_pin_sha256"):
@@ -2078,7 +2114,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
 
     action = args.campaign_action
     if action == "investigate":
-        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        spec = load_task_file(args.spec)
         resolved_dev = resolve_target_device(
             registry,
             target=args.target or None,
@@ -2124,8 +2160,8 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         return 0
 
     if action == "seal-lease":
-        snap = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
-        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        snap = json.loads(_read_text_safe(Path(args.snapshot), limit=262_144, label="campaign snapshot"))
+        plan = load_task_file(args.plan)
         target_info = snap.get("target") if isinstance(snap.get("target"), dict) else {}
         nick = str(args.target or target_info.get("nickname") or "").strip()
         resolved_dev = resolve_target_device(
@@ -2177,7 +2213,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         target_meta: dict[str, Any] = {}
         envelope_v3: dict[str, Any] | None = None
         if args.plan_bundle:
-            bundle = json.loads(Path(args.plan_bundle).read_text(encoding="utf-8"))
+            bundle = json.loads(_read_text_safe(Path(args.plan_bundle), limit=262_144, label="campaign plan bundle"))
             lease_raw = bundle.get("campaign_lease") or bundle
             plan = bundle.get("plan") or bundle
             if isinstance(bundle.get("target"), dict):
@@ -2185,9 +2221,9 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             if isinstance(bundle.get("envelope_v3"), dict):
                 envelope_v3 = bundle["envelope_v3"]
         else:
-            lease_doc = json.loads(Path(args.lease).read_text(encoding="utf-8"))
+            lease_doc = json.loads(_read_text_safe(Path(args.lease), limit=262_144, label="campaign lease"))
             lease_raw = lease_doc.get("campaign_lease") if isinstance(lease_doc.get("campaign_lease"), dict) else lease_doc
-            plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+            plan = load_task_file(args.plan)
             if isinstance(lease_doc.get("target"), dict):
                 target_meta = lease_doc["target"]
             if isinstance(lease_doc.get("envelope_v3"), dict):

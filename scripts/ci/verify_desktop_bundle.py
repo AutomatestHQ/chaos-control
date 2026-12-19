@@ -46,6 +46,8 @@ BUNDLE_DIRS: tuple[str, ...] = (
     "desktop-agent",
     "relay-server",
     "docs",
+    "gemini-client",
+    "skills",
 )
 
 EXCLUDED_DIRS: frozenset[str] = frozenset({"__pycache__", ".secrets", "secrets", ".pytest_cache"})

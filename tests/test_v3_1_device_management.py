@@ -85,7 +85,7 @@ def _http_json(
     token: str | None = TEST_SECRET,
 ) -> tuple[int, dict[str, Any]]:
     headers = {
-        "User-Agent": relay.GOOGLE_AGENT_UA,
+        "User-Agent": relay.DEFAULT_USER_AGENT,
         "Accept": "application/json",
     }
     if token is not None:
@@ -227,7 +227,7 @@ def _ensure_shizuku_jars_if_sdk_present() -> None:
         for ext in ("aar", "jar"):
             url = f"{maven_base}/{mod}/13.1.5/{mod}-13.1.5.{ext}"
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": relay.GOOGLE_AGENT_UA})
+                req = urllib.request.Request(url, headers={"User-Agent": relay.DEFAULT_USER_AGENT})
                 with urllib.request.urlopen(req, timeout=30) as r:
                     raw = r.read()
                 if ext == "aar":

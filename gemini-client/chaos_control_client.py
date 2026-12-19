@@ -19,19 +19,36 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-GOOGLE_AGENT_UA = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
-)
-
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
+from core.task_file import load_task_file  # noqa: E402
+from core.version import APP_VERSION  # noqa: E402
+
+DEFAULT_USER_AGENT = (
+    os.environ.get("CHAOS_CONTROL_USER_AGENT", "").strip()
+    or f"ChaosControl-GeminiClient/{APP_VERSION}"
+)
 
 try:
     from security import chaos_crypto as _cc
 except Exception:  # pragma: no cover
     _cc = None  # type: ignore[assignment]
+
+
+def _read_json_safe(path_str: str | Path, *, limit: int = 262_144, label: str = "file") -> Any:
+    path = Path(path_str)
+    raw = read_regular_file(path, limit=limit)
+    if raw is None:
+        if not os.path.lexists(path):
+            raise FileNotFoundError(f"{label} not found: {path}")
+        raise ValueError(f"Refusing non-regular or oversized {label}: {path}")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid UTF-8 JSON in {label}: {path}") from exc
 
 GEMINI_CAMPAIGN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
@@ -63,8 +80,10 @@ GEMINI_CAMPAIGN_TOOL_DECLARATIONS: list[dict[str, Any]] = [
 def _load_config(vault_path: str | None) -> tuple[str, str]:
     url = os.environ.get("CHAOS_CONTROL_RELAY_URL", "").strip()
     sec = os.environ.get("CHAOS_CONTROL_SECRET", "").strip()
-    if vault_path and Path(vault_path).is_file():
-        data = json.loads(Path(vault_path).read_text(encoding="utf-8"))
+    if vault_path and os.path.lexists(vault_path):
+        data = _read_json_safe(vault_path, limit=65_536, label="vault")
+        if not isinstance(data, dict):
+            raise ValueError(f"Vault must be a JSON object: {vault_path}")
         url = url or str(data.get("relay_http_url", "")).strip()
         sec = sec or str(data.get("relay_secret_hex", "")).strip()
     if not url or not sec:
@@ -85,7 +104,7 @@ def _http_json(
 ) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
-        "User-Agent": GOOGLE_AGENT_UA,
+        "User-Agent": DEFAULT_USER_AGENT,
         "Authorization": f"Bearer {secret}",
         "Accept": "application/json",
     }
@@ -163,9 +182,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "investigate-readonly":
-        spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
-        if _cc is not None:
-            _cc.validate_phase0_investigate_steps(spec)
+        if _cc is None:
+            print(json.dumps({
+                "ok": False,
+                "error_code": "SECURITY_MODULE_UNAVAILABLE",
+                "error": "security.chaos_crypto is required for Phase 0 validation",
+            }))
+            return 1
+        spec = load_task_file(args.spec)
+        _cc.validate_phase0_investigate_steps(spec)
         ro_steps = spec if isinstance(spec, list) else spec.get("steps", [spec])
         body = {"phase": "INVESTIGATE", "steps": ro_steps, "stop_bg_on_complete": True}
         res = _http_json("POST", f"{base_url}/batch", secret, payload=body, ca_file=args.ca_cert)
@@ -173,13 +198,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "execute-approved-campaign":
-        bundle = json.loads(Path(args.plan_bundle).read_text(encoding="utf-8"))
+        if _cc is None:
+            print(json.dumps({
+                "ok": False,
+                "error_code": "SECURITY_MODULE_UNAVAILABLE",
+                "error": "security.chaos_crypto is required for CampaignApprovalLease verification",
+            }))
+            return 1
+        bundle = _read_json_safe(args.plan_bundle, limit=262_144, label="plan bundle")
+        if not isinstance(bundle, dict):
+            raise ValueError(f"Plan bundle must be a JSON object: {args.plan_bundle}")
         lease_raw = bundle.get("campaign_lease")
         if not isinstance(lease_raw, dict):
             print(json.dumps({"ok": False, "error_code": "UNLEASED_MUTATION_FORBIDDEN", "error": "campaign_lease required"}))
             return 1
-        if _cc is not None:
-            _cc.CampaignApprovalLease.from_dict(lease_raw)
+        _cc.CampaignApprovalLease.from_dict(lease_raw)
         res = _http_json("POST", f"{base_url}/batch", secret, payload=bundle, ca_file=args.ca_cert)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -206,11 +239,13 @@ def main(argv: list[str] | None = None) -> int:
 
     lease_doc: dict[str, Any] | None = None
     if getattr(args, "campaign_lease", ""):
-        raw_l = json.loads(Path(args.campaign_lease).read_text(encoding="utf-8"))
+        raw_l = _read_json_safe(args.campaign_lease, limit=65_536, label="campaign lease")
+        if not isinstance(raw_l, dict):
+            raise ValueError(f"Campaign lease must be a JSON object: {args.campaign_lease}")
         lease_doc = raw_l.get("campaign_lease") if isinstance(raw_l.get("campaign_lease"), dict) else raw_l
         payload["campaign_lease"] = lease_doc
 
-    is_mut = _cc.is_mutating_step(payload) if _cc is not None else (payload["cmd"] in ("tap", "type", "deeplink", "key"))
+    is_mut = _cc.is_mutating_step(payload) if _cc is not None else True
     if is_mut and lease_doc is None:
         print(json.dumps({
             "ok": False,
@@ -224,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         out_p = Path(args.output)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         raw_jpeg = base64.b64decode(res.pop("jpeg_base64"))
-        out_p.write_bytes(raw_jpeg)
+        atomic_write_regular_file(out_p, raw_jpeg, mode=0o600)
         res["saved_path"] = str(out_p)
         res["bytes"] = len(raw_jpeg)
 
