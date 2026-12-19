@@ -1658,6 +1658,9 @@ ENVELOPE_V3 = 3
 CAMPAIGN_SCHEMA_VERSION = "3.2"
 MAX_APPROVALS = 1
 MAX_UPFRONT_APPROVALS = MAX_APPROVALS
+MAX_DISCOVERY_GATE_APPROVALS = 1
+MAX_EXECUTION_GATE_APPROVALS = 1
+TOTAL_CAMPAIGN_APPROVALS_MAX = 2
 MID_RUN_APPROVALS_ALLOWED = 0
 POST_RUN_APPROVALS_ALLOWED = 0
 UNKNOWN_NO_RETRY = "UNKNOWN_NO_RETRY"
@@ -1695,6 +1698,8 @@ MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
     "ui.scroll_until_visible",
     "ui.wait_tree_settle",
     "ui.observe_state",
+    "device.capabilities",
+    "device.guide",
 })
 
 DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
@@ -1782,6 +1787,8 @@ SHARED_V3_COMMANDS: frozenset[str] = frozenset({
     "ui.observe_state",
     "guide.annotate",
     "guide.clear",
+    "device.capabilities",
+    "device.guide",
 })
 
 DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({

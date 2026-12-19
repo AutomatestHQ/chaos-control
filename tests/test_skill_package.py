@@ -104,6 +104,12 @@ class PortableSkillPackageTests(unittest.TestCase):
         self.assertIn("stop_bg_on_complete", skill_md)
         self.assertIn("skip_and_record", skill_md)
         self.assertIn("unexpected_findings", skill_md)
+        self.assertIn("ADR-005", skill_md)
+        self.assertIn("MAX_DISCOVERY_GATE_APPROVALS = 1", skill_md)
+        self.assertIn("MAX_EXECUTION_GATE_APPROVALS = 1", skill_md)
+        self.assertIn("TOTAL_CAMPAIGN_APPROVALS_MAX = 2", skill_md)
+        self.assertIn("MID_RUN_APPROVALS_ALLOWED = 0", skill_md)
+        self.assertIn("POST_RUN_APPROVALS_ALLOWED = 0", skill_md)
 
 
 class Turn5PerfAndCryptoStrictnessTests(unittest.TestCase):

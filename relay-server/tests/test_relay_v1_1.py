@@ -321,6 +321,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         os.environ["CHAOS_GDRIVE_FILES_URL"] = f"{self.mock_api.base_url}/drive/v3/files"
         os.environ["CHAOS_GDRIVE_UPLOAD_URL"] = f"{self.mock_api.base_url}/upload/drive/v3/files"
         os.environ["GEMINI_API_KEY"] = "test-gemini-api-key"
+        os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
 
         self.state = relay.RelayState(TEST_SECRET)
         self.server = await asyncio.start_server(

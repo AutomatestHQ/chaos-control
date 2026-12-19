@@ -1,0 +1,788 @@
+#!/usr/bin/env python3
+"""
+tool_registry.py - Pure-stdlib single source of truth for ChaosControl tools & schemas (#29).
+
+Provides:
+  - Canonical `ToolSpec` definitions across Shared (Android + Desktop), Desktop-only, and
+    Campaign gateway surfaces (incl. `device.capabilities`, `device.guide`,
+    `campaign.plan_dry_run`, `campaign.execute_approved`, and legacy Gemini aliases
+    `investigate_readonly` / `execute_approved_campaign`).
+  - Deterministic schema exporters:
+      * `export_gemini_declarations()`
+      * `export_openapi_31()`
+      * `export_mcp_tools()`
+      * `export_openai_tools()`
+  - 1:1 parity checker `verify_registry_parity()` against `security/chaos_crypto.py`.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from core.version import APP_VERSION
+
+COORD_SPACES: tuple[str, ...] = ("px", "dp", "norm1000")
+VALID_SLOTS: tuple[str, ...] = ("shared", "desktop", "mobile", "campaign")
+VALID_RISK_TIERS: tuple[str, ...] = ("none", "low", "high", "critical")
+_OPENAI_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_TYPE_UPPER_MAP: dict[str, str] = {
+    "object": "OBJECT",
+    "string": "STRING",
+    "integer": "INTEGER",
+    "number": "NUMBER",
+    "boolean": "BOOLEAN",
+    "array": "ARRAY",
+}
+
+_COMMON_COORD_PROPS: dict[str, Any] = {
+    "coord_space": {
+        "type": "string",
+        "enum": list(COORD_SPACES),
+        "description": "Coordinate space for geometry fields (px, dp, or normalized 0..1000).",
+    },
+    "execution_surface": {
+        "type": "string",
+        "enum": ["background", "foreground", "guide"],
+        "description": "Target execution surface (background preferred; display 0 requires foreground).",
+    },
+    "screen": {
+        "type": "string",
+        "enum": ["background", "main"],
+        "description": "Target display selector.",
+    },
+}
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    slot: str
+    phase0_readonly: bool
+    mutating: bool
+    idempotent_default: bool
+    risk_tier: str
+    timeout_ms: int
+    queue_limit_ms: int
+    parameters: dict[str, Any]
+    coord_spaces: tuple[str, ...] = COORD_SPACES
+
+    def __post_init__(self) -> None:
+        if self.slot not in VALID_SLOTS:
+            raise ValueError(f"Invalid slot {self.slot!r} for tool {self.name!r}")
+        if self.risk_tier not in VALID_RISK_TIERS:
+            raise ValueError(f"Invalid risk_tier {self.risk_tier!r} for tool {self.name!r}")
+        if self.phase0_readonly and self.mutating:
+            raise ValueError(f"Tool {self.name!r} cannot be both phase0_readonly and mutating")
+        if self.timeout_ms <= 0 or self.queue_limit_ms <= 0:
+            raise ValueError(f"Tool {self.name!r} timeouts must be positive integers")
+        if self.coord_spaces != COORD_SPACES:
+            raise ValueError(f"Tool {self.name!r} coord_spaces must equal {COORD_SPACES!r}")
+
+
+def _obj_schema(
+    properties: dict[str, Any] | None = None,
+    required: tuple[str, ...] = (),
+    *,
+    additional_properties: bool = False,
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": copy.deepcopy(properties or {}),
+        "additionalProperties": additional_properties,
+    }
+    if required:
+        schema["required"] = list(required)
+    return schema
+
+
+def _spec(
+    name: str,
+    description: str,
+    *,
+    slot: str,
+    phase0_readonly: bool,
+    mutating: bool,
+    idempotent_default: bool,
+    risk_tier: str,
+    timeout_ms: int = 10_000,
+    queue_limit_ms: int = 30_000,
+    properties: dict[str, Any] | None = None,
+    required: tuple[str, ...] = (),
+    additional_properties: bool = False,
+) -> ToolSpec:
+    return ToolSpec(
+        name=name,
+        description=description,
+        slot=slot,
+        phase0_readonly=phase0_readonly,
+        mutating=mutating,
+        idempotent_default=idempotent_default,
+        risk_tier=risk_tier,
+        timeout_ms=timeout_ms,
+        queue_limit_ms=queue_limit_ms,
+        parameters=_obj_schema(properties, required, additional_properties=additional_properties),
+    )
+
+
+_TAP_PROPS: dict[str, Any] = {
+    "x": {"type": "number", "minimum": 0, "description": "Horizontal coordinate."},
+    "y": {"type": "number", "minimum": 0, "description": "Vertical coordinate."},
+    "bounds": {
+        "type": "array",
+        "items": {"type": "number"},
+        "minItems": 4,
+        "maxItems": 4,
+        "description": "Optional [left, top, right, bottom] bounds fallback.",
+    },
+    **_COMMON_COORD_PROPS,
+}
+
+_SWIPE_PROPS: dict[str, Any] = {
+    "x1": {"type": "number", "minimum": 0, "description": "Start X coordinate."},
+    "y1": {"type": "number", "minimum": 0, "description": "Start Y coordinate."},
+    "x2": {"type": "number", "minimum": 0, "description": "End X coordinate."},
+    "y2": {"type": "number", "minimum": 0, "description": "End Y coordinate."},
+    "duration_ms": {
+        "type": "integer",
+        "minimum": 180,
+        "maximum": 5000,
+        "description": "Integral gesture duration in milliseconds (Phase 0 requires >= 180ms and distance >= 120px).",
+    },
+    **_COMMON_COORD_PROPS,
+}
+
+_TREE_PROPS: dict[str, Any] = {
+    "max_nodes": {"type": "integer", "minimum": 10, "maximum": 250, "description": "Maximum compact nodes to return."},
+    "exclude_packages": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Packages masked from returned UI telemetry.",
+    },
+    **_COMMON_COORD_PROPS,
+}
+
+_TEXT_PROPS: dict[str, Any] = {
+    "text": {"type": "string", "description": "Text payload to enter."},
+    **_COMMON_COORD_PROPS,
+}
+
+_RAW_SPECS: tuple[ToolSpec, ...] = (
+    # --- Shared (Android + Desktop) Phase 0 read-only tools ---
+    _spec(
+        "ping",
+        "Query node engine status, version, SDK/platform, and active background session info.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "device.capabilities",
+        "Return secret-free JSON describing slot capabilities, coord_spaces, surfaces, and ADR-005 approval limits.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "device.guide",
+        "Return secret-free Markdown operator guide for this node slot, surfaces, coord_spaces, and ADR-005 rules.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "start_bg",
+        "Create or attach to the isolated off-screen background session/VirtualDisplay.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={"screen": _COMMON_COORD_PROPS["screen"]},
+    ),
+    _spec(
+        "session.open",
+        "Open or reuse an isolated background automation session.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={"screen": _COMMON_COORD_PROPS["screen"]},
+    ),
+    _spec(
+        "stop_bg",
+        "Release background VirtualDisplay/session resources cleanly.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+    ),
+    _spec(
+        "session.close",
+        "Close the active background automation session and release resources.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+    ),
+    _spec(
+        "launch",
+        "Launch an application onto the target background display.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "package": {"type": "string", "description": "Package or app identifier."},
+            "force_move": {"type": "boolean", "description": "Move task onto background display if needed."},
+            **_COMMON_COORD_PROPS,
+        },
+        required=("package",),
+    ),
+    _spec(
+        "app.launch",
+        "Canonical v3 app launch onto the target background display.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "package": {"type": "string", "description": "Package identifier."},
+            "app_id": {"type": "string", "description": "Cross-platform app identifier."},
+            "force_move": {"type": "boolean", "description": "Move existing task if needed."},
+            **_COMMON_COORD_PROPS,
+        },
+    ),
+    _spec(
+        "wait_ms",
+        "Pause passively for a bounded duration in milliseconds.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={"ms": {"type": "integer", "minimum": 0, "maximum": 10_000}},
+    ),
+    _spec(
+        "ui.wait_ms",
+        "Canonical v3 bounded passive wait in milliseconds.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={"ms": {"type": "integer", "minimum": 0, "maximum": 10_000}},
+    ),
+    _spec(
+        "ui.wait_idle",
+        "Wait for accessibility/UI quiescence within bounded timeout_ms.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={"timeout_ms": {"type": "integer", "minimum": 50, "maximum": 5_000}},
+    ),
+    _spec(
+        "ui.wait_tree_settle",
+        "Poll UI tree until consecutive snapshots stabilize.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 10_000},
+            "max_nodes": {"type": "integer", "minimum": 10, "maximum": 250},
+            **_COMMON_COORD_PROPS,
+        },
+    ),
+    _spec(
+        "tree",
+        "Read compact password-redacted accessibility node tree.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties=_TREE_PROPS,
+    ),
+    _spec(
+        "ui.tree",
+        "Canonical v3 password-redacted accessibility node tree.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties=_TREE_PROPS,
+    ),
+    _spec(
+        "ui.observe_state",
+        "Return 3-layer observation: device_state/clocks, redacted UI tree diff, and masked SoM boxes.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            **_TREE_PROPS,
+            "prev_nodes": {"type": "array", "items": {"type": "object"}},
+            "som_nodes": {"type": "array", "items": {"type": "object"}},
+        },
+    ),
+    _spec(
+        "ui.assert_header",
+        "Verify expected screen header text without mutating UI state.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "header": {"type": "string"},
+            "text": {"type": "string"},
+            "expected": {"type": "string"},
+            "window_title": {"type": "string"},
+            "max_nodes": {"type": "integer", "minimum": 10, "maximum": 250},
+            **_COMMON_COORD_PROPS,
+        },
+    ),
+    _spec(
+        "ui.scroll_until_visible",
+        "Scroll conservatively until a target UI element becomes visible (read-only navigation).",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=20_000, queue_limit_ms=45_000,
+        properties={
+            "text": {"type": "string"},
+            "target": {"type": "string"},
+            "max_scrolls": {"type": "integer", "minimum": 1, "maximum": 20},
+            "direction": {"type": "string", "enum": ["down", "up", "left", "right"]},
+            **_COMMON_COORD_PROPS,
+        },
+    ),
+    _spec(
+        "swipe",
+        "Scroll/swipe gesture. Phase 0 permits scroll swipes only (distance >= 120px, integral duration_ms >= 180).",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=False, risk_tier="none",
+        properties=_SWIPE_PROPS,
+        required=("x1", "y1", "x2", "y2"),
+    ),
+    _spec(
+        "ui.swipe",
+        "Canonical v3 scroll/swipe gesture (Phase 0 requires distance >= 120px, integral duration_ms >= 180).",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=False, risk_tier="none",
+        properties=_SWIPE_PROPS,
+        required=("x1", "y1", "x2", "y2"),
+    ),
+    _spec(
+        "screenshot",
+        "Capture a scaled JPEG screenshot of the target display.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties=_COMMON_COORD_PROPS,
+    ),
+    _spec(
+        "ui.screenshot",
+        "Canonical v3 screenshot capture of the target display.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties=_COMMON_COORD_PROPS,
+    ),
+
+    # --- Shared (Android + Desktop) mutating v3 tools (campaign-lease required) ---
+    _spec(
+        "deeplink",
+        "Open a VIEW deep link URI (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={"uri": {"type": "string"}, "package": {"type": "string"}, **_COMMON_COORD_PROPS},
+        required=("uri",),
+    ),
+    _spec(
+        "app.deeplink",
+        "Canonical v3 deep link open (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={"uri": {"type": "string"}, "url": {"type": "string"}, "package": {"type": "string"}, **_COMMON_COORD_PROPS},
+    ),
+    _spec(
+        "tap",
+        "Tap coordinates on target display (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties=_TAP_PROPS, required=("x", "y"),
+    ),
+    _spec(
+        "ui.tap",
+        "Canonical v3 tap by coordinates or bounds (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties=_TAP_PROPS,
+    ),
+    _spec(
+        "ui.double_tap",
+        "Double-tap coordinates or bounds (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties=_TAP_PROPS,
+    ),
+    _spec(
+        "ui.long_press",
+        "Long-press coordinates or bounds (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={
+            **_TAP_PROPS,
+            "long_press_ms": {"type": "integer", "minimum": 100, "maximum": 5_000},
+            "duration_ms": {"type": "integer", "minimum": 100, "maximum": 5_000},
+        },
+    ),
+    _spec(
+        "ui.drag",
+        "Drag between coordinate pairs (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties=_SWIPE_PROPS, required=("x1", "y1", "x2", "y2"),
+    ),
+    _spec(
+        "type",
+        "Inject Unicode text into focused input (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties=_TEXT_PROPS, required=("text",),
+    ),
+    _spec(
+        "ui.type",
+        "Canonical v3 text input (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties=_TEXT_PROPS, required=("text",),
+    ),
+    _spec(
+        "ui.replace_text",
+        "Atomically replace text inside focused field (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+        properties=_TEXT_PROPS, required=("text",),
+    ),
+    _spec(
+        "ui.paste_text",
+        "Paste bounded text into focused input (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties=_TEXT_PROPS, required=("text",),
+    ),
+    _spec(
+        "key",
+        "Send key or keycode event (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={"keycode": {"type": "string"}, "key": {"type": "string"}, **_COMMON_COORD_PROPS},
+    ),
+    _spec(
+        "ui.key",
+        "Canonical v3 key event (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={"keycode": {"type": "string"}, "key": {"type": "string"}, **_COMMON_COORD_PROPS},
+    ),
+    _spec(
+        "ui.if_present_tap",
+        "Conditionally tap a matching node if currently present (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={
+            "text": {"type": "string"},
+            "target": {"type": "string"},
+            "desc": {"type": "string"},
+            "resource_id": {"type": "string"},
+            "ref": {"type": "string"},
+            "max_nodes": {"type": "integer", "minimum": 10, "maximum": 250},
+            **_COMMON_COORD_PROPS,
+        },
+    ),
+    _spec(
+        "guide.annotate",
+        "Render click-through guide overlay annotations (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+        properties={
+            "label": {"type": "string"},
+            "annotations": {"type": "array", "items": {"type": "object"}},
+            **_COMMON_COORD_PROPS,
+        },
+    ),
+    _spec(
+        "guide.clear",
+        "Clear active click-through guide overlay annotations (requires signed CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="none",
+        properties=_COMMON_COORD_PROPS,
+    ),
+
+    # --- Desktop-only Phase 0 read-only tools ---
+    _spec(
+        "desktop.window_list",
+        "List non-blocked desktop application windows.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+    ),
+    _spec(
+        "desktop.readiness",
+        "Return secret-free desktop accessibility/portal/backend readiness probe.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+    ),
+    _spec(
+        "browser.open",
+        "Open an isolated browser automation session.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={"url": {"type": "string"}, "headless": {"type": "boolean"}},
+    ),
+    _spec(
+        "browser.dom",
+        "Read sanitized DOM snapshot from active browser session.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={"max_nodes": {"type": "integer", "minimum": 10, "maximum": 500}},
+    ),
+    _spec(
+        "browser.close",
+        "Close the active browser automation session.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+    ),
+
+    # --- Desktop-only mutating v3 tools (campaign-lease required) ---
+    _spec(
+        "browser.navigate",
+        "Navigate active browser session to an allowed http(s) URL (requires signed CampaignApprovalLease).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={"url": {"type": "string"}}, required=("url",),
+    ),
+    _spec(
+        "browser.act",
+        "Perform a browser DOM action such as click or fill (requires signed CampaignApprovalLease).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={
+            "action": {"type": "string"},
+            "selector": {"type": "string"},
+            "value": {"type": "string"},
+        },
+        required=("action",),
+    ),
+    _spec(
+        "desktop.focus_window",
+        "Focus a desktop window on foreground display (requires signed CampaignApprovalLease).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="high",
+        properties={"window_title": {"type": "string"}, "window_id": {"type": "string"}},
+    ),
+    _spec(
+        "desktop.act_background",
+        "Execute a non-focus-stealing desktop background UI action (requires signed CampaignApprovalLease).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={
+            "action": {"type": "string"},
+            "window_title": {"type": "string"},
+            "selector": {"type": "string"},
+            "text": {"type": "string"},
+            **_COMMON_COORD_PROPS,
+        },
+    ),
+    _spec(
+        "desktop.guide_annotate",
+        "Render desktop click-through guide overlay annotations (requires signed CampaignApprovalLease).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+        properties={
+            "label": {"type": "string"},
+            "annotations": {"type": "array", "items": {"type": "object"}},
+        },
+    ),
+    _spec(
+        "cli.exec_scoped",
+        "Execute scoped argv list with shell=False inside workspace root (requires signed CampaignApprovalLease).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=30_000, queue_limit_ms=60_000,
+        properties={
+            "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "cwd": {"type": "string"},
+        },
+        required=("argv",),
+    ),
+
+    # --- Campaign gateway orchestration tools ---
+    _spec(
+        "campaign.plan_dry_run",
+        "Run deterministic offline risk classification & digest preview over a candidate plan (0 approvals, 0 mutations).",
+        slot="campaign", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=15_000,
+        properties={
+            "plan": {"type": "object", "description": "Candidate campaign plan with steps, item_groups, or waves."},
+            "slot": {"type": "string", "enum": ["mobile", "desktop"]},
+        },
+        required=("plan",),
+    ),
+    _spec(
+        "campaign.execute_approved",
+        "Execute one approved campaign under a signed CampaignApprovalLease (MAX_APPROVALS=1 execution gate; 0 mid/post prompts).",
+        slot="campaign", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=60_000, queue_limit_ms=120_000,
+        properties={
+            "campaign_lease": {"type": "object", "description": "Signed execution-gate CampaignApprovalLease."},
+            "item_groups": {"type": "array", "items": {"type": "object"}},
+            "steps": {"type": "array", "items": {"type": "object"}},
+        },
+        required=("campaign_lease",),
+    ),
+    _spec(
+        "investigate_readonly",
+        "Phase 0 silent read-only UI/device investigation (0 approvals; mutations forbidden).",
+        slot="campaign", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=30_000, queue_limit_ms=60_000,
+        properties={
+            "steps": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "Read-only inspection steps (ping, start_bg, tree, ui.wait_idle, scroll swipe, screenshot, device.capabilities, device.guide, stop_bg).",
+            },
+        },
+        required=("steps",),
+    ),
+    _spec(
+        "execute_approved_campaign",
+        "Phase 2+3 single consolidated execution under 1 upfront CampaignApprovalLease with SKIP_AND_DEFER_TO_END_REPORT and guaranteed stop_bg.",
+        slot="campaign", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=60_000, queue_limit_ms=120_000,
+        properties={
+            "campaign_lease": {"type": "object", "description": "Signed single-approval CampaignApprovalLease (MAX_APPROVALS=1)."},
+            "item_groups": {"type": "array", "items": {"type": "object"}, "description": "Approved item_groups[] with preconditions and steps."},
+        },
+        required=("campaign_lease", "item_groups"),
+    ),
+)
+
+TOOL_SPECS: tuple[ToolSpec, ...] = tuple(sorted(_RAW_SPECS, key=lambda spec: spec.name))
+TOOLS_BY_NAME: dict[str, ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
+MCP_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
+    spec.name
+    for spec in TOOL_SPECS
+    if spec.phase0_readonly or spec.name in ("campaign.execute_approved", "execute_approved_campaign")
+)
+
+
+def _canonicalize_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in sorted(schema.keys()):
+        if key == "additionalProperties":
+            continue
+        val = schema[key]
+        if key == "type" and isinstance(val, str):
+            out["type"] = _TYPE_UPPER_MAP.get(val.lower(), val.upper())
+        elif key == "properties" and isinstance(val, dict):
+            out["properties"] = {
+                pk: _canonicalize_schema_for_gemini(val[pk]) for pk in sorted(val.keys())
+            }
+        elif key == "items" and isinstance(val, dict):
+            out["items"] = _canonicalize_schema_for_gemini(val)
+        else:
+            out[key] = copy.deepcopy(val)
+    return out
+
+
+def _openai_safe_name(canonical: str) -> str:
+    return canonical.replace(".", "_")
+
+
+def export_gemini_declarations() -> list[dict[str, Any]]:
+    """Return deterministic Gemini `functionDeclarations` list from `TOOL_SPECS`."""
+    return [
+        {
+            "name": spec.name,
+            "description": spec.description,
+            "parameters": _canonicalize_schema_for_gemini(spec.parameters),
+        }
+        for spec in TOOL_SPECS
+    ]
+
+
+def export_mcp_tools(*, include_unleased_mutations: bool = False) -> list[dict[str, Any]]:
+    """
+    Return deterministic MCP tool definitions.
+    By default exposes ONLY Phase 0 read-only tools (incl. `device.capabilities`, `device.guide`,
+    `campaign.plan_dry_run`, `investigate_readonly`) plus signed campaign execution tools.
+    """
+    selected = TOOL_SPECS if include_unleased_mutations else tuple(
+        spec for spec in TOOL_SPECS if spec.name in MCP_SAFE_TOOL_NAMES
+    )
+    return [
+        {
+            "name": spec.name,
+            "description": spec.description,
+            "inputSchema": copy.deepcopy(spec.parameters),
+            "annotations": {
+                "readOnlyHint": spec.phase0_readonly,
+                "idempotentHint": spec.idempotent_default,
+                "destructiveHint": spec.risk_tier in ("high", "critical"),
+            },
+            "x-chaos": {
+                "slot": spec.slot,
+                "phase0_readonly": spec.phase0_readonly,
+                "mutating": spec.mutating,
+                "risk_tier": spec.risk_tier,
+                "timeout_ms": spec.timeout_ms,
+                "queue_limit_ms": spec.queue_limit_ms,
+                "coord_spaces": list(spec.coord_spaces),
+            },
+        }
+        for spec in selected
+    ]
+
+
+def export_openai_tools() -> list[dict[str, Any]]:
+    """Return deterministic OpenAI Chat/Responses tool declarations with collision-checked names."""
+    seen: dict[str, str] = {}
+    out: list[dict[str, Any]] = []
+    for spec in TOOL_SPECS:
+        safe = _openai_safe_name(spec.name)
+        if not _OPENAI_NAME_RE.fullmatch(safe):
+            raise ValueError(f"OpenAI tool name invalid for {spec.name!r}: {safe!r}")
+        if safe in seen:
+            raise ValueError(f"OpenAI tool name collision between {seen[safe]!r} and {spec.name!r}")
+        seen[safe] = spec.name
+        out.append({
+            "type": "function",
+            "function": {
+                "name": safe,
+                "description": f"[{spec.name}] {spec.description}" if safe != spec.name else spec.description,
+                "parameters": copy.deepcopy(spec.parameters),
+                "strict": False,
+            },
+        })
+    return out
+
+
+def export_openapi_31() -> dict[str, Any]:
+    """Return deterministic OpenAPI 3.1.0 specification covering all canonical tools."""
+    paths: dict[str, Any] = {}
+    for spec in TOOL_SPECS:
+        route = f"/tools/{spec.name}"
+        paths[route] = {
+            "post": {
+                "operationId": _openai_safe_name(spec.name),
+                "summary": spec.description,
+                "x-chaos-slot": spec.slot,
+                "x-chaos-phase0-readonly": spec.phase0_readonly,
+                "x-chaos-mutating": spec.mutating,
+                "x-chaos-risk-tier": spec.risk_tier,
+                "x-chaos-timeout-ms": spec.timeout_ms,
+                "x-chaos-queue-limit-ms": spec.queue_limit_ms,
+                "x-chaos-coord-spaces": list(spec.coord_spaces),
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/json": {
+                            "schema": copy.deepcopy(spec.parameters),
+                        },
+                    },
+                },
+                "responses": {
+                    "200": {"description": "Tool result envelope."},
+                    "403": {"description": "Denied by Phase 0 / UNLEASED_MUTATION_FORBIDDEN policy."},
+                },
+            },
+        }
+    return {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "ChaosControl Unified Tool Gateway",
+            "version": APP_VERSION,
+        },
+        "paths": paths,
+        "components": {
+            "schemas": {
+                "CoordSpace": {
+                    "type": "string",
+                    "enum": list(COORD_SPACES),
+                },
+            },
+        },
+    }
+
+
+def verify_registry_parity() -> list[str]:
+    """Verify 1:1 parity between `TOOL_SPECS` and `security/chaos_crypto.py` allowlists."""
+    from security import chaos_crypto as cc
+
+    errors: list[str] = []
+    if len(TOOL_SPECS) != len(TOOLS_BY_NAME):
+        errors.append("Duplicate tool names detected in TOOL_SPECS")
+
+    v3_specs = {name: spec for name, spec in TOOLS_BY_NAME.items() if spec.slot in ("shared", "desktop")}
+    shared_names = {name for name, spec in v3_specs.items() if spec.slot == "shared"}
+    desktop_only_names = {name for name, spec in v3_specs.items() if spec.slot == "desktop"}
+    mobile_ro = {name for name, spec in v3_specs.items() if spec.slot == "shared" and spec.phase0_readonly}
+    all_ro = {name for name, spec in v3_specs.items() if spec.phase0_readonly}
+    mut_names = {name for name, spec in v3_specs.items() if spec.mutating}
+
+    expected_mobile_ro = set(cc.MOBILE_PHASE0_READONLY_OPS)
+    expected_all_ro = set(cc.PHASE0_READONLY_OPS)
+    expected_shared = set(cc.SHARED_V3_COMMANDS)
+    expected_desktop_only = set(cc.DESKTOP_ONLY_V3_COMMANDS)
+    expected_v3_mut = set(cc.MUTATING_OPS) & (expected_shared | expected_desktop_only)
+
+    if shared_names != expected_shared:
+        errors.append(
+            f"shared v3 mismatch: reg_only={sorted(shared_names - expected_shared)}, "
+            f"crypto_only={sorted(expected_shared - shared_names)}"
+        )
+    if desktop_only_names != expected_desktop_only:
+        errors.append(
+            f"desktop-only v3 mismatch: reg_only={sorted(desktop_only_names - expected_desktop_only)}, "
+            f"crypto_only={sorted(expected_desktop_only - desktop_only_names)}"
+        )
+    if mobile_ro != expected_mobile_ro:
+        errors.append(
+            f"MOBILE_PHASE0_READONLY_OPS mismatch: reg_only={sorted(mobile_ro - expected_mobile_ro)}, "
+            f"crypto_only={sorted(expected_mobile_ro - mobile_ro)}"
+        )
+    if all_ro != expected_all_ro:
+        errors.append(
+            f"PHASE0_READONLY_OPS mismatch: reg_only={sorted(all_ro - expected_all_ro)}, "
+            f"crypto_only={sorted(expected_all_ro - all_ro)}"
+        )
+    if mut_names != expected_v3_mut:
+        errors.append(
+            f"MUTATING_OPS v3 mismatch: reg_only={sorted(mut_names - expected_v3_mut)}, "
+            f"crypto_only={sorted(expected_v3_mut - mut_names)}"
+        )
+    if all_ro & mut_names:
+        errors.append(f"Registry readonly/mutating overlap: {sorted(all_ro & mut_names)}")
+    return errors

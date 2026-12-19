@@ -1371,6 +1371,13 @@ def _require_e2ee_v2_enabled() -> bool:
     return os.environ.get("CHAOS_REQUIRE_E2EE_V2", "").strip().lower() in ("1", "true", "yes")
 
 
+def _legacy_goal_enabled() -> bool:
+    return (
+        os.environ.get("CHAOS_ALLOW_LEGACY_GOAL", "").strip() == "1"
+        and not _require_e2ee_v2_enabled()
+    )
+
+
 def _strict_ws_reconnect_enabled() -> bool:
     return os.environ.get("CHAOS_STRICT_WS_RECONNECT", "1").strip().lower() not in ("0", "false", "no", "off")
 
@@ -1807,6 +1814,7 @@ _FALLBACK_READONLY_OPS: frozenset[str] = frozenset({
     "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree", "swipe", "ui.swipe", "screenshot", "ui.screenshot",
     "stop_bg", "session.close",
     "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state",
+    "device.capabilities", "device.guide",
 })
 
 _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
@@ -1826,7 +1834,8 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "type", "ui.type", "ui.replace_text", "ui.paste_text",
     "deeplink", "app.deeplink", "key", "ui.key", "keyevent", "clipboard.set",
     "shell", "file.write", "browser.act", "browser.navigate",
-    "desktop.focus_window", "cli.exec_scoped",
+    "desktop.focus_window", "desktop.act_background", "desktop.guide_annotate",
+    "ui.if_present_tap", "guide.annotate", "guide.clear", "cli.exec_scoped",
 })
 
 
@@ -4277,6 +4286,14 @@ async def _execute_drive_task_payload(
             "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
             include_output_none=True,
         )
+    raw_goal_early = task_doc.get("goal")
+    if isinstance(raw_goal_early, str) and raw_goal_early.strip() and not _legacy_goal_enabled():
+        return _drive_error_result(
+            task_id,
+            "LEGACY_GOAL_DISABLED: Drive 'goal' execution requires CHAOS_ALLOW_LEGACY_GOAL=1 and CHAOS_REQUIRE_E2EE_V2 unset",
+            error_code="LEGACY_GOAL_DISABLED",
+            include_approvals=True,
+        )
     try:
         top_doc = (
             {k: v for k, v in task_doc.items() if k != "item_groups"}
@@ -5996,7 +6013,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 "phone": state.phone_meta,
                 "devices": state.snapshot_devices(now_ms=now_ms),
                 "drive_worker_configured": _drive_credentials() is not None,
-                "gemini_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+                "legacy_goal_enabled": _legacy_goal_enabled(),
+                "gemini_configured": bool(_legacy_goal_enabled() and os.environ.get("GEMINI_API_KEY", "").strip()),
             })
             return
 
@@ -6646,6 +6664,18 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     403,
                     "Forbidden",
                     {"ok": False, "error": "CHAOS_REQUIRE_E2EE_V2 rejects plaintext /goal requests"},
+                )
+                return
+            if not _legacy_goal_enabled():
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {
+                        "ok": False,
+                        "error_code": "LEGACY_GOAL_DISABLED",
+                        "error": "LEGACY_GOAL_DISABLED: /goal is disabled unless CHAOS_ALLOW_LEGACY_GOAL=1 and CHAOS_REQUIRE_E2EE_V2 is unset",
+                    },
                 )
                 return
             try:

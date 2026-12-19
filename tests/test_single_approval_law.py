@@ -1037,7 +1037,9 @@ public final class SalJavaHarness {{
 
         await self._attach_mock_phone()
         saved_key = relay.os.environ.get("GEMINI_API_KEY")
+        saved_legacy_goal = relay.os.environ.get("CHAOS_ALLOW_LEGACY_GOAL")
         relay.os.environ["GEMINI_API_KEY"] = "test-key"
+        relay.os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
         try:
             gemini_tap = {
                 "candidates": [{
@@ -1071,6 +1073,10 @@ public final class SalJavaHarness {{
                 relay.os.environ.pop("GEMINI_API_KEY", None)
             else:
                 relay.os.environ["GEMINI_API_KEY"] = saved_key
+            if saved_legacy_goal is None:
+                relay.os.environ.pop("CHAOS_ALLOW_LEGACY_GOAL", None)
+            else:
+                relay.os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = saved_legacy_goal
 
     async def test_r2_mixed_container_and_relay_rpc_steps_digest_enforcement(self) -> None:
         await self._attach_mock_phone()
