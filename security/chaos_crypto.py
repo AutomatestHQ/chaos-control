@@ -3439,6 +3439,8 @@ def build_three_layer_observation(
 
     return {
         "schema": "chaos-observation/v3.2",
+        "untrusted_screen_content": True,
+        "content_origin": "device_ui_tree",
         "device_state": dict(device_state or {}),
         "clocks_ms": six_clocks,
         "nodes": scrubbed_nodes,
