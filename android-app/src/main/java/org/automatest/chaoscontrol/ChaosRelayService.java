@@ -8,7 +8,9 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 
 import org.json.JSONArray;
@@ -37,18 +39,11 @@ public final class ChaosRelayService extends Service {
     private static final String CHANNEL_ID = "chaos_control_bridge";
     private static final int NOTIF_ID = 7101;
 
-    private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicBoolean explicitReconnectPending = new AtomicBoolean(false);
-    private final Object reconnectLock = new Object();
-    private long explicitReconnectGen = 0L;
-    private int latestStartId = -1;
+    private final RelayReconnectStateMachine reconnectState = new RelayReconnectStateMachine();
     private final ExecutorService rpcPool = Executors.newFixedThreadPool(2);
     private final ScheduledExecutorService heartbeatExec = Executors.newSingleThreadScheduledExecutor();
     private final ChaosEnvelopeVerifier envelopeVerifier = new ChaosEnvelopeVerifier();
 
-    private volatile Thread netThread;
-    private volatile Rfc6455TlsWebSocket activeSocket;
-    private volatile Rfc6455TlsWebSocket authedSocket;
     private PowerManager.WakeLock wakeLock;
 
     @Override
@@ -80,30 +75,21 @@ public final class ChaosRelayService extends Service {
         }
 
         promoteToForeground("Connecting outbound WSS to Gemini Relay...");
-        if (intent != null && ACTION_START.equals(action)) {
-            synchronized (reconnectLock) {
-                latestStartId = startId;
-                if (activeSocket == null || activeSocket != authedSocket) {
-                    explicitReconnectGen++;
-                    explicitReconnectPending.set(true);
-                }
-            }
-        }
-        if (running.compareAndSet(false, true)) {
+        RelayReconnectStateMachine.StartDecision decision =
+                reconnectState.onActionStart(intent != null && ACTION_START.equals(action), startId);
+        if (decision.shouldStartLoop) {
             acquireWakeLock();
             ShizukuBridgeManager.get(this).ensureBoundAsync();
-            startReconnectLoop();
+            startReconnectLoop(decision.loopGen);
         }
         return START_STICKY;
     }
 
     private boolean isCurrentLoop(Thread self) {
-        synchronized (reconnectLock) {
-            return running.get() && netThread == self;
-        }
+        return reconnectState.isCurrentLoop(self);
     }
 
-    private void startReconnectLoop() {
+    private void startReconnectLoop(long expectedLoopGen) {
         final Thread loopThread = new Thread(() -> {
             final Thread self = Thread.currentThread();
             int attempt = 0;
@@ -116,11 +102,7 @@ public final class ChaosRelayService extends Service {
                 if (url.isEmpty() || secret.length() < 16) {
                     mgr.setRelayState("CONFIG NEEDED");
                     mgr.appendLog("Relay URL or Pairing Secret missing.");
-                    synchronized (reconnectLock) {
-                        if (netThread == self) {
-                            running.set(false);
-                        }
-                    }
+                    reconnectState.onConfigMissing(self);
                     stopSelf();
                     return;
                 }
@@ -133,32 +115,21 @@ public final class ChaosRelayService extends Service {
                     String nick = cfg.deviceNickname();
                     String encNick = URLEncoder.encode(nick, StandardCharsets.UTF_8.name());
                     String sep = url.contains("?") ? "&" : "?";
-                    final long connectReconnectGen;
-                    final boolean sendReconnect;
-                    synchronized (reconnectLock) {
-                        connectReconnectGen = explicitReconnectGen;
-                        sendReconnect = explicitReconnectPending.get();
-                    }
-                    final long authReconnectGen = sendReconnect ? connectReconnectGen : -1L;
+                    RelayReconnectStateMachine.ConnectParams connectParams = reconnectState.beginConnectAttempt();
+                    final long authReconnectGen = connectParams.authReconnectGen;
                     String wsUrl = url + sep + "role=phone&slot=mobile&nickname=" + encNick
-                            + "&platform=android" + (sendReconnect ? "&reconnect=1" : "");
+                            + "&platform=android" + (connectParams.sendReconnect ? "&reconnect=1" : "");
                     URI uri = URI.create(wsUrl);
                     Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
-                    synchronized (reconnectLock) {
-                        if (!running.get() || netThread != self) {
-                            break;
-                        }
-                        createdWs = ws;
-                        activeSocket = ws;
-                        if (authedSocket != null && authedSocket != ws) {
-                            authedSocket = null;
-                        }
+                    if (!reconnectState.onSocketCreated(self, ws)) {
+                        break;
                     }
+                    createdWs = ws;
                     ws.connect(12_000);
                     attempt = 0;
 
                     pinger = heartbeatExec.scheduleAtFixedRate(() -> {
-                        if (isCurrentLoop(self) && activeSocket == ws) {
+                        if (reconnectState.isActiveSocket(self, ws)) {
                             ws.sendPing();
                         }
                     }, 25, 25, TimeUnit.SECONDS);
@@ -183,18 +154,8 @@ public final class ChaosRelayService extends Service {
                     }
                 } finally {
                     if (pinger != null) pinger.cancel(true);
-                    Rfc6455TlsWebSocket toClose = null;
-                    synchronized (reconnectLock) {
-                        if (createdWs != null && activeSocket == createdWs) {
-                            toClose = activeSocket;
-                            activeSocket = null;
-                        } else if (createdWs != null) {
-                            toClose = createdWs;
-                        }
-                        if (createdWs != null && authedSocket == createdWs) {
-                            authedSocket = null;
-                        }
-                    }
+                    Rfc6455TlsWebSocket toClose =
+                            (Rfc6455TlsWebSocket) reconnectState.onLoopIterationExit(createdWs);
                     if (toClose != null) toClose.close();
                 }
 
@@ -208,18 +169,15 @@ public final class ChaosRelayService extends Service {
                     break;
                 }
             }
-            synchronized (reconnectLock) {
-                if (netThread != self) {
-                    return;
-                }
+            if (!reconnectState.onLoopExit(self)) {
+                return;
             }
             mgr.setRelayState("DISCONNECTED");
         }, "chaoscontrol-wss-loop");
         loopThread.setDaemon(true);
-        synchronized (reconnectLock) {
-            netThread = loopThread;
+        if (reconnectState.onLoopThreadCreated(loopThread, expectedLoopGen)) {
+            loopThread.start();
         }
-        loopThread.start();
     }
 
     private void handleIncomingFrame(Rfc6455TlsWebSocket ws, String secret, String rawText, long authReconnectGen) {
@@ -240,31 +198,23 @@ public final class ChaosRelayService extends Service {
                     }
                 } else if ("remote_disconnect".equals(event)) {
                     if ("mobile".equals(slot)) {
-                        final boolean shouldStop;
-                        final long disconnectGen;
-                        final int stopStartId;
-                        synchronized (reconnectLock) {
-                            shouldStop = (activeSocket == ws);
-                            if (shouldStop) {
-                                running.set(false);
-                                explicitReconnectGen++;
-                                explicitReconnectPending.set(false);
-                                authedSocket = null;
-                                disconnectGen = explicitReconnectGen;
-                                stopStartId = latestStartId;
-                            } else {
-                                disconnectGen = -1L;
-                                stopStartId = -1;
-                            }
-                        }
-                        if (shouldStop) {
+                        RelayReconnectStateMachine.DisconnectPlan plan = reconnectState.onRemoteDisconnect(ws);
+                        if (plan.shouldStop) {
                             mgr.appendLog("Disconnected from mobile device manager.");
-                            stopEverythingForSocket(ws, disconnectGen);
-                            if (stopStartId >= 0) {
-                                stopSelf(stopStartId);
-                            } else {
-                                stopSelf();
-                            }
+                            closeAndInterrupt(plan.socketToClose, plan.threadToInterrupt);
+                            new Handler(Looper.getMainLooper()).post(() -> {
+                                if (!reconnectState.isCurrentGeneration(plan.disconnectGen)) {
+                                    return;
+                                }
+                                ShizukuBridgeManager.get(ChaosRelayService.this).releaseBackgroundScreensNow();
+                                ShizukuBridgeManager.get(ChaosRelayService.this).setRelayState("DISCONNECTED");
+                                releaseWakeLock();
+                                if (plan.stopStartId >= 0) {
+                                    stopSelf(plan.stopStartId);
+                                } else {
+                                    stopSelf();
+                                }
+                            });
                         }
                     }
                 }
@@ -287,14 +237,7 @@ public final class ChaosRelayService extends Service {
                         .put("sealed", SealedConfig.SEALED_MODE);
                 ws.sendText(auth.toString());
             } else if ("authed".equals(type)) {
-                synchronized (reconnectLock) {
-                    if (activeSocket == ws) {
-                        authedSocket = ws;
-                    }
-                    if (authReconnectGen >= 0L && explicitReconnectGen == authReconnectGen) {
-                        explicitReconnectPending.set(false);
-                    }
-                }
+                reconnectState.onAuthed(ws, authReconnectGen);
                 String serverNick = msg.optString("nickname", "").trim();
                 if (!serverNick.isEmpty() && !serverNick.equals(cfg.deviceNickname())) {
                     cfg.setDeviceNickname(serverNick);
@@ -755,41 +698,25 @@ public final class ChaosRelayService extends Service {
     }
 
     private void stopEverything() {
-        final long gen;
-        synchronized (reconnectLock) {
-            running.set(false);
-            explicitReconnectGen++;
-            explicitReconnectPending.set(false);
-            gen = explicitReconnectGen;
-        }
-        stopEverythingForSocket(null, gen);
+        applyStopPlan(reconnectState.onStopEverything());
     }
 
-    private void stopEverythingForSocket(Rfc6455TlsWebSocket expectedSocket, long expectedGen) {
-        final Rfc6455TlsWebSocket s;
-        final Thread t;
-        synchronized (reconnectLock) {
-            if (expectedSocket != null && activeSocket != null && activeSocket != expectedSocket) {
-                return;
-            }
-            if (explicitReconnectGen != expectedGen) {
-                return;
-            }
-            s = activeSocket;
-            activeSocket = null;
-            if (authedSocket == s || expectedSocket == null) {
-                authedSocket = null;
-            }
-            t = netThread;
-        }
+    private void closeAndInterrupt(Object socketObj, Object threadObj) {
+        Rfc6455TlsWebSocket s = (Rfc6455TlsWebSocket) socketObj;
+        Thread t = (Thread) threadObj;
         if (s != null) {
             new Thread(s::close, "chaoscontrol-ws-close").start();
         }
         if (t != null) t.interrupt();
-        synchronized (reconnectLock) {
-            if (explicitReconnectGen != expectedGen) {
-                return;
-            }
+    }
+
+    private void applyStopPlan(RelayReconnectStateMachine.StopPlan plan) {
+        if (!plan.shouldProceed) {
+            return;
+        }
+        closeAndInterrupt(plan.socketToClose, plan.threadToInterrupt);
+        if (!reconnectState.isCurrentGeneration(plan.expectedGen)) {
+            return;
         }
         ShizukuBridgeManager.get(this).releaseBackgroundScreensNow();
         ShizukuBridgeManager.get(this).setRelayState("DISCONNECTED");

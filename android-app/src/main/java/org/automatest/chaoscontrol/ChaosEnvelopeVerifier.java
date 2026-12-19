@@ -6,7 +6,6 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
-import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -32,7 +31,6 @@ import java.util.Map;
 import java.util.ArrayList;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.regex.Pattern;
 
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -71,10 +69,8 @@ public final class ChaosEnvelopeVerifier {
             new HashSet<>(Arrays.asList("background", "foreground", "guide"))
     );
     public static final String CAMPAIGN_SCHEMA_VERSION = "3.2";
-    public static final double MIN_SCROLL_SWIPE_DIST_PX = 120.0;
-    public static final long MIN_SCROLL_SWIPE_DURATION_MS = 180L;
-    private static final Pattern STRICT_DECIMAL_DOUBLE_RE =
-            Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+    public static final double MIN_SCROLL_SWIPE_DIST_PX = SwipeValidator.MIN_SCROLL_SWIPE_DIST_PX;
+    public static final long MIN_SCROLL_SWIPE_DURATION_MS = SwipeValidator.MIN_SCROLL_SWIPE_DURATION_MS;
     public static final String KEYSTORE_ALIAS_DEVICE_EC = "chaos_control_device_p256_v2";
 
     private static final byte[] SIG_DOMAIN_PREFIX =
@@ -706,7 +702,7 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("TARGET_DEVICE_MISMATCH: target_device_spki_sha256 mismatch");
         }
 
-        long ttlBound = (cleanPhase != null || campaignLeaseMap != null) ? MAX_CAMPAIGN_TTL_MS : MAX_TTL_MS;
+        long ttlBound = (campaignLeaseMap != null) ? MAX_CAMPAIGN_TTL_MS : MAX_TTL_MS;
         long ttl = expiresAtMs - issuedAtMs;
         if (ttl <= 0L || ttl > ttlBound) {
             throw new SecurityException("TTL_WINDOW_INVALID: envelope TTL out of range");
@@ -1022,124 +1018,18 @@ public final class ChaosEnvelopeVerifier {
     }
 
     static String validateReadOnlySwipe(Map<String, Object> step) {
-        final double dx;
-        final double dy;
-        if (step.containsKey("x1") && step.containsKey("y1") && step.containsKey("x2") && step.containsKey("y2")) {
-            Double x1 = parseFiniteDoubleOrNull(step.get("x1"));
-            Double y1 = parseFiniteDoubleOrNull(step.get("y1"));
-            Double x2 = parseFiniteDoubleOrNull(step.get("x2"));
-            Double y2 = parseFiniteDoubleOrNull(step.get("y2"));
-            if (x1 == null || y1 == null || x2 == null || y2 == null) {
-                return "invalid swipe coordinates in INVESTIGATE";
-            }
-            dx = x2 - x1;
-            dy = y2 - y1;
-        } else if (step.containsKey("dx") || step.containsKey("dy")) {
-            Double dxObj = step.containsKey("dx") ? parseFiniteDoubleOrNull(step.get("dx")) : Double.valueOf(0.0);
-            Double dyObj = step.containsKey("dy") ? parseFiniteDoubleOrNull(step.get("dy")) : Double.valueOf(0.0);
-            if (dxObj == null || dyObj == null) {
-                return "invalid swipe coordinates in INVESTIGATE";
-            }
-            dx = dxObj;
-            dy = dyObj;
-        } else {
-            dx = 0.0;
-            dy = 0.0;
-        }
-        if (!Double.isFinite(dx) || !Double.isFinite(dy)) {
-            return "non-finite swipe delta in INVESTIGATE";
-        }
-        Long durMs = step.containsKey("duration_ms")
-                ? parseStrictIntegralLongOrNull(step.get("duration_ms"))
-                : Long.valueOf(0L);
-        if (durMs == null) {
-            return "invalid swipe duration_ms in INVESTIGATE";
-        }
-        double dist = Math.hypot(dx, dy);
-        if (!Double.isFinite(dist) || dist < MIN_SCROLL_SWIPE_DIST_PX || durMs < MIN_SCROLL_SWIPE_DURATION_MS) {
-            return "short/zero-delta swipe rejected in INVESTIGATE";
-        }
-        return null;
+        return SwipeValidator.validateReadOnlySwipe(step, "INVESTIGATE");
     }
 
     private static long strictLeaseLong(Map<String, Object> leaseMap, String field, long defaultValue) {
         if (!leaseMap.containsKey(field)) {
             return defaultValue;
         }
-        Long parsed = parseStrictIntegralLongOrNull(leaseMap.get(field), true);
+        Long parsed = SwipeValidator.parseStrictIntegralLongOrNull(leaseMap.get(field), true);
         if (parsed == null) {
             throw new SecurityException("CAMPAIGN_LEASE_INVALID: " + field + " must be a finite integer");
         }
         return parsed;
-    }
-
-    private static Double parseFiniteDoubleOrNull(Object val) {
-        if (val == null || val instanceof Boolean) {
-            return null;
-        }
-        final double d;
-        if (val instanceof Number) {
-            d = ((Number) val).doubleValue();
-        } else if (val instanceof String) {
-            String s = (String) val;
-            if (!STRICT_DECIMAL_DOUBLE_RE.matcher(s).matches()) {
-                return null;
-            }
-            try {
-                d = Double.parseDouble(s);
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        } else {
-            return null;
-        }
-        return Double.isFinite(d) ? d : null;
-    }
-
-    private static Long parseStrictIntegralLongOrNull(Object val) {
-        return parseStrictIntegralLongOrNull(val, false);
-    }
-
-    private static Long parseStrictIntegralLongOrNull(Object val, boolean allowString) {
-        if (val == null || val instanceof Boolean) {
-            return null;
-        }
-        if (val instanceof Byte || val instanceof Short || val instanceof Integer || val instanceof Long) {
-            return ((Number) val).longValue();
-        }
-        if (val instanceof BigInteger) {
-            try {
-                return ((BigInteger) val).longValueExact();
-            } catch (ArithmeticException ignored) {
-                return null;
-            }
-        }
-        if (val instanceof BigDecimal) {
-            try {
-                return ((BigDecimal) val).longValueExact();
-            } catch (ArithmeticException ignored) {
-                return null;
-            }
-        }
-        if (val instanceof Float || val instanceof Double) {
-            double d = ((Number) val).doubleValue();
-            if (!Double.isFinite(d) || Math.rint(d) != d || d < Long.MIN_VALUE || d >= 0x1.0p63) {
-                return null;
-            }
-            return (long) d;
-        }
-        if (allowString && val instanceof String) {
-            String s = ((String) val).trim();
-            if (s.isEmpty() || s.charAt(0) == '+') {
-                return null;
-            }
-            try {
-                return Long.parseLong(s);
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        }
-        return null;
     }
 
     private static byte[] buildCanonicalAadV3Extended(
