@@ -30,6 +30,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from typing import Any, Callable
 
 from core.device_registry import build_device_capabilities, build_device_guide
@@ -43,7 +44,7 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_MESSAGE_BYTES = 1024 * 1024
 MIN_BEARER_TOKEN_LEN = 16
 BEARER_ENV_VAR = "CHAOS_MCP_BEARER_TOKEN"
-MAX_LEASE_FUTURE_SKEW_MS = 300_000
+MAX_LEASE_FUTURE_SKEW_MS = cc.MAX_FUTURE_SKEW_MS
 MAX_HTTP_CONCURRENCY = 16
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _ALLOWED_EXECUTE_ARGS = frozenset({"campaign_lease", "envelope_v3", "steps", "item_groups", "waves"})
@@ -156,6 +157,9 @@ class ChaosMcpDispatcher:
         owner_spki_der: bytes | None = None,
         owner_pub_spki_b64: str | None = None,
         expected_owner_hash: str = "",
+        expected_target_nickname: str = "",
+        expected_device_spki_sha256: str = "",
+        revoked_spkis: Iterable[str] = (),
         envelope_verifier_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
         replay_cache: cc.BoundedReplayCache | None = None,
         now_ms_fn: Callable[[], int] | None = None,
@@ -175,6 +179,13 @@ class ChaosMcpDispatcher:
         else:
             self._owner_pub_spki_b64 = ""
         self._expected_owner_hash = (expected_owner_hash or "").strip().lower()
+        self._expected_target_nickname = (expected_target_nickname or "").strip().lower()
+        self._expected_device_spki_sha256 = (expected_device_spki_sha256 or "").strip().lower()
+        if isinstance(revoked_spkis, (str, bytes)):
+            raise ValueError("revoked_spkis must be an iterable of SPKI SHA-256 hex strings")
+        self._revoked_spkis: frozenset[str] = frozenset(
+            str(s).strip().lower() for s in (revoked_spkis or ()) if str(s).strip()
+        )
         self._envelope_verifier_fn = envelope_verifier_fn
         self._replay_cache = replay_cache if replay_cache is not None else cc.BoundedReplayCache()
         self._now_ms_fn = now_ms_fn if now_ms_fn is not None else (lambda: int(round(time.time() * 1000)))
@@ -390,33 +401,121 @@ class ChaosMcpDispatcher:
                     if not isinstance(env_v3, dict):
                         raise cc.ChaosSecurityError("ENVELOPE_MISSING", "Signed envelope_v3 object is required")
                     ver = self._envelope_verifier_fn(copy.deepcopy(env_v3), copy.deepcopy(args))
-                    if not isinstance(ver, dict) or not ver.get("verified"):
+                    if not isinstance(ver, dict) or ver.get("verified") is not True:
                         raise cc.ChaosSecurityError("SIGNATURE_INVALID", "envelope_v3 verification failed")
-                    if "steps_sha256" in ver and not cc._safe_digest_eq(expected_digest, str(ver["steps_sha256"]).lower()):
+                    raw_slot = ver.get("target_slot")
+                    ver_slot = raw_slot.strip().lower() if isinstance(raw_slot, str) else ""
+                    if not ver_slot or not cc._safe_digest_eq(ver_slot, self.slot):
+                        raise cc.ChaosSecurityError(
+                            "TARGET_DEVICE_MISMATCH",
+                            f"Verified envelope target_slot '{ver_slot}' != '{self.slot}'",
+                        )
+                    raw_steps_sha = ver.get("steps_sha256")
+                    ver_steps_sha = raw_steps_sha.strip().lower() if isinstance(raw_steps_sha, str) else ""
+                    if not cc._is_hex64(ver_steps_sha) or not cc._safe_digest_eq(expected_digest, ver_steps_sha):
                         raise cc.ChaosSecurityError(
                             "STEPS_DIGEST_MISMATCH",
                             "Verified envelope steps_sha256 does not match payload",
                         )
-                    if isinstance(ver.get("campaign_lease"), dict) and (
-                        _canonical_json(ver["campaign_lease"]) != _canonical_json(lease_raw)
-                    ):
+                    ver_lease = ver.get("campaign_lease")
+                    if not isinstance(ver_lease, dict) or _canonical_json(ver_lease) != _canonical_json(lease_raw):
                         raise cc.ChaosSecurityError(
                             "CAMPAIGN_LEASE_INVALID",
                             "campaign_lease does not match verified envelope_v3",
                         )
+                    raw_nick = ver.get("target_nickname")
+                    ver_nick = raw_nick.strip().lower() if isinstance(raw_nick, str) else ""
+                    if self._expected_target_nickname and (
+                        not ver_nick or not cc._safe_digest_eq(ver_nick, self._expected_target_nickname)
+                    ):
+                        raise cc.ChaosSecurityError(
+                            "TARGET_DEVICE_MISMATCH",
+                            f"Verified envelope target_nickname '{ver_nick}' != '{self._expected_target_nickname}'",
+                        )
+                    raw_dev_spki = ver.get("target_device_spki_sha256")
+                    ver_dev_spki = raw_dev_spki.strip().lower() if isinstance(raw_dev_spki, str) else ""
+                    if self._expected_device_spki_sha256 and (
+                        not cc._is_hex64(ver_dev_spki)
+                        or not cc._safe_digest_eq(ver_dev_spki, self._expected_device_spki_sha256)
+                    ):
+                        raise cc.ChaosSecurityError(
+                            "TARGET_DEVICE_MISMATCH",
+                            "Verified envelope target_device_spki_sha256 does not match configured device",
+                        )
+                    if self._revoked_spkis and not cc._is_hex64(ver_dev_spki):
+                        raise cc.ChaosSecurityError(
+                            "DEVICE_BINDING_MISSING",
+                            "Verified envelope target_device_spki_sha256 required for revocation check",
+                        )
+                    if ver_dev_spki and ver_dev_spki in self._revoked_spkis:
+                        raise cc.ChaosSecurityError(
+                            "DEVICE_SPKI_REVOKED",
+                            "Target device SPKI has been revoked",
+                        )
+                    raw_sid = ver.get("session_id")
+                    raw_seq = ver.get("seq")
+                    raw_nonce = env_v3.get("nonce_b64")
+                    if (
+                        not ver_nick
+                        or not isinstance(raw_sid, str)
+                        or isinstance(raw_seq, bool)
+                        or not isinstance(raw_seq, int)
+                        or raw_seq < 0
+                        or not isinstance(raw_nonce, str)
+                        or not raw_nonce
+                    ):
+                        raise cc.ChaosSecurityError(
+                            "ENVELOPE_MALFORMED",
+                            "Verified envelope callback must return target_nickname, session_id, and seq (with nonce_b64 in envelope_v3)",
+                        )
+                    env_replay_tuple = (
+                        raw_nonce,
+                        f"{ver_nick}:{raw_sid.strip()}",
+                        raw_seq,
+                    )
                 elif self._owner_pub_spki_b64:
+                    if (
+                        not cc._is_hex64(self._expected_owner_hash)
+                        or not self._expected_target_nickname
+                        or not cc._is_hex64(self._expected_device_spki_sha256)
+                    ):
+                        raise cc.ChaosSecurityError(
+                            "DEVICE_BINDING_MISSING",
+                            "expected_owner_hash (64-hex), expected_target_nickname, and expected_device_spki_sha256 (64-hex) are required",
+                        )
                     if not isinstance(env_v3, dict):
                         raise cc.ChaosSecurityError("ENVELOPE_MISSING", "Signed envelope_v3 object is required")
                     ver = cc.verify_envelope_v3_signature_only(
                         env_v3,
                         self._owner_pub_spki_b64,
                         expected_owner_hash=self._expected_owner_hash,
+                        revoked_spkis=self._revoked_spkis,
                         now_ms=now_ms,
                     )
-                    if ver.get("target_slot") != self.slot:
+                    ver_slot = str(ver.get("target_slot") or "").strip().lower()
+                    ver_nick = str(ver.get("target_nickname") or "").strip().lower()
+                    ver_dev_spki = str(ver.get("target_device_spki_sha256") or "").strip().lower()
+                    if not cc._safe_digest_eq(ver_slot, self.slot):
                         raise cc.ChaosSecurityError(
                             "TARGET_DEVICE_MISMATCH",
-                            f"Envelope target_slot '{ver.get('target_slot')}' != '{self.slot}'",
+                            f"Envelope target_slot '{ver_slot}' != '{self.slot}'",
+                        )
+                    if not ver_nick or not cc._safe_digest_eq(ver_nick, self._expected_target_nickname):
+                        raise cc.ChaosSecurityError(
+                            "TARGET_DEVICE_MISMATCH",
+                            f"Envelope target_nickname '{ver_nick}' != '{self._expected_target_nickname}'",
+                        )
+                    if not cc._is_hex64(ver_dev_spki) or not cc._safe_digest_eq(
+                        ver_dev_spki, self._expected_device_spki_sha256
+                    ):
+                        raise cc.ChaosSecurityError(
+                            "TARGET_DEVICE_MISMATCH",
+                            "Envelope target_device_spki_sha256 does not match configured device",
+                        )
+                    if ver_dev_spki in self._revoked_spkis:
+                        raise cc.ChaosSecurityError(
+                            "DEVICE_SPKI_REVOKED",
+                            "Target device SPKI has been revoked",
                         )
                     env_lease = ver.get("campaign_lease")
                     if not isinstance(env_lease, dict):
@@ -429,15 +528,30 @@ class ChaosMcpDispatcher:
                             "CAMPAIGN_LEASE_INVALID",
                             "campaign_lease does not match signed envelope_v3",
                         )
-                    if not cc._safe_digest_eq(expected_digest, str(ver.get("steps_sha256") or "").lower()):
+                    if not cc._safe_digest_eq(expected_digest, str(ver.get("steps_sha256") or "").strip().lower()):
                         raise cc.ChaosSecurityError(
                             "STEPS_DIGEST_MISMATCH",
                             "Signed envelope_v3 steps_sha256 does not match payload",
                         )
+                    raw_sid = ver["session_id"] if "session_id" in ver else env_v3.get("session_id", "default")
+                    raw_nonce = env_v3.get("nonce_b64")
+                    raw_seq = ver.get("seq")
+                    if (
+                        not isinstance(raw_sid, str)
+                        or not isinstance(raw_nonce, str)
+                        or not raw_nonce
+                        or isinstance(raw_seq, bool)
+                        or not isinstance(raw_seq, int)
+                        or raw_seq < 0
+                    ):
+                        raise cc.ChaosSecurityError(
+                            "ENVELOPE_MALFORMED",
+                            "Envelope replay metadata (nonce_b64, session_id, seq) invalid",
+                        )
                     env_replay_tuple = (
-                        str(env_v3["nonce_b64"]),
-                        f"{ver['target_nickname']}:{str(env_v3.get('session_id', 'default')).strip()}",
-                        int(ver["seq"]),
+                        raw_nonce,
+                        f"{ver_nick}:{raw_sid.strip()}",
+                        raw_seq,
                     )
                 else:
                     raise cc.ChaosSecurityError(

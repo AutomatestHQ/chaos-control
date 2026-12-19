@@ -2736,44 +2736,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     }
 
     static int resolveCoordPx(Object rawVal, String coordSpace, int dim, int dpi, String fieldName) {
-        if (rawVal == null || rawVal instanceof Boolean || !(rawVal instanceof Number)) {
-            throw new IllegalArgumentException(fieldName + " must be a finite non-boolean number");
-        }
-        double val = ((Number) rawVal).doubleValue();
-        if (!Double.isFinite(val)) {
-            throw new IllegalArgumentException(fieldName + " must be a finite number");
-        }
-        String cs = AndroidTreeCompact.normalizeCoordSpace(coordSpace);
-        if ("px".equals(cs)) {
-            long px = Math.round(val);
-            if (px < Integer.MIN_VALUE || px > Integer.MAX_VALUE) {
-                throw new IllegalArgumentException(fieldName + " out of int range");
-            }
-            return (int) px;
-        }
-        if ("dp".equals(cs)) {
-            double scale = (dpi > 0 ? dpi : 160) / 160.0;
-            long px = Math.round(val * scale);
-            if (px < Integer.MIN_VALUE || px > Integer.MAX_VALUE) {
-                throw new IllegalArgumentException(fieldName + " out of int range");
-            }
-            return (int) px;
-        }
-        if (dim <= 0) {
-            throw new IllegalArgumentException("Display dimension must be positive for norm1000");
-        }
-        if (val < 0.0 || val > 1000.0) {
-            throw new IllegalArgumentException(fieldName + " out of norm1000 range [0, 1000]");
-        }
-        long px = Math.round((val / 1000.0) * dim);
-        int maxIdx = dim - 1;
-        if (px < 0L) {
-            return 0;
-        }
-        if (px > maxIdx) {
-            return maxIdx;
-        }
-        return (int) px;
+        return AndroidTreeCompact.resolveCoordPx(rawVal, coordSpace, dim, dpi, fieldName);
     }
 
     private static int[] queryDisplayMetrics(int displayId) {

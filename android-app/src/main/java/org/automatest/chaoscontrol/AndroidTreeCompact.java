@@ -462,6 +462,56 @@ final class AndroidTreeCompact {
         return new int[]{b[0], b[1]};
     }
 
+    static int resolveCoordPx(Object rawVal, String coordSpace, boolean isX, int widthPx, int heightPx, int densityDpi) {
+        return resolveCoordPx(rawVal, coordSpace, isX ? widthPx : heightPx, densityDpi, isX ? "x" : "y");
+    }
+
+    static int resolveCoordPx(Object rawVal, String coordSpace, int dim, int dpi, String fieldName) {
+        if (rawVal == null || rawVal instanceof Boolean || !(rawVal instanceof Number)) {
+            throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " must be a finite non-boolean number");
+        }
+        double val = ((Number) rawVal).doubleValue();
+        if (!Double.isFinite(val)) {
+            throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " must be a finite number");
+        }
+        String cs;
+        try {
+            cs = normalizeCoordSpace(coordSpace);
+        } catch (IllegalArgumentException iae) {
+            throw new IllegalArgumentException("INVALID_COORD_SPACE: " + iae.getMessage(), iae);
+        }
+        if ("px".equals(cs)) {
+            long px = Math.round(val);
+            if (px < Integer.MIN_VALUE || px > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int range");
+            }
+            return (int) px;
+        }
+        if ("dp".equals(cs)) {
+            double scale = (dpi > 0 ? dpi : 160) / 160.0;
+            long px = Math.round(val * scale);
+            if (px < Integer.MIN_VALUE || px > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int range");
+            }
+            return (int) px;
+        }
+        if (dim <= 0) {
+            throw new IllegalArgumentException("COORD_INVALID: Display dimension must be positive for norm1000");
+        }
+        if (val < 0.0 || val > 1000.0) {
+            throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of norm1000 range [0, 1000]");
+        }
+        long px = Math.round((val / 1000.0) * dim);
+        int maxIdx = dim - 1;
+        if (px < 0L) {
+            return 0;
+        }
+        if (px > maxIdx) {
+            return maxIdx;
+        }
+        return (int) px;
+    }
+
     private static int clampNorm1000(long v) {
         if (v < 0L) return 0;
         if (v > 1000L) return 1000;

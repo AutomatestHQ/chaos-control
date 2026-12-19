@@ -194,25 +194,6 @@ def _run_ci_gate(repo_root: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _find_android_api36_tools() -> tuple[Path, Path, Path, Path]:
-    sdk_candidates = [
-        os.environ.get("ANDROID_SDK_ROOT", ""),
-        os.environ.get("ANDROID_HOME", ""),
-        "/tmp/android-sdk",
-        "/usr/local/lib/android/sdk",
-    ]
-    for raw in sdk_candidates:
-        if not raw:
-            continue
-        sdk = Path(raw)
-        bt = sdk / "build-tools" / "36.0.0"
-        plat = sdk / "platforms" / "android-36" / "android.jar"
-        shizuku = Path(os.environ.get("SHIZUKU_LIBS_DIR", "/tmp/shizuku-libs"))
-        if bt.is_dir() and plat.is_file() and shizuku.is_dir():
-            return bt, plat, shizuku, sdk
-    raise FileNotFoundError("Android API 36 SDK build-tools/36.0.0, platforms/android-36, or SHIZUKU_LIBS_DIR not found")
-
-
 class _RedirectMockProvider:
     def __init__(self, target_url: str, status: int = 302) -> None:
         self.target_url = target_url
@@ -530,6 +511,9 @@ class Round4McpServerTests(unittest.TestCase):
         item_groups: list[dict[str, Any]],
         *,
         slot: str = "desktop",
+        target_nickname: str = "desk",
+        target_device_spki_sha256: str = "a" * 64,
+        session_id: str = "default",
         campaign_id: str = "mcp-camp-1",
         now_ms: int | None = None,
         ttl_ms: int = 120_000,
@@ -548,19 +532,20 @@ class Round4McpServerTests(unittest.TestCase):
             steps_sha256=steps_sha,
             issued_at_ms=eff_now,
             expires_at_ms=eff_now + ttl_ms,
-            target_nickname="desk",
+            target_nickname=target_nickname,
             target_slot=slot,
-            target_device_spki_sha256="a" * 64,
+            target_device_spki_sha256=target_device_spki_sha256,
             wave_index=wave_index,
             max_waves=max_waves,
         )
         env = cc.seal_task_envelope_v3(
             task_payload,
             self.vault,
-            target_nickname="desk",
+            target_nickname=target_nickname,
             target_slot=slot,
-            target_device_spki_sha256="a" * 64,
+            target_device_spki_sha256=target_device_spki_sha256,
             batch_preauthorized=True,
+            session_id=session_id,
             seq=seq,
             ttl_ms=ttl_ms,
             now_ms=eff_now,
@@ -575,6 +560,8 @@ class Round4McpServerTests(unittest.TestCase):
             slot="desktop",
             owner_spki_der=self.owner_spki_der,
             expected_owner_hash=self.vault["owner_hash"],
+            expected_target_nickname="desk",
+            expected_device_spki_sha256="a" * 64,
             execute_campaign_fn=lambda args: (executed.append(args) or {"ok": True, "executed": True}),
         )
         groups = [{"item_id": "g1", "steps": [{"cmd": "ui.tree"}]}]
@@ -613,6 +600,8 @@ class Round4McpServerTests(unittest.TestCase):
         self.assertEqual(len(executed), 1)
 
     def test_f1_campaign_lease_crypto_expiry_digest_replay(self) -> None:
+        self.assertEqual(mcp_server.MAX_LEASE_FUTURE_SKEW_MS, cc.MAX_FUTURE_SKEW_MS)
+        self.assertEqual(mcp_server.MAX_LEASE_FUTURE_SKEW_MS, 30_000)
         groups = [{"item_id": "g1", "steps": [{"cmd": "ui.tree"}]}]
         lease, env = self._make_signed_campaign(groups)
 
@@ -631,11 +620,30 @@ class Round4McpServerTests(unittest.TestCase):
         r_unconf = _call(d_unconf, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
         self.assertEqual(r_unconf["result"]["structuredContent"]["error_code"], "VERIFIER_UNCONFIGURED")
 
+        # Key-based verifier missing owner hash / nickname / device SPKI fails closed
+        for missing_kwargs in (
+            {"expected_target_nickname": "desk", "expected_device_spki_sha256": "a" * 64},
+            {"expected_owner_hash": self.vault["owner_hash"], "expected_device_spki_sha256": "a" * 64},
+            {"expected_owner_hash": self.vault["owner_hash"], "expected_target_nickname": "desk"},
+            {"expected_owner_hash": "not-hex", "expected_target_nickname": "desk", "expected_device_spki_sha256": "a" * 64},
+            {"expected_owner_hash": self.vault["owner_hash"], "expected_target_nickname": "desk", "expected_device_spki_sha256": "bad"},
+        ):
+            d_miss = mcp_server.ChaosMcpDispatcher(
+                slot="desktop",
+                owner_spki_der=self.owner_spki_der,
+                execute_campaign_fn=lambda a: {"ok": True},
+                **missing_kwargs,
+            )
+            r_miss = _call(d_miss, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+            self.assertEqual(r_miss["result"]["structuredContent"]["error_code"], "DEVICE_BINDING_MISSING")
+
         # Missing envelope_v3 fails closed
         d_ok = mcp_server.ChaosMcpDispatcher(
             slot="desktop",
             owner_spki_der=self.owner_spki_der,
             expected_owner_hash=self.vault["owner_hash"],
+            expected_target_nickname="desk",
+            expected_device_spki_sha256="a" * 64,
             execute_campaign_fn=lambda a: {"ok": True},
         )
         r_no_env = _call(d_ok, {"campaign_lease": lease, "item_groups": groups})
@@ -655,13 +663,43 @@ class Round4McpServerTests(unittest.TestCase):
         r_exp = _call(d_ok, {"campaign_lease": exp_lease, "envelope_v3": exp_env, "item_groups": groups})
         self.assertEqual(r_exp["result"]["structuredContent"]["error_code"], "TTL_EXPIRED")
 
-        # Future issued_at_ms > now + 300_000 fails closed via callback path
-        d_cb = mcp_server.ChaosMcpDispatcher(
+        # Callback returning bare {"verified": True} or truthy non-bool fails closed
+        d_bare = mcp_server.ChaosMcpDispatcher(
             slot="desktop",
             envelope_verifier_fn=lambda e, a: {"verified": True},
             execute_campaign_fn=lambda a: {"ok": True},
         )
-        fut_now = int(round(time.time() * 1000)) + 400_000
+        r_bare = _call(d_bare, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+        self.assertEqual(r_bare["result"]["structuredContent"]["error_code"], "TARGET_DEVICE_MISMATCH")
+
+        d_truthy = mcp_server.ChaosMcpDispatcher(
+            slot="desktop",
+            envelope_verifier_fn=lambda e, a: {"verified": "yes"},
+            execute_campaign_fn=lambda a: {"ok": True},
+        )
+        r_truthy = _call(d_truthy, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+        self.assertEqual(r_truthy["result"]["structuredContent"]["error_code"], "SIGNATURE_INVALID")
+
+        def _full_cb(e: dict[str, Any], a: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "verified": True,
+                "target_slot": e["target_slot"],
+                "target_nickname": e["target_nickname"],
+                "target_device_spki_sha256": e["target_device_spki_sha256"],
+                "session_id": e.get("session_id", "default"),
+                "seq": e["seq"],
+                "steps_sha256": e["steps_sha256"],
+                "campaign_lease": e["campaign_lease"],
+            }
+
+        d_cb = mcp_server.ChaosMcpDispatcher(
+            slot="desktop",
+            envelope_verifier_fn=_full_cb,
+            execute_campaign_fn=lambda a: {"ok": True},
+        )
+
+        # Future issued_at_ms > now + 30_000 (e.g. +60_000 ms) fails closed via callback path
+        fut_now = int(round(time.time() * 1000)) + 60_000
         fut_lease, fut_env = self._make_signed_campaign(groups, campaign_id="camp-fut", now_ms=fut_now, ttl_ms=60_000)
         r_fut = _call(d_cb, {"campaign_lease": fut_lease, "envelope_v3": fut_env, "item_groups": groups})
         self.assertEqual(r_fut["result"]["structuredContent"]["error_code"], "CLOCK_SKEW_EXCEEDED")
@@ -670,6 +708,31 @@ class Round4McpServerTests(unittest.TestCase):
         empty_sha_lease = dict(lease, steps_sha256="")
         r_empty = _call(d_cb, {"campaign_lease": empty_sha_lease, "envelope_v3": env, "item_groups": groups})
         self.assertEqual(r_empty["result"]["structuredContent"]["error_code"], "CAMPAIGN_LEASE_INVALID")
+
+        # Callback missing replay metadata / digest / lease fails closed
+        for bad_cb_out in (
+            {**_full_cb(env, {}), "steps_sha256": "0" * 64},
+            {**_full_cb(env, {}), "campaign_lease": {**lease, "campaign_id": "other"}},
+            {k: v for k, v in _full_cb(env, {}).items() if k != "steps_sha256"},
+            {k: v for k, v in _full_cb(env, {}).items() if k != "campaign_lease"},
+            {k: v for k, v in _full_cb(env, {}).items() if k != "seq"},
+            {k: v for k, v in _full_cb(env, {}).items() if k != "session_id"},
+            {k: v for k, v in _full_cb(env, {}).items() if k != "target_nickname"},
+        ):
+            d_bad_cb = mcp_server.ChaosMcpDispatcher(
+                slot="desktop",
+                envelope_verifier_fn=lambda e, a, out=bad_cb_out: out,
+                execute_campaign_fn=lambda a: {"ok": True},
+            )
+            r_bad_cb = _call(d_bad_cb, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+            self.assertTrue(r_bad_cb["result"]["isError"])
+
+        # Callback path commits replay cache (same seq with fresh nonce/campaign rejected)
+        r_cb_ok = _call(d_cb, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+        self.assertFalse(r_cb_ok["result"]["isError"])
+        cb_replay_lease, cb_replay_env = self._make_signed_campaign(groups, campaign_id="camp-cb-2", seq=1)
+        r_cb_rep = _call(d_cb, {"campaign_lease": cb_replay_lease, "envelope_v3": cb_replay_env, "item_groups": groups})
+        self.assertEqual(r_cb_rep["result"]["structuredContent"]["error_code"], "REPLAY_DETECTED")
 
         # Tampered payload fails digest check
         tampered_groups = [{"item_id": "g1", "steps": [{"cmd": "ping"}]}]
@@ -688,6 +751,46 @@ class Round4McpServerTests(unittest.TestCase):
         r_slot = _call(d_ok, {"campaign_lease": mob_lease, "envelope_v3": mob_env, "item_groups": groups})
         self.assertEqual(r_slot["result"]["structuredContent"]["error_code"], "TARGET_DEVICE_MISMATCH")
 
+        # Cross-device nickname mismatch (desktop-prod sent to desktop-staging) fails closed
+        d_staging = mcp_server.ChaosMcpDispatcher(
+            slot="desktop",
+            owner_spki_der=self.owner_spki_der,
+            expected_owner_hash=self.vault["owner_hash"],
+            expected_target_nickname="desktop-staging",
+            expected_device_spki_sha256="a" * 64,
+            execute_campaign_fn=lambda a: {"ok": True},
+        )
+        prod_lease, prod_env = self._make_signed_campaign(
+            groups,
+            target_nickname="desktop-prod",
+            campaign_id="camp-cross-dev",
+        )
+        r_cross = _call(d_staging, {"campaign_lease": prod_lease, "envelope_v3": prod_env, "item_groups": groups})
+        self.assertEqual(r_cross["result"]["structuredContent"]["error_code"], "TARGET_DEVICE_MISMATCH")
+
+        # Cross-device SPKI mismatch fails closed
+        other_spki_lease, other_spki_env = self._make_signed_campaign(
+            groups,
+            target_nickname="desktop-staging",
+            target_device_spki_sha256="b" * 64,
+            campaign_id="camp-cross-spki",
+        )
+        r_spki = _call(d_staging, {"campaign_lease": other_spki_lease, "envelope_v3": other_spki_env, "item_groups": groups})
+        self.assertEqual(r_spki["result"]["structuredContent"]["error_code"], "TARGET_DEVICE_MISMATCH")
+
+        # Revoked device SPKI fails closed before replay cache/ledger commit
+        d_rev = mcp_server.ChaosMcpDispatcher(
+            slot="desktop",
+            owner_spki_der=self.owner_spki_der,
+            expected_owner_hash=self.vault["owner_hash"],
+            expected_target_nickname="desk",
+            expected_device_spki_sha256="a" * 64,
+            revoked_spkis={"A" * 64},
+            execute_campaign_fn=lambda a: {"ok": True},
+        )
+        r_rev = _call(d_rev, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+        self.assertEqual(r_rev["result"]["structuredContent"]["error_code"], "DEVICE_SPKI_REVOKED")
+
         # Replay of identical lease fails with APPROVAL_BUDGET_EXCEEDED
         r_first = _call(d_ok, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
         self.assertFalse(r_first["result"]["isError"])
@@ -703,6 +806,31 @@ class Round4McpServerTests(unittest.TestCase):
         )
         r_plan_mismatch = _call(d_ok, {"campaign_lease": l_bad_plan, "envelope_v3": e_bad_plan, "item_groups": groups})
         self.assertEqual(r_plan_mismatch["result"]["structuredContent"]["error_code"], "APPROVAL_BUDGET_EXCEEDED")
+
+        # F2: uppercase/whitespace target_nickname and session_id normalize into same replay bucket
+        for raw_nick, raw_sid, cid in (
+            ("DESK", "default", "camp-norm-1"),
+            (" desk ", "  default  ", "camp-norm-2"),
+        ):
+            nl, ne = self._make_signed_campaign(groups, campaign_id=cid, seq=1)
+            ne_mut = dict(ne)
+            ne_mut["target_nickname"] = raw_nick
+            ne_mut["target_slot"] = " DESKTOP "
+            ne_mut["target_device_spki_sha256"] = f" {'A' * 64} "
+            ne_mut["session_id"] = raw_sid
+            ne_mut["steps_sha256"] = f" {ne['steps_sha256'].upper()} "
+            ver_norm = cc.verify_envelope_v3_signature_only(
+                ne_mut,
+                self.vault["owner_pub_spki_b64"],
+                expected_owner_hash=self.vault["owner_hash"],
+            )
+            self.assertEqual(ver_norm["target_nickname"], "desk")
+            self.assertEqual(ver_norm["target_slot"], "desktop")
+            self.assertEqual(ver_norm["target_device_spki_sha256"], "a" * 64)
+            self.assertEqual(ver_norm["session_id"], "default")
+            self.assertEqual(ver_norm["steps_sha256"], ne["steps_sha256"].lower())
+            r_norm = _call(d_ok, {"campaign_lease": nl, "envelope_v3": ne_mut, "item_groups": groups})
+            self.assertEqual(r_norm["result"]["structuredContent"]["error_code"], "REPLAY_DETECTED")
 
     def test_f2_cmd_overwrite_and_slot_enforcement(self) -> None:
         called: list[tuple[str, dict[str, Any]]] = []
@@ -1016,50 +1144,21 @@ class Round4BYOKPlannerTests(unittest.TestCase):
 
 
 class Round4AndroidCoordSpaceTests(unittest.TestCase):
-    def test_f11_java_resolve_coord_px_api36(self) -> None:
-        bt_dir, plat_jar, shizuku_dir, _ = _find_android_api36_tools()
-        java_dir = REPO_ROOT / "android-app" / "src" / "main" / "java"
-        aidl_dir = REPO_ROOT / "android-app" / "src" / "main" / "aidl"
-        res_dir = REPO_ROOT / "android-app" / "src" / "main" / "res"
-        manifest = REPO_ROOT / "android-app" / "src" / "main" / "AndroidManifest.xml"
+    def test_f11_java_resolve_coord_px_jdk17(self) -> None:
+        target_java = (
+            REPO_ROOT
+            / "android-app"
+            / "src"
+            / "main"
+            / "java"
+            / "org"
+            / "automatest"
+            / "chaoscontrol"
+            / "AndroidTreeCompact.java"
+        )
         with tempfile.TemporaryDirectory() as td:
-            gen_dir = Path(td) / "gen"
             cls_dir = Path(td) / "classes"
-            res_zip = Path(td) / "res.zip"
-            apk_tmp = Path(td) / "tmp.apk"
-            gen_dir.mkdir()
             cls_dir.mkdir()
-            r_cmp = subprocess.run(
-                [str(bt_dir / "aapt2"), "compile", "--dir", str(res_dir), "-o", str(res_zip)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(r_cmp.returncode, 0, msg=r_cmp.stderr + r_cmp.stdout)
-            r_lnk = subprocess.run(
-                [
-                    str(bt_dir / "aapt2"), "link",
-                    "-I", str(plat_jar),
-                    "--manifest", str(manifest),
-                    "--java", str(gen_dir),
-                    "-o", str(apk_tmp),
-                    str(res_zip),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(r_lnk.returncode, 0, msg=r_lnk.stderr + r_lnk.stdout)
-            aidl_files = sorted(aidl_dir.rglob("*.aidl"))
-            for af in aidl_files:
-                r_aidl = subprocess.run(
-                    [str(bt_dir / "aidl"), f"-I{aidl_dir}", f"-o{gen_dir}", str(af)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(r_aidl.returncode, 0, msg=r_aidl.stderr + r_aidl.stdout)
-            sources = [str(p) for p in sorted(java_dir.rglob("*.java"))] + [str(p) for p in sorted(gen_dir.rglob("*.java"))]
             harness = Path(td) / "CoordHarness.java"
             harness.write_text(
                 """package org.automatest.chaoscontrol;
@@ -1067,47 +1166,61 @@ public final class CoordHarness {
     private static void eq(int got, int exp, String label) {
         if (got != exp) throw new AssertionError(label + ": got=" + got + " exp=" + exp);
     }
-    private static void bad(Object val, String cs, int dim, int dpi, String label) {
+    private static void bad(Object val, String cs, int dim, int dpi, String expectedPrefix, String label) {
         try {
-            ChaosBgUserService.resolveCoordPx(val, cs, dim, dpi, "x");
+            AndroidTreeCompact.resolveCoordPx(val, cs, dim, dpi, "x");
             throw new AssertionError(label + ": expected IllegalArgumentException");
         } catch (IllegalArgumentException expected) {
+            if (!expected.getMessage().startsWith(expectedPrefix)) {
+                throw new AssertionError(label + ": got message=" + expected.getMessage());
+            }
+        }
+    }
+    private static void bad6(Object val, String cs, boolean isX, int w, int h, int dpi, String expectedPrefix, String label) {
+        try {
+            AndroidTreeCompact.resolveCoordPx(val, cs, isX, w, h, dpi);
+            throw new AssertionError(label + ": expected IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {
+            if (!expected.getMessage().startsWith(expectedPrefix)) {
+                throw new AssertionError(label + ": got message=" + expected.getMessage());
+            }
         }
     }
     public static void main(String[] args) {
-        eq(ChaosBgUserService.resolveCoordPx(345, "px", 1080, 450, "x"), 345, "px");
-        eq(ChaosBgUserService.resolveCoordPx(100, "dp", 1080, 320, "x"), 200, "dp");
-        eq(ChaosBgUserService.resolveCoordPx(0, "norm1000", 1080, 450, "x"), 0, "norm0");
-        eq(ChaosBgUserService.resolveCoordPx(500, "norm1000", 1080, 450, "x"), 540, "norm500");
-        eq(ChaosBgUserService.resolveCoordPx(500.5, "norm1000", 1080, 450, "x"), 541, "norm500.5");
-        eq(ChaosBgUserService.resolveCoordPx(1000, "norm1000", 1080, 450, "x"), 1079, "norm1000 clamp");
-        eq(ChaosBgUserService.resolveCoordPx(1000, "norm1000", 2340, 450, "y"), 2339, "norm1000 y clamp");
-        bad(-0.1, "norm1000", 1080, 450, "neg");
-        bad(1000.1, "norm1000", 1080, 450, "over");
-        bad(Double.NaN, "norm1000", 1080, 450, "nan");
-        bad(Double.POSITIVE_INFINITY, "norm1000", 1080, 450, "inf");
-        bad(Boolean.TRUE, "norm1000", 1080, 450, "bool");
-        bad("500", "norm1000", 1080, 450, "str");
-        bad(500, "em", 1080, 450, "bad_cs");
-        bad(500, "norm1000", 0, 450, "zero_dim");
+        eq(AndroidTreeCompact.resolveCoordPx(345, "px", true, 1080, 2340, 450), 345, "px6");
+        eq(AndroidTreeCompact.resolveCoordPx(100, "dp", true, 1080, 2340, 320), 200, "dp6");
+        eq(AndroidTreeCompact.resolveCoordPx(0, "norm1000", true, 1080, 2340, 450), 0, "norm0");
+        eq(AndroidTreeCompact.resolveCoordPx(500, "norm1000", true, 1080, 2340, 450), 540, "norm500");
+        eq(AndroidTreeCompact.resolveCoordPx(500.5, "norm1000", true, 1080, 2340, 450), 541, "norm500.5");
+        eq(AndroidTreeCompact.resolveCoordPx(1000, "norm1000", true, 1080, 2340, 450), 1079, "norm1000 clamp x");
+        eq(AndroidTreeCompact.resolveCoordPx(1000, "norm1000", false, 1080, 2340, 450), 2339, "norm1000 clamp y");
+        eq(AndroidTreeCompact.resolveCoordPx(345, "px", 1080, 450, "x"), 345, "px5");
+        eq(AndroidTreeCompact.resolveCoordPx(100, "dp", 1080, 320, "x"), 200, "dp5");
+        bad(-0.1, "norm1000", 1080, 450, "COORD_INVALID:", "neg");
+        bad(1000.1, "norm1000", 1080, 450, "COORD_INVALID:", "over");
+        bad(Double.NaN, "norm1000", 1080, 450, "COORD_INVALID:", "nan");
+        bad(Double.POSITIVE_INFINITY, "norm1000", 1080, 450, "COORD_INVALID:", "inf");
+        bad(Boolean.TRUE, "norm1000", 1080, 450, "COORD_INVALID:", "bool");
+        bad("500", "norm1000", 1080, 450, "COORD_INVALID:", "str");
+        bad(500, "em", 1080, 450, "INVALID_COORD_SPACE:", "bad_cs");
+        bad(500, "norm1000", 0, 450, "COORD_INVALID:", "zero_dim");
+        bad6(500, "em", true, 1080, 2340, 450, "INVALID_COORD_SPACE:", "bad_cs6");
+        bad6(500, "norm1000", false, 1080, 0, 450, "COORD_INVALID:", "zero_h6");
         System.out.println("COORD_HARNESS_OK");
     }
 }
 """,
                 encoding="utf-8",
             )
-            sources.append(str(harness))
-            cp = os.pathsep.join([str(plat_jar), *[str(j) for j in sorted(shizuku_dir.glob("*.jar"))]])
             r_javac = subprocess.run(
-                ["javac", "--release", "17", "-encoding", "UTF-8", "-cp", cp, "-d", str(cls_dir), *sources],
+                ["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir), str(target_java), str(harness)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(r_javac.returncode, 0, msg=r_javac.stderr + r_javac.stdout)
-            run_cp = os.pathsep.join([str(cls_dir), cp])
             r_run = subprocess.run(
-                ["java", "-cp", run_cp, "org.automatest.chaoscontrol.CoordHarness"],
+                ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.CoordHarness"],
                 capture_output=True,
                 text=True,
                 check=False,
