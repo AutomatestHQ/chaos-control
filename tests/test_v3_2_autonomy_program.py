@@ -3063,7 +3063,11 @@ class Cycle1BugfixTests(unittest.TestCase):
 
         bg_src = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java").read_text(encoding="utf-8")
         self.assertIn("DISPLAY_GROUP_0_ASLEEP", bg_src)
+        self.assertIn("DisplayGroup0AsleepException", bg_src)
         self.assertIn("ACTIVE_ON_MAIN_DISPLAY", bg_src)
+        self.assertIn("UIA_QUERY_UNAVAILABLE", bg_src)
+        self.assertIn("if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION)", bg_src)
+        self.assertIn("boolean launchErrored = out.contains(\"Error:\") || out.contains(\"Exception\");", bg_src)
         self.assertIn("pulseIfManaged(displayId);\n                int maxShort", bg_src)
 
         m_grp = re.search(r"static String checkDisplayGroup0Awake\(.*?\n    \}", bg_src, re.S)

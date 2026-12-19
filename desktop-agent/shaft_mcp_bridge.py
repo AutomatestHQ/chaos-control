@@ -133,21 +133,26 @@ def _resolve_shaft_binary(
     uv_bin = os.environ.get("UV_TOOL_BIN_DIR", "").strip()
     if uv_bin:
         candidates.append((Path(uv_bin).expanduser(), "uv_tool_bin"))
+    uv_bin_subdir = "Scripts" if os.name == "nt" else "bin"
     uv_tools_dir = eff_home / ".local" / "share" / "uv" / "tools"
     if uv_tools_dir.is_dir():
         try:
             for tool_dir in sorted(uv_tools_dir.iterdir()):
                 if tool_dir.is_dir():
-                    candidates.append((tool_dir / "bin", "uv_tool_bin"))
+                    candidates.append((tool_dir / uv_bin_subdir, "uv_tool_bin"))
         except OSError:
             pass
 
     names = _candidate_bin_names(name)
     seen_dirs: set[Path] = set()
     for bin_dir, source in candidates:
-        if bin_dir in seen_dirs:
+        try:
+            canon_dir = bin_dir.resolve()
+        except OSError:
+            canon_dir = bin_dir
+        if canon_dir in seen_dirs:
             continue
-        seen_dirs.add(bin_dir)
+        seen_dirs.add(canon_dir)
         for cand_name in names:
             cand = bin_dir / cand_name
             if _is_executable_file(cand):

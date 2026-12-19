@@ -1763,12 +1763,13 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "cmd digest"):
             relay._verify_plaintext_lease_digests({"cmd": "ping"}, {"steps_sha256": "0" * 64})
 
-        # #14: unleased /batch waves returns 403 UNLEASED_MUTATION_FORBIDDEN matching Drive
-        c_uw, b_uw = await asyncio.to_thread(
-            _http_call, "POST", f"{self.base_url}/batch", {"waves": [{"steps": [{"cmd": "ping"}]}]}
-        )
-        self.assertEqual(c_uw, 403)
-        self.assertEqual(b_uw["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+        # #14: unleased /batch waves (including non-canonical case) returns 403 UNLEASED_MUTATION_FORBIDDEN matching Drive
+        for key in ("waves", "WAVES", " waves "):
+            c_uw, b_uw = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", {key: [{"steps": [{"cmd": "ping"}]}]}
+            )
+            self.assertEqual(c_uw, 403)
+            self.assertEqual(b_uw["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
 
         # #51: _shutdown_relay_state sets _shutting_down and drains in-flight executor writes before returning
         td = tempfile.TemporaryDirectory()
@@ -1794,6 +1795,11 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(st._shutting_down)
         self.assertEqual(len(st._state_save_futures), 0)
         await asyncio.gather(save_task, return_exceptions=True)
+        # Queued post-shutdown _flush_devices_state_bytes_async must be a no-op
+        writes_after: list[int] = []
+        st._write_devices_state_bytes = lambda seq, _raw: writes_after.append(seq)  # type: ignore[method-assign]
+        await st._flush_devices_state_bytes_async(st._state_written_seq + 1, b"{}")
+        self.assertEqual(writes_after, [])
         td.cleanup()
 
 

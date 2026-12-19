@@ -1888,7 +1888,8 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
             try:
                 _reject_forbidden_step_keys(grp, f"{label}[{g_idx}]")
             except Phase0MutationForbiddenError as exc:
-                raise ValueError(f"CWE78_CMD_REJECTED: {exc}") from exc
+                detail = str(exc).removeprefix("PHASE0_MUTATION_FORBIDDEN:").strip()
+                raise ValueError(f"CWE78_CMD_REJECTED: {detail}") from exc
             g_steps = grp.get("steps")
             if not isinstance(g_steps, list) or not g_steps:
                 raise ValueError(f"CWE78_CMD_REJECTED: {label}[{g_idx}].steps must be non-empty")
@@ -1919,7 +1920,8 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
             try:
                 _reject_forbidden_step_keys(w, f"waves[{w_idx}]")
             except Phase0MutationForbiddenError as exc:
-                raise ValueError(f"CWE78_CMD_REJECTED: {exc}") from exc
+                detail = str(exc).removeprefix("PHASE0_MUTATION_FORBIDDEN:").strip()
+                raise ValueError(f"CWE78_CMD_REJECTED: {detail}") from exc
             sc = w.get("scroll_steps")
             if sc is not None and (not isinstance(sc, list) or not all(_fallback_check_readonly_step(r) for r in sc)):
                 raise ValueError(f"PHASE0_MUTATION_FORBIDDEN: invalid scroll_steps in waves[{w_idx}]")
@@ -2780,7 +2782,7 @@ class RelayState:
 
     async def _flush_devices_state_bytes_async(self, seq: int, raw: bytes) -> None:
         async with self._state_save_async_lock:
-            if seq <= self._state_written_seq:
+            if self._shutting_down or seq <= self._state_written_seq:
                 return
             loop = asyncio.get_running_loop()
             fut = loop.run_in_executor(None, self._write_devices_state_bytes, seq, raw)
@@ -6284,7 +6286,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                 )
                 return
-            if "waves" in body and body["waves"] is not None and not isinstance(body.get("campaign_lease"), dict):
+            if any(str(k).strip().lower() == "waves" and v is not None for k, v in body.items()) and not isinstance(body.get("campaign_lease"), dict):
                 await _send_http_json(
                     writer,
                     403,
@@ -6704,8 +6706,6 @@ async def _shutdown_relay_state(state: RelayState) -> None:
             for task in still_pending:
                 task.cancel()
             await asyncio.gather(*still_pending, return_exceptions=True)
-        else:
-            break
     # Ensure every in-flight thread write completes before callers remove temporary state directories.
     while state._state_save_futures:
         pending_saves = list(state._state_save_futures)
