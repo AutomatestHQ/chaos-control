@@ -317,9 +317,14 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dup_res["error_code"], "APPROVAL_BUDGET_EXCEEDED")
 
         ledger = relay.CampaignLeaseLedger(max_entries=16)
-        for i in range(17):
-            l_i = _make_test_campaign_lease(f"c-{i}", [{"cmd": "ping"}], now_ms=self.fake_now_ms)
+        for i in range(16):
+            ttl = 1000 if i == 0 else 300_000
+            l_i = _make_test_campaign_lease(f"c-{i}", [{"cmd": "ping"}], ttl_ms=ttl, now_ms=self.fake_now_ms)
             ledger.register_or_verify_wave(l_i, session_id=f"s-{i}", now_ms=self.fake_now_ms)
+        l_16 = _make_test_campaign_lease("c-16", [{"cmd": "ping"}], now_ms=self.fake_now_ms)
+        with self.assertRaises(relay.CampaignLedgerFullError):
+            ledger.register_or_verify_wave(l_16, session_id="s-16", now_ms=self.fake_now_ms)
+        ledger.register_or_verify_wave(l_16, session_id="s-16", now_ms=self.fake_now_ms + 1001)
         self.assertNotIn("mobile:s-0", ledger._active_session_campaign)
 
     async def test_require_e2ee_v2_enforced_on_rpc_batch_and_goal(self) -> None:
@@ -820,7 +825,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(c_forb_batch, 403)
 
-        # M-2: Drive blind E2EE v3 envelope forwards in passthrough mode without mutating ledger
+        # M-2: Drive blind E2EE v3 envelope wave 0 isolates unverified passthrough lease from campaign_ledger
         env_lease = _make_test_campaign_lease("r2-drive-env", tap1, now_ms=self.fake_now_ms)
         cmds: list[dict[str, Any]] = []
         r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r2-live-ws-key-1")
@@ -842,6 +847,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(d_env["status"], "completed")
         self.assertFalse(self.state.campaign_ledger.has_active_lease("r2-drive-env"))
+        self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("r2-drive-env"))
 
         # M-3: Drive item_groups pre-validates before consuming wave 0
         bad_ig_lease = _make_test_campaign_lease("r2-bad-ig", [{"item_id": "x", "steps": [{"cmd": "ping", "shell": "id"}]}], now_ms=self.fake_now_ms)
@@ -1113,9 +1119,13 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         c_vp, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", v3_pass)
         self.assertEqual(c_vp, 200)
         self.assertFalse(self.state.campaign_ledger.has_active_lease("t2-v2-inj"))
-        d_vp = await relay._execute_drive_task_payload(self.state, "t2-v3-pass", v3_pass)
+        self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("t2-v2-inj"))
+        d_lease = _make_test_campaign_lease("t2-v3-pass-d", tap1, now_ms=self.fake_now_ms)
+        v3_pass_d = {**v3_pass, "steps_sha256": d_lease["steps_sha256"], "campaign_lease": d_lease}
+        d_vp = await relay._execute_drive_task_payload(self.state, "t2-v3-pass", v3_pass_d)
         self.assertEqual(d_vp["status"], "completed")
-        self.assertFalse(self.state.campaign_ledger.has_active_lease("t2-v2-inj"))
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("t2-v3-pass-d"))
+        self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("t2-v3-pass-d"))
 
         # (3) CampaignLeaseLedger hardening
         ledger = relay.CampaignLeaseLedger()
@@ -1348,8 +1358,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                     return [{"id": "", "name": "empty.json"}, {"id": "d1", "name": "DONE_old.json"}], "p2"
                 return [], None
 
-        with mock.patch.object(relay, "DriveOAuthClient", return_value=PagedDrive()):
-            self.assertEqual(await relay.process_drive_queue_once(self.state), 0)
+        self.assertEqual(await relay.process_drive_queue_once(self.state, drive_client=PagedDrive()), 0)  # type: ignore[arg-type]
         self.assertEqual(pages_seen, [None, "p2"])
 
         # (10) send_phone_action closes wedged writer on send timeout
@@ -1550,9 +1559,11 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ConnectionError):
             await relay._send_ws_frame_locked(self.state, fake_w2, 0x1, b"{}", timeout_s=0.5)  # type: ignore[arg-type]
 
-        # NIT: replacing active phone_writer fails pending RPC futures
+        # NIT: replacing active phone_writer fails pending mobile RPC futures without affecting desktop
         old_fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self.state.pending["r2-old-rpc"] = old_fut
+        assert self.state.phone_writer is not None
+        self.state._pending_owners["r2-old-rpc"] = (self.state.phone_writer, "mobile")
         r2, w2 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"t2-r2-ws-key-002")
         self._spawn_phone_echo(r2, w2, cmds)
         await _wait_until(lambda: old_fut.done())

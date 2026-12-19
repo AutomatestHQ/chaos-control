@@ -583,7 +583,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         self.state.phone_writer = sentinel  # type: ignore[assignment]
         try:
             blocked_ws = await _ws_auth_once("?role=phone&slot=mobile&nickname=s25&platform=android")
-            self.assertEqual(blocked_ws, {"event": "remote_disconnect", "slot": "mobile"})
+            self.assertEqual(blocked_ws, {"event": "remote_disconnect", "slot": "mobile", "reason": "disconnected_by_user"})  # assert-justified: exact match restored with standalone reason field
             self.assertTrue(self.state.devices["mobile"]["disconnected_by_user"])
             self.assertIs(self.state.phone_writer, sentinel)
         finally:
