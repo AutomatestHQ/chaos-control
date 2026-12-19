@@ -2022,10 +2022,11 @@ class DesktopBatchExecutor:
                 som_boxes=step.get("som_boxes") if isinstance(step.get("som_boxes"), list) else None,
             )
         if cmd in ("tree", "ui.tree"):
-            return wrap_untrusted_screen_content(
-                scrub_sensitive_telemetry(self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))),
+            wrapped = wrap_untrusted_screen_content(
+                self.ui_adapter.ui_tree(int(step.get("max_nodes", 80))),
                 content_origin="desktop_ui_tree",
             )
+            return scrub_sensitive_telemetry(wrapped)
         if cmd == "ui.replace_text":
             return self.ui_adapter.ui_replace_text(
                 str(step.get("text", "")),
@@ -2049,7 +2050,7 @@ class DesktopBatchExecutor:
             return self.browser.navigate(str(step.get("url") or step.get("uri") or ""))
         if cmd == "browser.dom":
             return wrap_untrusted_screen_content(
-                scrub_sensitive_telemetry(self.browser.dom_snapshot(int(step.get("max_elements", 100)))),
+                self.browser.dom_snapshot(int(step.get("max_elements", 100))),
                 content_origin="browser_dom",
             )
         if cmd == "browser.act":

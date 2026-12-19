@@ -434,10 +434,59 @@ class CampaignRunner:
             else:
                 waves = []
 
+        def _safe_audit(event: str, fields: dict[str, Any]) -> None:
+            if audit_log is None:
+                return
+            try:
+                audit_log.append(event, fields, ts_ms=now_ms)
+            except Exception:
+                pass
+
+        def _audit_finding_summary(f: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "item_id": str(f.get("item_id") or "")[:128],
+                "wave_index": f.get("wave_index", 0),
+                "step_index": f.get("step_index", 0),
+                "reason": str(f.get("reason") or "")[:256],
+                "action": str(f.get("action") or "")[:64],
+                "timestamp_ms": f.get("timestamp_ms", 0),
+            }
+
         target_slot = lease.target_slot or "desktop"
+        if isinstance(plan.get("waves"), list):
+            if len(plan["waves"]) > lease.max_waves:
+                raise cc.ChaosSecurityError(
+                    "WAVE_BUDGET_EXCEEDED",
+                    f"Wave count ({len(plan['waves'])}) exceeds lease max_waves ({lease.max_waves})",
+                )
+            seen_wi: int | None = None
+            for w_pos, wave in enumerate(plan["waves"]):
+                if not isinstance(wave, dict):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Wave {w_pos} must be a dict")
+                raw_w_idx = wave.get("wave_index", w_pos)
+                if isinstance(raw_w_idx, bool) or not isinstance(raw_w_idx, (int, float, str)):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                if isinstance(raw_w_idx, float) and (not math.isfinite(raw_w_idx) or not raw_w_idx.is_integer()):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                if isinstance(raw_w_idx, str) and not re.fullmatch(r"-?[0-9]+", raw_w_idx.strip()):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                try:
+                    w_val = int(raw_w_idx)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}") from exc
+                if w_val < 0 or w_val >= lease.max_waves:
+                    raise cc.ChaosSecurityError("WAVE_BUDGET_EXCEEDED", f"wave_index {w_val} out of bounds")
+                if seen_wi is not None and w_val <= seen_wi:
+                    if w_val == seen_wi:
+                        raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Duplicate wave_index: {w_val}")
+                    raise cc.ChaosSecurityError(
+                        "CAMPAIGN_LEASE_INVALID",
+                        f"wave_index must be strictly ascending: {w_val} <= {seen_wi}",
+                    )
+                seen_wi = w_val
         try:
             risk_preview = build_dry_run_preview(plan, slot=target_slot)
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise cc.ChaosSecurityError("RISK_GATE_REJECTED", str(exc)) from exc
         if isinstance(plan.get("waves"), list):
             cc.validate_task_commands_v3({"waves": plan["waves"]}, target_slot)
@@ -474,20 +523,18 @@ class CampaignRunner:
         last_wave_index: int | None = None
         stop_bg_calls = 0
         transport_aborted = False
-        fatal_error = False
-        audit_ts = int(now_ms if now_ms is not None else round(time.time() * 1000))
-        if audit_log is not None:
-            audit_log.append(
+        completed_normally = False
+
+        try:
+            _safe_audit(
                 "run_start",
                 {"campaign_id": lease.campaign_id, "target_slot": target_slot, "wave_count": len(waves)},
-                ts_ms=audit_ts,
             )
-            audit_log.append(
+            _safe_audit(
                 "plan_digest",
                 {"plan_digest_sha256": lease.plan_digest_sha256, "steps_sha256": lease.steps_sha256},
-                ts_ms=audit_ts,
             )
-            audit_log.append(
+            _safe_audit(
                 "risk_preview",
                 {
                     "risk_tier": risk_preview["risk_tier"],
@@ -495,10 +542,7 @@ class CampaignRunner:
                     "step_count": risk_preview["step_count"],
                     "risky_step_count": len(risk_preview["risky_steps"]),
                 },
-                ts_ms=audit_ts,
             )
-
-        try:
             for w_pos, wave in enumerate(waves):
                 raw_w_idx = wave.get("wave_index", w_pos)
                 if isinstance(raw_w_idx, bool):
@@ -542,6 +586,17 @@ class CampaignRunner:
                             })
                             scroll_failed = True
                             break
+                        _safe_audit(
+                            "action",
+                            {
+                                "campaign_id": lease.campaign_id,
+                                "item_id": f"wave_{w_idx}_scroll",
+                                "wave_index": w_idx,
+                                "step_index": s_idx,
+                                "cmd": str(sc_step.get("cmd") or ""),
+                                "ok": True,
+                            },
+                        )
                 if scroll_failed:
                     continue
 
@@ -564,8 +619,9 @@ class CampaignRunner:
                 if aborted:
                     transport_aborted = True
                     break
+            if not transport_aborted:
+                completed_normally = True
         except cc.ChaosSecurityError:
-            fatal_error = True
             raise
         except Exception as exc:
             unexpected_findings.append({
@@ -580,11 +636,12 @@ class CampaignRunner:
             })
             transport_aborted = True
         finally:
-            stop_bg_fn()
-            stop_bg_calls += 1
-            if audit_log is not None:
+            try:
+                stop_bg_fn()
+                stop_bg_calls += 1
+            finally:
                 for act in executed_actions:
-                    audit_log.append(
+                    _safe_audit(
                         "action",
                         {
                             "campaign_id": lease.campaign_id,
@@ -594,28 +651,31 @@ class CampaignRunner:
                             "cmd": act.get("cmd", ""),
                             "ok": not (isinstance(act.get("result"), dict) and act["result"].get("ok") is False),
                         },
-                        ts_ms=audit_ts,
                     )
                 if unexpected_findings:
-                    audit_log.append(
+                    _safe_audit(
                         "unexpected_findings",
-                        {"campaign_id": lease.campaign_id, "count": len(unexpected_findings), "findings": unexpected_findings},
-                        ts_ms=audit_ts,
+                        {
+                            "campaign_id": lease.campaign_id,
+                            "count": len(unexpected_findings),
+                            "findings": [_audit_finding_summary(f) for f in unexpected_findings[:32]],
+                        },
                     )
-                fin_status = "ABORTED" if fatal_error else (
-                    "COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED"
+                fin_status = (
+                    "COMPLETED_WITH_SKIPS"
+                    if (unexpected_findings or transport_aborted)
+                    else ("COMPLETED" if completed_normally else "ABORTED")
                 )
-                audit_log.append(
+                _safe_audit(
                     "run_end",
                     {
                         "campaign_id": lease.campaign_id,
-                        "ok": (not transport_aborted and not fatal_error),
+                        "ok": (completed_normally and not transport_aborted),
                         "status": fin_status,
                         "teardown_stop_bg_verified": stop_bg_calls == 1,
                         "executed_count": len(executed_actions),
                         "finding_count": len(unexpected_findings),
                     },
-                    ts_ms=audit_ts,
                 )
 
         status = "COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED"
