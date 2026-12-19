@@ -93,6 +93,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 ```bash
 python3 scripts/ci/check_zero_pii.py
 python3 scripts/ci/check_single_approval_law.py
+python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py
 PYTHONPATH=.:relay-server python3 -m unittest discover -s relay-server/tests -v
 PYTHONPATH=.:relay-server python3 -m unittest discover -s tests -v
 ```

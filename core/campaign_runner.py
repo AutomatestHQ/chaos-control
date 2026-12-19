@@ -20,9 +20,13 @@ import math
 import re
 import secrets
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
+from core.risk_gate import build_dry_run_preview
 from security import chaos_crypto as cc
+
+if TYPE_CHECKING:
+    from core.audit_log import CampaignAuditLog
 
 
 def _node_matches(node: Any, target: str) -> bool:
@@ -360,6 +364,10 @@ class CampaignRunner:
             unexpected_policy="SKIP_AND_DEFER_TO_END_REPORT",
         )
 
+    def preview_risk(self, plan: dict[str, Any], *, slot: str = "mobile") -> dict[str, Any]:
+        """Run pre-Phase-1 dry-run risk preview (rejects confirm_risky bypasses, zero execution)."""
+        return build_dry_run_preview(plan, slot=slot)
+
     def run_preapproved_campaign(
         self,
         plan: dict[str, Any],
@@ -370,6 +378,7 @@ class CampaignRunner:
         stop_bg_fn: Callable[[], Any],
         now_ms: int | None = None,
         epoch_guard: cc.GenerationEpochGuard | None = None,
+        audit_log: CampaignAuditLog | None = None,
     ) -> dict[str, Any]:
         """
         Phase 2 + Phase 3 single-process multi-wave executor.
@@ -425,7 +434,60 @@ class CampaignRunner:
             else:
                 waves = []
 
+        def _safe_audit(event: str, fields: dict[str, Any]) -> None:
+            if audit_log is None:
+                return
+            try:
+                audit_log.append(event, fields, ts_ms=now_ms)
+            except Exception:
+                pass
+
+        def _audit_finding_summary(f: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "item_id": str(f.get("item_id") or "")[:128],
+                "wave_index": f.get("wave_index", 0),
+                "step_index": f.get("step_index", 0),
+                "reason": str(f.get("reason") or "")[:256],
+                "action": str(f.get("action") or "")[:64],
+                "timestamp_ms": f.get("timestamp_ms", 0),
+            }
+
         target_slot = lease.target_slot or "desktop"
+        if isinstance(plan.get("waves"), list):
+            if len(plan["waves"]) > lease.max_waves:
+                raise cc.ChaosSecurityError(
+                    "WAVE_BUDGET_EXCEEDED",
+                    f"Wave count ({len(plan['waves'])}) exceeds lease max_waves ({lease.max_waves})",
+                )
+            seen_wi: int | None = None
+            for w_pos, wave in enumerate(plan["waves"]):
+                if not isinstance(wave, dict):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Wave {w_pos} must be a dict")
+                raw_w_idx = wave.get("wave_index", w_pos)
+                if isinstance(raw_w_idx, bool) or not isinstance(raw_w_idx, (int, float, str)):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                if isinstance(raw_w_idx, float) and (not math.isfinite(raw_w_idx) or not raw_w_idx.is_integer()):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                if isinstance(raw_w_idx, str) and not re.fullmatch(r"-?[0-9]+", raw_w_idx.strip()):
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}")
+                try:
+                    w_val = int(raw_w_idx)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Invalid wave_index: {raw_w_idx!r}") from exc
+                if w_val < 0 or w_val >= lease.max_waves:
+                    raise cc.ChaosSecurityError("WAVE_BUDGET_EXCEEDED", f"wave_index {w_val} out of bounds")
+                if seen_wi is not None and w_val <= seen_wi:
+                    if w_val == seen_wi:
+                        raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Duplicate wave_index: {w_val}")
+                    raise cc.ChaosSecurityError(
+                        "CAMPAIGN_LEASE_INVALID",
+                        f"wave_index must be strictly ascending: {w_val} <= {seen_wi}",
+                    )
+                seen_wi = w_val
+        try:
+            risk_preview = build_dry_run_preview(plan, slot=target_slot)
+        except (ValueError, TypeError) as exc:
+            raise cc.ChaosSecurityError("RISK_GATE_REJECTED", str(exc)) from exc
         if isinstance(plan.get("waves"), list):
             cc.validate_task_commands_v3({"waves": plan["waves"]}, target_slot)
         else:
@@ -461,8 +523,26 @@ class CampaignRunner:
         last_wave_index: int | None = None
         stop_bg_calls = 0
         transport_aborted = False
+        completed_normally = False
 
         try:
+            _safe_audit(
+                "run_start",
+                {"campaign_id": lease.campaign_id, "target_slot": target_slot, "wave_count": len(waves)},
+            )
+            _safe_audit(
+                "plan_digest",
+                {"plan_digest_sha256": lease.plan_digest_sha256, "steps_sha256": lease.steps_sha256},
+            )
+            _safe_audit(
+                "risk_preview",
+                {
+                    "risk_tier": risk_preview["risk_tier"],
+                    "categories": risk_preview["categories"],
+                    "step_count": risk_preview["step_count"],
+                    "risky_step_count": len(risk_preview["risky_steps"]),
+                },
+            )
             for w_pos, wave in enumerate(waves):
                 raw_w_idx = wave.get("wave_index", w_pos)
                 if isinstance(raw_w_idx, bool):
@@ -506,6 +586,17 @@ class CampaignRunner:
                             })
                             scroll_failed = True
                             break
+                        _safe_audit(
+                            "action",
+                            {
+                                "campaign_id": lease.campaign_id,
+                                "item_id": f"wave_{w_idx}_scroll",
+                                "wave_index": w_idx,
+                                "step_index": s_idx,
+                                "cmd": str(sc_step.get("cmd") or ""),
+                                "ok": True,
+                            },
+                        )
                 if scroll_failed:
                     continue
 
@@ -528,6 +619,8 @@ class CampaignRunner:
                 if aborted:
                     transport_aborted = True
                     break
+            if not transport_aborted:
+                completed_normally = True
         except cc.ChaosSecurityError:
             raise
         except Exception as exc:
@@ -543,8 +636,47 @@ class CampaignRunner:
             })
             transport_aborted = True
         finally:
-            stop_bg_fn()
-            stop_bg_calls += 1
+            try:
+                stop_bg_fn()
+                stop_bg_calls += 1
+            finally:
+                for act in executed_actions:
+                    _safe_audit(
+                        "action",
+                        {
+                            "campaign_id": lease.campaign_id,
+                            "item_id": act.get("item_id", ""),
+                            "wave_index": act.get("wave_index", 0),
+                            "step_index": act.get("step_index", 0),
+                            "cmd": act.get("cmd", ""),
+                            "ok": not (isinstance(act.get("result"), dict) and act["result"].get("ok") is False),
+                        },
+                    )
+                if unexpected_findings:
+                    _safe_audit(
+                        "unexpected_findings",
+                        {
+                            "campaign_id": lease.campaign_id,
+                            "count": len(unexpected_findings),
+                            "findings": [_audit_finding_summary(f) for f in unexpected_findings[:32]],
+                        },
+                    )
+                fin_status = (
+                    "ABORTED"
+                    if (not completed_normally and not transport_aborted)
+                    else ("COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED")
+                )
+                _safe_audit(
+                    "run_end",
+                    {
+                        "campaign_id": lease.campaign_id,
+                        "ok": (completed_normally and not transport_aborted),
+                        "status": fin_status,
+                        "teardown_stop_bg_verified": stop_bg_calls == 1,
+                        "executed_count": len(executed_actions),
+                        "finding_count": len(unexpected_findings),
+                    },
+                )
 
         status = "COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED"
         return {
@@ -552,6 +684,7 @@ class CampaignRunner:
             "campaign_id": lease.campaign_id,
             "phase": "REPORT_ALL",
             "status": status,
+            "risk_preview": risk_preview,
             "approvals_before_execution": lease.approvals_consumed,
             "approvals_during_execution": 0,
             "approvals_after_execution": 0,

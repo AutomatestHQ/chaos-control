@@ -4166,7 +4166,7 @@ async def _execute_drive_task_payload(
             _reject_forbidden_step_keys(task_doc, "Drive task")
         except Phase0MutationForbiddenError as exc:
             return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
-    if "waves" in task_doc and task_doc["waves"] is not None:
+    if any(str(k).strip().lower() == "waves" and v is not None for k, v in task_doc.items()):
         if not isinstance(task_doc.get("campaign_lease"), dict):
             return _drive_error_result(
                 task_id,

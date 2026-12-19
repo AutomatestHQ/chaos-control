@@ -42,6 +42,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.campaign_runner import CampaignRunner, execute_item_groups_with_deferral  # noqa: E402
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
+from core.risk_gate import wrap_untrusted_screen_content  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
@@ -2021,14 +2022,25 @@ class DesktopBatchExecutor:
                 som_boxes=step.get("som_boxes") if isinstance(step.get("som_boxes"), list) else None,
             )
         if cmd in ("tree", "ui.tree"):
-            return scrub_sensitive_telemetry(self.ui_adapter.ui_tree(int(step.get("max_nodes", 80))))
+            wrapped = wrap_untrusted_screen_content(
+                self.ui_adapter.ui_tree(int(step.get("max_nodes", 80))),
+                content_origin="desktop_ui_tree",
+            )
+            return scrub_sensitive_telemetry(wrapped)
         if cmd == "ui.replace_text":
             return self.ui_adapter.ui_replace_text(
                 str(step.get("text", "")),
                 selector=str(step.get("selector", "")),
             )
         if cmd in ("tap", "ui.tap", "swipe", "ui.swipe", "type", "ui.type", "key", "ui.key", "screenshot", "ui.screenshot", "launch", "app.launch", "deeplink", "app.deeplink"):
-            return {"ok": True, "cmd": cmd, "platform": self.platform_name}
+            return {
+                "ok": False,
+                "cmd": cmd,
+                "error_code": "UNSUPPORTED_BACKEND",
+                "error": f"Desktop command '{cmd}' is not implemented on {self.ui_adapter.backend_driver}",
+                "platform": self.platform_name,
+                "driver": self.ui_adapter.backend_driver,
+            }
         if cmd == "browser.open":
             return self.browser.open_session(
                 headless=bool(step.get("headless", True)),
@@ -2037,7 +2049,10 @@ class DesktopBatchExecutor:
         if cmd == "browser.navigate":
             return self.browser.navigate(str(step.get("url") or step.get("uri") or ""))
         if cmd == "browser.dom":
-            return self.browser.dom_snapshot(int(step.get("max_elements", 100)))
+            return wrap_untrusted_screen_content(
+                self.browser.dom_snapshot(int(step.get("max_elements", 100))),
+                content_origin="browser_dom",
+            )
         if cmd == "browser.act":
             return self.browser.act(
                 str(step.get("action", "")),

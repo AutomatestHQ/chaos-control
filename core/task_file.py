@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""
+task_file.py - Safe, secret-free JSON task-file loader (stdlib-only, zero PyYAML).
+
+Rejects symlinks, FIFOs, oversized files (via core/safe_fs.py), duplicate JSON keys,
+non-finite JSON numbers, invisible/camelCase/hyphenated secret or bypass keys
+(`api_key`, `password`, `token`, `secret`, `authorization`, `cookie`, `confirm_risky`, ...),
+and `max_steps` outside `1..100` anywhere in the payload.
+"""
+
+from __future__ import annotations
+
+import json
+import stat
+from pathlib import Path
+from typing import Any
+
+from core.audit_log import _AUDIT_SECRET_KEY_RE, _norm_key_snake
+from core.risk_gate import _BYPASS_FLAGS, _strip_invisible
+from core.safe_fs import read_regular_file
+
+MAX_TASK_FILE_BYTES = 262_144
+MAX_STEPS_UPPER_BOUND = 100
+
+_EXTRA_FORBIDDEN_SNAKE_KEYS: frozenset[str] = frozenset({
+    "signing_priv_pem",
+    "e2ee_master_key",
+    "session_secret",
+}) | _BYPASS_FLAGS
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected in task file: {token}")
+
+
+def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key '{k}' rejected in task file")
+        out[k] = v
+    return out
+
+
+def _scan_task_obj(obj: Any, where: str, *, _depth: int = 0) -> None:
+    if _depth > 24:
+        raise ValueError(f"Task file exceeds maximum nesting depth at {where}")
+    if isinstance(obj, dict):
+        for raw_k, raw_v in obj.items():
+            clean_k = _strip_invisible(str(raw_k)).strip()
+            snake_k = _norm_key_snake(clean_k)
+            if snake_k in _EXTRA_FORBIDDEN_SNAKE_KEYS or _AUDIT_SECRET_KEY_RE.search(snake_k):
+                raise ValueError(f"Forbidden key '{snake_k}' rejected in task file at {where}")
+            if snake_k == "max_steps":
+                if isinstance(raw_v, bool) or not isinstance(raw_v, int) or not (1 <= raw_v <= MAX_STEPS_UPPER_BOUND):
+                    raise ValueError(f"max_steps must be an integer in 1..{MAX_STEPS_UPPER_BOUND} at {where}")
+            _scan_task_obj(raw_v, f"{where}.{snake_k}", _depth=_depth + 1)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _scan_task_obj(item, f"{where}[{idx}]", _depth=_depth + 1)
+
+
+def load_task_file(path: str | Path) -> dict[str, Any]:
+    """Load and validate a secret-free JSON task file using safe regular-file reads."""
+    target = Path(path)
+    if target.suffix.lower() != ".json":
+        raise ValueError(f"Unsupported task file extension '{target.suffix}'; only .json is supported")
+    try:
+        st = target.lstat()
+    except FileNotFoundError:
+        raise
+    if stat.S_ISREG(st.st_mode) and st.st_size > MAX_TASK_FILE_BYTES:
+        raise ValueError(f"Task file exceeds maximum size ({MAX_TASK_FILE_BYTES} bytes): {target}")
+    raw = read_regular_file(target, limit=MAX_TASK_FILE_BYTES)
+    if raw is None:
+        raise FileNotFoundError(f"Task file missing or not a regular file: {target}")
+    try:
+        doc = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=_reject_non_finite,
+            object_pairs_hook=_no_duplicate_keys_hook,
+        )
+    except (UnicodeDecodeError, RecursionError) as exc:
+        raise ValueError(f"Malformed JSON task file: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("Task file root must be a JSON object")
+    _scan_task_obj(doc, "task")
+    return doc
