@@ -1814,14 +1814,16 @@ _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
 })
 
 _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset({
-    "tap", "ui.tap", "type", "ui.type", "ui.replace_text", "ui.paste_text", "deeplink", "app.deeplink",
+    "tap", "ui.tap", "ui.double_tap", "ui.long_press", "ui.drag",
+    "type", "ui.type", "ui.replace_text", "ui.paste_text", "deeplink", "app.deeplink",
     "key", "ui.key", "ui.if_present_tap", "guide.annotate", "guide.clear",
 })
 
 _FALLBACK_MOBILE_READONLY_OPS: frozenset[str] = _FALLBACK_READONLY_OPS
 
 _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
-    "tap", "ui.tap", "long_press", "type", "ui.type", "ui.replace_text", "ui.paste_text",
+    "tap", "ui.tap", "ui.double_tap", "long_press", "ui.long_press", "ui.drag",
+    "type", "ui.type", "ui.replace_text", "ui.paste_text",
     "deeplink", "app.deeplink", "key", "ui.key", "keyevent", "clipboard.set",
     "shell", "file.write", "browser.act", "browser.navigate",
     "desktop.focus_window", "cli.exec_scoped",

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import hashlib
 import hmac
 import importlib.util
@@ -50,7 +51,8 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +69,7 @@ from core.device_registry import (  # noqa: E402
     DeviceRegistry,
     validate_nickname,
 )
-from core.learning_engine import LearningEngine  # noqa: E402
+from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
 from core.task_file import (  # noqa: E402
@@ -1117,31 +1119,70 @@ def cmd_seal_task(args: argparse.Namespace) -> int:
     return 0
 
 
+@contextmanager
+def acquire_pairing_lock(secrets_dir: str | Path, *, label: str = "pairing") -> Iterator[Path]:
+    """Acquire an exclusive `0600` non-blocking pairing lock file (`O_CREAT|O_EXCL|O_NOFOLLOW`)."""
+    sec_dir = Path(secrets_dir).expanduser().resolve()
+    sec_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix":
+        os.chmod(sec_dir, 0o700)
+    lock_path = sec_dir / ".pairing.lock"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except FileExistsError as exc:
+        raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}") from exc
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", -1):
+            raise PermissionError(f"EXPLICIT_REJECT: refusing symlink pairing lock {lock_path.name}") from exc
+        raise
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        body = (json.dumps({"pid": os.getpid(), "label": label}, sort_keys=True) + "\n").encode("utf-8")
+        os.write(fd, body)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        yield lock_path
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(lock_path)
+        except FileNotFoundError:
+            pass
+
+
 def cmd_pair_phone(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
-    vault = cc.generate_owner_vault(secrets_dir, owner_identifier=args.owner_email or "owner@example.com")
-    registry = DeviceRegistry(vault)
-    aliases = [a.strip() for a in (args.aliases or "").split(",") if a.strip()]
+    with acquire_pairing_lock(secrets_dir, label="pair-phone"):
+        vault = cc.generate_owner_vault(secrets_dir, owner_identifier=args.owner_email or "owner@example.com")
+        registry = DeviceRegistry(vault)
+        aliases = [a.strip() for a in (args.aliases or "").split(",") if a.strip()]
 
-    req_doc = _read_strict_json_safe(Path(args.request_file).expanduser(), limit=65_536, label="pairing request")
-    verified = cc.verify_zero_pc_pairing_request(req_doc)
-    entry = registry.enroll_device(
-        slot="mobile",
-        nickname=verified["nickname"],
-        platform="android",
-        device_spki_b64=verified["device_spki_b64"],
-        aliases=aliases,
-        rotate=bool(args.rotate),
-    )
-    ack = cc.sign_zero_pc_pairing_ack(verified, vault)
-    export_vault_bundle(secrets_dir, vault=vault, registry=registry)
-    rendered = json.dumps(ack, indent=2, sort_keys=True) + "\n"
-    if args.output_ack:
-        out_p = Path(args.output_ack).expanduser().resolve()
-        _write_0600(out_p, rendered)
-        print(f"Paired mobile '{entry['nickname']}' ({entry['spki_sha256'][:16]}...) -> {out_p}")
-    else:
-        sys.stdout.write(rendered)
+        req_doc = _read_strict_json_safe(Path(args.request_file).expanduser(), limit=65_536, label="pairing request")
+        verified = cc.verify_zero_pc_pairing_request(req_doc)
+        entry = registry.enroll_device(
+            slot="mobile",
+            nickname=verified["nickname"],
+            platform="android",
+            device_spki_b64=verified["device_spki_b64"],
+            aliases=aliases,
+            rotate=bool(args.rotate),
+        )
+        ack = cc.sign_zero_pc_pairing_ack(verified, vault)
+        export_vault_bundle(secrets_dir, vault=vault, registry=registry)
+        rendered = json.dumps(ack, indent=2, sort_keys=True) + "\n"
+        if args.output_ack:
+            out_p = Path(args.output_ack).expanduser().resolve()
+            _write_0600(out_p, rendered)
+            print(f"Paired mobile '{entry['nickname']}' ({entry['spki_sha256'][:16]}...) -> {out_p}")
+        else:
+            sys.stdout.write(rendered)
     return 0
 
 
@@ -1163,6 +1204,11 @@ def _relay_post_json(relay_url: str, path: str, secret: str, payload: dict[str, 
 
 def cmd_enroll_desktop(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    with acquire_pairing_lock(secrets_dir, label="enroll-desktop"):
+        return _cmd_enroll_desktop_locked(args, secrets_dir)
+
+
+def _cmd_enroll_desktop_locked(args: argparse.Namespace, secrets_dir: Path) -> int:
     vault = cc.generate_owner_vault(secrets_dir, owner_identifier=args.owner_email or "owner@example.com")
     registry = DeviceRegistry(vault)
     clean_nick = validate_nickname(args.nickname)
@@ -1596,6 +1642,17 @@ def cmd_bundle_desktop(args: argparse.Namespace) -> int:
     return 0
 
 
+DOCTOR_EXIT_CODES: dict[str, int] = {
+    "ok": 0,
+    "warn": 0,
+    "fail": 1,
+    "explicit_reject": 2,
+    "cleanup_unconfirmed": 3,
+    "already_running": 4,
+    "timeout": 5,
+    "cancelled": 6,
+}
+
 _DOCTOR_SENSITIVE_FILES: tuple[str, ...] = (
     "owner_signing_key.pem",
     "e2ee_master_key.hex",
@@ -1612,6 +1669,14 @@ _DOCTOR_SENSITIVE_GLOBS: tuple[str, ...] = ("*.pem", "*.key", "*.hex", "*.p12")
 
 def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
     q_sec = shlex.quote(str(sec_dir))
+    if sec_dir.is_symlink():
+        return {
+            "name": "secrets_permissions",
+            "status": "fail",
+            "error_kind": "explicit_reject",
+            "detail": f"Refusing symlink secrets directory: {sec_dir}",
+            "fix": f"Replace symlink with a real 0700 directory at {q_sec}",
+        }
     if not sec_dir.is_dir():
         return {
             "name": "secrets_permissions",
@@ -1628,6 +1693,7 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
         }
 
     bad_modes: list[str] = []
+    symlink_files: list[str] = []
     dir_mode = sec_dir.stat().st_mode & 0o777
     if (dir_mode & 0o077) != 0:
         bad_modes.append(f"{sec_dir} (mode {oct(dir_mode)}, expected 0o700)")
@@ -1639,13 +1705,28 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
     seen: set[Path] = set()
     checked_count = 0
     for fpath in checked_paths:
-        if fpath in seen or not fpath.is_file():
+        if fpath in seen:
+            continue
+        if fpath.is_symlink():
+            seen.add(fpath)
+            symlink_files.append(fpath.name)
+            continue
+        if not fpath.is_file():
             continue
         seen.add(fpath)
         checked_count += 1
         fmode = fpath.stat().st_mode & 0o777
         if (fmode & 0o077) != 0:
             bad_modes.append(f"{fpath.name} (mode {oct(fmode)}, expected 0o600)")
+
+    if symlink_files:
+        return {
+            "name": "secrets_permissions",
+            "status": "fail",
+            "error_kind": "explicit_reject",
+            "detail": f"Refusing symlink sensitive file(s): {', '.join(symlink_files)}",
+            "fix": f"Replace symlink file(s) with regular 0600 files in {q_sec}",
+        }
 
     if bad_modes:
         return {
@@ -1695,6 +1776,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
             {
                 "name": "spki_and_vault",
                 "status": "fail",
+                "error_kind": "explicit_reject",
                 "detail": f"Refusing non-regular or symlink owner vault/registry file(s): {', '.join(non_regular)}",
                 "fix": f"Replace symlink/non-regular file(s) with regular files in {q_sec}",
             },
@@ -1804,7 +1886,10 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
 
     pins_file = sec_dir / "relay_spki_pins.json"
     if os.path.lexists(pins_file):
+        is_non_reg_pin = not stat.S_ISREG(pins_file.lstat().st_mode)
         try:
+            if is_non_reg_pin:
+                raise ValueError("refusing symlink or non-regular relay_spki_pins.json")
             pins_doc = _read_strict_json_safe(pins_file, limit=65_536, label="relay SPKI pins")
             if not isinstance(pins_doc, dict):
                 raise ValueError("relay_spki_pins.json must be a JSON object")
@@ -1813,15 +1898,15 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
                 if not HEX64_RE.fullmatch(val):
                     raise ValueError(f"Pin '{key}' must match ^[0-9a-f]{{64}}$")
         except Exception as exc:
-            return (
-                {
-                    "name": "spki_and_vault",
-                    "status": "fail",
-                    "detail": f"Invalid {pins_file.name}: {exc}",
-                    "fix": f"Regenerate {shlex.quote(str(pins_file))} via ./chaos-control init-and-seal",
-                },
-                active_desktop_nick,
-            )
+            err_chk: dict[str, Any] = {
+                "name": "spki_and_vault",
+                "status": "fail",
+                "detail": scrub_sensitive_telemetry(f"Invalid {pins_file.name}: {exc}"),
+                "fix": f"Regenerate {shlex.quote(str(pins_file))} via ./chaos-control init-and-seal",
+            }
+            if is_non_reg_pin:
+                err_chk["error_kind"] = "explicit_reject"
+            return (err_chk, active_desktop_nick)
 
     dev_summary = ", ".join(active_devices) if active_devices else "none"
     return (
@@ -1845,10 +1930,14 @@ def _doctor_check_queue_bus(bus_path: Path, active_desktop_nick: str | None) -> 
         ])
 
     missing: list[str] = []
+    symlinks: list[str] = []
     unwritable: list[str] = []
     loose_perms: list[str] = []
 
     for tgt in targets:
+        if tgt.is_symlink():
+            symlinks.append(str(tgt))
+            continue
         if not tgt.is_dir():
             missing.append(str(tgt))
             continue
@@ -1858,6 +1947,15 @@ def _doctor_check_queue_bus(bus_path: Path, active_desktop_nick: str | None) -> 
             mode = tgt.stat().st_mode & 0o777
             if (mode & 0o022) != 0:
                 loose_perms.append(f"{tgt} (mode {oct(mode)})")
+
+    if symlinks:
+        return {
+            "name": "queue_bus",
+            "status": "fail",
+            "error_kind": "explicit_reject",
+            "detail": f"Refusing symlink queue bus path(s): {', '.join(symlinks)}",
+            "fix": "Replace symlink queue bus directories with real 0700 directories",
+        }
 
     if missing or unwritable or loose_perms:
         problems: list[str] = []
@@ -1925,21 +2023,38 @@ def _doctor_check_systemd_service(
         }
 
     cmd = ["systemctl", "--user", "is-active", "chaos-control-desktop.service"]
-    if systemctl_runner is not None:
-        proc = systemctl_runner(cmd)
-        rc = int(getattr(proc, "returncode", 1))
-        out = str(getattr(proc, "stdout", "") or "").strip()
-    elif shutil.which("systemctl") is None:
+    try:
+        if systemctl_runner is not None:
+            proc = systemctl_runner(cmd)
+            rc = int(getattr(proc, "returncode", 1))
+            out = str(getattr(proc, "stdout", "") or "").strip()
+        elif shutil.which("systemctl") is None:
+            return {
+                "name": "systemd_service",
+                "status": "fail",
+                "detail": "systemctl binary not found in PATH",
+                "fix": "Ensure systemd user session is available or run doctor with --skip-systemd",
+            }
+        else:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10.0)
+            rc = proc.returncode
+            out = (proc.stdout or "").strip()
+    except (subprocess.TimeoutExpired, TimeoutError):
         return {
             "name": "systemd_service",
             "status": "fail",
-            "detail": "systemctl binary not found in PATH",
-            "fix": "Ensure systemd user session is available or run doctor with --skip-systemd",
+            "error_kind": "timeout",
+            "detail": "Timed out checking chaos-control-desktop.service status",
+            "fix": "Retry doctor or pass --skip-systemd if systemd user session is hung",
         }
-    else:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        rc = proc.returncode
-        out = (proc.stdout or "").strip()
+    except PermissionError:
+        return {
+            "name": "systemd_service",
+            "status": "fail",
+            "error_kind": "explicit_reject",
+            "detail": "Permission denied querying systemd user session",
+            "fix": "Check XDG_RUNTIME_DIR ownership or run doctor with --skip-systemd",
+        }
 
     if rc != 0 or (out and out != "active"):
         detail = f"chaos-control-desktop.service is not active (state={out or f'rc={rc}'})"
@@ -2115,26 +2230,39 @@ def run_doctor_checks(
     )
 
     checks = [c_perms, c_vault, c_bus, c_systemd, c_path]
+    for chk in checks:
+        if "detail" in chk:
+            chk["detail"] = scrub_sensitive_telemetry(str(chk["detail"]))
+        if "fix" in chk:
+            chk["fix"] = scrub_sensitive_telemetry(str(chk["fix"]))
+
     has_fail = any(c["status"] == "fail" for c in checks)
     has_warn = any(c["status"] == "warn" for c in checks)
     overall = "fail" if has_fail else ("warn" if has_warn else "pass")
+
+    exit_reason = "ok"
+    if has_fail:
+        exit_reason = "fail"
+        priority = ("cancelled", "timeout", "already_running", "cleanup_unconfirmed", "explicit_reject", "fail")
+        kinds = {str(c.get("error_kind") or "fail") for c in checks if c["status"] == "fail"}
+        for candidate in priority:
+            if candidate in kinds:
+                exit_reason = candidate
+                break
+    elif has_warn:
+        exit_reason = "warn"
+
     return {
         "ok": not has_fail,
         "status": overall,
+        "exit_reason": exit_reason,
+        "exit_code": DOCTOR_EXIT_CODES[exit_reason],
         "checks": checks,
     }
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
-    report = run_doctor_checks(
-        secrets_dir=args.secrets_dir or None,
-        bus_root=args.bus_root or None,
-        install_dir=args.install_dir or None,
-        bin_dir=args.bin_dir or None,
-        service_manifest=args.service_manifest or None,
-        skip_systemd=bool(args.skip_systemd),
-    )
-    if args.json:
+def _emit_doctor_report(report: dict[str, Any], *, as_json: bool) -> int:
+    if as_json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(f"ChaosControl v{APP_VERSION} Doctor ({report['status'].upper()}):")
@@ -2143,7 +2271,60 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"  [{tag}] {chk['name']}: {chk['detail']}")
             if chk.get("fix"):
                 print(f"         fix: {chk['fix']}")
-    return 0 if report["ok"] else 1
+    return int(report.get("exit_code", 0 if report.get("ok") else 1))
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    try:
+        report = run_doctor_checks(
+            secrets_dir=args.secrets_dir or None,
+            bus_root=args.bus_root or None,
+            install_dir=args.install_dir or None,
+            bin_dir=args.bin_dir or None,
+            service_manifest=args.service_manifest or None,
+            skip_systemd=bool(args.skip_systemd),
+        )
+    except KeyboardInterrupt:
+        report = {
+            "ok": False,
+            "status": "fail",
+            "exit_reason": "cancelled",
+            "exit_code": DOCTOR_EXIT_CODES["cancelled"],
+            "checks": [{"name": "doctor", "status": "fail", "error_kind": "cancelled", "detail": "Diagnostics cancelled by interrupt"}],
+        }
+    except (subprocess.TimeoutExpired, TimeoutError):
+        report = {
+            "ok": False,
+            "status": "fail",
+            "exit_reason": "timeout",
+            "exit_code": DOCTOR_EXIT_CODES["timeout"],
+            "checks": [{"name": "doctor", "status": "fail", "error_kind": "timeout", "detail": "Diagnostics timed out"}],
+        }
+    except FileExistsError:
+        report = {
+            "ok": False,
+            "status": "fail",
+            "exit_reason": "already_running",
+            "exit_code": DOCTOR_EXIT_CODES["already_running"],
+            "checks": [{"name": "doctor", "status": "fail", "error_kind": "already_running", "detail": "Another operation holds the lock"}],
+        }
+    except PermissionError as exc:
+        report = {
+            "ok": False,
+            "status": "fail",
+            "exit_reason": "explicit_reject",
+            "exit_code": DOCTOR_EXIT_CODES["explicit_reject"],
+            "checks": [{"name": "doctor", "status": "fail", "error_kind": "explicit_reject", "detail": scrub_sensitive_telemetry(f"Permission rejected: {exc}")}],
+        }
+    except Exception as exc:
+        report = {
+            "ok": False,
+            "status": "fail",
+            "exit_reason": "fail",
+            "exit_code": DOCTOR_EXIT_CODES["fail"],
+            "checks": [{"name": "doctor", "status": "fail", "error_kind": "fail", "detail": scrub_sensitive_telemetry(f"Diagnostics error: {exc}")}],
+        }
+    return _emit_doctor_report(report, as_json=bool(args.json))
 
 
 def cmd_campaign(args: argparse.Namespace) -> int:

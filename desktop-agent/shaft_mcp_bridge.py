@@ -23,6 +23,7 @@ import hmac
 import importlib.util
 import inspect
 import json
+import math
 import os
 import platform
 import re
@@ -42,14 +43,22 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.campaign_runner import CampaignRunner, execute_item_groups_with_deferral  # noqa: E402
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
-from core.risk_gate import wrap_untrusted_screen_content  # noqa: E402
+from core.risk_gate import _strip_invisible, wrap_untrusted_screen_content  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
+from core.task_file import parse_json_strict_bytes, reject_bypass_flags  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
 PINNED_SHAFT_REPO = "AutomatestHQ/shaft"
 PINNED_SHAFT_RELEASE_TAG = "v9.4.20261218"
 ALLOWED_BROWSER_SCHEMES = frozenset({"http", "https", "about"})
+ALLOWED_DEEPLINK_SCHEMES = frozenset({"https", "http"})
 VALID_EXECUTION_SURFACES = frozenset({"background", "foreground", "guide"})
+_VALID_COORD_SPACES = frozenset({"px", "dp", "norm1000"})
+_MAX_BLOCKED_APPS_BYTES = 65_536
+_MAX_DESKTOP_CLIPBOARD_LEN = 65_536
+_MAX_DEEPLINK_LEN = 2048
+_SHELL_META_CHARS = frozenset(";|&$`<>\\\"'(){}[]*?\n\r\t\x00")
+_SAFE_APP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._!:-]{0,127}$")
 
 _SCRUBBED_CHILD_ENV_PREFIXES = (
     "CHAOS_KS_PASS",
@@ -244,6 +253,482 @@ def build_shaft_bootstrap_plan(
 
 
 # ---------------------------------------------------------------------------
+# Unified Desktop Helpers (coords, tree compaction, clipboard, overlay, launch, blocked_apps)
+# ---------------------------------------------------------------------------
+
+
+def _strict_finite_number(val: Any, label: str = "coordinate") -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise cc.ChaosSecurityError("COORD_INVALID", f"{label} must be a finite int or float (bool rejected)")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise cc.ChaosSecurityError("COORD_INVALID", f"{label} must be finite")
+    return fval
+
+
+def _strict_integral_ms(val: Any, label: str, *, min_ms: int, max_ms: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"{label} must be an integer in [{min_ms}, {max_ms}]")
+    if val < min_ms or val > max_ms:
+        raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"{label} must be in [{min_ms}, {max_ms}]")
+    return val
+
+
+def validate_norm1000_coord(val: Any) -> float:
+    """Validate a single `norm1000` coordinate, rejecting bool, NaN, Inf, < 0, and > 1000."""
+    fval = _strict_finite_number(val, "norm1000 coordinate")
+    if fval < 0.0 or fval > 1000.0:
+        raise cc.ChaosSecurityError("COORD_INVALID", f"norm1000 coordinate {fval} outside [0, 1000]")
+    return fval
+
+
+def convert_desktop_coords(
+    x: Any,
+    y: Any,
+    *,
+    from_space: str = "px",
+    to_space: str = "px",
+    screen_width: float | None = None,
+    screen_height: float | None = None,
+    scale_factor: float = 1.0,
+) -> tuple[float, float]:
+    """Convert `(x, y)` across `px`, `dp`, and `norm1000` with strict numeric validation."""
+    src = str(from_space or "").strip().lower()
+    dst = str(to_space or "").strip().lower()
+    if src not in _VALID_COORD_SPACES or dst not in _VALID_COORD_SPACES:
+        raise cc.ChaosSecurityError("COORD_INVALID", f"Unsupported coordinate space conversion {src!r}->{dst!r}")
+    sf = _strict_finite_number(scale_factor, "scale_factor")
+    if sf <= 0.0:
+        raise cc.ChaosSecurityError("COORD_INVALID", "scale_factor must be > 0")
+    fx = validate_norm1000_coord(x) if src == "norm1000" else _strict_finite_number(x, "x")
+    fy = validate_norm1000_coord(y) if src == "norm1000" else _strict_finite_number(y, "y")
+    if src == dst:
+        return (fx, fy)
+
+    # Convert source -> px
+    if src == "px":
+        px, py = fx, fy
+    elif src == "dp":
+        px, py = fx * sf, fy * sf
+    else:
+        if screen_width is None or screen_height is None:
+            raise cc.ChaosSecurityError("COORD_INVALID", "screen_width and screen_height required for norm1000")
+        sw = _strict_finite_number(screen_width, "screen_width")
+        sh = _strict_finite_number(screen_height, "screen_height")
+        if sw <= 0.0 or sh <= 0.0:
+            raise cc.ChaosSecurityError("COORD_INVALID", "screen_width and screen_height must be > 0")
+        px, py = (fx / 1000.0) * sw, (fy / 1000.0) * sh
+
+    # Convert px -> destination
+    if dst == "px":
+        return (px, py)
+    if dst == "dp":
+        return (px / sf, py / sf)
+    if screen_width is None or screen_height is None:
+        raise cc.ChaosSecurityError("COORD_INVALID", "screen_width and screen_height required for norm1000")
+    sw = _strict_finite_number(screen_width, "screen_width")
+    sh = _strict_finite_number(screen_height, "screen_height")
+    if sw <= 0.0 or sh <= 0.0:
+        raise cc.ChaosSecurityError("COORD_INVALID", "screen_width and screen_height must be > 0")
+    nx = validate_norm1000_coord((px / sw) * 1000.0)
+    ny = validate_norm1000_coord((py / sh) * 1000.0)
+    return (nx, ny)
+
+
+def _normalize_node_bounds(
+    raw_bounds: Any,
+    *,
+    coord_space: str,
+    screen_width: float | None,
+    screen_height: float | None,
+    scale_factor: float,
+) -> list[float]:
+    if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) != 4:
+        return [0.0, 0.0, 0.0, 0.0]
+    l_raw, t_raw, r_raw, b_raw = raw_bounds
+    if coord_space == "norm1000":
+        if screen_width is not None and screen_height is not None:
+            l_out, t_out = convert_desktop_coords(
+                l_raw, t_raw, from_space="px", to_space="norm1000",
+                screen_width=screen_width, screen_height=screen_height, scale_factor=scale_factor,
+            )
+            r_out, b_out = convert_desktop_coords(
+                r_raw, b_raw, from_space="px", to_space="norm1000",
+                screen_width=screen_width, screen_height=screen_height, scale_factor=scale_factor,
+            )
+        else:
+            l_out = validate_norm1000_coord(l_raw)
+            t_out = validate_norm1000_coord(t_raw)
+            r_out = validate_norm1000_coord(r_raw)
+            b_out = validate_norm1000_coord(b_raw)
+        return [round(l_out, 2), round(t_out, 2), round(r_out, 2), round(b_out, 2)]
+    if coord_space == "dp":
+        l_out, t_out = convert_desktop_coords(l_raw, t_raw, from_space="px", to_space="dp", scale_factor=scale_factor)
+        r_out, b_out = convert_desktop_coords(r_raw, b_raw, from_space="px", to_space="dp", scale_factor=scale_factor)
+        return [round(l_out, 2), round(t_out, 2), round(r_out, 2), round(b_out, 2)]
+    return [
+        _strict_finite_number(l_raw, "bounds[0]"),
+        _strict_finite_number(t_raw, "bounds[1]"),
+        _strict_finite_number(r_raw, "bounds[2]"),
+        _strict_finite_number(b_raw, "bounds[3]"),
+    ]
+
+
+def compact_desktop_tree(
+    nodes: Iterable[Any],
+    *,
+    coord_space: str = "px",
+    screen_width: float | None = None,
+    screen_height: float | None = None,
+    scale_factor: float = 1.0,
+    max_nodes: int = 80,
+    without_repeats: bool = True,
+) -> dict[str, Any]:
+    """Compact desktop UI nodes with redaction, dedupe, transitive row-order sort, and taint wrap."""
+    space = str(coord_space or "").strip().lower()
+    if space not in _VALID_COORD_SPACES:
+        raise cc.ChaosSecurityError("COORD_INVALID", f"Unsupported coord_space {coord_space!r}")
+    limit = max(1, min(500, int(max_nodes)))
+
+    cleaned: list[dict[str, Any]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    for raw in nodes or ():
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("occluded") is True:
+            continue
+        role_raw = str(raw.get("role") or "").strip()
+        role_low = role_raw.lower()
+        is_pw = bool(
+            raw.get("password") is True
+            or raw.get("is_password") is True
+            or raw.get("isPassword") is True
+            or raw.get("masked") is True
+            or role_low in ("password text", "axsecuretextfield")
+        )
+        bounds = _normalize_node_bounds(
+            raw.get("bounds"),
+            coord_space=space,
+            screen_width=screen_width,
+            screen_height=screen_height,
+            scale_factor=scale_factor,
+        )
+        name_val = "" if is_pw else str(raw.get("name") or "")
+        text_val = "" if is_pw else str(raw.get("text") or name_val)
+        node_id = str(raw.get("id") or "")
+        node_entry: dict[str, Any] = {
+            "name": name_val,
+            "text": text_val,
+            "role": role_raw,
+            "id": node_id,
+            "password": is_pw,
+            "enabled": bool(raw.get("enabled", True)),
+            "bounds": bounds,
+        }
+        if raw.get("masked") is True:
+            node_entry["masked"] = True
+        for extra_k in ("app", "window_title", "class", "executable"):
+            if isinstance(raw.get(extra_k), str):
+                node_entry[extra_k] = "" if is_pw else raw[extra_k]
+        node_entry = scrub_sensitive_telemetry(node_entry)
+        if without_repeats:
+            dedupe_key = (
+                node_entry.get("role", ""),
+                node_entry.get("id", ""),
+                node_entry.get("name", ""),
+                node_entry.get("text", ""),
+                tuple(bounds),
+            )
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+        cleaned.append(node_entry)
+
+    # Strict transitive total-order row sort: (top, left, bottom, right, role, id, name)
+    cleaned.sort(
+        key=lambda n: (
+            n["bounds"][1],
+            n["bounds"][0],
+            n["bounds"][3],
+            n["bounds"][2],
+            str(n.get("role") or ""),
+            str(n.get("id") or ""),
+            str(n.get("name") or ""),
+        )
+    )
+    compacted: list[dict[str, Any]] = []
+    for idx, node in enumerate(cleaned[:limit], start=1):
+        row = dict(node)
+        row["ref"] = f"@n{idx}"
+        compacted.append(row)
+
+    payload = {
+        "ok": True,
+        "coord_space": space,
+        "node_count": len(compacted),
+        "nodes": compacted,
+    }
+    return wrap_untrusted_screen_content(payload, content_origin="desktop_ui_tree")
+
+
+def clipboard_paste_with_restore(
+    text: str,
+    *,
+    read_clipboard_fn: Callable[[], str | None],
+    write_clipboard_fn: Callable[[str], Any],
+    paste_fn: Callable[[], dict[str, Any] | bool | None],
+    clear_clipboard_fn: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Paste Unicode/Arabic/emoji text via clipboard while preserving and restoring prior clipboard."""
+    if not isinstance(text, str):
+        raise cc.ChaosSecurityError("PAYLOAD_INVALID", "clipboard paste text must be a string")
+    if len(text) > _MAX_DESKTOP_CLIPBOARD_LEN:
+        raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"clipboard paste text exceeds {_MAX_DESKTOP_CLIPBOARD_LEN} chars")
+    try:
+        original = read_clipboard_fn()
+    except Exception:
+        original = None
+    if original is None or not isinstance(original, str):
+        return {
+            "ok": False,
+            "error_code": "UNSUPPORTED_BACKEND",
+            "error": "Clipboard read unavailable; refusing paste to preserve user clipboard",
+            "clipboard_restored": True,
+        }
+
+    wrote = False
+    restored = False
+    paste_ok = False
+    paste_err = ""
+    try:
+        write_clipboard_fn(text)
+        wrote = True
+    except Exception as exc:
+        try:
+            if clear_clipboard_fn is not None:
+                clear_clipboard_fn()
+            else:
+                write_clipboard_fn(original)
+            restored = True
+        except Exception:
+            restored = False
+        return {
+            "ok": False,
+            "error_code": "BACKEND_EXEC_FAILED",
+            "error": scrub_sensitive_telemetry(f"Clipboard write failed: {exc}"),
+            "clipboard_restored": restored,
+        }
+
+    try:
+        res = paste_fn()
+        if isinstance(res, dict):
+            paste_ok = bool(res.get("ok", True))
+            if not paste_ok:
+                paste_err = scrub_sensitive_telemetry(str(res.get("error") or res.get("error_code") or "paste failed"))
+        elif res is None:
+            paste_ok = True
+        else:
+            paste_ok = bool(res)
+    except Exception as exc:
+        paste_ok = False
+        paste_err = scrub_sensitive_telemetry(str(exc))
+    finally:
+        if wrote:
+            try:
+                write_clipboard_fn(original)
+                restored = True
+            except Exception:
+                restored = False
+
+    out: dict[str, Any] = {
+        "ok": paste_ok,
+        "pasted_length": len(text),
+        "clipboard_restored": restored,
+    }
+    if not paste_ok:
+        out["error_code"] = "BACKEND_EXEC_FAILED"
+        out["error"] = paste_err or "Clipboard paste action failed"
+    return out
+
+
+def build_guide_overlay_spec(
+    annotations: list[dict[str, Any]] | None = None,
+    *,
+    label: str = "",
+    clear: bool = False,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Build a least-privilege click-through desktop Guide HUD overlay spec (no live window spawned)."""
+    plat = detect_desktop_platform(platform_name)
+    flags_map = {
+        "linux": ["override-redirect", "input-shape-empty", "no-accept-focus"],
+        "windows": ["WS_EX_LAYERED", "WS_EX_TRANSPARENT", "WS_EX_NOACTIVATE", "WS_EX_TOPMOST"],
+        "macos": ["ignoresMouseEvents=true", "canBecomeKey=false", "floatingLevel"],
+    }
+    safe_items: list[dict[str, Any]] = []
+    if not clear and annotations:
+        for raw in list(annotations)[:32]:
+            if not isinstance(raw, dict):
+                continue
+            item: dict[str, Any] = {"label": scrub_sensitive_telemetry(str(raw.get("label") or ""))[:128]}
+            if isinstance(raw.get("bounds"), (list, tuple)) and len(raw["bounds"]) == 4:
+                item["bounds"] = [_strict_finite_number(v, "annotation.bounds") for v in raw["bounds"]]
+            safe_items.append(item)
+    return {
+        "ok": False,
+        "error_code": "UNSUPPORTED_BACKEND",
+        "platform": plat,
+        "execution_surface": "guide",
+        "click_through": True,
+        "focus_stolen": False,
+        "requires_elevation": False,
+        "clear": bool(clear),
+        "label": scrub_sensitive_telemetry(str(label or ""))[:128],
+        "window_flags": list(flags_map.get(plat, flags_map["linux"])),
+        "annotations": safe_items,
+    }
+
+
+def validate_desktop_deeplink(uri: str) -> str:
+    """Strictly validate desktop deeplink URI (https/http only; reject intent://, file://, metachars)."""
+    if not isinstance(uri, str):
+        raise cc.ChaosSecurityError("DEEPLINK_FORBIDDEN", "deeplink URI must be a string")
+    clean = uri.strip()
+    if not clean or len(clean) > _MAX_DEEPLINK_LEN:
+        raise cc.ChaosSecurityError("DEEPLINK_FORBIDDEN", "deeplink URI empty or oversized")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _SHELL_META_CHARS for ch in clean):
+        raise cc.ChaosSecurityError("DEEPLINK_FORBIDDEN", "deeplink URI contains forbidden control/shell character")
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme.lower() not in ALLOWED_DEEPLINK_SCHEMES or not parsed.netloc:
+        raise cc.ChaosSecurityError(
+            "DEEPLINK_FORBIDDEN",
+            f"Disallowed deeplink scheme {parsed.scheme!r} (allowed: {sorted(ALLOWED_DEEPLINK_SCHEMES)})",
+        )
+    return clean
+
+
+def build_app_launch_argv(app_id: str, *, platform_name: str | None = None) -> list[str]:
+    """Build a `shell=False` argv list for desktop `app.launch` with strict app ID validation."""
+    if not isinstance(app_id, str):
+        raise cc.ChaosSecurityError("PAYLOAD_INVALID", "app_id must be a string")
+    clean = app_id.strip()
+    if (
+        not clean
+        or clean.startswith("-")
+        or ".." in clean
+        or "/" in clean
+        or "\\" in clean
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _SHELL_META_CHARS for ch in clean)
+        or not _SAFE_APP_ID_RE.fullmatch(clean)
+    ):
+        raise cc.ChaosSecurityError("CWE78_CMD_REJECTED", f"Unsafe desktop app_id {app_id!r}")
+    plat = detect_desktop_platform(platform_name)
+    if plat == "macos":
+        return ["open", "-a", clean]
+    if plat == "windows":
+        return ["explorer.exe", f"shell:AppsFolder\\{clean}"]
+    return ["gtk-launch", clean]
+
+
+def build_deeplink_argv(uri: str, *, platform_name: str | None = None) -> list[str]:
+    """Build a `shell=False` argv list for desktop `app.deeplink` with strict URI scheme enforcement."""
+    clean = validate_desktop_deeplink(uri)
+    plat = detect_desktop_platform(platform_name)
+    if plat == "macos":
+        return ["open", clean]
+    if plat == "windows":
+        return ["rundll32.exe", "url.dll,FileProtocolHandler", clean]
+    return ["xdg-open", clean]
+
+
+def _normalize_blocked_token(raw: str) -> str:
+    return _strip_invisible(raw).strip().lower()
+
+
+def _blocked_apps_path(secrets_dir: str | Path) -> Path:
+    return Path(secrets_dir).expanduser().resolve() / "blocked_apps.json"
+
+
+def _extract_blocked_tokens(doc: dict[str, Any]) -> frozenset[str]:
+    reject_bypass_flags(doc, "blocked_apps.json")
+    tokens: set[str] = set()
+    allowed_fields = ("blocked_apps", "titles", "classes", "executables", "apps", "packages")
+    for key in allowed_fields:
+        val = doc.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, list):
+            raise cc.ChaosSecurityError("BLOCKED_APPS_INVALID", f"blocked_apps.json '{key}' must be a list")
+        for item in val:
+            if not isinstance(item, str):
+                raise cc.ChaosSecurityError("BLOCKED_APPS_INVALID", f"blocked_apps.json '{key}' entries must be strings")
+            norm = _normalize_blocked_token(item)
+            if norm:
+                tokens.add(norm)
+    return frozenset(tokens)
+
+
+def load_blocked_apps(secrets_dir: str | Path) -> frozenset[str]:
+    """Load owner-blocked desktop app titles/classes/executables strictly via core/safe_fs.py."""
+    path = _blocked_apps_path(secrets_dir)
+    if not os.path.lexists(path):
+        return frozenset()
+    raw = read_regular_file(path, limit=_MAX_BLOCKED_APPS_BYTES)
+    if raw is None:
+        raise cc.ChaosSecurityError(
+            "BLOCKED_APPS_INVALID",
+            f"Refusing non-regular, symlink, FIFO, or oversized blocked_apps.json: {path.name}",
+        )
+    try:
+        doc = parse_json_strict_bytes(raw)
+    except ValueError as exc:
+        raise cc.ChaosSecurityError("BLOCKED_APPS_INVALID", f"Invalid blocked_apps.json: {exc}") from exc
+    return _extract_blocked_tokens(doc)
+
+
+def save_blocked_apps(
+    secrets_dir: str | Path,
+    apps: Iterable[str],
+    *,
+    merge_existing: bool = True,
+) -> frozenset[str]:
+    """Persist owner-blocked desktop apps atomically (`0600`, union-only by default)."""
+    merged: set[str] = set(load_blocked_apps(secrets_dir)) if merge_existing else set()
+    for item in apps:
+        if not isinstance(item, str):
+            raise cc.ChaosSecurityError("BLOCKED_APPS_INVALID", "blocked app entries must be strings")
+        norm = _normalize_blocked_token(item)
+        if norm:
+            merged.add(norm)
+    result = frozenset(merged)
+    payload = json.dumps({"blocked_apps": sorted(result)}, indent=2, sort_keys=True) + "\n"
+    atomic_write_regular_file(_blocked_apps_path(secrets_dir), payload.encode("utf-8"), mode=0o600)
+    return result
+
+
+def is_blocked_desktop_app(target: str | dict[str, Any] | None, blocked_apps: Iterable[str]) -> bool:
+    """Return True if any title/app/class/executable field matches an owner-blocked token."""
+    norm_blocks = {_normalize_blocked_token(b) for b in blocked_apps if isinstance(b, str) and _normalize_blocked_token(b)}
+    if not norm_blocks or target is None:
+        return False
+    candidates: list[str] = []
+    if isinstance(target, str):
+        candidates.append(target)
+    elif isinstance(target, dict):
+        for k in ("window_title", "title", "app", "app_id", "package", "class", "executable", "selector"):
+            v = target.get(k)
+            if isinstance(v, str) and v:
+                candidates.append(v)
+    for raw_c in candidates:
+        low = _normalize_blocked_token(raw_c)
+        if not low:
+            continue
+        if any(blk in low for blk in norm_blocks):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Cross-OS Desktop UI & Accessibility Adapters (Linux / Windows / macOS)
 # ---------------------------------------------------------------------------
 
@@ -251,7 +736,7 @@ _DEFAULT_BACKEND_TIMEOUT_S = 10.0
 _MAX_PORTAL_TOKEN_BYTES = 4_096
 
 _LINUX_ATSPI_SCRIPT = (
-    "import json, sys\n"
+    "import json, math, sys\n"
     "req = json.loads(sys.stdin.read() or '{}')\n"
     "op = req.get('op', '')\n"
     "try:\n"
@@ -261,15 +746,45 @@ _LINUX_ATSPI_SCRIPT = (
     "except Exception as exc:\n"
     "    print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': str(exc)}))\n"
     "    sys.exit(0)\n"
-    "def _walk(acc, out, limit):\n"
-    "    if acc is None or len(out) >= limit:\n"
-    "        return\n"
+    "def _safe_extents(acc):\n"
+    "    try:\n"
+    "        ext = acc.get_extents(Atspi.CoordType.SCREEN)\n"
+    "        if ext is not None:\n"
+    "            return [int(ext.x), int(ext.y), int(ext.x + ext.width), int(ext.y + ext.height)]\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    return [0, 0, 0, 0]\n"
+    "def _active_window_title(desk_obj):\n"
+    "    act_st = getattr(getattr(Atspi, 'StateType', None), 'ACTIVE', None)\n"
+    "    if act_st is None:\n"
+    "        return ''\n"
+    "    try:\n"
+    "        ac = desk_obj.get_child_count()\n"
+    "    except Exception:\n"
+    "        return ''\n"
+    "    for i in range(min(ac, 64)):\n"
+    "        try:\n"
+    "            app = desk_obj.get_child_at_index(i)\n"
+    "            if app is None:\n"
+    "                continue\n"
+    "            wc = app.get_child_count()\n"
+    "        except Exception:\n"
+    "            continue\n"
+    "        for j in range(min(wc, 32)):\n"
+    "            try:\n"
+    "                w = app.get_child_at_index(j)\n"
+    "                ss = w.get_state_set() if w is not None else None\n"
+    "                if ss is not None and ss.contains(act_st):\n"
+    "                    return w.get_name() or ''\n"
+    "            except Exception:\n"
+    "                continue\n"
+    "    return ''\n"
+    "def _node_meta(acc):\n"
     "    name = ''\n"
     "    role = ''\n"
     "    role_ok = False\n"
     "    state_ok = False\n"
     "    txt = ''\n"
-    "    bounds = [0, 0, 0, 0]\n"
     "    enabled = False\n"
     "    try:\n"
     "        name = acc.get_name() or ''\n"
@@ -300,16 +815,15 @@ _LINUX_ATSPI_SCRIPT = (
     "                    txt = ti.get_text(0, cnt) or ''\n"
     "        except Exception:\n"
     "            pass\n"
-    "    try:\n"
-    "        ext = acc.get_extents(Atspi.CoordType.SCREEN)\n"
-    "        if ext is not None:\n"
-    "            bounds = [int(ext.x), int(ext.y), int(ext.x + ext.width), int(ext.y + ext.height)]\n"
-    "    except Exception:\n"
-    "        pass\n"
-    "    redact = is_pw or not role_ok\n"
-    "    out.append({'name': '' if redact else name, 'text': '' if redact else (txt or name),\n"
-    "                'role': role, 'password': is_pw, 'masked': (not role_ok or not state_ok),\n"
-    "                'enabled': enabled, 'bounds': bounds})\n"
+    "    redact = is_pw or not role_ok or not state_ok\n"
+    "    return {'name': '' if redact else name, 'text': '' if redact else (txt or name),\n"
+    "            'role': role, 'password': is_pw, 'masked': (not role_ok or not state_ok),\n"
+    "            'enabled': enabled, 'bounds': _safe_extents(acc)}, redact\n"
+    "def _walk(acc, out, limit, depth=0):\n"
+    "    if acc is None or len(out) >= limit or depth > 16:\n"
+    "        return\n"
+    "    meta, _redact = _node_meta(acc)\n"
+    "    out.append(meta)\n"
     "    try:\n"
     "        n = acc.get_child_count()\n"
     "    except Exception:\n"
@@ -321,7 +835,54 @@ _LINUX_ATSPI_SCRIPT = (
     "            child = acc.get_child_at_index(i)\n"
     "        except Exception:\n"
     "            continue\n"
-    "        _walk(child, out, limit)\n"
+    "        _walk(child, out, limit, depth + 1)\n"
+    "def _find_window(desk_obj, target):\n"
+    "    needle = (target or '').strip().lower()\n"
+    "    if not needle:\n"
+    "        return None, ''\n"
+    "    try:\n"
+    "        ac = desk_obj.get_child_count()\n"
+    "    except Exception:\n"
+    "        return None, ''\n"
+    "    for i in range(min(ac, 64)):\n"
+    "        try:\n"
+    "            app = desk_obj.get_child_at_index(i)\n"
+    "            app_name = (app.get_name() or '') if app is not None else ''\n"
+    "            wc = app.get_child_count() if app is not None else 0\n"
+    "        except Exception:\n"
+    "            continue\n"
+    "        for j in range(min(wc, 32)):\n"
+    "            try:\n"
+    "                w = app.get_child_at_index(j)\n"
+    "                wname = (w.get_name() or '') if w is not None else ''\n"
+    "                if w is not None and (needle in wname.lower() or needle in app_name.lower()):\n"
+    "                    return w, wname\n"
+    "            except Exception:\n"
+    "                continue\n"
+    "    return None, ''\n"
+    "def _find_acc(root_obj, selector, max_nodes=250, allow_pw=False):\n"
+    "    needle = (selector or '').strip().lower()\n"
+    "    if not needle:\n"
+    "        return None, None\n"
+    "    stack = [(root_obj, 0)]\n"
+    "    visited = 0\n"
+    "    while stack and visited < max_nodes:\n"
+    "        acc, depth = stack.pop()\n"
+    "        if acc is None or depth > 16:\n"
+    "            continue\n"
+    "        visited += 1\n"
+    "        meta, redact = _node_meta(acc)\n"
+    "        if (allow_pw or not redact):\n"
+    "            hay = ' '.join([meta.get('name', ''), meta.get('text', ''), meta.get('role', '')]).lower()\n"
+    "            if needle in hay:\n"
+    "                return acc, meta\n"
+    "        try:\n"
+    "            cnt = acc.get_child_count()\n"
+    "            for i in range(min(cnt, 64) - 1, -1, -1):\n"
+    "                stack.append((acc.get_child_at_index(i), depth + 1))\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "    return None, None\n"
     "try:\n"
     "    desk = Atspi.get_desktop(0)\n"
     "except Exception as exc:\n"
@@ -329,6 +890,8 @@ _LINUX_ATSPI_SCRIPT = (
     "    sys.exit(0)\n"
     "if op == 'window_list':\n"
     "    wins = []\n"
+    "    act_st = getattr(getattr(Atspi, 'StateType', None), 'ACTIVE', None)\n"
+    "    min_st = getattr(getattr(Atspi, 'StateType', None), 'ICONIFIED', None)\n"
     "    try:\n"
     "        app_count = desk.get_child_count()\n"
     "    except Exception:\n"
@@ -346,7 +909,17 @@ _LINUX_ATSPI_SCRIPT = (
     "            try:\n"
     "                w = app.get_child_at_index(j)\n"
     "                if w is not None:\n"
-    "                    wins.append({'app': app_name, 'title': w.get_name() or ''})\n"
+    "                    entry = {'app': app_name, 'title': w.get_name() or '', 'bounds': _safe_extents(w)}\n"
+    "                    try:\n"
+    "                        ss = w.get_state_set()\n"
+    "                        if ss is not None:\n"
+    "                            if act_st is not None:\n"
+    "                                entry['active'] = bool(ss.contains(act_st))\n"
+    "                            if min_st is not None:\n"
+    "                                entry['minimized'] = bool(ss.contains(min_st))\n"
+    "                    except Exception:\n"
+    "                        pass\n"
+    "                    wins.append(entry)\n"
     "            except Exception:\n"
     "                continue\n"
     "    print(json.dumps({'ok': True, 'windows': wins[:128]}))\n"
@@ -358,6 +931,110 @@ _LINUX_ATSPI_SCRIPT = (
     "        max_nodes = 80\n"
     "    _walk(desk, nodes, max_nodes)\n"
     "    print(json.dumps({'ok': True, 'nodes': nodes}))\n"
+    "elif op == 'focus_window':\n"
+    "    w, wname = _find_window(desk, req.get('target', ''))\n"
+    "    if w is None:\n"
+    "        print(json.dumps({'ok': False, 'error_code': 'ELEMENT_NOT_FOUND', 'error': 'window not found'}))\n"
+    "        sys.exit(0)\n"
+    "    before = _active_window_title(desk)\n"
+    "    comp = getattr(w, 'get_component_iface', lambda: None)()\n"
+    "    ok_focus = False\n"
+    "    if comp is not None and hasattr(comp, 'grab_focus'):\n"
+    "        ok_focus = bool(comp.grab_focus())\n"
+    "    else:\n"
+    "        act_if = getattr(w, 'get_action_iface', lambda: None)()\n"
+    "        if act_if is not None and act_if.get_n_actions() > 0:\n"
+    "            ok_focus = bool(act_if.do_action(0))\n"
+    "        else:\n"
+    "            print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': 'AT-SPI2 window focus interface unavailable'}))\n"
+    "            sys.exit(0)\n"
+    "    after = _active_window_title(desk)\n"
+    "    print(json.dumps({'ok': ok_focus, 'focused': wname or req.get('target', ''), 'focus_stolen': bool(before != after)}))\n"
+    "elif op in ('act_background', 'ui_replace_text', 'scroll'):\n"
+    "    action = 'replace_text' if op == 'ui_replace_text' else ('scroll' if op == 'scroll' else str(req.get('action') or 'invoke').lower())\n"
+    "    scope = desk\n"
+    "    if req.get('window_title'):\n"
+    "        win_obj, _ = _find_window(desk, req.get('window_title', ''))\n"
+    "        if win_obj is not None:\n"
+    "            scope = win_obj\n"
+    "    acc, meta = _find_acc(scope, req.get('selector', ''), allow_pw=(action == 'read'))\n"
+    "    if acc is None:\n"
+    "        print(json.dumps({'ok': False, 'error_code': 'ELEMENT_NOT_FOUND', 'error': 'target node not found'}))\n"
+    "        sys.exit(0)\n"
+    "    before = _active_window_title(desk)\n"
+    "    if action == 'read':\n"
+    "        after = _active_window_title(desk)\n"
+    "        print(json.dumps({'ok': True, 'value': meta.get('text', ''), 'focus_stolen': bool(before != after)}))\n"
+    "    elif action in ('invoke', 'click'):\n"
+    "        act_if = getattr(acc, 'get_action_iface', lambda: None)()\n"
+    "        if act_if is None or act_if.get_n_actions() <= 0:\n"
+    "            print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': 'AT-SPI2 Action interface unavailable'}))\n"
+    "            sys.exit(0)\n"
+    "        did = bool(act_if.do_action(0))\n"
+    "        after = _active_window_title(desk)\n"
+    "        print(json.dumps({'ok': did, 'focus_stolen': bool(before != after)}))\n"
+    "    elif action in ('set_value', 'replace_text'):\n"
+    "        if meta.get('password') or meta.get('masked'):\n"
+    "            print(json.dumps({'ok': False, 'error_code': 'PROTECTED_FIELD', 'error': 'refusing edit on protected/masked node'}))\n"
+    "            sys.exit(0)\n"
+    "        ed = getattr(acc, 'get_editable_text_iface', lambda: None)()\n"
+    "        if ed is None:\n"
+    "            print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': 'AT-SPI2 EditableText interface unavailable'}))\n"
+    "            sys.exit(0)\n"
+    "        val = str(req.get('text') if op == 'ui_replace_text' else req.get('value', ''))\n"
+    "        if hasattr(ed, 'set_text_contents'):\n"
+    "            did = bool(ed.set_text_contents(val))\n"
+    "        else:\n"
+    "            ti = getattr(acc, 'get_text_iface', lambda: None)()\n"
+    "            cur_len = int(ti.get_character_count()) if ti is not None else 0\n"
+    "            if cur_len > 0:\n"
+    "                ed.delete_text(0, cur_len)\n"
+    "            did = bool(ed.insert_text(0, val, len(val)))\n"
+    "        after = _active_window_title(desk)\n"
+    "        print(json.dumps({'ok': did, 'focus_stolen': bool(before != after)}))\n"
+    "    elif action == 'scroll':\n"
+    "        act_if = getattr(acc, 'get_action_iface', lambda: None)()\n"
+    "        if act_if is None:\n"
+    "            print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': 'AT-SPI2 scroll interface unavailable'}))\n"
+    "            sys.exit(0)\n"
+    "        dir_tok = str(req.get('value') or req.get('direction') or 'down').lower()\n"
+    "        picked = -1\n"
+    "        for idx in range(int(act_if.get_n_actions())):\n"
+    "            aname = str(act_if.get_action_name(idx) or '').lower()\n"
+    "            if 'scroll' in aname and dir_tok in aname:\n"
+    "                picked = idx\n"
+    "                break\n"
+    "        if picked < 0:\n"
+    "            print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': 'No matching AT-SPI2 scroll action'}))\n"
+    "            sys.exit(0)\n"
+    "        did = bool(act_if.do_action(picked))\n"
+    "        after = _active_window_title(desk)\n"
+    "        print(json.dumps({'ok': did, 'focus_stolen': bool(before != after)}))\n"
+    "    else:\n"
+    "        print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': f'AT-SPI2 action {action!r} unsupported'}))\n"
+    "elif op == 'key':\n"
+    "    gen_key = getattr(Atspi, 'generate_keyboard_event', None)\n"
+    "    kv = req.get('keyval')\n"
+    "    if gen_key is None or not isinstance(kv, int) or isinstance(kv, bool):\n"
+    "        print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': 'AT-SPI2 keyboard synthesis unavailable'}))\n"
+    "        sys.exit(0)\n"
+    "    before = _active_window_title(desk)\n"
+    "    ok_k = bool(gen_key(kv, None, Atspi.KeySynthType.SYM))\n"
+    "    after = _active_window_title(desk)\n"
+    "    print(json.dumps({'ok': ok_k, 'focus_stolen': bool(before != after)}))\n"
+    "elif op == 'drag':\n"
+    "    gen_m = getattr(Atspi, 'generate_mouse_event', None)\n"
+    "    if gen_m is None:\n"
+    "        print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': 'AT-SPI2 mouse drag synthesis unavailable'}))\n"
+    "        sys.exit(0)\n"
+    "    x1, y1, x2, y2 = req.get('x1'), req.get('y1'), req.get('x2'), req.get('y2')\n"
+    "    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in (x1, y1, x2, y2)):\n"
+    "        print(json.dumps({'ok': False, 'error_code': 'PAYLOAD_INVALID', 'error': 'invalid drag coordinates'}))\n"
+    "        sys.exit(0)\n"
+    "    before = _active_window_title(desk)\n"
+    "    ok_d = bool(gen_m(int(x1), int(y1), 'b1p')) and bool(gen_m(int(x2), int(y2), 'abs')) and bool(gen_m(int(x2), int(y2), 'b1r'))\n"
+    "    after = _active_window_title(desk)\n"
+    "    print(json.dumps({'ok': ok_d, 'focus_stolen': bool(before != after)}))\n"
     "else:\n"
     "    print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': f'AT-SPI2 op {op!r} requires interactive session'}))\n"
 )
@@ -371,27 +1048,143 @@ _WINDOWS_UIA_SCRIPT = (
     "$req = $raw | ConvertFrom-Json\n"
     "Add-Type -AssemblyName UIAutomationClient\n"
     "$root = [System.Windows.Automation.AutomationElement]::RootElement\n"
+    "function Get-UiaBounds($el) {\n"
+    "  try {\n"
+    "    $r = $el.Current.BoundingRectangle\n"
+    "    if (-not $r.IsEmpty -and -not [double]::IsNaN($r.Left) -and -not [double]::IsInfinity($r.Left) "
+    "-and -not [double]::IsNaN($r.Top) -and -not [double]::IsInfinity($r.Top) "
+    "-and -not [double]::IsNaN($r.Right) -and -not [double]::IsInfinity($r.Right) "
+    "-and -not [double]::IsNaN($r.Bottom) -and -not [double]::IsInfinity($r.Bottom)) {\n"
+    "      return @([int]$r.Left, [int]$r.Top, [int]$r.Right, [int]$r.Bottom)\n"
+    "    }\n"
+    "  } catch {}\n"
+    "  return @(0, 0, 0, 0)\n"
+    "}\n"
+    "function Get-ActiveWinTitle() {\n"
+    "  try {\n"
+    "    $fe = [System.Windows.Automation.AutomationElement]::FocusedElement\n"
+    "    if ($fe -ne $null) { return [string]$fe.Current.Name }\n"
+    "  } catch {}\n"
+    "  return ''\n"
+    "}\n"
+    "function Walk-UiaNode($el, [int]$depth, [int]$maxDepth, [int]$maxNodes, [System.Collections.ArrayList]$out) {\n"
+    "  if ($el -eq $null -or $depth -gt $maxDepth -or $out.Count -ge $maxNodes) { return }\n"
+    "  $isPw = $false\n"
+    "  try { $isPw = [bool]$el.Current.IsPassword } catch {}\n"
+    "  $nm = if ($isPw) { '' } else { try { [string]$el.Current.Name } catch { '' } }\n"
+    "  $role = try { [string]$el.Current.ControlType.ProgrammaticName } catch { '' }\n"
+    "  $aid = try { [string]$el.Current.AutomationId } catch { '' }\n"
+    "  $en = try { [bool]$el.Current.IsEnabled } catch { $false }\n"
+    "  [void]$out.Add(@{ name = $nm; text = $nm; role = $role; id = $aid; password = $isPw; enabled = $en; bounds = (Get-UiaBounds $el) })\n"
+    "  if ($depth -ge $maxDepth -or $out.Count -ge $maxNodes) { return }\n"
+    "  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker\n"
+    "  $child = try { $walker.GetFirstChild($el) } catch { $null }\n"
+    "  $seen = 0\n"
+    "  while ($child -ne $null -and $out.Count -lt $maxNodes -and $seen -lt 64) {\n"
+    "    $seen++\n"
+    "    Walk-UiaNode $child ($depth + 1) $maxDepth $maxNodes $out\n"
+    "    $child = try { $walker.GetNextSibling($child) } catch { $null }\n"
+    "  }\n"
+    "}\n"
+    "function Find-UiaEl($start, [string]$needle, [int]$maxDepth, [int]$maxNodes) {\n"
+    "  if ([string]::IsNullOrWhiteSpace($needle)) { return $null }\n"
+    "  $nl = $needle.ToLowerInvariant()\n"
+    "  $stack = New-Object System.Collections.Stack\n"
+    "  $stack.Push(@($start, 0))\n"
+    "  $visited = 0\n"
+    "  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker\n"
+    "  while ($stack.Count -gt 0 -and $visited -lt $maxNodes) {\n"
+    "    $pair = $stack.Pop()\n"
+    "    $cur = $pair[0]; $d = [int]$pair[1]\n"
+    "    if ($cur -eq $null -or $d -gt $maxDepth) { continue }\n"
+    "    $visited++\n"
+    "    $nm = try { [string]$cur.Current.Name } catch { '' }\n"
+    "    $aid = try { [string]$cur.Current.AutomationId } catch { '' }\n"
+    "    if (($nm.ToLowerInvariant().Contains($nl)) -or ($aid.ToLowerInvariant().Contains($nl))) { return $cur }\n"
+    "    if ($d -lt $maxDepth) {\n"
+    "      $ch = try { $walker.GetFirstChild($cur) } catch { $null }\n"
+    "      $cnt = 0\n"
+    "      while ($ch -ne $null -and $cnt -lt 64) {\n"
+    "        $cnt++\n"
+    "        $stack.Push(@($ch, $d + 1))\n"
+    "        $ch = try { $walker.GetNextSibling($ch) } catch { $null }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  return $null\n"
+    "}\n"
+    "$maxDepth = if ($req.max_depth) { [Math]::Max(1, [Math]::Min(16, [int]$req.max_depth)) } else { 8 }\n"
     "if ($req.op -eq 'window_list') {\n"
     "  $cond = New-Object System.Windows.Automation.PropertyCondition("
     "[System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
     "[System.Windows.Automation.ControlType]::Window)\n"
     "  $wins = @()\n"
     "  foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)) {\n"
-    "    $wins += @{ title = [string]$el.Current.Name; pid = [int]$el.Current.ProcessId }\n"
+    "    $isMin = $false\n"
+    "    $wp = $null\n"
+    "    if ($el.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) {\n"
+    "      $isMin = ($wp.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized)\n"
+    "    }\n"
+    "    $isAct = try { [bool]$el.Current.HasKeyboardFocus } catch { $false }\n"
+    "    $wins += @{ title = [string]$el.Current.Name; pid = [int]$el.Current.ProcessId; "
+    "bounds = (Get-UiaBounds $el); active = $isAct; minimized = $isMin }\n"
     "  }\n"
-    "  @{ ok = $true; windows = @($wins) } | ConvertTo-Json -Compress -Depth 4\n"
+    "  @{ ok = $true; windows = @($wins) } | ConvertTo-Json -Compress -Depth 5\n"
     "} elseif ($req.op -eq 'ui_tree') {\n"
-    "  $max = [Math]::Max(10, [Math]::Min(250, [int]$req.max_nodes))\n"
-    "  $nodes = @()\n"
-    "  $all = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)\n"
-    "  foreach ($el in $all) {\n"
-    "    if ($nodes.Count -ge $max) { break }\n"
-    "    $isPw = [bool]$el.Current.IsPassword\n"
-    "    $nm = if ($isPw) { '' } else { [string]$el.Current.Name }\n"
-    "    $nodes += @{ name = $nm; text = $nm; role = [string]$el.Current.ControlType.ProgrammaticName; "
-    "id = [string]$el.Current.AutomationId; password = $isPw; enabled = [bool]$el.Current.IsEnabled }\n"
+    "  $max = if ($req.max_nodes) { [Math]::Max(10, [Math]::Min(250, [int]$req.max_nodes)) } else { 80 }\n"
+    "  $nodes = New-Object System.Collections.ArrayList\n"
+    "  Walk-UiaNode $root 0 $maxDepth $max $nodes\n"
+    "  @{ ok = $true; nodes = @($nodes) } | ConvertTo-Json -Compress -Depth 5\n"
+    "} elseif ($req.op -eq 'focus_window') {\n"
+    "  $el = Find-UiaEl $root ([string]$req.target) 3 128\n"
+    "  if ($el -eq $null) { @{ ok = $false; error_code = 'ELEMENT_NOT_FOUND'; error = 'window not found' } | ConvertTo-Json -Compress; exit 0 }\n"
+    "  $before = Get-ActiveWinTitle\n"
+    "  $el.SetFocus()\n"
+    "  $after = Get-ActiveWinTitle\n"
+    "  @{ ok = $true; focused = [string]$el.Current.Name; focus_stolen = ($before -ne $after) } | ConvertTo-Json -Compress\n"
+    "} elseif ($req.op -in @('act_background', 'ui_replace_text', 'scroll')) {\n"
+    "  $act = if ($req.op -eq 'ui_replace_text') { 'replace_text' } elseif ($req.op -eq 'scroll') { 'scroll' } else { ([string]$req.action).ToLowerInvariant() }\n"
+    "  $scope = $root\n"
+    "  if ($req.window_title) { $winEl = Find-UiaEl $root ([string]$req.window_title) 3 128; if ($winEl -ne $null) { $scope = $winEl } }\n"
+    "  $el = Find-UiaEl $scope ([string]$req.selector) $maxDepth 250\n"
+    "  if ($el -eq $null) { @{ ok = $false; error_code = 'ELEMENT_NOT_FOUND'; error = 'element not found' } | ConvertTo-Json -Compress; exit 0 }\n"
+    "  $before = Get-ActiveWinTitle\n"
+    "  $isPw = try { [bool]$el.Current.IsPassword } catch { $false }\n"
+    "  $pat = $null\n"
+    "  if ($act -in @('invoke', 'click')) {\n"
+    "    if (-not $el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {\n"
+    "      @{ ok = $false; error_code = 'UNSUPPORTED_BACKEND'; error = 'InvokePattern unavailable' } | ConvertTo-Json -Compress; exit 0\n"
+    "    }\n"
+    "    $pat.Invoke()\n"
+    "    $after = Get-ActiveWinTitle\n"
+    "    @{ ok = $true; focus_stolen = ($before -ne $after) } | ConvertTo-Json -Compress\n"
+    "  } elseif ($act -in @('set_value', 'replace_text')) {\n"
+    "    if ($isPw) { @{ ok = $false; error_code = 'PROTECTED_FIELD'; error = 'refusing edit on password field' } | ConvertTo-Json -Compress; exit 0 }\n"
+    "    if (-not $el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {\n"
+    "      @{ ok = $false; error_code = 'UNSUPPORTED_BACKEND'; error = 'ValuePattern unavailable' } | ConvertTo-Json -Compress; exit 0\n"
+    "    }\n"
+    "    $val = if ($req.op -eq 'ui_replace_text') { [string]$req.text } else { [string]$req.value }\n"
+    "    $pat.SetValue($val)\n"
+    "    $after = Get-ActiveWinTitle\n"
+    "    @{ ok = $true; focus_stolen = ($before -ne $after) } | ConvertTo-Json -Compress\n"
+    "  } elseif ($act -eq 'scroll') {\n"
+    "    if (-not $el.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pat)) {\n"
+    "      @{ ok = $false; error_code = 'UNSUPPORTED_BACKEND'; error = 'ScrollPattern unavailable' } | ConvertTo-Json -Compress; exit 0\n"
+    "    }\n"
+    "    $dir = ([string]$req.value).ToLowerInvariant()\n"
+    "    if ($dir -eq 'up') { $pat.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::SmallDecrement) }\n"
+    "    elseif ($dir -eq 'left') { $pat.Scroll([System.Windows.Automation.ScrollAmount]::SmallDecrement, [System.Windows.Automation.ScrollAmount]::NoAmount) }\n"
+    "    elseif ($dir -eq 'right') { $pat.Scroll([System.Windows.Automation.ScrollAmount]::SmallIncrement, [System.Windows.Automation.ScrollAmount]::NoAmount) }\n"
+    "    else { $pat.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::SmallIncrement) }\n"
+    "    $after = Get-ActiveWinTitle\n"
+    "    @{ ok = $true; focus_stolen = ($before -ne $after) } | ConvertTo-Json -Compress\n"
+    "  } elseif ($act -eq 'read') {\n"
+    "    $outVal = if ($isPw) { '' } else { [string]$el.Current.Name }\n"
+    "    $after = Get-ActiveWinTitle\n"
+    "    @{ ok = $true; value = $outVal; focus_stolen = ($before -ne $after) } | ConvertTo-Json -Compress\n"
+    "  } else {\n"
+    "    @{ ok = $false; error_code = 'UNSUPPORTED_BACKEND'; error = ('UIA action unsupported: ' + $act) } | ConvertTo-Json -Compress\n"
     "  }\n"
-    "  @{ ok = $true; nodes = @($nodes) } | ConvertTo-Json -Compress -Depth 4\n"
     "} else {\n"
     "  @{ ok = $false; error_code = 'UNSUPPORTED_BACKEND'; error = ('UIA op unsupported: ' + $req.op) } | ConvertTo-Json -Compress\n"
     "}\n"
@@ -402,14 +1195,163 @@ _MACOS_AX_SCRIPT = (
     "var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;\n"
     "var raw = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js || '{}';\n"
     "var req = JSON.parse(raw.trim() || '{}');\n"
-    "var se = Application('System Events');\n"
-    "if (req.op === 'window_list') {\n"
-    "  var procs = se.applicationProcesses.whose({backgroundOnly: false});\n"
-    "  var names = procs.name();\n"
-    "  var wins = names.map(function(n) { return { app: String(n), title: String(n) }; });\n"
-    "  JSON.stringify({ ok: true, windows: wins.slice(0, 128) });\n"
-    "} else {\n"
-    "  JSON.stringify({ ok: false, error_code: 'UNSUPPORTED_BACKEND', error: 'AX op unsupported: ' + String(req.op) });\n"
+    "function isTccError(err) {\n"
+    "  var m = String(err || '').toLowerCase();\n"
+    "  return m.indexOf('-1719') >= 0 || m.indexOf('-25211') >= 0 || m.indexOf('not allowed') >= 0 || m.indexOf('assistive') >= 0 || m.indexOf('accessibility') >= 0 || m.indexOf('permission') >= 0;\n"
+    "}\n"
+    "function safeBounds(el) {\n"
+    "  try {\n"
+    "    var p = el.position();\n"
+    "    var s = el.size();\n"
+    "    if (p && s && p.length === 2 && s.length === 2) {\n"
+    "      return [Math.round(p[0]), Math.round(p[1]), Math.round(p[0] + s[0]), Math.round(p[1] + s[1])];\n"
+    "    }\n"
+    "  } catch (e) {}\n"
+    "  return [0, 0, 0, 0];\n"
+    "}\n"
+    "function activeWinTitle(se) {\n"
+    "  try {\n"
+    "    var fp = se.applicationProcesses.whose({frontmost: true});\n"
+    "    if (fp.length > 0) {\n"
+    "      var ws = fp[0].windows();\n"
+    "      if (ws.length > 0) return String(ws[0].name() || '');\n"
+    "      return String(fp[0].name() || '');\n"
+    "    }\n"
+    "  } catch (e) {}\n"
+    "  return '';\n"
+    "}\n"
+    "function isSecureEl(el, roleStr) {\n"
+    "  var r = String(roleStr || '').toLowerCase();\n"
+    "  if (r.indexOf('secure') >= 0 || r.indexOf('password') >= 0) return true;\n"
+    "  try {\n"
+    "    var rd = String(el.roleDescription() || '').toLowerCase();\n"
+    "    if (rd.indexOf('secure') >= 0 || rd.indexOf('password') >= 0) return true;\n"
+    "  } catch (e) {}\n"
+    "  return false;\n"
+    "}\n"
+    "function walkAx(el, out, limit, depth, maxDepth) {\n"
+    "  if (!el || out.length >= limit || depth > maxDepth) return;\n"
+    "  var role = '', nm = '', en = true;\n"
+    "  try { role = String(el.role() || ''); } catch (e) {}\n"
+    "  var isPw = isSecureEl(el, role);\n"
+    "  try { nm = isPw ? '' : String(el.title() || el.name() || el.description() || ''); } catch (e) {}\n"
+    "  try { en = Boolean(el.enabled()); } catch (e) {}\n"
+    "  out.push({ name: nm, text: nm, role: role, password: isPw, enabled: en, bounds: safeBounds(el) });\n"
+    "  if (depth >= maxDepth || out.length >= limit) return;\n"
+    "  var kids = [];\n"
+    "  try { kids = el.uiElements(); } catch (e) { kids = []; }\n"
+    "  for (var i = 0; i < Math.min(kids.length, 64) && out.length < limit; i++) {\n"
+    "    walkAx(kids[i], out, limit, depth + 1, maxDepth);\n"
+    "  }\n"
+    "}\n"
+    "function findAx(el, needle, depth, maxDepth, state) {\n"
+    "  if (!el || depth > maxDepth || state.visited >= 250) return null;\n"
+    "  state.visited++;\n"
+    "  var role = '', nm = '';\n"
+    "  try { role = String(el.role() || ''); } catch (e) {}\n"
+    "  var isPw = isSecureEl(el, role);\n"
+    "  try { nm = isPw ? '' : String(el.title() || el.name() || el.description() || ''); } catch (e) {}\n"
+    "  if (!isPw && nm.toLowerCase().indexOf(needle) >= 0) return { el: el, role: role, name: nm, password: isPw };\n"
+    "  var kids = [];\n"
+    "  try { kids = el.uiElements(); } catch (e) { kids = []; }\n"
+    "  for (var i = 0; i < Math.min(kids.length, 64); i++) {\n"
+    "    var hit = findAx(kids[i], needle, depth + 1, maxDepth, state);\n"
+    "    if (hit) return hit;\n"
+    "  }\n"
+    "  return null;\n"
+    "}\n"
+    "try {\n"
+    "  var se = Application('System Events');\n"
+    "  if (req.op === 'window_list') {\n"
+    "    var procs = se.applicationProcesses.whose({backgroundOnly: false});\n"
+    "    var wins = [];\n"
+    "    for (var i = 0; i < Math.min(procs.length, 64); i++) {\n"
+    "      var p = procs[i];\n"
+    "      var appName = String(p.name() || '');\n"
+    "      var isFront = false;\n"
+    "      try { isFront = Boolean(p.frontmost()); } catch (e) {}\n"
+    "      var pWins = [];\n"
+    "      try { pWins = p.windows(); } catch (e) { pWins = []; }\n"
+    "      if (pWins.length === 0) {\n"
+    "        wins.push({ app: appName, title: appName, active: isFront, minimized: false, bounds: [0, 0, 0, 0] });\n"
+    "      } else {\n"
+    "        for (var j = 0; j < Math.min(pWins.length, 16); j++) {\n"
+    "          var w = pWins[j];\n"
+    "          var isMin = false;\n"
+    "          try { isMin = Boolean(w.attributes.byName('AXMinimized').value()); } catch (e) {}\n"
+    "          wins.push({ app: appName, title: String(w.name() || appName), active: isFront && j === 0, minimized: isMin, bounds: safeBounds(w) });\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "    JSON.stringify({ ok: true, windows: wins.slice(0, 128) });\n"
+    "  } else if (req.op === 'ui_tree') {\n"
+    "    var maxNodes = Math.max(10, Math.min(250, Number(req.max_nodes || 80)));\n"
+    "    var maxDepth = Math.max(1, Math.min(12, Number(req.max_depth || 6)));\n"
+    "    var nodes = [];\n"
+    "    var fp = se.applicationProcesses.whose({frontmost: true});\n"
+    "    for (var i = 0; i < fp.length && nodes.length < maxNodes; i++) {\n"
+    "      var ws = fp[i].windows();\n"
+    "      for (var j = 0; j < ws.length && nodes.length < maxNodes; j++) {\n"
+    "        walkAx(ws[j], nodes, maxNodes, 0, maxDepth);\n"
+    "      }\n"
+    "    }\n"
+    "    JSON.stringify({ ok: true, nodes: nodes });\n"
+    "  } else if (req.op === 'focus_window') {\n"
+    "    var needle = String(req.target || '').trim().toLowerCase();\n"
+    "    var before = activeWinTitle(se);\n"
+    "    var procs = se.applicationProcesses.whose({backgroundOnly: false});\n"
+    "    var matched = null;\n"
+    "    for (var i = 0; i < procs.length; i++) {\n"
+    "      var p = procs[i];\n"
+    "      if (String(p.name() || '').toLowerCase().indexOf(needle) >= 0) { p.frontmost = true; matched = String(p.name()); break; }\n"
+    "      var ws = p.windows();\n"
+    "      for (var j = 0; j < ws.length; j++) {\n"
+    "        if (String(ws[j].name() || '').toLowerCase().indexOf(needle) >= 0) {\n"
+    "          p.frontmost = true;\n"
+    "          try { ws[j].actions.byName('AXRaise').perform(); } catch (e) {}\n"
+    "          matched = String(ws[j].name());\n"
+    "          break;\n"
+    "        }\n"
+    "      }\n"
+    "      if (matched) break;\n"
+    "    }\n"
+    "    if (!matched) { JSON.stringify({ ok: false, error_code: 'ELEMENT_NOT_FOUND', error: 'window not found' }); }\n"
+    "    else { var after = activeWinTitle(se); JSON.stringify({ ok: true, focused: matched, focus_stolen: before !== after }); }\n"
+    "  } else if (req.op === 'act_background' || req.op === 'ui_replace_text' || req.op === 'scroll') {\n"
+    "    var act = req.op === 'ui_replace_text' ? 'replace_text' : (req.op === 'scroll' ? 'scroll' : String(req.action || 'invoke').toLowerCase());\n"
+    "    var needle = String(req.selector || '').trim().toLowerCase();\n"
+    "    var before = activeWinTitle(se);\n"
+    "    var fp = se.applicationProcesses.whose({frontmost: true});\n"
+    "    var hit = null;\n"
+    "    for (var i = 0; i < fp.length && !hit; i++) {\n"
+    "      var ws = fp[i].windows();\n"
+    "      for (var j = 0; j < ws.length && !hit; j++) {\n"
+    "        hit = findAx(ws[j], needle, 0, 6, { visited: 0 });\n"
+    "      }\n"
+    "    }\n"
+    "    if (!hit) { JSON.stringify({ ok: false, error_code: 'ELEMENT_NOT_FOUND', error: 'element not found' }); }\n"
+    "    else if (act === 'invoke' || act === 'click') {\n"
+    "      hit.el.actions.byName('AXPress').perform();\n"
+    "      JSON.stringify({ ok: true, focus_stolen: before !== activeWinTitle(se) });\n"
+    "    } else if (act === 'set_value' || act === 'replace_text') {\n"
+    "      if (hit.password) { JSON.stringify({ ok: false, error_code: 'PROTECTED_FIELD', error: 'refusing edit on secure field' }); }\n"
+    "      else { hit.el.value = String(req.op === 'ui_replace_text' ? (req.text || '') : (req.value || '')); JSON.stringify({ ok: true, focus_stolen: before !== activeWinTitle(se) }); }\n"
+    "    } else if (act === 'scroll') {\n"
+    "      var d = String(req.value || 'down').toLowerCase();\n"
+    "      var axAct = d === 'up' ? 'AXScrollUpByPage' : 'AXScrollDownByPage';\n"
+    "      hit.el.actions.byName(axAct).perform();\n"
+    "      JSON.stringify({ ok: true, focus_stolen: before !== activeWinTitle(se) });\n"
+    "    } else if (act === 'read') {\n"
+    "      JSON.stringify({ ok: true, value: hit.password ? '' : hit.name, focus_stolen: before !== activeWinTitle(se) });\n"
+    "    } else {\n"
+    "      JSON.stringify({ ok: false, error_code: 'UNSUPPORTED_BACKEND', error: 'AX action unsupported: ' + act });\n"
+    "    }\n"
+    "  } else {\n"
+    "    JSON.stringify({ ok: false, error_code: 'UNSUPPORTED_BACKEND', error: 'AX op unsupported: ' + String(req.op) });\n"
+    "  }\n"
+    "} catch (err) {\n"
+    "  var code = isTccError(err) ? 'PERMISSION_MISSING' : 'UNSUPPORTED_BACKEND';\n"
+    "  JSON.stringify({ ok: false, error_code: code, error: String(err) });\n"
     "}\n"
 )
 
@@ -692,6 +1634,7 @@ class BaseDesktopUiAdapter:
             "platform": self.platform_name,
             "driver": self.backend_driver,
             "focused": clean,
+            "focus_stolen": bool(res.get("focus_stolen", True)),
         }
 
     def ui_tree(self, max_nodes: int = 80) -> dict[str, Any]:
@@ -730,6 +1673,117 @@ class BaseDesktopUiAdapter:
             "selector": selector,
             "replaced_length": len(text),
             "atomic_replace": True,
+            "focus_stolen": bool(res.get("focus_stolen", False)),
+        }
+
+    def scroll(self, direction: str = "down", selector: str = "", window_title: str = "") -> dict[str, Any]:
+        dir_norm = (direction or "down").strip().lower()
+        if dir_norm not in ("down", "up", "left", "right"):
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Invalid scroll direction {direction!r}")
+        argv = self._build_op_argv("scroll")
+        if argv is None:
+            return self._unsupported("ui.scroll", f"No scroll backend configured for {self.platform_name}")
+        res = self._invoke_backend(
+            "ui.scroll",
+            argv,
+            {"op": "scroll", "direction": dir_norm, "value": dir_norm, "selector": selector, "window_title": window_title},
+        )
+        if res.get("ok") is not True:
+            return res
+        return {
+            "ok": True,
+            "cmd": "ui.scroll",
+            "platform": self.platform_name,
+            "driver": self.backend_driver,
+            "direction": dir_norm,
+            "focus_stolen": bool(res.get("focus_stolen", False)),
+        }
+
+    def key(self, keycode: str, *, keyval: int | None = None, selector: str = "", window_title: str = "") -> dict[str, Any]:
+        argv = self._build_op_argv("key")
+        if argv is None:
+            return self._unsupported("ui.key", f"No key backend configured for {self.platform_name}")
+        payload: dict[str, Any] = {"op": "key", "keycode": keycode, "selector": selector, "window_title": window_title}
+        if keyval is not None:
+            payload["keyval"] = keyval
+        res = self._invoke_backend("ui.key", argv, payload)
+        if res.get("ok") is not True:
+            return res
+        return {
+            "ok": True,
+            "cmd": "ui.key",
+            "platform": self.platform_name,
+            "driver": self.backend_driver,
+            "focus_stolen": bool(res.get("focus_stolen", False)),
+        }
+
+    def drag(self, x1: float, y1: float, x2: float, y2: float, duration_ms: int = 300) -> dict[str, Any]:
+        fx1 = _strict_finite_number(x1, "x1")
+        fy1 = _strict_finite_number(y1, "y1")
+        fx2 = _strict_finite_number(x2, "x2")
+        fy2 = _strict_finite_number(y2, "y2")
+        if min(fx1, fy1, fx2, fy2) < 0.0:
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.drag coordinates must be non-negative")
+        dur = _strict_integral_ms(duration_ms, "duration_ms", min_ms=180, max_ms=5000)
+        if math.hypot(fx2 - fx1, fy2 - fy1) < cc.MIN_SCROLL_SWIPE_DIST_PX:
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"ui.drag distance below {cc.MIN_SCROLL_SWIPE_DIST_PX}px")
+        argv = self._build_op_argv("drag")
+        if argv is None:
+            return self._unsupported("ui.drag", f"No drag backend configured for {self.platform_name}")
+        res = self._invoke_backend(
+            "ui.drag",
+            argv,
+            {"op": "drag", "x1": fx1, "y1": fy1, "x2": fx2, "y2": fy2, "duration_ms": dur},
+        )
+        if res.get("ok") is not True:
+            return res
+        return {
+            "ok": True,
+            "cmd": "ui.drag",
+            "platform": self.platform_name,
+            "driver": self.backend_driver,
+            "duration_ms": dur,
+            "focus_stolen": bool(res.get("focus_stolen", False)),
+        }
+
+    def double_tap(self, x: float, y: float) -> dict[str, Any]:
+        fx = _strict_finite_number(x, "x")
+        fy = _strict_finite_number(y, "y")
+        if fx < 0.0 or fy < 0.0:
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.double_tap coordinates must be non-negative")
+        argv = self._build_op_argv("double_tap")
+        if argv is None:
+            return self._unsupported("ui.double_tap", f"No double_tap backend configured for {self.platform_name}")
+        res = self._invoke_backend("ui.double_tap", argv, {"op": "double_tap", "x": fx, "y": fy})
+        if res.get("ok") is not True:
+            return res
+        return {
+            "ok": True,
+            "cmd": "ui.double_tap",
+            "platform": self.platform_name,
+            "driver": self.backend_driver,
+            "focus_stolen": bool(res.get("focus_stolen", False)),
+        }
+
+    def long_press(self, x: float, y: float, long_press_ms: int = 500) -> dict[str, Any]:
+        fx = _strict_finite_number(x, "x")
+        fy = _strict_finite_number(y, "y")
+        if fx < 0.0 or fy < 0.0:
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.long_press coordinates must be non-negative")
+        ms = _strict_integral_ms(long_press_ms, "long_press_ms", min_ms=100, max_ms=5000)
+        argv = self._build_op_argv("long_press")
+        if argv is None:
+            return self._unsupported("ui.long_press", f"No long_press backend configured for {self.platform_name}")
+        res = self._invoke_backend("ui.long_press", argv, {"op": "long_press", "x": fx, "y": fy, "long_press_ms": ms})
+        if res.get("ok") is not True:
+            return res
+        return {
+            "ok": True,
+            "cmd": "ui.long_press",
+            "platform": self.platform_name,
+            "driver": self.backend_driver,
+            "long_press_ms": ms,
+            "focus_stolen": bool(res.get("focus_stolen", False)),
         }
 
     def act_background(
@@ -869,7 +1923,7 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
     backend_driver = "at-spi2+xvfb"
     requires_elevation = False
     _required_binaries = ("python3", "gdbus")
-    _supported_ops = frozenset({"window_list", "ui_tree"})
+    _supported_ops = frozenset({"window_list", "ui_tree", "focus_window", "act_background", "ui_replace_text", "scroll", "key", "drag"})
 
     def _probe_live_runtime_ready(self) -> bool:
         try:
@@ -908,7 +1962,7 @@ class WindowsUiAutomationAdapter(BaseDesktopUiAdapter):
     backend_driver = "uiautomation-dotnet-user-token"
     requires_elevation = False
     _required_binaries = ("powershell.exe",)
-    _supported_ops = frozenset({"window_list", "ui_tree"})
+    _supported_ops = frozenset({"window_list", "ui_tree", "focus_window", "act_background", "ui_replace_text", "scroll"})
 
     def build_window_query_argv(self) -> list[str]:
         ps_script = (
@@ -920,8 +1974,6 @@ class WindowsUiAutomationAdapter(BaseDesktopUiAdapter):
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
             "-Command",
             ps_script,
         ]
@@ -946,7 +1998,7 @@ class MacOsAccessibilityAdapter(BaseDesktopUiAdapter):
     backend_driver = "axuielement-osascript"
     requires_elevation = False
     _required_binaries = ("osascript",)
-    _supported_ops = frozenset({"window_list"})
+    _supported_ops = frozenset({"window_list", "ui_tree", "focus_window", "act_background", "ui_replace_text", "scroll"})
 
     def build_window_query_argv(self) -> list[str]:
         return [
@@ -1499,6 +2551,45 @@ class BrowserSessionManager:
                         json.dumps({"locatorStrategy": strat, "locatorValue": loc_val}),
                     ]
                 )
+            elif act_norm == "press":
+                press_args: dict[str, Any] = {"keys": value}
+                if selector:
+                    press_args["locatorStrategy"] = strat
+                    press_args["locatorValue"] = loc_val
+                self._run_shaft_cli(
+                    [
+                        "call",
+                        "element_press_keys",
+                        "--auto-session",
+                        f"--session={self.session_name}",
+                        "--json",
+                        "--args",
+                        json.dumps(press_args),
+                    ]
+                )
+            elif act_norm == "select":
+                if not selector:
+                    raise cc.ChaosSecurityError(
+                        "PAYLOAD_INVALID",
+                        "browser.act 'select' requires a non-empty selector",
+                    )
+                self._run_shaft_cli(
+                    [
+                        "call",
+                        "element_select",
+                        "--auto-session",
+                        f"--session={self.session_name}",
+                        "--json",
+                        "--args",
+                        json.dumps(
+                            {
+                                "locatorStrategy": strat,
+                                "locatorValue": loc_val,
+                                "valueOrVisibleText": value,
+                            }
+                        ),
+                    ]
+                )
             else:
                 raise cc.ChaosSecurityError(
                     "UNSUPPORTED_BACKEND",
@@ -1744,6 +2835,8 @@ class DesktopBatchExecutor:
         which_fn: Callable[[str], str | None] | None = None,
         extra_scrub_env: Iterable[str] = (),
         mock_backend: bool = False,
+        secrets_dir: str | Path | None = None,
+        blocked_apps: Iterable[str] | None = None,
     ) -> None:
         self.nickname = nickname.strip().lower()
         self.device_spki_sha256 = device_spki_sha256.strip().lower()
@@ -1759,7 +2852,33 @@ class DesktopBatchExecutor:
         self.budget_guard = cc.ApprovalBudgetGuard()
         self.epoch_guard = cc.GenerationEpochGuard()
         self.portal_store = WaylandPortalTokenStore()
+        self._secrets_dir: Path | None = Path(secrets_dir).expanduser().resolve() if secrets_dir is not None else None
+        self._extra_blocked_apps: frozenset[str] = frozenset(
+            _normalize_blocked_token(x) for x in (blocked_apps or ()) if isinstance(x, str) and _normalize_blocked_token(x)
+        )
+        self.blocked_apps: frozenset[str] = self._extra_blocked_apps
+        if self._secrets_dir is not None:
+            self.reload_blocked_apps()
         self.last_activity_monotonic: float = time.monotonic()
+
+    def reload_blocked_apps(self) -> frozenset[str]:
+        disk_blocks = load_blocked_apps(self._secrets_dir) if self._secrets_dir is not None else frozenset()
+        # Union-only: disk policy and constructor blocks can never be dropped by remote requests.
+        self.blocked_apps = self._extra_blocked_apps | disk_blocks
+        return self.blocked_apps
+
+    def _blocked_app_response(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.blocked_apps:
+            return None
+        if is_blocked_desktop_app(step, self.blocked_apps):
+            return {
+                "ok": False,
+                "cmd": cmd,
+                "error_code": "BLOCKED_APP_VISIBLE",
+                "error": "Target desktop app is blocked by owner policy",
+                "platform": self.platform_name,
+            }
+        return None
 
     def get_readiness(self) -> dict[str, Any]:
         return self.ui_adapter.readiness_probe(self.portal_store)
@@ -1820,6 +2939,8 @@ class DesktopBatchExecutor:
 
     def execute_step(self, step: dict[str, Any]) -> dict[str, Any]:
         self.last_activity_monotonic = time.monotonic()
+        if self._secrets_dir is not None:
+            self.reload_blocked_apps()
         cmd = str(step.get("cmd") or "").strip().lower()
 
         if cmd == "ping":
@@ -1842,10 +2963,28 @@ class DesktopBatchExecutor:
                 time.sleep(min(0.05, ms / 1000.0))
             return {"ok": True, "cmd": cmd, "waited_ms": ms}
         if cmd == "desktop.window_list":
-            return self.ui_adapter.window_list()
+            res = self.ui_adapter.window_list()
+            if res.get("ok") is True and self.blocked_apps:
+                wins = list(res.get("windows") or [])
+                if any(bool(w.get("active")) and is_blocked_desktop_app(w, self.blocked_apps) for w in wins if isinstance(w, dict)):
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error_code": "BLOCKED_APP_VISIBLE",
+                        "error": "Blocked desktop app is currently focused",
+                        "platform": self.platform_name,
+                    }
+                res["windows"] = [w for w in wins if not (isinstance(w, dict) and is_blocked_desktop_app(w, self.blocked_apps))]
+            return res
         if cmd == "desktop.focus_window":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             return self.ui_adapter.focus_window(str(step.get("title") or step.get("app") or ""))
         if cmd == "desktop.act_background":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             return self.ui_adapter.act_background(
                 str(step.get("action") or "invoke"),
                 selector=str(step.get("selector") or ""),
@@ -1863,13 +3002,20 @@ class DesktopBatchExecutor:
         if cmd == "desktop.readiness":
             return {"ok": True, "cmd": "desktop.readiness", "readiness": self.get_readiness()}
         if cmd == "ui.assert_header":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             expected = str(step.get("header") or step.get("text") or step.get("expected") or "").strip()
             if not expected:
                 return {"ok": False, "cmd": cmd, "error_code": "INVALID_SELECTOR", "error": "ui.assert_header requires 'header' or 'text'"}
             tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
             if tree.get("ok") is not True:
                 return scrub_sensitive_telemetry(tree)
-            match = _find_desktop_node(list(tree.get("nodes") or []), {"text": expected})
+            safe_nodes = [
+                n for n in list(tree.get("nodes") or [])
+                if not (isinstance(n, dict) and self.blocked_apps and is_blocked_desktop_app(n, self.blocked_apps))
+            ]
+            match = _find_desktop_node(safe_nodes, {"text": expected})
             if match is None:
                 return {
                     "ok": False,
@@ -1888,6 +3034,9 @@ class DesktopBatchExecutor:
                 "execution_surface": str(step.get("execution_surface") or "background"),
             }
         if cmd == "ui.scroll_until_visible":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             selector = {k: step[k] for k in ("text", "target", "name", "id", "resource_id", "role") if k in step}
             if not any(isinstance(v, str) and v.strip() for v in selector.values()):
                 return {"ok": False, "cmd": cmd, "error_code": "INVALID_SELECTOR", "error": "ui.scroll_until_visible requires a selector"}
@@ -1900,7 +3049,11 @@ class DesktopBatchExecutor:
                 tree = self.ui_adapter.ui_tree(max_nodes)
                 if tree.get("ok") is not True:
                     return scrub_sensitive_telemetry(tree)
-                match = _find_desktop_node(list(tree.get("nodes") or []), selector)
+                safe_nodes = [
+                    n for n in list(tree.get("nodes") or [])
+                    if not (isinstance(n, dict) and self.blocked_apps and is_blocked_desktop_app(n, self.blocked_apps))
+                ]
+                match = _find_desktop_node(safe_nodes, selector)
                 if match is not None:
                     return {
                         "ok": True,
@@ -1930,13 +3083,20 @@ class DesktopBatchExecutor:
                 "execution_surface": str(step.get("execution_surface") or "background"),
             }
         if cmd == "ui.if_present_tap":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             selector = {k: step[k] for k in ("text", "target", "name", "id", "resource_id", "role") if k in step}
             if not any(isinstance(v, str) and v.strip() for v in selector.values()):
                 return {"ok": False, "cmd": cmd, "error_code": "INVALID_SELECTOR", "error": "ui.if_present_tap requires a selector"}
             tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
             if tree.get("ok") is not True:
                 return scrub_sensitive_telemetry(tree)
-            match = _find_desktop_node(list(tree.get("nodes") or []), selector, for_tap=True)
+            safe_nodes = [
+                n for n in list(tree.get("nodes") or [])
+                if not (isinstance(n, dict) and self.blocked_apps and is_blocked_desktop_app(n, self.blocked_apps))
+            ]
+            match = _find_desktop_node(safe_nodes, selector, for_tap=True)
             if match is None:
                 return {
                     "ok": True,
@@ -1965,6 +3125,9 @@ class DesktopBatchExecutor:
                 "execution_surface": str(step.get("execution_surface") or "background"),
             }
         if cmd == "ui.wait_tree_settle":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             timeout_ms = max(100, min(5000, int(step.get("timeout_ms", 1500))))
             poll_ms = max(20, min(500, int(step.get("poll_ms", 100))))
             settle_polls = max(2, min(5, int(step.get("settle_polls", 2))))
@@ -2008,31 +3171,93 @@ class DesktopBatchExecutor:
                     }
                 time.sleep(min(poll_ms / 1000.0, max(0.0, deadline - time.monotonic())))
         if cmd == "ui.observe_state":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             t0 = time.monotonic()
             tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
             a11y_ms = round((time.monotonic() - t0) * 1000.0, 2)
             if tree.get("ok") is not True:
                 return scrub_sensitive_telemetry(tree)
+            raw_excl = step.get("exclude_packages")
+            merged_excl = set(self.blocked_apps)
+            if isinstance(raw_excl, (list, tuple, set)):
+                merged_excl.update(str(x) for x in raw_excl if isinstance(x, str))
+            raw_nodes = [
+                n for n in list(tree.get("nodes") or [])
+                if not (isinstance(n, dict) and self.blocked_apps and is_blocked_desktop_app(n, self.blocked_apps))
+            ]
             return cc.build_three_layer_observation(
                 device_state={"slot": "desktop", "nickname": self.nickname, "platform": self.platform_name, "driver": self.ui_adapter.backend_driver},
-                nodes=list(tree.get("nodes") or []),
+                nodes=raw_nodes,
                 prev_nodes=step.get("prev_nodes") if isinstance(step.get("prev_nodes"), list) else None,
                 clocks_ms={"a11y_ms": a11y_ms},
-                exclude_packages=step.get("exclude_packages"),
+                exclude_packages=sorted(merged_excl) if merged_excl else None,
                 som_boxes=step.get("som_boxes") if isinstance(step.get("som_boxes"), list) else None,
             )
         if cmd in ("tree", "ui.tree"):
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            raw_tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
+            if raw_tree.get("ok") is True and self.blocked_apps:
+                raw_tree = dict(raw_tree)
+                raw_tree["nodes"] = [
+                    n for n in list(raw_tree.get("nodes") or [])
+                    if not (isinstance(n, dict) and is_blocked_desktop_app(n, self.blocked_apps))
+                ]
             wrapped = wrap_untrusted_screen_content(
-                self.ui_adapter.ui_tree(int(step.get("max_nodes", 80))),
+                raw_tree,
                 content_origin="desktop_ui_tree",
             )
             return scrub_sensitive_telemetry(wrapped)
         if cmd == "ui.replace_text":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             return self.ui_adapter.ui_replace_text(
                 str(step.get("text", "")),
                 selector=str(step.get("selector", "")),
             )
+        if cmd == "ui.drag":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            if all(k in step for k in ("x1", "y1", "x2", "y2")):
+                return self.ui_adapter.drag(
+                    step["x1"], step["y1"], step["x2"], step["y2"],
+                    duration_ms=step.get("duration_ms", 300),
+                )
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.drag requires x1, y1, x2, y2")
+        if cmd == "ui.double_tap":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            if "x" in step and "y" in step:
+                return self.ui_adapter.double_tap(step["x"], step["y"])
+            if isinstance(step.get("bounds"), (list, tuple)) and len(step["bounds"]) == 4:
+                l_v, t_v, r_v, b_v = (_strict_finite_number(v, "bounds") for v in step["bounds"])
+                if min(l_v, t_v, r_v, b_v) < 0.0 or r_v < l_v or b_v < t_v:
+                    raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.double_tap has invalid bounds")
+                return self.ui_adapter.double_tap((l_v + r_v) / 2.0, (t_v + b_v) / 2.0)
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.double_tap requires x, y or 4-element bounds")
+        if cmd == "ui.long_press":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            raw_ms = step.get("long_press_ms", step.get("duration_ms", 500))
+            if "x" in step and "y" in step:
+                return self.ui_adapter.long_press(step["x"], step["y"], long_press_ms=raw_ms)
+            if isinstance(step.get("bounds"), (list, tuple)) and len(step["bounds"]) == 4:
+                l_v, t_v, r_v, b_v = (_strict_finite_number(v, "bounds") for v in step["bounds"])
+                if min(l_v, t_v, r_v, b_v) < 0.0 or r_v < l_v or b_v < t_v:
+                    raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.long_press has invalid bounds")
+                return self.ui_adapter.long_press((l_v + r_v) / 2.0, (t_v + b_v) / 2.0, long_press_ms=raw_ms)
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.long_press requires x, y or 4-element bounds")
         if cmd in ("tap", "ui.tap", "swipe", "ui.swipe", "type", "ui.type", "key", "ui.key", "screenshot", "ui.screenshot", "launch", "app.launch", "deeplink", "app.deeplink"):
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
             return {
                 "ok": False,
                 "cmd": cmd,
