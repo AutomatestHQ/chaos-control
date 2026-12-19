@@ -67,6 +67,7 @@ from core.device_registry import (  # noqa: E402
 )
 from core.learning_engine import LearningEngine  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
+from core.safe_fs import atomic_write_regular_file  # noqa: E402
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
@@ -105,15 +106,26 @@ def _load_verify_bundle_mod() -> Any:
     return mod
 
 
+_SAFE_TASK_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_bus_task_path(bus_root: Path, subpath: str, raw_task_id: str) -> Path:
+    clean_id = _SAFE_TASK_ID_RE.sub("_", str(raw_task_id or "").strip())[:128]
+    if not clean_id or clean_id in (".", ".."):
+        raise ValueError(f"Invalid task_id for bus queue write: {raw_task_id!r}")
+    root_resolved = bus_root.resolve()
+    target_dir = (root_resolved / subpath).resolve()
+    if root_resolved not in target_dir.parents:
+        raise ValueError(f"Queue subpath escapes bus root: {subpath!r}")
+    bus_p = target_dir / f"task-{clean_id}.json"
+    if bus_p.resolve().parent != target_dir:
+        raise ValueError(f"Task path escapes queue directory: {raw_task_id!r}")
+    return bus_p
+
+
 def _write_0600(path: Path, data: bytes | str) -> None:
     raw = data.encode("utf-8") if isinstance(data, str) else data
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+    atomic_write_regular_file(path, raw, mode=0o600)
 
 
 def _resolve_signing_keystore(
@@ -1247,7 +1259,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
             if "readiness" not in item:
                 if d.get("slot") == "desktop":
                     try:
-                        bridge = _load_desktop_bridge()
+                        bridge = _load_desktop_daemon_mod()._bridge
                         adapter = bridge.select_os_ui_adapter(d.get("platform") or None)
                         item["readiness"] = adapter.readiness_probe()
                     except Exception:
@@ -1353,7 +1365,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         )
     elif args.bus_root:
         bus_root_p = Path(args.bus_root).expanduser().resolve()
-        bus_p = bus_root_p / resolved_dev["queue_subpath"] / f"task-{envelope_v3['task_id']}.json"
+        bus_p = _safe_bus_task_path(bus_root_p, resolved_dev["queue_subpath"], str(envelope_v3["task_id"]))
         for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.chmod(d, 0o700)
@@ -1981,7 +1993,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         )
         if args.bus_root:
             bus_root_p = Path(args.bus_root).expanduser().resolve()
-            bus_p = bus_root_p / resolved_dev["queue_subpath"] / f"task-{env_v3['task_id']}.json"
+            bus_p = _safe_bus_task_path(bus_root_p, resolved_dev["queue_subpath"], str(env_v3["task_id"]))
             for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
                 d.mkdir(parents=True, exist_ok=True, mode=0o700)
                 os.chmod(d, 0o700)
@@ -2148,8 +2160,9 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             )
             if args.bus_root:
                 bus_root_p = Path(args.bus_root).expanduser().resolve()
-                subpath = f"queue/mobile/{lease.target_nickname or 's25'}"
-                bus_p = bus_root_p / subpath / f"task-{env_out['task_id']}.json"
+                safe_nick = validate_nickname(lease.target_nickname or "s25")
+                subpath = f"queue/mobile/{safe_nick}"
+                bus_p = _safe_bus_task_path(bus_root_p, subpath, str(env_out["task_id"]))
                 for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
                     d.mkdir(parents=True, exist_ok=True, mode=0o700)
                     os.chmod(d, 0o700)

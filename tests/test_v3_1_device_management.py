@@ -542,6 +542,65 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hb_ok["disconnected_by_user"])
         self.assertTrue(hb_ok["online"])
 
+        # 3. WS reconnect WITHOUT ?reconnect=1 while disconnected_by_user=True is rejected
+        #    without clearing the flag or replacing an existing writer.
+        async def _ws_auth_once(query: str, slot: str = "mobile") -> dict[str, Any]:
+            r, w = await asyncio.open_connection("127.0.0.1", self.port)
+            try:
+                key = base64.b64encode(b"v31-reconn-key16").decode("ascii")
+                req = (
+                    f"GET /ws{query} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                )
+                w.write(req.encode("ascii"))
+                await w.drain()
+                status_line = (await r.readline()).decode("ascii")
+                self.assertIn("101", status_line)
+                while (await r.readline()) not in (b"\r\n", b"\n", b""):
+                    pass
+                _, _, raw_ch = await relay._ws_read_frame(r)
+                nonce = json.loads(raw_ch.decode("utf-8"))["nonce"]
+                sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+                w.write(_ws_client_frame(0x1, json.dumps({
+                    "type": "auth",
+                    "hmac": sig,
+                    "slot": slot,
+                    "platform": "android" if slot == "mobile" else "linux",
+                    "nickname": "s25" if slot == "mobile" else "rog",
+                }).encode("utf-8")))
+                await w.drain()
+                _, _, raw_resp = await relay._ws_read_frame(r)
+                return json.loads(raw_resp.decode("utf-8"))
+            finally:
+                w.close()
+                await w.wait_closed()
+
+        sentinel = object()
+        self.state.phone_writer = sentinel  # type: ignore[assignment]
+        try:
+            blocked_ws = await _ws_auth_once("?role=phone&slot=mobile&nickname=s25&platform=android")
+            self.assertEqual(blocked_ws, {"event": "remote_disconnect", "slot": "mobile"})
+            self.assertTrue(self.state.devices["mobile"]["disconnected_by_user"])
+            self.assertIs(self.state.phone_writer, sentinel)
+        finally:
+            self.state.phone_writer = None
+
+        # 4. WS reconnect WITH ?reconnect=1 clears disconnected_by_user and authenticates.
+        _, _, reconnected_task, authed_rec = await _connect_v31_mock_phone(
+            "127.0.0.1",
+            self.port,
+            TEST_SECRET,
+            query="?role=phone&slot=mobile&nickname=s25&platform=android&reconnect=1",
+        )
+        self.bg_tasks.append(reconnected_task)
+        self.assertEqual(authed_rec.get("type"), "authed")
+        self.assertFalse(self.state.devices["mobile"]["disconnected_by_user"])
+        self.assertTrue(self.state.is_mobile_online())
+
 
 class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -625,6 +684,12 @@ class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
                 relay_secret=TEST_SECRET,
                 heartbeat_interval_s=1.0,
             )
+            # Keep test deterministic on headless CI runners lacking AT-SPI2 / GUI session.
+            daemon.executor.ui_adapter._runner = lambda _argv, stdin_text=None: {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "windows": [{"app": "Code", "title": "Main"}]}),
+                "stderr": "",
+            }
 
             # 2. Rename desktop on relay -> daemon heartbeat automatically adopts & persists new nickname
             ren_code, _ = _http_json(
@@ -814,6 +879,14 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
             "device_renamed",
             "remote_disconnect",
             "Disconnected from mobile device manager.",
+            "explicitReconnectPending",
+            "explicitReconnectGen",
+            "reconnectLock",
+            "&reconnect=1",
+            "activeSocket == ws",
+            "authedSocket",
+            "isCurrentLoop",
+            "stopSelf(stopStartId)",
         ):
             self.assertIn(required_svc_token, relay_svc_java)
 
