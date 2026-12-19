@@ -142,6 +142,7 @@ def _write_all_and_sync(fd: int, data: bytes, mode: int) -> None:
 
 
 def _supports_posix_dirfd() -> bool:
+    # Linux Python 3.12 lists os.rename (not os.replace) in supports_dir_fd even though os.replace accepts dir_fd.
     return (
         os.name == "posix"
         and os.open in os.supports_dir_fd

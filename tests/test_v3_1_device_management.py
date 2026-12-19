@@ -878,6 +878,8 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
             "reconnectLock",
             "&reconnect=1",
             "activeSocket == ws",
+            "authedSocket",
+            "isCurrentLoop",
             "stopSelf(stopStartId)",
         ):
             self.assertIn(required_svc_token, relay_svc_java)

@@ -158,6 +158,7 @@ _LINUX_ATSPI_SCRIPT = (
     "    name = ''\n"
     "    role = ''\n"
     "    role_ok = False\n"
+    "    state_ok = False\n"
     "    txt = ''\n"
     "    bounds = [0, 0, 0, 0]\n"
     "    enabled = False\n"
@@ -178,9 +179,10 @@ _LINUX_ATSPI_SCRIPT = (
     "            prot = getattr(Atspi.StateType, 'PROTECTED', None)\n"
     "            if prot is not None and ss.contains(prot):\n"
     "                is_pw = True\n"
+    "            state_ok = True\n"
     "    except Exception:\n"
     "        pass\n"
-    "    if role_ok and not is_pw:\n"
+    "    if role_ok and state_ok and not is_pw:\n"
     "        try:\n"
     "            ti = acc.get_text_iface()\n"
     "            if ti is not None:\n"
@@ -195,8 +197,10 @@ _LINUX_ATSPI_SCRIPT = (
     "            bounds = [int(ext.x), int(ext.y), int(ext.x + ext.width), int(ext.y + ext.height)]\n"
     "    except Exception:\n"
     "        pass\n"
-    "    out.append({'name': '' if is_pw else name, 'text': '' if is_pw else (txt or name),\n"
-    "                'role': role, 'password': is_pw, 'enabled': enabled, 'bounds': bounds})\n"
+    "    redact = is_pw or not role_ok\n"
+    "    out.append({'name': '' if redact else name, 'text': '' if redact else (txt or name),\n"
+    "                'role': role, 'password': is_pw, 'masked': (not role_ok or not state_ok),\n"
+    "                'enabled': enabled, 'bounds': bounds})\n"
     "    try:\n"
     "        n = acc.get_child_count()\n"
     "    except Exception:\n"
@@ -251,6 +255,8 @@ _LINUX_ATSPI_SCRIPT = (
 
 _WINDOWS_UIA_SCRIPT = (
     "$ErrorActionPreference = 'Stop'\n"
+    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8\n"
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
     "$raw = [Console]::In.ReadToEnd()\n"
     "if ([string]::IsNullOrWhiteSpace($raw)) { $raw = '{}' }\n"
     "$req = $raw | ConvertFrom-Json\n"
@@ -523,7 +529,7 @@ class BaseDesktopUiAdapter:
                 try:
                     parsed = json.loads(stdout)
                     if isinstance(parsed, dict):
-                        return parsed
+                        return parsed if parsed.get("ok") is True else scrub_sensitive_telemetry(parsed)
                 except json.JSONDecodeError:
                     return {
                         "ok": False,
@@ -1509,10 +1515,7 @@ class DesktopBatchExecutor:
             if plan_for_runner.get("approved_items") is None:
                 plan_for_runner["approved_items"] = task_dict["waves"] or []
             expected_plan_digest = cc.compute_plan_digest_sha256(plan_for_runner["approved_items"])
-            if not isinstance(lease.plan_digest_sha256, str) or not hmac.compare_digest(
-                lease.plan_digest_sha256.encode("utf-8"),
-                expected_plan_digest.encode("utf-8"),
-            ):
+            if not cc._safe_digest_eq(lease.plan_digest_sha256, expected_plan_digest):
                 # Align with CampaignApprovalLease sealed directly over task_dict["waves"]
                 raise cc.ChaosSecurityError("PLAN_DIGEST_MISMATCH", "waves[] plan_digest_sha256 mismatch")
             runner = CampaignRunner(budget_guard=self.budget_guard)

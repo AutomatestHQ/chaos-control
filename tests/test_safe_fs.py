@@ -592,8 +592,9 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             "good_app = _Node('Editor', 'application', [good_win])\n"
             "broken_role_pw = _Node('PwFallback', 'text', fail_role=True, secret_text='SUPER_SECRET_PW')\n"
             "protected_pw = _Node('ProtField', 'text', secret_text='PROTECTED_SECRET', protected=True)\n"
+            "protected_fail_state = _Node('ProtFail', 'text', secret_text='STATE_FAIL_SECRET', protected=True, fail_state=True)\n"
             "broken_child = _Node('Inner', 'label', fail_ext=True, fail_state=True, fail_text=True)\n"
-            "parent_node = _Node('Outer', 'panel', [broken_child, broken_role_pw, protected_pw], fail_ext=True)\n"
+            "parent_node = _Node('Outer', 'panel', [broken_child, broken_role_pw, protected_pw, protected_fail_state], fail_ext=True)\n"
             "desk = _Node('desk', 'desktop frame', [_BadApp(), good_app, parent_node])\n"
             "atspi = types.SimpleNamespace(CoordType=types.SimpleNamespace(SCREEN=0), StateType=types.SimpleNamespace(ENABLED=1, PROTECTED=2), get_desktop=lambda _i: desk)\n"
             "gi = types.ModuleType('gi')\n"
@@ -632,6 +633,9 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
         self.assertIn("Inner", names)
         self.assertNotIn("SUPER_SECRET_PW", tr_proc.stdout)
         self.assertNotIn("PROTECTED_SECRET", tr_proc.stdout)
+        self.assertNotIn("STATE_FAIL_SECRET", tr_proc.stdout)
+        self.assertNotIn("PwFallback", tr_proc.stdout)
+        self.assertIn("[Console]::InputEncoding = [System.Text.Encoding]::UTF8", bridge_mod._WINDOWS_UIA_SCRIPT)
 
         # Atspi.get_desktop(0) failure returns structured UNSUPPORTED_BACKEND JSON (exit 0)
         desk_fail_harness = (
