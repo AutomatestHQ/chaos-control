@@ -1039,6 +1039,7 @@ def cmd_pair_phone(args: argparse.Namespace) -> int:
         rotate=bool(args.rotate),
     )
     ack = cc.sign_zero_pc_pairing_ack(verified, vault)
+    export_vault_bundle(secrets_dir, vault=vault, registry=registry)
     rendered = json.dumps(ack, indent=2, sort_keys=True) + "\n"
     if args.output_ack:
         out_p = Path(args.output_ack).expanduser().resolve()
@@ -1158,6 +1159,8 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
             output_path=args.service_manifest_out or None,
         )
 
+    vault_bundle_info = export_vault_bundle(secrets_dir, vault=vault, registry=registry)
+
     out_summary: dict[str, Any] = {
         "ok": True,
         "device": {
@@ -1170,6 +1173,7 @@ def cmd_enroll_desktop(args: argparse.Namespace) -> int:
         },
         "service_manifest": manifest_info,
         "legacy_v1_detected": legacy_detected,
+        "vault_bundle_path": vault_bundle_info["output_path"],
     }
     if legacy_migration is not None:
         out_summary["legacy_v1_migration"] = legacy_migration
@@ -1379,11 +1383,50 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     return 0
 
 
+def export_vault_bundle(
+    secrets_dir: Path,
+    *,
+    output_path: Path | None = None,
+    vault: dict[str, Any] | None = None,
+    registry: DeviceRegistry | None = None,
+) -> dict[str, Any]:
+    """Export public signed registry metadata into a zero-secret v3 vault bundle (0600)."""
+    sec_dir = Path(secrets_dir).expanduser().resolve()
+    eff_vault = vault if vault is not None else cc.generate_owner_vault(sec_dir)
+    eff_reg = registry if registry is not None else DeviceRegistry(eff_vault)
+    reg_raw = eff_reg.path.read_text(encoding="utf-8") if eff_reg.path.is_file() else "{}"
+    bundle = {
+        "schema": "chaos-control-e2ee-vault/v3",
+        "owner_hash": str(eff_vault["owner_hash"]),
+        "owner_kid": str(eff_vault["kid"]),
+        "owner_pub_spki_b64": str(eff_vault["owner_pub_spki_b64"]),
+        "files": {
+            "registry.json": reg_raw,
+        },
+    }
+    target = (
+        Path(output_path).expanduser().resolve()
+        if output_path is not None
+        else (sec_dir / "chaos-control-e2ee-vault-v3.json")
+    )
+    _write_0600(target, json.dumps(bundle, indent=2, sort_keys=True) + "\n")
+    return {"ok": True, "output_path": str(target), "owner_hash": bundle["owner_hash"]}
+
+
+def cmd_export_vault_bundle(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    out_p = Path(args.output).expanduser().resolve() if args.output else None
+    info = export_vault_bundle(secrets_dir, output_path=out_p)
+    print(json.dumps(info, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_revoke(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
     vault = cc.generate_owner_vault(secrets_dir)
     registry = DeviceRegistry(vault)
     revoked = registry.revoke_device(args.nickname)
+    export_vault_bundle(secrets_dir, vault=vault, registry=registry)
     print(
         json.dumps(
             {
@@ -2337,6 +2380,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--nickname", required=True, help="Device nickname, alias, or slot to revoke")
     p_rev.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
+    p_exp = sub.add_parser(
+        "export-vault-bundle",
+        help="Export public signed registry.json inside chaos-control-e2ee-vault-v3.json (zero private secrets).",
+    )
+    p_exp.add_argument("--output", default="", help="Optional 0600 output path (defaults to <secrets-dir>/chaos-control-e2ee-vault-v3.json)")
+    p_exp.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
     p_learn = sub.add_parser("learn-digest", help="Render zero-PII self-learning playbook and routing digest.")
     p_learn.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
@@ -2413,6 +2463,7 @@ def main(argv: list[str] | None = None) -> int:
         "devices": cmd_devices,
         "dispatch": cmd_dispatch,
         "revoke": cmd_revoke,
+        "export-vault-bundle": cmd_export_vault_bundle,
         "learn-digest": cmd_learn_digest,
         "self-test": cmd_self_test,
         "bundle-desktop": cmd_bundle_desktop,

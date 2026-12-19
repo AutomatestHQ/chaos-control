@@ -1644,6 +1644,61 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(serve_task, timeout=4.0)
         self.assertTrue(shutdown_called)
 
+    async def test_snapshot_ws_connected_and_drive_hinted_slot_skip(self) -> None:
+        snaps = self.state.snapshot_devices()
+        by_slot = {d["slot"]: d for d in snaps}
+        self.assertIn("ws_connected", by_slot["mobile"])
+        self.assertIn("ws_connected", by_slot["desktop"])
+        self.assertIs(by_slot["desktop"]["ws_connected"], False)
+
+        # Fake live desktop writer so Drive worker enters the loop with mobile offline.
+        self.state.devices["desktop"]["enrolled"] = True
+        self.state.devices["desktop"]["disconnected_by_user"] = False
+        self.state.desktop_writer = mock.Mock()  # type: ignore[assignment]
+        self.state.phone_writer = None
+        claimed: list[str] = []
+
+        class HintedDrive:
+            def get_access_token(self, *_a: str) -> str:
+                return "tok"
+
+            def list_unclaimed_tasks(self, *_a: str) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "id": "m-skip",
+                        "name": "task-mob-skip.json",
+                        "shared": False,
+                        "ownedByMe": True,
+                        "owners": [{"me": True}],
+                        "permissions": [{"type": "user", "role": "owner"}],
+                        "appProperties": {"owner_hash": "a" * 64, "target_slot": "mobile"},
+                    }
+                ]
+
+            def claim_file(self, _tok: str, fid: str, _name: str) -> dict[str, Any]:
+                claimed.append(fid)
+                return {"id": fid}
+
+        try:
+            snaps_on = {d["slot"]: d for d in self.state.snapshot_devices()}
+            self.assertIs(snaps_on["desktop"]["ws_connected"], True)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GDRIVE_CLIENT_ID": "cid",
+                    "GDRIVE_CLIENT_SECRET": "csec",
+                    "GDRIVE_REFRESH_TOKEN": "rtok",
+                    "GDRIVE_QUEUE_FOLDER_ID": "mock-q-id",
+                    "GDRIVE_RESULTS_FOLDER_ID": "mock-r-id",
+                },
+                clear=False,
+            ):
+                processed = await relay.process_drive_queue_once(self.state, drive_client=HintedDrive())  # type: ignore[arg-type]
+            self.assertEqual(processed, 0)
+            self.assertEqual(claimed, [])
+        finally:
+            self.state.desktop_writer = None
+
 
 if __name__ == "__main__":
     unittest.main()
