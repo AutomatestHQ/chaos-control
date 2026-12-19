@@ -238,7 +238,7 @@ def _asn1_len(n: int) -> bytes:
 
 
 def _asn1_read_tlv(buf: bytes, idx: int = 0) -> tuple[int, bytes, int]:
-    if idx + 2 > len(buf):
+    if idx < 0 or idx + 2 > len(buf):
         raise ChaosSecurityError("ASN1_PARSE_ERROR", "Truncated DER TLV header")
     tag = buf[idx]
     b1 = buf[idx + 1]
@@ -325,34 +325,79 @@ def _stdlib_encode_pkcs8_pem(d: int, pub_pt: tuple[int, int]) -> str:
     return "\n".join([_PEM_PRIV_BEGIN, *lines, _PEM_PRIV_END, ""])
 
 
+_P256_SEC1_OID = bytes.fromhex("06082a8648ce3d030107")
+
+
+def _validate_ec_priv_tail(seq: bytes, pos: int, *, require_curve_oid: bool) -> None:
+    saw_curve = False
+    saw_pub = False
+    while pos < len(seq):
+        tag, val, pos = _asn1_read_tlv(seq, pos)
+        if tag == 0xA0 and not saw_curve and not saw_pub:
+            if val != _P256_SEC1_OID:
+                raise ChaosSecurityError("KEY_INVALID", "Expected NIST P-256 (secp256r1) curve OID")
+            saw_curve = True
+        elif tag == 0xA1 and not saw_pub:
+            btag, bval, bend = _asn1_read_tlv(val, 0)
+            if btag != 0x03 or bend != len(val) or len(bval) < 2 or bval[0] != 0x00:
+                raise ChaosSecurityError("KEY_INVALID", "Invalid EC private key publicKey BIT STRING")
+            saw_pub = True
+        else:
+            raise ChaosSecurityError("KEY_INVALID", "Unexpected trailing TLV in EC private key")
+    if require_curve_oid and not saw_curve:
+        raise ChaosSecurityError("KEY_INVALID", "SEC1 ECPrivateKey missing curve OID")
+
+
 def _stdlib_decode_priv_pem(pem_text: str) -> int:
-    lines = [
-        ln.strip()
-        for ln in pem_text.strip().splitlines()
-        if ln.strip() and not ln.strip().startswith("-----")
-    ]
-    der = base64.b64decode("".join(lines))
-    tag, seq, _ = _asn1_read_tlv(der, 0)
-    if tag != 0x30:
+    if not isinstance(pem_text, str):
+        raise ChaosSecurityError("KEY_INVALID", "Private key PEM must be a string")
+    raw_lines = [ln.strip() for ln in pem_text.strip().splitlines() if ln.strip()]
+    if len(raw_lines) < 3:
+        raise ChaosSecurityError("KEY_INVALID", "Malformed private key PEM")
+    begin_line, end_line = raw_lines[0], raw_lines[-1]
+    if (begin_line, end_line) == (_PEM_PRIV_BEGIN, _PEM_PRIV_END):
+        pem_kind = "pkcs8"
+    elif (begin_line, end_line) == (_PEM_EC_BEGIN, _PEM_EC_END):
+        pem_kind = "sec1"
+    else:
+        raise ChaosSecurityError("KEY_INVALID", "Unexpected private key PEM header/footer")
+    body_lines = raw_lines[1:-1]
+    if any(ln.startswith("-----") for ln in body_lines):
+        raise ChaosSecurityError("KEY_INVALID", "Unexpected extra PEM boundary line")
+    try:
+        der = base64.b64decode("".join(body_lines), validate=True)
+    except Exception as exc:
+        raise ChaosSecurityError("KEY_INVALID", "Invalid base64 in private key PEM") from exc
+    tag, seq, end_pos = _asn1_read_tlv(der, 0)
+    if tag != 0x30 or end_pos != len(der):
         raise ChaosSecurityError("KEY_INVALID", "Invalid private key DER")
     ver_tag, ver_val, pos = _asn1_read_tlv(seq, 0)
     if ver_tag != 0x02:
         raise ChaosSecurityError("KEY_INVALID", "Missing version in private key DER")
-    ver = int.from_bytes(ver_val, "big")
-    if ver == 0:
-        # PKCS#8 PrivateKeyInfo
-        _, _alg, pos2 = _asn1_read_tlv(seq, pos)
-        otag, inner_der, _ = _asn1_read_tlv(seq, pos2)
+    if pem_kind == "pkcs8" and ver_val == b"\x00":
+        alg_tag, alg_val, pos2 = _asn1_read_tlv(seq, pos)
+        if alg_tag != 0x30 or (bytes([alg_tag]) + _asn1_len(len(alg_val)) + alg_val) != _P256_PKCS8_ALGID:
+            raise ChaosSecurityError("KEY_INVALID", "Expected NIST P-256 (secp256r1) PKCS#8 private key")
+        otag, inner_der, after_oct = _asn1_read_tlv(seq, pos2)
         if otag != 0x04:
             raise ChaosSecurityError("KEY_INVALID", "Invalid PKCS#8 privateKey OCTET STRING")
-        _, ec_seq, _ = _asn1_read_tlv(inner_der, 0)
-        _, _, ec_pos = _asn1_read_tlv(ec_seq, 0)
-        ktag, raw_d, _ = _asn1_read_tlv(ec_seq, ec_pos)
-    elif ver == 1:
-        # RFC 5915 SEC1 ECPrivateKey
-        ktag, raw_d, _ = _asn1_read_tlv(seq, pos)
+        while after_oct < len(seq):
+            atag, _aval, after_oct = _asn1_read_tlv(seq, after_oct)
+            if atag != 0xA0:
+                raise ChaosSecurityError("KEY_INVALID", "Unexpected trailing TLV in PKCS#8 PrivateKeyInfo")
+        ec_tag, ec_seq, inner_end = _asn1_read_tlv(inner_der, 0)
+        if ec_tag != 0x30 or inner_end != len(inner_der):
+            raise ChaosSecurityError("KEY_INVALID", "Invalid PKCS#8 inner ECPrivateKey DER")
+        ec_ver_tag, ec_ver_val, ec_pos = _asn1_read_tlv(ec_seq, 0)
+        if ec_ver_tag != 0x02 or ec_ver_val != b"\x01":
+            raise ChaosSecurityError("KEY_INVALID", "Invalid PKCS#8 inner ECPrivateKey version")
+        ktag, raw_d, after_k = _asn1_read_tlv(ec_seq, ec_pos)
+        _validate_ec_priv_tail(ec_seq, after_k, require_curve_oid=False)
+    elif pem_kind == "sec1" and ver_val == b"\x01":
+        ktag, raw_d, after_k = _asn1_read_tlv(seq, pos)
+        _validate_ec_priv_tail(seq, after_k, require_curve_oid=True)
     else:
-        raise ChaosSecurityError("KEY_INVALID", f"Unsupported EC key version {ver}")
+        raise ChaosSecurityError("KEY_INVALID", "PEM label does not match canonical EC key version")
     if ktag != 0x04 or len(raw_d) != 32:
         raise ChaosSecurityError("KEY_INVALID", "Expected 32-byte P-256 private scalar")
     d = int.from_bytes(raw_d, "big")
@@ -714,19 +759,35 @@ def derive_ecdh_shared_key(
     backend: str | None = None,
 ) -> bytes:
     """Derive a 256-bit symmetric key via ECDH P-256 + HKDF-SHA256."""
-    peer_der = base64.b64decode(peer_pub_spki_b64)
+    if not isinstance(priv_pem, str):
+        raise ChaosSecurityError("ECDH_INVALID", "Private key PEM must be a string")
+    try:
+        peer_der = _decode_strict_b64(peer_pub_spki_b64, "peer_pub_spki_b64", max_len=2048)
+        peer_pt = _stdlib_decode_spki_der(peer_der)
+    except (ValueError, ChaosSecurityError) as exc:
+        raise ChaosSecurityError("ECDH_INVALID", str(exc)) from exc
     mode = _resolve_backend(backend)
     if mode == "cryptography":
-        priv = _crypto_ser.load_pem_private_key(priv_pem.encode("ascii"), password=None)
-        pub = _crypto_ser.load_der_public_key(peer_der)
-        if not isinstance(priv, _crypto_ec.EllipticCurvePrivateKey) or not isinstance(
-            pub, _crypto_ec.EllipticCurvePublicKey
-        ):
-            raise ChaosSecurityError("ECDH_INVALID", "Expected NIST P-256 ECDH keys")
-        shared_z = priv.exchange(_crypto_ec.ECDH(), pub)
+        try:
+            priv = _crypto_ser.load_pem_private_key(priv_pem.encode("ascii"), password=None)
+            pub = _crypto_ser.load_der_public_key(peer_der)
+            if (
+                not isinstance(priv, _crypto_ec.EllipticCurvePrivateKey)
+                or not isinstance(pub, _crypto_ec.EllipticCurvePublicKey)
+                or not isinstance(priv.curve, _crypto_ec.SECP256R1)
+                or not isinstance(pub.curve, _crypto_ec.SECP256R1)
+            ):
+                raise ChaosSecurityError("ECDH_INVALID", "Expected NIST P-256 (secp256r1) ECDH keys")
+            shared_z = priv.exchange(_crypto_ec.ECDH(), pub)
+        except ChaosSecurityError:
+            raise
+        except Exception as exc:
+            raise ChaosSecurityError("ECDH_INVALID", f"Invalid ECDH P-256 key material: {exc}") from exc
     else:
-        d = _stdlib_decode_priv_pem(priv_pem)
-        peer_pt = _stdlib_decode_spki_der(peer_der)
+        try:
+            d = _stdlib_decode_priv_pem(priv_pem)
+        except ChaosSecurityError as exc:
+            raise ChaosSecurityError("ECDH_INVALID", str(exc)) from exc
         shared_pt = _p256_scalar_mul(d, peer_pt)
         if shared_pt is None:
             raise ChaosSecurityError("ECDH_INVALID", "Invalid ECDH point at infinity")
@@ -788,11 +849,17 @@ def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes
 
 def spki_sha256_hex(spki_b64_or_der: str | bytes) -> str:
     """Compute lowercase 64-char SHA-256 hex digest of SubjectPublicKeyInfo DER."""
-    der = (
-        base64.b64decode(spki_b64_or_der.strip())
-        if isinstance(spki_b64_or_der, str)
-        else spki_b64_or_der
-    )
+    if isinstance(spki_b64_or_der, str):
+        try:
+            der = _decode_strict_b64(spki_b64_or_der, "spki_b64", max_len=4096)
+        except ValueError as exc:
+            raise ChaosSecurityError("SPKI_INVALID", str(exc)) from exc
+    elif isinstance(spki_b64_or_der, bytes):
+        if not spki_b64_or_der or len(spki_b64_or_der) > 3072:
+            raise ChaosSecurityError("SPKI_INVALID", "SPKI DER bytes length out of [1, 3072]")
+        der = spki_b64_or_der
+    else:
+        raise ChaosSecurityError("SPKI_INVALID", "SPKI input must be a base64 string or bytes")
     return hashlib.sha256(der).hexdigest()
 
 
@@ -1312,14 +1379,16 @@ def _validate_campaign_lease_header_v3(
     *,
     env_steps_sha256: str,
     now_ms: int,
-) -> int:
+) -> tuple[int, int]:
     if not isinstance(raw_lease, dict):
         raise ChaosSecurityError("ENVELOPE_MALFORMED", "campaign_lease must be a JSON object")
     missing = [k for k in _REQUIRED_CAMPAIGN_LEASE_KEYS if k not in raw_lease]
     if missing:
         raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"Missing required campaign_lease key(s): {missing}")
-    if "schema_version" in raw_lease and not isinstance(raw_lease["schema_version"], str):
-        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "schema_version must be a string")
+    if "schema_version" in raw_lease and (
+        not isinstance(raw_lease["schema_version"], str) or not raw_lease["schema_version"].strip()
+    ):
+        raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "schema_version must be a non-empty string")
     campaign_id = raw_lease["campaign_id"]
     if not isinstance(campaign_id, str) or not campaign_id.strip():
         raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_id is required")
@@ -1383,7 +1452,7 @@ def _validate_campaign_lease_header_v3(
             "CLOCK_SKEW_EXCEEDED",
             "CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound",
         )
-    return expires_at_ms
+    return issued_at_ms, expires_at_ms
 
 
 def _verify_outer_headers_and_signature(
@@ -1838,6 +1907,56 @@ def is_mutating_step(step: dict[str, Any]) -> bool:
     return False
 
 
+_PHASE0_TOP_FORBIDDEN_KEYS: frozenset[str] = _FORBIDDEN_PAYLOAD_KEYS | frozenset({
+    "item_groups",
+    "waves",
+    "steps",
+    "recovery_nav",
+    "scroll_steps",
+})
+_PHASE0_NESTED_FORBIDDEN_KEYS: frozenset[str] = _PHASE0_TOP_FORBIDDEN_KEYS | frozenset({
+    "campaign_lease",
+    "cmd",
+})
+
+
+def _reject_forbidden_keys_recursive(
+    obj: Any, *, where: str, _seen: set[int] | None = None, _depth: int = 0
+) -> None:
+    if _depth > 16:
+        raise ReadOnlyViolationError(f"Excessive nesting depth forbidden in {where}")
+    if _seen is None:
+        _seen = set()
+    if isinstance(obj, dict):
+        obj_id = id(obj)
+        if obj_id in _seen:
+            raise ReadOnlyViolationError(f"Cyclic container forbidden in {where}")
+        _seen.add(obj_id)
+        try:
+            # Keep top-level list-mode `campaign_lease` allowed for relay `_is_mutating_rpc_payload([payload])`;
+            # reject `campaign_lease` and `cmd` at every nested level and on dict-wrapped Phase 0 tasks.
+            keys_to_check = _PHASE0_NESTED_FORBIDDEN_KEYS if _depth > 0 else _PHASE0_TOP_FORBIDDEN_KEYS
+            bad_keys = sorted(
+                keys_to_check.intersection(str(k).strip().lower() for k in obj.keys())
+            )
+            if bad_keys:
+                raise ReadOnlyViolationError(f"Forbidden key(s) in {where}: {bad_keys}")
+            for k, v in obj.items():
+                _reject_forbidden_keys_recursive(v, where=f"{where}.{k}", _seen=_seen, _depth=_depth + 1)
+        finally:
+            _seen.discard(obj_id)
+    elif isinstance(obj, (list, tuple)):
+        obj_id = id(obj)
+        if obj_id in _seen:
+            raise ReadOnlyViolationError(f"Cyclic container forbidden in {where}")
+        _seen.add(obj_id)
+        try:
+            for i, item in enumerate(obj):
+                _reject_forbidden_keys_recursive(item, where=f"{where}[{i}]", _seen=_seen, _depth=_depth + 1)
+        finally:
+            _seen.discard(obj_id)
+
+
 def validate_phase0_investigate_steps(
     steps_or_task: list[dict[str, Any]] | dict[str, Any],
     *,
@@ -1847,15 +1966,25 @@ def validate_phase0_investigate_steps(
     Fail-closed Phase 0 INVESTIGATE read-only opcode firewall.
     Rejects every mutating opcode and any short/zero-delta swipe (`hypot(dx, dy) < 120` or `duration_ms < 180`).
     """
+    if isinstance(steps_or_task, dict):
+        outer_forbidden = (_PHASE0_TOP_FORBIDDEN_KEYS | {"campaign_lease", "cmd"}) - {"steps"}
+        if "steps" in steps_or_task:
+            for ok_k, ok_v in steps_or_task.items():
+                if ok_k == "steps":
+                    continue
+                norm_k = str(ok_k).strip().lower()
+                if norm_k == "steps" or norm_k in outer_forbidden:
+                    raise ReadOnlyViolationError(f"Forbidden key(s) in Phase 0 task: [{ok_k!r}]")
+                _reject_forbidden_keys_recursive(ok_v, where=f"Phase 0 task.{ok_k}", _depth=1)
+        elif "campaign_lease" in {str(k).strip().lower() for k in steps_or_task.keys()}:
+            raise ReadOnlyViolationError("Forbidden key(s) in Phase 0 task: ['campaign_lease']")
     steps = _extract_step_list(steps_or_task)
     if not steps:
         raise ReadOnlyViolationError("Phase 0 INVESTIGATE requires at least one read-only step")
 
     allowed_ops = MOBILE_PHASE0_READONLY_OPS if (slot or "").strip().lower() == "mobile" else PHASE0_READONLY_OPS
     for idx, step in enumerate(steps):
-        bad_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(str(k).strip().lower() for k in step.keys())
-        if bad_keys:
-            raise ReadOnlyViolationError(f"Forbidden key(s) in Phase 0 step {idx}: {sorted(bad_keys)}")
+        _reject_forbidden_keys_recursive(step, where=f"Phase 0 step {idx}")
         cmd = str(step.get("cmd") or "").strip().lower()
         if not cmd:
             raise ReadOnlyViolationError(f"Phase 0 step {idx} missing 'cmd'")
@@ -2239,13 +2368,13 @@ class CampaignApprovalLease:
             raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "plan_digest_sha256 must be 64-char hex")
         if self.steps_sha256 and (len(self.steps_sha256) != 64 or any(c not in "0123456789abcdef" for c in self.steps_sha256)):
             raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "steps_sha256 must be 64-char hex")
-        if self.max_approval_budget != MAX_APPROVALS:
+        if isinstance(self.max_approval_budget, bool) or not isinstance(self.max_approval_budget, int) or self.max_approval_budget != MAX_APPROVALS:
             raise ApprovalBudgetExceededError(
                 f"max_approval_budget must equal MAX_APPROVALS={MAX_APPROVALS}, got {self.max_approval_budget}"
             )
         if self.phase == "INVESTIGATE":
             raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "Phase 0 INVESTIGATE cannot hold a CampaignApprovalLease")
-        if self.approvals_consumed != 1:
+        if isinstance(self.approvals_consumed, bool) or not isinstance(self.approvals_consumed, int) or self.approvals_consumed != 1:
             raise UnleasedMutationError("CampaignApprovalLease requires approvals_consumed == 1")
         if self.mid_run_approval_policy != "FORBIDDEN":
             raise ApprovalBudgetExceededError("mid_run_approval_policy must be FORBIDDEN")
@@ -2253,13 +2382,19 @@ class CampaignApprovalLease:
             raise ApprovalBudgetExceededError("post_run_approval_policy must be FORBIDDEN")
         if self.unexpected_policy != "SKIP_AND_DEFER_TO_END_REPORT":
             raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "unexpected_policy must be SKIP_AND_DEFER_TO_END_REPORT")
-        if self.max_waves < 1 or self.max_waves > 64:
+        if isinstance(self.schema_version, bool) or not isinstance(self.schema_version, str) or not self.schema_version.strip():
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "schema_version must be a non-empty string")
+        if isinstance(self.max_waves, bool) or not isinstance(self.max_waves, int) or self.max_waves < 1 or self.max_waves > 64:
             raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"max_waves ({self.max_waves}) out of [1, 64]")
-        if self.wave_index < 0 or self.wave_index >= self.max_waves:
+        if isinstance(self.wave_index, bool) or not isinstance(self.wave_index, int) or self.wave_index < 0 or self.wave_index >= self.max_waves:
             raise ChaosSecurityError(
                 "CAMPAIGN_LEASE_INVALID",
                 f"wave_index ({self.wave_index}) must satisfy 0 <= wave_index < max_waves ({self.max_waves})",
             )
+        if isinstance(self.issued_at_ms, bool) or not isinstance(self.issued_at_ms, int) or self.issued_at_ms < 0:
+            raise ChaosSecurityError("TTL_WINDOW_INVALID", "CampaignApprovalLease issued_at_ms must be >= 0")
+        if isinstance(self.expires_at_ms, bool) or not isinstance(self.expires_at_ms, int):
+            raise ChaosSecurityError("TTL_WINDOW_INVALID", "CampaignApprovalLease expires_at_ms must be an integer")
         ttl = int(self.expires_at_ms) - int(self.issued_at_ms)
         if ttl <= 0 or ttl > MAX_CAMPAIGN_LEASE_TTL_MS:
             raise ChaosSecurityError(
@@ -2344,6 +2479,8 @@ class CampaignApprovalLease:
                 raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be a string")
             return val
 
+        if "schema_version" in raw and (not isinstance(raw["schema_version"], str) or not raw["schema_version"].strip()):
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "schema_version must be a non-empty string")
         return cls(
             campaign_id=_strict_str("campaign_id"),
             plan_digest_sha256=_strict_str("plan_digest_sha256"),
@@ -2357,7 +2494,7 @@ class CampaignApprovalLease:
             task_id=task_id,
             wave_index=_strict_int("wave_index", 0),
             max_waves=_strict_int("max_waves", DEFAULT_MAX_WAVES),
-            schema_version=_strict_str("schema_version", CAMPAIGN_SCHEMA_VERSION) or CAMPAIGN_SCHEMA_VERSION,
+            schema_version=_strict_str("schema_version", CAMPAIGN_SCHEMA_VERSION),
             phase=phase,
             max_approval_budget=_strict_int("max_approval_budget", MAX_APPROVALS),
             approvals_consumed=_strict_int("approvals_consumed", 1),
@@ -2812,9 +2949,10 @@ def _verify_outer_headers_and_signature_v3(
 
     curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
     raw_campaign_lease = envelope_dict.get("campaign_lease")
+    lease_issued_at_ms: int | None = None
     lease_expires_at_ms: int | None = None
     if raw_campaign_lease is not None:
-        lease_expires_at_ms = _validate_campaign_lease_header_v3(
+        lease_issued_at_ms, lease_expires_at_ms = _validate_campaign_lease_header_v3(
             raw_campaign_lease,
             env_phase or "EXECUTE_SILENTLY",
             env_steps_sha256=steps_sha256,
@@ -2874,12 +3012,19 @@ def _verify_outer_headers_and_signature_v3(
             )
 
     # Strict TTL & clock-skew check
+    if issued_at_ms < 0:
+        raise ChaosSecurityError("TTL_WINDOW_INVALID", "Envelope issued_at_ms must be >= 0")
     ttl = expires_at_ms - issued_at_ms
     ttl_bound = MAX_CAMPAIGN_LEASE_TTL_MS if raw_campaign_lease is not None else MAX_ENVELOPE_TTL_MS
     if ttl <= 0 or ttl > ttl_bound:
         raise ChaosSecurityError(
             "TTL_WINDOW_INVALID",
             f"Envelope TTL {ttl}ms outside allowed (0, {ttl_bound}]ms window",
+        )
+    if lease_issued_at_ms is not None and issued_at_ms < lease_issued_at_ms:
+        raise ChaosSecurityError(
+            "TTL_WINDOW_INVALID",
+            "Envelope issued_at_ms precedes CampaignApprovalLease issued_at_ms",
         )
     if lease_expires_at_ms is not None and expires_at_ms > lease_expires_at_ms:
         raise ChaosSecurityError(

@@ -1286,6 +1286,201 @@ class CryptoStrictnessParityTests(unittest.TestCase):
                 cc.verify_envelope_signature_only(ev, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
             self.assertEqual(ctx.exception.code, "ENVELOPE_MALFORMED")
 
+    def test_06_r5_ecdh_spki_asn1_phase0_nested_and_lease_bounds(self) -> None:
+        # 1. _asn1_read_tlv rejects negative idx
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc._asn1_read_tlv(b"\x30\x00", -1)
+        self.assertEqual(ctx.exception.code, "ASN1_PARSE_ERROR")
+
+        # 2. spki_sha256_hex rejects whitespace/non-canonical b64, empty/oversized bytes, and non-bytes/str
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.spki_sha256_hex(" " + self.vault["owner_pub_spki_b64"])
+        self.assertEqual(ctx.exception.code, "SPKI_INVALID")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.spki_sha256_hex(b"")
+        self.assertEqual(ctx.exception.code, "SPKI_INVALID")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.spki_sha256_hex(b"\x30" * 3073)
+        self.assertEqual(ctx.exception.code, "SPKI_INVALID")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.spki_sha256_hex(bytearray(b"abc"))  # type: ignore[arg-type]
+        self.assertEqual(ctx.exception.code, "SPKI_INVALID")
+
+        # 3. derive_ecdh_shared_key rejects whitespace b64, non-str/bad priv_pem, and secp384r1/secp256k1 keys
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.derive_ecdh_shared_key(
+                self.vault["device_ecdh_priv_pem"],
+                " " + self.vault["device_ecdh_pub_spki_b64"],
+            )
+        self.assertEqual(ctx.exception.code, "ECDH_INVALID")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.derive_ecdh_shared_key(None, self.vault["device_ecdh_pub_spki_b64"])  # type: ignore[arg-type]
+        self.assertEqual(ctx.exception.code, "ECDH_INVALID")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.derive_ecdh_shared_key("NOT_PEM!!!", self.vault["device_ecdh_pub_spki_b64"], backend="stdlib")
+        self.assertEqual(ctx.exception.code, "ECDH_INVALID")
+        if cc._HAS_CRYPTOGRAPHY:
+            from cryptography.hazmat.primitives import serialization as _ser
+            from cryptography.hazmat.primitives.asymmetric import ec as _ec
+
+            p384_priv = _ec.generate_private_key(_ec.SECP384R1())
+            p384_pub_b64 = base64.b64encode(
+                p384_priv.public_key().public_bytes(_ser.Encoding.DER, _ser.PublicFormat.SubjectPublicKeyInfo)
+            ).decode("ascii")
+            p384_priv_pem = p384_priv.private_bytes(
+                _ser.Encoding.PEM, _ser.PrivateFormat.PKCS8, _ser.NoEncryption()
+            ).decode("ascii")
+            k1_priv = _ec.generate_private_key(_ec.SECP256K1())
+            k1_priv_pem = k1_priv.private_bytes(
+                _ser.Encoding.PEM, _ser.PrivateFormat.PKCS8, _ser.NoEncryption()
+            ).decode("ascii")
+            for be in ("cryptography", "stdlib"):
+                with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                    cc.derive_ecdh_shared_key(
+                        self.vault["device_ecdh_priv_pem"], p384_pub_b64, backend=be
+                    )
+                self.assertEqual(ctx.exception.code, "ECDH_INVALID")
+                with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                    cc.derive_ecdh_shared_key(
+                        p384_priv_pem, self.vault["device_ecdh_pub_spki_b64"], backend=be
+                    )
+                self.assertEqual(ctx.exception.code, "ECDH_INVALID")
+                with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                    cc.derive_ecdh_shared_key(
+                        k1_priv_pem, self.vault["device_ecdh_pub_spki_b64"], backend=be
+                    )
+                self.assertEqual(ctx.exception.code, "ECDH_INVALID")
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                cc.derive_ecdh_shared_key("NOT_PEM!!!", self.vault["device_ecdh_pub_spki_b64"], backend="cryptography")
+            self.assertEqual(ctx.exception.code, "ECDH_INVALID")
+
+        # 4. validate_phase0_investigate_steps rejects nested/outer/tuple/cyclic forbidden keys
+        for bad_input in (
+            [{"cmd": "ui.tree", "params": {"campaign_lease": {}}}],
+            [{"cmd": "ui.tree", "params": {"cmd": "ui.tap"}}],
+            [{"cmd": "ui.tree", "recovery_nav": []}],
+            [{"cmd": "ui.tree", "meta": ({"waves": []},)}],
+            {"steps": [{"cmd": "ui.tree"}], "campaign_lease": {}},
+            {"steps": [{"cmd": "ui.tree"}], "meta": {"exec": "sh"}},
+            {"steps": [{"cmd": "ui.tree"}], "STEPS": {"exec": "sh", "campaign_lease": {}}},
+            {"steps": [{"cmd": "ui.tree"}], " steps ": {"exec": "sh"}},
+            {"steps": [{"cmd": "ui.tree"}], "CMD": "ui.tap"},
+            {"cmd": "ui.tree", "campaign_lease": {}},
+        ):
+            with self.assertRaises(cc.ReadOnlyViolationError):
+                cc.validate_phase0_investigate_steps(bad_input, slot="mobile")
+        deep: dict[str, object] = {"cmd": "ui.tree"}
+        cur = deep
+        for _ in range(18):
+            nxt: dict[str, object] = {}
+            cur["m"] = nxt
+            cur = nxt
+        with self.assertRaises(cc.ReadOnlyViolationError):
+            cc.validate_phase0_investigate_steps([deep], slot="mobile")
+        # Conflicting inner secp256k1 OID inside PKCS#8 and wrong PEM label / trailing SEC1 bytes rejected by stdlib
+        sec1_k1_oid = bytes.fromhex("06052b8104000a")
+        bad_ec_inner = b"\x30" + bytes([len(b"\x02\x01\x01\x04\x20" + b"\x01" * 32 + b"\xa0\x07" + sec1_k1_oid)]) + (
+            b"\x02\x01\x01\x04\x20" + b"\x01" * 32 + b"\xa0\x07" + sec1_k1_oid
+        )
+        bad_pkcs8 = b"\x30" + bytes([3 + len(cc._P256_PKCS8_ALGID) + 2 + len(bad_ec_inner)]) + (
+            b"\x02\x01\x00" + cc._P256_PKCS8_ALGID + b"\x04" + bytes([len(bad_ec_inner)]) + bad_ec_inner
+        )
+        bad_pkcs8_pem = "-----BEGIN " + "PRIVATE KEY-----\n" + base64.b64encode(bad_pkcs8).decode() + "\n-----END " + "PRIVATE KEY-----\n"
+        bad_sec1_tail = b"\x30" + bytes([3 + 34 + 12 + 4]) + b"\x02\x01\x01\x04\x20" + b"\x01" * 32 + b"\xa0\x0a" + cc._P256_SEC1_OID + b"\xde\xad\xbe\xef"
+        bad_sec1_pem = "-----BEGIN EC " + "PRIVATE KEY-----\n" + base64.b64encode(bad_sec1_tail).decode() + "\n-----END EC " + "PRIVATE KEY-----\n"
+        wrong_lbl_pem = "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(bad_sec1_tail[:-4]).decode() + "\n-----END PUBLIC KEY-----\n"
+        for bad_pem in (bad_pkcs8_pem, bad_sec1_pem, wrong_lbl_pem):
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                cc.derive_ecdh_shared_key(bad_pem, self.vault["device_ecdh_pub_spki_b64"], backend="stdlib")
+            self.assertEqual(ctx.exception.code, "ECDH_INVALID")
+        # Valid P-256 SEC1 key succeeds identically on stdlib backend
+        good_sec1_body = b"\x02\x01\x01\x04\x20" + b"\x02" * 32 + b"\xa0\x0a" + cc._P256_SEC1_OID
+        good_sec1_der = b"\x30" + bytes([len(good_sec1_body)]) + good_sec1_body
+        good_sec1_pem = "-----BEGIN EC " + "PRIVATE KEY-----\n" + base64.b64encode(good_sec1_der).decode() + "\n-----END EC " + "PRIVATE KEY-----\n"
+        self.assertEqual(len(cc.derive_ecdh_shared_key(good_sec1_pem, self.vault["device_ecdh_pub_spki_b64"], backend="stdlib")), 32)
+        cyc: dict[str, object] = {"cmd": "ui.tree"}
+        cyc["self"] = cyc
+        with self.assertRaises(cc.ReadOnlyViolationError):
+            cc.validate_phase0_investigate_steps([cyc], slot="mobile")
+
+        # 5. CampaignApprovalLease rejects negative issued_at_ms, bools, and empty/None schema_version
+        valid_lease_dict = {
+            "campaign_id": "cmp-r5",
+            "plan_digest_sha256": "a" * 64,
+            "steps_sha256": "b" * 64,
+            "issued_at_ms": self.now_ms,
+            "expires_at_ms": self.now_ms + 60_000,
+            "wave_index": 0,
+            "max_waves": 2,
+            "schema_version": cc.CAMPAIGN_SCHEMA_VERSION,
+            "max_approval_budget": cc.MAX_APPROVALS,
+            "approvals_consumed": 1,
+            "mid_run_approval_policy": "FORBIDDEN",
+            "post_run_approval_policy": "FORBIDDEN",
+            "unexpected_policy": "SKIP_AND_DEFER_TO_END_REPORT",
+        }
+        for bad_sv in (None, "", "   "):
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                cc.CampaignApprovalLease.from_dict(dict(valid_lease_dict, schema_version=bad_sv))
+            self.assertEqual(ctx.exception.code, "CAMPAIGN_LEASE_INVALID")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.CampaignApprovalLease.from_dict(
+                dict(valid_lease_dict, issued_at_ms=-10, expires_at_ms=1000)
+            )
+        self.assertEqual(ctx.exception.code, "TTL_WINDOW_INVALID")
+        with self.assertRaises(cc.ApprovalBudgetExceededError):
+            cc.CampaignApprovalLease(
+                campaign_id="cmp-bool",
+                plan_digest_sha256="a" * 64,
+                steps_sha256="b" * 64,
+                issued_at_ms=self.now_ms,
+                expires_at_ms=self.now_ms + 60_000,
+                max_approval_budget=True,  # type: ignore[arg-type]
+            )
+
+        # 6. Outer v3 envelope issued_at_ms < 0 rejected even without campaign_lease, and < lease.issued_at_ms
+        env_neg = cc.seal_task_envelope_v3(
+            {"steps": [{"cmd": "ui.tree"}]},
+            self.vault,
+            target_nickname="s25",
+            target_slot="mobile",
+            target_device_spki_sha256=cc.spki_sha256_hex(self.vault["device_ecdh_pub_spki_b64"]),
+            seq=1,
+            now_ms=self.now_ms,
+        )
+        env_neg["issued_at_ms"] = -5
+        env_neg["expires_at_ms"] = 1000
+        self._raw_sign_v3(env_neg)
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(env_neg, self.vault["owner_pub_spki_b64"], now_ms=0)
+        self.assertEqual(ctx.exception.code, "TTL_WINDOW_INVALID")
+
+        task = {"steps": [{"cmd": "ui.tree"}]}
+        lease_obj = cc.CampaignApprovalLease.from_dict(
+            dict(
+                valid_lease_dict,
+                steps_sha256=cc.compute_steps_sha256(task),
+                issued_at_ms=self.now_ms + 5_000,
+                expires_at_ms=self.now_ms + 65_000,
+            )
+        )
+        env_back = cc.seal_task_envelope_v3(
+            task,
+            self.vault,
+            target_nickname="s25",
+            target_slot="mobile",
+            target_device_spki_sha256=cc.spki_sha256_hex(self.vault["device_ecdh_pub_spki_b64"]),
+            seq=2,
+            campaign_lease=lease_obj,
+            now_ms=self.now_ms + 5_000,
+            ttl_ms=30_000,
+        )
+        env_back["issued_at_ms"] = self.now_ms
+        self._raw_sign_v3(env_back)
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(env_back, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms + 5_000)
+        self.assertEqual(ctx.exception.code, "TTL_WINDOW_INVALID")
+
 
 if __name__ == "__main__":
     unittest.main()

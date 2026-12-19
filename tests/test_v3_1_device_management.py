@@ -268,6 +268,8 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
                 pass
         self.server.close()
         await self.server.wait_closed()
+        if hasattr(relay, "_shutdown_relay_state"):
+            await relay._shutdown_relay_state(self.state)
         self._td.cleanup()
 
     async def test_01_relay_v1_3_devices_presence_45s_heartbeat_expiry_and_state_persistence(self) -> None:

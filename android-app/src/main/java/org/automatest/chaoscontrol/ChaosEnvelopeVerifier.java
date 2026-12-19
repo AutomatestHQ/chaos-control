@@ -703,9 +703,23 @@ public final class ChaosEnvelopeVerifier {
         }
 
         long ttlBound = (campaignLeaseMap != null) ? MAX_CAMPAIGN_TTL_MS : MAX_TTL_MS;
-        long ttl = expiresAtMs - issuedAtMs;
-        if (ttl <= 0L || ttl > ttlBound) {
+        if (issuedAtMs < 0L || expiresAtMs <= issuedAtMs || (expiresAtMs - issuedAtMs) > ttlBound) {
             throw new SecurityException("TTL_WINDOW_INVALID: envelope TTL out of range");
+        }
+        if (campaignLeaseMap != null) {
+            if (!campaignLeaseMap.containsKey("issued_at_ms") || !campaignLeaseMap.containsKey("expires_at_ms")) {
+                throw new SecurityException("CAMPAIGN_LEASE_INVALID: missing issued_at_ms or expires_at_ms");
+            }
+            long leaseIssuedAtMs = strictLeaseLong(campaignLeaseMap, "issued_at_ms", -1L);
+            long leaseExpiresAtMs = strictLeaseLong(campaignLeaseMap, "expires_at_ms", 0L);
+            if (leaseIssuedAtMs < 0L || issuedAtMs < leaseIssuedAtMs) {
+                throw new SecurityException(
+                        "TTL_WINDOW_INVALID: envelope issued_at_ms precedes campaign_lease issued_at_ms");
+            }
+            if (leaseExpiresAtMs <= 0L || expiresAtMs > leaseExpiresAtMs) {
+                throw new SecurityException(
+                        "TTL_WINDOW_INVALID: envelope expires_at_ms exceeds campaign_lease expires_at_ms");
+            }
         }
         if (nowMs > expiresAtMs) {
             throw new SecurityException("TTL_EXPIRED: envelope expired");
@@ -1025,11 +1039,18 @@ public final class ChaosEnvelopeVerifier {
         if (!leaseMap.containsKey(field)) {
             return defaultValue;
         }
-        Long parsed = SwipeValidator.parseStrictIntegralLongOrNull(leaseMap.get(field), true);
-        if (parsed == null) {
-            throw new SecurityException("CAMPAIGN_LEASE_INVALID: " + field + " must be a finite integer");
+        Object val = leaseMap.get(field);
+        if (val instanceof Byte || val instanceof Short || val instanceof Integer || val instanceof Long) {
+            return ((Number) val).longValue();
         }
-        return parsed;
+        if (val instanceof BigInteger) {
+            try {
+                return ((BigInteger) val).longValueExact();
+            } catch (ArithmeticException ignored) {
+                throw new SecurityException("CAMPAIGN_LEASE_INVALID: " + field + " out of long range");
+            }
+        }
+        throw new SecurityException("CAMPAIGN_LEASE_INVALID: " + field + " must be an integer");
     }
 
     private static byte[] buildCanonicalAadV3Extended(
@@ -1297,8 +1318,7 @@ public final class ChaosEnvelopeVerifier {
     }
 
     private static void validateTtlAndSkew(long issuedAtMs, long expiresAtMs, long nowMs) {
-        long ttl = expiresAtMs - issuedAtMs;
-        if (ttl <= 0L || ttl > MAX_TTL_MS) {
+        if (issuedAtMs < 0L || expiresAtMs <= issuedAtMs || (expiresAtMs - issuedAtMs) > MAX_TTL_MS) {
             throw new SecurityException("TTL_WINDOW_INVALID: envelope TTL out of range");
         }
         if (nowMs > expiresAtMs) {

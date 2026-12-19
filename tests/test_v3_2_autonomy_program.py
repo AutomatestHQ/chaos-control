@@ -1104,12 +1104,15 @@ public final class V32ParityHarness {
             seq: int = 1,
             session_id: str = "s-r2",
             task_id: str | None = None,
+            issued_ms: int | None = None,
+            expires_ms: int | None = None,
         ) -> dict[str, object]:
             nonce = _secrets.token_bytes(16)
             iv = _secrets.token_bytes(12)
             nonce_b64 = base64.b64encode(nonce).decode("ascii")
             tid = task_id or f"task-{_secrets.token_hex(6)}"
-            exp_ms = now_ms + 60_000
+            iss_ms = now_ms if issued_ms is None else issued_ms
+            exp_ms = (now_ms + 60_000) if expires_ms is None else expires_ms
             aad = cc._build_canonical_aad_v3(
                 v=cc.ENVELOPE_V3,
                 alg=cc.ENVELOPE_ALG,
@@ -1122,7 +1125,7 @@ public final class V32ParityHarness {
                 steps_sha256=steps_sha,
                 session_id=session_id,
                 task_id=tid,
-                issued_at_ms=now_ms,
+                issued_at_ms=iss_ms,
                 expires_at_ms=exp_ms,
                 seq=seq,
                 nonce_b64=nonce_b64,
@@ -1146,7 +1149,7 @@ public final class V32ParityHarness {
                 "steps_sha256": steps_sha,
                 "session_id": session_id,
                 "task_id": tid,
-                "issued_at_ms": now_ms,
+                "issued_at_ms": iss_ms,
                 "expires_at_ms": exp_ms,
                 "seq": seq,
                 "nonce_b64": nonce_b64,
@@ -1396,6 +1399,40 @@ public final class V32ParityHarness {
                             session_id=f"s-r3-ttl-{idx}",
                         )
                     )
+                r5_lease_envs = [
+                    ("TTL_WINDOW_INVALID", _raw_seal_v3(
+                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        steps_sha=cc.compute_steps_sha256(f1_ig), lease_wire=f5_base_lease,
+                        batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=40, session_id="s-r5-0",
+                        issued_ms=-5, expires_ms=1000,
+                    )),
+                    ("TTL_WINDOW_INVALID", _raw_seal_v3(
+                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        steps_sha=cc.compute_steps_sha256(f1_ig),
+                        lease_wire={**f5_base_lease, "issued_at_ms": now_ms, "expires_at_ms": now_ms + 30_000},
+                        batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=41, session_id="s-r5-1",
+                        issued_ms=now_ms, expires_ms=now_ms + 60_000,
+                    )),
+                    ("CAMPAIGN_LEASE_INVALID", _raw_seal_v3(
+                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        steps_sha=cc.compute_steps_sha256(f1_ig),
+                        lease_wire={k: v for k, v in f5_base_lease.items() if k != "expires_at_ms"},
+                        batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=42, session_id="s-r5-2",
+                    )),
+                    ("CAMPAIGN_LEASE_INVALID", _raw_seal_v3(
+                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        steps_sha=cc.compute_steps_sha256(f1_ig),
+                        lease_wire={**f5_base_lease, "expires_at_ms": str(now_ms + 60_000)},
+                        batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=43, session_id="s-r5-3",
+                    )),
+                    ("TTL_WINDOW_INVALID", _raw_seal_v3(
+                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        steps_sha=cc.compute_steps_sha256(f1_ig),
+                        lease_wire={**f5_base_lease, "issued_at_ms": now_ms + 5_000, "expires_at_ms": now_ms + 65_000},
+                        batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=44, session_id="s-r5-4",
+                        issued_ms=now_ms, expires_ms=now_ms + 60_000,
+                    )),
+                ]
 
                 td_p = Path(td) / "java_r2"
                 td_p.mkdir()
@@ -1405,6 +1442,9 @@ public final class V32ParityHarness {
                     (td_p / f"f5_{idx}.json").write_text(json.dumps(fe), encoding="utf-8")
                 for idx, te in enumerate(r3_ttl_envs):
                     (td_p / f"r3_ttl_{idx}.json").write_text(json.dumps(te), encoding="utf-8")
+                for idx, (exp_code, re_env) in enumerate(r5_lease_envs):
+                    (td_p / f"r5_lease_{idx}.json").write_text(json.dumps(re_env), encoding="utf-8")
+                    (td_p / f"r5_lease_{idx}.code").write_text(exp_code, encoding="utf-8")
 
                 bg_src = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java").read_text(encoding="utf-8")
                 m_launcher = re.search(r"static boolean isLauncherPackage\(String pkg\)\s*\{.*?\n    \}", bg_src, re.S)
@@ -1548,6 +1588,12 @@ public final class R2RegressionHarness {{
             String ttlEnv = Files.readString(Paths.get(dir, "r3_ttl_" + i + ".json"), StandardCharsets.UTF_8);
             expectThrows("R3 #2 ttl " + i, "TTL_WINDOW_INVALID", () ->
                     v.verifyAndOpenV3Json(ttlEnv, e2eeKey, "s25", devSpki, nowMs));
+        }}
+        for (int i = 0; i < 5; i++) {{
+            String r5Env = Files.readString(Paths.get(dir, "r5_lease_" + i + ".json"), StandardCharsets.UTF_8);
+            String r5Code = Files.readString(Paths.get(dir, "r5_lease_" + i + ".code"), StandardCharsets.UTF_8).trim();
+            expectThrows("R5 lease " + i, r5Code, () ->
+                    v.verifyAndOpenV3Json(r5Env, e2eeKey, "s25", devSpki, nowMs));
         }}
 
         // R3 #4: executeItemGroups recovery_nav rejects malformed swipe and accepts finite integral swipe
