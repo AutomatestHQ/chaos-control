@@ -1104,8 +1104,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(c_v2, 403)
             c_v2b, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", bad_v2)
             self.assertEqual(c_v2b, 403)
-            with self.assertRaises(ValueError):
-                await relay._execute_drive_task_payload(self.state, "t2-v2-d", bad_v2)
+            d_v2 = await relay._execute_drive_task_payload(self.state, "t2-v2-d", bad_v2)
+            self.assertEqual(d_v2["status"], "error")
         v3_pass = {
             "v": 3,
             "version": "3.0",
@@ -1203,8 +1203,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(c_cf, 403)
             c_cfb, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", bad_conf)
             self.assertEqual(c_cfb, 403)
-            with self.assertRaises(ValueError):
-                await relay._execute_drive_task_payload(self.state, "t2-cf", bad_conf)
+            d_cf = await relay._execute_drive_task_payload(self.state, "t2-cf", bad_conf)
+            self.assertEqual(d_cf["status"], "error")
 
         # (5) GET /devices readiness + new secret patterns + >64-char key drop + _load_devices_state sanitization
         akia = "AK" + "IA" + "0123456789ABCDEF"
@@ -1465,12 +1465,12 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         d_inv_p = await relay._execute_drive_task_payload(self.state, "r2-inv-p", v3_inv_lease)
         self.assertEqual(d_inv_p["status"], "error")
         self.assertEqual(d_inv_p["error_code"], "PHASE0_MUTATION_FORBIDDEN")
-        with self.assertRaises(ValueError):
-            await relay._execute_drive_task_payload(
-                self.state,
-                "r2-inv-o",
-                {"chaos_envelope_v3": {**v3_pass, "phase": "INVESTIGATE"}, "campaign_lease": p_lease},
-            )
+        d_inv_o = await relay._execute_drive_task_payload(
+            self.state,
+            "r2-inv-o",
+            {"chaos_envelope_v3": {**v3_pass, "phase": "INVESTIGATE"}, "campaign_lease": p_lease},
+        )
+        self.assertEqual(d_inv_o["status"], "error")
 
         c_p1, b_p1 = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", v3_pass)
         self.assertEqual(c_p1, 200, msg=b_p1)
@@ -1809,6 +1809,136 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(res["status"], "error")
             self.assertEqual(res["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
+    async def test_edffde8_sync_wrappers_timeouts_drive_and_parity(self) -> None:
+        # Duplicate normalized wrapper keys rejected
+        v3_env = {"v": 3, "version": "3.0", "alg": relay._ENVELOPE_ALG, "target_slot": "mobile", "ciphertext_b64": "AA==", "sig_b64": "BB=="}
+        with self.assertRaisesRegex(ValueError, "Duplicate normalized key"):
+            relay._validate_envelope_wrapper_consistency(
+                {"chaos_envelope_v3": v3_env, "target_slot": "mobile", "TARGET_SLOT": "desktop"},
+                v3_env,
+            )
+        with self.assertRaisesRegex(ValueError, "Duplicate normalized key"):
+            relay._validate_envelope_wrapper_consistency(
+                {"chaos_envelope_v3": v3_env},
+                {**v3_env, "phase": "INVESTIGATE", "PHASE": "EXECUTE_SILENTLY"},
+            )
+        # Case-insensitive v2 campaign_lease / phase rejection
+        v2_env = {"v": 2, "alg": relay._ENVELOPE_ALG, "ciphertext_b64": "AA==", "sig_b64": "BB=="}
+        with self.assertRaisesRegex(ValueError, "v2 cannot carry"):
+            relay._reject_mixed_envelope_fields(v2_env, {**v2_env, "PHASE": "EXECUTE_SILENTLY"})
+
+        # String, bool, zero, negative, non-finite, and conflicting timeout_ms rejected
+        for bad_tm in ("15000", True, 0, -5, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "Invalid timeout_ms"):
+                relay._validate_timeout_ms_s(bad_tm)
+        with self.assertRaisesRegex(ValueError, "Conflicting outer and envelope timeout_ms"):
+            relay._parse_blind_batch_timeout_s({"timeout_ms": 5000}, {"timeout_ms": 6000})
+        self.assertEqual(relay._parse_blind_batch_timeout_s({}, {"timeout_ms": 90_000}), relay.MAX_BLIND_BATCH_TIMEOUT_S)
+        self.assertEqual(relay._safe_steps_executed({"steps_executed": -1}, 2), 2)
+        self.assertEqual(relay._safe_steps_executed({"steps_executed": True}, 3), 3)
+        self.assertEqual(relay._safe_steps_executed({"steps_executed": 4}, 0), 4)
+
+        # Malformed envelope and empty Drive docs fail closed (incl. case-insensitive keys)
+        mal = await relay._execute_drive_task_payload(self.state, "t-mal-env", {"v": 3, "alg": relay._ENVELOPE_ALG})
+        self.assertEqual(mal["error_code"], "ENVELOPE_MALFORMED")
+        mal_ci = await relay._execute_drive_task_payload(self.state, "t-mal-env-ci", {"V": 3, "ALG": relay._ENVELOPE_ALG})
+        self.assertEqual(mal_ci["error_code"], "ENVELOPE_MALFORMED")
+        # Duplicate normalized security keys rejected
+        for k1, k2 in (("timeout_ms", "TIMEOUT_MS"), ("session_id", "SESSION_ID"), ("contains_mutations", "CONTAINS_MUTATIONS"), ("campaign_lease", "CAMPAIGN_LEASE")):
+            with self.assertRaisesRegex(ValueError, "Duplicate normalized key"):
+                relay._validate_envelope_wrapper_consistency({"chaos_envelope_v3": v3_env, k1: 1, k2: 2}, v3_env)
+        # /campaign/register-lease rejects non-slot device_id
+        c_dev_bad, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/campaign/register-lease",
+            {"device_id": "desk", "campaign_lease": _make_test_campaign_lease("bad-dev", [{"cmd": "tap", "x": 1, "y": 2}], now_ms=self.fake_now_ms)},
+        )
+        self.assertEqual(c_dev_bad, 400)
+        # Top-level forbidden key on Drive item_groups rejected with PHASE0_MUTATION_FORBIDDEN
+        ig_top_bad = await relay._execute_drive_task_payload(
+            self.state, "t-ig-top-bad", {"item_groups": [{"item_id": "x", "steps": [{"cmd": "ping"}]}], "shell": "id"}
+        )
+        self.assertEqual(ig_top_bad["error_code"], "PHASE0_MUTATION_FORBIDDEN")
+        r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"sync-drv-ws-key1")
+        self._spawn_phone_echo(r1, w1, [])
+        await _wait_until(self.state.is_mobile_online)
+        try:
+            # Read-only /rpc rejects bogus/over-budget attached campaign_lease
+            c_ro_bad, _ = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/rpc",
+                {"cmd": "ui.tree", "campaign_lease": {"campaign_id": "bogus", "max_approval_budget": 999}},
+            )
+            self.assertIn(c_ro_bad, (403, 409))
+            empty_doc = await relay._execute_drive_task_payload(self.state, "t-empty-doc", {})
+            self.assertEqual(empty_doc["error_code"], "CWE78_CMD_REJECTED")
+            # Drive goal_preauth denies APPROVE_ONCE / REPORT_ALL
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            for ph in ("APPROVE_ONCE", "REPORT_ALL"):
+                g_text = f"inspect {ph}"
+                g_lease = _make_test_campaign_lease(f"drv-gp-{ph.lower()}", [{"cmd": "goal", "goal": g_text}], now_ms=self.fake_now_ms)
+                seen: list[bool] = []
+
+                async def _cap_goal(*_a: Any, batch_preauthorized: bool = False, **_kw: Any) -> dict[str, Any]:
+                    seen.append(batch_preauthorized)
+                    return {"ok": True, "status": "completed", "summary": "ok", "steps_executed": 0}
+
+                with mock.patch.object(relay, "run_goal_loop", side_effect=_cap_goal):
+                    res_gp = await relay._execute_drive_task_payload(
+                        self.state, f"t-gp-{ph}", {"goal": g_text, "phase": ph, "campaign_lease": g_lease}
+                    )
+                self.assertEqual(res_gp["status"], "completed")
+                self.assertEqual(seen, [False])
+        finally:
+            w1.close()
+
+        # serve() still calls server.wait_closed() if _shutdown_relay_state raises
+        orig_start_server = asyncio.start_server
+        srv_ready: asyncio.Future[asyncio.Server] = asyncio.get_running_loop().create_future()
+
+        async def _cap_srv(*a: Any, **kw: Any) -> asyncio.Server:
+            srv = await orig_start_server(*a, **kw)
+            if not srv_ready.done():
+                srv_ready.set_result(srv)
+            return srv
+
+        async def _boom_shutdown(_st: relay.RelayState) -> None:
+            raise RuntimeError("shutdown boom")
+
+        with (
+            mock.patch.object(asyncio, "start_server", side_effect=_cap_srv),
+            mock.patch.object(relay, "_shutdown_relay_state", side_effect=_boom_shutdown),
+        ):
+            st_task = asyncio.create_task(relay.serve("127.0.0.1", 0, TEST_SECRET))
+            srv_obj = await asyncio.wait_for(srv_ready, timeout=2.0)
+            st_task.cancel()
+            with self.assertRaisesRegex(RuntimeError, "shutdown boom"):
+                await asyncio.wait_for(st_task, timeout=4.0)
+            self.assertFalse(srv_obj.is_serving())
+
+        # check_relay_parity.py --include-private detects constant drift
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[2]
+        ci_dir = str(repo_root / "scripts" / "ci")
+        added_ci = ci_dir not in sys.path
+        if added_ci:
+            sys.path.insert(0, ci_dir)
+        try:
+            import check_relay_parity as parity_mod
+        finally:
+            if added_ci and ci_dir in sys.path:
+                sys.path.remove(ci_dir)
+
+        relay_p = repo_root / "relay-server" / "chaos_control_relay.py"
+        with tempfile.TemporaryDirectory() as td:
+            mut_p = Path(td) / "upstream_mut.py"
+            mut_p.write_text(
+                relay_p.read_text(encoding="utf-8").replace("MAX_BLIND_BATCH_TIMEOUT_S = 60.0", "MAX_BLIND_BATCH_TIMEOUT_S = 45.0", 1),
+                encoding="utf-8",
+            )
+            rep = parity_mod.check_parity(relay_p, upstream_path=mut_p, include_private=True)
+            self.assertFalse(rep["ok"])
+            self.assertTrue(any("MAX_BLIND_BATCH_TIMEOUT_S" in d for d in rep["drift"]))
 
 
 if __name__ == "__main__":

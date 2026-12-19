@@ -277,14 +277,14 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         code_unauth, _ = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/devices", None, "bad")
         self.assertEqual(code_unauth, 401)
 
-        # Initial snapshot: mobile offline ('s25'), desktop unpaired/offline
+        # Initial snapshot: mobile offline ('phone'), desktop unpaired/offline
         code, snap0 = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/devices")
         self.assertEqual(code, 200)
         self.assertTrue(snap0["ok"])
         self.assertEqual(snap0["relay_version"], "1.3.0")
         mob0, desk0 = snap0["devices"]
         self.assertEqual(mob0["slot"], "mobile")
-        self.assertEqual(mob0["nickname"], "s25")
+        self.assertEqual(mob0["nickname"], "phone")
         self.assertFalse(mob0["online"])
         self.assertEqual(desk0["slot"], "desktop")
         self.assertEqual(desk0["status"], "unpaired")
@@ -322,7 +322,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
                 "slot": "desktop",
                 "nickname": "rog",
                 "platform": "linux",
-                "device_id": "dev-desktop-rog01",
+                "device_id": "dev-desktop-test01",
                 "capabilities": ["desktop-ui", "browser", "cli-scoped"],
             },
         )
@@ -1160,7 +1160,7 @@ public class ReconnectAndSwipeHarness {
             env_v311 = cc.seal_task_envelope_v3(
                 {"task_id": "upgrade-sync-01", "steps": [{"cmd": "ping"}]},
                 vault_v311,
-                target_nickname="mohab_s25",
+                target_nickname="my_phone",
                 target_slot="mobile",
                 target_device_spki_sha256=v311_dev_spki,
                 seq=1,
@@ -1173,7 +1173,7 @@ public class ReconnectAndSwipeHarness {
                     vault_legacy["e2ee_master_key"],
                     vault_v311["owner_hash"],
                     cc.BoundedReplayCache(max_entries=32),
-                    expected_target_nickname="mohab_s25",
+                    expected_target_nickname="my_phone",
                     expected_target_slot="mobile",
                     expected_device_spki_sha256=v311_dev_spki,
                     now_ms=fixed_now_ms + 100,
@@ -1183,7 +1183,7 @@ public class ReconnectAndSwipeHarness {
             env_rotated = cc.seal_task_envelope_v3(
                 {"task_id": "upgrade-sync-02", "steps": [{"cmd": "ping"}]},
                 vault_rotated,
-                target_nickname="mohab_s25",
+                target_nickname="my_phone",
                 target_slot="mobile",
                 target_device_spki_sha256=rotated_dev_spki,
                 seq=1,
@@ -1461,7 +1461,7 @@ public final class UpgradeSyncHarness {
                 + rf"S\:secret_hex={'11' * 32}" + "\n"
                 + rf"S\:e2ee_key_hex={vault_legacy['e2ee_master_key_hex']}" + "\n"
                 + rf"S\:device_spki_sha256={legacy_dev_spki}" + "\n"
-                + rf"S\:device_nickname=mohab_s25" + "\n"
+                + rf"S\:device_nickname=my_phone" + "\n"
                 + rf"S\:theme_mode=light" + "\n"
                 + rf"B\:allow_main_display=true" + "\n"
                 + rf"B\:notifications_enabled=false" + "\n",
@@ -1484,7 +1484,7 @@ public final class UpgradeSyncHarness {
             self.assertEqual(res1["WS_URL"], "wss://relay-v311.example.com/ws")
             self.assertEqual(res1["SECRET"], sec_v311)
             self.assertEqual(res1["STORED_OWNER_SPKI"], vault_v311["owner_pub_spki_b64"])
-            self.assertEqual(res1["NICK"], "mohab_s25")
+            self.assertEqual(res1["NICK"], "my_phone")
             self.assertEqual(res1["THEME"], "light")
             self.assertEqual(res1["ALLOW_MAIN"], "true")
             self.assertEqual(res1["NOTIF"], "false")
@@ -1506,7 +1506,7 @@ public final class UpgradeSyncHarness {
             self.assertEqual(res2["WS_URL"], "wss://relay-v311.example.com/ws")
             self.assertEqual(res2["SECRET"], sec_rot)
             self.assertEqual(res2["STORED_OWNER_SPKI"], vault_rotated["owner_pub_spki_b64"])
-            self.assertEqual(res2["NICK"], "mohab_s25")
+            self.assertEqual(res2["NICK"], "my_phone")
             self.assertEqual(res2["THEME"], "light")
             self.assertEqual(res2["ALLOW_MAIN"], "true")
             self.assertEqual(res2["NOTIF"], "false")

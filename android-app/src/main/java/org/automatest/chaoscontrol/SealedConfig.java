@@ -14,7 +14,7 @@ import java.util.Locale;
  */
 public final class SealedConfig {
     public static final boolean SEALED_MODE = false;
-    public static final String DEVICE_NICKNAME = "s25";
+    public static final String DEVICE_NICKNAME = "phone";
 
     public static final String OWNER_SUB_PBKDF2_SHA256 = "REPLACE_WITH_OWNER_SUB_PBKDF2_SHA256";
     public static final String OWNER_ECDSA_SPKI_B64 = "REPLACE_WITH_OWNER_ECDSA_SPKI_B64";

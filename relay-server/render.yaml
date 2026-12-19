@@ -4,12 +4,15 @@ services:
     runtime: python
     plan: free
     region: frankfurt
+    rootDir: relay-server
     buildCommand: pip install -r requirements.txt
     startCommand: python3 chaos_control_relay.py
     healthCheckPath: /healthz
     envVars:
       - key: CHAOS_CONTROL_SECRET
         sync: false
+      # Optional / opt-in: only needed for plaintext /goal LLM planning.
+      # Blind E2EE /rpc, /batch, /ws, and Drive queue work without it.
       - key: GEMINI_API_KEY
         sync: false
       - key: GDRIVE_CLIENT_ID

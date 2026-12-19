@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs ChaosControl Relay as a user-level systemd service on Linux / ROG workstation
+# Installs ChaosControl Relay as a user-level systemd service on a Linux desktop workstation
 # (pair with `cloudflared tunnel --url http://127.0.0.1:19445` or your named Cloudflare tunnel).
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

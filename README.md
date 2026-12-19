@@ -51,7 +51,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
   --keystore-alias chaoscontrol_owner \
   --relay-ws-url wss://your-relay.example.com/ws \
   --relay-secret-env CHAOS_RELAY_SECRET \
-  --device-nickname s25 \
+  --device-nickname phone \
   --output dist/chaos-control-v3.2.0.apk
 ```
 
@@ -59,7 +59,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 
 ```bash
 # Enroll a Linux, Windows, or macOS workstation with live relay presence
-./chaos-control enroll-desktop --nickname rog --platform linux --relay-url https://your-relay.example.com --aliases pc,workstation --install-service
+./chaos-control enroll-desktop --nickname desktop --platform linux --relay-url https://your-relay.example.com --aliases pc,workstation --install-service
 
 # Re-enable a desktop after disconnecting it from the ChaosControl mobile app
 ./chaos-control reconnect-desktop --relay-url https://your-relay.example.com
@@ -69,9 +69,9 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 
 # Dispatch a pre-authorized multi-step batch (single approval, zero runtime popups)
 ./chaos-control dispatch \
-  --target rog \
+  --target desktop \
   --task-json '{"steps":[{"cmd":"browser.open","headless":true},{"cmd":"browser.navigate","url":"https://docs.automatest.org"},{"cmd":"browser.close"}]}' \
-  --output /tmp/task-rog-01.json
+  --output /tmp/task-desktop-01.json
 ```
 
 ## Repository Layout
@@ -84,7 +84,19 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 | `android-app/` | Android Shizuku Agent (`v3.2.0`) | `org.automatest.chaoscontrol` (`versionCode=34`), in-place upgrade E2EE/SPKI sync, edge-to-edge `WindowInsets`, `Open ChaosTerminal`, `Connected Devices` manager, `CONTROL` sub-badge icons. |
 | `desktop-agent/` | Standalone Desktop Node (`v3.2.0`) | `chaos_desktop_daemon.py` (15s relay heartbeats, auto-rename sync, remote disconnect pause), `shaft_mcp_bridge.py`, `install_service.py`. |
 | `relay-server/` | Blind E2EE Cloud Relay (`v1.3.0`) | Pure-stdlib `asyncio` WSS/HTTPS relay with live multi-device presence (`/devices`, `/devices/heartbeat`, `/devices/rename`, `/devices/disconnect`). |
-| `scripts/ci/check_zero_pii.py` | CWE-798 & SHA-Pin Gate | Blocks tracked secrets/keystores/APKs/registries, non-example emails, hardcoded Drive IDs, `SEALED_MODE = true` in templates, and unpinned GitHub Actions. |
+| `scripts/ci/check_zero_pii.py` | CWE-798 & SHA-Pin Gate | Blocks tracked secrets/keystores/APKs/registries, non-example emails, hardcoded Drive IDs, hosted relay/tunnel URLs, personal device IDs/paths, `SEALED_MODE = true` in templates, and unpinned GitHub Actions. |
+| `scripts/ci/check_relay_parity.py` | Relay AST Parity Gate | Read-only AST validator checking standalone symbols, routes, imports, and `--include-private` normalized symbol/constant drift. |
+
+## Monorepo Architecture & Self-Hosted Relay
+
+`AutomatestHQ/chaos-control` is the canonical single monorepo unifying four subproject boundaries:
+
+- **Android agent (`android-app/`):** Sealed Shizuku APK (`org.automatest.chaoscontrol`), pure-JDK-17 crypto verification, edge-to-edge UI, and zero committed owner defaults.
+- **Desktop agent (`desktop-agent/`):** Standalone Linux/Windows/macOS daemon (`chaos_desktop_daemon.py`), persistent outbound `/ws?slot=desktop` tunnel, `15s` heartbeats, and scoped CLI execution.
+- **Cloud relay (`relay-server/`):** Canonical pure-stdlib `asyncio` blind E2EE relay (`chaos_control_relay.py`), verified standalone without `security.chaos_crypto` in CI.
+- **Core, crypto & CLI (`core/`, `security/`, `scripts/`):** Signed 2-slot registry, `ChaosEnvelope v2/v3`, `CampaignApprovalLease`, sealer CLI, and CI security gates.
+
+Deploy `relay-server/` on Render directly from this monorepo using `relay-server/render.yaml` (set Blueprint Path to `relay-server/render.yaml` in the Render Dashboard; `rootDir: relay-server`, health check `/healthz`, all secret env vars `sync: false`). `GEMINI_API_KEY` is declared as an optional opt-in env var (required only for plaintext `/goal` LLM planning; blind E2EE `/rpc`, `/batch`, `/ws`, and Google Drive queue execution run without it).
 
 > **Deprecated (`cloudflare-worker/`):** The legacy pre-ADR-003 single-phone Cloudflare Worker relay is disabled (`HTTP 410 Gone`, `DEPRECATED_RELAY`) because it lacks E2EE v2/v3, multi-device presence, and ADR-003 `MAX_APPROVALS=1` enforcement. Deploy `relay-server/chaos_control_relay.py` (`v1.3.0+`) via `relay-server/render.yaml` or `relay-server/install-rog-relay.sh` instead.
 
@@ -94,6 +106,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 python3 scripts/ci/check_zero_pii.py
 python3 scripts/ci/check_single_approval_law.py
 python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py
+python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py --upstream /path/to/other/chaos_control_relay.py --include-private
 PYTHONPATH=.:relay-server python3 -m unittest discover -s relay-server/tests -v
 PYTHONPATH=.:relay-server python3 -m unittest discover -s tests -v
 ```

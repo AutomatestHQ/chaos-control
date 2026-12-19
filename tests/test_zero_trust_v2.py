@@ -564,6 +564,8 @@ class SealedBuilderAndZeroPiiGateTests(unittest.TestCase):
                 "init-and-seal",
                 "--owner-email",
                 "owner@example.com",
+                "--relay-url",
+                "https://relay.example.com",
                 "--secrets-dir",
                 str(secrets_dir),
                 "--output",

@@ -8,7 +8,8 @@ Fails non-zero if any tracked repository file contains:
   2. Private key PEM headers (`BEGIN ... PRIVATE KEY`)
   3. Hardcoded API/OAuth/PAT tokens (`ghp_`, `github_pat_`, `AIza`, live `GOCSPX-`)
   4. Raw email addresses outside `@example.com` / `@example.org` / `@example.net`
-  5. Personal Google Drive folder/file IDs
+  5. Personal Google Drive folder/file IDs, non-example Render hosting URLs, real 12-hex device IDs,
+     and personal home directory paths
   6. `SEALED_MODE = true` or missing `REPLACE_WITH_*` placeholders in unsealed template sources,
      or non-empty `SealedPairingDefaults.java` fields
   7. Any unpinned GitHub Action `uses:` line in `.github/workflows/*.yml` (must be 40-char commit SHA)
@@ -52,7 +53,19 @@ TOKEN_RE = re.compile(
 )
 GOCSPX_RE = re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{10,}\b")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
-DRIVE_ID_RE = re.compile(r"\b1[A-Za-z0-9_-]{28,40}\b")
+DRIVE_ID_RE = re.compile(r"\b1[A-Za-z0-9_-]{28,44}\b")
+ONRENDER_RE = re.compile(
+    r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\."
+    + r"(?:onrender\.com|fly\.dev|railway\.app|workers\.dev|trycloudflare\.com)\b",
+    re.IGNORECASE,
+)
+PERSONAL_DEVICE_ID_RE = re.compile(r"\bdev-(?:desktop|mobile)-[0-9a-f]{12}\b", re.IGNORECASE)
+PERSONAL_HOME_RE = re.compile(
+    r"(?:" + r"/home/|/media/|(?i:/users/)" + r")(?!example(?![A-Za-z0-9._-])|user(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+"
+)
+WINDOWS_HOME_RE = re.compile(
+    r"(?i)(?:[A-Za-z]:)?\\+" + r"Users\\+" + r"(?!example(?![A-Za-z0-9._-])|user(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-])|alice(?![A-Za-z0-9._-])|bob(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+"
+)
 HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
 USES_LINE_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
@@ -138,6 +151,15 @@ def audit_repository(repo_root: Path) -> list[str]:
                 errors.append(
                     f"Zero-PII violation: suspected hardcoded Google Drive ID '{cand}' in {rel}"
                 )
+
+        if ONRENDER_RE.search(txt):
+            errors.append(f"Zero-PII violation: hardcoded hosted relay/tunnel URL detected in {rel}")
+
+        if PERSONAL_DEVICE_ID_RE.search(txt):
+            errors.append(f"Zero-PII violation: hardcoded personal device ID detected in {rel}")
+
+        if PERSONAL_HOME_RE.search(txt) or WINDOWS_HOME_RE.search(txt):
+            errors.append(f"Zero-PII violation: hardcoded personal filesystem path detected in {rel}")
 
     # Check SealedPairingDefaults.java remains 100% empty strings in git
     defaults_path = (
