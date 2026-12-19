@@ -94,17 +94,27 @@ if [[ ! -f "$SHIZUKU_SHA256_MANIFEST" ]]; then
   exit 1
 fi
 
-ZIPALIGN_BIN="${ZIPALIGN_BIN:-$BT_DIR/zipalign}"
+if [[ -n "${ZIPALIGN_BIN:-}" ]]; then
+  echo "[WARN] Using overridden ZIPALIGN_BIN=$ZIPALIGN_BIN (pinned default: $BT_DIR/zipalign)" >&2
+else
+  ZIPALIGN_BIN="$BT_DIR/zipalign"
+fi
 if [[ ! -x "$ZIPALIGN_BIN" ]] && command -v zipalign >/dev/null 2>&1; then
   ZIPALIGN_BIN="$(command -v zipalign)"
+  echo "[WARN] Falling back to zipalign on PATH: $ZIPALIGN_BIN (pinned default: $BT_DIR/zipalign)" >&2
 fi
 if [[ ! -x "$ZIPALIGN_BIN" ]]; then
   echo "[ERROR] Required zipalign binary not found: $ZIPALIGN_BIN" >&2
   exit 1
 fi
 
+BUILD_DIR="$SCRIPT_DIR/build"
+VERIFIED_SHIZUKU_DIR="$BUILD_DIR/verified-shizuku"
+python3 -c 'import pathlib, shutil, sys; p = pathlib.Path(sys.argv[1]); shutil.rmtree(p, ignore_errors=True)' "$BUILD_DIR"
+mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/aidl-gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
+
 echo "[0/6] Verifying pinned Shizuku 13.1.5 JAR SHA-256 digests and version metadata..."
-python3 - "$SHIZUKU_LIBS" "$SHIZUKU_SHA256_MANIFEST" <<'PY'
+python3 - "$SHIZUKU_LIBS" "$SHIZUKU_SHA256_MANIFEST" "$VERIFIED_SHIZUKU_DIR" <<'PY'
 import hashlib
 import hmac
 import os
@@ -115,78 +125,182 @@ from pathlib import Path
 
 libs_dir = Path(sys.argv[1])
 manifest_path = Path(sys.argv[2])
+verified_dir = Path(sys.argv[3])
 expected_jars = {"shizuku-aidl.jar", "shizuku-api.jar", "shizuku-provider.jar", "shizuku-shared.jar"}
 line_re = re.compile(r"^([0-9a-fA-F]{64})\s+([A-Za-z0-9._-]+)$")
 o_nofollow = getattr(os, "O_NOFOLLOW", 0)
 o_nonblock = getattr(os, "O_NONBLOCK", 0)
 o_cloexec = getattr(os, "O_CLOEXEC", 0)
+o_directory = getattr(os, "O_DIRECTORY", 0)
 
-def read_regular_sha256(path: Path) -> str:
+
+def read_regular_bytes(path: Path, limit: int = 65_536) -> bytes:
     fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Not a regular file: {path}")
-        h = hashlib.sha256()
-        while True:
-            chunk = os.read(fd, 65536)
+        if st.st_size > limit:
+            raise ValueError(f"File exceeds {limit} bytes: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
             if not chunk:
                 break
-            h.update(chunk)
-        return h.hexdigest().lower()
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"File exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
     finally:
         os.close(fd)
 
-seen: set[str] = set()
-for lineno, raw in enumerate(manifest_path.read_text(encoding="utf-8").splitlines(), start=1):
-    line = raw.strip()
-    if not line:
-        continue
-    m = line_re.fullmatch(line)
-    if not m:
-        print(f"[ERROR] Malformed SHA-256 manifest line {lineno}: {raw!r}", file=sys.stderr)
-        sys.exit(1)
-    expected_hex, jar_name = m.group(1).lower(), m.group(2)
-    if jar_name in seen:
-        print(f"[ERROR] Duplicate entry in SHA-256 manifest: {jar_name}", file=sys.stderr)
-        sys.exit(1)
-    jar_path = libs_dir / jar_name
-    try:
-        actual_hex = read_regular_sha256(jar_path)
-    except OSError as exc:
-        print(f"[ERROR] Cannot read Shizuku JAR '{jar_path}': {exc}", file=sys.stderr)
-        sys.exit(1)
-    except ValueError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        sys.exit(1)
-    if not hmac.compare_digest(actual_hex, expected_hex):
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write")
+        written += n
+
+
+try:
+    manifest_text = read_regular_bytes(manifest_path, limit=65_536).decode("utf-8")
+except (OSError, ValueError, UnicodeDecodeError) as exc:
+    print(f"[ERROR] Cannot read SHA-256 manifest '{manifest_path}': {exc}", file=sys.stderr)
+    sys.exit(1)
+
+os.makedirs(verified_dir, mode=0o700, exist_ok=True)
+vdfd = os.open(verified_dir, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+try:
+    if os.name == "posix":
+        os.fchmod(vdfd, 0o700)
+    seen: set[str] = set()
+    for lineno, raw in enumerate(manifest_text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        m = line_re.fullmatch(line)
+        if not m:
+            print(f"[ERROR] Malformed SHA-256 manifest line {lineno}: {raw!r}", file=sys.stderr)
+            sys.exit(1)
+        expected_hex, jar_name = m.group(1).lower(), m.group(2)
+        if jar_name not in expected_jars:
+            print(f"[ERROR] Unexpected entry in SHA-256 manifest: {jar_name}", file=sys.stderr)
+            sys.exit(1)
+        if jar_name in seen:
+            print(f"[ERROR] Duplicate entry in SHA-256 manifest: {jar_name}", file=sys.stderr)
+            sys.exit(1)
+        jar_path = libs_dir / jar_name
+        src_fd = -1
+        dst_fd = -1
+        created = False
+        try:
+            src_fd = os.open(jar_path, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec)
+            st = os.fstat(src_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Not a regular file: {jar_path}")
+            dst_fd = os.open(
+                jar_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec,
+                0o400,
+                dir_fd=vdfd,
+            )
+            created = True
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                _write_all(dst_fd, chunk)
+            if os.name == "posix":
+                os.fchmod(dst_fd, 0o400)
+            actual_hex = h.hexdigest().lower()
+        except (OSError, ValueError) as exc:
+            if dst_fd >= 0:
+                os.close(dst_fd)
+                dst_fd = -1
+            if created:
+                try:
+                    os.unlink(jar_name, dir_fd=vdfd)
+                except OSError:
+                    pass
+            print(f"[ERROR] Cannot stage Shizuku JAR '{jar_path}': {exc}", file=sys.stderr)
+            sys.exit(1)
+        finally:
+            if dst_fd >= 0:
+                os.close(dst_fd)
+            if src_fd >= 0:
+                os.close(src_fd)
+        if not hmac.compare_digest(actual_hex, expected_hex):
+            try:
+                os.unlink(jar_name, dir_fd=vdfd)
+            except OSError:
+                pass
+            print(
+                f"[ERROR] SHA-256 mismatch for {jar_name}: expected {expected_hex}, got {actual_hex}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        seen.add(jar_name)
+
+    if seen != expected_jars:
         print(
-            f"[ERROR] SHA-256 mismatch for {jar_name}: expected {expected_hex}, got {actual_hex}",
+            f"[ERROR] Shizuku manifest entries mismatch: expected {sorted(expected_jars)}, got {sorted(seen)}",
             file=sys.stderr,
         )
         sys.exit(1)
-    seen.add(jar_name)
-
-if seen != expected_jars:
-    print(
-        f"[ERROR] Shizuku manifest entries mismatch: expected {sorted(expected_jars)}, got {sorted(seen)}",
-        file=sys.stderr,
-    )
-    sys.exit(1)
+finally:
+    os.close(vdfd)
 PY
 
 VERSION_FILE="$SCRIPT_DIR/../core/version.py"
 APP_VERSION="$(python3 - "$VERSION_FILE" <<'PY'
 import ast
+import os
+import re
+import stat
 import sys
 from pathlib import Path
 
 version_path = Path(sys.argv[1])
-if not version_path.is_file():
-    print(f"[ERROR] Missing version file: {version_path}", file=sys.stderr)
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_nonblock = getattr(os, "O_NONBLOCK", 0)
+o_cloexec = getattr(os, "O_CLOEXEC", 0)
+
+def read_regular_bytes(path: Path, limit: int = 65_536) -> bytes:
+    fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Not a regular file: {path}")
+        if st.st_size > limit:
+            raise ValueError(f"File exceeds {limit} bytes: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"File exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+try:
+    version_src = read_regular_bytes(version_path, limit=65_536).decode("utf-8")
+except (OSError, ValueError, UnicodeDecodeError) as exc:
+    print(f"[ERROR] Cannot read version file '{version_path}': {exc}", file=sys.stderr)
     sys.exit(1)
 
-tree = ast.parse(version_path.read_text(encoding="utf-8"), filename=str(version_path))
+tree = ast.parse(version_src, filename=str(version_path))
 found: list[str] = []
 for node in tree.body:
     if isinstance(node, ast.Assign):
@@ -206,13 +320,13 @@ for node in tree.body:
 if len(found) != 1 or not found[0].strip():
     print(f"[ERROR] Expected exactly one non-empty APP_VERSION string in {version_path}", file=sys.stderr)
     sys.exit(1)
-print(found[0].strip())
+ver = found[0].strip()
+if not re.fullmatch(r"[0-9A-Za-z._-]+", ver) or ver in (".", "..") or ".." in ver:
+    print(f"[ERROR] Invalid APP_VERSION value: {ver!r}", file=sys.stderr)
+    sys.exit(1)
+print(ver)
 PY
 )"
-
-BUILD_DIR="$SCRIPT_DIR/build"
-python3 -c 'import pathlib, shutil, sys; p = pathlib.Path(sys.argv[1]); shutil.rmtree(p, ignore_errors=True)' "$BUILD_DIR"
-mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/aidl-gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
 
 echo "[1/6] Compiling IChaosBgService.aidl..."
 "$BT_DIR/aidl" -I"$SCRIPT_DIR/src/main/aidl" -o"$BUILD_DIR/aidl-gen" \
@@ -230,7 +344,7 @@ echo "[2/6] Compiling resources & linking base APK with aapt2..."
   "$BUILD_DIR/res.zip"
 
 echo "[3/6] Compiling Java sources (--release 17) against android.jar + Shizuku 13.1.5..."
-SHIZUKU_CP="$SHIZUKU_LIBS/shizuku-api.jar:$SHIZUKU_LIBS/shizuku-provider.jar:$SHIZUKU_LIBS/shizuku-shared.jar:$SHIZUKU_LIBS/shizuku-aidl.jar"
+SHIZUKU_CP="$VERIFIED_SHIZUKU_DIR/shizuku-api.jar:$VERIFIED_SHIZUKU_DIR/shizuku-provider.jar:$VERIFIED_SHIZUKU_DIR/shizuku-shared.jar:$VERIFIED_SHIZUKU_DIR/shizuku-aidl.jar"
 JAVA_SOURCES=()
 while IFS= read -r -d '' jf; do
   JAVA_SOURCES+=("$jf")
@@ -255,20 +369,26 @@ if [[ ${#CLASS_FILES[@]} -eq 0 ]]; then
 fi
 "$BT_DIR/d8" --min-api 31 --lib "$PLAT_JAR" --output "$BUILD_DIR/dex" \
   "${CLASS_FILES[@]}" \
-  "$SHIZUKU_LIBS/shizuku-api.jar" \
-  "$SHIZUKU_LIBS/shizuku-provider.jar" \
-  "$SHIZUKU_LIBS/shizuku-shared.jar" \
-  "$SHIZUKU_LIBS/shizuku-aidl.jar"
+  "$VERIFIED_SHIZUKU_DIR/shizuku-api.jar" \
+  "$VERIFIED_SHIZUKU_DIR/shizuku-provider.jar" \
+  "$VERIFIED_SHIZUKU_DIR/shizuku-shared.jar" \
+  "$VERIFIED_SHIZUKU_DIR/shizuku-aidl.jar"
 
 echo "[5/6] Packing deterministic uncompressed classes*.dex (ZIP_STORED) and 4-byte zipalign..."
 cp "$BUILD_DIR/base.apk" "$BUILD_DIR/unaligned.apk"
 (cd "$BUILD_DIR/dex" && python3 -c '
-import os, pathlib, sys, zipfile
+import os, pathlib, re, sys, zipfile
 from datetime import datetime, timezone
 
 apk = pathlib.Path(sys.argv[1])
 raw_epoch = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
-epoch = 315532800 if not raw_epoch else max(315532800, int(raw_epoch))
+if not raw_epoch:
+    epoch = 315532800
+else:
+    if not re.fullmatch(r"[0-9]+", raw_epoch):
+        print(f"[ERROR] SOURCE_DATE_EPOCH must be a non-negative base-10 integer, got {raw_epoch!r}", file=sys.stderr)
+        sys.exit(1)
+    epoch = max(315532800, min(4354819199, int(raw_epoch)))
 dt = datetime.fromtimestamp(epoch, timezone.utc)
 zip_dt = (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
 
@@ -287,9 +407,14 @@ if [[ "$VERIFY_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-APKSIGNER_BIN="${APKSIGNER_BIN:-$BT_DIR/apksigner}"
+if [[ -n "${APKSIGNER_BIN:-}" ]]; then
+  echo "[WARN] Using overridden APKSIGNER_BIN=$APKSIGNER_BIN (pinned default: $BT_DIR/apksigner)" >&2
+else
+  APKSIGNER_BIN="$BT_DIR/apksigner"
+fi
 if [[ ! -x "$APKSIGNER_BIN" ]] && command -v apksigner >/dev/null 2>&1; then
   APKSIGNER_BIN="$(command -v apksigner)"
+  echo "[WARN] Falling back to apksigner on PATH: $APKSIGNER_BIN (pinned default: $BT_DIR/apksigner)" >&2
 fi
 if [[ ! -x "$APKSIGNER_BIN" ]]; then
   echo "[ERROR] Required apksigner binary not found: $APKSIGNER_BIN" >&2

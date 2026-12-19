@@ -49,10 +49,18 @@ from core.safe_fs import atomic_write_regular_file, fsync_parent_dir, read_regul
 from core.version import APP_VERSION  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
-DEFAULT_USER_AGENT = (
-    os.environ.get("CHAOS_CONTROL_USER_AGENT", "").strip()
-    or f"ChaosControl-Desktop/{APP_VERSION}"
-)
+def _resolve_user_agent(default_ua: str) -> str:
+    raw = os.environ.get("CHAOS_CONTROL_USER_AGENT", "")
+    if not raw:
+        return default_ua
+    if len(raw) > 256:
+        raise ValueError("CHAOS_CONTROL_USER_AGENT must not exceed 256 characters")
+    if any(not (0x20 <= ord(ch) <= 0x7E) for ch in raw):
+        raise ValueError("CHAOS_CONTROL_USER_AGENT must contain only printable ASCII characters (0x20-0x7E)")
+    return raw.strip() or default_ua
+
+
+DEFAULT_USER_AGENT = _resolve_user_agent(f"ChaosControl-Desktop/{APP_VERSION}")
 
 
 def _load_bridge_module() -> Any:

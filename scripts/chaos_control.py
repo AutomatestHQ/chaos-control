@@ -70,16 +70,31 @@ from core.device_registry import (  # noqa: E402
 from core.learning_engine import LearningEngine  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
-from core.task_file import load_task_file  # noqa: E402
+from core.task_file import (  # noqa: E402
+    load_task_file,
+    parse_json_strict_bytes,
+    reject_bypass_flags,
+    scan_task_payload,
+)
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 KEYSTORE_ALIAS = "chaoscontrol_owner"
-DEFAULT_USER_AGENT = (
-    os.environ.get("CHAOS_CONTROL_USER_AGENT", "").strip()
-    or f"ChaosControl/{APP_VERSION}"
-)
+
+
+def _resolve_user_agent(default_ua: str) -> str:
+    raw = os.environ.get("CHAOS_CONTROL_USER_AGENT", "")
+    if not raw:
+        return default_ua
+    if len(raw) > 256:
+        raise ValueError("CHAOS_CONTROL_USER_AGENT must not exceed 256 characters")
+    if any(not (0x20 <= ord(ch) <= 0x7E) for ch in raw):
+        raise ValueError("CHAOS_CONTROL_USER_AGENT must contain only printable ASCII characters (0x20-0x7E)")
+    return raw.strip() or default_ua
+
+
+DEFAULT_USER_AGENT = _resolve_user_agent(f"ChaosControl/{APP_VERSION}")
 
 
 def _read_text_safe(path: Path, *, limit: int = 262_144, label: str = "file") -> str:
@@ -92,6 +107,17 @@ def _read_text_safe(path: Path, *, limit: int = 262_144, label: str = "file") ->
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Invalid UTF-8 in {label}: {path}") from exc
+
+
+def _read_strict_json_safe(path: Path, *, limit: int = 262_144, label: str = "file") -> dict[str, Any]:
+    raw = read_regular_file(path, limit=limit)
+    if raw is None:
+        if not os.path.lexists(path):
+            raise FileNotFoundError(f"{label} not found: {path}")
+        raise ValueError(f"Refusing non-regular or oversized {label}: {path}")
+    doc = parse_json_strict_bytes(raw)
+    reject_bypass_flags(doc, label)
+    return doc
 
 
 def _chmod_regular_0600(path: Path, *, label: str = "file") -> None:
@@ -205,8 +231,8 @@ def _ensure_rsa4096_keystore(secrets_dir: Path, alias: str = KEYSTORE_ALIAS) -> 
         ks_pass = secrets.token_hex(32)
         _write_0600(pw_path, ks_pass + "\n")
 
-    if ks_path.is_file():
-        os.chmod(ks_path, 0o600)
+    if os.path.lexists(ks_path):
+        _chmod_regular_0600(ks_path, label="release keystore")
         return ks_path, ks_pass
 
     env = dict(os.environ)
@@ -241,7 +267,7 @@ def _ensure_rsa4096_keystore(secrets_dir: Path, alias: str = KEYSTORE_ALIAS) -> 
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"keytool RSA-4096 generation failed: {proc.stderr.strip()}")
-        os.chmod(ks_path, 0o600)
+        _chmod_regular_0600(ks_path, label="release keystore")
         return ks_path, ks_pass
 
     if shutil.which("openssl"):
@@ -290,7 +316,7 @@ def _ensure_rsa4096_keystore(secrets_dir: Path, alias: str = KEYSTORE_ALIAS) -> 
                 check=True,
                 capture_output=True,
             )
-            os.chmod(ks_path, 0o600)
+            _chmod_regular_0600(ks_path, label="release keystore")
             return ks_path, ks_pass
 
     raise RuntimeError("Neither `keytool` nor `openssl` was found to generate RSA-4096 PKCS#12 keystore")
@@ -307,7 +333,8 @@ def _resolve_relay_spki_pins(
         raw_pins = _read_text_safe(pins_file, limit=65_536, label="relay SPKI pins")
         _chmod_regular_0600(pins_file, label="relay SPKI pins")
         try:
-            saved = json.loads(raw_pins)
+            parsed = json.loads(raw_pins)
+            saved = parsed if isinstance(parsed, dict) else {}
         except Exception:
             saved = {}
 
@@ -1645,7 +1672,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
     missing = [
         p.name
         for p in (priv_path, pub_path, id_lock_path, reg_path)
-        if not p.is_file()
+        if not os.path.lexists(p)
     ]
     if missing:
         return (
@@ -1654,6 +1681,22 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
                 "status": "fail",
                 "detail": f"Missing owner vault/registry file(s): {', '.join(missing)}",
                 "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {q_sec}",
+            },
+            None,
+        )
+
+    non_regular = [
+        p.name
+        for p in (priv_path, pub_path, id_lock_path, reg_path)
+        if not stat.S_ISREG(p.lstat().st_mode)
+    ]
+    if non_regular:
+        return (
+            {
+                "name": "spki_and_vault",
+                "status": "fail",
+                "detail": f"Refusing non-regular or symlink owner vault/registry file(s): {', '.join(non_regular)}",
+                "fix": f"Replace symlink/non-regular file(s) with regular files in {q_sec}",
             },
             None,
         )
@@ -2160,7 +2203,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         return 0
 
     if action == "seal-lease":
-        snap = json.loads(_read_text_safe(Path(args.snapshot), limit=262_144, label="campaign snapshot"))
+        snap = _read_strict_json_safe(Path(args.snapshot), limit=262_144, label="campaign snapshot")
         plan = load_task_file(args.plan)
         target_info = snap.get("target") if isinstance(snap.get("target"), dict) else {}
         nick = str(args.target or target_info.get("nickname") or "").strip()
@@ -2213,7 +2256,10 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         target_meta: dict[str, Any] = {}
         envelope_v3: dict[str, Any] | None = None
         if args.plan_bundle:
-            bundle = json.loads(_read_text_safe(Path(args.plan_bundle), limit=262_144, label="campaign plan bundle"))
+            bundle = _read_strict_json_safe(Path(args.plan_bundle), limit=262_144, label="campaign plan bundle")
+            for k in ("plan", "steps", "item_groups", "waves"):
+                if k in bundle:
+                    scan_task_payload(bundle[k], f"plan_bundle.{k}")
             lease_raw = bundle.get("campaign_lease") or bundle
             plan = bundle.get("plan") or bundle
             if isinstance(bundle.get("target"), dict):
@@ -2221,7 +2267,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             if isinstance(bundle.get("envelope_v3"), dict):
                 envelope_v3 = bundle["envelope_v3"]
         else:
-            lease_doc = json.loads(_read_text_safe(Path(args.lease), limit=262_144, label="campaign lease"))
+            lease_doc = _read_strict_json_safe(Path(args.lease), limit=262_144, label="campaign lease")
             lease_raw = lease_doc.get("campaign_lease") if isinstance(lease_doc.get("campaign_lease"), dict) else lease_doc
             plan = load_task_file(args.plan)
             if isinstance(lease_doc.get("target"), dict):
@@ -2321,7 +2367,11 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             else:
                 relay_secret = os.environ.get("CHAOS_RELAY_SECRET", "").strip()
                 req_body = json.dumps(env_out).encode("utf-8")
-                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                headers = {
+                    "User-Agent": DEFAULT_USER_AGENT,
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                }
                 if relay_secret:
                     headers["Authorization"] = f"Bearer {relay_secret}"
                 req = urllib.request.Request(

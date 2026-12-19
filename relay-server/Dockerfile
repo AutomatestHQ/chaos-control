@@ -10,7 +10,7 @@ RUN addgroup --system chaos && adduser --system --ingroup chaos --no-create-home
 WORKDIR /app
 
 COPY requirements.txt chaos_control_relay.py ./
-RUN chown -R chaos:chaos /app
+RUN chmod 0555 /app && chmod 0444 /app/requirements.txt /app/chaos_control_relay.py
 
 USER chaos
 
