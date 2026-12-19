@@ -2900,5 +2900,206 @@ public final class V32Issue16Harness {
                 self.assertIn("V32_ISSUE16_HARNESS_OK", r.stdout)
 
 
+class Cycle1BugfixTests(unittest.TestCase):
+    def test_readiness_discovers_user_local_shaft_cli_and_stays_honest(self) -> None:
+        import os
+        import stat
+        import sys
+        import tempfile
+        import unittest.mock as mock
+
+        desktop_dir = str(REPO_ROOT / "desktop-agent")
+        if desktop_dir not in sys.path:
+            sys.path.insert(0, desktop_dir)
+        import shaft_mcp_bridge as smb
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            local_bin = fake_home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            cli_bin = local_bin / "shaft-cli"
+            cli_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            cli_bin.chmod(cli_bin.stat().st_mode | stat.S_IXUSR)
+
+            # Non-executable shaft-mcp must NOT count as installed
+            mcp_bin = local_bin / "shaft-mcp"
+            mcp_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            mcp_bin.chmod(0o600)
+
+            with (
+                mock.patch.dict(os.environ, {"CHAOS_SHAFT_CLI_PATH": "", "PIPX_BIN_DIR": "", "UV_TOOL_BIN_DIR": "", "PATH": "/usr/bin:/bin"}),
+                mock.patch.object(Path, "home", return_value=fake_home),
+            ):
+                disc = smb.discover_shaft_runtime(which_fn=lambda _n: None, home=fake_home)
+                self.assertTrue(disc["shaft_cli_installed"])
+                self.assertFalse(disc["shaft_mcp_installed"])
+                self.assertTrue(disc["browser_engine_ready"])
+                self.assertIn("user_local_bin", disc["probe_sources"])
+
+                mgr = smb.BrowserSessionManager()
+                self.assertEqual(mgr._resolve_shaft_cli(), str(cli_bin))
+
+                adapter = smb.LinuxAtSpiAdapter(which_fn=lambda _n: None)
+                with mock.patch.object(adapter, "_probe_live_runtime_ready", return_value=True):
+                    rd = adapter.readiness_probe(smb.WaylandPortalTokenStore(fake_home / "portal.json"))
+                self.assertTrue(rd["shaft_cli_installed"])
+                self.assertTrue(rd["browser_engine_ready"])
+                self.assertTrue(rd["browser_background_ready"])
+                self.assertFalse(rd["ui_background_ready"])
+                self.assertFalse(rd["background_ready"])
+                self.assertNotIn(str(fake_home), json.dumps(rd["probe_sources"]))
+
+    def test_scoped_cli_truncation_metadata_and_flat_steps_skip_and_record(self) -> None:
+        import sys
+        import tempfile
+
+        desktop_dir = str(REPO_ROOT / "desktop-agent")
+        if desktop_dir not in sys.path:
+            sys.path.insert(0, desktop_dir)
+        import shaft_mcp_bridge as smb
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ok_py = td_p / "ok.py"
+            ok_py.write_text("print('ok')\n", encoding="utf-8")
+            long_py = td_p / "long.py"
+            secret_tok = "ghp_" + ("A" * 30)
+            long_py.write_text(
+                f"import sys\nsys.stdout.write('x' * 16370 + '{secret_tok}' + 'y' * 500)\nsys.stderr.write('e' * 17000)\n",
+                encoding="utf-8",
+            )
+            fail_py = td_p / "fail.py"
+            fail_py.write_text("import sys\nsys.stderr.write('boom')\nsys.exit(2)\n", encoding="utf-8")
+
+            runner = smb.ScopedCliRunner([td])
+            short_res = runner.run_scoped({
+                "cmd": "cli.exec_scoped",
+                "argv": [sys.executable, str(ok_py)],
+            })
+            self.assertTrue(short_res["ok"])
+            self.assertFalse(short_res["stdout_truncated"])
+            self.assertFalse(short_res["stderr_truncated"])
+            self.assertEqual(short_res["stdout_total_chars"], 3)
+            self.assertEqual(short_res["stdout_total_bytes"], 3)
+
+            long_res = runner.run_scoped({
+                "cmd": "cli.exec_scoped",
+                "argv": [sys.executable, str(long_py)],
+            })
+            self.assertTrue(long_res["stdout_truncated"])
+            self.assertTrue(long_res["stderr_truncated"])
+            self.assertEqual(long_res["stderr_total_chars"], 17000)
+            self.assertEqual(long_res["stderr_total_bytes"], 17000)
+            self.assertNotIn("ghp_", long_res["stdout"])
+            self.assertGreater(long_res["stdout_total_chars"], 16384)
+
+            # Flat steps[] honors on_fail=skip_and_record, fails without it, and still raises ChaosSecurityError
+            import hashlib
+            import time
+
+            vault = cc.generate_owner_vault(td_p / "secrets", owner_identifier="owner@example.com")
+            _, desk_spki_der = cc.generate_p256_keypair()
+            desk_spki = hashlib.sha256(desk_spki_der).hexdigest()
+            owner_hash = vault["owner_hash"]
+            e2ee_key = vault["e2ee_master_key"]
+            now_ms = int(time.time() * 1000)
+
+            def _run_flat(steps: list[dict[str, Any]], seq: int) -> dict[str, Any]:
+                task = {"task_id": f"flat-{seq}", "steps": steps}
+                env = cc.seal_task_envelope_v3(
+                    task,
+                    vault,
+                    target_nickname="rog",
+                    target_slot="desktop",
+                    target_device_spki_sha256=desk_spki,
+                    batch_preauthorized=True,
+                    task_id=f"flat-{seq}",
+                    seq=seq,
+                    ttl_ms=60_000,
+                )
+                ex = smb.DesktopBatchExecutor(
+                    nickname="rog",
+                    device_spki_sha256=desk_spki,
+                    allowed_workspace_roots=[td],
+                    mock_backend=True,
+                )
+                return ex.execute_verified_envelope_v3(
+                    env,
+                    owner_pub_spki_b64=vault["owner_pub_spki_b64"],
+                    e2ee_key=e2ee_key,
+                    expected_owner_hash=owner_hash,
+                    replay_cache=cc.BoundedReplayCache(),
+                    now_ms=now_ms,
+                )
+
+            skip_rep = _run_flat([
+                {"cmd": "cli.exec_scoped", "argv": [sys.executable, str(fail_py)], "on_fail": "skip_and_record"},
+                {"cmd": "ping"},
+            ], 1)
+            self.assertTrue(skip_rep["ok"])
+            self.assertEqual(skip_rep["status"], "COMPLETED_WITH_SKIPS")
+            self.assertEqual(skip_rep["steps_executed"], 2)
+            self.assertEqual(len(skip_rep["unexpected_findings"]), 1)
+            self.assertEqual(skip_rep["unexpected_findings"][0]["action"], "SKIPPED_LEFT_UNTOUCHED")
+            self.assertIn("boom", skip_rep["unexpected_findings"][0]["reason"])
+
+            fail_rep = _run_flat([
+                {"cmd": "cli.exec_scoped", "argv": [sys.executable, str(fail_py)]},
+                {"cmd": "ping"},
+            ], 2)
+            self.assertFalse(fail_rep["ok"])
+            self.assertEqual(fail_rep["status"], "error")
+            self.assertEqual(fail_rep["unexpected_findings"], [])
+
+            with self.assertRaises(cc.ChaosSecurityError):
+                _run_flat([
+                    {"cmd": "cli.exec_scoped", "argv": [sys.executable, str(ok_py)], "cwd": "/etc", "on_fail": "skip_and_record"},
+                ], 3)
+
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17+ required")
+    def test_java_display_group0_and_force_move_helpers(self) -> None:
+        import re
+        import tempfile
+
+        bg_src = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java").read_text(encoding="utf-8")
+        self.assertIn("DISPLAY_GROUP_0_ASLEEP", bg_src)
+        self.assertIn("ACTIVE_ON_MAIN_DISPLAY", bg_src)
+        self.assertIn("pulseIfManaged(displayId);\n                int maxShort", bg_src)
+
+        m_grp = re.search(r"static String checkDisplayGroup0Awake\(.*?\n    \}", bg_src, re.S)
+        m_fm = re.search(r"static boolean shouldAttemptForceMoveRecovery\(.*?\n    \}", bg_src, re.S)
+        self.assertIsNotNone(m_grp)
+        self.assertIsNotNone(m_fm)
+        harness = (
+            "public class BgHelperHarness {\n"
+            "  private static final int DISPLAY_STATE_ON = 2;\n"
+            f"  {m_grp.group(0)}\n"
+            f"  {m_fm.group(0)}\n"
+            "  static void eq(Object a, Object b, String m) { if (!java.util.Objects.equals(a,b)) throw new AssertionError(m + \": \" + a + \" != \" + b); }\n"
+            "  public static void main(String[] args) {\n"
+            "    eq(checkDisplayGroup0Awake(0, 1), \"DISPLAY_GROUP_0_ASLEEP\", \"grp0 asleep\");\n"
+            "    eq(checkDisplayGroup0Awake(0, 2), null, \"grp0 awake\");\n"
+            "    eq(checkDisplayGroup0Awake(3, 1), null, \"grp3 isolated\");\n"
+            "    eq(shouldAttemptForceMoveRecovery(2, true, false, false, false), true, \"NoDisplay missing window\");\n"
+            "    eq(shouldAttemptForceMoveRecovery(2, true, false, false, true), false, \"refuse fg on main\");\n"
+            "    eq(shouldAttemptForceMoveRecovery(2, true, true, false, true), false, \"refuse warning fg on main\");\n"
+            "    eq(shouldAttemptForceMoveRecovery(2, true, false, true, false), false, \"window present\");\n"
+            "    eq(shouldAttemptForceMoveRecovery(2, false, true, false, false), true, \"warning without forceMove\");\n"
+            "    eq(shouldAttemptForceMoveRecovery(2, false, false, false, false), false, \"no forceMove no warning\");\n"
+            "    eq(shouldAttemptForceMoveRecovery(0, true, true, false, false), false, \"main display excluded\");\n"
+            "    System.out.println(\"BG_HELPER_HARNESS_OK\");\n"
+            "  }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            hf = Path(td) / "BgHelperHarness.java"
+            hf.write_text(harness, encoding="utf-8")
+            c = subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", str(hf)], capture_output=True, text=True)
+            self.assertEqual(c.returncode, 0, c.stderr)
+            r = subprocess.run(["java", "-cp", td, "BgHelperHarness"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn("BG_HELPER_HARNESS_OK", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

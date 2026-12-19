@@ -685,7 +685,7 @@ def _p256_add_affine(
 
 
 def _asn1_read_tlv(buf: bytes, idx: int = 0) -> tuple[int, bytes, int]:
-    if idx + 2 > len(buf):
+    if idx < 0 or idx + 2 > len(buf):
         raise ValueError("ASN1_PARSE_ERROR: truncated DER TLV header")
     tag = buf[idx]
     b1 = buf[idx + 1]
@@ -1850,7 +1850,8 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
     try:
         _reject_forbidden_step_keys(doc, "payload")
     except Phase0MutationForbiddenError as exc:
-        raise ValueError(f"CWE78_CMD_REJECTED: {exc}") from exc
+        detail = str(exc).removeprefix("PHASE0_MUTATION_FORBIDDEN:").strip()
+        raise ValueError(f"CWE78_CMD_REJECTED: {detail}") from exc
 
     containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
     if len(containers) > 1 or ("cmd" in doc and containers):
@@ -1863,7 +1864,8 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
         try:
             _reject_forbidden_step_keys(s, label)
         except Phase0MutationForbiddenError as exc:
-            raise ValueError(f"CWE78_CMD_REJECTED: {exc}") from exc
+            detail = str(exc).removeprefix("PHASE0_MUTATION_FORBIDDEN:").strip()
+            raise ValueError(f"CWE78_CMD_REJECTED: {detail}") from exc
         if label != "cmd":
             nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in s.keys())
             if nested:
@@ -2305,6 +2307,7 @@ def _verify_plaintext_lease_digests(
     lease_obj: dict[str, Any],
 ) -> None:
     """Verify steps_sha256 (and plan_digest_sha256 when approved_items given) on plaintext /batch or Drive tasks."""
+    _validate_plaintext_container_keys(doc, "task payload")
     containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
     if len(containers) > 1 or ("cmd" in doc and containers):
         mixed = ["cmd", *containers] if "cmd" in doc else containers
@@ -2345,6 +2348,19 @@ def _verify_plaintext_lease_digests(
         )
         if not _safe_digest_equal(lease_steps_sha, actual_steps_sha):
             raise ValueError("STEPS_DIGEST_MISMATCH: steps digest does not match campaign_lease.steps_sha256")
+    elif isinstance(doc.get("cmd"), str) and doc["cmd"].strip():
+        single_step = {
+            k: v
+            for k, v in doc.items()
+            if k not in ("campaign_lease", "approved_items", "target_nickname", "session_id", "timeout_ms", "phase", "contains_mutations")
+        }
+        actual_steps_sha = (
+            _chaos_crypto.compute_steps_sha256([single_step])
+            if _chaos_crypto is not None
+            else _canonical_steps_sha256_fallback([single_step])
+        )
+        if not _safe_digest_equal(lease_steps_sha, actual_steps_sha):
+            raise ValueError("STEPS_DIGEST_MISMATCH: cmd digest does not match campaign_lease.steps_sha256")
     if "approved_items" in doc:
         approved_items = doc.get("approved_items")
         if approved_items is None:
@@ -2516,8 +2532,9 @@ def _validate_phase0_relay_payload(
         if env_v2 is not None or (allow_goal and isinstance(payload.get("goal"), str) and payload["goal"].strip()):
             return
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE requires at least one read-only step")
-    if env_v2 is not None and not payload_norm_keys.intersection({"cmd", "steps"}):
-        return
+    if not payload_norm_keys.intersection({"cmd", "steps"}):
+        if env_v2 is not None or (allow_goal and isinstance(payload.get("goal"), str) and payload["goal"].strip()):
+            return
     extracted: list[Any] = []
     if "cmd" in payload:
         extracted.append(payload)
@@ -2567,6 +2584,9 @@ class RelayState:
         self.campaign_ledger = CampaignLeaseLedger()
         self.passthrough_campaign_ledger = CampaignLeaseLedger()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._active_client_tasks: set[asyncio.Task[Any]] = set()
+        self._state_save_futures: set[asyncio.Future[Any]] = set()
+        self._shutting_down: bool = False
         self._rejected_drive_files: dict[str, None] = {}
         self._state_save_lock = threading.Lock()
         self._state_seq_lock = threading.Lock()
@@ -2762,7 +2782,16 @@ class RelayState:
         async with self._state_save_async_lock:
             if seq <= self._state_written_seq:
                 return
-            await asyncio.to_thread(self._write_devices_state_bytes, seq, raw)
+            loop = asyncio.get_running_loop()
+            fut = loop.run_in_executor(None, self._write_devices_state_bytes, seq, raw)
+            self._state_save_futures.add(fut)
+            try:
+                await asyncio.shield(fut)
+            finally:
+                if fut.done():
+                    self._state_save_futures.discard(fut)
+                else:
+                    fut.add_done_callback(self._state_save_futures.discard)
 
     def save_devices_state(self) -> None:
         seq, raw = self._snapshot_devices_state_bytes()
@@ -5130,7 +5159,8 @@ async def _handle_ws(
                         writer_lock.release()
                     if needs_resave:
                         needs_resave = False
-                        _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
+                        if not state._shutting_down:
+                            _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
             elif mtype == "device_hello" and authed:
                 hello_slot = str(msg.get("slot") or ws_slot or "mobile").strip().lower()
                 if hello_slot not in VALID_DEVICE_SLOTS or hello_slot != ws_slot:
@@ -5195,7 +5225,8 @@ async def _handle_ws(
     finally:
         if (pending_save is not None and not auth_committed) or needs_resave:
             needs_resave = False
-            _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
+            if not state._shutting_down:
+                _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
         if state.phone_writer is writer:
             state.phone_writer = None
             state.phone_meta = None
@@ -5580,6 +5611,9 @@ async def _handle_devices_disconnect(
 
 
 async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    cur_task = asyncio.current_task()
+    if cur_task is not None:
+        state._active_client_tasks.add(cur_task)
     state._active_connections += 1
     in_general = False
     in_reserved_preauth = False
@@ -6250,6 +6284,18 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                 )
                 return
+            if "waves" in body and body["waves"] is not None and not isinstance(body.get("campaign_lease"), dict):
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {
+                        "ok": False,
+                        "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                        "error": "403 UNLEASED_MUTATION_FORBIDDEN: /batch waves[] requires CampaignApprovalLease",
+                    },
+                )
+                return
             try:
                 _validate_plaintext_container_keys(body, "/batch")
             except ValueError as exc:
@@ -6616,10 +6662,13 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
         if in_authed_ws:
             state._active_authed_ws = max(0, state._active_authed_ws - 1)
         state._active_connections = max(0, state._active_connections - 1)
+        if cur_task is not None:
+            state._active_client_tasks.discard(cur_task)
 
 
 async def _shutdown_relay_state(state: RelayState) -> None:
-    """Fail pending RPCs, close active WS clients gracefully, and drain background sync tasks."""
+    """Fail pending RPCs, close active WS clients gracefully, and drain background sync & write tasks."""
+    state._shutting_down = True
     for fut in list(state.pending.values()):
         if not fut.done():
             fut.set_result({"ok": False, "error": "Relay shutting down"})
@@ -6640,13 +6689,33 @@ async def _shutdown_relay_state(state: RelayState) -> None:
             w.close()
         except Exception:
             pass
-    if state._bg_tasks:
+    cur_task = asyncio.current_task()
+    client_tasks = [t for t in list(state._active_client_tasks) if t is not cur_task and not t.done()]
+    if client_tasks:
+        _done, still_clients = await asyncio.wait(client_tasks, timeout=2.0)
+        if still_clients:
+            for task in still_clients:
+                task.cancel()
+            await asyncio.gather(*still_clients, return_exceptions=True)
+    while state._bg_tasks:
         pending_bg = list(state._bg_tasks)
         _done, still_pending = await asyncio.wait(pending_bg, timeout=2.0)
         if still_pending:
             for task in still_pending:
                 task.cancel()
             await asyncio.gather(*still_pending, return_exceptions=True)
+        else:
+            break
+    # Ensure every in-flight thread write completes before callers remove temporary state directories.
+    while state._state_save_futures:
+        pending_saves = list(state._state_save_futures)
+        await asyncio.gather(*pending_saves, return_exceptions=True)
+
+    def _drain_save_lock() -> None:
+        with state._state_save_lock:
+            pass
+
+    await asyncio.to_thread(_drain_save_lock)
 
 
 async def serve(

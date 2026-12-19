@@ -74,11 +74,47 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _OTP_CONTEXT_RE = re.compile(
     r"(?i)\b(?:otp|code|passcode|pin|verification|2fa|mfa)\b([^\d]{0,16})\b(\d{4,8})\b"
 )
-_CARD_DIGITS_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
+_CARD_DIGITS_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+_TIMESTAMP_KEY_PREFIX_RE = re.compile(
+    r"""(?i)(?:added_?on|updated_?on|created_?at|modified_?at|deleted_?at|timestamp|epoch|[a-z0-9_]+_(?:ms|us|ns|ts|time|at))["']?\s*[:=]\s*["']?$"""
+)
+_FILENAME_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
+_FILENAME_SUFFIX_RE = re.compile(r"^(?:\.[A-Za-z0-9]{1,8}|-[A-Za-z0-9_])(?![A-Za-z0-9])")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
 
 _MAX_LEARNING_BYTES = 1024 * 1024
+
+
+def _luhn_valid(digits: str) -> bool:
+    if not (13 <= len(digits) <= 19) or not digits.isdigit() or len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = ord(ch) - 48
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def _redact_luhn_pan(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    has_sep = (" " in raw) or ("-" in raw)
+    digits = raw.replace(" ", "").replace("-", "")
+    if not _luhn_valid(digits):
+        return raw
+    if not has_sep:
+        src = match.string
+        prefix = src[max(0, match.start() - 64) : match.start()]
+        suffix = src[match.end() : match.end() + 16]
+        if _TIMESTAMP_KEY_PREFIX_RE.search(prefix):
+            return raw
+        if _FILENAME_PREFIX_RE.search(prefix) or _FILENAME_SUFFIX_RE.search(suffix):
+            return raw
+    return "[REDACTED_PAN]"
 
 
 def _write_0600(path: Path, text: str) -> None:
@@ -90,7 +126,7 @@ def _scrub_string(val: str) -> str:
     out = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", out)
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
     out = _OTP_CONTEXT_RE.sub(lambda m: m.group(0)[: len(m.group(0)) - len(m.group(2))] + "[REDACTED_OTP]", out)
-    out = _CARD_DIGITS_RE.sub("[REDACTED_PAN]", out)
+    out = _CARD_DIGITS_RE.sub(_redact_luhn_pan, out)
     return out
 
 
