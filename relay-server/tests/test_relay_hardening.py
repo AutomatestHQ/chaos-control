@@ -1104,8 +1104,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(c_v2, 403)
             c_v2b, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", bad_v2)
             self.assertEqual(c_v2b, 403)
-            with self.assertRaises(ValueError):
-                await relay._execute_drive_task_payload(self.state, "t2-v2-d", bad_v2)
+            d_v2 = await relay._execute_drive_task_payload(self.state, "t2-v2-d", bad_v2)
+            self.assertEqual(d_v2["status"], "error")
         v3_pass = {
             "v": 3,
             "version": "3.0",
@@ -1203,8 +1203,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(c_cf, 403)
             c_cfb, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", bad_conf)
             self.assertEqual(c_cfb, 403)
-            with self.assertRaises(ValueError):
-                await relay._execute_drive_task_payload(self.state, "t2-cf", bad_conf)
+            d_cf = await relay._execute_drive_task_payload(self.state, "t2-cf", bad_conf)
+            self.assertEqual(d_cf["status"], "error")
 
         # (5) GET /devices readiness + new secret patterns + >64-char key drop + _load_devices_state sanitization
         akia = "AK" + "IA" + "0123456789ABCDEF"
@@ -1465,12 +1465,12 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         d_inv_p = await relay._execute_drive_task_payload(self.state, "r2-inv-p", v3_inv_lease)
         self.assertEqual(d_inv_p["status"], "error")
         self.assertEqual(d_inv_p["error_code"], "PHASE0_MUTATION_FORBIDDEN")
-        with self.assertRaises(ValueError):
-            await relay._execute_drive_task_payload(
-                self.state,
-                "r2-inv-o",
-                {"chaos_envelope_v3": {**v3_pass, "phase": "INVESTIGATE"}, "campaign_lease": p_lease},
-            )
+        d_inv_o = await relay._execute_drive_task_payload(
+            self.state,
+            "r2-inv-o",
+            {"chaos_envelope_v3": {**v3_pass, "phase": "INVESTIGATE"}, "campaign_lease": p_lease},
+        )
+        self.assertEqual(d_inv_o["status"], "error")
 
         c_p1, b_p1 = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", v3_pass)
         self.assertEqual(c_p1, 200, msg=b_p1)
@@ -1839,13 +1839,36 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(relay._safe_steps_executed({"steps_executed": True}, 3), 3)
         self.assertEqual(relay._safe_steps_executed({"steps_executed": 4}, 0), 4)
 
-        # Malformed envelope and empty Drive docs fail closed
+        # Malformed envelope and empty Drive docs fail closed (incl. case-insensitive keys)
         mal = await relay._execute_drive_task_payload(self.state, "t-mal-env", {"v": 3, "alg": relay._ENVELOPE_ALG})
         self.assertEqual(mal["error_code"], "ENVELOPE_MALFORMED")
+        mal_ci = await relay._execute_drive_task_payload(self.state, "t-mal-env-ci", {"V": 3, "ALG": relay._ENVELOPE_ALG})
+        self.assertEqual(mal_ci["error_code"], "ENVELOPE_MALFORMED")
+        # Duplicate normalized security keys rejected
+        for k1, k2 in (("timeout_ms", "TIMEOUT_MS"), ("session_id", "SESSION_ID"), ("contains_mutations", "CONTAINS_MUTATIONS"), ("campaign_lease", "CAMPAIGN_LEASE")):
+            with self.assertRaisesRegex(ValueError, "Duplicate normalized key"):
+                relay._validate_envelope_wrapper_consistency({"chaos_envelope_v3": v3_env, k1: 1, k2: 2}, v3_env)
+        # /campaign/register-lease rejects non-slot device_id
+        c_dev_bad, _ = await asyncio.to_thread(
+            _http_call, "POST", f"{self.base_url}/campaign/register-lease",
+            {"device_id": "desk", "campaign_lease": _make_test_campaign_lease("bad-dev", [{"cmd": "tap", "x": 1, "y": 2}], now_ms=self.fake_now_ms)},
+        )
+        self.assertEqual(c_dev_bad, 400)
+        # Top-level forbidden key on Drive item_groups rejected with PHASE0_MUTATION_FORBIDDEN
+        ig_top_bad = await relay._execute_drive_task_payload(
+            self.state, "t-ig-top-bad", {"item_groups": [{"item_id": "x", "steps": [{"cmd": "ping"}]}], "shell": "id"}
+        )
+        self.assertEqual(ig_top_bad["error_code"], "PHASE0_MUTATION_FORBIDDEN")
         r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"sync-drv-ws-key1")
         self._spawn_phone_echo(r1, w1, [])
         await _wait_until(self.state.is_mobile_online)
         try:
+            # Read-only /rpc rejects bogus/over-budget attached campaign_lease
+            c_ro_bad, _ = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/rpc",
+                {"cmd": "ui.tree", "campaign_lease": {"campaign_id": "bogus", "max_approval_budget": 999}},
+            )
+            self.assertIn(c_ro_bad, (403, 409))
             empty_doc = await relay._execute_drive_task_payload(self.state, "t-empty-doc", {})
             self.assertEqual(empty_doc["error_code"], "CWE78_CMD_REJECTED")
             # Drive goal_preauth denies APPROVE_ONCE / REPORT_ALL

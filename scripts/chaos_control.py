@@ -47,6 +47,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -813,12 +814,18 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         )
     if raw_relay_url:
         relay_http_url = raw_relay_url
-    elif explicit_ws_url.startswith("wss://"):
-        relay_http_url = "https://" + explicit_ws_url[len("wss://") :].split("/", 1)[0]
-    elif explicit_ws_url.startswith("ws://"):
-        relay_http_url = "http://" + explicit_ws_url[len("ws://") :].split("/", 1)[0]
     else:
-        relay_http_url = explicit_ws_url
+        parsed_ws = urllib.parse.urlsplit(explicit_ws_url)
+        ws_scheme = parsed_ws.scheme.lower()
+        if ws_scheme not in ("ws", "wss") or not parsed_ws.netloc:
+            raise SystemExit(
+                f"Invalid --relay-ws-url {explicit_ws_url!r}; expected ws:// or wss:// URL with host."
+            )
+        http_scheme = "https" if ws_scheme == "wss" else "http"
+        base_path = parsed_ws.path.rstrip("/")
+        if base_path.endswith("/ws"):
+            base_path = base_path[:-3]
+        relay_http_url = urllib.parse.urlunsplit((http_scheme, parsed_ws.netloc, base_path, "", "")).rstrip("/")
     if explicit_ws_url:
         relay_ws_url = explicit_ws_url
     else:
@@ -1215,7 +1222,11 @@ def cmd_reconnect_desktop(args: argparse.Namespace) -> int:
         explicit_relay_url=(args.relay_url or os.environ.get("CHAOS_RELAY_URL", "")).strip(),
         relay_secret_env=args.relay_secret_env,
     )
-    if not resolved_url or len(resolved_sec) < 16:
+    if not resolved_url:
+        raise SystemExit(
+            f"Relay URL missing; pass --relay-url (or CHAOS_RELAY_URL) or configure pairing vault in {secrets_dir}."
+        )
+    if len(resolved_sec) < 16:
         raise SystemExit(
             f"Relay secret missing; set {args.relay_secret_env} or import pairing vault JSON in {secrets_dir}."
         )

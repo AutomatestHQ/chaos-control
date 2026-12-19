@@ -53,11 +53,18 @@ TOKEN_RE = re.compile(
 )
 GOCSPX_RE = re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{10,}\b")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
-DRIVE_ID_RE = re.compile(r"\b1[A-Za-z0-9_-]{28,40}\b")
-ONRENDER_RE = re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?" + r"\.onrender\.com\b", re.IGNORECASE)
+DRIVE_ID_RE = re.compile(r"\b1[A-Za-z0-9_-]{28,44}\b")
+ONRENDER_RE = re.compile(
+    r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\."
+    + r"(?:onrender\.com|fly\.dev|railway\.app|workers\.dev|trycloudflare\.com)\b",
+    re.IGNORECASE,
+)
 PERSONAL_DEVICE_ID_RE = re.compile(r"\bdev-(?:desktop|mobile)-[0-9a-f]{12}\b", re.IGNORECASE)
 PERSONAL_HOME_RE = re.compile(
     r"(?:" + r"/home/|/media/|/Users/" + r")(?!example\b|user\b|runner\b)[A-Za-z0-9._-]+"
+)
+WINDOWS_HOME_RE = re.compile(
+    r"(?i)(?:[A-Za-z]:)?\\+" + r"Users\\+" + r"(?!example\b|user\b|runner\b|alice\b|bob\b)[A-Za-z0-9._-]+"
 )
 HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
 USES_LINE_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
@@ -146,12 +153,12 @@ def audit_repository(repo_root: Path) -> list[str]:
                 )
 
         if ONRENDER_RE.search(txt):
-            errors.append(f"Zero-PII violation: hardcoded Render hosting URL detected in {rel}")
+            errors.append(f"Zero-PII violation: hardcoded hosted relay/tunnel URL detected in {rel}")
 
         if PERSONAL_DEVICE_ID_RE.search(txt):
             errors.append(f"Zero-PII violation: hardcoded personal device ID detected in {rel}")
 
-        if rel != "scripts/ci/check_zero_pii.py" and PERSONAL_HOME_RE.search(txt):
+        if PERSONAL_HOME_RE.search(txt) or WINDOWS_HOME_RE.search(txt):
             errors.append(f"Zero-PII violation: hardcoded personal filesystem path detected in {rel}")
 
     # Check SealedPairingDefaults.java remains 100% empty strings in git

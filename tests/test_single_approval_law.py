@@ -330,7 +330,7 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
             _http_call,
             "POST",
             f"{self.relay_url}/campaign/register-lease",
-            {"device_id": "s26", "session_id": "sess-1", "campaign_lease": wire_lease},
+            {"device_id": "mobile", "session_id": "sess-1", "campaign_lease": wire_lease},
         )
         self.assertEqual(code1, 200, msg=res1)
 
@@ -338,7 +338,7 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
             _http_call,
             "POST",
             f"{self.relay_url}/campaign/register-lease",
-            {"device_id": "s26", "session_id": "sess-1", "campaign_lease": wire_lease},
+            {"device_id": "mobile", "session_id": "sess-1", "campaign_lease": wire_lease},
         )
         self.assertEqual(code2, 409)
         self.assertEqual(res2.get("error_code"), "APPROVAL_BUDGET_EXCEEDED")
@@ -350,7 +350,7 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
             _http_call,
             "POST",
             f"{self.relay_url}/campaign/register-lease",
-            {"device_id": "s26", "session_id": "sess-1", "campaign_lease": wave1_lease},
+            {"device_id": "mobile", "session_id": "sess-1", "campaign_lease": wave1_lease},
         )
         self.assertEqual(code_w1, 200, msg=res_w1)
 

@@ -2497,7 +2497,16 @@ def _reject_mixed_envelope_fields(outer: dict[str, Any], env_v2: dict[str, Any])
 
 
 def _normalize_unique_wrapper_keys(doc: dict[str, Any], label: str) -> dict[str, Any]:
-    checked = {"chaos_envelope_v2", "chaos_envelope_v3", "target_slot", "phase"}
+    checked = {
+        "chaos_envelope_v2",
+        "chaos_envelope_v3",
+        "target_slot",
+        "phase",
+        "timeout_ms",
+        "session_id",
+        "contains_mutations",
+        "campaign_lease",
+    }
     out: dict[str, Any] = {}
     for k, v in doc.items():
         ks = str(k)
@@ -4137,9 +4146,9 @@ async def _execute_drive_task_payload(
     # Blind E2EE ChaosEnvelope v2/v3 pass-through (+ optional edge ECDSA signature check)
     env_v2 = extract_chaos_envelope_v2(task_doc)
     if env_v2 is not None:
-        _reject_mixed_envelope_fields(task_doc, env_v2)
-        _validate_envelope_wrapper_consistency(task_doc, env_v2)
         try:
+            _validate_envelope_wrapper_consistency(task_doc, env_v2)
+            _reject_mixed_envelope_fields(task_doc, env_v2)
             env_raw_phase = _opt_strict_phase(env_v2)
             doc_raw_phase = _opt_strict_phase(task_doc)
             target_slot = _resolve_envelope_target_slot(env_v2)
@@ -4236,12 +4245,13 @@ async def _execute_drive_task_payload(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    norm_task_keys = {str(k).strip().lower() for k in task_doc.keys()}
+    norm_task_map = {str(k).strip().lower(): v for k, v in task_doc.items()}
+    norm_v = norm_task_map.get("v")
     if (
-        norm_task_keys.intersection({"chaos_envelope_v2", "chaos_envelope_v3"})
-        or task_doc.get("alg") == _ENVELOPE_ALG
-        or (not isinstance(task_doc.get("v"), bool) and task_doc.get("v") in (2, 3))
-        or str(task_doc.get("version") or "").strip() in ("2.0", "3.0")
+        norm_task_map.keys() & {"chaos_envelope_v2", "chaos_envelope_v3"}
+        or norm_task_map.get("alg") == _ENVELOPE_ALG
+        or (not isinstance(norm_v, bool) and norm_v in (2, 3))
+        or str(norm_task_map.get("version") or "").strip() in ("2.0", "3.0")
     ):
         return _drive_error_result(
             task_id,
@@ -4256,11 +4266,15 @@ async def _execute_drive_task_payload(
             "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
             include_output_none=True,
         )
-    if not isinstance(task_doc.get("item_groups"), list):
-        try:
-            _reject_forbidden_step_keys(task_doc, "Drive task")
-        except Phase0MutationForbiddenError as exc:
-            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+    try:
+        top_doc = (
+            {k: v for k, v in task_doc.items() if k != "item_groups"}
+            if isinstance(task_doc.get("item_groups"), list)
+            else task_doc
+        )
+        _reject_forbidden_step_keys(top_doc, "Drive task")
+    except Phase0MutationForbiddenError as exc:
+        return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
     if any(str(k).strip().lower() == "waves" and v is not None for k, v in task_doc.items()):
         if not isinstance(task_doc.get("campaign_lease"), dict):
             return _drive_error_result(
@@ -6015,14 +6029,14 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 device_id = "mobile"
             else:
                 raw_dev = body["device_id"]
-                if isinstance(raw_dev, str) and raw_dev.strip():
-                    device_id = "desktop" if raw_dev.strip().lower() == "desktop" else "mobile"
+                if isinstance(raw_dev, str) and raw_dev.strip().lower() in VALID_DEVICE_SLOTS:
+                    device_id = raw_dev.strip().lower()
                 else:
                     await _send_http_json(
                         writer,
                         400,
                         "Bad Request",
-                        {"ok": False, "error": f"Invalid device_id {raw_dev!r}; expected non-empty string."},
+                        {"ok": False, "error": f"Invalid device_id {raw_dev!r}; expected 'mobile' or 'desktop'."},
                     )
                     return
             session_id = str(body.get("session_id") or "")
@@ -6226,17 +6240,24 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     if not state.is_mobile_online():
                         await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                         return
-                    if is_mut:
-                        try:
+                    try:
+                        if is_mut:
                             state.campaign_ledger.verify_active_step_lease(
                                 lease_obj,
                                 device_id="mobile",
                                 session_id=str(payload.get("session_id") or ""),
                                 now_ms=state.now_ms(),
                             )
-                        except Exception as exc:
-                            await _send_http_json(writer, *_campaign_error_response(exc))
-                            return
+                        else:
+                            state.campaign_ledger._parse_and_validate_lease_fields(
+                                lease_obj,
+                                ts=state.now_ms(),
+                                require_steps_sha=True,
+                                conflict_on_window=True,
+                            )
+                    except Exception as exc:
+                        await _send_http_json(writer, *_campaign_error_response(exc))
+                        return
                 elif _is_mutating_rpc_payload(payload, slot="mobile"):
                     await _send_http_json(
                         writer,

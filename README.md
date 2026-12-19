@@ -96,7 +96,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 - **Cloud relay (`relay-server/`):** Canonical pure-stdlib `asyncio` blind E2EE relay (`chaos_control_relay.py`), verified standalone without `security.chaos_crypto` in CI.
 - **Core, crypto & CLI (`core/`, `security/`, `scripts/`):** Signed 2-slot registry, `ChaosEnvelope v2/v3`, `CampaignApprovalLease`, sealer CLI, and CI security gates.
 
-Deploy `relay-server/` on Render directly from this monorepo using `relay-server/render.yaml` (`rootDir: relay-server`, health check `/healthz`, all secret env vars `sync: false`). `GEMINI_API_KEY` is opt-in (required only for plaintext `/goal` LLM planning; blind E2EE `/rpc`, `/batch`, `/ws`, and Google Drive queue execution run without it).
+Deploy `relay-server/` on Render directly from this monorepo using `relay-server/render.yaml` (set Blueprint Path to `relay-server/render.yaml` in the Render Dashboard; `rootDir: relay-server`, health check `/healthz`, all secret env vars `sync: false`). `GEMINI_API_KEY` is declared as an optional opt-in env var (required only for plaintext `/goal` LLM planning; blind E2EE `/rpc`, `/batch`, `/ws`, and Google Drive queue execution run without it).
 
 > **Deprecated (`cloudflare-worker/`):** The legacy pre-ADR-003 single-phone Cloudflare Worker relay is disabled (`HTTP 410 Gone`, `DEPRECATED_RELAY`) because it lacks E2EE v2/v3, multi-device presence, and ADR-003 `MAX_APPROVALS=1` enforcement. Deploy `relay-server/chaos_control_relay.py` (`v1.3.0+`) via `relay-server/render.yaml` or `relay-server/install-rog-relay.sh` instead.
 
