@@ -68,6 +68,6 @@ jobs:
           raise SystemExit(0 if res.wasSuccessful() else 1)
           '
 
-      - name: Run ChaosControl v2.0.0, v3.0.1, v3.1.1 & v3.2.0 + API 35 APK tests
+      - name: Run ChaosControl v2.0.0, v3.0.1, v3.1.1 & v4.0.0 + API 35 APK tests
         run: |
           python3 -W error::SyntaxWarning -m unittest discover -s tests -v

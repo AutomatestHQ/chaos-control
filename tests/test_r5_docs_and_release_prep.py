@@ -28,7 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
-from scripts.ci import check_zero_pii  # noqa: E402
+from scripts.ci import check_zero_pii, verify_desktop_bundle  # noqa: E402
 from scripts.release import build_v4_release_assets as release_builder  # noqa: E402
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
@@ -190,6 +190,10 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                 raw_b = (dir_b / arc_name).read_bytes()
                 self.assertEqual(raw_a, raw_b, f"Archive not byte-identical: {arc_name}")
                 self.assertEqual(_sha256_bytes(raw_a), parsed_sums[arc_name])
+                # Deterministic gzip header: mtime=0 and FNAME flag (0x08) cleared
+                self.assertEqual(raw_a[:2], b"\x1f\x8b", f"Invalid gzip magic in {arc_name}")
+                self.assertEqual(raw_a[3] & 0x08, 0, f"Gzip FNAME flag set in {arc_name}")
+                self.assertEqual(raw_a[4:8], b"\x00\x00\x00\x00", f"Non-zero gzip mtime in {arc_name}")
 
                 with tarfile.open(dir_a / arc_name, mode="r:gz") as tf:
                     members = tf.getmembers()
@@ -199,13 +203,36 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                         self.assertFalse(m.issym() or m.islnk(), f"Symlink in {arc_name}: {m.name}")
                         self.assertEqual(m.uid, 0)
                         self.assertEqual(m.gid, 0)
+                        self.assertEqual(m.uname, "")
+                        self.assertEqual(m.gname, "")
+                        self.assertIn(m.mode, (0o644, 0o755), f"Unexpected mode {oct(m.mode)} on {m.name}")
                         self.assertEqual(m.mtime, release_builder.DEFAULT_SOURCE_DATE_EPOCH)
                         low = m.name.lower()
                         self.assertNotIn("__pycache__", low, f"__pycache__ in {arc_name}: {m.name}")
                         self.assertFalse(low.endswith(FORBIDDEN_TAR_SUFFIXES), f"Forbidden file: {m.name}")
                         self.assertNotEqual(Path(m.name).name.lower(), ".env", f".env in {arc_name}")
 
-                    if "tool-schemas" in arc_name:
+                    if "desktop" in arc_name:
+                        extract_root = Path(td) / "extracted_desktop"
+                        extract_root.mkdir()
+                        for m in members:
+                            rel_p = Path(m.name)
+                            self.assertFalse(rel_p.is_absolute() or ".." in rel_p.parts)
+                            dst = extract_root / rel_p
+                            if m.isdir():
+                                dst.mkdir(parents=True, exist_ok=True)
+                            elif m.isfile():
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                ef = tf.extractfile(m)
+                                assert ef is not None
+                                dst.write_bytes(ef.read())
+                                dst.chmod(m.mode)
+                        verified = verify_desktop_bundle.verify_bundle_manifest(
+                            extract_root / "chaos-control-desktop-v4.0.0"
+                        )
+                        self.assertTrue(verified["ok"])
+                        self.assertGreater(verified["verified_count"], 0)
+                    elif "tool-schemas" in arc_name:
                         expected_json = {
                             f"chaos-control-tool-schemas-v4.0.0/{fn}"
                             for fn in ("gemini.json", "mcp.json", "openai.json", "openapi-3.1.json")
@@ -237,6 +264,157 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "SEALED_MODE = true"):
                 release_builder._verify_android_unsealed(fake_android)
+
+    def test_05_release_builder_and_bundle_negative_security_gates(self) -> None:
+        self.assertEqual(
+            verify_desktop_bundle.EXCLUDED_DIRS,
+            release_builder.EXCLUDED_DIR_NAMES,
+        )
+        # check_zero_pii audit covers README and all governance docs
+        tracked = set(check_zero_pii.list_repo_files(REPO_ROOT))
+        for doc in ("README.md", *GOVERNANCE_DOCS):
+            self.assertIn(doc, tracked, f"Doc not covered by check_zero_pii.list_repo_files: {doc}")
+        self.assertEqual(check_zero_pii.audit_repository(REPO_ROOT), [])
+
+        # Strict SOURCE_DATE_EPOCH validation
+        self.assertEqual(release_builder._parse_epoch("0"), 0)
+        self.assertEqual(release_builder._parse_epoch(str(2**32 - 1)), 2**32 - 1)
+        for bad_epoch in ("1_000", "-0", "٣١٥", 10**20, 2**32, True):
+            with self.assertRaises(ValueError, msg=f"Accepted bad epoch: {bad_epoch!r}"):
+                release_builder._parse_epoch(bad_epoch)
+
+        # Forbidden artifact / secret / vault names
+        for bad_name in (
+            "keys/device.spki.b64",
+            "registry.json",
+            ".env.local",
+            ".env.production",
+            "mobile_pairing_vault_v2.json",
+            "secrets/relay_hmac_secret.hex",
+            "desktop_relay_config.json",
+            "relay_spki_pins.json",
+            "chaos-control-e2ee-vault-v3.json",
+            "playbooks/sample.json",
+            "owner_identity_lock.json",
+        ):
+            with self.assertRaises(ValueError, msg=f"Allowed forbidden file: {bad_name}"):
+                release_builder._assert_not_forbidden(bad_name)
+
+        with tempfile.TemporaryDirectory(prefix="cc_r5_neg_") as td:
+            tmp = Path(td)
+            outside = tmp / "outside_target.txt"
+            outside.write_text("outside", encoding="utf-8")
+
+            # Fake minimal repo copy for symlink and --output-dir tests
+            def _make_fake_repo(name: str) -> Path:
+                dst = tmp / name
+                shutil.copytree(
+                    REPO_ROOT,
+                    dst,
+                    ignore=shutil.ignore_patterns(".git", "__pycache__", "dist", "build", "*.pyc"),
+                )
+                return dst
+
+            # Symlink inside BUNDLE_DIRS refused by verify_desktop_bundle
+            repo_b = _make_fake_repo("repo_bundle_sym")
+            (repo_b / "scripts" / "evil_link.py").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(repo_b, tmp / "bundle_out_1")
+
+            (repo_b / "scripts" / "evil_link.py").unlink()
+            shutil.rmtree(repo_b / "gemini-client")
+            (repo_b / "gemini-client").symlink_to(tmp)
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(repo_b, tmp / "bundle_out_2")
+
+            # Symlink inside relay-server refused by build_release_assets
+            repo_r = _make_fake_repo("repo_relay_sym")
+            (repo_r / "relay-server" / "evil.py").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(repo_r, tmp / "rel_out_r1")
+            (repo_r / "relay-server" / "evil.py").unlink()
+            real_relay = tmp / "real_relay"
+            shutil.move(str(repo_r / "relay-server"), str(real_relay))
+            (repo_r / "relay-server").symlink_to(real_relay)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(repo_r, tmp / "rel_out_r2")
+
+            # Symlink inside android-app refused by build_release_assets / _verify_android_unsealed
+            repo_a = _make_fake_repo("repo_android_sym")
+            (repo_a / "android-app" / "evil.txt").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(repo_a, tmp / "rel_out_a1")
+            (repo_a / "android-app" / "evil.txt").unlink()
+            real_android = tmp / "real_android"
+            shutil.move(str(repo_a / "android-app"), str(real_android))
+            (repo_a / "android-app").symlink_to(real_android)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(repo_a, tmp / "rel_out_a2")
+
+            # --output-dir inside repo source dirs / repo root / bare dist refused
+            for bad_out in (
+                REPO_ROOT,
+                REPO_ROOT / "dist",
+                REPO_ROOT / "relay-server" / "out",
+                REPO_ROOT / "android-app" / "out",
+                REPO_ROOT / "scripts" / "out",
+            ):
+                with self.assertRaises(ValueError, msg=f"Accepted bad output-dir: {bad_out}"):
+                    release_builder.build_release_assets(REPO_ROOT, bad_out)
+
+            # SealedConfig negative checks
+            base_android = tmp / "base_android"
+            shutil.copytree(REPO_ROOT / "android-app", base_android)
+            sc_rel = Path("src/main/java/org/automatest/chaoscontrol/SealedConfig.java")
+            sd_rel = Path("src/main/java/org/automatest/chaoscontrol/SealedPairingDefaults.java")
+            orig_sc = (base_android / sc_rel).read_text(encoding="utf-8")
+            orig_sd = (base_android / sd_rel).read_text(encoding="utf-8")
+
+            bad_sc_variants = (
+                orig_sc.replace("REPLACE_WITH_QUEUE_FOLDER_HASH", "deadbeef"),
+                orig_sc.replace(
+                    "public static final boolean SEALED_MODE = false;",
+                    "/* public static final boolean SEALED_MODE = false; */",
+                ),
+                orig_sc.replace(
+                    "public static final boolean SEALED_MODE = false;",
+                    "public static final boolean SEALED_MODE = !true;",
+                ),
+                orig_sc.replace(
+                    "public static final boolean SEALED_MODE = false;",
+                    "public static final boolean SEALED_MODE = false;\n    public static final boolean SEALED_MODE = false;",
+                ),
+                orig_sc.replace(
+                    '"REPLACE_WITH_QUEUE_FOLDER_HASH"',
+                    '"deadbeef" /* REPLACE_WITH_QUEUE_FOLDER_HASH */',
+                ),
+            )
+            for idx, variant in enumerate(bad_sc_variants):
+                (base_android / sc_rel).write_text(variant, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Accepted bad SealedConfig variant {idx}"):
+                    release_builder._verify_android_unsealed(base_android)
+            (base_android / sc_rel).write_text(orig_sc, encoding="utf-8")
+
+            # SealedPairingDefaults negative checks
+            bad_sd_variants = (
+                orig_sd.replace('static final String DEFAULT_E2EE_KEY_HEX = "";', ""),
+                orig_sd.replace(
+                    'static final String DEFAULT_WS_URL = "";',
+                    'static final String DEFAULT_WS_URL = "" + "wss://relay.example.com";',
+                ),
+                orig_sd.replace(
+                    'static final String DEFAULT_SECRET_HEX = "";',
+                    'static final String DEFAULT_SECRET_HEX = "deadbeef";',
+                ),
+                orig_sd.replace(
+                    'static final String DEFAULT_DEVICE_NICKNAME = "";',
+                    '// static final String DEFAULT_DEVICE_NICKNAME = "";',
+                ),
+            )
+            for idx, variant in enumerate(bad_sd_variants):
+                (base_android / sd_rel).write_text(variant, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Accepted bad SealedPairingDefaults variant {idx}"):
+                    release_builder._verify_android_unsealed(base_android)
 
 
 if __name__ == "__main__":

@@ -56,7 +56,7 @@ When modifying `android-app/build-apk.sh` or Shizuku pins (with local SDK instal
 
 ## Architectural & Security Rules
 
-1. **Standalone blind relay:** `relay-server/` must stay pure Python stdlib and never import `core/`, `security/`, or `planner_adapter.py`. Zero decryption keys and zero mandatory LLM keys belong on the relay.
+1. **Standalone blind relay:** `relay-server/` must stay pure Python stdlib with zero mandatory imports from `core/` or `security/` (optional runtime fallback only; CI verifies standalone execution with `security.*` blocked), and must never import `planner_adapter.py`. Zero decryption keys and zero mandatory LLM keys belong on the relay.
 2. **Approval law (`ADR-003` / `ADR-005`):** Never weaken `MAX_APPROVALS = 1`, add `confirm_risky` bypasses, introduce mid-run/post-run prompts, or allow unleased mutations.
 3. **Safe file I/O:** Route secret, registry, playbook, task, and token reads/writes through `core/safe_fs.py` (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, bounded size, `0600` atomic write).
 4. **Frozen upgrade-migration constants:** Never rename `"ChaosControl-SealedDefaults-v3.1.1|"` in `android-app/src/main/java/org/automatest/chaoscontrol/ChaosConfigStore.java`; existing upgraded devices rely on matching stored hashes.

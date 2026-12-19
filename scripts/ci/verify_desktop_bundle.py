@@ -16,6 +16,7 @@ import hmac
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,9 +51,74 @@ BUNDLE_DIRS: tuple[str, ...] = (
     "skills",
 )
 
-EXCLUDED_DIRS: frozenset[str] = frozenset({"__pycache__", ".secrets", "secrets", ".pytest_cache"})
+EXCLUDED_DIRS: frozenset[str] = frozenset({
+    "__pycache__",
+    ".pytest_cache",
+    ".secrets",
+    "secrets",
+    ".git",
+    "build",
+    "dist",
+    "node_modules",
+})
 EXCLUDED_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def _assert_regular_nofollow(path: Path, *, label: str, required: bool = False) -> bool:
+    """Return True if path exists as a non-symlink regular file; fail closed on symlinks/non-regulars."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink {label} in desktop bundle: {path}")
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        if required:
+            raise FileNotFoundError(f"Missing required {label} in repo: {path}")
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular {label} in desktop bundle: {path}")
+    return True
+
+
+def _copy_regular_nofollow(src: Path, dst: Path) -> None:
+    """Copy a regular file without following symlinks or blocking on FIFOs."""
+    if src.is_symlink():
+        raise ValueError(f"Refusing symlink file in desktop bundle: {src}")
+    rfd = os.open(src, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+    try:
+        st = os.fstat(rfd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file in desktop bundle: {src}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(rfd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        mode = stat.S_IMODE(st.st_mode)
+    finally:
+        os.close(rfd)
+
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink destination: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    wfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW | _O_CLOEXEC, mode)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(wfd, view[written:])
+            if n <= 0:
+                raise OSError("short write copying bundle file")
+            written += n
+        if os.name == "posix":
+            os.fchmod(wfd, mode)
+    finally:
+        os.close(wfd)
 
 
 def _is_excluded_rel(parts: tuple[str, ...]) -> bool:
@@ -81,38 +147,48 @@ def build_desktop_bundle(repo_root: Path, output_dir: Path) -> dict[str, Any]:
     out_root = Path(output_dir).expanduser().resolve()
 
     for req in REQUIRED_CORE_FILES:
-        if not (src_root / req).is_file():
-            raise FileNotFoundError(f"Missing required core file in repo: {src_root / req}")
-    if not (src_root / "upgrade-desktop.sh").is_file():
-        raise FileNotFoundError(f"Missing upgrade-desktop.sh in repo: {src_root}")
+        _assert_regular_nofollow(src_root / req, label="core file", required=True)
+    _assert_regular_nofollow(src_root / "upgrade-desktop.sh", label="upgrade-desktop.sh", required=True)
 
     out_root.mkdir(parents=True, exist_ok=True)
     copied_rels: set[str] = set()
 
     for fname in BUNDLE_TOP_FILES:
         src_f = src_root / fname
-        if src_f.is_file():
+        if _assert_regular_nofollow(src_f, label="top-level file"):
             dst_f = out_root / fname
-            shutil.copy2(src_f, dst_f)
+            _copy_regular_nofollow(src_f, dst_f)
             copied_rels.add(fname)
 
     for dname in BUNDLE_DIRS:
         src_d = src_root / dname
+        if src_d.is_symlink():
+            raise ValueError(f"Refusing symlink directory in desktop bundle: {src_d}")
         if not src_d.is_dir():
             continue
-        for cur_root, dirnames, filenames in os.walk(src_d):
-            dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        for cur_root, dirnames, filenames in os.walk(src_d, followlinks=False):
             cur_p = Path(cur_root)
+            kept_dirs: list[str] = []
+            for d in sorted(dirnames):
+                cand = cur_p / d
+                if cand.is_symlink():
+                    raise ValueError(f"Refusing symlink directory in desktop bundle: {cand}")
+                if d in EXCLUDED_DIRS:
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
             for fn in sorted(filenames):
+                src_f = cur_p / fn
+                if src_f.is_symlink():
+                    raise ValueError(f"Refusing symlink file in desktop bundle: {src_f}")
                 if fn.endswith(EXCLUDED_SUFFIXES):
                     continue
-                src_f = cur_p / fn
-                if not src_f.is_file():
-                    continue
+                st = src_f.lstat()
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Refusing non-regular file in desktop bundle: {src_f}")
                 rel = src_f.relative_to(src_root).as_posix()
                 dst_f = out_root / rel
-                dst_f.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_f, dst_f)
+                _copy_regular_nofollow(src_f, dst_f)
                 copied_rels.add(rel)
 
     for exe_name in ("chaos-control", "upgrade-desktop.sh"):

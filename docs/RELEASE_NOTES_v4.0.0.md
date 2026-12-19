@@ -61,8 +61,20 @@ Clone https://github.com/AutomatestHQ/chaos-control at tag v4.0.0, verify SHA256
 *(Test on a fresh Linux runner before publishing `v4.0.0`.)*
 
 ```bash
-git clone --depth 1 --branch v4.0.0 https://github.com/AutomatestHQ/chaos-control.git && cd chaos-control && export CHAOS_RELAY_URL="https://your-relay.example.com" CHAOS_RELAY_WS_URL="wss://your-relay.example.com/ws" && read -rs -p "Keystore pass: " CHAOS_KS_PASS && echo && export CHAOS_KS_PASS && read -rs -p "Relay HMAC secret (64 hex): " CHAOS_RELAY_SECRET && echo && export CHAOS_RELAY_SECRET && ./chaos-control init-and-seal --owner-email "you@example.com" --relay-url "$CHAOS_RELAY_URL" --relay-ws-url "$CHAOS_RELAY_WS_URL" --relay-secret-env CHAOS_RELAY_SECRET --device-nickname phone --output dist/chaos-control-owner.apk && ./chaos-control enroll-desktop --nickname desktop --platform "$(uname -s | tr '[:upper:]' '[:lower:]')" --relay-url "$CHAOS_RELAY_URL" --install-service && ./chaos-control doctor
+git clone --depth 1 --branch v4.0.0 https://github.com/AutomatestHQ/chaos-control.git && cd chaos-control && \
+export CHAOS_RELAY_URL="https://your-relay.example.com" CHAOS_RELAY_WS_URL="wss://your-relay.example.com/ws" && \
+case "$(uname -s)" in Linux) CHAOS_PLATFORM=linux ;; Darwin) CHAOS_PLATFORM=macos ;; MINGW*|MSYS*|CYGWIN*) CHAOS_PLATFORM=windows ;; *) echo "Unsupported OS: $(uname -s)" >&2 && false ;; esac && \
+read -rs -p "Keystore pass: " CHAOS_KS_PASS && echo && export CHAOS_KS_PASS && \
+read -rs -p "Relay HMAC secret (64 hex): " CHAOS_RELAY_SECRET && echo && export CHAOS_RELAY_SECRET && \
+mkdir -p ~/.chaos-control/bus/queue/desktop ~/.chaos-control/bus/results/desktop && \
+chmod 0700 ~/.chaos-control/bus ~/.chaos-control/bus/queue ~/.chaos-control/bus/results ~/.chaos-control/bus/queue/desktop ~/.chaos-control/bus/results/desktop && \
+./chaos-control init-and-seal --owner-email "you@example.com" --relay-url "$CHAOS_RELAY_URL" --relay-ws-url "$CHAOS_RELAY_WS_URL" --relay-secret-env CHAOS_RELAY_SECRET --device-nickname phone --output dist/chaos-control-owner.apk && \
+./chaos-control enroll-desktop --nickname desktop --platform "$CHAOS_PLATFORM" --relay-url "$CHAOS_RELAY_URL" --install-service && \
+(if [ "$CHAOS_PLATFORM" = linux ]; then systemctl --user daemon-reload && systemctl --user enable --now chaos-control-desktop.service; fi) && \
+./chaos-control doctor
 ```
+
+*Note: On headless Linux runners without a `systemd --user` session, omit the `systemctl` line and run `./chaos-control doctor --skip-systemd`. When installing from the verified desktop release tarball (`chaos-control-desktop-v4.0.0.tar.gz`) instead of a git clone, run `./upgrade-desktop.sh` to verify `SHA256SUMS.txt` and create the `~/.local/bin/chaos-control` wrapper; from a git clone directly, optionally symlink `mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control`.*
 
 ## Launch & Owner-Gate Checklists (`#44`, `#46`, `#31`)
 
