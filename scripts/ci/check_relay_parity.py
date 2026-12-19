@@ -284,7 +284,7 @@ def check_parity(
 
 
 def main(argv: list[str] | None = None) -> int:
-    default_relay = Path(__file__).resolve().parents[1] / "chaos_control_relay.py"
+    default_relay = Path(__file__).resolve().parents[2] / "relay-server" / "chaos_control_relay.py"
     ap = argparse.ArgumentParser(
         description="Read-only AST validator and upstream parity checker for chaos_control_relay.py."
     )

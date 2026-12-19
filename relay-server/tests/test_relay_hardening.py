@@ -825,9 +825,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(c_forb_batch, 403)
 
-        # M-2: Drive blind E2EE v3 envelope wave 0 succeeds and records lease in ledger (replay protection)
+        # M-2: Drive blind E2EE v3 envelope wave 0 isolates unverified passthrough lease from campaign_ledger
         env_lease = _make_test_campaign_lease("r2-drive-env", tap1, now_ms=self.fake_now_ms)
-        self.state.campaign_ledger.register_or_verify_wave(env_lease, device_id="mobile", now_ms=self.fake_now_ms, source="endpoint")
         cmds: list[dict[str, Any]] = []
         r1, w1 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r2-live-ws-key-1")
         self._spawn_phone_echo(r1, w1, cmds)
@@ -847,7 +846,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(d_env["status"], "completed")
-        self.assertTrue(self.state.campaign_ledger.has_active_lease("r2-drive-env"))
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("r2-drive-env"))
+        self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("r2-drive-env"))
 
         # M-3: Drive item_groups pre-validates before consuming wave 0
         bad_ig_lease = _make_test_campaign_lease("r2-bad-ig", [{"item_id": "x", "steps": [{"cmd": "ping", "shell": "id"}]}], now_ms=self.fake_now_ms)
@@ -1118,12 +1118,14 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         }
         c_vp, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/rpc", v3_pass)
         self.assertEqual(c_vp, 200)
-        self.assertTrue(self.state.campaign_ledger.has_active_lease("t2-v2-inj"))
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("t2-v2-inj"))
+        self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("t2-v2-inj"))
         d_lease = _make_test_campaign_lease("t2-v3-pass-d", tap1, now_ms=self.fake_now_ms)
         v3_pass_d = {**v3_pass, "steps_sha256": d_lease["steps_sha256"], "campaign_lease": d_lease}
         d_vp = await relay._execute_drive_task_payload(self.state, "t2-v3-pass", v3_pass_d)
         self.assertEqual(d_vp["status"], "completed")
-        self.assertTrue(self.state.campaign_ledger.has_active_lease("t2-v3-pass-d"))
+        self.assertFalse(self.state.campaign_ledger.has_active_lease("t2-v3-pass-d"))
+        self.assertTrue(self.state.passthrough_campaign_ledger.has_active_lease("t2-v3-pass-d"))
 
         # (3) CampaignLeaseLedger hardening
         ledger = relay.CampaignLeaseLedger()
