@@ -18,19 +18,21 @@ import java.util.Set;
  * Invariants:
  *   1. Remote requests may only extend `exclude_packages` (union), never remove owner-blocked apps.
  *   2. Remote requests may never widen `allowMainDisplay=false`.
- *   3. When any owner-blocked package is visible (incl. split-screen/PiP/dialogs), screen reads,
- *      screenshots, taps, swipes, text inputs, and key injections are denied while safe escape
- *      commands (`home`, `back`, `stop_bg`, `session.close`, and `app.launch` to a non-blocked
- *      package) remain permitted.
- *   4. `CommandTrace` records only command name, ok flag, error code, duration, and timestamp
- *      (never screen text, typed input, passwords, or PII).
+ *   3. When any owner-blocked package is visible (incl. split-screen/PiP/dialogs) OR when visible
+ *      packages are unknown (`null`), screen reads, screenshots, taps, swipes, text inputs, and key
+ *      injections are denied while safe escape commands (`home`, `back`, `stop_bg`, `session.close`,
+ *      and `launch`/`app.launch`/`deeplink`/`app.deeplink` to a non-blocked package) stay allowed.
+ *   4. Component syntax (`pkg/.Activity`) is reduced to package prefix before matching `blockedPackages`;
+ *      control and Unicode format (`Cf`) characters are rejected/stripped to prevent invisibles bypass.
+ *   5. `CommandTrace` records only validated token command name, ok flag, error code, duration, and
+ *      timestamp (never screen text, typed input, passwords, or PII).
  */
 final class OwnerPolicy {
     private static final Set<String> ESCAPE_OPS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList("home", "back", "stop_bg", "session.close"))
     );
     private static final Set<String> LAUNCH_OPS = Collections.unmodifiableSet(
-            new HashSet<>(Arrays.asList("launch", "app.launch"))
+            new HashSet<>(Arrays.asList("launch", "app.launch", "deeplink", "app.deeplink"))
     );
 
     static final class Decision {
@@ -61,32 +63,35 @@ final class OwnerPolicy {
         final long tsMs;
 
         TraceEntry(String cmd, boolean ok, String errorCode, long durationMs, long tsMs) {
-            this.cmd = sanitizeToken(cmd);
+            this.cmd = validateToken(cmd);
             this.ok = ok;
-            this.errorCode = sanitizeToken(errorCode);
+            this.errorCode = validateToken(errorCode);
             this.durationMs = Math.max(0L, durationMs);
             this.tsMs = Math.max(0L, tsMs);
         }
 
-        private static String sanitizeToken(String raw) {
+        private static String validateToken(String raw) {
             if (raw == null) {
                 return "";
             }
             String trimmed = raw.trim();
-            if (trimmed.length() > 64) {
-                trimmed = trimmed.substring(0, 64);
+            if (trimmed.isEmpty()) {
+                return "";
             }
-            StringBuilder out = new StringBuilder(trimmed.length());
+            if (trimmed.length() > 64) {
+                return "[INVALID_TOKEN]";
+            }
             for (int i = 0; i < trimmed.length(); i++) {
                 char ch = trimmed.charAt(i);
-                if ((ch >= 'a' && ch <= 'z')
+                boolean ok = (ch >= 'a' && ch <= 'z')
                         || (ch >= 'A' && ch <= 'Z')
                         || (ch >= '0' && ch <= '9')
-                        || ch == '.' || ch == '_' || ch == '-' || ch == ':') {
-                    out.append(ch);
+                        || ch == '.' || ch == '_' || ch == '-' || ch == ':';
+                if (!ok) {
+                    return "[INVALID_TOKEN]";
                 }
             }
-            return out.toString();
+            return trimmed;
         }
     }
 
@@ -122,16 +127,54 @@ final class OwnerPolicy {
         this.allowMainDisplay = allowMainDisplay;
     }
 
+    private static boolean hasHiddenOrControlChar(String raw) {
+        for (int i = 0; i < raw.length(); i++) {
+            int cp = raw.codePointAt(i);
+            if (Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT) {
+                return true;
+            }
+            if (Character.isSupplementaryCodePoint(cp)) {
+                i++;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizePackage(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            int cp = raw.codePointAt(i);
+            if (Character.isWhitespace(cp)
+                    || Character.isISOControl(cp)
+                    || Character.getType(cp) == Character.FORMAT) {
+                if (Character.isSupplementaryCodePoint(cp)) {
+                    i++;
+                }
+                continue;
+            }
+            sb.appendCodePoint(cp);
+            if (Character.isSupplementaryCodePoint(cp)) {
+                i++;
+            }
+        }
+        String clean = sb.toString().toLowerCase(Locale.ROOT);
+        int slash = clean.indexOf('/');
+        if (slash >= 0) {
+            clean = clean.substring(0, slash);
+        }
+        return clean;
+    }
+
     private static Set<String> normalizePackages(Collection<String> packages) {
         if (packages == null || packages.isEmpty()) {
             return Collections.emptySet();
         }
         Set<String> out = new HashSet<>();
         for (String pkg : packages) {
-            if (pkg == null) {
-                continue;
-            }
-            String clean = pkg.trim().toLowerCase(Locale.ROOT);
+            String clean = normalizePackage(pkg);
             if (!clean.isEmpty()) {
                 out.add(clean);
             }
@@ -154,10 +197,7 @@ final class OwnerPolicy {
         Set<String> merged = new HashSet<>(blockedPackages);
         if (remoteExclude != null) {
             for (String pkg : remoteExclude) {
-                if (pkg == null) {
-                    continue;
-                }
-                String clean = pkg.trim().toLowerCase(Locale.ROOT);
+                String clean = normalizePackage(pkg);
                 if (!clean.isEmpty()) {
                     merged.add(clean);
                 }
@@ -167,15 +207,18 @@ final class OwnerPolicy {
     }
 
     boolean blocksAny(Collection<String> visiblePackages) {
-        if (blockedPackages.isEmpty() || visiblePackages == null || visiblePackages.isEmpty()) {
+        if (blockedPackages.isEmpty()) {
             return false;
+        }
+        if (visiblePackages == null) {
+            return true;
         }
         for (String pkg : visiblePackages) {
             if (pkg == null) {
-                continue;
+                return true;
             }
-            String clean = pkg.trim().toLowerCase(Locale.ROOT);
-            if (blockedPackages.contains(clean)) {
+            String clean = normalizePackage(pkg);
+            if (clean.isEmpty() || blockedPackages.contains(clean)) {
                 return true;
             }
         }
@@ -189,8 +232,8 @@ final class OwnerPolicy {
             boolean paused
     ) {
         String normCmd = cmd == null ? "" : cmd.trim().toLowerCase(Locale.ROOT);
-        if (normCmd.isEmpty()) {
-            return Decision.deny("INVALID_COMMAND", "empty command");
+        if (normCmd.isEmpty() || hasHiddenOrControlChar(normCmd)) {
+            return Decision.deny("INVALID_COMMAND", "empty or malformed command");
         }
         if (ESCAPE_OPS.contains(normCmd)) {
             return Decision.allow();
@@ -199,7 +242,10 @@ final class OwnerPolicy {
             return Decision.deny("OWNER_PAUSED", "policy paused by owner");
         }
         if (LAUNCH_OPS.contains(normCmd)) {
-            String normTarget = targetPackage == null ? "" : targetPackage.trim().toLowerCase(Locale.ROOT);
+            if (targetPackage == null || hasHiddenOrControlChar(targetPackage)) {
+                return Decision.deny("BLOCKED_APP_TARGET", "launch target package missing or malformed");
+            }
+            String normTarget = normalizePackage(targetPackage);
             if (normTarget.isEmpty()) {
                 return Decision.deny("BLOCKED_APP_TARGET", "launch target package missing");
             }
@@ -207,6 +253,9 @@ final class OwnerPolicy {
                 return Decision.deny("BLOCKED_APP_TARGET", "launch target is blocked by owner policy");
             }
             return Decision.allow();
+        }
+        if (!blockedPackages.isEmpty() && visiblePackages == null) {
+            return Decision.deny("UNKNOWN_VISIBLE_PACKAGES", "visible packages unknown under owner policy");
         }
         if (blocksAny(visiblePackages)) {
             return Decision.deny("BLOCKED_APP_VISIBLE", "owner-blocked package visible on screen");

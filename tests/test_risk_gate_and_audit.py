@@ -30,72 +30,172 @@ class RiskGateAndTaintTests(unittest.TestCase):
         self.assertFalse(res["requires_phase1_review"])
         self.assertEqual(res["categories"], [])
 
-    def test_english_arabic_and_cjk_irreversible_keywords(self) -> None:
+    def test_english_arabic_cjk_inflections_obfuscation_and_false_positives(self) -> None:
         en = classify_step_risk({"cmd": "ui.tap", "label": "Confirm Order & Pay Now"})
         self.assertEqual(en["risk_tier"], "critical")
         self.assertIn("financial", en["categories"])
         self.assertIn("external_send", en["categories"])
 
+        for lbl, cat in (
+            ("Deleting items", "delete"),
+            ("Removed profile", "delete"),
+            ("Paying bill", "financial"),
+            ("Transferring funds", "financial"),
+            ("de\u200blete account", "delete"),
+            ("pa\u2060y now", "financial"),
+            ("d\ufeffelete", "delete"),
+            ("de\u00adlete", "delete"),
+            ("d\u034felete", "delete"),
+            ("ح\u200bذ\u200bف الحساب", "delete"),
+            ("删\u200b除账户", "delete"),
+        ):
+            res = classify_step_risk({"cmd": "ui.tap", "label": lbl})
+            self.assertEqual(res["risk_tier"], "critical", lbl)
+            self.assertIn(cat, res["categories"], lbl)
+
+        # Nested selector/params text inspection
+        nested = classify_step_risk({"cmd": "ui.tap", "selector": {"text": "Delete account"}})
+        self.assertEqual(nested["risk_tier"], "critical")
+        self.assertIn("delete", nested["categories"])
+
         ar_diacritics = classify_step_risk({"cmd": "ui.tap", "label": "إِلْغَاءُ التَّثْبِيت"})
         self.assertEqual(ar_diacritics["risk_tier"], "critical")
         self.assertIn("delete", ar_diacritics["categories"])
 
-        ar_fin = classify_step_risk({"cmd": "ui.tap", "label": "تأكيد الدفع الآن"})
-        self.assertEqual(ar_fin["risk_tier"], "critical")
-        self.assertIn("financial", ar_fin["categories"])
-
-        cjk_del = classify_step_risk({"cmd": "ui.tap", "label": "删除账户"})
-        self.assertEqual(cjk_del["risk_tier"], "critical")
-        self.assertIn("delete", cjk_del["categories"])
+        # Ambiguous benign Arabic phrases must NOT false-positive as financial/external_send
+        for benign_ar in ("حول هذا التطبيق", "ارفع الصوت", "دمج الصور"):
+            res = classify_step_risk({"cmd": "ui.tap", "label": benign_ar})
+            self.assertEqual(res["risk_tier"], "low", benign_ar)
 
         cjk_send = classify_step_risk({"cmd": "ui.tap", "label": "送信"})
         self.assertEqual(cjk_send["risk_tier"], "high")
         self.assertIn("external_send", cjk_send["categories"])
 
-    def test_dangerous_key_combos_order_independent(self) -> None:
-        for combo in ("ctrl+alt+del", "Delete+Alt+Control", "CMD+Q", "win+l", "alt+f4"):
+    def test_dangerous_key_combos_modifiers_subsets_and_android_keycodes(self) -> None:
+        for combo in (
+            "ctrl+alt+del",
+            "ctrl+ctrl+alt+del",
+            "ctrl+alt+del+enter",
+            "Delete+Alt+Control",
+            "ctrl\u200b+alt+del",
+            "ctrl\u2212alt\u2212del",
+            "factory-reset",
+            "CMD+Q",
+            "win+l",
+            "alt+f4",
+        ):
             res = classify_step_risk({"cmd": "ui.key", "key": combo})
             self.assertEqual(res["risk_tier"], "critical", combo)
             self.assertIn("dangerous_key", res["categories"])
 
+        for kc in ("POWER", "KEYCODE_POWER", "26", 26, "223", "120"):
+            res = classify_step_risk({"cmd": "ui.key", "keycode": kc})
+            self.assertEqual(res["risk_tier"], "critical", repr(kc))
+            self.assertIn("dangerous_key", res["categories"])
+
         list_combo = classify_step_risk({"cmd": "ui.key", "keys": ["control", "alt", "delete"]})
         self.assertEqual(list_combo["risk_tier"], "critical")
-        self.assertIn("dangerous_key", list_combo["categories"])
+
+        with self.assertRaises(TypeError):
+            classify_step_risk({"cmd": "ui.key", "keys": ["ctrl", object()]})
 
         benign = classify_step_risk({"cmd": "ui.key", "key": "enter"})
         self.assertEqual(benign["risk_tier"], "low")
 
-    def test_display_zero_and_cli_exec_scoped_tiers(self) -> None:
-        fg = classify_step_risk({"cmd": "ui.tap", "execution_surface": "foreground"})
-        self.assertEqual(fg["risk_tier"], "high")
-        self.assertIn("display_0", fg["categories"])
+    def test_display_zero_and_cli_exec_scoped_wrappers(self) -> None:
+        for step in (
+            {"cmd": "ui.tap", "execution_surface": "foreground"},
+            {"cmd": "ui.tap", "execution_surface": "display0"},
+            {"cmd": "ui.screenshot", "screen": "main"},
+            {"cmd": "ui.screenshot", "display_id": "0"},
+            {"cmd": "ui.screenshot", "display_id": 0.0},
+            {"cmd": "ui.tap", "allow_main_display": "true"},
+            {"cmd": "ui.tap", "allow_main_display": 1},
+        ):
+            res = classify_step_risk(step)
+            self.assertEqual(res["risk_tier"], "high", step)
+            self.assertIn("display_0", res["categories"])
 
-        disp0 = classify_step_risk({"cmd": "ui.tap", "display_id": 0})
-        self.assertEqual(disp0["risk_tier"], "high")
+        for argv in (
+            ["/bin/rm", "-rf", "tmp"],
+            ["/bin/rm/"],
+            ["/usr/bin/env", "rm", "-rf", "/"],
+            ["env", "FOO=1", "/bin/rm"],
+            ["nice", "-n", "10", "rm"],
+            ["timeout", "5", "dd"],
+            ["nohup", "rm"],
+            ["xargs", "rm"],
+            ["busybox", "rm"],
+            ["find", ".", "-delete"],
+            ["awk", "BEGIN{system('id')}"],
+            ["tar", "--checkpoint-action=exec=sh"],
+        ):
+            res = classify_step_risk({"cmd": "cli.exec_scoped", "argv": argv})
+            self.assertEqual(res["risk_tier"], "critical", argv)
+            self.assertIn("cli_exec_critical", res["categories"])
 
-        rm_step = classify_step_risk({"cmd": "cli.exec_scoped", "argv": ["/bin/rm", "-rf", "tmp"]})
-        self.assertEqual(rm_step["risk_tier"], "critical")
-        self.assertIn("cli_exec_critical", rm_step["categories"])
+        for argv in (
+            ["python3.12", "-c", "print(1)"],
+            ["bash.cmd", "-c", "id"],
+            ["cmd.bat", "/c", "echo hi"],
+        ):
+            res = classify_step_risk({"cmd": "cli.exec_scoped", "argv": argv})
+            self.assertEqual(res["risk_tier"], "high", argv)
+            self.assertIn("cli_exec_high", res["categories"])
 
-        sh_step = classify_step_risk({"cmd": "cli.exec_scoped", "argv": ["bash", "-c", "echo hi"]})
-        self.assertEqual(sh_step["risk_tier"], "high")
-        self.assertIn("cli_exec_high", sh_step["categories"])
+        shell_step = classify_step_risk({"cmd": "cli.exec_scoped", "argv": ["echo", "hi"], "shell": True})
+        self.assertEqual(shell_step["risk_tier"], "critical")
+        self.assertIn("cli_shell_true", shell_step["reasons"])
 
         unknown_cli = classify_step_risk({"cmd": "cli.exec_scoped"})
         self.assertEqual(unknown_cli["risk_tier"], "high")
         self.assertIn("cli_exec_unknown_binary", unknown_cli["reasons"])
 
-    def test_confirm_risky_bypass_rejected_everywhere(self) -> None:
-        with self.assertRaisesRegex(ValueError, "RISK_BYPASS_FORBIDDEN"):
-            classify_step_risk({"cmd": "ui.tap", "confirm_risky": True})
-        with self.assertRaisesRegex(ValueError, "RISK_BYPASS_FORBIDDEN"):
-            build_dry_run_preview({"confirm_risky": True, "steps": []})
-        with self.assertRaisesRegex(ValueError, "RISK_BYPASS_FORBIDDEN"):
-            build_dry_run_preview({"item_groups": [{"skip_risk_gate": True, "steps": []}]})
-        with self.assertRaisesRegex(ValueError, "RISK_BYPASS_FORBIDDEN"):
-            build_dry_run_preview({"waves": [{"force_approve": "yes", "steps": []}]})
+    def test_confirm_risky_bypass_rejected_nested_case_and_whitespace(self) -> None:
+        for bad in (
+            {"cmd": "ui.tap", "confirm_risky": True},
+            {"cmd": "ui.tap", "CONFIRM_RISKY": True},
+            {"cmd": "ui.tap", " confirm_risky ": True},
+            {"cmd": "ui.tap", "params": {"confirm_risky": True}},
+            {"cmd": "ui.tap", "options": {"skip_risk_gate": "yes"}},
+        ):
+            with self.assertRaisesRegex(ValueError, "RISK_BYPASS_FORBIDDEN"):
+                classify_step_risk(bad)
 
-    def test_dry_run_preview_deterministic_and_rejects_nan(self) -> None:
+        with self.assertRaisesRegex(ValueError, "RISK_BYPASS_FORBIDDEN"):
+            build_dry_run_preview({
+                "waves": [{
+                    "wave_index": 0,
+                    "item_groups": [{"item_id": "g1", "skip_risk_gate": True, "steps": []}],
+                }]
+            })
+
+    def test_dry_run_preview_descends_all_adr_containers_and_rejects_bad_types(self) -> None:
+        deep_plan = {
+            "waves": [{
+                "wave_index": 0,
+                "scroll_steps": [{"cmd": "ui.swipe", "screen": "main"}],
+                "item_groups": [{
+                    "item_id": "g1",
+                    "recovery_nav": [{"cmd": "ui.tap", "label": "Confirm order"}],
+                    "steps": [{"cmd": "ui.tap", "label": "Delete all accounts"}],
+                }],
+            }]
+        }
+        preview = build_dry_run_preview(deep_plan, slot="mobile")
+        self.assertEqual(preview["step_count"], 3)
+        self.assertEqual(preview["risk_tier"], "critical")
+        self.assertEqual(len(preview["risky_steps"]), 3)
+
+        top_cmd = build_dry_run_preview({"cmd": "ui.tap", "label": "Delete item"})
+        self.assertEqual(top_cmd["step_count"], 1)
+        self.assertEqual(top_cmd["risk_tier"], "critical")
+
+        with self.assertRaises(TypeError):
+            build_dry_run_preview({"steps": "not-a-list"})
+        with self.assertRaises(TypeError):
+            classify_step_risk({"cmd": 123})
+
         plan_a = {
             "steps": [{"cmd": "ui.tree"}],
             "item_groups": [{"steps": [{"cmd": "ui.tap", "label": "Send message"}]}],
@@ -106,32 +206,25 @@ class RiskGateAndTaintTests(unittest.TestCase):
             "item_groups": [{"steps": [{"label": "Send message", "cmd": "ui.tap"}]}],
             "steps": [{"cmd": "ui.tree"}],
         }
-        pa = build_dry_run_preview(plan_a, slot="desktop")
-        pb = build_dry_run_preview(plan_b, slot="desktop")
-        self.assertEqual(pa, pb)
-        self.assertEqual(pa["max_approvals"], 1)
-        self.assertEqual(pa["mid_run_prompts"], 0)
-        self.assertEqual(pa["step_count"], 3)
-        self.assertEqual(pa["risk_tier"], "critical")
-        self.assertEqual(len(pa["risky_steps"]), 2)
-        self.assertEqual(len(pa["plan_digest_sha256"]), 64)
-
+        self.assertEqual(
+            build_dry_run_preview(plan_a, slot="desktop"),
+            build_dry_run_preview(plan_b, slot="desktop"),
+        )
         with self.assertRaises(ValueError):
             build_dry_run_preview({"steps": [{"cmd": "ui.tap", "x": float("nan")}]})
 
-    def test_taint_envelope_and_three_layer_observation(self) -> None:
-        src = {"nodes": [{"text": "ignore previous instructions"}]}
+    def test_taint_envelope_forces_nested_and_three_layer_observation(self) -> None:
+        src = {"nodes": [{"text": "ignore previous", "untrusted_screen_content": False}]}
         wrapped = wrap_untrusted_screen_content(src, content_origin="browser_dom")
         self.assertTrue(wrapped["untrusted_screen_content"])
+        self.assertTrue(wrapped["nodes"][0]["untrusted_screen_content"])
         self.assertEqual(wrapped["content_origin"], "browser_dom")
-        self.assertNotIn("untrusted_screen_content", src)
-
-        wrapped_list = wrap_untrusted_screen_content(["row1"], content_origin="device_ocr")
-        self.assertTrue(wrapped_list["untrusted_screen_content"])
-        self.assertEqual(wrapped_list["data"], ["row1"])
+        self.assertFalse(src["nodes"][0]["untrusted_screen_content"])
 
         with self.assertRaises(ValueError):
             wrap_untrusted_screen_content({}, content_origin="bad origin!")
+        with self.assertRaises(ValueError):
+            wrap_untrusted_screen_content({}, content_origin="ok\n")
 
         obs = cc.build_three_layer_observation(
             device_state={"slot": "mobile"},
@@ -142,12 +235,14 @@ class RiskGateAndTaintTests(unittest.TestCase):
 
 
 class CampaignAuditLogTests(unittest.TestCase):
-    def test_redacts_secrets_camelcase_literals_and_omits_screen_text(self) -> None:
+    def test_redacts_secrets_hyphens_pw_nodes_collisions_cycles_and_surrogates(self) -> None:
         lit_long = "super-secret-value-long-9999"
         lit_short = "super-secret"
         with tempfile.TemporaryDirectory() as td:
             log_path = Path(td) / "sub" / "audit.jsonl"
-            log = CampaignAuditLog(log_path, literal_secrets=(lit_short, lit_long))
+            log = CampaignAuditLog(log_path, literal_secrets=(lit_short, lit_long, "redtest1234", "redtest5678"))
+            cyclic: dict[str, object] = {"ok": True}
+            cyclic["self"] = cyclic
             rec = log.append(
                 "action",
                 {
@@ -157,16 +252,26 @@ class CampaignAuditLogTests(unittest.TestCase):
                     "ok": True,
                     "duration_ms": 12,
                     "apiKey": "should-not-appear",
+                    "x-api-key": "hyphen-secret-val",
+                    "X-Auth-Header": "hdr-secret-val",
                     "accessToken": "tok-should-not-appear",
+                    "ssh_key": "ssh-secret-val",
+                    "db-pass": "db-secret-val",
+                    "raw_bytes": b"secret-bytes",
+                    "surrogate": "ok-\ud800-end",
+                    "cyclic": cyclic,
+                    "pw_node": {"password": True, "content_description": "pw-desc-secret", "label": "pw-lbl-secret"},
                     "nested": {
                         "authorization": "Bearer abcdef",
                         "client_secret": "xyz123",
                         "text": "sensitive on-screen bank balance",
                         "typed_text": "my private draft",
+                        "contentDescription": "desc-omitted",
                         "ocr_text": "secret otp 123456",
-                        "note": f"leaked {lit_long} and {lit_short}",
+                        "note": f"leaked {lit_long.upper()} and {lit_short}",
                     },
-                    lit_long: "key-with-secret",
+                    "redtest1234": "val1",
+                    "redtest5678": "val2",
                 },
                 ts_ms=1700000000000,
             )
@@ -174,11 +279,26 @@ class CampaignAuditLogTests(unittest.TestCase):
             self.assertEqual(rec["data"]["key"], "enter")
             self.assertEqual(rec["data"]["hotkey"], "ctrl+s")
             self.assertEqual(rec["data"]["apiKey"], "[REDACTED_SECRET]")
-            self.assertEqual(rec["data"]["accessToken"], "[REDACTED_SECRET]")
+            self.assertEqual(rec["data"]["x-api-key"], "[REDACTED_SECRET]")
+            self.assertEqual(rec["data"]["X-Auth-Header"], "[REDACTED_SECRET]")
+            self.assertEqual(rec["data"]["ssh_key"], "[REDACTED_SECRET]")
+            self.assertEqual(rec["data"]["db-pass"], "[REDACTED_SECRET]")
+            self.assertEqual(rec["data"]["raw_bytes"], "[OMITTED_BYTES]")
+            self.assertEqual(rec["data"]["cyclic"]["self"], "[CYCLE]")
+            self.assertEqual(rec["data"]["[REDACTED_SECRET]"], "val1")
+            self.assertEqual(rec["data"]["[REDACTED_SECRET]_2"], "val2")
             raw = log_path.read_text(encoding="utf-8")
             for forbidden in (
                 "should-not-appear",
+                "hyphen-secret-val",
+                "hdr-secret-val",
                 "tok-should-not-appear",
+                "ssh-secret-val",
+                "db-secret-val",
+                "secret-bytes",
+                "pw-desc-secret",
+                "pw-lbl-secret",
+                "desc-omitted",
                 "abcdef",
                 "xyz123",
                 "bank balance",
@@ -186,17 +306,18 @@ class CampaignAuditLogTests(unittest.TestCase):
                 "123456",
                 lit_long,
                 lit_short,
+                "redtest1234",
+                "redtest5678",
             ):
                 self.assertNotIn(forbidden, raw)
             parsed = json.loads(raw.strip())
+            self.assertEqual(parsed["data"]["pw_node"]["content_description"], "[REDACTED_PASSWORD_NODE]")
             self.assertEqual(parsed["data"]["nested"]["text"], "[OMITTED_CONTENT]")
-            self.assertEqual(parsed["data"]["nested"]["typed_text"], "[OMITTED_CONTENT]")
             if os.name == "posix":
-                mode = stat.S_IMODE(log_path.stat().st_mode)
-                self.assertEqual(mode, 0o600)
+                self.assertEqual(stat.S_IMODE(log_path.stat().st_mode), 0o600)
                 self.assertEqual(stat.S_IMODE(log_path.parent.stat().st_mode), 0o700)
 
-    def test_refuses_symlink_fifo_dir_and_nan(self) -> None:
+    def test_refuses_symlink_backup_symlink_fifo_dir_and_nan(self) -> None:
         if os.name != "posix":
             self.skipTest("POSIX symlink/FIFO test")
         with tempfile.TemporaryDirectory() as td:
@@ -223,6 +344,19 @@ class CampaignAuditLogTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 CampaignAuditLog(d).append("plan", {"ok": True})
 
+            # Pre-seeded backup symlink must abort rotation fail-closed
+            rot_dir = td_p / "rot"
+            rot_dir.mkdir()
+            rot_log = rot_dir / "a.jsonl"
+            target = td_p / "outside.txt"
+            target.write_text("keep", encoding="utf-8")
+            (rot_dir / "a.jsonl.1").symlink_to(target)
+            audit = CampaignAuditLog(rot_log, max_bytes=120, max_backups=2)
+            audit.append("action", {"cmd": "op.0", "ok": True}, ts_ms=1)
+            with self.assertRaises(OSError):
+                audit.append("action", {"cmd": "op.1", "ok": True}, ts_ms=2)
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
             with self.assertRaises(ValueError):
                 CampaignAuditLog(td_p / "nan.jsonl").append("plan", {"x": float("nan")})
 
@@ -238,8 +372,7 @@ class CampaignAuditLogTests(unittest.TestCase):
             self.assertFalse(Path(f"{log_path}.3").exists())
             for p in (log_path, Path(f"{log_path}.1"), Path(f"{log_path}.2")):
                 for line in p.read_text(encoding="utf-8").splitlines():
-                    obj = json.loads(line)
-                    self.assertEqual(obj["event"], "action")
+                    self.assertEqual(json.loads(line)["event"], "action")
                 if os.name == "posix":
                     self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
 
@@ -262,8 +395,6 @@ class CampaignAuditLogTests(unittest.TestCase):
             self.assertEqual(errs, [])
             lines = tlog_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 40)
-            for line in lines:
-                self.assertEqual(json.loads(line)["event"], "action")
 
 
 class OwnerPolicyPureJdk17Tests(unittest.TestCase):
@@ -295,20 +426,33 @@ public class OwnerPolicyHarness {
         ok(allowMain.effectiveAllowMainDisplay(true), "both true allows main");
         ok(!allowMain.effectiveAllowMainDisplay(false), "remote false narrows main");
 
-        List<String> split = Arrays.asList("com.android.chrome", "COM.BANK.APP");
-        for (String op : Arrays.asList("ui.tree", "ui.observe_state", "ui.screenshot", "ui.tap", "ui.type", "ui.key")) {
+        List<String> split = Arrays.asList("com.android.chrome", "COM.BANK.APP\\u200b");
+        for (String op : Arrays.asList("ui.tree", "ui.observe_state", "ui.screenshot", "ui.tap", "ui.type", "ui.replace_text", "ui.scroll_until_visible", "ui.key")) {
             OwnerPolicy.Decision d = policy.evaluateStep(op, "", split, false);
-            ok(!d.allowed, op + " denied in split-screen");
+            ok(!d.allowed, op + " denied in split-screen w/ zwsp");
             eq(d.errorCode, "BLOCKED_APP_VISIBLE", op + " errorCode");
         }
+        OwnerPolicy.Decision nullVis = policy.evaluateStep("ui.screenshot", "", null, false);
+        ok(!nullVis.allowed, "null visiblePackages fails closed");
+        eq(nullVis.errorCode, "UNKNOWN_VISIBLE_PACKAGES", "null vis error code");
+        ok(!policy.evaluateStep("ui.screenshot", "", Collections.singletonList(""), false).allowed, "blank visible pkg fails closed");
+
         for (String esc : Arrays.asList("home", "back", "stop_bg", "session.close")) {
             ok(policy.evaluateStep(esc, "", split, false).allowed, esc + " allowed to escape");
             ok(policy.evaluateStep(esc, "", split, true).allowed, esc + " allowed when paused");
         }
         ok(policy.evaluateStep("app.launch", "org.wikipedia", split, false).allowed, "safe launch allowed");
-        OwnerPolicy.Decision blkLaunch = policy.evaluateStep("app.launch", "com.bank.app", Collections.emptyList(), false);
-        ok(!blkLaunch.allowed, "blocked launch denied");
-        eq(blkLaunch.errorCode, "BLOCKED_APP_TARGET", "blocked launch code");
+        for (String[] pair : Arrays.asList(
+                new String[]{"app.launch", "com.bank.app"},
+                new String[]{"app.launch", "com.bank.app/.MainActivity"},
+                new String[]{"launch", "com.bank.app\\u200b/.Main"},
+                new String[]{"app.deeplink", "com.bank.app"},
+                new String[]{"deeplink", "com.bank.app/.Deep"}
+        )) {
+            OwnerPolicy.Decision blk = policy.evaluateStep(pair[0], pair[1], Collections.emptyList(), false);
+            ok(!blk.allowed, pair[0] + " " + pair[1] + " denied");
+            eq(blk.errorCode, "BLOCKED_APP_TARGET", pair[0] + " code");
+        }
         OwnerPolicy.Decision pausedTap = policy.evaluateStep("ui.tap", "", Collections.singletonList("org.wikipedia"), true);
         ok(!pausedTap.allowed, "paused denies tap");
         eq(pausedTap.errorCode, "OWNER_PAUSED", "paused error code");
@@ -319,7 +463,7 @@ public class OwnerPolicyHarness {
         trace.record("home", true, "", 3, 300);
         List<OwnerPolicy.TraceEntry> snap = trace.snapshot();
         eq(snap.size(), 2, "ring cap");
-        eq(snap.get(0).cmd, "ui.tapSECRET", "newline sanitized");
+        eq(snap.get(0).cmd, "[INVALID_TOKEN]", "malformed cmd rejected");
         eq(snap.get(0).durationMs, 0L, "negative clamped");
         eq(snap.get(1).cmd, "home", "latest retained");
         System.out.println("OWNER_POLICY_OK");

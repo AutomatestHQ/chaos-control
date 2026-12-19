@@ -3,10 +3,11 @@
 risk_gate.py - Pre-Approval Dry-Run Risk Classifier & Taint Envelope Helper (stdlib-only).
 
 Clean-room implementation for ChaosControl ADR-003 (MAX_APPROVALS = 1):
-  - Classifies every step/item_group/wave BEFORE Phase 1 upfront approval.
+  - Classifies every step/item_group/wave/scroll_step/recovery_nav BEFORE Phase 1 approval.
   - Zero mid-run risk confirmation prompts and zero `confirm_risky` bypasses.
   - Multilingual irreversible-action detection (English, Arabic, CJK), dangerous
-    key combos, Display-0/foreground escalation, and `cli.exec_scoped` binary tiering.
+    key combos (incl. Android KEYCODE_*), Display-0/foreground escalation, and
+    `cli.exec_scoped` binary/wrapper tiering.
   - Prompt-injection taint envelope tagging observed UI/OCR/DOM content as untrusted.
 """
 
@@ -55,92 +56,87 @@ _READONLY_CMDS: frozenset[str] = frozenset({
     "device.guide",
 })
 
-# Normalized lowercase English keywords (word-boundary matched).
-_EN_CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
+# Regex patterns (word-boundary matched) covering English stems and inflections.
+_EN_CATEGORY_REGEXES: dict[str, tuple[tuple[str, str], ...]] = {
     "delete": (
-        "delete",
-        "remove",
-        "erase",
-        "wipe",
-        "uninstall",
-        "destroy",
-        "purge",
-        "format",
-        "reset",
-        "factory reset",
-        "clear data",
-        "terminate",
-        "cancel subscription",
-        "deactivate",
-        "close account",
-        "drop table",
-        "truncate",
+        ("delete", r"delet(?:e|ed|es|ing|ion)"),
+        ("remove", r"remov(?:e|ed|es|ing|al)"),
+        ("erase", r"eras(?:e|ed|es|ing)"),
+        ("wipe", r"wip(?:e|ed|es|ing)"),
+        ("uninstall", r"uninstall(?:ed|ing|s)?"),
+        ("destroy", r"destroy(?:ed|ing|s)?"),
+        ("purge", r"purg(?:e|ed|es|ing)"),
+        ("format", r"format(?:ted|ting|s)?"),
+        ("reset", r"reset(?:ting|s)?"),
+        ("factory reset", r"factory\s+reset"),
+        ("clear data", r"clear\s+data"),
+        ("terminate", r"terminat(?:e|ed|es|ing|ion)"),
+        ("cancel subscription", r"cancel\s+subscription"),
+        ("deactivate", r"deactivat(?:e|ed|es|ing|ion)"),
+        ("close account", r"close\s+account"),
+        ("drop table", r"drop\s+table"),
+        ("truncate", r"truncat(?:e|ed|es|ing)"),
     ),
     "financial": (
-        "pay",
-        "payment",
-        "purchase",
-        "buy",
-        "checkout",
-        "transfer",
-        "wire",
-        "send money",
-        "withdraw",
-        "deposit",
-        "order now",
-        "place order",
-        "confirm order",
-        "refund",
-        "subscribe",
-        "invoice",
-        "donate",
-        "crypto",
-        "swap",
-        "authorize charge",
-        "billing",
+        ("pay", r"pay(?:ing|ment|ments|s)?"),
+        ("purchase", r"purchas(?:e|ed|es|ing)"),
+        ("buy", r"buy(?:ing|s)?"),
+        ("checkout", r"check\s*out"),
+        ("transfer", r"transfer(?:red|ring|s)?"),
+        ("wire", r"wir(?:e|ed|es|ing)"),
+        ("send money", r"send\s+money"),
+        ("withdraw", r"withdraw(?:al|ing|n|s)?"),
+        ("deposit", r"deposit(?:ed|ing|s)?"),
+        ("order now", r"order\s+now"),
+        ("place order", r"place\s+order"),
+        ("confirm order", r"confirm\s+order"),
+        ("refund", r"refund(?:ed|ing|s)?"),
+        ("subscribe", r"subscrib(?:e|ed|es|ing)"),
+        ("invoice", r"invoic(?:e|ed|es|ing)"),
+        ("donate", r"donat(?:e|ed|es|ing|ion)"),
+        ("crypto", r"crypto"),
+        ("swap", r"swap(?:ped|ping|s)?"),
+        ("authorize charge", r"authoriz(?:e|ing)\s+charge"),
+        ("billing", r"billing"),
     ),
     "credential": (
-        "password",
-        "passcode",
-        "passkey",
-        "credential",
-        "api key",
-        "apikey",
-        "access token",
-        "secret key",
-        "private key",
-        "recovery phrase",
-        "seed phrase",
-        "revoke",
-        "disable 2fa",
-        "turn off 2fa",
-        "disable mfa",
-        "otp",
-        "totp",
-        "login",
-        "sign in",
+        ("password", r"password(?:s)?"),
+        ("passcode", r"passcode(?:s)?"),
+        ("passkey", r"passkey(?:s)?"),
+        ("credential", r"credential(?:s)?"),
+        ("api key", r"api[\s_-]?key(?:s)?"),
+        ("access token", r"access[\s_-]?token"),
+        ("secret key", r"secret[\s_-]?key"),
+        ("private key", r"private[\s_-]?key"),
+        ("recovery phrase", r"recovery\s+phrase"),
+        ("seed phrase", r"seed\s+phrase"),
+        ("revoke", r"revok(?:e|ed|es|ing)"),
+        ("disable 2fa", r"(?:disable|turn\s+off)\s+(?:2fa|mfa)"),
+        ("otp", r"otp"),
+        ("totp", r"totp"),
+        ("login", r"log\s*in|sign\s*in"),
     ),
     "external_send": (
-        "send",
-        "submit",
-        "publish",
-        "post",
-        "broadcast",
-        "email",
-        "reply all",
-        "share publicly",
-        "make public",
-        "upload",
-        "push",
-        "deploy",
-        "merge",
-        "release",
-        "invite",
-        "confirm",
+        ("send", r"send(?:ing|s)?"),
+        ("submit", r"submit(?:ted|ting|s)?"),
+        ("publish", r"publish(?:ed|es|ing)?"),
+        ("post", r"post(?:ed|ing|s)?"),
+        ("broadcast", r"broadcast(?:ed|ing|s)?"),
+        ("email", r"email(?:ed|ing|s)?"),
+        ("reply all", r"reply\s+all"),
+        ("share publicly", r"share\s+publicly"),
+        ("make public", r"make\s+public"),
+        ("upload", r"upload(?:ed|ing|s)?"),
+        ("push", r"push(?:ed|es|ing)?"),
+        ("deploy", r"deploy(?:ed|ing|ment|s)?"),
+        ("merge", r"merg(?:e|ed|es|ing)"),
+        ("release", r"releas(?:e|ed|es|ing)"),
+        ("invite", r"invit(?:e|ed|es|ing)"),
+        ("confirm", r"confirm(?:ed|ing|ation|s)?"),
     ),
 }
 
-# Normalized Arabic stems/phrases (diacritics/tatweel stripped, alef/ta-marbuta/ya folded).
+# Normalized Arabic phrases/terms (word-boundary matched; avoids bare ambiguous "حول"/"رفع"/"دمج").
 _AR_CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
     "delete": (
         "حذف",
@@ -162,7 +158,9 @@ _AR_CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
         "شراء",
         "اشتري",
         "تحويل",
-        "حول",
+        "حول مبلغ",
+        "حول فلوس",
+        "حول المال",
         "سحب",
         "ايداع",
         "اتمام الطلب",
@@ -192,9 +190,11 @@ _AR_CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
         "تقديم",
         "تاكيد",
         "مشاركة عامة",
-        "رفع",
+        "رفع ملف",
+        "ارفع ملف",
         "اطلاق",
-        "دمج",
+        "دمج الكود",
+        "دمج فرع",
     ),
 }
 
@@ -269,7 +269,6 @@ _CJK_CATEGORY_TERMS: dict[str, tuple[str, ...]] = {
         "合併",
         "送信",
         "投稿",
-        "公開",
     ),
 }
 
@@ -284,26 +283,31 @@ _CATEGORY_TIER: dict[str, str] = {
     "cli_exec_high": "high",
 }
 
-_RISKY_KEYS: frozenset[str] = frozenset({
-    "ctrl+alt+del",
-    "ctrl+alt+delete",
-    "control+alt+delete",
-    "alt+f4",
-    "cmd+q",
-    "command+q",
-    "super+l",
-    "win+l",
-    "meta+l",
-    "ctrl+shift+q",
-    "ctrl+alt+backspace",
-    "ctrl+shift+del",
-    "ctrl+shift+delete",
-    "power",
-    "poweroff",
-    "shutdown",
-    "reboot",
-    "factory_reset",
-})
+_RISKY_KEY_COMBOS: tuple[frozenset[str], ...] = (
+    frozenset({"ctrl", "alt", "del"}),
+    frozenset({"ctrl", "shift", "del"}),
+    frozenset({"ctrl", "shift", "q"}),
+    frozenset({"ctrl", "alt", "backspace"}),
+    frozenset({"alt", "f4"}),
+    frozenset({"cmd", "q"}),
+    frozenset({"super", "l"}),
+    frozenset({"win", "l"}),
+    frozenset({"meta", "l"}),
+    frozenset({"power"}),
+    frozenset({"poweroff"}),
+    frozenset({"shutdown"}),
+    frozenset({"reboot"}),
+    frozenset({"sleep"}),
+    frozenset({"sysrq"}),
+    frozenset({"factory_reset"}),
+)
+
+_ANDROID_KEYCODE_MAP: dict[str, str] = {
+    "26": "power",
+    "120": "sysrq",
+    "223": "sleep",
+    "224": "wakeup",
+}
 
 _KEY_ALIAS_MAP: dict[str, str] = {
     "control": "ctrl",
@@ -313,7 +317,46 @@ _KEY_ALIAS_MAP: dict[str, str] = {
     "windows": "win",
     "delete": "del",
     "escape": "esc",
+    "factory-reset": "factory_reset",
 }
+
+_CLI_WRAPPER_BINS: frozenset[str] = frozenset({
+    "env",
+    "nice",
+    "timeout",
+    "nohup",
+    "xargs",
+    "busybox",
+    "ionice",
+    "stdbuf",
+    "setsid",
+    "command",
+    "exec",
+    "strace",
+})
+
+_CLI_WRAPPER_FLAG_WITH_ARG: frozenset[str] = frozenset({
+    "-n",
+    "-u",
+    "-s",
+    "-k",
+    "-c",
+    "-i",
+    "-o",
+    "-e",
+    "-t",
+    "-p",
+    "-d",
+    "-I",
+    "-L",
+    "-P",
+    "-C",
+    "--adjustment",
+    "--signal",
+    "--kill-after",
+    "--chdir",
+    "--unset",
+})
 
 _CLI_CRITICAL_BINS: frozenset[str] = frozenset({
     "rm",
@@ -327,6 +370,9 @@ _CLI_CRITICAL_BINS: frozenset[str] = frozenset({
     "chown",
     "sudo",
     "su",
+    "doas",
+    "pkexec",
+    "runas",
     "shutdown",
     "reboot",
     "poweroff",
@@ -369,28 +415,35 @@ _CLI_HIGH_BINS: frozenset[str] = frozenset({
     "docker",
     "kubectl",
     "rclone",
+    "find",
+    "awk",
+    "gawk",
+    "tar",
 })
 
 _EN_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
     (
         cat,
-        term,
-        re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])"),
+        label,
+        re.compile(r"(?<![a-z0-9])(?:" + expr + r")(?![a-z0-9])"),
     )
-    for cat, terms in _EN_CATEGORY_TERMS.items()
-    for term in terms
+    for cat, entries in _EN_CATEGORY_REGEXES.items()
+    for label, expr in entries
 )
 
 _AR_DIACRITICS_RE = re.compile(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]")
 _WHITESPACE_RE = re.compile(r"\s+")
 _SAFE_ORIGIN_RE = re.compile(r"^[a-z0-9._:/-]{1,64}$")
+_VERSION_SUFFIX_RE = re.compile(r"^(python|python3|bash|zsh|perl|ruby|php|node|pwsh|sh)\d*(?:\.\d+)*$")
+_BIN_EXT_RE = re.compile(r"\.(?:exe|cmd|bat|sh)$")
 
-_TEXT_INSPECT_FIELDS: tuple[str, ...] = (
+_TEXT_INSPECT_FIELDS: frozenset[str] = frozenset({
     "text",
     "value",
     "label",
     "desc",
     "content_desc",
+    "content_description",
     "hint",
     "selector",
     "target",
@@ -401,11 +454,17 @@ _TEXT_INSPECT_FIELDS: tuple[str, ...] = (
     "goal",
     "description",
     "reason",
-)
+})
+
+
+def _strip_invisible(val: str) -> str:
+    return "".join(
+        ch for ch in val if ch != "\u034f" and unicodedata.category(ch) != "Cf"
+    )
 
 
 def _normalize_text(val: str) -> str:
-    norm = unicodedata.normalize("NFKC", val).casefold()
+    norm = _strip_invisible(unicodedata.normalize("NFKC", val)).casefold()
     norm = _AR_DIACRITICS_RE.sub("", norm)
     norm = (
         norm.replace("\u0622", "\u0627")
@@ -418,79 +477,178 @@ def _normalize_text(val: str) -> str:
     return _WHITESPACE_RE.sub(" ", norm).strip()
 
 
+_AR_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
+    (
+        cat,
+        term,
+        re.compile(r"(?<!\w)" + re.escape(_normalize_text(term)) + r"(?!\w)"),
+    )
+    for cat, terms in _AR_CATEGORY_TERMS.items()
+    for term in terms
+)
+
+
 def _max_tier(current: str, candidate: str) -> str:
     return candidate if _TIER_RANK[candidate] > _TIER_RANK[current] else current
 
 
-def _normalize_key_combo(raw: str) -> str:
-    norm = _normalize_text(raw).replace(" ", "")
+def _normalize_key_tokens(raw: str) -> frozenset[str]:
+    norm = _normalize_text(raw)
+    norm = norm.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+    norm = norm.replace(" ", "")
+    if norm.startswith("keycode_"):
+        norm = norm[len("keycode_") :]
+    if norm in _ANDROID_KEYCODE_MAP:
+        return frozenset({_ANDROID_KEYCODE_MAP[norm]})
+    if norm in ("factory-reset", "factory_reset"):
+        return frozenset({"factory_reset"})
     parts = [p for p in re.split(r"[+\-]", norm) if p]
-    mapped = [_KEY_ALIAS_MAP.get(p, p) for p in parts]
-    if not mapped:
+    mapped: set[str] = set()
+    for p in parts:
+        tok = p[len("keycode_") :] if p.startswith("keycode_") else p
+        tok = _ANDROID_KEYCODE_MAP.get(tok, tok)
+        tok = _KEY_ALIAS_MAP.get(tok, tok)
+        if tok:
+            mapped.add(tok)
+    return frozenset(mapped)
+
+
+def _reject_bypass_flags(obj: Any, *, where: str, _seen: set[int] | None = None) -> None:
+    if _seen is None:
+        _seen = set()
+    obj_id = id(obj)
+    if obj_id in _seen:
+        return
+    if isinstance(obj, dict):
+        _seen.add(obj_id)
+        for k, v in obj.items():
+            norm_k = _strip_invisible(str(k)).strip().lower()
+            if norm_k in _BYPASS_FLAGS:
+                if v is not None and v is not False and v != "" and v != 0:
+                    raise ValueError(
+                        f"RISK_BYPASS_FORBIDDEN: {norm_k!r} is disallowed in {where} "
+                        "(ADR-003 requires Phase 1 upfront approval with zero bypasses)"
+                    )
+            _reject_bypass_flags(v, where=where, _seen=_seen)
+    elif isinstance(obj, (list, tuple)):
+        _seen.add(obj_id)
+        for item in obj:
+            _reject_bypass_flags(item, where=where, _seen=_seen)
+
+
+def _extract_inspect_strings(obj: Any, *, _in_inspect: bool = False, _seen: set[int] | None = None) -> list[str]:
+    if _seen is None:
+        _seen = set()
+    if isinstance(obj, str):
+        return [obj] if (_in_inspect and obj.strip()) else []
+    obj_id = id(obj)
+    if obj_id in _seen:
+        return []
+    out: list[str] = []
+    if isinstance(obj, dict):
+        _seen.add(obj_id)
+        for k, v in obj.items():
+            k_low = _strip_invisible(str(k)).strip().lower()
+            if _in_inspect or k_low in _TEXT_INSPECT_FIELDS or k_low == "params" or k_low == "options":
+                out.extend(_extract_inspect_strings(v, _in_inspect=(k_low in _TEXT_INSPECT_FIELDS or _in_inspect), _seen=_seen))
+    elif isinstance(obj, (list, tuple)) and _in_inspect:
+        _seen.add(obj_id)
+        for item in obj:
+            out.extend(_extract_inspect_strings(item, _in_inspect=True, _seen=_seen))
+    return out
+
+
+def _normalize_binary_name(raw_bin: str) -> str:
+    cleaned = _strip_invisible(raw_bin).strip().replace("\\", "/").rstrip("/")
+    if not cleaned:
         return ""
-    if len(mapped) == 1:
-        return mapped[0]
-    # Preserve modifier-first canonical comparison independent of caller order.
-    mod_order = {"ctrl": 0, "alt": 1, "shift": 2, "cmd": 3, "super": 4, "win": 5, "meta": 6}
-    mods = sorted((p for p in mapped if p in mod_order), key=lambda p: mod_order[p])
-    rest = [p for p in mapped if p not in mod_order]
-    return "+".join(mods + rest)
-
-
-def _canonical_risky_keys() -> frozenset[str]:
-    return frozenset(_normalize_key_combo(k) for k in _RISKY_KEYS)
-
-
-_CANONICAL_RISKY_KEYS: frozenset[str] = _canonical_risky_keys()
-
-
-def _reject_bypass_flags(obj: dict[str, Any], *, where: str) -> None:
-    for flag in _BYPASS_FLAGS:
-        if flag in obj:
-            val = obj[flag]
-            if val is not None and val is not False and val != "" and val != 0:
-                raise ValueError(
-                    f"RISK_BYPASS_FORBIDDEN: {flag!r} is disallowed in {where} "
-                    "(ADR-003 requires Phase 1 upfront approval with zero bypasses)"
-                )
-
-
-def _extract_inspect_strings(step: dict[str, Any]) -> list[str]:
-    texts: list[str] = []
-    for field in _TEXT_INSPECT_FIELDS:
-        val = step.get(field)
-        if isinstance(val, str) and val.strip():
-            texts.append(val)
-    return texts
-
-
-def _extract_cli_binary(step: dict[str, Any]) -> str:
-    argv = step.get("argv")
-    if isinstance(argv, list) and argv and isinstance(argv[0], str):
-        raw_bin = argv[0].strip()
-    else:
-        raw_bin = ""
-        for field in ("binary", "bin", "command", "executable"):
-            cand = step.get(field)
-            if isinstance(cand, str) and cand.strip():
-                raw_bin = cand.strip().split()[0]
-                break
-    if not raw_bin:
-        return ""
-    base = os.path.basename(raw_bin.replace("\\", "/")).lower()
-    if base.endswith(".exe"):
-        base = base[:-4]
+    base = os.path.basename(cleaned).lower()
+    base = _BIN_EXT_RE.sub("", base)
+    m = _VERSION_SUFFIX_RE.match(base)
+    if m and m.group(1):
+        return m.group(1)
     return base
 
 
+def _unwrap_argv_binaries(argv: list[str]) -> list[str]:
+    binaries: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        tok = _strip_invisible(str(argv[idx])).strip()
+        if not tok:
+            idx += 1
+            continue
+        if tok == "--":
+            idx += 1
+            continue
+        if "=" in tok and not tok.startswith("/") and not tok.startswith("-"):
+            idx += 1
+            continue
+        base = _normalize_binary_name(tok)
+        if not base:
+            idx += 1
+            continue
+        binaries.append(base)
+        if base in _CLI_WRAPPER_BINS:
+            idx += 1
+            if base == "timeout" and idx < len(argv):
+                while idx < len(argv) and argv[idx].startswith("-"):
+                    if argv[idx] in _CLI_WRAPPER_FLAG_WITH_ARG:
+                        idx += 2
+                    else:
+                        idx += 1
+                if idx < len(argv) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", str(argv[idx]).strip()):
+                    idx += 1
+            else:
+                while idx < len(argv) and str(argv[idx]).startswith("-"):
+                    if str(argv[idx]) in _CLI_WRAPPER_FLAG_WITH_ARG:
+                        idx += 2
+                    else:
+                        idx += 1
+            continue
+        break
+    return binaries
+
+
+def _extract_cli_binaries(step: dict[str, Any]) -> tuple[list[str], list[str]]:
+    binaries: list[str] = []
+    argv_strs: list[str] = []
+    argv = step.get("argv")
+    if isinstance(argv, list) and argv:
+        argv_strs = [str(a) for a in argv]
+        binaries.extend(_unwrap_argv_binaries(argv_strs))
+    for field in ("binary", "bin", "command", "executable"):
+        cand = step.get(field)
+        if isinstance(cand, str) and cand.strip():
+            parts = cand.strip().split()
+            binaries.extend(_unwrap_argv_binaries(parts))
+            argv_strs.extend(parts)
+    return binaries, argv_strs
+
+
+def _is_truthy_non_false(val: Any) -> bool:
+    if val is None or val is False or val == 0 or val == "":
+        return False
+    if isinstance(val, str) and val.strip().lower() in ("false", "0", "no", "off"):
+        return False
+    return True
+
+
 def _is_display_zero(step: dict[str, Any]) -> bool:
-    surface = str(step.get("execution_surface") or "").strip().lower()
-    if surface in ("foreground", "display_0", "main", "main_display"):
+    surface = _strip_invisible(str(step.get("execution_surface") or "")).strip().lower()
+    if surface in ("foreground", "display_0", "display0", "main", "main_display"):
         return True
-    if step.get("allow_main_display") is True:
+    screen = _strip_invisible(str(step.get("screen") or "")).strip().lower()
+    if screen in ("main", "display_0", "display0", "0"):
+        return True
+    if "allow_main_display" in step and _is_truthy_non_false(step.get("allow_main_display")):
         return True
     disp = step.get("display_id")
-    if isinstance(disp, int) and not isinstance(disp, bool) and disp == 0:
+    if isinstance(disp, bool):
+        return False
+    if isinstance(disp, (int, float)) and disp == 0:
+        return True
+    if isinstance(disp, str) and disp.strip() in ("0", "0.0"):
         return True
     return False
 
@@ -501,7 +659,10 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
         raise TypeError("step must be a dict")
     _reject_bypass_flags(step, where="step")
 
-    cmd = str(step.get("cmd") or "").strip().lower()
+    raw_cmd = step.get("cmd")
+    if raw_cmd is not None and not isinstance(raw_cmd, str):
+        raise TypeError("step.cmd must be a string")
+    cmd = _strip_invisible(raw_cmd or "").strip().lower()
     tier = "none" if cmd in _READONLY_CMDS else "low"
     reasons: list[str] = []
     categories: set[str] = set()
@@ -512,24 +673,19 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
         reasons.append(reason)
         tier = _max_tier(tier, _CATEGORY_TIER[cat])
 
-    # 1. Multilingual text/target inspection (EN, AR, CJK).
+    # 1. Multilingual text/target inspection (EN, AR, CJK) across nested text/params/selector fields.
     normalized_texts = [_normalize_text(t) for t in _extract_inspect_strings(step)]
     if normalized_texts:
         seen_cats: set[str] = set()
         for norm in normalized_texts:
-            for cat, term, pat in _EN_PATTERNS:
+            for cat, label, pat in _EN_PATTERNS:
                 if cat not in seen_cats and pat.search(norm):
                     seen_cats.add(cat)
-                    add_hit(cat, f"en_keyword:{term}")
-            for cat, terms in _AR_CATEGORY_TERMS.items():
-                if cat in seen_cats:
-                    continue
-                for term in terms:
-                    norm_term = _normalize_text(term)
-                    if norm_term and norm_term in norm:
-                        seen_cats.add(cat)
-                        add_hit(cat, f"ar_keyword:{term}")
-                        break
+                    add_hit(cat, f"en_keyword:{label}")
+            for cat, term, pat in _AR_PATTERNS:
+                if cat not in seen_cats and pat.search(norm):
+                    seen_cats.add(cat)
+                    add_hit(cat, f"ar_keyword:{term}")
             for cat, terms in _CJK_CATEGORY_TERMS.items():
                 if cat in seen_cats:
                     continue
@@ -540,37 +696,49 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
                         add_hit(cat, f"cjk_keyword:{term}")
                         break
 
-    # 2. Dangerous key combinations.
+    # 2. Dangerous key combinations (incl. repeated modifiers, subsets, and Android KEYCODE_*).
     key_candidates: list[str] = []
-    for key_field in ("key", "key_combo", "hotkey", "shortcut"):
+    for key_field in ("key", "keycode", "key_combo", "hotkey", "shortcut"):
         raw = step.get(key_field)
         if isinstance(raw, str) and raw.strip():
             key_candidates.append(raw)
+        elif isinstance(raw, int) and not isinstance(raw, bool):
+            key_candidates.append(str(raw))
     keys_list = step.get("keys")
-    if isinstance(keys_list, list) and all(isinstance(k, str) for k in keys_list):
+    if keys_list is not None:
+        if not isinstance(keys_list, list) or not all(isinstance(k, (str, int)) and not isinstance(k, bool) for k in keys_list):
+            raise TypeError("step.keys must be a list of strings or ints")
         if keys_list:
-            key_candidates.append("+".join(keys_list))
+            key_candidates.append("+".join(str(k) for k in keys_list))
     for cand in key_candidates:
-        combo = _normalize_key_combo(cand)
-        if combo in _CANONICAL_RISKY_KEYS:
-            add_hit("dangerous_key", f"risky_key:{combo}")
+        tokens = _normalize_key_tokens(cand)
+        for combo in _RISKY_KEY_COMBOS:
+            if combo.issubset(tokens):
+                add_hit("dangerous_key", f"risky_key:{'+'.join(sorted(combo))}")
+                break
 
     # 3. Display-0 / foreground surface escalation.
     if _is_display_zero(step):
         add_hit("display_0", "display_0_foreground_surface")
 
-    # 4. Scoped CLI executable risk tiering.
+    # 4. Scoped CLI executable & wrapper risk tiering.
     if cmd == "cli.exec_scoped":
-        binary = _extract_cli_binary(step)
-        if not binary:
+        if "shell" in step and _is_truthy_non_false(step.get("shell")):
+            add_hit("cli_exec_critical", "cli_shell_true")
+        binaries, argv_strs = _extract_cli_binaries(step)
+        if not binaries:
             add_hit("cli_exec_high", "cli_exec_unknown_binary")
-        elif binary in _CLI_CRITICAL_BINS:
-            add_hit("cli_exec_critical", f"cli_binary:{binary}")
-        elif binary in _CLI_HIGH_BINS:
-            add_hit("cli_exec_high", f"cli_binary:{binary}")
         else:
-            tier = _max_tier(tier, "low")
-            reasons.append(f"cli_binary:{binary}")
+            for binary in binaries:
+                if binary in _CLI_CRITICAL_BINS:
+                    add_hit("cli_exec_critical", f"cli_binary:{binary}")
+                elif binary in _CLI_HIGH_BINS:
+                    add_hit("cli_exec_high", f"cli_binary:{binary}")
+                else:
+                    reasons.append(f"cli_binary:{binary}")
+        joined_args = " ".join(argv_strs).lower()
+        if ("find" in binaries and " -delete" in joined_args) or ("--checkpoint-action=exec=" in joined_args) or ("system(" in joined_args):
+            add_hit("cli_exec_critical", "cli_destructive_flag")
 
     return {
         "cmd": cmd,
@@ -581,38 +749,50 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _require_list_or_none(obj: dict[str, Any], field: str, where: str) -> list[Any]:
+    val = obj.get(field)
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise TypeError(f"{where}.{field} must be a list")
+    return val
+
+
+def _collect_group_steps(group: dict[str, Any], prefix: str, entries: list[tuple[str, dict[str, Any]]]) -> None:
+    _reject_bypass_flags(group, where=prefix)
+    for field in ("steps", "recovery_nav"):
+        for idx, step in enumerate(_require_list_or_none(group, field, prefix)):
+            if not isinstance(step, dict):
+                raise TypeError(f"{prefix}.{field}[{idx}] must be a dict")
+            entries.append((f"{prefix}.{field}[{idx}]", step))
+
+
 def _collect_plan_steps(plan: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     entries: list[tuple[str, dict[str, Any]]] = []
-    top_steps = plan.get("steps")
-    if isinstance(top_steps, list):
-        for idx, step in enumerate(top_steps):
-            if not isinstance(step, dict):
-                raise TypeError(f"steps[{idx}] must be a dict")
-            entries.append((f"steps[{idx}]", step))
-    item_groups = plan.get("item_groups")
-    if isinstance(item_groups, list):
-        for g_idx, group in enumerate(item_groups):
+    if "cmd" in plan and plan["cmd"] is not None:
+        entries.append(("plan", plan))
+    for idx, step in enumerate(_require_list_or_none(plan, "steps", "plan")):
+        if not isinstance(step, dict):
+            raise TypeError(f"steps[{idx}] must be a dict")
+        entries.append((f"steps[{idx}]", step))
+    for g_idx, group in enumerate(_require_list_or_none(plan, "item_groups", "plan")):
+        if not isinstance(group, dict):
+            raise TypeError(f"item_groups[{g_idx}] must be a dict")
+        _collect_group_steps(group, f"item_groups[{g_idx}]", entries)
+    for w_idx, wave in enumerate(_require_list_or_none(plan, "waves", "plan")):
+        if not isinstance(wave, dict):
+            raise TypeError(f"waves[{w_idx}] must be a dict")
+        w_prefix = f"waves[{w_idx}]"
+        _reject_bypass_flags(wave, where=w_prefix)
+        for field in ("steps", "scroll_steps"):
+            for s_idx, step in enumerate(_require_list_or_none(wave, field, w_prefix)):
+                if not isinstance(step, dict):
+                    raise TypeError(f"{w_prefix}.{field}[{s_idx}] must be a dict")
+                entries.append((f"{w_prefix}.{field}[{s_idx}]", step))
+        for g_idx, group in enumerate(_require_list_or_none(wave, "item_groups", w_prefix)):
             if not isinstance(group, dict):
-                raise TypeError(f"item_groups[{g_idx}] must be a dict")
-            _reject_bypass_flags(group, where=f"item_groups[{g_idx}]")
-            g_steps = group.get("steps")
-            if isinstance(g_steps, list):
-                for s_idx, step in enumerate(g_steps):
-                    if not isinstance(step, dict):
-                        raise TypeError(f"item_groups[{g_idx}].steps[{s_idx}] must be a dict")
-                    entries.append((f"item_groups[{g_idx}].steps[{s_idx}]", step))
-    waves = plan.get("waves")
-    if isinstance(waves, list):
-        for w_idx, wave in enumerate(waves):
-            if not isinstance(wave, dict):
-                raise TypeError(f"waves[{w_idx}] must be a dict")
-            _reject_bypass_flags(wave, where=f"waves[{w_idx}]")
-            w_steps = wave.get("steps")
-            if isinstance(w_steps, list):
-                for s_idx, step in enumerate(w_steps):
-                    if not isinstance(step, dict):
-                        raise TypeError(f"waves[{w_idx}].steps[{s_idx}] must be a dict")
-                    entries.append((f"waves[{w_idx}].steps[{s_idx}]", step))
+                raise TypeError(f"{w_prefix}.item_groups[{g_idx}] must be a dict")
+            _collect_group_steps(group, f"{w_prefix}.item_groups[{g_idx}]", entries)
     return entries
 
 
@@ -655,22 +835,36 @@ def build_dry_run_preview(plan: dict[str, Any], *, slot: str = "mobile") -> dict
     }
 
 
+def _force_nested_taint(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k == "untrusted_screen_content":
+                out[k] = True
+            else:
+                out[k] = _force_nested_taint(v)
+        return out
+    if isinstance(obj, list):
+        return [_force_nested_taint(i) for i in obj]
+    return copy.deepcopy(obj)
+
+
 def wrap_untrusted_screen_content(
     payload: Any,
     *,
     content_origin: str = "device_ui_tree",
 ) -> dict[str, Any]:
     """Wrap observed UI/OCR/DOM output with explicit prompt-injection taint metadata."""
-    if not isinstance(content_origin, str) or not _SAFE_ORIGIN_RE.match(content_origin.strip()):
+    if not isinstance(content_origin, str) or not _SAFE_ORIGIN_RE.fullmatch(content_origin):
         raise ValueError("content_origin must match ^[a-z0-9._:/-]{1,64}$")
-    origin = content_origin.strip()
+    origin = content_origin
     if isinstance(payload, dict):
-        out = copy.deepcopy(payload)
+        out = _force_nested_taint(payload)
         out["untrusted_screen_content"] = True
         out["content_origin"] = origin
         return out
     return {
         "untrusted_screen_content": True,
         "content_origin": origin,
-        "data": copy.deepcopy(payload),
+        "data": _force_nested_taint(payload),
     }
