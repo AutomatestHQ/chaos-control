@@ -1318,8 +1318,7 @@ public final class ChaosEnvelopeVerifier {
     }
 
     private static void validateTtlAndSkew(long issuedAtMs, long expiresAtMs, long nowMs) {
-        long ttl = expiresAtMs - issuedAtMs;
-        if (ttl <= 0L || ttl > MAX_TTL_MS) {
+        if (issuedAtMs < 0L || expiresAtMs <= issuedAtMs || (expiresAtMs - issuedAtMs) > MAX_TTL_MS) {
             throw new SecurityException("TTL_WINDOW_INVALID: envelope TTL out of range");
         }
         if (nowMs > expiresAtMs) {

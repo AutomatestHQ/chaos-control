@@ -328,16 +328,44 @@ def _stdlib_encode_pkcs8_pem(d: int, pub_pt: tuple[int, int]) -> str:
 _P256_SEC1_OID = bytes.fromhex("06082a8648ce3d030107")
 
 
+def _validate_ec_priv_tail(seq: bytes, pos: int, *, require_curve_oid: bool) -> None:
+    saw_curve = False
+    saw_pub = False
+    while pos < len(seq):
+        tag, val, pos = _asn1_read_tlv(seq, pos)
+        if tag == 0xA0 and not saw_curve and not saw_pub:
+            if val != _P256_SEC1_OID:
+                raise ChaosSecurityError("KEY_INVALID", "Expected NIST P-256 (secp256r1) curve OID")
+            saw_curve = True
+        elif tag == 0xA1 and not saw_pub:
+            btag, bval, bend = _asn1_read_tlv(val, 0)
+            if btag != 0x03 or bend != len(val) or len(bval) < 2 or bval[0] != 0x00:
+                raise ChaosSecurityError("KEY_INVALID", "Invalid EC private key publicKey BIT STRING")
+            saw_pub = True
+        else:
+            raise ChaosSecurityError("KEY_INVALID", "Unexpected trailing TLV in EC private key")
+    if require_curve_oid and not saw_curve:
+        raise ChaosSecurityError("KEY_INVALID", "SEC1 ECPrivateKey missing curve OID")
+
+
 def _stdlib_decode_priv_pem(pem_text: str) -> int:
     if not isinstance(pem_text, str):
         raise ChaosSecurityError("KEY_INVALID", "Private key PEM must be a string")
-    lines = [
-        ln.strip()
-        for ln in pem_text.strip().splitlines()
-        if ln.strip() and not ln.strip().startswith("-----")
-    ]
+    raw_lines = [ln.strip() for ln in pem_text.strip().splitlines() if ln.strip()]
+    if len(raw_lines) < 3:
+        raise ChaosSecurityError("KEY_INVALID", "Malformed private key PEM")
+    begin_line, end_line = raw_lines[0], raw_lines[-1]
+    if (begin_line, end_line) == (_PEM_PRIV_BEGIN, _PEM_PRIV_END):
+        pem_kind = "pkcs8"
+    elif (begin_line, end_line) == (_PEM_EC_BEGIN, _PEM_EC_END):
+        pem_kind = "sec1"
+    else:
+        raise ChaosSecurityError("KEY_INVALID", "Unexpected private key PEM header/footer")
+    body_lines = raw_lines[1:-1]
+    if any(ln.startswith("-----") for ln in body_lines):
+        raise ChaosSecurityError("KEY_INVALID", "Unexpected extra PEM boundary line")
     try:
-        der = base64.b64decode("".join(lines), validate=True)
+        der = base64.b64decode("".join(body_lines), validate=True)
     except Exception as exc:
         raise ChaosSecurityError("KEY_INVALID", "Invalid base64 in private key PEM") from exc
     tag, seq, end_pos = _asn1_read_tlv(der, 0)
@@ -346,28 +374,30 @@ def _stdlib_decode_priv_pem(pem_text: str) -> int:
     ver_tag, ver_val, pos = _asn1_read_tlv(seq, 0)
     if ver_tag != 0x02:
         raise ChaosSecurityError("KEY_INVALID", "Missing version in private key DER")
-    ver = int.from_bytes(ver_val, "big")
-    if ver == 0:
-        # PKCS#8 PrivateKeyInfo: require exact P-256 AlgorithmIdentifier
+    if pem_kind == "pkcs8" and ver_val == b"\x00":
         alg_tag, alg_val, pos2 = _asn1_read_tlv(seq, pos)
         if alg_tag != 0x30 or (bytes([alg_tag]) + _asn1_len(len(alg_val)) + alg_val) != _P256_PKCS8_ALGID:
             raise ChaosSecurityError("KEY_INVALID", "Expected NIST P-256 (secp256r1) PKCS#8 private key")
-        otag, inner_der, _ = _asn1_read_tlv(seq, pos2)
+        otag, inner_der, after_oct = _asn1_read_tlv(seq, pos2)
         if otag != 0x04:
             raise ChaosSecurityError("KEY_INVALID", "Invalid PKCS#8 privateKey OCTET STRING")
-        _, ec_seq, _ = _asn1_read_tlv(inner_der, 0)
-        _, _, ec_pos = _asn1_read_tlv(ec_seq, 0)
-        ktag, raw_d, _ = _asn1_read_tlv(ec_seq, ec_pos)
-    elif ver == 1:
-        # RFC 5915 SEC1 ECPrivateKey: require explicit secp256r1 curve OID [0]
+        while after_oct < len(seq):
+            atag, _aval, after_oct = _asn1_read_tlv(seq, after_oct)
+            if atag != 0xA0:
+                raise ChaosSecurityError("KEY_INVALID", "Unexpected trailing TLV in PKCS#8 PrivateKeyInfo")
+        ec_tag, ec_seq, inner_end = _asn1_read_tlv(inner_der, 0)
+        if ec_tag != 0x30 or inner_end != len(inner_der):
+            raise ChaosSecurityError("KEY_INVALID", "Invalid PKCS#8 inner ECPrivateKey DER")
+        ec_ver_tag, ec_ver_val, ec_pos = _asn1_read_tlv(ec_seq, 0)
+        if ec_ver_tag != 0x02 or ec_ver_val != b"\x01":
+            raise ChaosSecurityError("KEY_INVALID", "Invalid PKCS#8 inner ECPrivateKey version")
+        ktag, raw_d, after_k = _asn1_read_tlv(ec_seq, ec_pos)
+        _validate_ec_priv_tail(ec_seq, after_k, require_curve_oid=False)
+    elif pem_kind == "sec1" and ver_val == b"\x01":
         ktag, raw_d, after_k = _asn1_read_tlv(seq, pos)
-        if after_k >= len(seq):
-            raise ChaosSecurityError("KEY_INVALID", "SEC1 ECPrivateKey missing curve OID")
-        ptag, pval, _ = _asn1_read_tlv(seq, after_k)
-        if ptag != 0xA0 or pval != _P256_SEC1_OID:
-            raise ChaosSecurityError("KEY_INVALID", "Expected NIST P-256 (secp256r1) SEC1 private key")
+        _validate_ec_priv_tail(seq, after_k, require_curve_oid=True)
     else:
-        raise ChaosSecurityError("KEY_INVALID", f"Unsupported EC key version {ver}")
+        raise ChaosSecurityError("KEY_INVALID", "PEM label does not match canonical EC key version")
     if ktag != 0x04 or len(raw_d) != 32:
         raise ChaosSecurityError("KEY_INVALID", "Expected 32-byte P-256 private scalar")
     d = int.from_bytes(raw_d, "big")
@@ -1937,14 +1967,15 @@ def validate_phase0_investigate_steps(
     Rejects every mutating opcode and any short/zero-delta swipe (`hypot(dx, dy) < 120` or `duration_ms < 180`).
     """
     if isinstance(steps_or_task, dict):
-        outer_forbidden = (_PHASE0_TOP_FORBIDDEN_KEYS | {"campaign_lease"}) - {"steps"}
+        outer_forbidden = (_PHASE0_TOP_FORBIDDEN_KEYS | {"campaign_lease", "cmd"}) - {"steps"}
         if "steps" in steps_or_task:
-            outer_bad = sorted(outer_forbidden.intersection(str(k).strip().lower() for k in steps_or_task.keys()))
-            if outer_bad:
-                raise ReadOnlyViolationError(f"Forbidden key(s) in Phase 0 task: {outer_bad}")
             for ok_k, ok_v in steps_or_task.items():
-                if str(ok_k).strip().lower() != "steps":
-                    _reject_forbidden_keys_recursive(ok_v, where=f"Phase 0 task.{ok_k}", _depth=1)
+                if ok_k == "steps":
+                    continue
+                norm_k = str(ok_k).strip().lower()
+                if norm_k == "steps" or norm_k in outer_forbidden:
+                    raise ReadOnlyViolationError(f"Forbidden key(s) in Phase 0 task: [{ok_k!r}]")
+                _reject_forbidden_keys_recursive(ok_v, where=f"Phase 0 task.{ok_k}", _depth=1)
         elif "campaign_lease" in {str(k).strip().lower() for k in steps_or_task.keys()}:
             raise ReadOnlyViolationError("Forbidden key(s) in Phase 0 task: ['campaign_lease']")
     steps = _extract_step_list(steps_or_task)

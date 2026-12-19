@@ -1985,7 +1985,7 @@ public final class R2RegressionHarness {{
                 "steps_sha256": cc.compute_steps_sha256(scroll_task),
                 "session_id": "s-r3-scroll",
                 "task_id": tid,
-                "issued_at_ms": iss_ms,
+                "issued_at_ms": now_ms,
                 "expires_at_ms": exp_ms,
                 "seq": 1,
                 "nonce_b64": nonce_b64,
