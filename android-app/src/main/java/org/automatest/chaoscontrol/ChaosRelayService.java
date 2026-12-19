@@ -8,7 +8,9 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 
 import org.json.JSONArray;
@@ -199,14 +201,20 @@ public final class ChaosRelayService extends Service {
                         RelayReconnectStateMachine.DisconnectPlan plan = reconnectState.onRemoteDisconnect(ws);
                         if (plan.shouldStop) {
                             mgr.appendLog("Disconnected from mobile device manager.");
-                            stopEverythingForSocket(ws, plan.disconnectGen);
-                            if (reconnectState.isCurrentGeneration(plan.disconnectGen)) {
+                            closeAndInterrupt(plan.socketToClose, plan.threadToInterrupt);
+                            new Handler(Looper.getMainLooper()).post(() -> {
+                                if (!reconnectState.isCurrentGeneration(plan.disconnectGen)) {
+                                    return;
+                                }
+                                ShizukuBridgeManager.get(ChaosRelayService.this).releaseBackgroundScreensNow();
+                                ShizukuBridgeManager.get(ChaosRelayService.this).setRelayState("DISCONNECTED");
+                                releaseWakeLock();
                                 if (plan.stopStartId >= 0) {
                                     stopSelf(plan.stopStartId);
                                 } else {
                                     stopSelf();
                                 }
-                            }
+                            });
                         }
                     }
                 }
@@ -693,20 +701,20 @@ public final class ChaosRelayService extends Service {
         applyStopPlan(reconnectState.onStopEverything());
     }
 
-    private void stopEverythingForSocket(Rfc6455TlsWebSocket expectedSocket, long expectedGen) {
-        applyStopPlan(reconnectState.prepareStopForSocket(expectedSocket, expectedGen));
+    private void closeAndInterrupt(Object socketObj, Object threadObj) {
+        Rfc6455TlsWebSocket s = (Rfc6455TlsWebSocket) socketObj;
+        Thread t = (Thread) threadObj;
+        if (s != null) {
+            new Thread(s::close, "chaoscontrol-ws-close").start();
+        }
+        if (t != null) t.interrupt();
     }
 
     private void applyStopPlan(RelayReconnectStateMachine.StopPlan plan) {
         if (!plan.shouldProceed) {
             return;
         }
-        Rfc6455TlsWebSocket s = (Rfc6455TlsWebSocket) plan.socketToClose;
-        Thread t = (Thread) plan.threadToInterrupt;
-        if (s != null) {
-            new Thread(s::close, "chaoscontrol-ws-close").start();
-        }
-        if (t != null) t.interrupt();
+        closeAndInterrupt(plan.socketToClose, plan.threadToInterrupt);
         if (!reconnectState.isCurrentGeneration(plan.expectedGen)) {
             return;
         }

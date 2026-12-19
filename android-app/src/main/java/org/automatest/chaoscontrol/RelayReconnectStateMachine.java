@@ -41,11 +41,21 @@ final class RelayReconnectStateMachine {
         final boolean shouldStop;
         final long disconnectGen;
         final int stopStartId;
+        final Object socketToClose;
+        final Object threadToInterrupt;
 
-        DisconnectPlan(boolean shouldStop, long disconnectGen, int stopStartId) {
+        DisconnectPlan(
+                boolean shouldStop,
+                long disconnectGen,
+                int stopStartId,
+                Object socketToClose,
+                Object threadToInterrupt
+        ) {
             this.shouldStop = shouldStop;
             this.disconnectGen = disconnectGen;
             this.stopStartId = stopStartId;
+            this.socketToClose = socketToClose;
+            this.threadToInterrupt = threadToInterrupt;
         }
     }
 
@@ -75,8 +85,8 @@ final class RelayReconnectStateMachine {
 
     StartDecision onActionStart(boolean isExplicitStartAction, int startId) {
         synchronized (lock) {
+            latestStartId = startId;
             if (isExplicitStartAction) {
-                latestStartId = startId;
                 if (activeSocket == null || activeSocket != authedSocket) {
                     explicitReconnectGen++;
                     explicitReconnectPending = true;
@@ -177,14 +187,18 @@ final class RelayReconnectStateMachine {
     DisconnectPlan onRemoteDisconnect(Object socket) {
         synchronized (lock) {
             if (activeSocket != socket) {
-                return new DisconnectPlan(false, -1L, -1);
+                return new DisconnectPlan(false, -1L, -1, null, null);
             }
+            Object s = activeSocket;
+            Object t = loopThread;
             running = false;
             loopGen++;
             explicitReconnectGen++;
             explicitReconnectPending = false;
+            activeSocket = null;
             authedSocket = null;
-            return new DisconnectPlan(true, explicitReconnectGen, latestStartId);
+            loopThread = null;
+            return new DisconnectPlan(true, explicitReconnectGen, latestStartId, s, t);
         }
     }
 

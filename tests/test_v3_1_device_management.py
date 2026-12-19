@@ -949,12 +949,19 @@ public class ReconnectAndSwipeHarness {
         RelayReconnectStateMachine.DisconnectPlan ign = sm.onRemoteDisconnect(s2);
         ok(!ign.shouldStop && sm.isRunning(), "superseded disconnect ignored");
 
-        // 5. ACTION_START racing remote_disconnect fences stale thread BEFORE t3 registers
+        // 5. ACTION_START racing remote_disconnect clears stale socket/thread atomically & fences stale thread BEFORE t3 registers
+        ok(sm.isActiveSocket(t2, s3), "s3 active before disconnect");
         RelayReconnectStateMachine.DisconnectPlan disc = sm.onRemoteDisconnect(s3);
-        ok(disc.shouldStop && disc.stopStartId == 12, "active disconnect stops with latestStartId");
+        ok(disc.shouldStop && disc.stopStartId == 12 && disc.socketToClose == s3 && disc.threadToInterrupt == t2, "active disconnect returns s3+t2 atomically");
         RelayReconnectStateMachine.StartDecision d3 = sm.onActionStart(true, 13);
         ok(d3.shouldStartLoop && d3.explicitReconnectPending, "restart after disconnect starts new loop");
+        // Duplicate remote_disconnect or late authed for s3 before s4 attaches must NOT affect new session
+        ok(!sm.onRemoteDisconnect(s3).shouldStop && sm.isRunning(), "duplicate remote_disconnect(s3) rejected");
+        sm.onAuthed(s3, oldGen);
+        eq(sm.authedSocket(), null, "late authed(s3) must not populate authedSocket");
+        ok(sm.isExplicitReconnectPending(), "late authed(s3) must keep reconnect pending");
         ok(!sm.isCurrentLoop(t2), "t2 fenced out before t3 registers");
+        ok(!sm.isActiveSocket(t2, s3), "s3 no longer active");
         ok(!sm.onLoopExit(t2), "t2 cannot clobber DISCONNECTED before t3 registers");
         sm.onConfigMissing(t2);
         ok(sm.isRunning(), "t2 onConfigMissing cannot stop new loop before t3 registers");
@@ -962,7 +969,17 @@ public class ReconnectAndSwipeHarness {
         ok(!sm.isCurrentGeneration(disc.disconnectGen), "stale gen rejected");
         Thread t3 = new Thread("t3");
         ok(sm.onLoopThreadCreated(t3, d3.loopGen), "register t3");
-        ok(sm.isCurrentLoop(t3) && sm.onLoopExit(t3), "t3 remains owner");
+        Object s4 = new Object();
+        ok(sm.onSocketCreated(t3, s4), "s4 created");
+        sm.onAuthed(s4, d3.explicitReconnectGen);
+        ok(!sm.isExplicitReconnectPending(), "s4 authed clears reconnect");
+        // Non-explicit sticky restart records latestStartId without arming explicitReconnectPending
+        RelayReconnectStateMachine.StartDecision dSticky = sm.onActionStart(false, 99);
+        ok(!dSticky.shouldStartLoop && !dSticky.explicitReconnectPending, "sticky start leaves reconnect clear");
+        ok(!sm.prepareStopForSocket(s3, dSticky.explicitReconnectGen).shouldProceed, "prepareStop mismatched socket rejected");
+        RelayReconnectStateMachine.StopPlan matchStop = sm.prepareStopForSocket(s4, dSticky.explicitReconnectGen);
+        ok(matchStop.shouldProceed && matchStop.socketToClose == s4 && matchStop.threadToInterrupt == t3, "prepareStop matching socket succeeds");
+        ok(!sm.onLoopExit(t3) && !sm.isCurrentLoop(t3), "post-stop t3 fenced out");
 
         // 6. Stop before loopThread registered prevents thread start
         RelayReconnectStateMachine sm2 = new RelayReconnectStateMachine();
@@ -995,10 +1012,15 @@ public class ReconnectAndSwipeHarness {
         ok(SwipeValidator.validateReadOnlySwipe(ovf, "INVESTIGATE") != null, "overflow delta rejected");
         eq(SwipeValidator.parseStrictIntegralLongOrNull(" 42 ", true), Long.valueOf(42L), "trimmed ASCII int");
         eq(SwipeValidator.parseStrictIntegralLongOrNull("+42", true), null, "plus prefix rejected");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull("1e2", true), null, "sci notation string rejected");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull("9223372036854775808", true), null, "MAX+1 string rejected");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull("-9223372036854775809", true), null, "MIN-1 string rejected");
         eq(SwipeValidator.parseStrictIntegralLongOrNull("\\u0661\\u0662", true), null, "non-ASCII digits rejected");
         eq(SwipeValidator.parseStrictIntegralLongOrNull(new java.math.BigDecimal("180.0"), false), Long.valueOf(180L), "exact BigDecimal");
         eq(SwipeValidator.parseStrictIntegralLongOrNull(new java.math.BigDecimal("180.5"), false), null, "inexact BigDecimal");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull(new java.math.BigDecimal("1e1000"), false), null, "huge BigDecimal rejected");
         eq(SwipeValidator.parseStrictIntegralLongOrNull(java.math.BigInteger.valueOf(180L), false), Long.valueOf(180L), "exact BigInteger");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull(java.math.BigInteger.valueOf(Long.MAX_VALUE).add(java.math.BigInteger.ONE), false), null, "huge BigInteger rejected");
         eq(SwipeValidator.parseStrictIntegralLongOrNull(0x1.0p63, false), null, "2^63 double rejected");
         eq(SwipeValidator.parseStrictIntegralLongOrNull((double) Long.MIN_VALUE, false), Long.valueOf(Long.MIN_VALUE), "MIN_VALUE double ok");
         System.out.println("PURE_JDK_HELPERS_OK");
