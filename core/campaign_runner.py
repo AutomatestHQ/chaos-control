@@ -662,9 +662,9 @@ class CampaignRunner:
                         },
                     )
                 fin_status = (
-                    "COMPLETED_WITH_SKIPS"
-                    if (unexpected_findings or transport_aborted)
-                    else ("COMPLETED" if completed_normally else "ABORTED")
+                    "ABORTED"
+                    if (not completed_normally and not transport_aborted)
+                    else ("COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED")
                 )
                 _safe_audit(
                     "run_end",

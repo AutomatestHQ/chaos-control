@@ -729,6 +729,45 @@ class Cycle2SafetyWiringTests(unittest.TestCase):
             self.assertFalse(kb_recs[-1]["data"]["ok"])
             self.assertEqual(kb_recs[-1]["data"]["status"], "ABORTED")
 
+            # Prior wave finding followed by KeyboardInterrupt or ChaosSecurityError MUST log ABORTED (not COMPLETED_WITH_SKIPS)
+            from security import chaos_crypto as cc
+
+            two_wave_plan = {
+                "campaign_id": "camp-c2-2w",
+                "waves": [
+                    {"wave_index": 0, "steps": [{"cmd": "ping"}]},
+                    {"wave_index": 1, "steps": [{"cmd": "ping"}]},
+                ],
+            }
+            for tag, exc_obj in (
+                ("kb", KeyboardInterrupt()),
+                ("sec", cc.ChaosSecurityError("TTL_EXPIRED", "expired")),
+            ):
+                aw_log = Path(td) / f"abort_{tag}.jsonl"
+                aw_lease = CampaignRunner().seal_lease(
+                    two_wave_plan, campaign_id=f"camp-c2-2w-{tag}", target_slot="mobile", now_ms=1_800_000_000_000
+                )
+
+                def _exec_2w(_s: dict[str, Any], w_idx: int, _i: int, _exc: BaseException = exc_obj) -> dict[str, Any]:
+                    if w_idx == 0:
+                        return {"ok": False, "error": "boom"}
+                    raise _exc
+
+                with self.assertRaises(type(exc_obj)):
+                    CampaignRunner().run_preapproved_campaign(
+                        two_wave_plan,
+                        aw_lease,
+                        step_executor=_exec_2w,
+                        stop_bg_fn=lambda: None,
+                        now_ms=1_800_000_000_000,
+                        audit_log=CampaignAuditLog(aw_log),
+                    )
+                aw_recs = [json.loads(line) for line in aw_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(aw_recs[-1]["event"], "run_end")
+                self.assertFalse(aw_recs[-1]["data"]["ok"])
+                self.assertEqual(aw_recs[-1]["data"]["status"], "ABORTED")
+                self.assertEqual(aw_recs[-1]["data"]["finding_count"], 1)
+
             # Oversized audit_log record in finally must not mask original return value or skip run_end
             small_log = Path(td) / "small_audit.jsonl"
             small_rep = CampaignRunner().run_preapproved_campaign(
