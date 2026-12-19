@@ -38,6 +38,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
@@ -1138,42 +1139,62 @@ def acquire_pairing_lock(secrets_dir: str | Path, *, label: str = "pairing") -> 
         if raw_sec.is_symlink() or not stat.S_ISDIR(raw_sec.lstat().st_mode):
             raise PermissionError(f"EXPLICIT_REJECT: secrets directory is not a real directory {raw_sec.name}")
     sec_dir = raw_sec.resolve()
-    if os.name == "posix":
-        dfd = os.open(raw_sec, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-        try:
-            os.fchmod(dfd, 0o700)
-        finally:
-            os.close(dfd)
-    lock_path = sec_dir / ".pairing.lock"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    lock_name = ".pairing.lock"
+    lock_path = sec_dir / lock_name
+    dfd = -1
     fd = -1
-    for attempt in range(2):
-        try:
-            fd = os.open(lock_path, flags, 0o600)
-            break
-        except FileExistsError as exc:
-            try:
-                lst = os.lstat(lock_path)
-            except FileNotFoundError:
-                if attempt == 0:
-                    continue
-                raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}") from exc
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-                raise PermissionError("EXPLICIT_REJECT: pairing lock is not a regular file") from exc
-            if attempt == 0 and _try_unlink_stale_pairing_lock(lock_path, lst):
-                continue
-            raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}") from exc
-        except OSError as exc:
-            if exc.errno == getattr(errno, "ELOOP", -1):
-                raise PermissionError("EXPLICIT_REJECT: pairing lock is not a regular file") from exc
-            raise
-    if fd < 0:
-        raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}")
+    use_dir_fd = False
+    open_target: str | Path = lock_path
     our_stat: os.stat_result | None = None
     try:
         if os.name == "posix":
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                dfd = os.open(raw_sec, dir_flags)
+            except OSError as exc:
+                if exc.errno in (getattr(errno, "ELOOP", -1), getattr(errno, "ENOTDIR", -1)):
+                    raise PermissionError(
+                        f"EXPLICIT_REJECT: refusing non-directory or symlink secrets directory {raw_sec.name}"
+                    ) from exc
+                raise
+            os.fchmod(dfd, 0o700)
+            use_dir_fd = True
+            open_target = lock_name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        for attempt in range(2):
+            try:
+                fd = os.open(open_target, flags, 0o600, dir_fd=dfd) if use_dir_fd else os.open(open_target, flags, 0o600)
+                our_stat = os.fstat(fd)
+                break
+            except FileExistsError as exc:
+                try:
+                    lst = (
+                        os.stat(open_target, dir_fd=dfd, follow_symlinks=False)
+                        if use_dir_fd
+                        else os.lstat(lock_path)
+                    )
+                except FileNotFoundError:
+                    if attempt == 0:
+                        continue
+                    raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}") from exc
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    raise PermissionError("EXPLICIT_REJECT: pairing lock is not a regular file") from exc
+                if attempt == 0 and _try_unlink_stale_pairing_lock(lock_path, lst, dir_fd=dfd if use_dir_fd else None):
+                    continue
+                raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}") from exc
+            except OSError as exc:
+                if exc.errno == getattr(errno, "ELOOP", -1):
+                    raise PermissionError("EXPLICIT_REJECT: pairing lock is not a regular file") from exc
+                raise
+        if fd < 0:
+            raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}")
+        if os.name == "posix":
             os.fchmod(fd, 0o600)
-        our_stat = os.fstat(fd)
         body = (
             json.dumps({"created_at": time.time(), "label": label, "pid": os.getpid()}, sort_keys=True) + "\n"
         ).encode("utf-8")
@@ -1194,36 +1215,94 @@ def acquire_pairing_lock(secrets_dir: str | Path, *, label: str = "pairing") -> 
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            if our_stat is not None:
-                cur_stat = os.lstat(lock_path)
-                if cur_stat.st_ino == our_stat.st_ino and cur_stat.st_dev == our_stat.st_dev:
-                    os.unlink(lock_path)
-            else:
-                os.unlink(lock_path)
-        except FileNotFoundError:
-            pass
+        if our_stat is not None:
+            try:
+                cur_stat = (
+                    os.stat(open_target, dir_fd=dfd, follow_symlinks=False)
+                    if use_dir_fd
+                    else os.lstat(lock_path)
+                )
+            except OSError:
+                cur_stat = None
+            if cur_stat is not None and cur_stat.st_ino == our_stat.st_ino and cur_stat.st_dev == our_stat.st_dev:
+                try:
+                    os.unlink(open_target, dir_fd=dfd) if use_dir_fd else os.unlink(lock_path)
+                except FileNotFoundError:
+                    pass
+        if dfd >= 0:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
 
 
-def _try_unlink_stale_pairing_lock(lock_path: Path, lst: os.stat_result, *, max_age_s: float = 300.0) -> bool:
-    raw = read_regular_file(lock_path, limit=512)
-    if raw is None:
+def _try_unlink_stale_pairing_lock(
+    lock_path: Path,
+    lst: os.stat_result,
+    *,
+    dir_fd: int | None = None,
+    max_age_s: float = 300.0,
+) -> bool:
+    use_dir_fd = dir_fd is not None and dir_fd >= 0
+    target: str | Path = lock_path.name if use_dir_fd else lock_path
+    rflags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    rfd = -1
+    try:
+        rfd = os.open(target, rflags, dir_fd=dir_fd) if use_dir_fd else os.open(target, rflags)
+    except OSError:
         return False
     try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        rst = os.fstat(rfd)
+        if not stat.S_ISREG(rst.st_mode):
+            return False
+        if (rst.st_ino, rst.st_dev) != (lst.st_ino, lst.st_dev):
+            return False
+        if rst.st_size > 512:
+            return False
+        chunks: list[bytes] = []
+        total = 0
+        while total <= 512:
+            try:
+                chunk = os.read(rfd, 513 - total)
+            except BlockingIOError:
+                return False
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > 512:
+                return False
+        raw = b"".join(chunks)
+    except OSError:
+        return False
+    finally:
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+    try:
+        doc = parse_json_strict_bytes(raw)
+    except (ValueError, json.JSONDecodeError):
         return False
     if not isinstance(doc, dict):
         return False
     pid = doc.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
-    raw_ts = doc.get("created_at")
-    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
-        created_at = float(raw_ts)
-    else:
-        created_at = float(lst.st_mtime)
-    if (time.time() - created_at) <= max_age_s:
+    created_at = doc.get("created_at")
+    if (
+        isinstance(created_at, bool)
+        or not isinstance(created_at, (int, float))
+        or not math.isfinite(float(created_at))
+    ):
+        return False
+    if (time.time() - float(created_at)) <= max_age_s:
         return False
     try:
         os.kill(pid, 0)
@@ -1234,9 +1313,13 @@ def _try_unlink_stale_pairing_lock(lock_path: Path, lst: os.stat_result, *, max_
     else:
         return False
     try:
-        cur = os.lstat(lock_path)
+        cur = (
+            os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
+            if use_dir_fd
+            else os.lstat(target)
+        )
         if cur.st_ino == lst.st_ino and cur.st_dev == lst.st_dev:
-            os.unlink(lock_path)
+            os.unlink(target, dir_fd=dir_fd) if use_dir_fd else os.unlink(target)
             return True
     except FileNotFoundError:
         return True

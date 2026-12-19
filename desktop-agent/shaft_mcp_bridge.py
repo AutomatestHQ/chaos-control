@@ -375,6 +375,24 @@ def _normalize_node_bounds(
     ]
 
 
+_SENSITIVE_DESKTOP_ROLES = frozenset({"password text", "axsecuretextfield"})
+
+
+def _is_sensitive_desktop_node(raw: dict[str, Any]) -> bool:
+    """Return True if a desktop UI node marks sensitive/masked/password content."""
+    role_low = str(raw.get("role") or "").strip().lower()
+    subrole_low = str(raw.get("subrole") or "").strip().lower()
+    return bool(
+        raw.get("masked") is True
+        or raw.get("protected") is True
+        or raw.get("password")
+        or raw.get("is_password")
+        or raw.get("isPassword")
+        or role_low in _SENSITIVE_DESKTOP_ROLES
+        or subrole_low == "axsecuretextfield"
+    )
+
+
 def compact_desktop_tree(
     nodes: Iterable[Any],
     *,
@@ -399,17 +417,7 @@ def compact_desktop_tree(
         if raw.get("occluded") is True:
             continue
         role_raw = str(raw.get("role") or "").strip()
-        role_low = role_raw.lower()
-        subrole_low = str(raw.get("subrole") or "").strip().lower()
-        is_pw = bool(
-            raw.get("password") is True
-            or raw.get("is_password") is True
-            or raw.get("isPassword") is True
-            or raw.get("protected") is True
-            or raw.get("masked") is True
-            or role_low in ("password text", "axsecuretextfield")
-            or subrole_low == "axsecuretextfield"
-        )
+        is_pw = _is_sensitive_desktop_node(raw)
         bounds = _normalize_node_bounds(
             raw.get("bounds"),
             coord_space=space,
@@ -1136,7 +1144,7 @@ _WINDOWS_UIA_SCRIPT = (
     "  } catch {}\n"
     "  return @(0, 0, 0, 0)\n"
     "}\n"
-    "function Get-ActiveWinTitle() {\n"
+    "function Get-ActiveWinInfo() {\n"
     "  try {\n"
     "    $el = [System.Windows.Automation.AutomationElement]::FocusedElement\n"
     "    if ($el -eq $null) { return $null }\n"
@@ -1149,15 +1157,22 @@ _WINDOWS_UIA_SCRIPT = (
     "      if ($ct -eq [System.Windows.Automation.ControlType]::Window) {\n"
     "        $hwnd = 0\n"
     "        try { $hwnd = [int]$el.Current.NativeWindowHandle } catch { return $null }\n"
+    "        if ($hwnd -eq 0) { return $null }\n"
+    "        $nameOk = $false\n"
     "        $wname = ''\n"
-    "        try { $wname = [string]$el.Current.Name } catch { return $null }\n"
-    "        return ($hwnd.ToString() + ':' + $wname)\n"
+    "        try { $wname = [string]$el.Current.Name; $nameOk = $true } catch {}\n"
+    "        return @{ hwnd = $hwnd; name = $wname; name_ok = $nameOk }\n"
     "      }\n"
     "      if ($el -eq $root) { return $null }\n"
     "      $el = try { $walker.GetParent($el) } catch { return $null }\n"
     "    }\n"
     "  } catch {}\n"
     "  return $null\n"
+    "}\n"
+    "function Get-ActiveWinTitle() {\n"
+    "  $info = Get-ActiveWinInfo\n"
+    "  if ($null -eq $info -or -not $info.name_ok) { return $null }\n"
+    "  return ($info.hwnd.ToString() + ':' + $info.name)\n"
     "}\n"
     "function Walk-UiaNode($el, [int]$depth, [int]$maxDepth, [int]$maxNodes, [System.Collections.ArrayList]$out) {\n"
     "  if ($el -eq $null -or $depth -gt $maxDepth -or $out.Count -ge $maxNodes) { return }\n"
@@ -1215,11 +1230,14 @@ _WINDOWS_UIA_SCRIPT = (
     "[System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
     "[System.Windows.Automation.ControlType]::Window)\n"
     "  $wins = @()\n"
+    "  $activeWin = Get-ActiveWinInfo\n"
+    "  $activeHwnd = if ($null -eq $activeWin) { $null } else { [int]$activeWin.hwnd }\n"
     "  $allWins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)\n"
     "  $wLimit = [Math]::Min($allWins.Count, 64)\n"
     "  for ($wi = 0; $wi -lt $wLimit; $wi++) {\n"
-    "    $el = $allWins.Item($wi)\n"
     "    try {\n"
+    "      $el = $allWins[$wi]\n"
+    "      if ($el -eq $null) { continue }\n"
     "      $isMin = $false\n"
     "      $wp = $null\n"
     "      try {\n"
@@ -1227,10 +1245,16 @@ _WINDOWS_UIA_SCRIPT = (
     "          $isMin = ($wp.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized)\n"
     "        }\n"
     "      } catch {}\n"
-    "      $isAct = try { [bool]$el.Current.HasKeyboardFocus } catch { $null }\n"
-    "      $wTitle = try { [string]$el.Current.Name } catch { '' }\n"
-    "      $wPid = try { [int]$el.Current.ProcessId } catch { 0 }\n"
-    "      $wins += @{ title = $wTitle; pid = $wPid; bounds = (Get-UiaBounds $el); active = $isAct; minimized = $isMin }\n"
+    "      $hwnd = $null\n"
+    "      try { $hwnd = [int]$el.Current.NativeWindowHandle } catch { $hwnd = $null }\n"
+    "      $isAct = if ($null -eq $activeHwnd -or $null -eq $hwnd -or $hwnd -eq 0) { $null } else { ($hwnd -eq $activeHwnd) }\n"
+    "      if ($null -eq $isAct) {\n"
+    "        $wins += @{ title = ''; pid = 0; bounds = (Get-UiaBounds $el); active = $null; masked = $true; minimized = $isMin }\n"
+    "      } else {\n"
+    "        $wTitle = try { [string]$el.Current.Name } catch { '' }\n"
+    "        $wPid = try { [int]$el.Current.ProcessId } catch { 0 }\n"
+    "        $wins += @{ title = $wTitle; pid = $wPid; bounds = (Get-UiaBounds $el); active = $isAct; masked = $false; minimized = $isMin }\n"
+    "      }\n"
     "    } catch {\n"
     "      continue\n"
     "    }\n"
@@ -1438,11 +1462,15 @@ _MACOS_AX_SCRIPT = (
     "      var appName = '';\n"
     "      try { appName = String(p.name() || ''); } catch (e) { continue; }\n"
     "      var isFront = false;\n"
-    "      try { isFront = Boolean(p.frontmost()); } catch (e) {}\n"
+    "      var frontOk = false;\n"
+    "      try { isFront = Boolean(p.frontmost()); frontOk = true; } catch (e) { frontOk = false; }\n"
     "      var pWins = [];\n"
-    "      try { pWins = p.windows(); } catch (e) { pWins = []; }\n"
-    "      if (pWins.length === 0) {\n"
-    "        wins.push({ app: appName, title: appName, active: isFront, minimized: false, bounds: [0, 0, 0, 0] });\n"
+    "      var winsOk = false;\n"
+    "      try { pWins = p.windows(); winsOk = true; } catch (e) { pWins = []; winsOk = false; }\n"
+    "      if (!frontOk || !winsOk) {\n"
+    "        wins.push({ app: '', title: '', active: null, masked: true, minimized: false, bounds: [0, 0, 0, 0] });\n"
+    "      } else if (pWins.length === 0) {\n"
+    "        wins.push({ app: appName, title: appName, active: isFront, masked: false, minimized: false, bounds: [0, 0, 0, 0] });\n"
     "      } else {\n"
     "        for (var j = 0; j < Math.min(pWins.length, 16); j++) {\n"
     "          var w = pWins[j];\n"
@@ -1450,7 +1478,7 @@ _MACOS_AX_SCRIPT = (
     "          try { isMin = Boolean(w.attributes.byName('AXMinimized').value()); } catch (e) {}\n"
     "          var wName = appName;\n"
     "          try { wName = String(w.name() || appName); } catch (e) {}\n"
-    "          wins.push({ app: appName, title: wName, active: isFront && j === 0, minimized: isMin, bounds: safeBounds(w) });\n"
+    "          wins.push({ app: appName, title: wName, active: isFront && j === 0, masked: false, minimized: isMin, bounds: safeBounds(w) });\n"
     "        }\n"
     "      }\n"
     "    }\n"
@@ -1611,7 +1639,7 @@ def _find_desktop_node(
             continue
         if raw.get("masked") is True:
             continue
-        is_pw = bool(raw.get("password") or raw.get("is_password") or raw.get("isPassword"))
+        is_pw = _is_sensitive_desktop_node(raw)
         if for_tap and (is_pw or raw.get("enabled") is False):
             continue
         n_text = "" if is_pw else str(raw.get("text") or "").strip() if isinstance(raw.get("text"), str) else ""
@@ -1822,11 +1850,13 @@ class BaseDesktopUiAdapter:
         res = self._invoke_backend("desktop.focus_window", argv, {"op": "focus_window", "target": clean})
         if res.get("ok") is not True:
             return res
+        masked = bool(res.get("masked", False))
         return {
             "ok": True,
             "platform": self.platform_name,
             "driver": self.backend_driver,
-            "focused": clean,
+            "focused": "" if masked else str(res.get("focused", clean)),
+            "masked": masked,
             "focus_stolen": bool(res.get("focus_stolen", True)),
         }
 

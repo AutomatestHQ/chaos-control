@@ -331,6 +331,13 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
             "active",
             "NativeWindowHandle",
             "ControlType]::Window",
+            "Get-ActiveWinInfo",
+            "$activeHwnd",
+            "$allWins[$wi]",
+            "$isAct = if ($null -eq $activeHwnd",
+            "masked = $true",
+            "title = ''",
+            "pid = 0",
             "[bool]$SkipPassword = $true",
             "$skipPw = ($act -ne 'read')",
             "if ($winEl -eq $null)",
@@ -339,6 +346,8 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
             "$null -eq $before -or $null -eq $after -or $before -ne $after",
         ):
             self.assertIn(tok, s)
+        self.assertNotIn("HasKeyboardFocus", s)
+        self.assertNotIn(".Item(", s)
         self.assertNotIn("[double]::IsFinite", s)
         self.assertEqual(s.count("{"), s.count("}"))
         self.assertEqual(s.count("("), s.count(")"))
@@ -373,6 +382,12 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
             "Math.min(procs.length, 64)",
             "focus_window target required",
             "before === null || after === null || before !== after",
+            "var frontOk = false;",
+            "frontOk = true;",
+            "var winsOk = false;",
+            "winsOk = true;",
+            "!frontOk || !winsOk",
+            "active: null, masked: true, minimized: false",
         ):
             self.assertIn(tok, s)
         self.assertEqual(s.count("{"), s.count("}"))
@@ -387,8 +402,90 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+            ax_runner = (
+                "const reqStr = JSON.stringify({ op: 'window_list' });\n"
+                "const ObjC = { import: () => {} };\n"
+                "const $ = {\n"
+                "  NSFileHandle: { fileHandleWithStandardInput: { readDataToEndOfFile: reqStr } },\n"
+                "  NSString: { alloc: { initWithDataEncoding: (d) => ({ js: d }) } },\n"
+                "  NSUTF8StringEncoding: 4,\n"
+                "};\n"
+                "const mockProcs = [\n"
+                "  { name: () => 'FrontFail', frontmost: () => { throw new Error('boom'); }, windows: () => [{ name: () => 'Secret1' }] },\n"
+                "  { name: () => 'WinFail', frontmost: () => true, windows: () => { throw new Error('boom'); } },\n"
+                "  { name: () => 'App3', frontmost: () => false, windows: () => [{ name: () => 'Doc', attributes: { byName: () => ({ value: () => false }) }, position: () => [0, 0], size: () => [100, 50] }] },\n"
+                "];\n"
+                "const Application = () => ({ applicationProcesses: { whose: () => mockProcs } });\n"
+                f"const out = (() => eval({json.dumps(s)}))();\n"
+                "process.stdout.write(out);\n"
+            )
+            rt = subprocess.run(
+                [node_bin, "-e", ax_runner],
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(rt.returncode, 0, msg=rt.stderr)
+            wl_ax = json.loads(rt.stdout)
+            self.assertTrue(wl_ax["ok"])
+            self.assertEqual(len(wl_ax["windows"]), 3)
+            for idx in (0, 1):
+                self.assertEqual(wl_ax["windows"][idx]["app"], "")
+                self.assertEqual(wl_ax["windows"][idx]["title"], "")
+                self.assertIsNone(wl_ax["windows"][idx]["active"])
+                self.assertTrue(wl_ax["windows"][idx]["masked"])
+                self.assertFalse(wl_ax["windows"][idx]["minimized"])
+            self.assertEqual(wl_ax["windows"][2]["app"], "App3")
+            self.assertEqual(wl_ax["windows"][2]["title"], "Doc")
+            self.assertFalse(wl_ax["windows"][2]["active"])
+            self.assertFalse(wl_ax["windows"][2]["masked"])
+            self.assertNotIn("FrontFail", rt.stdout)
+            self.assertNotIn("Secret1", rt.stdout)
+            self.assertNotIn("WinFail", rt.stdout)
         self.assertIn("ui_tree", mac._supported_ops)
         self.assertIn("act_background", mac._supported_ops)
+
+    def test_focus_window_propagates_masked_and_focused(self) -> None:
+        masked_ad = bridge.select_os_ui_adapter(
+            "linux",
+            runner=lambda _a, *, stdin_text=None: {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "masked": True, "focused": "SECRET_TITLE", "focus_stolen": True}),
+                "stderr": "",
+            },
+        )
+        m_res = masked_ad.focus_window("Target")
+        self.assertTrue(m_res["ok"])
+        self.assertTrue(m_res["masked"])
+        self.assertEqual(m_res["focused"], "")
+        self.assertTrue(m_res["focus_stolen"])
+
+        ok_ad = bridge.select_os_ui_adapter(
+            "linux",
+            runner=lambda _a, *, stdin_text=None: {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True, "focused": "ActualTitle", "focus_stolen": False}),
+                "stderr": "",
+            },
+        )
+        o_res = ok_ad.focus_window("Target")
+        self.assertTrue(o_res["ok"])
+        self.assertFalse(o_res["masked"])
+        self.assertEqual(o_res["focused"], "ActualTitle")
+        self.assertFalse(o_res["focus_stolen"])
+
+        def_ad = bridge.select_os_ui_adapter(
+            "linux",
+            runner=lambda _a, *, stdin_text=None: {
+                "returncode": 0,
+                "stdout": json.dumps({"ok": True}),
+                "stderr": "",
+            },
+        )
+        d_res = def_ad.focus_window("Fallback")
+        self.assertTrue(d_res["ok"])
+        self.assertFalse(d_res["masked"])
+        self.assertEqual(d_res["focused"], "Fallback")
 
     def test_missing_desktop_backends_fail_closed(self) -> None:
         for plat in ("linux", "windows", "macos"):
@@ -564,6 +661,8 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
         self.assertEqual(d_res["error_code"], "BACKEND_EXEC_FAILED")
         self.assertIn('["b1p"'.replace('["', ''), proc.stderr.replace(' ', ''))
         self.assertIn('"b1r"', proc.stderr)
+        evs = json.loads(proc.stderr.split("EVENTS=", 1)[1])
+        self.assertEqual([e[2] for e in evs], ["b1p", "abs", "b1r"])
 
         utf8_sample = "مرحبا 🚀"
         utf8_harness = harness + (
@@ -648,6 +747,27 @@ class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
         # Coordinate conversions
         self.assertEqual(bridge.convert_desktop_coords(500, 250, from_space="norm1000", to_space="px", screen_width=1920, screen_height=1080), (960.0, 270.0))
         self.assertEqual(bridge.convert_desktop_coords(200, 100, from_space="px", to_space="dp", scale_factor=2.0), (100.0, 50.0))
+
+    def test_sensitive_desktop_node_and_telemetry_scrubbing(self) -> None:
+        from core.learning_engine import scrub_sensitive_telemetry
+
+        ax_node = {"role": "AXTextField", "subrole": "AXSecureTextField", "text": "SECRET", "id": "axpw"}
+        prot_node = {"protected": True, "text": "SECRET", "id": "protpw"}
+        role_node = {"role": "Password Text", "text": "SECRET", "id": "pwrole"}
+        normal_node = {"role": "button", "text": "OK", "id": "okbtn"}
+
+        for n in (ax_node, prot_node, role_node):
+            self.assertTrue(bridge._is_sensitive_desktop_node(n))
+            for for_tap in (False, True):
+                self.assertIsNone(bridge._find_desktop_node([n], {"text": "SECRET"}, for_tap=for_tap))
+                self.assertIsNone(bridge._find_desktop_node([n], {"target": "SECRET"}, for_tap=for_tap))
+            self.assertIsNone(bridge._find_desktop_node([n], {"id": n["id"]}, for_tap=True))
+            scrubbed = scrub_sensitive_telemetry(n)
+            self.assertEqual(scrubbed["text"], "[REDACTED_PASSWORD]")
+            self.assertNotIn("SECRET", json.dumps(scrubbed))
+
+        self.assertFalse(bridge._is_sensitive_desktop_node(normal_node))
+        self.assertIs(bridge._find_desktop_node([normal_node], {"text": "OK"}, for_tap=True), normal_node)
 
     def test_clipboard_paste_with_restore(self) -> None:
         state = {"clip": "original-clipboard"}
@@ -765,6 +885,71 @@ class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
             self.assertEqual(exe.execute_step({"cmd": "ui.long_press", "x": 100, "y": 100, "long_press_ms": 500})["error_code"], "UNSUPPORTED_BACKEND")
             with self.assertRaises(cc.ChaosSecurityError):
                 exe.execute_step({"cmd": "ui.long_press", "x": 100, "y": 100, "long_press_ms": 9999})
+
+    def test_exec_validated_argv_paths(self) -> None:
+        host_plat = bridge.detect_desktop_platform()
+        other_plat = "windows" if host_plat != "windows" else "linux"
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "fake_launcher"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o755)
+            exe = bridge.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                platform_name=host_plat,
+                which_fn=lambda b: str(fake_bin) if b == "fake_launcher" else None,
+            )
+            # Success
+            with mock.patch.object(
+                bridge,
+                "_default_subprocess_runner",
+                return_value={"returncode": 0, "stdout": "", "stderr": ""},
+            ):
+                ok_res = exe._exec_validated_argv("app.launch", ["fake_launcher", "org.example.App"])
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(ok_res["argv0"], "fake_launcher")
+
+            # Non-zero exit scrubbing secret
+            with mock.patch.object(
+                bridge,
+                "_default_subprocess_runner",
+                return_value={
+                    "returncode": 7,
+                    "stdout": "",
+                    "stderr": "failed Bearer TOP_SECRET_TOK_12345 owner@example.com",
+                },
+            ):
+                err_res = exe._exec_validated_argv("app.launch", ["fake_launcher", "org.example.App"])
+            self.assertFalse(err_res["ok"])
+            self.assertEqual(err_res["error_code"], "BACKEND_EXEC_FAILED")
+            self.assertEqual(err_res["returncode"], 7)
+            self.assertNotIn("TOP_SECRET_TOK_12345", err_res["error"])
+            self.assertNotIn("owner@example.com", err_res["error"])
+            self.assertIn("[REDACTED_TOKEN]", err_res["error"])
+            self.assertIn("[REDACTED_EMAIL]", err_res["error"])
+
+            # TimeoutExpired
+            with mock.patch.object(
+                bridge,
+                "_default_subprocess_runner",
+                side_effect=subprocess.TimeoutExpired(["fake_launcher"], 10),
+            ):
+                to_res = exe._exec_validated_argv("app.launch", ["fake_launcher", "org.example.App"])
+            self.assertFalse(to_res["ok"])
+            self.assertEqual(to_res["error_code"], "BACKEND_TIMEOUT")
+
+            # Cross-platform mismatch
+            exe_other = bridge.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                platform_name=other_plat,
+                which_fn=lambda b: str(fake_bin) if b == "fake_launcher" else None,
+            )
+            mm_res = exe_other._exec_validated_argv("app.launch", ["fake_launcher", "org.example.App"])
+            self.assertFalse(mm_res["ok"])
+            self.assertEqual(mm_res["error_code"], "UNSUPPORTED_BACKEND")
 
 
 class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
@@ -1098,11 +1283,47 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                     pass
 
             lock_p.write_text(json.dumps({"pid": dead_pid, "created_at": time.time() - 600, "label": "stale_dead"}), encoding="utf-8")
+            with mock.patch("os.kill", side_effect=PermissionError):
+                with self.assertRaises(FileExistsError):
+                    with cc_cli.acquire_pairing_lock(sec, label="vs_perm_err"):
+                        pass
+            self.assertTrue(lock_p.exists())
+
+            # Non-finite created_at (NaN) rejected as non-stale
+            lock_p.write_text('{"pid": 999999999, "created_at": NaN, "label": "nan_ts"}', encoding="utf-8")
+            with mock.patch("os.kill", side_effect=ProcessLookupError):
+                with self.assertRaises(FileExistsError):
+                    with cc_cli.acquire_pairing_lock(sec, label="vs_nan"):
+                        pass
+            self.assertTrue(lock_p.exists())
+
+            # Stale dead-PID lock recovered cleanly
+            lock_p.write_text(json.dumps({"pid": dead_pid, "created_at": time.time() - 600, "label": "stale_dead"}), encoding="utf-8")
             with mock.patch("os.kill", side_effect=ProcessLookupError):
                 with cc_cli.acquire_pairing_lock(sec, label="recovered") as rec_lp:
                     self.assertTrue(rec_lp.is_file())
                     self.assertEqual(json.loads(rec_lp.read_text(encoding="utf-8"))["label"], "recovered")
             self.assertFalse(lock_p.exists())
+
+            # FIFO .pairing.lock rejected with PermissionError("EXPLICIT_REJECT")
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(lock_p)
+                try:
+                    with self.assertRaises(PermissionError) as fifo_ctx:
+                        with cc_cli.acquire_pairing_lock(sec, label="fifo"):
+                            pass
+                    self.assertIn("EXPLICIT_REJECT", str(fifo_ctx.exception))
+                finally:
+                    lock_p.unlink()
+
+            # Symlink secrets_dir rejected via cmd_pair_phone and cmd_enroll_desktop
+            with self.assertRaises(PermissionError) as pair_sym_ctx:
+                cc_cli.cmd_pair_phone(SimpleNamespace(secrets_dir=str(sym_sec)))
+            self.assertIn("EXPLICIT_REJECT", str(pair_sym_ctx.exception))
+
+            with self.assertRaises(PermissionError) as enroll_sym_ctx:
+                cc_cli.cmd_enroll_desktop(SimpleNamespace(secrets_dir=str(sym_sec)))
+            self.assertIn("EXPLICIT_REJECT", str(enroll_sym_ctx.exception))
 
 
 if __name__ == "__main__":
