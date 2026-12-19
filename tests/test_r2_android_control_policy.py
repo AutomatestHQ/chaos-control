@@ -160,6 +160,52 @@ public final class R2HelpersHarness {
         check(AndroidTreeCompact.cullOccluded(Arrays.asList(sameZParent, sameZChild)).size() == 2,
                 "same-zOrder opaque parent must never cull its child");
 
+        // MAX_OCCLUDERS = 64 cap, WINDOW_OCCLUDER_CLASS constant, and non-destructive translucent overlay
+        check(AndroidTreeCompact.MAX_OCCLUDERS == 64, "MAX_OCCLUDERS must be 64");
+        check("__window_occluder__".equals(AndroidTreeCompact.WINDOW_OCCLUDER_CLASS), "WINDOW_OCCLUDER_CLASS constant");
+        List<AndroidTreeCompact.NodeSnapshot> capInput = new ArrayList<>();
+        for (int i = 0; i < AndroidTreeCompact.MAX_OCCLUDERS + 6; i++) {
+            int x0 = i * 10;
+            capInput.add(new AndroidTreeCompact.NodeSnapshot(
+                    "com.demo", "View", "occ" + i, "", "", "", x0, 0, x0 + 10, 10,
+                    Collections.emptyList(), false, "none", true, 5));
+        }
+        AndroidTreeCompact.NodeSnapshot underFirst = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "TextView", "uf", "First", "", "", 0, 0, 10, 10,
+                Collections.emptyList(), false, "none", false, 1);
+        AndroidTreeCompact.NodeSnapshot under65th = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "TextView", "u65", "65th", "", "", 640, 0, 650, 10,
+                Collections.emptyList(), false, "none", false, 1);
+        capInput.add(underFirst);
+        capInput.add(under65th);
+        List<AndroidTreeCompact.NodeSnapshot> capCulled = AndroidTreeCompact.cullOccluded(capInput);
+        boolean sawUnderFirst = false;
+        boolean sawUnder65th = false;
+        for (AndroidTreeCompact.NodeSnapshot sn : capCulled) {
+            if ("uf".equals(sn.id)) sawUnderFirst = true;
+            if ("u65".equals(sn.id)) sawUnder65th = true;
+        }
+        check(!sawUnderFirst && sawUnder65th, "MAX_OCCLUDERS=64 must cull under #1 and keep under #65");
+
+        AndroidTreeCompact.NodeSnapshot translucentTop = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "FrameLayout", "scrim", "Sheet", "", "", 0, 0, 500, 500,
+                Collections.emptyList(), false, "none", false, 4);
+        AndroidTreeCompact.NodeSnapshot lowerInteractive = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "Button", "btn", "Continue", "", "", 50, 50, 300, 120,
+                Arrays.asList("clickable", "enabled"), false, "none", false, 1);
+        check(AndroidTreeCompact.cullOccluded(Arrays.asList(translucentTop, lowerInteractive)).size() == 2,
+                "translucent higher-z window must not drop lower interactive node");
+        List<int[]> winBounds = Collections.singletonList(new int[]{0, 0, 500, 500, 4});
+        check(AndroidTreeCompact.isOverlappedByHigherZWindow(lowerInteractive, winBounds),
+                "lower overlapping node flagged possibly_occluded");
+        check(!AndroidTreeCompact.isOverlappedByHigherZWindow(translucentTop, winBounds),
+                "same-z window node not flagged possibly_occluded");
+        AndroidTreeCompact.NodeSnapshot outsideNode = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "Button", "out", "Other", "", "", 600, 600, 800, 700,
+                Arrays.asList("clickable", "enabled"), false, "none", false, 1);
+        check(!AndroidTreeCompact.isOverlappedByHigherZWindow(outsideNode, winBounds),
+                "non-overlapping lower node not flagged possibly_occluded");
+
         // withoutRepeats + transitive sortRowOrder
         List<AndroidTreeCompact.NodeSnapshot> deduped = AndroidTreeCompact.withoutRepeats(Arrays.asList(a1, a1, a2));
         check(deduped.size() == 2, "withoutRepeats deduped duplicate node");
@@ -400,6 +446,30 @@ public final class R2HelpersHarness {
         String tooBig = "x".repeat(ShaftMcpMobileAdapter.MAX_PASTE_TEXT_LENGTH + 1);
         expectSecurity("oversized text", "PAYLOAD_INVALID", () -> ShaftMcpMobileAdapter.normalizeStepJson("{\"cmd\":\"ui.paste_text\",\"text\":\"" + tooBig + "\"}"));
 
+        // 7. ShaftMcpMobileAdapter.maskExcludedPackages normalization (mixed-case, component, ZWSP)
+        List<Map<String, Object>> boxes = new ArrayList<>();
+        Map<String, Object> mCase = new LinkedHashMap<>();
+        mCase.put("ref", "@n1"); mCase.put("package", "Com.Secret.Bank"); mCase.put("text", "Balance");
+        Map<String, Object> mComp = new LinkedHashMap<>();
+        mComp.put("ref", "@n2"); mComp.put("package", "com.secret.bank/.Main"); mComp.put("text", "PIN");
+        Map<String, Object> mZwsp = new LinkedHashMap<>();
+        mZwsp.put("ref", "@n3"); mZwsp.put("package", "com.secret.bank\u200b"); mZwsp.put("text", "OTP");
+        Map<String, Object> mSafe = new LinkedHashMap<>();
+        mSafe.put("ref", "@n4"); mSafe.put("package", "org.safe.app"); mSafe.put("text", "Hello");
+        boxes.add(mCase); boxes.add(mComp); boxes.add(mZwsp); boxes.add(mSafe);
+        List<Map<String, Object>> maskedBoxes = ShaftMcpMobileAdapter.maskExcludedPackages(
+                boxes, Collections.singleton("Com.Secret.Bank\u200b/.Activity"));
+        check(maskedBoxes.size() == 4, "all 4 boxes preserved");
+        for (int i = 0; i < 3; i++) {
+            check(Boolean.TRUE.equals(maskedBoxes.get(i).get("masked"))
+                    && "[MASKED_PACKAGE]".equals(maskedBoxes.get(i).get("text"))
+                    && "com.secret.bank".equals(maskedBoxes.get(i).get("package")),
+                    "box " + i + " must be masked with normalized package: " + maskedBoxes.get(i));
+        }
+        check(!Boolean.TRUE.equals(maskedBoxes.get(3).get("masked"))
+                && "Hello".equals(maskedBoxes.get(3).get("text")),
+                "safe package box must remain unmasked");
+
         System.out.println("R2_PURE_JDK17_OK");
     }
 }
@@ -513,9 +583,21 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
 
         a11y_java = (JAVA_DIR / "ChaosAccessibilityService.java").read_text(encoding="utf-8")
         self.assertIn("CLIPBOARD_LOCK", a11y_java)
+        self.assertIn("EXTRA_IS_SENSITIVE", a11y_java)
+        self.assertIn("finally {", a11y_java)
+        self.assertIn("clearPrimaryClip", a11y_java)
+        self.assertIn("attemptedWrite", a11y_java)
+        self.assertIn("canSafelyOverwriteClipboard", a11y_java)
+        self.assertIn("isDeviceLockedSafe", a11y_java)
+        self.assertIn("canReadClipboardOp", a11y_java)
+        self.assertIn("effectivePolicy.evaluateStep", a11y_java)
+        self.assertIn("allowMainDisplay", a11y_java)
         self.assertIn("OwnerPolicy.resolvePolicyCommand", a11y_java)
         self.assertIn("ERROR_TAKE_SCREENSHOT_SECURE_WINDOW", a11y_java)
         self.assertIn("ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT", a11y_java)
+        self.assertNotIn("WINDOW_OCCLUDER_CLASS", a11y_java)
+        self.assertIn("isOverlappedByHigherZWindow", a11y_java)
+        self.assertIn("possibly_occluded", a11y_java)
         self.assertNotIn("commandTrace().record", a11y_java)
 
     def test_config_store_frozen_literal_and_owner_policy_persistence(self) -> None:
@@ -530,19 +612,79 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
 
     def test_critical_cross_class_wiring_guards(self) -> None:
         bg_src = (JAVA_DIR / "ChaosBgUserService.java").read_text(encoding="utf-8")
+        self.assertIn("DISPLAY_STATE_UNKNOWN = -1;", bg_src)
+        self.assertIn("DISPLAY_GROUP_UNKNOWN = -1;", bg_src)
+        self.assertIn("return DISPLAY_STATE_UNKNOWN;", bg_src)
+        self.assertIn("return DISPLAY_GROUP_UNKNOWN;", bg_src)
+        self.assertIn("display_state_known", bg_src)
+        self.assertIn("display_group_known", bg_src)
         self.assertIn("shouldPulseKeepalive(queryDisplayGroup(displayId))", bg_src)
         self.assertNotIn("allowUnfocusedFallback", bg_src)
         self.assertNotIn("captureScreenshotErrorCode", bg_src)
         self.assertIn("IMAGE_READER_EMPTY_OR_SECURE", bg_src)
         self.assertIn("OwnerPolicy.resolvePolicyCommand", bg_src)
+        self.assertIn("QuietWindowTracker", bg_src)
+        self.assertIn("require_change", bg_src)
+        self.assertIn("baseline_signature", bg_src)
+        self.assertIn("STALE_TREE_UNCHANGED", bg_src)
+        self.assertIn("keyboard_visible", bg_src)
+        self.assertIn("coord_space", bg_src)
+        self.assertIn("ACTION_IME_ENTER", bg_src)
+        self.assertIn("EXTRA_IS_SENSITIVE", bg_src)
+        self.assertIn("clearPrimaryClip()", bg_src)
+        self.assertIn("attemptedWrite", bg_src)
+        self.assertIn("canSafelyOverwriteClipboard", bg_src)
+        self.assertIn("isDeviceLockedSafe", bg_src)
+        self.assertIn("canReadClipboardOp", bg_src)
+        self.assertIn("TextInsertPolicy.evaluatePostInsert", bg_src)
+        self.assertIn("CATEGORY_HOME", bg_src)
+        self.assertIn("ownerPolicy.effectiveExcludedPackages", bg_src)
+        self.assertIn("effectivePolicy.effectiveExcludedPackages", bg_src)
+        self.assertIn("ownerPolicy.evaluateStep", bg_src)
+        self.assertIn("include_post_state", bg_src)
+        self.assertIn("attachPostStateIfRequested", bg_src)
+        self.assertIn("sawBlankPkg", bg_src)
+        self.assertIn('"UNKNOWN_VISIBLE_PACKAGES"', bg_src)
+        self.assertIn("DEEPLINK_SCHEME_FORBIDDEN", bg_src)
+        self.assertIn("isForbiddenDeeplinkScheme(uri)", bg_src)
+        self.assertIn("SwipeValidator.parseStrictIntegralLongOrNull", bg_src)
+        self.assertNotIn("WINDOW_OCCLUDER_CLASS", bg_src)
+        self.assertIn("isOverlappedByHigherZWindow", bg_src)
+        self.assertIn("possibly_occluded", bg_src)
+
+        m_post = re.search(r"private JSONObject attachPostStateIfRequested\(.*?\n    \}", bg_src, re.S)
+        self.assertIsNotNone(m_post)
+        post_src = m_post.group(0)
+        self.assertLess(post_src.index('"UNKNOWN_VISIBLE_PACKAGES"'), post_src.index('resp.put("post_state", postTree)'))
 
         relay_src = (JAVA_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
         self.assertIn("OwnerPolicy.mergeExcludePackages", relay_src)
         self.assertIn("OwnerPolicy.resolvePolicyCommand", relay_src)
+        self.assertIn("applyOwnerPolicyToStep", relay_src)
+        self.assertIn("OwnerPolicy.mergeExcludePackages(remoteExclude, policy.blockedPackages())", relay_src)
+        self.assertIn("policy.effectiveAllowMainDisplay", relay_src)
 
         shizuku_src = (JAVA_DIR / "ShizukuBridgeManager.java").read_text(encoding="utf-8")
         self.assertIn("OwnerPolicy.resolvePolicyCommand", shizuku_src)
-        self.assertEqual(shizuku_src.count("checkOwnerPolicySnapshot("), 4)
+        self.assertIn("ChaosAccessibilityService.executeFallbackRpc", shizuku_src)
+        self.assertIn("queueGate.expireAll()", shizuku_src)
+        rpc_src = shizuku_src[shizuku_src.index("JSONObject executeRpc(JSONObject req)"):]
+        pos_initial = rpc_src.index("checkOwnerPolicySnapshot(")
+        pos_queue = rpc_src.index("queueGate.awaitTurn(")
+        pos_post_queue = rpc_src.index("checkOwnerPolicySnapshot(", pos_queue + 1)
+        pos_await_svc = rpc_src.index("awaitService(")
+        pos_post_bind = rpc_src.index("checkOwnerPolicySnapshot(", pos_await_svc + 1)
+        self.assertLess(pos_initial, pos_queue)
+        self.assertLess(pos_queue, pos_post_queue)
+        self.assertLess(pos_post_queue, pos_await_svc)
+        self.assertLess(pos_await_svc, pos_post_bind)
+
+        main_src = (JAVA_DIR / "MainActivity.java").read_text(encoding="utf-8")
+        self.assertIn("Blocked Packages", main_src)
+        self.assertIn("Pause automation", main_src)
+        self.assertIn("CommandTrace", main_src)
+        self.assertIn("restricted settings", main_src.lower())
+        self.assertIn("isIgnoringBatteryOptimizations", main_src)
 
     def test_pure_jdk17_helpers_have_no_android_or_org_json_imports(self) -> None:
         for fname in (
@@ -606,8 +748,12 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
         bg_src = (JAVA_DIR / "ChaosBgUserService.java").read_text(encoding="utf-8")
         m_grp = re.search(r"static String checkDisplayGroup0Awake\(.*?\n    \}", bg_src, re.S)
         m_keep = re.search(r"static boolean shouldPulseKeepalive\(.*?\n    \}", bg_src, re.S)
+        m_clip = re.search(r"static boolean canSafelyOverwriteClipboard\(.*?\n    \}", bg_src, re.S)
+        m_scheme = re.search(r"static boolean isForbiddenDeeplinkScheme\(.*?\n    \}", bg_src, re.S)
         self.assertIsNotNone(m_grp)
         self.assertIsNotNone(m_keep)
+        self.assertIsNotNone(m_clip)
+        self.assertIsNotNone(m_scheme)
 
         cfg_src = (JAVA_DIR / "ChaosConfigStore.java").read_text(encoding="utf-8")
         m_re = re.search(r"private static final Pattern STRICT_ANDROID_PACKAGE_RE =.*?;", cfg_src, re.S)
@@ -632,6 +778,8 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             "    private static final int DISPLAY_STATE_ON = 2;\n"
             f"    {m_grp.group(0)}\n"
             f"    {m_keep.group(0)}\n"
+            f"    {m_clip.group(0)}\n"
+            f"    {m_scheme.group(0)}\n"
             f"    {m_re.group(0)}\n"
             f"    {m_hc.group(0)}\n"
             f"    {m_np.group(0)}\n"
@@ -646,6 +794,23 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             "        check(checkDisplayGroup0Awake(-1, 1) == null, \"unknown group (-1,1)\");\n"
             "        check(\"DISPLAY_GROUP_0_ASLEEP\".equals(checkDisplayGroup0Awake(0, 0)), \"off state (0,0)\");\n"
             "        check(checkDisplayGroup0Awake(0, 2) == null, \"awake state (0,2)\");\n"
+            "        check(!canSafelyOverwriteClipboard(true, true, false, true), \"locked must refuse\");\n"
+            "        check(!canSafelyOverwriteClipboard(false, false, false, true), \"unreadable must refuse\");\n"
+            "        check(!canSafelyOverwriteClipboard(false, true, true, false), \"hadPrev && !readOk must refuse\");\n"
+            "        check(canSafelyOverwriteClipboard(false, true, true, true), \"safe readable allowed\");\n"
+            "        check(canSafelyOverwriteClipboard(false, true, false, true), \"safe empty (readOk=true) allowed\");\n"
+            "        check(canSafelyOverwriteClipboard(false, true, false, false), \"safe empty (no clip) allowed\");\n"
+            "        check(isForbiddenDeeplinkScheme(\"intent://pay#Intent;package=com.bank;end\"), \"intent:// forbidden\");\n"
+            "        check(isForbiddenDeeplinkScheme(\"INTENT://pay\"), \"INTENT:// forbidden\");\n"
+            "        check(isForbiddenDeeplinkScheme(\" \\t\\n\\u200bInTeNt:#Intent;end\"), \"padded intent: forbidden\");\n"
+            "        check(isForbiddenDeeplinkScheme(\"in\\u200btent://pay\"), \"embedded zwsp intent:// forbidden\");\n"
+            "        check(isForbiddenDeeplinkScheme(\"android-app://com.bank.app\"), \"android-app:// forbidden\");\n"
+            "        check(isForbiddenDeeplinkScheme(\"\\u0000\\u034fANDROID-APP://com.bank.app\"), \"padded ANDROID-APP:// forbidden\");\n"
+            "        check(!isForbiddenDeeplinkScheme(\"https://example.com\"), \"https:// allowed\");\n"
+            "        check(!isForbiddenDeeplinkScheme(\"mailto:owner@example.com\"), \"mailto: allowed\");\n"
+            "        check(!isForbiddenDeeplinkScheme(null), \"null not forbidden scheme\");\n"
+            "        check(!isForbiddenDeeplinkScheme(\"\"), \"empty not forbidden scheme\");\n"
+            "        check(!isForbiddenDeeplinkScheme(\"no-scheme\"), \"no colon not forbidden scheme\");\n"
             "        check(isValidBlockedPackage(\"Com.Bank.App\\u200b/.Main\"), \"Cf stripped + component normalized\");\n"
             "        check(!isValidBlockedPackage(\"com.bank app\"), \"internal space rejected\");\n"
             "        check(!isValidBlockedPackage(\"singleword\"), \"single segment rejected\");\n"

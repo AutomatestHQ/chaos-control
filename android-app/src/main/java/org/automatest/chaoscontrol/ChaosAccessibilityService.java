@@ -298,6 +298,7 @@ public final class ChaosAccessibilityService extends AccessibilityService {
 
     private JSONObject buildTree(List<AccessibilityWindowInfo> windows, int maxNodes, String coordSpace) throws Exception {
         List<AndroidTreeCompact.NodeSnapshot> collected = new ArrayList<>();
+        List<int[]> appWindowBounds = new ArrayList<>();
         int[] visited = {0};
         boolean keyboardVisible = false;
         for (AccessibilityWindowInfo w : windows) {
@@ -310,28 +311,22 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             if (root == null) continue;
             int zOrder = w.getLayer();
             String rootPkg = root.getPackageName() == null ? "" : root.getPackageName().toString().trim();
-            // AccessibilityWindowInfo does not expose compositor alpha; treat visible TYPE_APPLICATION
-            // window bounds conservatively as opaque occluders strictly for lower zOrder windows.
-            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && root.isVisibleToUser()) {
+            // AccessibilityWindowInfo does not expose compositor alpha, so translucent bottom sheets,
+            // dialogs, and scrims cannot be distinguished from opaque windows. Annotate lower-zOrder
+            // nodes as possibly_occluded instead of destructively dropping them (avoids false ELEMENT_NOT_FOUND).
+            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION
+                    && root.isVisibleToUser()
+                    && appWindowBounds.size() < AndroidTreeCompact.MAX_OCCLUDERS) {
                 Rect wb = new Rect();
                 w.getBoundsInScreen(wb);
                 if (wb.right > wb.left && wb.bottom > wb.top) {
-                    collected.add(new AndroidTreeCompact.NodeSnapshot(
-                            rootPkg, AndroidTreeCompact.WINDOW_OCCLUDER_CLASS, "", "", "", "",
-                            wb.left, wb.top, wb.right, wb.bottom,
-                            java.util.Collections.emptyList(), false, "none", true, zOrder));
+                    appWindowBounds.add(new int[]{wb.left, wb.top, wb.right, wb.bottom, zOrder});
                 }
             }
             collectNodeSnapshots(root, rootPkg, 0, maxNodes, collected, visited, zOrder);
         }
         collected.sort((a, b) -> Integer.compare(b.zOrder, a.zOrder));
-        List<AndroidTreeCompact.NodeSnapshot> rawCulled = AndroidTreeCompact.cullOccluded(collected);
-        List<AndroidTreeCompact.NodeSnapshot> culled = new ArrayList<>(rawCulled.size());
-        for (AndroidTreeCompact.NodeSnapshot n : rawCulled) {
-            if (!AndroidTreeCompact.WINDOW_OCCLUDER_CLASS.equals(n.cls)) {
-                culled.add(n);
-            }
-        }
+        List<AndroidTreeCompact.NodeSnapshot> culled = AndroidTreeCompact.cullOccluded(collected);
         List<AndroidTreeCompact.NodeSnapshot> deduped = AndroidTreeCompact.withoutRepeats(culled);
         List<AndroidTreeCompact.NodeSnapshot> ordered = AndroidTreeCompact.sortRowOrder(deduped);
         AndroidTreeCompact.TreeSignature sig = AndroidTreeCompact.TreeSignature.compute(ordered);
@@ -352,6 +347,9 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             if (!n.pkg.isEmpty()) item.put("package", n.pkg);
             item.put("bounds", new JSONArray().put(cb[0]).put(cb[1]).put(cb[2]).put(cb[3]));
             item.put("center", new JSONArray().put((cb[0] + cb[2]) / 2).put((cb[1] + cb[3]) / 2));
+            if (AndroidTreeCompact.isOverlappedByHigherZWindow(n, appWindowBounds)) {
+                item.put("possibly_occluded", true);
+            }
             if (n.flags.contains("password")) item.put("password", true);
             if (!n.flags.contains("enabled")) item.put("enabled", false);
             if (!n.text.isEmpty()) item.put("text", n.text);
@@ -524,21 +522,29 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             boolean clearFirst
     ) {
         synchronized (CLIPBOARD_LOCK) {
+            boolean deviceLocked = ChaosBgUserService.isDeviceLockedSafe(this);
+            boolean canRead = ChaosBgUserService.canReadClipboardOp(this);
+            if (!ChaosBgUserService.canSafelyOverwriteClipboard(deviceLocked, canRead, false, true)) {
+                return new PasteResult(false, ChaosBgUserService.CLIPBOARD_ACCESS_REFUSED_REASON);
+            }
             ClipboardManager cm = getSystemService(ClipboardManager.class);
             if (cm == null) {
                 return new PasteResult(false, "ClipboardManager unavailable");
             }
             final boolean hadPrev;
             final ClipData prev;
+            final boolean readOk;
             try {
                 hadPrev = cm.hasPrimaryClip();
                 prev = hadPrev ? cm.getPrimaryClip() : null;
+                readOk = !hadPrev || prev != null;
             } catch (Throwable ignored) {
                 return new PasteResult(false, "Existing clipboard unreadable; refusing destructive paste");
             }
-            if (hadPrev && prev == null) {
+            if (!ChaosBgUserService.canSafelyOverwriteClipboard(deviceLocked, canRead, hadPrev, readOk)) {
                 return new PasteResult(false, "Existing clipboard unreadable; refusing destructive paste");
             }
+            boolean attemptedWrite = false;
             try {
                 ClipData clip = ClipData.newPlainText("chaos_paste", text);
                 if (isSensitive && Build.VERSION.SDK_INT >= 33) {
@@ -546,6 +552,7 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                     extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
                     clip.getDescription().setExtras(extras);
                 }
+                attemptedWrite = true;
                 cm.setPrimaryClip(clip);
                 String prePaste = null;
                 if (!suppressVerify && clearFirst) {
@@ -567,19 +574,21 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             } catch (Throwable t) {
                 return new PasteResult(false, "Clipboard paste failed: " + t.getClass().getSimpleName());
             } finally {
-                if (hadPrev && prev != null) {
-                    try {
-                        cm.setPrimaryClip(prev);
-                    } catch (Throwable restoreErr) {
+                if (attemptedWrite) {
+                    if (hadPrev && prev != null) {
+                        try {
+                            cm.setPrimaryClip(prev);
+                        } catch (Throwable restoreErr) {
+                            try {
+                                cm.clearPrimaryClip();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    } else if (!hadPrev) {
                         try {
                             cm.clearPrimaryClip();
                         } catch (Throwable ignored) {
                         }
-                    }
-                } else if (!hadPrev) {
-                    try {
-                        cm.clearPrimaryClip();
-                    } catch (Throwable ignored) {
                     }
                 }
             }

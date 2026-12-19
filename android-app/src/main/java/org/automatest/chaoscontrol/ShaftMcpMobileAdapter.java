@@ -305,6 +305,39 @@ public final class ShaftMcpMobileAdapter {
     }
 
     /**
+     * Normalize a package or component token identically to OwnerPolicy:
+     * strip Unicode format (Cf), control, and whitespace characters, lowercase with Locale.ROOT,
+     * and drop any trailing `/component` suffix.
+     */
+    static String normalizePackageToken(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            int cp = raw.codePointAt(i);
+            boolean hiddenOrSpace = cp == 0x034F
+                    || cp == 0x180E
+                    || Character.isISOControl(cp)
+                    || Character.getType(cp) == Character.FORMAT
+                    || Character.isWhitespace(cp)
+                    || Character.isSpaceChar(cp);
+            if (!hiddenOrSpace) {
+                sb.appendCodePoint(cp);
+            }
+            if (Character.isSupplementaryCodePoint(cp)) {
+                i++;
+            }
+        }
+        String clean = sb.toString().toLowerCase(Locale.ROOT);
+        int slash = clean.indexOf('/');
+        if (slash >= 0) {
+            clean = clean.substring(0, slash);
+        }
+        return clean;
+    }
+
+    /**
      * Mask any Set-of-Mark box belonging to a package in `excludePackages`.
      */
     public static List<Map<String, Object>> maskExcludedPackages(
@@ -313,17 +346,25 @@ public final class ShaftMcpMobileAdapter {
     ) {
         List<Map<String, Object>> out = new ArrayList<>();
         if (somBoxes == null) return out;
-        Set<String> excluded = excludePackages == null ? Collections.emptySet() : excludePackages;
+        Set<String> normalizedExcluded = new HashSet<>();
+        if (excludePackages != null) {
+            for (String ex : excludePackages) {
+                String norm = normalizePackageToken(ex);
+                if (!norm.isEmpty()) {
+                    normalizedExcluded.add(norm);
+                }
+            }
+        }
         for (Map<String, Object> box : somBoxes) {
             if (box == null) {
                 continue;
             }
             Object rawPkg = box.get("package");
-            String pkg = rawPkg instanceof String ? ((String) rawPkg).trim() : "";
-            if (!pkg.isEmpty() && excluded.contains(pkg)) {
+            String normPkg = rawPkg instanceof String ? normalizePackageToken((String) rawPkg) : "";
+            if (!normPkg.isEmpty() && normalizedExcluded.contains(normPkg)) {
                 Map<String, Object> masked = new LinkedHashMap<>();
                 masked.put("ref", box.getOrDefault("ref", ""));
-                masked.put("package", pkg);
+                masked.put("package", normPkg);
                 masked.put("masked", Boolean.TRUE);
                 masked.put("text", "[MASKED_PACKAGE]");
                 out.add(masked);

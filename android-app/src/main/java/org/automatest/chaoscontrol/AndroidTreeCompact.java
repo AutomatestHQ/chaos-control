@@ -282,6 +282,30 @@ final class AndroidTreeCompact {
         return kept;
     }
 
+    /**
+     * Returns true when {@code node} overlaps any strictly higher-zOrder window bound
+     * in {@code windowBoundsWithZ} ({@code {left, top, right, bottom, zOrder}}).
+     * Used to annotate nodes under unverified translucent windows without dropping them.
+     */
+    static boolean isOverlappedByHigherZWindow(NodeSnapshot node, List<int[]> windowBoundsWithZ) {
+        if (node == null || windowBoundsWithZ == null || windowBoundsWithZ.isEmpty()) {
+            return false;
+        }
+        for (int[] wb : windowBoundsWithZ) {
+            if (wb == null || wb.length < 5 || wb[4] <= node.zOrder) {
+                continue;
+            }
+            int cl = Math.max(node.left, wb[0]);
+            int ct = Math.max(node.top, wb[1]);
+            int cr = Math.min(node.right, wb[2]);
+            int cb = Math.min(node.bottom, wb[3]);
+            if (cr > cl && cb > ct) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static double coveredAreaUnion(int l, int t, int r, int b, int nodeZ, List<int[]> occluders) {
         if (occluders.isEmpty()) {
             return 0.0;
