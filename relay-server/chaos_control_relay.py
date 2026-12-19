@@ -37,14 +37,17 @@ import ssl
 import struct
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +70,8 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_HTTP_HEADERS = 128
+MAX_HTTP_HEADER_BYTES = 16 * 1024
+MAX_PREAUTH_WS_FRAME_BYTES = 4096
 WS_AUTH_TIMEOUT_S = 15.0
 MAX_REJECTED_DRIVE_IDS = 512
 MIN_SCROLL_SWIPE_DIST_PX = 120.0
@@ -82,15 +87,12 @@ _FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = frozenset({
 })
 _TASK_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 WS_SEND_TIMEOUT_S = 5.0
-_DIRECT_ENVELOPE_DISALLOWED_KEYS: frozenset[str] = frozenset({
-    "cmd",
-    "goal",
-    "steps",
-    "item_groups",
-    "waves",
-}) | _FORBIDDEN_PAYLOAD_KEYS
 _ACTION_CONTAINER_KEYS: frozenset[str] = frozenset({"steps", "item_groups", "waves"})
+_DIRECT_ENVELOPE_DISALLOWED_KEYS: frozenset[str] = (
+    frozenset({"cmd", "goal"}) | _ACTION_CONTAINER_KEYS | _FORBIDDEN_PAYLOAD_KEYS
+)
 _READINESS_SECRET_SUBSTRS: tuple[str, ...] = (
     "secret",
     "password",
@@ -487,7 +489,9 @@ def verify_drive_file_single_owner(
                     dklen=32,
                 ).hex()
 
-        if not candidate_hash or not _safe_digest_equal(clean_expected, candidate_hash):
+        if not candidate_hash or not hmac.compare_digest(
+            clean_expected.encode("utf-8"), candidate_hash.encode("utf-8")
+        ):
             raise DriveSingleOwnerError(
                 "DRIVE_FIREWALL_REJECTED: owner_hash mismatch against expected single-owner lock"
             )
@@ -541,6 +545,20 @@ def extract_chaos_envelope_v2(obj: Any) -> dict[str, Any] | None:
     return None
 
 
+def _resolve_envelope_target_slot(env: dict[str, Any]) -> str:
+    if is_chaos_envelope_v3(env):
+        raw_slot = env.get("target_slot")
+        if raw_slot is None:
+            return "mobile"
+        if not isinstance(raw_slot, str):
+            raise ValueError("ENVELOPE_MALFORMED: invalid target_slot")
+        slot = raw_slot.strip().lower()
+        if slot not in VALID_DEVICE_SLOTS:
+            raise ValueError("ENVELOPE_MALFORMED: invalid target_slot")
+        return slot
+    return "mobile"
+
+
 _ENVELOPE_ALG = "ECDSA-P256+AES-256-GCM"
 _ENVELOPE_V2_VERSION = "2.0"
 _ENVELOPE_V3_VERSION = "3.0"
@@ -549,7 +567,7 @@ _SIG_DOMAIN_PREFIX_V3 = b"ChaosEnvelope-v3-SIG\x00"
 _MAX_ENVELOPE_TTL_MS = 300_000
 _MAX_CAMPAIGN_LEASE_TTL_MS = 900_000
 _MAX_FUTURE_SKEW_MS = 30_000
-_MAX_CIPHERTEXT_B64_LEN = MAX_MESSAGE_BYTES * 4 // 3 + 4
+_MAX_CIPHERTEXT_B64_LEN = 2_097_152
 _REQUIRED_CAMPAIGN_LEASE_KEYS: tuple[str, ...] = (
     "campaign_id",
     "plan_digest_sha256",
@@ -803,10 +821,7 @@ def _build_canonical_aad_v2_stdlib(
         "task_id": task_id,
         "v": v,
     }
-    try:
-        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError("ENVELOPE_MALFORMED: header contains invalid Unicode surrogate") from exc
+    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def _build_canonical_aad_v3_stdlib(
@@ -850,10 +865,7 @@ def _build_canonical_aad_v3_stdlib(
         aad_obj["phase"] = phase
     if campaign_lease is not None:
         aad_obj["campaign_lease"] = campaign_lease
-    try:
-        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise ValueError("ENVELOPE_MALFORMED: header contains invalid Unicode surrogate") from exc
+    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
 def _build_sig_transcript(prefix: bytes, aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -870,12 +882,14 @@ def _validate_campaign_lease_header_stdlib(
     *,
     env_steps_sha256: str = "",
     now_ms: int | None = None,
-) -> None:
+) -> int:
     if not isinstance(raw_lease, dict):
         raise ValueError("CAMPAIGN_LEASE_INVALID: campaign_lease must be a JSON object")
     missing = [k for k in _REQUIRED_CAMPAIGN_LEASE_KEYS if k not in raw_lease]
     if missing:
         raise ValueError(f"CAMPAIGN_LEASE_INVALID: missing required campaign_lease key(s): {missing}")
+    if "schema_version" in raw_lease and not isinstance(raw_lease["schema_version"], str):
+        raise ValueError("CAMPAIGN_LEASE_INVALID: schema_version must be a string")
     campaign_id = raw_lease["campaign_id"]
     if not isinstance(campaign_id, str) or not campaign_id.strip():
         raise ValueError("CAMPAIGN_LEASE_INVALID: campaign_id is required")
@@ -915,6 +929,8 @@ def _validate_campaign_lease_header_stdlib(
         raise ValueError(
             f"CAMPAIGN_LEASE_INVALID: wave_index ({wave_index}) must satisfy 0 <= wave_index < max_waves ({max_waves})"
         )
+    if issued_at_ms < 0:
+        raise ValueError("TTL_WINDOW_INVALID: CampaignApprovalLease issued_at_ms must be >= 0")
     ttl = expires_at_ms - issued_at_ms
     if ttl <= 0 or ttl > _MAX_CAMPAIGN_LEASE_TTL_MS:
         raise ValueError(
@@ -925,19 +941,26 @@ def _validate_campaign_lease_header_stdlib(
         raise ValueError("TTL_EXPIRED: CampaignApprovalLease has expired")
     if issued_at_ms > curr_ms + _MAX_FUTURE_SKEW_MS:
         raise ValueError("CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound")
+    return expires_at_ms
+
+
+@lru_cache(maxsize=32)
+def _decode_and_check_owner_spki_cached(spki_in: str) -> tuple[bytes, str]:
+    spki_der = _decode_strict_b64(spki_in, "owner_pub_spki_b64", exact_b64_len=124)
+    _decode_p256_spki_der(spki_der)
+    return spki_der, hashlib.sha256(spki_der).hexdigest()
 
 
 def _decode_and_check_owner_spki(owner_pub_spki_b64: str) -> tuple[bytes, str]:
+    if not isinstance(owner_pub_spki_b64, str):
+        raise ValueError("SPKI_INVALID: owner_pub_spki_b64 must be a string")
     try:
-        spki_in = owner_pub_spki_b64.strip() if isinstance(owner_pub_spki_b64, str) else owner_pub_spki_b64
-        spki_der = _decode_strict_b64(spki_in, "owner_pub_spki_b64", exact_b64_len=124)
-        _decode_p256_spki_der(spki_der)
+        return _decode_and_check_owner_spki_cached(owner_pub_spki_b64.strip())
     except ValueError as exc:
         msg = str(exc)
         if msg.startswith("SPKI_INVALID: "):
             raise
         raise ValueError(f"SPKI_INVALID: {msg}") from exc
-    return spki_der, hashlib.sha256(spki_der).hexdigest()
 
 
 def _verify_envelope_v2_sig_only_stdlib(
@@ -970,7 +993,7 @@ def _verify_envelope_v2_sig_only_stdlib(
     if not got_kid or not _safe_digest_equal(expected_kid, got_kid):
         raise ValueError("KID_MISMATCH: envelope key ID does not match pinned owner SPKI")
 
-    if "owner_hash" in envelope_dict and envelope_dict["owner_hash"] is not None:
+    if "owner_hash" in envelope_dict:
         raw_oh = envelope_dict["owner_hash"]
         if not isinstance(raw_oh, str):
             raise ValueError("ENVELOPE_MALFORMED: owner_hash must be a string")
@@ -1101,7 +1124,7 @@ def _verify_envelope_v3_sig_only_stdlib(
     if not got_kid or not _safe_digest_equal(expected_kid, got_kid):
         raise ValueError("KID_MISMATCH: envelope key ID does not match pinned owner SPKI")
 
-    if "owner_hash" in envelope_dict and envelope_dict["owner_hash"] is not None:
+    if "owner_hash" in envelope_dict:
         raw_oh = envelope_dict["owner_hash"]
         if not isinstance(raw_oh, str):
             raise ValueError("ENVELOPE_MALFORMED: owner_hash must be a string")
@@ -1172,8 +1195,9 @@ def _verify_envelope_v3_sig_only_stdlib(
 
     curr_ms = int(round(time.time() * 1000)) if now_ms is None else _require_json_int(now_ms, "now_ms")
     raw_campaign_lease = envelope_dict.get("campaign_lease")
+    lease_expires_at_ms: int | None = None
     if raw_campaign_lease is not None:
-        _validate_campaign_lease_header_stdlib(
+        lease_expires_at_ms = _validate_campaign_lease_header_stdlib(
             raw_campaign_lease,
             env_phase or "EXECUTE_SILENTLY",
             env_steps_sha256=steps_sha256,
@@ -1186,6 +1210,8 @@ def _verify_envelope_v3_sig_only_stdlib(
         raise ValueError(
             f"TTL_WINDOW_INVALID: envelope TTL {ttl}ms outside allowed (0, {ttl_bound}]ms window"
         )
+    if lease_expires_at_ms is not None and expires_at_ms > lease_expires_at_ms:
+        raise ValueError("TTL_WINDOW_INVALID: envelope expires_at_ms exceeds CampaignApprovalLease expires_at_ms")
     if curr_ms > expires_at_ms:
         raise ValueError("TTL_EXPIRED: envelope has expired")
     if issued_at_ms > curr_ms + _MAX_FUTURE_SKEW_MS:
@@ -1335,25 +1361,61 @@ def _require_e2ee_v2_enabled() -> bool:
     return os.environ.get("CHAOS_REQUIRE_E2EE_V2", "").strip().lower() in ("1", "true", "yes")
 
 
+def _strict_ws_reconnect_enabled() -> bool:
+    return os.environ.get("CHAOS_STRICT_WS_RECONNECT", "").strip().lower() in ("1", "true", "yes")
+
+
 def _require_strict_int(value: Any, name: str) -> int:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be an integer, not boolean")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        stripped = value.strip()
-        if re.fullmatch(r"-?[0-9]+", stripped):
-            return int(stripped)
-    raise ValueError(f"{name} must be an integer")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
+def _opt_strict_bool(obj: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in obj or obj[key] is None:
+        return default
+    val = obj[key]
+    if isinstance(val, bool):
+        return val
+    raise ValueError(f"{key} must be a boolean")
+
+
+def _opt_strict_phase(obj: dict[str, Any], key: str = "phase") -> str:
+    if key not in obj or obj[key] is None:
+        return ""
+    val = obj[key]
+    if not isinstance(val, str):
+        raise ValueError(f"{key} must be a string")
+    clean = val.strip().upper()
+    if clean and clean not in _VALID_CAMPAIGN_PHASES:
+        raise ValueError(f"Invalid {key}: {val!r}")
+    return clean
+
+
+def _max_campaign_leases() -> int:
+    raw = os.environ.get("CHAOS_MAX_CAMPAIGN_LEASES", "").strip()
+    if not raw:
+        return 512
+    try:
+        val = int(raw)
+    except ValueError:
+        return 512
+    return max(16, min(4096, val))
+
+
+def _max_active_connections() -> int:
+    raw = os.environ.get("CHAOS_MAX_ACTIVE_CONNECTIONS", "").strip()
+    if not raw:
+        return 128
+    try:
+        val = int(raw)
+    except ValueError:
+        return 128
+    return max(8, min(1024, val))
 
 
 def _safe_digest_equal(a: str, b: str) -> bool:
-    if not isinstance(a, str) or not isinstance(b, str):
-        return False
-    try:
-        return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
-    except UnicodeEncodeError:
-        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 def _drive_query_escape(value: str) -> str:
@@ -1381,16 +1443,28 @@ class UnleasedMutationForbiddenError(ValueError):
         super().__init__(message)
 
 
-class _WsProtocolError(ValueError):
-    """Raised on RFC 6455 protocol violations requiring close code 1002."""
-
-
 class Phase0MutationForbiddenError(ValueError):
     """Raised when a Phase 0 INVESTIGATE request contains mutating opcodes (HTTP 403)."""
 
     def __init__(self, message: str) -> None:
         self.code = "PHASE0_MUTATION_FORBIDDEN"
         super().__init__(message)
+
+
+class CampaignLedgerFullError(RuntimeError):
+    """Raised when active unexpired campaign leases reach capacity (HTTP 503)."""
+
+    def __init__(self, message: str = "CAMPAIGN_LEDGER_FULL: active campaign capacity reached") -> None:
+        self.code = "CAMPAIGN_LEDGER_FULL"
+        super().__init__(message)
+
+
+class _WsProtocolError(ValueError):
+    """Raised on RFC 6455 framing violations requiring close status 1002."""
+
+
+def _snapshot_lease_rec(rec: dict[str, Any]) -> dict[str, Any]:
+    return copy.deepcopy({k: v for k, v in rec.items() if k != "executed_waves"})
 
 
 class CampaignLeaseLedger:
@@ -1400,8 +1474,12 @@ class CampaignLeaseLedger:
     identical plan_digest_sha256 across waves.
     """
 
-    def __init__(self, max_entries: int = 512) -> None:
-        self._max_entries = max(16, int(max_entries))
+    def __init__(self, max_entries: int | None = None) -> None:
+        self._max_entries = (
+            _max_campaign_leases()
+            if max_entries is None
+            else min(4096, max(16, int(max_entries)))
+        )
         self._entries: dict[tuple[str, str], dict[str, Any]] = {}
         self._active_session_campaign: dict[str, str] = {}
 
@@ -1416,57 +1494,66 @@ class CampaignLeaseLedger:
         for k in expired:
             self._drop_entry(k)
 
-    def _validate_ledger_lease(
+    def _parse_and_validate_lease_fields(
         self,
         lease_dict: dict[str, Any],
-        ts: int,
         *,
+        ts: int,
         require_steps_sha: bool,
-        steps_sha_err: str = "STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 must be 64 lowercase hex chars",
-    ) -> tuple[str, str, str, int, int, int]:
+        conflict_on_window: bool,
+    ) -> tuple[str, str, str, int, int, int, int]:
         cid = str(lease_dict.get("campaign_id") or "").strip()
         pdig = str(lease_dict.get("plan_digest_sha256") or "").strip().lower()
-        wave_idx = _require_json_int(lease_dict.get("wave_index", 0), "wave_index")
-        max_waves = _require_json_int(lease_dict.get("max_waves", 16), "max_waves")
-        expires_at_ms = _require_json_int(lease_dict.get("expires_at_ms", 0), "expires_at_ms")
-        max_budget = _require_json_int(lease_dict.get("max_approval_budget", 1), "max_approval_budget")
-        consumed = _require_json_int(lease_dict.get("approvals_consumed", 1), "approvals_consumed")
-        mid_pol = lease_dict.get("mid_run_approval_policy")
-        post_pol = lease_dict.get("post_run_approval_policy")
-        unexp_pol = lease_dict.get("unexpected_policy")
-
-        if not cid or not _HEX64_RE.fullmatch(pdig):
-            raise ValueError("campaign_lease missing valid campaign_id or 64-hex plan_digest_sha256")
         lease_steps_sha = str(lease_dict.get("steps_sha256") or "").strip().lower()
-        if (require_steps_sha or lease_steps_sha) and not _HEX64_RE.fullmatch(lease_steps_sha):
-            raise ValueError(steps_sha_err)
+        wave_idx = _require_strict_int(lease_dict.get("wave_index", 0), "wave_index")
+        max_waves = _require_strict_int(lease_dict.get("max_waves", 16), "max_waves")
+        raw_issued = lease_dict.get("issued_at_ms")
+        if "issued_at_ms" not in lease_dict:
+            expires_tmp = _require_strict_int(lease_dict.get("expires_at_ms", 0), "expires_at_ms")
+            if expires_tmp > ts + _MAX_CAMPAIGN_LEASE_TTL_MS or expires_tmp <= ts:
+                raise ValueError(
+                    f"TTL_WINDOW_INVALID: missing issued_at_ms and expires_at_ms outside (0, {_MAX_CAMPAIGN_LEASE_TTL_MS}]ms"
+                )
+            raise ValueError("TTL_WINDOW_INVALID: campaign_lease issued_at_ms is required")
+        if not isinstance(raw_issued, int) or isinstance(raw_issued, bool):
+            raise ValueError("campaign_lease issued_at_ms must be an integer")
+        issued_at_ms = raw_issued
+        expires_at_ms = _require_strict_int(lease_dict.get("expires_at_ms", 0), "expires_at_ms")
+        max_budget = _require_strict_int(lease_dict.get("max_approval_budget", 1), "max_approval_budget")
+        consumed = _require_strict_int(lease_dict.get("approvals_consumed", 1), "approvals_consumed")
+        mid_pol = str(lease_dict.get("mid_run_approval_policy") or "")
+        post_pol = str(lease_dict.get("post_run_approval_policy") or "")
+
+        if not _HEX64_RE.fullmatch(pdig):
+            if require_steps_sha:
+                raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex plan/steps digests")
+            raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
+        if not cid or len(cid) > 128:
+            raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
         if max_budget != 1 or consumed != 1 or mid_pol != "FORBIDDEN" or post_pol != "FORBIDDEN":
             raise CampaignBudgetConflictError(
                 "APPROVAL_BUDGET_EXCEEDED: MAX_APPROVALS=1 and mid/post FORBIDDEN required"
             )
-        if not isinstance(unexp_pol, str) or unexp_pol != "SKIP_AND_DEFER_TO_END_REPORT":
+        if lease_dict.get("unexpected_policy") != "SKIP_AND_DEFER_TO_END_REPORT":
             raise ValueError("CAMPAIGN_LEASE_INVALID: unexpected_policy must be SKIP_AND_DEFER_TO_END_REPORT")
-        if max_waves < 1 or max_waves > 64:
-            raise ValueError(f"CAMPAIGN_LEASE_INVALID: max_waves ({max_waves}) out of [1, 64]")
-        if wave_idx < 0 or wave_idx >= max_waves:
-            raise ValueError(f"wave_index {wave_idx} out of [0, {max_waves})")
-        if "issued_at_ms" in lease_dict and lease_dict["issued_at_ms"] is not None:
-            issued_at_ms = _require_json_int(lease_dict["issued_at_ms"], "issued_at_ms")
-            ttl = expires_at_ms - issued_at_ms
-            if ttl <= 0 or ttl > _MAX_CAMPAIGN_LEASE_TTL_MS:
-                raise ValueError(
-                    f"TTL_WINDOW_INVALID: CampaignApprovalLease TTL {ttl}ms outside (0, {_MAX_CAMPAIGN_LEASE_TTL_MS}]ms"
-                )
-            if issued_at_ms > ts + _MAX_FUTURE_SKEW_MS:
-                raise ValueError("CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future skew")
-            max_exp_delta = _MAX_CAMPAIGN_LEASE_TTL_MS + _MAX_FUTURE_SKEW_MS
-        else:
-            max_exp_delta = _MAX_CAMPAIGN_LEASE_TTL_MS
+        ttl = expires_at_ms - issued_at_ms
+        win_exc = CampaignBudgetConflictError if conflict_on_window else ValueError
+        win_prefix = "APPROVAL_BUDGET_EXCEEDED: " if conflict_on_window else ""
+        if ttl <= 0 or ttl > _MAX_CAMPAIGN_LEASE_TTL_MS:
+            raise win_exc(
+                f"{win_prefix}TTL_WINDOW_INVALID: CampaignApprovalLease TTL {ttl}ms outside (0, {_MAX_CAMPAIGN_LEASE_TTL_MS}]ms"
+            )
+        if issued_at_ms > ts + _MAX_FUTURE_SKEW_MS:
+            raise win_exc(
+                f"{win_prefix}CLOCK_SKEW_EXCEEDED: CampaignApprovalLease issued_at_ms exceeds +30s future clock-skew bound"
+            )
         if ts > expires_at_ms:
-            raise ValueError("CampaignApprovalLease has expired")
-        if expires_at_ms - ts > max_exp_delta:
-            raise ValueError("TTL_WINDOW_INVALID: CampaignApprovalLease expires_at_ms exceeds max lease TTL")
-        return cid, pdig, lease_steps_sha, wave_idx, max_waves, expires_at_ms
+            raise win_exc(f"{win_prefix}CampaignApprovalLease has expired")
+        if max_waves < 1 or max_waves > 64:
+            raise win_exc(f"{win_prefix}max_waves ({max_waves}) out of [1, 64]")
+        if wave_idx < 0 or wave_idx >= max_waves:
+            raise win_exc(f"{win_prefix}wave_index {wave_idx} out of [0, {max_waves})")
+        return cid, pdig, lease_steps_sha, wave_idx, max_waves, issued_at_ms, expires_at_ms
 
     def register_or_verify_wave(
         self,
@@ -1480,15 +1567,23 @@ class CampaignLeaseLedger:
     ) -> dict[str, Any]:
         if not isinstance(lease_dict, dict):
             raise ValueError("campaign_lease must be a JSON object")
+        if not isinstance(session_id, str) or len(session_id.strip()) > 256:
+            raise ValueError("session_id must be a string of at most 256 characters")
+        clean_sid = session_id.strip()
         ts = int(now_ms if now_ms is not None else round(time.time() * 1000))
         self._evict_expired(ts)
 
-        cid, pdig, lease_steps_sha, wave_idx, max_waves, expires_at_ms = self._validate_ledger_lease(
-            lease_dict, ts, require_steps_sha=False
+        cid, pdig, lease_steps_sha, wave_idx, max_waves, issued_at_ms, expires_at_ms = (
+            self._parse_and_validate_lease_fields(
+                lease_dict,
+                ts=ts,
+                require_steps_sha=False,
+                conflict_on_window=False,
+            )
         )
 
         dev_key = (device_id or "mobile").strip().lower()
-        sess_key = f"{dev_key}:{session_id.strip()}" if session_id and session_id.strip() else ""
+        sess_key = f"{dev_key}:{clean_sid}" if clean_sid else ""
         if sess_key:
             active_cid = self._active_session_campaign.get(sess_key)
             if active_cid and active_cid != cid:
@@ -1498,15 +1593,24 @@ class CampaignLeaseLedger:
 
         key = (dev_key, cid)
         existing = self._entries.get(key)
+        if existing is not None and existing.get("session_key") and sess_key != existing["session_key"]:
+            raise CampaignBudgetConflictError(
+                f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' is locked to a different session"
+            )
+        if lease_steps_sha and not _HEX64_RE.fullmatch(lease_steps_sha):
+            raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease steps_sha256 must be 64 lowercase hex chars")
         if existing is None:
             if wave_idx != 0:
                 raise ValueError(f"First wave for campaign '{cid}' must have wave_index=0, got {wave_idx}")
-            while len(self._entries) >= self._max_entries:
-                self._drop_entry(next(iter(self._entries)))
+            if len(self._entries) >= self._max_entries:
+                raise CampaignLedgerFullError(
+                    f"CAMPAIGN_LEDGER_FULL: active campaign capacity ({self._max_entries}) reached"
+                )
             rec: dict[str, Any] = {
                 "campaign_id": cid,
                 "plan_digest_sha256": pdig,
                 "steps_sha256": lease_steps_sha,
+                "issued_at_ms": issued_at_ms,
                 "expires_at_ms": expires_at_ms,
                 "max_waves": max_waves,
                 "last_wave_index": 0,
@@ -1518,11 +1622,12 @@ class CampaignLeaseLedger:
             self._entries[key] = rec
             if sess_key:
                 self._active_session_campaign[sess_key] = cid
-            return {k: v for k, v in rec.items() if k != "executed_waves"}
+            return _snapshot_lease_rec(rec)
 
-        if existing.get("session_key") and sess_key != existing["session_key"]:
+        bind_session = not existing.get("session_key") and bool(sess_key)
+        if issued_at_ms != int(existing["issued_at_ms"]):
             raise CampaignBudgetConflictError(
-                f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' is locked to a different session"
+                f"APPROVAL_BUDGET_EXCEEDED: issued_at_ms mismatch on wave {wave_idx} for '{cid}'"
             )
         if expires_at_ms != int(existing["expires_at_ms"]):
             raise CampaignBudgetConflictError(
@@ -1535,42 +1640,47 @@ class CampaignLeaseLedger:
         existing_steps_sha = str(existing.get("steps_sha256") or "").strip().lower()
         if wave_idx >= 1 and not lease_steps_sha:
             raise CampaignBudgetConflictError(
-                f"APPROVAL_BUDGET_EXCEEDED: wave {wave_idx} for '{cid}' requires bound 64-hex steps_sha256"
+                f"APPROVAL_BUDGET_EXCEEDED: wave {wave_idx} for '{cid}' requires non-empty steps_sha256"
             )
-        if existing_steps_sha and lease_steps_sha and not _safe_digest_equal(existing_steps_sha, lease_steps_sha):
+        if existing_steps_sha and (not lease_steps_sha or not _safe_digest_equal(existing_steps_sha, lease_steps_sha)):
             raise CampaignBudgetConflictError(
-                f"APPROVAL_BUDGET_EXCEEDED: steps_sha256 mismatch on wave {wave_idx} for '{cid}'"
+                f"APPROVAL_BUDGET_EXCEEDED: steps_sha256 mismatch or missing on wave {wave_idx} for '{cid}'"
             )
+        bind_steps_sha = lease_steps_sha if (not existing_steps_sha and lease_steps_sha) else ""
         if max_waves != int(existing["max_waves"]):
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: max_waves mismatch on wave {wave_idx} for '{cid}'"
             )
-        use_pre_reg = (
+        if (
             allow_pre_registered_once
             and wave_idx == 0
             and int(existing["last_wave_index"]) == 0
             and existing.get("pre_registered_wave0")
             and 0 not in existing.get("executed_waves", set())
-        )
-        if not use_pre_reg:
-            if wave_idx == 0:
-                raise CampaignBudgetConflictError(
-                    f"APPROVAL_BUDGET_EXCEEDED: duplicate upfront approval lease registration for campaign '{cid}'"
-                )
-            if wave_idx <= int(existing["last_wave_index"]) or wave_idx >= int(existing["max_waves"]):
-                raise CampaignBudgetConflictError(
-                    f"APPROVAL_BUDGET_EXCEEDED: non-monotonic or out-of-range wave_index={wave_idx}"
-                )
-
-        if not existing.get("session_key") and sess_key:
+        ):
+            if bind_session:
+                existing["session_key"] = sess_key
+                self._active_session_campaign[sess_key] = cid
+            if bind_steps_sha:
+                existing["steps_sha256"] = bind_steps_sha
+            existing.setdefault("executed_waves", set()).add(0)
+            return _snapshot_lease_rec(existing)
+        if wave_idx == 0:
+            raise CampaignBudgetConflictError(
+                f"APPROVAL_BUDGET_EXCEEDED: duplicate upfront approval lease registration for campaign '{cid}'"
+            )
+        if wave_idx <= int(existing["last_wave_index"]) or wave_idx >= int(existing["max_waves"]):
+            raise CampaignBudgetConflictError(
+                f"APPROVAL_BUDGET_EXCEEDED: non-monotonic or out-of-range wave_index={wave_idx}"
+            )
+        if bind_session:
             existing["session_key"] = sess_key
             self._active_session_campaign[sess_key] = cid
-        if not existing_steps_sha and lease_steps_sha:
-            existing["steps_sha256"] = lease_steps_sha
-        if not use_pre_reg:
-            existing["last_wave_index"] = wave_idx
-        existing.setdefault("executed_waves", set()).add(0 if use_pre_reg else wave_idx)
-        return {k: v for k, v in existing.items() if k != "executed_waves"}
+        if bind_steps_sha:
+            existing["steps_sha256"] = bind_steps_sha
+        existing["last_wave_index"] = wave_idx
+        existing.setdefault("executed_waves", set()).add(wave_idx)
+        return _snapshot_lease_rec(existing)
 
     def verify_active_step_lease(
         self,
@@ -1580,21 +1690,21 @@ class CampaignLeaseLedger:
         session_id: str = "",
         now_ms: int | None = None,
         approved_steps: list[dict[str, Any]] | None = None,
-        advance_wave: bool = True,
     ) -> dict[str, Any]:
         """Verify an active lease for an individual /rpc step within the current wave."""
         if not isinstance(lease_dict, dict):
             raise ValueError("campaign_lease must be a JSON object")
+        if not isinstance(session_id, str) or len(session_id.strip()) > 256:
+            raise ValueError("session_id must be a string of at most 256 characters")
+        clean_sid = session_id.strip()
         ts = int(now_ms if now_ms is not None else round(time.time() * 1000))
         self._evict_expired(ts)
-        cid, pdig, lease_steps_sha, wave_idx, max_waves, expires_at_ms = self._validate_ledger_lease(
-            lease_dict,
-            ts,
-            require_steps_sha=True,
-            steps_sha_err="STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex steps_sha256",
-        )
         dev_key = (device_id or "mobile").strip().lower()
-        sess_key = f"{dev_key}:{session_id.strip()}" if session_id and session_id.strip() else ""
+        cid = str(lease_dict.get("campaign_id") or "").strip()
+        lease_steps_sha = str(lease_dict.get("steps_sha256") or "").strip().lower()
+        if not _HEX64_RE.fullmatch(lease_steps_sha):
+            raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex steps_sha256")
+        sess_key = f"{dev_key}:{clean_sid}" if clean_sid else ""
         if sess_key:
             active_cid = self._active_session_campaign.get(sess_key)
             if active_cid and active_cid != cid:
@@ -1603,18 +1713,14 @@ class CampaignLeaseLedger:
                 )
         existing = self._entries.get((dev_key, cid))
         if existing is None:
-            if not advance_wave:
-                if wave_idx != 0:
-                    raise ValueError(f"First wave for campaign '{cid}' must have wave_index=0, got {wave_idx}")
-                return {
-                    "campaign_id": cid,
-                    "plan_digest_sha256": pdig,
-                    "steps_sha256": lease_steps_sha,
-                    "expires_at_ms": expires_at_ms,
-                    "max_waves": max_waves,
-                    "last_wave_index": 0,
-                    "approvals_consumed": 1,
-                    "session_key": sess_key,
+            approved_digests: set[str] | None = None
+            if isinstance(approved_steps, list):
+                approved_digests = {
+                    hashlib.sha256(
+                        json.dumps(s, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()
+                    for s in approved_steps
+                    if isinstance(s, dict)
                 }
             self.register_or_verify_wave(
                 lease_dict,
@@ -1625,19 +1731,24 @@ class CampaignLeaseLedger:
             )
             existing = self._entries[(dev_key, cid)]
             existing["steps_sha256"] = lease_steps_sha
-            if isinstance(approved_steps, list):
-                existing["approved_step_digests"] = {
-                    hashlib.sha256(
-                        json.dumps(s, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                    ).hexdigest()
-                    for s in approved_steps
-                    if isinstance(s, dict)
-                }
-            return {k: v for k, v in existing.items() if k != "executed_waves"}
+            if approved_digests is not None:
+                existing["approved_step_digests"] = approved_digests
+            return _snapshot_lease_rec(existing)
         if existing.get("session_key") and sess_key != existing["session_key"]:
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' is locked to a different session"
             )
+        bind_session = not existing.get("session_key") and bool(sess_key)
+        _cid, pdig, lease_steps_sha, wave_idx, max_waves, issued_at_ms, expires_at_ms = (
+            self._parse_and_validate_lease_fields(
+                lease_dict,
+                ts=ts,
+                require_steps_sha=True,
+                conflict_on_window=True,
+            )
+        )
+        if issued_at_ms != int(existing["issued_at_ms"]):
+            raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: issued_at_ms mismatch")
         if expires_at_ms != int(existing["expires_at_ms"]):
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: expired or mismatched lease TTL")
         if not _safe_digest_equal(existing["plan_digest_sha256"], pdig):
@@ -1647,24 +1758,32 @@ class CampaignLeaseLedger:
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: steps_sha256 drift or unbound lease")
         if max_waves != int(existing["max_waves"]) or wave_idx < int(existing["last_wave_index"]) or wave_idx >= max_waves:
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: invalid wave progression")
-        if not existing.get("session_key") and sess_key:
+        if bind_session:
             existing["session_key"] = sess_key
             self._active_session_campaign[sess_key] = cid
-        if advance_wave:
-            existing["last_wave_index"] = wave_idx
-        return {k: v for k, v in existing.items() if k != "executed_waves"}
+        existing["last_wave_index"] = wave_idx
+        return _snapshot_lease_rec(existing)
 
-    def has_active_lease(self, campaign_id: str, *, device_id: str = "mobile", now_ms: int | None = None) -> bool:
+    def get_active_entry(
+        self,
+        campaign_id: str,
+        *,
+        device_id: str = "mobile",
+        now_ms: int | None = None,
+    ) -> dict[str, Any] | None:
         ts = int(now_ms if now_ms is not None else round(time.time() * 1000))
         self._evict_expired(ts)
         key = ((device_id or "mobile").strip().lower(), str(campaign_id or "").strip())
-        return key in self._entries
+        rec = self._entries.get(key)
+        return _snapshot_lease_rec(rec) if rec is not None else None
+
+    def has_active_lease(self, campaign_id: str, *, device_id: str = "mobile", now_ms: int | None = None) -> bool:
+        return self.get_active_entry(campaign_id, device_id=device_id, now_ms=now_ms) is not None
 
 
 _FALLBACK_READONLY_OPS: frozenset[str] = frozenset({
     "ping", "start_bg", "session.open", "launch", "app.launch",
-    "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree",
-    "swipe", "ui.swipe", "screenshot", "ui.screenshot",
+    "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree", "swipe", "ui.swipe", "screenshot", "ui.screenshot",
     "stop_bg", "session.close",
     "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state",
 })
@@ -1677,6 +1796,8 @@ _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset
     "tap", "ui.tap", "type", "ui.type", "ui.replace_text", "deeplink", "app.deeplink",
     "key", "ui.key", "ui.if_present_tap", "guide.annotate", "guide.clear",
 })
+
+_FALLBACK_MOBILE_READONLY_OPS: frozenset[str] = _FALLBACK_READONLY_OPS
 
 _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "tap", "ui.tap", "long_press", "type", "ui.type", "ui.replace_text",
@@ -1707,59 +1828,6 @@ def _strict_duration_ms(val: Any) -> int:
     raise ValueError("invalid duration_ms type")
 
 
-def _validate_phase0_step_fallback(step: dict[str, Any], idx: int, *, slot: str | None = None) -> None:
-    if not isinstance(step, dict):
-        raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: step {idx} must be a JSON object")
-    _reject_forbidden_step_keys(step, f"Phase 0 step {idx}")
-    nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in step.keys())
-    if nested:
-        raise Phase0MutationForbiddenError(
-            f"PHASE0_MUTATION_FORBIDDEN: nested action container key(s) in Phase 0 step {idx}: {sorted(nested)}"
-        )
-    cmd = str(step.get("cmd") or "").strip().lower()
-    if not cmd:
-        raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: Phase 0 step {idx} missing 'cmd'")
-    allowed_ops = (
-        _FALLBACK_READONLY_OPS
-        if (slot or "").strip().lower() == "mobile"
-        else (_FALLBACK_READONLY_OPS | _FALLBACK_DESKTOP_EXTRA_READONLY_OPS)
-    )
-    if cmd in _FALLBACK_MUTATING_OPS or cmd not in allowed_ops:
-        raise Phase0MutationForbiddenError(
-            f"PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly opcode '{cmd}' rejected in step {idx}"
-        )
-    if cmd in ("swipe", "ui.swipe"):
-        try:
-            if all(k in step for k in ("x1", "y1", "x2", "y2")):
-                x1 = _finite_coord_float(step["x1"])
-                y1 = _finite_coord_float(step["y1"])
-                x2 = _finite_coord_float(step["x2"])
-                y2 = _finite_coord_float(step["y2"])
-                dx = x2 - x1
-                dy = y2 - y1
-            elif "dx" in step or "dy" in step:
-                dx = _finite_coord_float(step.get("dx", 0.0))
-                dy = _finite_coord_float(step.get("dy", 0.0))
-            else:
-                dx = 0.0
-                dy = 0.0
-            dur_ms = _strict_duration_ms(step.get("duration_ms", 0))
-            dist = math.hypot(dx, dy)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise Phase0MutationForbiddenError(
-                f"PHASE0_MUTATION_FORBIDDEN: Phase 0 scroll swipe step {idx} has invalid coordinates or duration_ms"
-            ) from exc
-        if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dist)):
-            raise Phase0MutationForbiddenError(
-                f"PHASE0_MUTATION_FORBIDDEN: Phase 0 scroll swipe step {idx} has non-finite coordinates"
-            )
-        if dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
-            raise Phase0MutationForbiddenError(
-                f"PHASE0_MUTATION_FORBIDDEN: swipe step {idx} rejected "
-                f"(dist={dist:.1f}px < {MIN_SCROLL_SWIPE_DIST_PX}, duration_ms={dur_ms} < {MIN_SCROLL_SWIPE_DURATION_MS})"
-            )
-
-
 def _fallback_check_readonly_step(step: Any) -> bool:
     try:
         _validate_phase0_step_fallback(step, 0, slot="mobile")
@@ -1779,7 +1847,6 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
     containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
     if len(containers) > 1 or ("cmd" in doc and containers):
         raise ValueError("PAYLOAD_INVALID: Task payload cannot mix 'cmd', 'steps', 'item_groups', or 'waves'")
-    has_action = False
 
     def _chk_step(s: Any, label: str) -> None:
         if not isinstance(s, dict):
@@ -1823,17 +1890,14 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
 
     if "cmd" in doc:
         _chk_step(doc, "cmd")
-        has_action = True
     if "steps" in doc:
         raw_steps = doc.get("steps")
         if not isinstance(raw_steps, list) or not raw_steps:
             raise ValueError("CWE78_CMD_REJECTED: 'steps' must be a non-empty list")
         for idx, s in enumerate(raw_steps):
             _chk_step(s, f"steps[{idx}]")
-        has_action = True
     if "item_groups" in doc:
         _chk_groups(doc.get("item_groups"), "item_groups")
-        has_action = True
     if "waves" in doc:
         raw_waves = doc.get("waves")
         if not isinstance(raw_waves, list) or not raw_waves:
@@ -1861,21 +1925,61 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
                     _chk_step(s, f"waves[{w_idx}].steps[{s_idx}]")
             else:
                 raise ValueError(f"CWE78_CMD_REJECTED: waves[{w_idx}] must contain item_groups or steps")
-        has_action = True
-    if isinstance(doc.get("goal"), str) and doc["goal"].strip():
-        has_action = True
-    if not has_action:
-        raise ValueError("CWE78_CMD_REJECTED: Task payload must contain an allowlisted 'cmd', 'steps', or 'goal'")
+
+
+def _validate_phase0_step_fallback(step: dict[str, Any], idx: int, *, slot: str | None = None) -> None:
+    if not isinstance(step, dict):
+        raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: step {idx} must be a JSON object")
+    _reject_forbidden_step_keys(step, f"Phase 0 step {idx}")
+    nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in step.keys())
+    if nested:
+        raise Phase0MutationForbiddenError(
+            f"PHASE0_MUTATION_FORBIDDEN: nested action container key(s) in Phase 0 step {idx}: {sorted(nested)}"
+        )
+    cmd = str(step.get("cmd") or "").strip().lower()
+    if not cmd:
+        raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: Phase 0 step {idx} missing 'cmd'")
+    allowed_ops = (
+        _FALLBACK_READONLY_OPS
+        if (slot or "").strip().lower() == "mobile"
+        else (_FALLBACK_READONLY_OPS | _FALLBACK_DESKTOP_EXTRA_READONLY_OPS)
+    )
+    if cmd in _FALLBACK_MUTATING_OPS or cmd not in allowed_ops:
+        raise Phase0MutationForbiddenError(
+            f"PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly opcode '{cmd}' rejected in step {idx}"
+        )
+    if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
+        try:
+            if all(k in step for k in ("x1", "y1", "x2", "y2")):
+                dx = _finite_coord_float(step["x2"]) - _finite_coord_float(step["x1"])
+                dy = _finite_coord_float(step["y2"]) - _finite_coord_float(step["y1"])
+            elif "dx" in step or "dy" in step:
+                dx = _finite_coord_float(step.get("dx", 0.0))
+                dy = _finite_coord_float(step.get("dy", 0.0))
+            else:
+                dx = 0.0
+                dy = 0.0
+            dur_ms = _strict_duration_ms(step.get("duration_ms", 0))
+            dist = math.hypot(dx, dy)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise Phase0MutationForbiddenError(
+                f"PHASE0_MUTATION_FORBIDDEN: Phase 0 scroll swipe step {idx} has invalid coordinates or duration_ms"
+            ) from exc
+        if not (math.isfinite(dx) and math.isfinite(dy) and math.isfinite(dist)):
+            raise Phase0MutationForbiddenError(
+                f"PHASE0_MUTATION_FORBIDDEN: Phase 0 scroll swipe step {idx} has non-finite coordinates"
+            )
+        if dist < MIN_SCROLL_SWIPE_DIST_PX or dur_ms < MIN_SCROLL_SWIPE_DURATION_MS:
+            raise Phase0MutationForbiddenError(
+                f"PHASE0_MUTATION_FORBIDDEN: swipe step {idx} rejected "
+                f"(dist={dist:.1f}px < {MIN_SCROLL_SWIPE_DIST_PX}, duration_ms={dur_ms} < {MIN_SCROLL_SWIPE_DURATION_MS})"
+            )
 
 
 def _is_mutating_rpc_payload(payload: dict[str, Any], *, slot: str | None = "mobile") -> bool:
     if not isinstance(payload, dict):
         return True
-    if any(str(k).strip().lower() in _ACTION_CONTAINER_KEYS for k in payload.keys()):
-        return True
-    try:
-        _reject_forbidden_step_keys(payload, "rpc step")
-    except Phase0MutationForbiddenError:
+    if _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in payload.keys()):
         return True
     if _chaos_crypto is not None:
         try:
@@ -1916,6 +2020,37 @@ def _node_matches_fallback(node: Any, target: str) -> bool:
     return False
 
 
+def _check_empty_bool_precondition(
+    pre: dict[str, Any],
+    obs: dict[str, Any],
+    *,
+    pre_key: str,
+    bool_key: str,
+    len_key: str,
+    text_key: str,
+    mismatch_code: str,
+    expected_summary: dict[str, Any],
+) -> tuple[bool, str | None]:
+    exp_empty = bool(pre[pre_key])
+    expected_summary[bool_key] = exp_empty
+    if bool_key in obs:
+        if not isinstance(obs[bool_key], bool):
+            return False, mismatch_code
+        obs_empty = obs[bool_key]
+    elif len_key in obs:
+        try:
+            obs_empty = _require_strict_int(obs[len_key], len_key) == 0
+        except ValueError:
+            return False, mismatch_code
+    elif text_key in obs:
+        obs_empty = len(str(obs.get(text_key) or "")) == 0
+    else:
+        return False, mismatch_code
+    if obs_empty != exp_empty:
+        return False, mismatch_code
+    return True, None
+
+
 def _evaluate_item_preconditions_fallback(
     preconditions: dict[str, Any] | None,
     observed_state: dict[str, Any] | None,
@@ -1936,23 +2071,18 @@ def _evaluate_item_preconditions_fallback(
         if str(obs.get("header") or "").strip() != exp_hdr:
             return False, "PRECONDITION_MISMATCH:expect_header", expected_summary, obs
     if "expect_empty_composer" in pre:
-        exp_empty = bool(pre["expect_empty_composer"])
-        expected_summary["composer_empty"] = exp_empty
-        if "composer_empty" in obs:
-            if not isinstance(obs["composer_empty"], bool):
-                return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
-            obs_empty = obs["composer_empty"]
-        elif "composer_text_len" in obs:
-            try:
-                obs_empty = _require_strict_int(obs["composer_text_len"], "composer_text_len") == 0
-            except ValueError:
-                return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
-        elif "composer_text" in obs:
-            obs_empty = len(str(obs.get("composer_text") or "")) == 0
-        else:
-            return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
-        if obs_empty != exp_empty:
-            return False, "PRECONDITION_MISMATCH:expect_empty_composer", expected_summary, obs
+        ok, err = _check_empty_bool_precondition(
+            pre,
+            obs,
+            pre_key="expect_empty_composer",
+            bool_key="composer_empty",
+            len_key="composer_text_len",
+            text_key="composer_text",
+            mismatch_code="PRECONDITION_MISMATCH:expect_empty_composer",
+            expected_summary=expected_summary,
+        )
+        if not ok:
+            return False, err, expected_summary, obs
     if "forbid_unread_drift" in pre and bool(pre["forbid_unread_drift"]):
         expected_summary["unread_badge_delta"] = 0
         if "unread_badge_delta" not in obs and "unread_drift" not in obs:
@@ -1986,23 +2116,18 @@ def _evaluate_item_preconditions_fallback(
         if str(obs.get("focused_role") or "").strip() != exp_role:
             return False, "PRECONDITION_MISMATCH:expect_focused_role", expected_summary, obs
     if "expect_empty_input" in pre:
-        exp_empty_in = bool(pre["expect_empty_input"])
-        expected_summary["input_empty"] = exp_empty_in
-        if "input_empty" in obs:
-            if not isinstance(obs["input_empty"], bool):
-                return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
-            obs_empty_in = obs["input_empty"]
-        elif "input_text_len" in obs:
-            try:
-                obs_empty_in = _require_strict_int(obs["input_text_len"], "input_text_len") == 0
-            except ValueError:
-                return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
-        elif "input_text" in obs:
-            obs_empty_in = len(str(obs.get("input_text") or "")) == 0
-        else:
-            return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
-        if obs_empty_in != exp_empty_in:
-            return False, "PRECONDITION_MISMATCH:expect_empty_input", expected_summary, obs
+        ok, err = _check_empty_bool_precondition(
+            pre,
+            obs,
+            pre_key="expect_empty_input",
+            bool_key="input_empty",
+            len_key="input_text_len",
+            text_key="input_text",
+            mismatch_code="PRECONDITION_MISMATCH:expect_empty_input",
+            expected_summary=expected_summary,
+        )
+        if not ok:
+            return False, err, expected_summary, obs
     if "expect_element_text" in pre:
         exp_txt = str(pre["expect_element_text"] or "").strip()
         expected_summary["element_text"] = exp_txt
@@ -2023,6 +2148,21 @@ def _lease_err_code(msg: str) -> str:
     if "PLAN_DIGEST_MISMATCH" in msg:
         return "PLAN_DIGEST_MISMATCH"
     return "UNLEASED_MUTATION_FORBIDDEN"
+
+
+def _campaign_error_response(
+    exc: Exception,
+    *,
+    error_prefix: str = "",
+    prefer_exc_code: bool = False,
+) -> tuple[int, str, dict[str, Any]]:
+    msg = str(exc)
+    if isinstance(exc, CampaignLedgerFullError):
+        return 503, "Service Unavailable", {"ok": False, "error_code": "CAMPAIGN_LEDGER_FULL", "error": msg}
+    if isinstance(exc, CampaignBudgetConflictError):
+        return 409, "Conflict", {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": msg}
+    err_code = getattr(exc, "code", _lease_err_code(msg)) if prefer_exc_code else _lease_err_code(msg)
+    return 403, "Forbidden", {"ok": False, "error_code": err_code, "error": f"{error_prefix}{msg}"}
 
 
 def _verify_plaintext_rpc_step_digest(
@@ -2051,47 +2191,97 @@ def _verify_plaintext_rpc_step_digest(
         step_sha = hashlib.sha256(
             json.dumps(rpc_step, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         ).hexdigest()
-        matched = False
-        for d in approved_digests:
-            if _safe_digest_equal(step_sha, d):
-                matched = True
-        if matched:
+        if step_sha in approved_digests:
             return
     raise ValueError("STEPS_DIGEST_MISMATCH: /rpc payload does not match campaign_lease.steps_sha256")
 
 
+def _validate_plaintext_container_keys(doc: dict[str, Any], label: str, *, require_list_steps: bool = False) -> None:
+    seen_containers: list[str] = []
+    for k, v in doc.items():
+        ks = str(k)
+        kn = ks.strip().lower()
+        if kn not in _ACTION_CONTAINER_KEYS:
+            continue
+        if kn == "waves":
+            if v is None:
+                raise ValueError(f"PAYLOAD_INVALID: 'waves' cannot be null on {label}.")
+            raise ValueError(f"PAYLOAD_INVALID: Unsupported 'waves' container on {label}.")
+        if ks != kn:
+            raise ValueError(f"PAYLOAD_INVALID: Non-canonical container key {ks!r} on {label}.")
+        seen_containers.append(kn)
+        if kn == "item_groups" and not isinstance(v, list):
+            raise ValueError("PAYLOAD_INVALID: 'item_groups' must be a JSON array.")
+        if kn == "steps" and require_list_steps and not isinstance(v, list):
+            raise ValueError("PAYLOAD_INVALID: 'steps' must be a JSON array.")
+    if len(seen_containers) > 1 or ("cmd" in doc and seen_containers):
+        raise ValueError(
+            f"PAYLOAD_INVALID: {label} cannot mix 'cmd' with container key(s) {seen_containers}."
+        )
+
+
 def _reject_nested_containers_in_doc(doc: dict[str, Any], label: str = "payload") -> None:
-    def _chk(step: Any, s_label: str) -> None:
-        if isinstance(step, dict):
-            nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in step.keys())
+    def _chk_val(val: Any, v_label: str, depth: int = 0) -> None:
+        if depth > 16:
+            raise ValueError(f"PAYLOAD_INVALID: excessive nesting depth in {v_label}")
+        if isinstance(val, dict):
+            nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in val.keys())
             if nested:
-                raise ValueError(f"PAYLOAD_INVALID: nested action container key(s) forbidden in {s_label}: {sorted(nested)}")
+                raise ValueError(
+                    f"PAYLOAD_INVALID: nested action container key(s) forbidden in {v_label}: {sorted(nested)}"
+                )
+            for dk, dv in val.items():
+                if isinstance(dv, (dict, list)):
+                    _chk_val(dv, f"{v_label}.{dk}", depth + 1)
+        elif isinstance(val, list):
+            for idx, item in enumerate(val):
+                if isinstance(item, (dict, list)):
+                    _chk_val(item, f"{v_label}[{idx}]", depth + 1)
 
     def _chk_groups(groups: Any, g_label: str) -> None:
         if isinstance(groups, list):
             for g_idx, grp in enumerate(groups):
                 if isinstance(grp, dict):
-                    for s_idx, step in enumerate(grp.get("steps") or [] if isinstance(grp.get("steps"), list) else []):
-                        _chk(step, f"{g_label}[{g_idx}].steps[{s_idx}]")
-                    for r_idx, rstep in enumerate(grp.get("recovery_nav") or [] if isinstance(grp.get("recovery_nav"), list) else []):
-                        _chk(rstep, f"{g_label}[{g_idx}].recovery_nav[{r_idx}]")
+                    bad_grp = {"item_groups", "waves"}.intersection(
+                        str(k).strip().lower() for k in grp.keys()
+                    )
+                    if bad_grp:
+                        raise ValueError(
+                            f"PAYLOAD_INVALID: nested action container key(s) forbidden in {g_label}[{g_idx}]: {sorted(bad_grp)}"
+                        )
+                    for gk, gv in grp.items():
+                        gkn = str(gk).strip().lower()
+                        if gkn == "steps" and isinstance(gv, list):
+                            for s_idx, step in enumerate(gv):
+                                _chk_val(step, f"{g_label}[{g_idx}].steps[{s_idx}]")
+                        elif gkn == "recovery_nav" and isinstance(gv, list):
+                            for r_idx, rstep in enumerate(gv):
+                                _chk_val(rstep, f"{g_label}[{g_idx}].recovery_nav[{r_idx}]")
 
-    if isinstance(doc.get("steps"), list):
-        for idx, step in enumerate(doc["steps"]):
-            _chk(step, f"{label}.steps[{idx}]")
-    if isinstance(doc.get("item_groups"), list):
-        _chk_groups(doc["item_groups"], f"{label}.item_groups")
-    if isinstance(doc.get("waves"), list):
-        for w_idx, w in enumerate(doc["waves"]):
-            if isinstance(w, dict):
-                if isinstance(w.get("steps"), list):
-                    for s_idx, step in enumerate(w["steps"]):
-                        _chk(step, f"{label}.waves[{w_idx}].steps[{s_idx}]")
-                if isinstance(w.get("scroll_steps"), list):
-                    for s_idx, step in enumerate(w["scroll_steps"]):
-                        _chk(step, f"{label}.waves[{w_idx}].scroll_steps[{s_idx}]")
-                if isinstance(w.get("item_groups"), list):
-                    _chk_groups(w["item_groups"], f"{label}.waves[{w_idx}].item_groups")
+    for tk, tv in doc.items():
+        tkn = str(tk).strip().lower()
+        if tkn == "steps" and isinstance(tv, list):
+            for idx, step in enumerate(tv):
+                _chk_val(step, f"{label}.steps[{idx}]")
+        elif tkn == "item_groups" and isinstance(tv, list):
+            _chk_groups(tv, f"{label}.item_groups")
+        elif tkn == "waves" and isinstance(tv, list):
+            for w_idx, w in enumerate(tv):
+                if isinstance(w, dict):
+                    if any(str(k).strip().lower() == "waves" for k in w.keys()):
+                        raise ValueError(
+                            f"PAYLOAD_INVALID: nested action container key(s) forbidden in {label}.waves[{w_idx}]: ['waves']"
+                        )
+                    for wk, wv in w.items():
+                        wkn = str(wk).strip().lower()
+                        if wkn == "steps" and isinstance(wv, list):
+                            for s_idx, step in enumerate(wv):
+                                _chk_val(step, f"{label}.waves[{w_idx}].steps[{s_idx}]")
+                        elif wkn == "scroll_steps" and isinstance(wv, list):
+                            for s_idx, step in enumerate(wv):
+                                _chk_val(step, f"{label}.waves[{w_idx}].scroll_steps[{s_idx}]")
+                        elif wkn == "item_groups" and isinstance(wv, list):
+                            _chk_groups(wv, f"{label}.waves[{w_idx}].item_groups")
 
 
 def _verify_plaintext_lease_digests(
@@ -2099,58 +2289,43 @@ def _verify_plaintext_lease_digests(
     lease_obj: dict[str, Any],
 ) -> None:
     """Verify steps_sha256 (and plan_digest_sha256 when approved_items given) on plaintext /batch or Drive tasks."""
-    containers = [k for k in ("steps", "item_groups", "waves") if k in doc]
-    if len(containers) > 1 or ("cmd" in doc and containers):
-        mixed = ["cmd", *containers] if "cmd" in doc else containers
-        raise ValueError(f"STEPS_DIGEST_MISMATCH: payload cannot mix action containers {mixed}")
-    if _chaos_crypto is not None:
-        if any(k in doc for k in ("cmd", "steps", "item_groups", "waves")):
-            _chaos_crypto.validate_task_commands_v3(doc, "mobile")
-    else:
-        _fallback_validate_mobile_task(doc)
-    _reject_nested_containers_in_doc(doc, "task payload")
-
+    containers = [k for k in ("steps", "item_groups", "waves") if doc.get(k) is not None]
+    if len(containers) > 1:
+        raise ValueError(f"STEPS_DIGEST_MISMATCH: payload cannot mix action containers {containers}")
+    if "cmd" in doc and any(k in doc for k in ("steps", "item_groups", "waves")):
+        raise ValueError("STEPS_DIGEST_MISMATCH: payload cannot mix top-level 'cmd' with action containers")
+    if doc.get("waves") is not None:
+        raise ValueError("STEPS_DIGEST_MISMATCH: unsupported plaintext 'waves' container")
     lease_steps_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
     if not _HEX64_RE.fullmatch(lease_steps_sha):
         raise ValueError("STEPS_DIGEST_MISMATCH: campaign_lease requires 64-hex steps_sha256")
     if isinstance(doc.get("item_groups"), list):
-        actual_steps_sha = (
-            _chaos_crypto.compute_steps_sha256({"item_groups": doc["item_groups"]})
-            if _chaos_crypto is not None
-            else _canonical_steps_sha256_fallback(doc["item_groups"])
-        )
+        if _chaos_crypto is not None:
+            _chaos_crypto.validate_task_commands_v3({"item_groups": doc["item_groups"]}, "mobile")
+            actual_steps_sha = _chaos_crypto.compute_steps_sha256({"item_groups": doc["item_groups"]})
+        else:
+            actual_steps_sha = _canonical_steps_sha256_fallback(doc["item_groups"])
         if not _safe_digest_equal(lease_steps_sha, actual_steps_sha):
             raise ValueError("STEPS_DIGEST_MISMATCH: item_groups digest does not match campaign_lease.steps_sha256")
-    elif isinstance(doc.get("waves"), list):
-        actual_steps_sha = (
-            _chaos_crypto.compute_steps_sha256({"waves": doc["waves"]})
-            if _chaos_crypto is not None
-            else _canonical_steps_sha256_fallback(doc["waves"])
-        )
-        if not _safe_digest_equal(lease_steps_sha, actual_steps_sha):
-            raise ValueError("STEPS_DIGEST_MISMATCH: waves digest does not match campaign_lease.steps_sha256")
     elif isinstance(doc.get("steps"), list):
-        actual_steps_sha = (
-            _chaos_crypto.compute_steps_sha256({"steps": doc["steps"]})
-            if _chaos_crypto is not None
-            else _canonical_steps_sha256_fallback(doc["steps"])
-        )
+        if _chaos_crypto is not None:
+            actual_steps_sha = _chaos_crypto.compute_steps_sha256({"steps": doc["steps"]})
+        else:
+            actual_steps_sha = _canonical_steps_sha256_fallback(doc["steps"])
         if not _safe_digest_equal(lease_steps_sha, actual_steps_sha):
             raise ValueError("STEPS_DIGEST_MISMATCH: steps digest does not match campaign_lease.steps_sha256")
     if "approved_items" in doc:
-        approved_items = doc.get("approved_items")
-        if approved_items is None:
-            approved_items = doc.get("waves") or doc.get("item_groups") or doc.get("steps") or []
         pdig = str(lease_obj.get("plan_digest_sha256") or "").strip().lower()
         if not _HEX64_RE.fullmatch(pdig):
             raise ValueError("PLAN_DIGEST_MISMATCH: campaign_lease requires 64-hex plan_digest_sha256")
-        actual_pdig = (
-            _chaos_crypto.compute_plan_digest_sha256(approved_items)
-            if _chaos_crypto is not None
-            else _canonical_plan_digest_sha256_fallback(approved_items)
-        )
-        if not _safe_digest_equal(pdig, actual_pdig):
-            raise ValueError("PLAN_DIGEST_MISMATCH: approved_items digest does not match campaign_lease.plan_digest_sha256")
+        if doc["approved_items"] is not None:
+            actual_pdig = (
+                _chaos_crypto.compute_plan_digest_sha256(doc["approved_items"])
+                if _chaos_crypto is not None
+                else _canonical_plan_digest_sha256_fallback(doc["approved_items"])
+            )
+            if not _safe_digest_equal(pdig, actual_pdig):
+                raise ValueError("PLAN_DIGEST_MISMATCH: approved_items digest does not match campaign_lease.plan_digest_sha256")
 
 
 def _reject_forbidden_step_keys(obj: Any, label: str = "payload", *, _depth: int = 0) -> None:
@@ -2219,15 +2394,46 @@ def _reject_mixed_envelope_fields(outer: dict[str, Any], env_v2: dict[str, Any])
             raise ValueError("ChaosEnvelope v2 wrapper cannot carry campaign_lease or phase")
     elif outer is not env_v2 and "campaign_lease" in outer:
         raise ValueError("ChaosEnvelope v3 wrapper cannot carry unsigned outer campaign_lease")
-    if outer is not env_v2 and "phase" in outer and outer.get("phase") is not None:
-        if not isinstance(outer["phase"], str):
-            raise ValueError("Envelope wrapper phase must be a string")
-        outer_phase = outer["phase"].strip().upper()
-        inner_phase = str(env_v2.get("phase") or "").strip().upper()
-        if outer_phase != inner_phase:
-            raise ValueError(
-                f"Conflicting outer phase ({outer_phase!r}) and envelope phase ({inner_phase!r})"
-            )
+
+
+def _validate_envelope_wrapper_consistency(outer: dict[str, Any], env: dict[str, Any]) -> None:
+    """Reject dual v2+v3 envelope wrappers and conflicting outer/envelope target_slot or phase."""
+    if outer.get("chaos_envelope_v2") is not None and outer.get("chaos_envelope_v3") is not None:
+        raise ValueError("Cannot supply both chaos_envelope_v2 and chaos_envelope_v3")
+    if outer is not env:
+        if "target_slot" in outer and outer["target_slot"] is not None:
+            raw_outer_slot = outer["target_slot"]
+            if not isinstance(raw_outer_slot, str):
+                raise ValueError("Conflicting outer and envelope target_slot")
+            if raw_outer_slot.strip().lower() != _resolve_envelope_target_slot(env):
+                raise ValueError("Conflicting outer and envelope target_slot")
+        if (
+            "phase" in outer
+            and outer["phase"] is not None
+            and "phase" in env
+            and env["phase"] is not None
+        ):
+            if str(outer["phase"]).strip().upper() != str(env["phase"]).strip().upper():
+                raise ValueError("Conflicting outer and envelope phase")
+
+
+def _check_investigate_envelope_guard(outer: dict[str, Any], env: dict[str, Any], phase: str) -> None:
+    if phase != "INVESTIGATE":
+        return
+    try:
+        has_mut = _opt_strict_bool(outer, "contains_mutations", False) or _opt_strict_bool(
+            env, "contains_mutations", False
+        )
+    except ValueError as exc:
+        raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: {exc}") from exc
+    if has_mut:
+        raise Phase0MutationForbiddenError(
+            "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
+        )
+    if outer.get("campaign_lease") is not None or env.get("campaign_lease") is not None:
+        raise Phase0MutationForbiddenError(
+            "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease"
+        )
 
 
 def _validate_phase0_relay_payload(
@@ -2236,60 +2442,56 @@ def _validate_phase0_relay_payload(
     slot: str | None = "mobile",
     allow_goal: bool = False,
 ) -> None:
-    if bool(payload.get("contains_mutations", False)):
-        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: contains_mutations=True rejected in INVESTIGATE")
-    if "campaign_lease" in payload and payload.get("campaign_lease") is not None:
-        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: campaign_lease forbidden in INVESTIGATE")
+    try:
+        if _opt_strict_bool(payload, "contains_mutations", False):
+            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: contains_mutations=True rejected in INVESTIGATE")
+    except ValueError as exc:
+        raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: {exc}") from exc
+    if payload.get("campaign_lease") is not None:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease")
     _reject_forbidden_step_keys(payload, "Phase 0 payload")
-    if "waves" in payload:
-        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] forbidden in INVESTIGATE")
-    if "cmd" in payload and any(k in payload for k in ("steps", "item_groups", "waves")):
-        raise Phase0MutationForbiddenError(
-            "PHASE0_MUTATION_FORBIDDEN: cannot mix 'cmd' with 'steps', 'item_groups', or 'waves' in INVESTIGATE"
-        )
     env_v2 = extract_chaos_envelope_v2(payload)
     if env_v2 is not None:
-        if "campaign_lease" in env_v2 and env_v2.get("campaign_lease") is not None:
-            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: campaign_lease forbidden in INVESTIGATE")
-        if payload is not env_v2 and "phase" in payload and payload.get("phase") is not None:
-            if not isinstance(payload["phase"], str):
-                raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: invalid outer phase in INVESTIGATE")
-            if payload["phase"].strip().upper() != str(env_v2.get("phase") or "").strip().upper():
-                raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: conflicting outer and envelope phase")
         _reject_forbidden_step_keys(env_v2, "Phase 0 envelope")
-        if bool(env_v2.get("contains_mutations", False)):
-            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations")
-        if "item_groups" in env_v2:
+        try:
+            if _opt_strict_bool(env_v2, "contains_mutations", False):
+                raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations")
+        except ValueError as exc:
+            raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: {exc}") from exc
+        if env_v2.get("campaign_lease") is not None:
+            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE cannot attach campaign_lease")
+        env_norm_keys = {str(k).strip().lower() for k in env_v2.keys()}
+        if "item_groups" in env_norm_keys:
             raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
-        if "waves" in env_v2:
-            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] forbidden in INVESTIGATE")
+        if "waves" in env_norm_keys:
+            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] rejected in INVESTIGATE")
+    payload_norm_keys = {str(k).strip().lower() for k in payload.keys()}
+    if "item_groups" in payload_norm_keys:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
+    if "waves" in payload_norm_keys:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: waves[] rejected in INVESTIGATE")
+    if "cmd" in payload_norm_keys and "steps" in payload_norm_keys:
+        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: cannot mix 'cmd' and 'steps' in INVESTIGATE")
     if _chaos_crypto is not None:
-        if any(k in payload for k in ("cmd", "steps", "item_groups", "waves")):
+        if payload_norm_keys.intersection({"cmd", "steps", "item_groups", "waves"}):
             try:
-                _reject_nested_containers_in_doc(payload, "Phase 0 payload")
                 _chaos_crypto.validate_phase0_investigate_steps(payload, slot=slot)
-            except (ValueError, _chaos_crypto.ReadOnlyViolationError) as exc:
+            except _chaos_crypto.ReadOnlyViolationError as exc:
                 raise Phase0MutationForbiddenError(str(exc)) from exc
             return
-        if env_v2 is not None:
-            return
-        if allow_goal and isinstance(payload.get("goal"), str) and payload["goal"].strip():
+        if env_v2 is not None or (allow_goal and isinstance(payload.get("goal"), str) and payload["goal"].strip()):
             return
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE requires at least one read-only step")
-    if "item_groups" in payload:
-        raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups[] rejected in INVESTIGATE")
-    if env_v2 is not None and not any(k in payload for k in ("cmd", "steps")):
+    if env_v2 is not None and not payload_norm_keys.intersection({"cmd", "steps"}):
         return
     extracted: list[Any] = []
     if "cmd" in payload:
         extracted.append(payload)
     if "steps" in payload:
-        if not isinstance(payload["steps"], list) or not payload["steps"]:
-            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: 'steps' must be a non-empty JSON array")
+        if not isinstance(payload["steps"], list):
+            raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: 'steps' must be a JSON array")
         extracted.extend(payload["steps"])
     if not extracted:
-        if allow_goal and isinstance(payload.get("goal"), str) and payload["goal"].strip():
-            return
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: INVESTIGATE requires at least one read-only step")
     for idx, step in enumerate(extracted):
         _validate_phase0_step_fallback(step, idx, slot=slot)
@@ -2314,11 +2516,13 @@ class RelayState:
         self.desktop_writer: asyncio.StreamWriter | None = None
         self.phone_meta: dict[str, Any] | None = None
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_owners: dict[str, tuple[asyncio.StreamWriter, str]] = {}
         self.write_lock = asyncio.Lock()
         self._writer_locks: weakref.WeakKeyDictionary[asyncio.StreamWriter, asyncio.Lock] = (
             weakref.WeakKeyDictionary()
         )
         self.task_lock = asyncio.Lock()
+        self.desktop_task_lock = asyncio.Lock()
         self.bg_display_active: bool = False
         self.last_phone_activity: float = 0.0
         self.active_runs: int = 0
@@ -2330,6 +2534,21 @@ class RelayState:
         self.passthrough_campaign_ledger = CampaignLeaseLedger()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._rejected_drive_files: dict[str, None] = {}
+        self._state_save_lock = threading.Lock()
+        self._state_seq_lock = threading.Lock()
+        self._state_save_async_lock = asyncio.Lock()
+        self._drive_sync_lock = asyncio.Lock()
+        self._drive_sync_dirty = False
+        self._drive_sync_task: asyncio.Task[Any] | None = None
+        self._state_save_seq: int = 0
+        self._state_written_seq: int = 0
+        self._disconnect_epoch: dict[str, int] = {"mobile": 0, "desktop": 0}
+        self._drive_client = DriveOAuthClient()
+        self._active_connections: int = 0
+        self._active_general_connections: int = 0
+        self._active_authed_ws: int = 0
+        self._active_reserved_preauth_ws: int = 0
+        self._max_connections: int = _max_active_connections()
         self._clock_ms: Callable[[], int] = clock_ms or (lambda: int(round(time.time() * 1000)))
         self.devices_state_path: Path = (
             Path(devices_state_path) if devices_state_path is not None else _default_devices_state_path()
@@ -2381,6 +2600,10 @@ class RelayState:
     def is_mobile_online(self) -> bool:
         mob = self.devices["mobile"]
         return bool(self.phone_writer is not None and not mob.get("disconnected_by_user", False))
+
+    def is_desktop_ws_online(self) -> bool:
+        desk = self.devices["desktop"]
+        return bool(self.desktop_writer is not None and not desk.get("disconnected_by_user", False))
 
     def is_desktop_online(self, now_ms: int | None = None) -> bool:
         desk = self.devices["desktop"]
@@ -2454,36 +2677,63 @@ class RelayState:
 
         return [mob_entry, desk_entry]
 
-    def save_devices_state(self) -> None:
-        tmp_path: Path | None = None
-        try:
-            self.devices_state_path.parent.mkdir(parents=True, exist_ok=True)
+    def _snapshot_devices_state_bytes(
+        self,
+        devices_override: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[int, bytes]:
+        with self._state_seq_lock:
+            self._state_save_seq += 1
+            seq = self._state_save_seq
             doc = {
                 "schema": "chaos-relay-devices-state/v1.3",
                 "updated_at_ms": self.now_ms(),
-                "devices": self.devices,
+                "devices": self.devices if devices_override is None else devices_override,
             }
             raw = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(self.devices_state_path.parent),
-                prefix=".chaos_devices_state.",
-                suffix=".tmp",
-            )
-            tmp_path = Path(tmp_name)
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.devices_state_path)
-            tmp_path = None
-        except Exception as exc:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            print(f"[devices_state] save warning: {exc}", file=sys.stderr, flush=True)
+            return seq, raw
+
+    def _write_devices_state_bytes(self, seq: int, raw: bytes) -> None:
+        tmp_path: Path | None = None
+        with self._state_save_lock:
+            if seq <= self._state_written_seq:
+                return
+            try:
+                self.devices_state_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(self.devices_state_path.parent),
+                    prefix=".chaos_devices_state.",
+                    suffix=".tmp",
+                )
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, self.devices_state_path)
+                tmp_path = None
+                self._state_written_seq = seq
+            except Exception as exc:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                print(f"[devices_state] save warning: {exc}", file=sys.stderr, flush=True)
+
+    async def _flush_devices_state_bytes_async(self, seq: int, raw: bytes) -> None:
+        async with self._state_save_async_lock:
+            if seq <= self._state_written_seq:
+                return
+            await asyncio.to_thread(self._write_devices_state_bytes, seq, raw)
+
+    def save_devices_state(self) -> None:
+        seq, raw = self._snapshot_devices_state_bytes()
+        self._write_devices_state_bytes(seq, raw)
+
+    async def save_devices_state_async(self) -> None:
+        seq, raw = self._snapshot_devices_state_bytes()
+        await self._flush_devices_state_bytes_async(seq, raw)
 
     def _load_devices_state(self) -> None:
         try:
@@ -2541,11 +2791,11 @@ async def _ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: byt
     await writer.drain()
 
 
-def _unmask_ws_payload(data: bytes, mask: bytes, chunk_size: int = 262_144) -> bytes:
+def _unmask_ws_payload(data: bytes, mask: bytes, chunk_size: int = 65_536) -> bytes:
     if len(mask) != 4:
         raise ValueError("WebSocket mask must be 4 bytes")
-    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0 or (chunk_size % 4) != 0:
-        raise ValueError("chunk_size must be a positive integer multiple of 4")
+    if chunk_size <= 0 or (chunk_size % 4) != 0:
+        raise ValueError("chunk_size must be a positive multiple of 4")
     n = len(data)
     if n == 0:
         return b""
@@ -2577,21 +2827,26 @@ def _unmask_ws_payload(data: bytes, mask: bytes, chunk_size: int = 262_144) -> b
     return bytes(out)
 
 
-async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes]:
+async def _ws_read_frame(
+    reader: asyncio.StreamReader,
+    max_payload_bytes: int = MAX_MESSAGE_BYTES,
+) -> tuple[bool, int, bytes]:
     b0, b1 = await reader.readexactly(2)
-    if b0 & 0x70:
+    if (b0 & 0x70) != 0:
         raise _WsProtocolError("WebSocket RSV bits must be 0")
     fin = (b0 & 0x80) != 0
     opcode = b0 & 0x0F
     if (0x3 <= opcode <= 0x7) or opcode >= 0xB:
-        raise _WsProtocolError(f"Reserved WebSocket opcode: {opcode:#x}")
+        raise _WsProtocolError("Reserved WebSocket opcode")
     masked = (b1 & 0x80) != 0
     length = b1 & 0x7F
+    if opcode >= 0x8 and (not fin or length > 125):
+        raise _WsProtocolError("Invalid WebSocket control frame")
     if length == 126:
         (length,) = struct.unpack("!H", await reader.readexactly(2))
     elif length == 127:
         (length,) = struct.unpack("!Q", await reader.readexactly(8))
-    if length > MAX_MESSAGE_BYTES:
+    if length > max_payload_bytes:
         raise ValueError("Frame too large")
     mask = await reader.readexactly(4) if masked else b""
     raw_data = await reader.readexactly(length)
@@ -2600,12 +2855,12 @@ async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[bool, int, bytes
     return fin, opcode, raw_data
 
 
-async def _send_ws_frame_locked(
+async def _send_ws_frames_locked(
     state: RelayState,
     writer: asyncio.StreamWriter,
-    opcode: int,
-    payload: bytes,
+    frames: list[tuple[int, bytes]],
     timeout_s: float = WS_SEND_TIMEOUT_S,
+    pre_send_check: Callable[[], bool] | None = None,
 ) -> None:
     if writer.is_closing():
         raise ConnectionError("WebSocket writer is closing")
@@ -2617,7 +2872,140 @@ async def _send_ws_frame_locked(
         async with lock:
             if writer.is_closing():
                 raise ConnectionError("WebSocket writer is closing")
-            await _ws_send_frame(writer, opcode, payload)
+            if pre_send_check is not None and not pre_send_check():
+                raise ConnectionError("WebSocket writer no longer active")
+            for opcode, payload in frames:
+                await _ws_send_frame(writer, opcode, payload)
+
+
+async def _send_ws_frame_locked(
+    state: RelayState,
+    writer: asyncio.StreamWriter,
+    opcode: int,
+    payload: bytes,
+    timeout_s: float = WS_SEND_TIMEOUT_S,
+    pre_send_check: Callable[[], bool] | None = None,
+) -> None:
+    await _send_ws_frames_locked(
+        state,
+        writer,
+        [(opcode, payload)],
+        timeout_s=timeout_s,
+        pre_send_check=pre_send_check,
+    )
+
+
+def _fail_pending_for_writer(state: RelayState, writer: asyncio.StreamWriter, error_msg: str) -> None:
+    req_ids = [
+        req_id
+        for req_id, (owner_writer, _slot) in list(state._pending_owners.items())
+        if owner_writer is writer
+    ]
+    for req_id in req_ids:
+        state._pending_owners.pop(req_id, None)
+        fut = state.pending.pop(req_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result({"ok": False, "error": error_msg})
+
+
+def _fail_pending_for_slot(state: RelayState, slot: str, error_msg: str) -> None:
+    req_ids = [
+        req_id
+        for req_id, (_owner_writer, owner_slot) in list(state._pending_owners.items())
+        if owner_slot == slot
+    ]
+    for req_id in req_ids:
+        state._pending_owners.pop(req_id, None)
+        fut = state.pending.pop(req_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result({"ok": False, "error": error_msg})
+
+
+async def send_slot_action(
+    state: RelayState,
+    slot: str,
+    payload: dict[str, Any],
+    timeout_s: float = 20.0,
+    max_timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Send a single JSON action command (or blind ChaosEnvelope v2/v3) to the connected device slot."""
+    if slot not in VALID_DEVICE_SLOTS:
+        return {"ok": False, "error": f"Invalid slot {slot!r}"}
+
+    is_mobile = slot == "mobile"
+    disc_msg = PHONE_DISCONNECTED_MSG if is_mobile else DESKTOP_DISCONNECTED_MSG
+    label = "Phone" if is_mobile else "Desktop"
+    target_writer = state.phone_writer if is_mobile else state.desktop_writer
+    if target_writer is None or state.devices[slot].get("disconnected_by_user", False):
+        return {"ok": False, "error": disc_msg}
+
+    eff_timeout = max(1.0, min(max_timeout_s, float(timeout_s)))
+    if "timeout_ms" in payload and not isinstance(payload["timeout_ms"], bool):
+        try:
+            raw_timeout_s = float(payload["timeout_ms"]) / 1000.0
+            if math.isfinite(raw_timeout_s):
+                eff_timeout = min(max_timeout_s, max(1.0, raw_timeout_s))
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    req_id = str(uuid.uuid4())
+    fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    state.pending[req_id] = fut
+    state._pending_owners[req_id] = (target_writer, slot)
+    try:
+        cur_writer = state.phone_writer if is_mobile else state.desktop_writer
+        if cur_writer is not target_writer or state.devices[slot].get("disconnected_by_user", False):
+            raise ConnectionError(disc_msg)
+        frame = json.dumps({"type": "rpc", "id": req_id, "payload": payload}).encode("utf-8")
+        try:
+            await _send_ws_frame_locked(
+                state,
+                target_writer,
+                1,
+                frame,
+                pre_send_check=lambda: (
+                    (state.phone_writer if is_mobile else state.desktop_writer) is target_writer
+                    and not state.devices[slot].get("disconnected_by_user", False)
+                    and not fut.done()
+                ),
+            )
+        except asyncio.TimeoutError:
+            if (state.phone_writer if is_mobile else state.desktop_writer) is target_writer:
+                if is_mobile:
+                    state.phone_writer = None
+                    state.phone_meta = None
+                    state.bg_display_active = False
+                else:
+                    state.desktop_writer = None
+                _fail_pending_for_writer(state, target_writer, f"{label} WS send timed out")
+            state._writer_locks.pop(target_writer, None)
+            try:
+                target_writer.close()
+            except Exception:
+                pass
+            return {"ok": False, "error": f"{label} WS send timed out after {WS_SEND_TIMEOUT_S:.1f}s"}
+        if is_mobile and state.phone_writer is target_writer:
+            state.last_phone_activity = time.monotonic()
+        res = await asyncio.wait_for(fut, timeout=eff_timeout)
+        cur_writer = state.phone_writer if is_mobile else state.desktop_writer
+        if cur_writer is target_writer:
+            state.devices[slot]["last_seen_ms"] = state.now_ms()
+            if is_mobile:
+                state.last_phone_activity = time.monotonic()
+                if isinstance(res, dict) and res.get("ok") is True:
+                    cmd_name = payload.get("cmd")
+                    if cmd_name == "start_bg":
+                        state.bg_display_active = True
+                    elif cmd_name == "stop_bg":
+                        state.bg_display_active = False
+        return res
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": f"{label} RPC timed out after {eff_timeout:.1f}s"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        state.pending.pop(req_id, None)
+        state._pending_owners.pop(req_id, None)
 
 
 async def send_phone_action(
@@ -2627,65 +3015,25 @@ async def send_phone_action(
     max_timeout_s: float = 60.0,
 ) -> dict[str, Any]:
     """Send a single JSON action command (or blind ChaosEnvelope v2/v3) to the connected Android phone."""
-    target_writer = state.phone_writer
-    if target_writer is None:
-        return {"ok": False, "error": PHONE_DISCONNECTED_MSG}
-
-    eff_timeout = max(1.0, min(max_timeout_s, float(timeout_s)))
-    if "timeout_ms" in payload and not isinstance(payload["timeout_ms"], bool):
-        try:
-            raw_timeout_s = float(payload["timeout_ms"]) / 1000.0
-            if math.isfinite(raw_timeout_s):
-                eff_timeout = min(max_timeout_s, max(1.0, raw_timeout_s))
-        except (TypeError, ValueError):
-            pass
-
-    req_id = str(uuid.uuid4())
-    fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-    state.pending[req_id] = fut
-    send_completed = False
-    try:
-        if state.phone_writer is not target_writer:
-            raise ConnectionError(PHONE_DISCONNECTED_MSG)
-        frame = json.dumps({"type": "rpc", "id": req_id, "payload": payload}).encode("utf-8")
-        await _send_ws_frame_locked(state, target_writer, 1, frame)
-        send_completed = True
-        state.last_phone_activity = time.monotonic()
-        res = await asyncio.wait_for(fut, timeout=eff_timeout)
-        state.last_phone_activity = time.monotonic()
-        state.devices["mobile"]["last_seen_ms"] = state.now_ms()
-        if isinstance(res, dict) and res.get("ok") is True:
-            cmd_name = payload.get("cmd")
-            if cmd_name == "start_bg":
-                state.bg_display_active = True
-            elif cmd_name == "stop_bg":
-                state.bg_display_active = False
-        return res
-    except asyncio.TimeoutError:
-        if not send_completed:
-            if state.phone_writer is target_writer:
-                state.phone_writer = None
-                state.phone_meta = None
-                state.bg_display_active = False
-            state._writer_locks.pop(target_writer, None)
-            try:
-                target_writer.close()
-            except Exception:
-                pass
-        return {"ok": False, "error": f"Phone RPC timed out after {eff_timeout:.1f}s"}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-    finally:
-        state.pending.pop(req_id, None)
+    return await send_slot_action(state, "mobile", payload, timeout_s=timeout_s, max_timeout_s=max_timeout_s)
 
 
 def _redact_large_fields(res: dict[str, Any]) -> dict[str, Any]:
     if res.get("jpeg_base64") is None:
         return res
-    copy = dict(res)
-    b64 = str(copy.get("jpeg_base64", ""))
-    copy["jpeg_base64"] = f"<omitted {len(b64)} base64 chars>"
-    return copy
+    redacted = dict(res)
+    b64 = str(redacted.get("jpeg_base64", ""))
+    redacted["jpeg_base64"] = f"<omitted {len(b64)} base64 chars>"
+    return redacted
+
+
+@asynccontextmanager
+async def _active_run(state: RelayState) -> AsyncIterator[None]:
+    state.active_runs += 1
+    try:
+        yield
+    finally:
+        state.active_runs = max(0, state.active_runs - 1)
 
 
 async def run_batch_steps(
@@ -2695,8 +3043,7 @@ async def run_batch_steps(
     continue_on_error: bool = False,
 ) -> dict[str, Any]:
     """Execute a list of phone steps (including wait_ms) sequentially in one pass."""
-    state.active_runs += 1
-    try:
+    async with _active_run(state):
         results: list[dict[str, Any]] = []
         all_ok = True
         error_msg: str | None = None
@@ -2713,6 +3060,12 @@ async def run_batch_steps(
                     all_ok = False
                     error_msg = f"Step {idx} is missing 'cmd'."
                     break
+                try:
+                    step_cont = _opt_strict_bool(raw_step, "continue_on_error", False)
+                except ValueError as exc:
+                    all_ok = False
+                    error_msg = str(exc)
+                    break
 
                 if cmd == "wait_ms":
                     try:
@@ -2726,7 +3079,7 @@ async def run_batch_steps(
                 res = await send_phone_action(state, raw_step, timeout_s=20.0)
                 step_record = {"cmd": cmd, **res}
                 results.append(step_record)
-                if not res.get("ok", False) and not continue_on_error and not raw_step.get("continue_on_error", False):
+                if not res.get("ok", False) and not continue_on_error and not step_cont:
                     all_ok = False
                     error_msg = str(res.get("error") or f"Step {idx} ({cmd}) failed.")
                     break
@@ -2745,8 +3098,6 @@ async def run_batch_steps(
         if error_msg:
             out["error"] = error_msg
         return out
-    finally:
-        state.active_runs = max(0, state.active_runs - 1)
 
 
 def _tool_call_to_phone_payload(fn_name: str, fn_args: dict[str, Any]) -> dict[str, Any]:
@@ -2757,8 +3108,8 @@ def _tool_call_to_phone_payload(fn_name: str, fn_args: dict[str, Any]) -> dict[s
                 payload[k] = int(fn_args[k])
     elif fn_name == "launch":
         payload["package"] = str(fn_args.get("package", "")).strip()
-        if "force_move" in fn_args:
-            payload["force_move"] = bool(fn_args["force_move"])
+        if "force_move" in fn_args and fn_args["force_move"] is not None:
+            payload["force_move"] = _opt_strict_bool(fn_args, "force_move", False)
     elif fn_name == "deeplink":
         payload["uri"] = str(fn_args.get("uri", "")).strip()
         if fn_args.get("package"):
@@ -2913,10 +3264,9 @@ async def run_goal_loop(
     phase: str = "",
 ) -> dict[str, Any]:
     """Run a bounded gemini-2.5-flash function-calling loop with Single-Approval Law enforcement."""
-    state.active_runs += 1
     clean_phase = (phase or "").strip().upper()
     approvals_before = 1 if batch_preauthorized else 0
-    try:
+    async with _active_run(state):
         bounded_steps = max(1, min(50, _require_strict_int(max_steps, "max_steps")))
         steps_executed = 0
         halted_for_confirmation = False
@@ -3089,15 +3439,16 @@ async def run_goal_loop(
                                 }
                         steps_executed += 1
                         phone_res = await send_phone_action(state, rpc_payload, timeout_s=20.0)
+                        redacted_res = _redact_large_fields(phone_res)
                         trace.append({
                             "tool": fn_name,
                             "args": fn_args,
-                            "result": _redact_large_fields(phone_res),
+                            "result": redacted_res,
                         })
                         fn_responses.append({
                             "functionResponse": {
                                 "name": fn_name,
-                                "response": phone_res,
+                                "response": redacted_res,
                             }
                         })
                     else:
@@ -3122,11 +3473,12 @@ async def run_goal_loop(
             }
         finally:
             if stop_bg_on_complete and not halted_for_confirmation and state.phone_writer is not None:
-                stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-                stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
+                try:
+                    stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                    stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
+                except Exception:
+                    pass
                 trace.append({"tool": "stop_bg", "auto_cleanup": stop_bg_invoked})
-    finally:
-        state.active_runs = max(0, state.active_runs - 1)
 
 
 class DriveOAuthClient:
@@ -3144,6 +3496,7 @@ class DriveOAuthClient:
         self._access_token: str | None = None
         self._expires_at: float = 0.0
         self._creds_fingerprint: tuple[str, str, str] | None = None
+        self._oauth_lock = threading.Lock()
 
     def _resolve_urls(self) -> tuple[str, str, str]:
         t_url = (
@@ -3165,38 +3518,39 @@ class DriveOAuthClient:
 
     def get_access_token(self, client_id: str, client_secret: str, refresh_token: str) -> str:
         fp = (client_id, client_secret, refresh_token)
-        now = time.monotonic()
-        if self._access_token and self._creds_fingerprint == fp and now < self._expires_at:
-            return self._access_token
+        with self._oauth_lock:
+            now = time.monotonic()
+            if self._access_token and self._creds_fingerprint == fp and now < self._expires_at:
+                return self._access_token
 
-        token_url, _, _ = self._resolve_urls()
-        form = urllib.parse.urlencode({
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        }).encode("utf-8")
-        _, raw = _http_request_bytes(
-            "POST",
-            token_url,
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-            body=form,
-            timeout_s=20.0,
-        )
-        data = json.loads(raw.decode("utf-8"))
-        token = str(data.get("access_token", "")).strip()
-        if not token:
-            raise RuntimeError("OAuth2 token refresh response did not contain access_token.")
-        try:
-            expires_in = float(data.get("expires_in", 3600))
-        except (TypeError, ValueError):
-            expires_in = 3600.0
-        if not math.isfinite(expires_in):
-            expires_in = 3600.0
-        self._access_token = token
-        self._creds_fingerprint = fp
-        self._expires_at = time.monotonic() + max(0.0, expires_in - 60.0)
-        return token
+            token_url, _, _ = self._resolve_urls()
+            form = urllib.parse.urlencode({
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            }).encode("utf-8")
+            _, raw = _http_request_bytes(
+                "POST",
+                token_url,
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                body=form,
+                timeout_s=20.0,
+            )
+            data = json.loads(raw.decode("utf-8"))
+            token = str(data.get("access_token", "")).strip()
+            if not token:
+                raise RuntimeError("OAuth2 token refresh response did not contain access_token.")
+            try:
+                expires_in = float(data.get("expires_in", 3600))
+            except (TypeError, ValueError):
+                expires_in = 3600.0
+            if not math.isfinite(expires_in):
+                expires_in = 3600.0
+            self._access_token = token
+            self._creds_fingerprint = fp
+            self._expires_at = time.monotonic() + max(0.0, expires_in - 60.0)
+            return token
 
     def list_unclaimed_tasks_page(
         self,
@@ -3375,39 +3729,42 @@ def _derive_task_id(file_name: str, task_doc: dict[str, Any]) -> str:
 def _prevalidate_item_groups(item_groups: list[Any]) -> None:
     if not isinstance(item_groups, list):
         raise Phase0MutationForbiddenError("PHASE0_MUTATION_FORBIDDEN: item_groups must be a list")
+    if _chaos_crypto is not None and item_groups:
+        try:
+            _chaos_crypto.validate_task_commands_v3({"item_groups": item_groups}, "mobile")
+        except (_chaos_crypto.ReadOnlyViolationError, _chaos_crypto.ChaosSecurityError) as exc:
+            raise Phase0MutationForbiddenError(str(exc)) from exc
     for g_idx, grp in enumerate(item_groups):
         if not isinstance(grp, dict):
             raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}] must be an object")
         _reject_forbidden_step_keys(grp, f"item_groups[{g_idx}]")
-        g_steps = grp.get("steps")
-        if g_steps is not None and not isinstance(g_steps, list):
+        raw_steps = grp.get("steps")
+        if raw_steps is not None and not isinstance(raw_steps, list):
             raise Phase0MutationForbiddenError(
-                f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].steps must be a list"
+                f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].steps must be a JSON array"
             )
-        for s_idx, step in enumerate(g_steps or []):
+        for s_idx, step in enumerate(raw_steps or []):
             if not isinstance(step, dict):
                 raise Phase0MutationForbiddenError(
                     f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].steps[{s_idx}] must be an object"
                 )
             _reject_forbidden_step_keys(step, f"item_groups[{g_idx}].steps[{s_idx}]")
-        rec_nav = grp.get("recovery_nav")
-        if rec_nav is not None and not isinstance(rec_nav, list):
+        raw_rec = grp.get("recovery_nav")
+        if raw_rec is not None and not isinstance(raw_rec, list):
             raise Phase0MutationForbiddenError(
-                f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].recovery_nav must be a list"
+                f"PHASE0_MUTATION_FORBIDDEN: item_groups[{g_idx}].recovery_nav must be a JSON array"
             )
-        for r_idx, r_step in enumerate(rec_nav or []):
+        for r_idx, r_step in enumerate(raw_rec or []):
             if not isinstance(r_step, dict) or _is_mutating_rpc_payload(r_step, slot="mobile"):
                 raise Phase0MutationForbiddenError(
-                    f"PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly recovery_nav step {r_idx} in item_groups[{g_idx}]"
+                    f"PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly recovery_nav step {r_idx}"
                 )
-    if item_groups:
-        if _chaos_crypto is not None:
-            try:
-                _chaos_crypto.validate_task_commands_v3({"item_groups": item_groups}, "mobile")
-            except _chaos_crypto.ReadOnlyViolationError as exc:
-                raise Phase0MutationForbiddenError(str(exc)) from exc
-        else:
-            _fallback_validate_mobile_task({"item_groups": item_groups})
+    if _chaos_crypto is None and item_groups:
+        _fallback_validate_mobile_task({"item_groups": item_groups})
+    try:
+        _reject_nested_containers_in_doc({"item_groups": item_groups}, "item_groups")
+    except ValueError as exc:
+        raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: {exc}") from exc
 
 
 def _extract_observed_from_tree(tree_res: dict[str, Any]) -> dict[str, Any]:
@@ -3464,82 +3821,100 @@ async def _execute_campaign_item_groups_async(
                 )
             await send_phone_action(state, r_step, timeout_s=10.0)
 
-    try:
-        for g_idx, grp in enumerate(item_groups):
-            if not isinstance(grp, dict):
-                continue
-            item_id = str(grp.get("item_id") or f"item_{g_idx}")
-            try:
-                wave_idx = _require_strict_int(grp.get("wave_index", 0), "wave_index")
-            except ValueError:
-                wave_idx = 0
-            pre = grp.get("preconditions") if isinstance(grp.get("preconditions"), dict) else {}
-            steps = grp.get("steps") if isinstance(grp.get("steps"), list) else []
-            recovery_nav = grp.get("recovery_nav") if isinstance(grp.get("recovery_nav"), list) else []
+    async with _active_run(state):
+        try:
+            for g_idx, grp in enumerate(item_groups):
+                if not isinstance(grp, dict):
+                    continue
+                item_id = str(grp.get("item_id") or f"item_{g_idx}")
+                try:
+                    wave_idx = _require_strict_int(grp.get("wave_index", 0), "wave_index")
+                except ValueError:
+                    wave_idx = 0
+                pre = grp.get("preconditions") if isinstance(grp.get("preconditions"), dict) else {}
+                steps = grp.get("steps") if isinstance(grp.get("steps"), list) else []
+                recovery_nav = grp.get("recovery_nav") if isinstance(grp.get("recovery_nav"), list) else []
 
-            observed: dict[str, Any] = dict(grp.get("observed_state") or {}) if isinstance(grp.get("observed_state"), dict) else {}
-            tree_failed = False
-            if pre and not observed:
-                if state.phone_writer is None:
-                    tree_failed = True
-                else:
-                    tree_res = await send_phone_action(state, {"cmd": "tree", "max_nodes": 80}, timeout_s=15.0)
-                    if not isinstance(tree_res, dict) or tree_res.get("ok") is not True:
+                observed: dict[str, Any] = dict(grp.get("observed_state") or {}) if isinstance(grp.get("observed_state"), dict) else {}
+                tree_failed = False
+                if pre and not observed:
+                    if state.phone_writer is None:
                         tree_failed = True
                     else:
-                        observed = _extract_observed_from_tree(tree_res)
+                        tree_res = await send_phone_action(state, {"cmd": "tree", "max_nodes": 80}, timeout_s=15.0)
+                        if not isinstance(tree_res, dict) or tree_res.get("ok") is not True:
+                            tree_failed = True
+                        else:
+                            observed = _extract_observed_from_tree(tree_res)
 
-            if tree_failed:
-                await _run_recovery_nav_checked(recovery_nav)
-                unexpected_findings.append({
-                    "item_id": item_id,
-                    "wave_index": wave_idx,
-                    "step_index": 0,
-                    "reason": "PRECONDITION_TREE_FAILED",
-                    "expected_state": dict(pre),
-                    "observed_state": {},
-                    "action": "SKIPPED_LEFT_UNTOUCHED",
-                    "timestamp_ms": state.now_ms(),
-                })
-                continue
-
-            if pre:
-                eval_fn = (
-                    _campaign_runner.evaluate_item_preconditions
-                    if _campaign_runner is not None
-                    else _evaluate_item_preconditions_fallback
-                )
-                ok_pre, reason, exp_s, obs_s = eval_fn(pre, observed)
-            else:
-                ok_pre, reason, exp_s, obs_s = True, None, {}, observed
-
-            if not ok_pre:
-                await _run_recovery_nav_checked(recovery_nav)
-                unexpected_findings.append({
-                    "item_id": item_id,
-                    "wave_index": wave_idx,
-                    "step_index": 0,
-                    "reason": reason or "PRECONDITION_MISMATCH",
-                    "expected_state": exp_s,
-                    "observed_state": obs_s,
-                    "action": "SKIPPED_LEFT_UNTOUCHED",
-                    "timestamp_ms": state.now_ms(),
-                })
-                continue
-
-            for s_idx, step in enumerate(steps):
-                if not isinstance(step, dict):
+                if tree_failed:
+                    await _run_recovery_nav_checked(recovery_nav)
+                    unexpected_findings.append({
+                        "item_id": item_id,
+                        "wave_index": wave_idx,
+                        "step_index": 0,
+                        "reason": "PRECONDITION_TREE_FAILED",
+                        "expected_state": dict(pre),
+                        "observed_state": {},
+                        "action": "SKIPPED_LEFT_UNTOUCHED",
+                        "timestamp_ms": state.now_ms(),
+                    })
                     continue
-                cmd = str(step.get("cmd") or "").strip().lower()
-                if cmd == "wait_ms":
-                    try:
-                        ms = max(0, min(60000, _require_strict_int(step.get("ms", 100), "ms")))
-                    except ValueError as exc:
+
+                if pre:
+                    eval_fn = (
+                        _campaign_runner.evaluate_item_preconditions
+                        if _campaign_runner is not None
+                        else _evaluate_item_preconditions_fallback
+                    )
+                    ok_pre, reason, exp_s, obs_s = eval_fn(pre, observed)
+                else:
+                    ok_pre, reason, exp_s, obs_s = True, None, {}, observed
+
+                if not ok_pre:
+                    await _run_recovery_nav_checked(recovery_nav)
+                    unexpected_findings.append({
+                        "item_id": item_id,
+                        "wave_index": wave_idx,
+                        "step_index": 0,
+                        "reason": reason or "PRECONDITION_MISMATCH",
+                        "expected_state": exp_s,
+                        "observed_state": obs_s,
+                        "action": "SKIPPED_LEFT_UNTOUCHED",
+                        "timestamp_ms": state.now_ms(),
+                    })
+                    continue
+
+                for s_idx, step in enumerate(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    cmd = str(step.get("cmd") or "").strip().lower()
+                    if cmd == "wait_ms":
+                        try:
+                            ms = max(0, min(60000, _require_strict_int(step.get("ms", 100), "ms")))
+                        except ValueError as exc:
+                            unexpected_findings.append({
+                                "item_id": item_id,
+                                "wave_index": wave_idx,
+                                "step_index": s_idx,
+                                "reason": f"STEP_FAILED:{exc}",
+                                "expected_state": exp_s,
+                                "observed_state": obs_s,
+                                "action": "SKIPPED_LEFT_UNTOUCHED",
+                                "timestamp_ms": state.now_ms(),
+                            })
+                            await _run_recovery_nav_checked(recovery_nav)
+                            break
+                        await asyncio.sleep(ms / 1000.0)
+                        res: dict[str, Any] = {"ok": True, "cmd": "wait_ms", "waited_ms": ms}
+                    else:
+                        res = await send_phone_action(state, step, timeout_s=20.0)
+                    if not res.get("ok", False):
                         unexpected_findings.append({
                             "item_id": item_id,
                             "wave_index": wave_idx,
                             "step_index": s_idx,
-                            "reason": f"STEP_FAILED:{exc}",
+                            "reason": f"STEP_FAILED:{res.get('error', 'unknown')}",
                             "expected_state": exp_s,
                             "observed_state": obs_s,
                             "action": "SKIPPED_LEFT_UNTOUCHED",
@@ -3547,51 +3922,34 @@ async def _execute_campaign_item_groups_async(
                         })
                         await _run_recovery_nav_checked(recovery_nav)
                         break
-                    await asyncio.sleep(ms / 1000.0)
-                    res: dict[str, Any] = {"ok": True, "cmd": "wait_ms", "waited_ms": ms}
-                else:
-                    res = await send_phone_action(state, step, timeout_s=20.0)
-                if not res.get("ok", False):
-                    unexpected_findings.append({
+                    executed_actions.append({
                         "item_id": item_id,
                         "wave_index": wave_idx,
                         "step_index": s_idx,
-                        "reason": f"STEP_FAILED:{res.get('error', 'unknown')}",
-                        "expected_state": exp_s,
-                        "observed_state": obs_s,
-                        "action": "SKIPPED_LEFT_UNTOUCHED",
-                        "timestamp_ms": state.now_ms(),
+                        "cmd": cmd,
+                        "result": res,
                     })
-                    await _run_recovery_nav_checked(recovery_nav)
-                    break
-                executed_actions.append({
-                    "item_id": item_id,
-                    "wave_index": wave_idx,
-                    "step_index": s_idx,
-                    "cmd": cmd,
-                    "result": res,
-                })
-    except Phase0MutationForbiddenError:
-        raise
-    except Exception as exc:
-        aborted = True
-        unexpected_findings.append({
-            "item_id": "wave_transport",
-            "wave_index": 0,
-            "step_index": 0,
-            "reason": f"EXECUTION_EXCEPTION:{exc}",
-            "expected_state": {},
-            "observed_state": {},
-            "action": "SKIPPED_LEFT_UNTOUCHED",
-            "timestamp_ms": state.now_ms(),
-        })
-    finally:
-        if stop_bg_on_complete and state.phone_writer is not None:
-            try:
-                stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-                stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
-            except Exception:
-                pass
+        except Phase0MutationForbiddenError:
+            raise
+        except Exception as exc:
+            aborted = True
+            unexpected_findings.append({
+                "item_id": "wave_transport",
+                "wave_index": 0,
+                "step_index": 0,
+                "reason": f"EXECUTION_EXCEPTION:{exc}",
+                "expected_state": {},
+                "observed_state": {},
+                "action": "SKIPPED_LEFT_UNTOUCHED",
+                "timestamp_ms": state.now_ms(),
+            })
+        finally:
+            if stop_bg_on_complete and state.phone_writer is not None:
+                try:
+                    stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                    stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
+                except Exception:
+                    pass
 
     return {
         "ok": not aborted,
@@ -3609,390 +3967,371 @@ async def _execute_campaign_item_groups_async(
     }
 
 
+def _drive_error_result(
+    task_id: str,
+    summary: str,
+    *,
+    error_code: str | None = None,
+    include_approvals: bool = False,
+    include_output_none: bool = False,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "task_id": task_id,
+        "status": "error",
+        "summary": summary,
+        "steps_executed": 0,
+    }
+    if error_code is not None:
+        out["error_code"] = error_code
+    if include_approvals:
+        out["approvals_during_execution"] = 0
+        out["approvals_after_execution"] = 0
+    if include_output_none:
+        out["output"] = None
+    out["completed_at"] = datetime.now(timezone.utc).isoformat()
+    return out
+
+
 async def _execute_drive_task_payload(
     state: RelayState,
     task_id: str,
     task_doc: dict[str, Any],
 ) -> dict[str, Any]:
-    state.active_runs += 1
-    try:
-        # Blind E2EE ChaosEnvelope v2/v3 pass-through (+ optional edge ECDSA signature check)
-        env_v2 = extract_chaos_envelope_v2(task_doc)
-        if env_v2 is not None:
-            _reject_mixed_envelope_fields(task_doc, env_v2)
-            edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
-            env_phase = str(env_v2.get("phase") or edge_info.get("phase") or "").strip().upper()
-            if env_phase == "INVESTIGATE":
-                inv_err = ""
-                if bool(task_doc.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False)):
-                    inv_err = "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
-                elif (
-                    ("campaign_lease" in task_doc and task_doc.get("campaign_lease") is not None)
-                    or ("campaign_lease" in env_v2 and env_v2.get("campaign_lease") is not None)
-                ):
-                    inv_err = "PHASE0_MUTATION_FORBIDDEN: campaign_lease forbidden in INVESTIGATE"
-                if inv_err:
-                    return {
-                        "task_id": task_id,
-                        "status": "error",
-                        "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                        "summary": inv_err,
-                        "steps_executed": 0,
-                        "approvals_during_execution": 0,
-                        "approvals_after_execution": 0,
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
-                    }
-            if isinstance(env_v2.get("campaign_lease"), dict) and not edge_info.get("passthrough"):
-                try:
-                    env_sid = _resolve_envelope_session_id(task_doc, env_v2)
-                    state.campaign_ledger.register_or_verify_wave(
-                        env_v2["campaign_lease"],
-                        device_id="mobile",
-                        session_id=env_sid,
-                        now_ms=state.now_ms(),
-                        source="drive",
-                        allow_pre_registered_once=True,
-                    )
-                except Exception as exc:
-                    return {
-                        "task_id": task_id,
-                        "status": "error",
-                        "error_code": getattr(exc, "code", "APPROVAL_BUDGET_EXCEEDED"),
-                        "summary": str(exc),
-                        "steps_executed": 0,
-                        "approvals_during_execution": 0,
-                        "approvals_after_execution": 0,
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
-                    }
-            async with state.task_lock:
-                phone_res = await send_phone_action(state, env_v2, timeout_s=30.0)
-            ok = bool(phone_res.get("ok", False))
-            return {
-                "task_id": task_id,
-                "status": "completed" if ok else "error",
-                "summary": (
-                    "Executed blind E2EE ChaosEnvelope v2 on sealed phone."
-                    if ok
-                    else str(phone_res.get("error") or "Sealed phone rejected ChaosEnvelope v2.")
-                ),
-                "steps_executed": int(phone_res.get("steps_executed", 1 if ok else 0)),
-                "output": phone_res,
-                "e2ee_v2": True,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-        if _require_e2ee_v2_enabled():
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
-                "steps_executed": 0,
-                "output": None,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-        task_phase = str(task_doc.get("phase") or "").strip().upper()
+    # Blind E2EE ChaosEnvelope v2/v3 pass-through (+ optional edge ECDSA signature check)
+    env_v2 = extract_chaos_envelope_v2(task_doc)
+    if env_v2 is not None:
+        _reject_mixed_envelope_fields(task_doc, env_v2)
+        _validate_envelope_wrapper_consistency(task_doc, env_v2)
         try:
-            _reject_forbidden_step_keys(task_doc, "Drive payload")
+            env_raw_phase = _opt_strict_phase(env_v2)
+            doc_raw_phase = _opt_strict_phase(task_doc)
+            target_slot = _resolve_envelope_target_slot(env_v2)
+            pre_phase = env_raw_phase or doc_raw_phase
+            _check_investigate_envelope_guard(task_doc, env_v2, pre_phase)
         except Phase0MutationForbiddenError as exc:
-            err_code = (
-                "CWE78_CMD_REJECTED"
-                if task_phase != "INVESTIGATE" and isinstance(task_doc.get("item_groups"), list)
-                else "PHASE0_MUTATION_FORBIDDEN"
-            )
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "error_code": err_code,
-                "summary": str(exc),
-                "steps_executed": 0,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-        if task_phase == "INVESTIGATE":
-            try:
-                _validate_phase0_relay_payload(task_doc, allow_goal=True)
-            except Phase0MutationForbiddenError as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-
-        lease_doc = task_doc.get("campaign_lease")
-        if (
-            task_phase == "EXECUTE_SILENTLY"
-            and isinstance(task_doc.get("goal"), str)
-            and task_doc["goal"].strip()
-            and not isinstance(lease_doc, dict)
-        ):
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                "summary": "UNLEASED_MUTATION_FORBIDDEN: Drive EXECUTE_SILENTLY goal requires CampaignApprovalLease",
-                "steps_executed": 0,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        if task_doc.get("waves") is not None:
-            if not isinstance(lease_doc, dict):
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                    "summary": "UNLEASED_MUTATION_FORBIDDEN: Drive waves[] task requires CampaignApprovalLease",
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            try:
-                _verify_plaintext_lease_digests(task_doc, lease_doc)
-            except Exception as exc:
-                msg = str(exc)
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": _lease_err_code(msg),
-                    "summary": msg,
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "error_code": "UNSUPPORTED_CONTAINER",
-                "summary": "Plaintext Drive waves[] execution is unsupported on relay; send item_groups[] or per-wave sealed ChaosEnvelope v3 envelopes (not waves[] on mobile).",
-                "steps_executed": 0,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-        if isinstance(task_doc.get("item_groups"), list):
-            if not isinstance(lease_doc, dict):
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                    "summary": "UNLEASED_MUTATION_FORBIDDEN: Drive item_groups task requires CampaignApprovalLease",
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            try:
-                _verify_plaintext_lease_digests(task_doc, lease_doc)
-                _prevalidate_item_groups(task_doc["item_groups"])
-                approvals_before = _require_strict_int(lease_doc.get("approvals_consumed", 1), "approvals_consumed")
-                state.campaign_ledger.register_or_verify_wave(
-                    lease_doc,
-                    device_id="mobile",
-                    session_id=str(task_doc.get("session_id") or ""),
-                    now_ms=state.now_ms(),
-                    source="drive",
-                    allow_pre_registered_once=True,
-                )
-            except Phase0MutationForbiddenError as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            except Exception as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": getattr(exc, "code", _lease_err_code(str(exc))),
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-            async with state.task_lock:
-                camp_res = await _execute_campaign_item_groups_async(
-                    state,
-                    task_doc["item_groups"],
-                    campaign_id=str(lease_doc.get("campaign_id") or task_id),
-                    approvals_before=approvals_before,
-                    stop_bg_on_complete=bool(task_doc.get("stop_bg_on_complete", True)),
-                )
-            return {
-                "task_id": task_id,
-                **camp_res,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-
-        steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
-        if steps or not isinstance(lease_doc, dict):
-            try:
-                _reject_nested_containers_in_doc(task_doc, "Drive")
-                if not isinstance(lease_doc, dict):
-                    if _chaos_crypto is not None:
-                        _chaos_crypto.validate_task_commands_v3(task_doc, "mobile")
-                    else:
-                        _fallback_validate_mobile_task(task_doc)
-            except Exception as exc:
-                msg = str(exc)
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": getattr(exc, "code", None) or _lease_err_code(msg),
-                    "summary": msg,
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-        if (
-            not isinstance(lease_doc, dict)
-            and any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
-        ):
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                "summary": "UNLEASED_MUTATION_FORBIDDEN: mutating Drive task requires CampaignApprovalLease",
-                "steps_executed": 0,
-                "approvals_during_execution": 0,
-                "approvals_after_execution": 0,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        goal = str(task_doc.get("goal") or "").strip()
-        goal_preauth = False
-        if isinstance(lease_doc, dict):
-            try:
-                _verify_plaintext_lease_digests(task_doc, lease_doc)
-                if goal and not steps:
-                    _verify_goal_lease_binding(goal, lease_doc)
-                    goal_preauth = task_phase in ("", "EXECUTE_SILENTLY")
-                elif goal and task_phase != "INVESTIGATE":
-                    goal_preauth = False
-                state.campaign_ledger.register_or_verify_wave(
-                    lease_doc,
-                    device_id="mobile",
-                    session_id=str(task_doc.get("session_id") or ""),
-                    now_ms=state.now_ms(),
-                    source="drive",
-                    allow_pre_registered_once=True,
-                )
-            except Exception as exc:
-                return {
-                    "task_id": task_id,
-                    "status": "error",
-                    "error_code": getattr(exc, "code", _lease_err_code(str(exc))),
-                    "summary": str(exc),
-                    "steps_executed": 0,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                }
-        try:
-            max_steps = _require_strict_int(task_doc.get("max_steps", 15), "max_steps")
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
         except ValueError as exc:
-            return {
-                "task_id": task_id,
-                "status": "error",
-                "summary": f"Invalid max_steps: {exc}",
-                "steps_executed": 0,
-                "output": None,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            }
-        stop_bg = bool(task_doc.get("stop_bg_on_complete", True))
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-
-        total_steps = 0
-        status = "completed"
-        summary = "No steps or goal executed."
-        output_obj: Any = {}
-        halted_for_confirmation = False
-        goal_error_code: str | None = None
-
-        async with state.task_lock:
+            return _drive_error_result(task_id, f"Blind relay pre-admission rejected envelope: {exc}", include_approvals=True)
+        edge_info = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
+        env_phase = env_raw_phase or str(edge_info.get("phase") or "").strip().upper() or doc_raw_phase
+        try:
+            _check_investigate_envelope_guard(task_doc, env_v2, env_phase)
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+        try:
+            _opt_strict_bool(task_doc, "contains_mutations", False)
+            _opt_strict_bool(env_v2, "contains_mutations", False)
+        except ValueError as exc:
+            return _drive_error_result(task_id, str(exc), include_approvals=True)
+        is_desktop = target_slot == "desktop"
+        if is_desktop and not state.is_desktop_ws_online():
+            return _drive_error_result(task_id, DESKTOP_DISCONNECTED_MSG, include_approvals=True)
+        if not is_desktop and not state.is_mobile_online():
+            return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
+        if isinstance(env_v2.get("campaign_lease"), dict):
             try:
-                if steps:
-                    batch_res = await run_batch_steps(
-                        state,
-                        steps,
-                        stop_bg_on_complete=False,
-                        continue_on_error=bool(task_doc.get("continue_on_error", False)),
-                    )
-                    total_steps += int(batch_res.get("steps_executed", 0))
-                    output_obj["batch"] = batch_res
-                    if not batch_res.get("ok", False):
-                        status = "error"
-                        summary = str(batch_res.get("error") or "Batch steps failed.")
-                    else:
-                        summary = f"Executed {total_steps} batch step(s)."
-
-                if status != "error" and goal:
-                    if gemini_key:
-                        goal_res = await run_goal_loop(
-                            state,
-                            goal=goal,
-                            gemini_api_key=gemini_key,
-                            max_steps=max_steps,
-                            stop_bg_on_complete=False,
-                            batch_preauthorized=goal_preauth,
-                            phase=task_phase,
-                        )
-                        total_steps += int(goal_res.get("steps_executed", 0))
-                        output_obj["goal"] = goal_res
-                        status = str(goal_res.get("status") or "completed")
-                        summary = str(goal_res.get("summary") or summary)
-                        goal_error_code = str(goal_res.get("error_code") or "").strip() or None
-                        if status == "confirmation_required":
-                            halted_for_confirmation = True
-                    elif not steps:
-                        status = "error"
-                        summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
-                    else:
-                        output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
+                env_sid = _resolve_envelope_session_id(task_doc, env_v2)
+                state.campaign_ledger.register_or_verify_wave(
+                    env_v2["campaign_lease"],
+                    device_id=target_slot,
+                    session_id=env_sid,
+                    now_ms=state.now_ms(),
+                    source="drive",
+                    allow_pre_registered_once=True,
+                )
             except Exception as exc:
-                status = "error"
-                summary = f"Task execution error: {exc}"
-            finally:
-                if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
-                    await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-
-        final_output: Any = output_obj
-        if set(output_obj.keys()) == {"goal"} and isinstance(output_obj["goal"], dict):
-            final_output = output_obj["goal"].get("output", output_obj["goal"])
-        elif set(output_obj.keys()) == {"batch"} and isinstance(output_obj["batch"], dict):
-            final_output = output_obj["batch"].get("results", output_obj["batch"])
-
-        out_doc: dict[str, Any] = {
+                return _drive_error_result(
+                    task_id,
+                    str(exc),
+                    error_code=getattr(exc, "code", _lease_err_code(str(exc))),
+                    include_approvals=True,
+                )
+        if is_desktop:
+            async with state.desktop_task_lock:
+                slot_res = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
+        else:
+            async with _active_run(state):
+                async with state.task_lock:
+                    slot_res = await send_slot_action(state, "mobile", env_v2, timeout_s=30.0)
+        ok = bool(slot_res.get("ok", False))
+        return {
             "task_id": task_id,
-            "status": status,
-            "summary": summary,
-            "steps_executed": total_steps,
-            "output": final_output,
+            "status": "completed" if ok else "error",
+            "summary": (
+                (
+                    "Executed blind E2EE ChaosEnvelope v3 on sealed desktop."
+                    if is_desktop
+                    else "Executed blind E2EE ChaosEnvelope v2 on sealed phone."
+                )
+                if ok
+                else str(
+                    slot_res.get("error")
+                    or (
+                        "Sealed desktop rejected ChaosEnvelope v3."
+                        if is_desktop
+                        else "Sealed phone rejected ChaosEnvelope v2."
+                    )
+                )
+            ),
+            "steps_executed": int(slot_res.get("steps_executed", 1 if ok else 0)),
+            "output": slot_res,
+            "e2ee_v2": True,
+            "approvals_during_execution": 0,
+            "approvals_after_execution": 0,
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
-        if goal_error_code:
-            out_doc["error_code"] = goal_error_code
-        return out_doc
-    finally:
-        state.active_runs = max(0, state.active_runs - 1)
+
+    if _require_e2ee_v2_enabled():
+        return _drive_error_result(
+            task_id,
+            "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
+            include_output_none=True,
+        )
+    if not isinstance(task_doc.get("item_groups"), list):
+        try:
+            _reject_forbidden_step_keys(task_doc, "Drive task")
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+    if "waves" in task_doc and task_doc["waves"] is not None:
+        return _drive_error_result(
+            task_id,
+            "PAYLOAD_INVALID: Unsupported 'waves' container on Drive task. Send one per-wave envelope or item_groups task.",
+            error_code="UNSUPPORTED_CONTAINER",
+            include_approvals=True,
+        )
+    if not state.is_mobile_online():
+        return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
+
+    try:
+        task_phase = _opt_strict_phase(task_doc)
+    except ValueError as exc:
+        return _drive_error_result(task_id, str(exc), include_approvals=True)
+    if task_phase == "INVESTIGATE":
+        try:
+            _validate_phase0_relay_payload(task_doc)
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+
+    try:
+        _opt_strict_bool(task_doc, "contains_mutations", False)
+        stop_bg_opt = _opt_strict_bool(task_doc, "stop_bg_on_complete", True)
+        cont_err_opt = _opt_strict_bool(task_doc, "continue_on_error", False)
+    except ValueError as exc:
+        return _drive_error_result(task_id, str(exc), include_approvals=True)
+
+    if not isinstance(task_doc.get("item_groups"), list):
+        try:
+            _reject_forbidden_step_keys(task_doc, "Drive task")
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+    try:
+        _validate_plaintext_container_keys(task_doc, "Drive task", require_list_steps=True)
+        _reject_nested_containers_in_doc(task_doc, "Drive task")
+    except ValueError as exc:
+        msg = str(exc)
+        if "Unsupported 'waves' container" in msg:
+            return _drive_error_result(
+                task_id,
+                f"{msg} Send one per-wave envelope or item_groups task.",
+                error_code="UNSUPPORTED_CONTAINER",
+                include_approvals=True,
+            )
+        return _drive_error_result(task_id, msg, error_code="PAYLOAD_INVALID", include_approvals=True)
+    lease_doc = task_doc.get("campaign_lease")
+    if isinstance(task_doc.get("item_groups"), list):
+        if not isinstance(lease_doc, dict):
+            return _drive_error_result(
+                task_id,
+                "UNLEASED_MUTATION_FORBIDDEN: Drive item_groups task requires CampaignApprovalLease",
+                error_code="UNLEASED_MUTATION_FORBIDDEN",
+                include_approvals=True,
+            )
+        try:
+            _verify_plaintext_lease_digests(task_doc, lease_doc)
+            _prevalidate_item_groups(task_doc["item_groups"])
+            approvals_before = _require_strict_int(lease_doc.get("approvals_consumed", 1), "approvals_consumed")
+            state.campaign_ledger.register_or_verify_wave(
+                lease_doc,
+                device_id="mobile",
+                session_id=str(task_doc.get("session_id") or ""),
+                now_ms=state.now_ms(),
+                source="drive",
+                allow_pre_registered_once=True,
+            )
+        except Phase0MutationForbiddenError as exc:
+            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+        except Exception as exc:
+            return _drive_error_result(
+                task_id,
+                str(exc),
+                error_code=getattr(exc, "code", _lease_err_code(str(exc))),
+                include_approvals=True,
+            )
+        async with state.task_lock:
+            camp_res = await _execute_campaign_item_groups_async(
+                state,
+                task_doc["item_groups"],
+                campaign_id=str(lease_doc.get("campaign_id") or task_id),
+                approvals_before=approvals_before,
+                stop_bg_on_complete=stop_bg_opt,
+            )
+        return {
+            "task_id": task_id,
+            **camp_res,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    if "steps" in task_doc and not task_doc.get("steps"):
+        return _drive_error_result(
+            task_id,
+            "CWE78_CMD_REJECTED: 'steps' must be a non-empty list",
+            error_code="CWE78_CMD_REJECTED",
+            include_approvals=True,
+        )
+    steps = task_doc.get("steps") if isinstance(task_doc.get("steps"), list) else []
+    for s_idx, s in enumerate(steps):
+        if isinstance(s, dict):
+            try:
+                _reject_forbidden_step_keys(s, f"Drive steps[{s_idx}]")
+            except Phase0MutationForbiddenError as exc:
+                return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
+            try:
+                _opt_strict_bool(s, "continue_on_error", False)
+            except ValueError as exc:
+                return _drive_error_result(
+                    task_id,
+                    f"Invalid steps[{s_idx}].continue_on_error: {exc}",
+                    include_approvals=True,
+                )
+    if (
+        not isinstance(lease_doc, dict)
+        and any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
+    ):
+        return _drive_error_result(
+            task_id,
+            "UNLEASED_MUTATION_FORBIDDEN: mutating Drive task requires CampaignApprovalLease",
+            error_code="UNLEASED_MUTATION_FORBIDDEN",
+            include_approvals=True,
+        )
+    goal = str(task_doc.get("goal") or "").strip()
+    if goal and not steps and task_phase != "INVESTIGATE" and not isinstance(lease_doc, dict):
+        return _drive_error_result(
+            task_id,
+            "UNLEASED_MUTATION_FORBIDDEN: mutating Drive goal task requires CampaignApprovalLease",
+            error_code="UNLEASED_MUTATION_FORBIDDEN",
+            include_approvals=True,
+        )
+    try:
+        max_steps = _require_strict_int(task_doc.get("max_steps", 15), "max_steps")
+    except ValueError as exc:
+        return _drive_error_result(task_id, f"Invalid max_steps: {exc}", include_output_none=True)
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if goal and not steps and not gemini_key:
+        return {
+            "task_id": task_id,
+            "status": "error",
+            "summary": "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay.",
+            "steps_executed": 0,
+            "output": {},
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+    goal_preauth = False
+    if isinstance(lease_doc, dict):
+        try:
+            _verify_plaintext_lease_digests(task_doc, lease_doc)
+            if goal and not steps:
+                _verify_goal_lease_binding(goal, lease_doc)
+                goal_preauth = task_phase != "INVESTIGATE"
+            elif goal and task_phase != "INVESTIGATE":
+                goal_preauth = False
+            state.campaign_ledger.register_or_verify_wave(
+                lease_doc,
+                device_id="mobile",
+                session_id=str(task_doc.get("session_id") or ""),
+                now_ms=state.now_ms(),
+                source="drive",
+                allow_pre_registered_once=True,
+            )
+        except Exception as exc:
+            return _drive_error_result(
+                task_id,
+                str(exc),
+                error_code=getattr(exc, "code", _lease_err_code(str(exc))),
+                include_approvals=True,
+            )
+    stop_bg = stop_bg_opt
+
+    total_steps = 0
+    status = "completed"
+    summary = "No steps or goal executed."
+    output_obj: Any = {}
+    halted_for_confirmation = False
+    goal_error_code: str | None = None
+
+    async with state.task_lock:
+        try:
+            if steps:
+                batch_res = await run_batch_steps(
+                    state,
+                    steps,
+                    stop_bg_on_complete=False,
+                    continue_on_error=cont_err_opt,
+                )
+                total_steps += int(batch_res.get("steps_executed", 0))
+                output_obj["batch"] = batch_res
+                if not batch_res.get("ok", False):
+                    status = "error"
+                    summary = str(batch_res.get("error") or "Batch steps failed.")
+                else:
+                    summary = f"Executed {total_steps} batch step(s)."
+
+            if status != "error" and goal:
+                if gemini_key:
+                    goal_res = await run_goal_loop(
+                        state,
+                        goal=goal,
+                        gemini_api_key=gemini_key,
+                        max_steps=max_steps,
+                        stop_bg_on_complete=False,
+                        batch_preauthorized=goal_preauth,
+                        phase=task_phase,
+                    )
+                    total_steps += int(goal_res.get("steps_executed", 0))
+                    output_obj["goal"] = goal_res
+                    status = str(goal_res.get("status") or "completed")
+                    summary = str(goal_res.get("summary") or summary)
+                    goal_error_code = str(goal_res.get("error_code") or "").strip() or None
+                    if status == "confirmation_required":
+                        halted_for_confirmation = True
+                elif not steps:
+                    status = "error"
+                    summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
+                else:
+                    output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
+        except Exception as exc:
+            status = "error"
+            summary = f"Task execution error: {exc}"
+        finally:
+            if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
+                await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+
+    final_output: Any = output_obj
+    if set(output_obj.keys()) == {"goal"} and isinstance(output_obj["goal"], dict):
+        final_output = output_obj["goal"].get("output", output_obj["goal"])
+    elif set(output_obj.keys()) == {"batch"} and isinstance(output_obj["batch"], dict):
+        final_output = output_obj["batch"].get("results", output_obj["batch"])
+
+    out_doc: dict[str, Any] = {
+        "task_id": task_id,
+        "status": status,
+        "summary": summary,
+        "steps_executed": total_steps,
+        "output": final_output,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if goal_error_code:
+        out_doc["error_code"] = goal_error_code
+    return out_doc
 
 
 def _drive_credentials() -> tuple[str, str, str] | None:
@@ -4004,26 +4343,64 @@ def _drive_credentials() -> tuple[str, str, str] | None:
     return None
 
 
+def _is_eligible_drive_file(f: Any, rejected: dict[str, None]) -> bool:
+    if not isinstance(f, dict):
+        return False
+    file_id = str(f.get("id") or "").strip()
+    file_name = str(f.get("name") or "").strip()
+    return bool(file_id and file_name and "DONE_" not in file_name and file_id not in rejected)
+
+
 async def _sync_devices_registry_to_drive(state: RelayState) -> None:
-    creds = _drive_credentials()
-    if creds is None:
+    try:
+        creds = _drive_credentials()
+        if creds is None:
+            return
+        folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
+        if not folder_id or folder_id.startswith("REPLACE_WITH_"):
+            return
+        state._drive_sync_dirty = True
+        if state._drive_sync_lock.locked():
+            return
+        async with state._drive_sync_lock:
+            while state._drive_sync_dirty:
+                state._drive_sync_dirty = False
+                creds = _drive_credentials()
+                if creds is None:
+                    return
+                folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
+                if not folder_id or folder_id.startswith("REPLACE_WITH_"):
+                    return
+                try:
+                    client = state._drive_client
+                    token = await asyncio.to_thread(client.get_access_token, *creds)
+                    now_ms = state.now_ms()
+                    payload = {
+                        "schema": "chaos-devices-registry/v1.3",
+                        "relay_version": RELAY_VERSION,
+                        "updated_at_ms": now_ms,
+                        "devices": state.snapshot_devices(now_ms=now_ms),
+                    }
+                    await asyncio.to_thread(client.upsert_devices_registry, token, folder_id, payload)
+                except Exception as exc:
+                    print(f"[devices_drive_sync] warning: {exc}", file=sys.stderr, flush=True)
+    finally:
+        if state._drive_sync_task is asyncio.current_task():
+            state._drive_sync_task = None
+
+
+def _schedule_drive_registry_sync(state: RelayState) -> None:
+    if _drive_credentials() is None:
         return
     folder_id = os.environ.get("GDRIVE_RESULTS_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_RESULTS_FOLDER_ID
     if not folder_id or folder_id.startswith("REPLACE_WITH_"):
         return
-    try:
-        client = DriveOAuthClient()
-        token = await asyncio.to_thread(client.get_access_token, *creds)
-        now_ms = state.now_ms()
-        payload = {
-            "schema": "chaos-devices-registry/v1.3",
-            "relay_version": RELAY_VERSION,
-            "updated_at_ms": now_ms,
-            "devices": state.snapshot_devices(now_ms=now_ms),
-        }
-        await asyncio.to_thread(client.upsert_devices_registry, token, folder_id, payload)
-    except Exception as exc:
-        print(f"[devices_drive_sync] warning: {exc}", file=sys.stderr, flush=True)
+    state._drive_sync_dirty = True
+    if state._drive_sync_task is not None and not state._drive_sync_task.done():
+        return
+    task = asyncio.create_task(_sync_devices_registry_to_drive(state))
+    state._drive_sync_task = task
+    _track_bg_task(state, task)
 
 
 async def process_drive_queue_once(
@@ -4031,13 +4408,13 @@ async def process_drive_queue_once(
     drive_client: DriveOAuthClient | None = None,
 ) -> int:
     """Perform one active Google Drive task queue check if phone is connected and creds are set."""
-    if state.phone_writer is None:
+    if not (state.is_mobile_online() or state.is_desktop_ws_online()):
         return 0
     creds = _drive_credentials()
     if creds is None:
         return 0
 
-    client = drive_client or DriveOAuthClient()
+    client = drive_client or state._drive_client
     queue_folder_id = (
         os.environ.get("GDRIVE_QUEUE_FOLDER_ID", "").strip() or DEFAULT_GDRIVE_QUEUE_FOLDER_ID
     )
@@ -4057,7 +4434,10 @@ async def process_drive_queue_once(
     if hasattr(client, "list_unclaimed_tasks_page"):
         files: list[dict[str, Any]] = []
         page_token: str | None = None
+        seen_tokens: set[str] = set()
         for _ in range(10):
+            if page_token is not None:
+                seen_tokens.add(page_token)
             page_files, page_token = await asyncio.to_thread(
                 client.list_unclaimed_tasks_page,
                 access_token,
@@ -4065,12 +4445,10 @@ async def process_drive_queue_once(
                 page_token,
             )
             files.extend(page_files)
-            if not page_token or any(
-                (fid := str(f.get("id") or "").strip())
-                and (fname := str(f.get("name") or "").strip())
-                and "DONE_" not in fname
-                and fid not in state._rejected_drive_files
-                for f in page_files
+            if (
+                not page_token
+                or page_token in seen_tokens
+                or any(_is_eligible_drive_file(f, state._rejected_drive_files) for f in page_files)
             ):
                 break
     else:
@@ -4078,8 +4456,10 @@ async def process_drive_queue_once(
 
     processed = 0
     for fmeta in files:
-        if state.phone_writer is None:
+        if not (state.is_mobile_online() or state.is_desktop_ws_online()):
             break
+        if not isinstance(fmeta, dict):
+            continue
         file_id = str(fmeta.get("id") or "").strip()
         file_name = str(fmeta.get("name") or "").strip()
         if not file_id or not file_name or "DONE_" in file_name:
@@ -4157,10 +4537,10 @@ async def process_drive_queue_once(
 
 async def drive_task_worker(state: RelayState, poll_interval_s: float = 3.0) -> None:
     """Background asyncio worker polling Google Drive queue every 3 seconds when active."""
-    client = DriveOAuthClient()
+    client = state._drive_client
     while True:
         try:
-            if state.phone_writer is not None and _drive_credentials() is not None:
+            if (state.is_mobile_online() or state.is_desktop_ws_online()) and _drive_credentials() is not None:
                 await process_drive_queue_once(state, drive_client=client)
         except asyncio.CancelledError:
             raise
@@ -4174,15 +4554,17 @@ async def idle_display_watchdog_loop(state: RelayState, poll_interval_s: float =
     while True:
         await asyncio.sleep(poll_interval_s)
         try:
+            cur_writer = state.phone_writer
             if (
-                state.phone_writer is not None
+                cur_writer is not None
                 and state.bg_display_active
                 and state.active_runs == 0
                 and state.idle_bg_timeout_s > 0
                 and (time.monotonic() - state.last_phone_activity) >= state.idle_bg_timeout_s
             ):
                 await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-                state.bg_display_active = False
+                if state.phone_writer is cur_writer:
+                    state.bg_display_active = False
                 print(
                     "[watchdog] Auto-released idle background VirtualDisplay",
                     file=sys.stderr,
@@ -4205,8 +4587,10 @@ def _apply_ws_device_metadata(
     device_id: str,
     capabilities: list[str] | None,
     nickname_override: bool,
+    devices: dict[str, dict[str, Any]] | None = None,
 ) -> str:
-    rec = state.devices[slot]
+    dev_map = state.devices if devices is None else devices
+    rec = dev_map[slot]
     now_ms = state.now_ms()
     rec["enrolled"] = True
     rec["disconnected_by_user"] = False
@@ -4228,7 +4612,7 @@ def _apply_ws_device_metadata(
         )
 
     other_slot = "desktop" if slot == "mobile" else "mobile"
-    other_rec = state.devices[other_slot]
+    other_rec = dev_map[other_slot]
     other_nick = str(other_rec.get("nickname") or "") if other_rec.get("enrolled") else ""
 
     clean_cand = candidate_nick.strip()
@@ -4250,13 +4634,40 @@ async def _handle_ws(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     raw_target: str = "/ws",
+    on_authed: Callable[[], None] | None = None,
+    auth_timeout_s: float = WS_AUTH_TIMEOUT_S,
 ) -> None:
-    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_target).query)
-    q_slot = (qs.get("slot", [""])[0] or "").strip().lower()
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_target).query, keep_blank_values=True)
+    q_slot = ""
+    q_slot_error: str | None = None
+    if "slot" in qs:
+        q_slot_vals = qs["slot"]
+        if len(q_slot_vals) > 1:
+            q_slot_error = "Invalid slot query parameter"
+        else:
+            q_slot_norm = q_slot_vals[0].strip().lower()
+            if not q_slot_norm or q_slot_norm not in VALID_DEVICE_SLOTS:
+                q_slot_error = "Invalid slot query parameter"
+            else:
+                q_slot = q_slot_norm
     q_nick = (qs.get("nickname", [""])[0] or "").strip()
     q_plat = (qs.get("platform", [""])[0] or "").strip().lower()
     q_override = (qs.get("nickname_override", [""])[0] or "").strip().lower() in ("1", "true", "yes")
-    q_reconnect = (qs.get("reconnect", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+    q_reconnect: bool | None = None
+    q_reconnect_error: str | None = None
+    if "reconnect" in qs:
+        q_rec_vals = qs["reconnect"]
+        if len(q_rec_vals) > 1:
+            q_reconnect_error = "Invalid reconnect query parameter"
+        else:
+            q_rec_norm = q_rec_vals[0].strip().lower()
+            if q_rec_norm in ("1", "true", "yes"):
+                q_reconnect = True
+            elif q_rec_norm in ("0", "false", "no"):
+                q_reconnect = False
+            else:
+                q_reconnect_error = "Invalid reconnect query parameter"
+    explicit_reconnect: bool | None = None
 
     sec_key = headers.get("sec-websocket-key", "")
     accept = base64.b64encode(hashlib.sha1((sec_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
@@ -4267,7 +4678,7 @@ async def _handle_ws(
         f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
     )
     writer.write(resp.encode("ascii"))
-    await writer.drain()
+    await asyncio.wait_for(writer.drain(), timeout=WS_SEND_TIMEOUT_S)
 
     nonce = secrets.token_hex(24)
     await _send_ws_frame_locked(
@@ -4277,7 +4688,12 @@ async def _handle_ws(
         json.dumps({"type": "challenge", "nonce": nonce}).encode("utf-8"),
     )
     authed = False
-    auth_deadline = time.monotonic() + WS_AUTH_TIMEOUT_S
+    auth_committed = False
+    needs_resave = False
+    pending_save: tuple[int, bytes] | None = None
+    preauth_pings = 0
+    preauth_pongs = 0
+    auth_deadline = time.monotonic() + auth_timeout_s
     ws_slot = "desktop" if q_slot == "desktop" else "mobile"
     frag_buf = bytearray()
     frag_opcode = 0
@@ -4289,7 +4705,7 @@ async def _handle_ws(
                 if remaining <= 0:
                     raise asyncio.TimeoutError("WebSocket auth deadline exceeded")
                 fin, opcode, payload = await asyncio.wait_for(
-                    _ws_read_frame(reader),
+                    _ws_read_frame(reader, max_payload_bytes=MAX_PREAUTH_WS_FRAME_BYTES),
                     timeout=remaining,
                 )
             else:
@@ -4303,16 +4719,31 @@ async def _handle_ws(
             # RFC 6455 Sections 5.4 & 5.5: control frames (opcode >= 0x8) may interleave
             # between fragmented data frames, must be final, and must not exceed 125 bytes.
             if opcode >= 0x8:
-                if opcode >= 0xB or not fin or len(payload) > 125:
+                if not fin or len(payload) > 125:
                     raise _WsProtocolError("Invalid WebSocket control frame")
                 if opcode == 0x8:
+                    if len(payload) == 1:
+                        raise _WsProtocolError("Invalid WebSocket close frame payload length")
                     break
                 if opcode == 0x9:
+                    if not authed:
+                        preauth_pings += 1
+                        if preauth_pings > 2:
+                            break
                     await _send_ws_frame_locked(state, writer, 0xA, payload)
                     continue
                 if opcode == 0xA:
+                    if not authed:
+                        preauth_pongs += 1
+                        if preauth_pongs > 2:
+                            break
                     continue
                 continue
+
+            if not authed and opcode == 0x0:
+                raise _WsProtocolError("Unexpected WebSocket continuation frame before auth")
+            if not authed and (opcode == 0x2 or (opcode == 0x1 and not fin)):
+                raise ValueError("Unauthenticated WebSocket frame must be final text")
 
             if opcode in (0x1, 0x2):
                 if frag_opcode != 0:
@@ -4345,6 +4776,8 @@ async def _handle_ws(
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 frag_buf.clear()
                 frag_opcode = 0
+                if not authed:
+                    break
                 print(
                     f"[ws] ignoring malformed UTF-8/JSON message ({len(raw_msg)} bytes): {exc}",
                     file=sys.stderr,
@@ -4352,6 +4785,8 @@ async def _handle_ws(
                 )
                 continue
             if not isinstance(msg, dict):
+                if not authed:
+                    break
                 print(
                     f"[ws] ignoring non-object JSON message ({type(msg).__name__})",
                     file=sys.stderr,
@@ -4360,6 +4795,8 @@ async def _handle_ws(
                 continue
 
             mtype = msg.get("type")
+            if not authed and mtype != "auth":
+                break
             if mtype == "auth" and not authed:
                 expected = hmac.new(
                     state.secret.encode("utf-8"),
@@ -4374,110 +4811,286 @@ async def _handle_ws(
                         json.dumps({"type": "error", "error": "HMAC mismatch"}).encode("utf-8"),
                     )
                     break
-                authed = True
-                msg_slot = str(msg.get("slot") or q_slot or "mobile").strip().lower()
-                ws_slot = "desktop" if msg_slot == "desktop" else "mobile"
+                if q_slot_error is not None:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps({"type": "error", "error": q_slot_error}).encode("utf-8"),
+                    )
+                    break
+                if q_reconnect_error is not None:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps({"type": "error", "error": q_reconnect_error}).encode("utf-8"),
+                    )
+                    break
+                if "reconnect" in msg:
+                    if not isinstance(msg["reconnect"], bool):
+                        await _send_ws_frame_locked(
+                            state,
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error": "Invalid reconnect flag"}).encode("utf-8"),
+                        )
+                        break
+                    if q_reconnect is not None and q_reconnect != msg["reconnect"]:
+                        await _send_ws_frame_locked(
+                            state,
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error": "Conflicting reconnect flag"}).encode("utf-8"),
+                        )
+                        break
+                explicit_reconnect = msg["reconnect"] if "reconnect" in msg else q_reconnect
+                msg_slot = ""
+                if "slot" in msg and msg["slot"] is not None:
+                    if not isinstance(msg["slot"], str):
+                        await _send_ws_frame_locked(
+                            state,
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error": "Invalid slot"}).encode("utf-8"),
+                        )
+                        break
+                    msg_slot = msg["slot"].strip().lower()
+                    if msg_slot not in VALID_DEVICE_SLOTS:
+                        await _send_ws_frame_locked(
+                            state,
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error": "Invalid slot"}).encode("utf-8"),
+                        )
+                        break
+                    if q_slot and q_slot != msg_slot:
+                        await _send_ws_frame_locked(
+                            state,
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error": "Conflicting slot"}).encode("utf-8"),
+                        )
+                        break
+                ws_slot = msg_slot or q_slot or "mobile"
                 cand_nick = str(msg.get("nickname") or q_nick or "").strip()
                 plat = str(msg.get("platform") or q_plat or ("android" if ws_slot == "mobile" else "linux")).strip().lower()
                 dev_id = str(msg.get("device_id") or msg.get("device") or "").strip()
                 caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
-                override = bool(msg.get("nickname_override", False)) or q_override
+                try:
+                    msg_override = _opt_strict_bool(msg, "nickname_override", False)
+                except ValueError as exc:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps({"type": "error", "error": str(exc)}).encode("utf-8"),
+                    )
+                    break
+                override = msg_override or q_override
 
                 rejected_disconnect = False
+                was_disconnected = False
+                pre_disc_epoch = 0
+                eff_nick = ""
+                candidate_slot_snap: dict[str, Any] | None = None
+                writer_lock: asyncio.Lock | None = None
                 async with state.write_lock:
-                    if state.devices[ws_slot].get("disconnected_by_user", False) and not q_reconnect:
+                    was_disconnected = bool(state.devices[ws_slot].get("disconnected_by_user", False))
+                    pre_disc_epoch = state._disconnect_epoch[ws_slot]
+                    if was_disconnected and (
+                        explicit_reconnect is False
+                        or (explicit_reconnect is None and _strict_ws_reconnect_enabled())
+                    ):
                         rejected_disconnect = True
-                    elif ws_slot == "mobile":
-                        if state.phone_writer and state.phone_writer is not writer:
-                            for fut in list(state.pending.values()):
-                                if not fut.done():
-                                    fut.set_result({"ok": False, "error": "Phone reconnected mid-RPC"})
-                            state.pending.clear()
-                            try:
-                                state.phone_writer.close()
-                            except Exception:
-                                pass
-                        state.phone_writer = writer
-                        eff_nick = _apply_ws_device_metadata(
-                            state,
-                            slot="mobile",
-                            candidate_nick=cand_nick,
-                            platform="android",
-                            device_id=dev_id,
-                            capabilities=caps,
-                            nickname_override=override,
-                        )
-                        state.phone_meta = {
-                            "device": msg.get("device", "Android"),
-                            "sdk": msg.get("sdk", 0),
-                            "nickname": eff_nick,
-                            "slot": "mobile",
-                        }
-                        state.save_devices_state()
                     else:
-                        if state.desktop_writer and state.desktop_writer is not writer:
-                            try:
-                                state.desktop_writer.close()
-                            except Exception:
-                                pass
-                        state.desktop_writer = writer
-                        eff_nick = _apply_ws_device_metadata(
+                        candidate_devices = copy.deepcopy(state.devices)
+                        _apply_ws_device_metadata(
                             state,
-                            slot="desktop",
+                            slot=ws_slot,
                             candidate_nick=cand_nick,
-                            platform=plat,
+                            platform="android" if ws_slot == "mobile" else plat,
                             device_id=dev_id,
                             capabilities=caps,
                             nickname_override=override,
+                            devices=candidate_devices,
                         )
-                        state.save_devices_state()
+                        candidate_slot_snap = {
+                            k: v for k, v in candidate_devices[ws_slot].items() if k != "last_seen_ms"
+                        }
+                        pending_save = state._snapshot_devices_state_bytes(devices_override=candidate_devices)
                 if rejected_disconnect:
                     await _send_ws_frame_locked(
                         state,
                         writer,
                         0x1,
-                        json.dumps({"event": "remote_disconnect", "slot": ws_slot}).encode("utf-8"),
+                        json.dumps(
+                            {
+                                "event": "remote_disconnect",
+                                "slot": ws_slot,
+                                "reason": "disconnected_by_user",
+                            }
+                        ).encode("utf-8"),
                     )
                     try:
-                        await _send_ws_frame_locked(state, writer, 0x8, struct.pack("!H", 1000), timeout_s=1.0)
+                        await _send_ws_frame_locked(state, writer, 0x8, b"")
                     except Exception:
                         pass
                     break
-                await _send_ws_frame_locked(
-                    state,
-                    writer,
-                    0x1,
-                    json.dumps({"type": "authed", "protocol": 1, "nickname": eff_nick}).encode("utf-8"),
-                )
+                # Flush state BEFORE publishing the active writer or acquiring writer_lock so a
+                # slow storage fsync never blocks concurrent RPC sends or kills a healthy socket.
+                if pending_save is not None:
+                    await state._flush_devices_state_bytes_async(*pending_save)
+                suppressed = False
+                needs_resave = False
+                async with state.write_lock:
+                    cur_disc = bool(state.devices[ws_slot].get("disconnected_by_user", False))
+                    if (
+                        writer.is_closing()
+                        or state._disconnect_epoch[ws_slot] != pre_disc_epoch
+                        or (
+                            cur_disc
+                            and (
+                                not was_disconnected
+                                or explicit_reconnect is False
+                                or (explicit_reconnect is None and _strict_ws_reconnect_enabled())
+                            )
+                        )
+                    ):
+                        suppressed = True
+                    else:
+                        if ws_slot == "mobile":
+                            old_w = state.phone_writer
+                            if old_w is not None and old_w is not writer:
+                                _fail_pending_for_writer(state, old_w, "Phone replaced by new connection")
+                                try:
+                                    old_w.close()
+                                except Exception:
+                                    pass
+                            state.phone_writer = writer
+                            eff_nick = _apply_ws_device_metadata(
+                                state,
+                                slot="mobile",
+                                candidate_nick=cand_nick,
+                                platform="android",
+                                device_id=dev_id,
+                                capabilities=caps,
+                                nickname_override=override,
+                            )
+                            state.phone_meta = {
+                                "device": msg.get("device", "Android"),
+                                "sdk": msg.get("sdk", 0),
+                                "nickname": eff_nick,
+                                "slot": "mobile",
+                            }
+                        else:
+                            old_w = state.desktop_writer
+                            if old_w is not None and old_w is not writer:
+                                _fail_pending_for_writer(state, old_w, "Desktop replaced by new connection")
+                                try:
+                                    old_w.close()
+                                except Exception:
+                                    pass
+                            state.desktop_writer = writer
+                            eff_nick = _apply_ws_device_metadata(
+                                state,
+                                slot="desktop",
+                                candidate_nick=cand_nick,
+                                platform=plat,
+                                device_id=dev_id,
+                                capabilities=caps,
+                                nickname_override=override,
+                            )
+                        live_slot_snap = {
+                            k: v for k, v in state.devices[ws_slot].items() if k != "last_seen_ms"
+                        }
+                        if candidate_slot_snap is not None and live_slot_snap != candidate_slot_snap:
+                            needs_resave = True
+                        elif pending_save is not None:
+                            with state._state_seq_lock:
+                                if (
+                                    state._state_save_seq != pending_save[0]
+                                    or state._state_written_seq < pending_save[0]
+                                ):
+                                    needs_resave = True
+                        authed = True
+                        auth_committed = True
+                        writer_lock = state._writer_locks.get(writer)
+                        if writer_lock is None:
+                            writer_lock = asyncio.Lock()
+                            state._writer_locks[writer] = writer_lock
+                        await writer_lock.acquire()
+                if suppressed:
+                    raise ConnectionError("WebSocket writer no longer active")
+                if on_authed is not None:
+                    on_authed()
+                    on_authed = None
+                try:
+                    active_w = state.phone_writer if ws_slot == "mobile" else state.desktop_writer
+                    if writer.is_closing() or active_w is not writer:
+                        raise ConnectionError("WebSocket writer no longer active")
+                    await asyncio.wait_for(
+                        _ws_send_frame(
+                            writer,
+                            0x1,
+                            json.dumps({"type": "authed", "protocol": 1, "nickname": eff_nick}).encode("utf-8"),
+                        ),
+                        timeout=WS_SEND_TIMEOUT_S,
+                    )
+                finally:
+                    if writer_lock is not None:
+                        writer_lock.release()
+                    if needs_resave:
+                        needs_resave = False
+                        _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
             elif mtype == "device_hello" and authed:
                 hello_slot = str(msg.get("slot") or ws_slot or "mobile").strip().lower()
                 if hello_slot not in VALID_DEVICE_SLOTS or hello_slot != ws_slot:
-                    continue
-                is_active_writer = (
-                    (hello_slot == "mobile" and state.phone_writer is writer)
-                    or (hello_slot == "desktop" and state.desktop_writer is writer)
-                )
-                if not is_active_writer:
                     continue
                 cand_nick = str(msg.get("nickname") or "").strip()
                 plat = str(msg.get("platform") or ("android" if hello_slot == "mobile" else "linux")).strip().lower()
                 dev_id = str(msg.get("device_id") or msg.get("device") or "").strip()
                 caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
-                override = bool(msg.get("nickname_override", False))
-                eff_nick = _apply_ws_device_metadata(
-                    state,
-                    slot=hello_slot,
-                    candidate_nick=cand_nick,
-                    platform=plat,
-                    device_id=dev_id,
-                    capabilities=caps,
-                    nickname_override=override,
+                try:
+                    override = _opt_strict_bool(msg, "nickname_override", False)
+                except ValueError:
+                    continue
+                hello_save: tuple[int, bytes] | None = None
+                async with state.write_lock:
+                    is_active_writer = (
+                        (hello_slot == "mobile" and state.phone_writer is writer)
+                        or (hello_slot == "desktop" and state.desktop_writer is writer)
+                    )
+                    if not is_active_writer:
+                        continue
+                    eff_nick = _apply_ws_device_metadata(
+                        state,
+                        slot=hello_slot,
+                        candidate_nick=cand_nick,
+                        platform=plat,
+                        device_id=dev_id,
+                        capabilities=caps,
+                        nickname_override=override,
+                    )
+                    if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
+                        state.phone_meta["nickname"] = eff_nick
+                    hello_save = state._snapshot_devices_state_bytes()
+                if hello_save is not None:
+                    await state._flush_devices_state_bytes_async(*hello_save)
+            elif (
+                mtype == "rpc_result"
+                and authed
+                and (
+                    (ws_slot == "mobile" and state.phone_writer is writer)
+                    or (ws_slot == "desktop" and state.desktop_writer is writer)
                 )
-                if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
-                    state.phone_meta["nickname"] = eff_nick
-                state.save_devices_state()
-            elif mtype == "rpc_result" and authed and state.phone_writer is writer:
-                fut = state.pending.pop(str(msg.get("id", "")), None)
+            ):
+                req_id = str(msg.get("id", ""))
+                owner = state._pending_owners.get(req_id)
+                if owner is None or owner != (writer, ws_slot):
+                    continue
+                state._pending_owners.pop(req_id, None)
+                fut = state.pending.pop(req_id, None)
                 if fut and not fut.done():
                     raw_res = msg.get("result")
                     if isinstance(raw_res, dict):
@@ -4492,16 +5105,17 @@ async def _handle_ws(
     except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
         pass
     finally:
+        if (pending_save is not None and not auth_committed) or needs_resave:
+            needs_resave = False
+            _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
         if state.phone_writer is writer:
             state.phone_writer = None
             state.phone_meta = None
             state.bg_display_active = False
-            for fut in list(state.pending.values()):
-                if not fut.done():
-                    fut.set_result({"ok": False, "error": "Phone disconnected mid-RPC"})
-            state.pending.clear()
+            _fail_pending_for_writer(state, writer, "Phone disconnected mid-RPC")
         if state.desktop_writer is writer:
             state.desktop_writer = None
+            _fail_pending_for_writer(state, writer, "Desktop disconnected mid-RPC")
         state._writer_locks.pop(writer, None)
         writer.close()
 
@@ -4512,6 +5126,7 @@ async def _send_http_json(
     reason: str,
     obj: dict[str, Any],
     send_body: bool = True,
+    drain_timeout_s: float = 5.0,
 ) -> None:
     body = json.dumps(obj).encode("utf-8")
     head = (
@@ -4521,8 +5136,10 @@ async def _send_http_json(
         "Connection: close\r\n\r\n"
     ).encode("ascii")
     writer.write(head + (body if send_body else b""))
-    await asyncio.wait_for(writer.drain(), timeout=5.0)
-    writer.close()
+    try:
+        await asyncio.wait_for(writer.drain(), timeout=drain_timeout_s)
+    finally:
+        writer.close()
 
 
 async def _read_http_json_body(
@@ -4545,12 +5162,24 @@ async def _read_http_json_body(
     return parsed
 
 
-async def _handle_devices_heartbeat(
-    state: RelayState,
+async def _read_json_or_400(
+    reader: asyncio.StreamReader,
+    headers: dict[str, str],
+    writer: asyncio.StreamWriter,
+) -> dict[str, Any] | None:
+    try:
+        return await _read_http_json_body(reader, headers)
+    except Exception as exc:
+        await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+        return None
+
+
+async def _validate_slot_or_400(
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
-) -> None:
-    slot = str(body.get("slot") or "desktop").strip().lower()
+    default: str = "",
+) -> str | None:
+    slot = str(body.get("slot") or default).strip().lower()
     if slot not in VALID_DEVICE_SLOTS:
         await _send_http_json(
             writer,
@@ -4558,9 +5187,28 @@ async def _handle_devices_heartbeat(
             "Bad Request",
             {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
         )
+        return None
+    return slot
+
+
+async def _handle_devices_heartbeat(
+    state: RelayState,
+    body: dict[str, Any],
+    writer: asyncio.StreamWriter,
+) -> None:
+    slot = await _validate_slot_or_400(body, writer, default="desktop")
+    if slot is None:
         return
 
     rec = state.devices[slot]
+    if "reconnect" in body and not isinstance(body["reconnect"], bool):
+        await _send_http_json(
+            writer,
+            400,
+            "Bad Request",
+            {"ok": False, "error": "Invalid reconnect flag"},
+        )
+        return
     reconnect = bool(body.get("reconnect", False))
     now_ms = state.now_ms()
 
@@ -4595,12 +5243,15 @@ async def _handle_devices_heartbeat(
         plat = "android"
 
     incoming_nick = str(body.get("nickname") or "").strip()
-    override = bool(body.get("nickname_override", False))
+    try:
+        override = _opt_strict_bool(body, "nickname_override", False)
+    except ValueError as exc:
+        await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+        return
     other_slot = "desktop" if slot == "mobile" else "mobile"
     other_rec = state.devices[other_slot]
     other_nick = str(other_rec.get("nickname") or "") if other_rec.get("enrolled") else ""
 
-    clear_renamed = False
     if rec.get("enrolled") and rec.get("renamed_on_server") and rec.get("nickname") and not override:
         auth_nick = str(rec["nickname"])
     else:
@@ -4622,8 +5273,6 @@ async def _handle_devices_heartbeat(
             )
             return
         auth_nick = cand
-        clear_renamed = override
-
     sanitized_readiness: Any = None
     has_readiness = isinstance(body.get("readiness"), dict)
     if has_readiness:
@@ -4637,7 +5286,7 @@ async def _handle_devices_heartbeat(
             )
             return
 
-    if clear_renamed:
+    if override:
         rec["renamed_on_server"] = False
     rec["enrolled"] = True
     rec["nickname"] = auth_nick
@@ -4655,8 +5304,9 @@ async def _handle_devices_heartbeat(
     if has_readiness:
         rec["readiness"] = sanitized_readiness
 
-    state.save_devices_state()
-    online = state.is_mobile_online() if slot == "mobile" else state.is_desktop_online(now_ms=now_ms)
+    await state.save_devices_state_async()
+    resp_now_ms = state.now_ms()
+    online = state.is_mobile_online() if slot == "mobile" else state.is_desktop_online(now_ms=resp_now_ms)
     await _send_http_json(
         writer,
         200,
@@ -4665,9 +5315,9 @@ async def _handle_devices_heartbeat(
             "ok": True,
             "slot": slot,
             "online": online,
-            "disconnected_by_user": False,
-            "nickname": auth_nick,
-            "server_time_ms": now_ms,
+            "disconnected_by_user": bool(rec.get("disconnected_by_user", False)),
+            "nickname": str(rec.get("nickname") or auth_nick),
+            "server_time_ms": resp_now_ms,
         },
     )
 
@@ -4677,14 +5327,8 @@ async def _handle_devices_rename(
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
 ) -> None:
-    slot = str(body.get("slot") or "").strip().lower()
-    if slot not in VALID_DEVICE_SLOTS:
-        await _send_http_json(
-            writer,
-            400,
-            "Bad Request",
-            {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
-        )
+    slot = await _validate_slot_or_400(body, writer)
+    if slot is None:
         return
 
     raw_nick = body.get("new_nickname") if "new_nickname" in body else body.get("nickname")
@@ -4700,7 +5344,7 @@ async def _handle_devices_rename(
 
     other_slot = "desktop" if slot == "mobile" else "mobile"
     other_rec = state.devices[other_slot]
-    if other_rec.get("nickname") and other_rec["nickname"] == new_nick:
+    if other_rec.get("enrolled") and other_rec.get("nickname") == new_nick:
         await _send_http_json(
             writer,
             409,
@@ -4715,27 +5359,29 @@ async def _handle_devices_rename(
     if slot == "mobile" and isinstance(state.phone_meta, dict):
         state.phone_meta["nickname"] = new_nick
 
-    state.save_devices_state()
-    if _drive_credentials() is not None:
-        _track_bg_task(state, asyncio.create_task(_sync_devices_registry_to_drive(state)))
+    await state.save_devices_state_async()
+    _schedule_drive_registry_sync(state)
 
-    evt_bytes = json.dumps({
-        "event": "device_renamed",
-        "slot": slot,
-        "nickname": new_nick,
-    }).encode("utf-8")
-    for target_w in (state.phone_writer, state.desktop_writer):
-        if target_w is None:
-            continue
-        if target_w is state.desktop_writer and target_w is state.phone_writer:
-            continue
-        try:
-            await _send_ws_frame_locked(state, target_w, 0x1, evt_bytes)
-        except Exception:
+    if rec.get("nickname") == new_nick:
+        evt_bytes = json.dumps({
+            "event": "device_renamed",
+            "slot": slot,
+            "nickname": new_nick,
+        }).encode("utf-8")
+        seen_writers: set[int] = set()
+        for target_w in (state.phone_writer, state.desktop_writer):
+            if target_w is None or id(target_w) in seen_writers:
+                continue
+            seen_writers.add(id(target_w))
+            if rec.get("nickname") != new_nick:
+                break
             try:
-                target_w.close()
+                await _send_ws_frame_locked(state, target_w, 0x1, evt_bytes)
             except Exception:
-                pass
+                try:
+                    target_w.close()
+                except Exception:
+                    pass
 
     now_ms = state.now_ms()
     await _send_http_json(
@@ -4745,7 +5391,7 @@ async def _handle_devices_rename(
         {
             "ok": True,
             "slot": slot,
-            "nickname": new_nick,
+            "nickname": str(rec.get("nickname") or new_nick),
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
@@ -4758,14 +5404,8 @@ async def _handle_devices_disconnect(
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
 ) -> None:
-    slot = str(body.get("slot") or "").strip().lower()
-    if slot not in VALID_DEVICE_SLOTS:
-        await _send_http_json(
-            writer,
-            400,
-            "Bad Request",
-            {"ok": False, "error": f"Invalid slot {slot!r}; expected 'mobile' or 'desktop'."},
-        )
+    slot = await _validate_slot_or_400(body, writer)
+    if slot is None:
         return
 
     action = str(body.get("action") or "disconnect").strip().lower()
@@ -4781,9 +5421,8 @@ async def _handle_devices_disconnect(
     rec = state.devices[slot]
     if action == "reconnect":
         rec["disconnected_by_user"] = False
-        state.save_devices_state()
-        if _drive_credentials() is not None:
-            _track_bg_task(state, asyncio.create_task(_sync_devices_registry_to_drive(state)))
+        await state.save_devices_state_async()
+        _schedule_drive_registry_sync(state)
         now_ms = state.now_ms()
         await _send_http_json(
             writer,
@@ -4793,7 +5432,7 @@ async def _handle_devices_disconnect(
                 "ok": True,
                 "slot": slot,
                 "action": "reconnect",
-                "disconnected_by_user": False,
+                "disconnected_by_user": bool(rec.get("disconnected_by_user", False)),
                 "relay_version": RELAY_VERSION,
                 "server_time_ms": now_ms,
                 "devices": state.snapshot_devices(now_ms=now_ms),
@@ -4802,45 +5441,38 @@ async def _handle_devices_disconnect(
         return
 
     # action == "disconnect"
-    rec["disconnected_by_user"] = True
     evt_bytes = json.dumps({"event": "remote_disconnect", "slot": slot}).encode("utf-8")
+    target_w: asyncio.StreamWriter | None = None
+    async with state.write_lock:
+        state._disconnect_epoch[slot] += 1
+        rec["disconnected_by_user"] = True
+        if slot == "mobile":
+            target_w = state.phone_writer
+            state.phone_writer = None
+            state.phone_meta = None
+            state.bg_display_active = False
+            if target_w is not None:
+                _fail_pending_for_writer(state, target_w, "Mobile device disconnected by user")
+            _fail_pending_for_slot(state, "mobile", "Mobile device disconnected by user")
+        else:
+            target_w = state.desktop_writer
+            state.desktop_writer = None
+            if target_w is not None:
+                _fail_pending_for_writer(state, target_w, "Desktop device disconnected by user")
+            _fail_pending_for_slot(state, "desktop", "Desktop device disconnected by user")
 
-    if slot == "mobile":
-        w = state.phone_writer
-        state.phone_writer = None
-        state.phone_meta = None
-        state.bg_display_active = False
-        for fut in list(state.pending.values()):
-            if not fut.done():
-                fut.set_result({"ok": False, "error": "Mobile device disconnected by user"})
-        state.pending.clear()
-        if w is not None:
-            try:
-                await _send_ws_frame_locked(state, w, 0x1, evt_bytes)
-                await _send_ws_frame_locked(state, w, 0x8, b"")
-            except Exception:
-                pass
-            try:
-                w.close()
-            except Exception:
-                pass
-    else:
-        dw = state.desktop_writer
-        state.desktop_writer = None
-        if dw is not None:
-            try:
-                await _send_ws_frame_locked(state, dw, 0x1, evt_bytes)
-                await _send_ws_frame_locked(state, dw, 0x8, b"")
-            except Exception:
-                pass
-            try:
-                dw.close()
-            except Exception:
-                pass
+    await state.save_devices_state_async()
+    if target_w is not None:
+        try:
+            await _send_ws_frames_locked(state, target_w, [(0x1, evt_bytes), (0x8, b"")])
+        except Exception:
+            pass
+        try:
+            target_w.close()
+        except Exception:
+            pass
 
-    state.save_devices_state()
-    if _drive_credentials() is not None:
-        _track_bg_task(state, asyncio.create_task(_sync_devices_registry_to_drive(state)))
+    _schedule_drive_registry_sync(state)
 
     now_ms = state.now_ms()
     await _send_http_json(
@@ -4851,7 +5483,7 @@ async def _handle_devices_disconnect(
             "ok": True,
             "slot": slot,
             "action": "disconnect",
-            "disconnected_by_user": True,
+            "disconnected_by_user": bool(rec.get("disconnected_by_user", False)),
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
@@ -4860,11 +5492,60 @@ async def _handle_devices_disconnect(
 
 
 async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    state._active_connections += 1
+    in_general = False
+    in_reserved_preauth = False
+    in_authed_ws = False
     try:
+        if state._active_connections > state._max_connections:
+            try:
+                await _send_http_json(
+                    writer,
+                    503,
+                    "Service Unavailable",
+                    {"ok": False, "error": "Server busy: active connection limit reached"},
+                    drain_timeout_s=0.25,
+                )
+            except (asyncio.TimeoutError, ConnectionError, OSError):
+                pass
+            return
+        reserved_cap = max(2, min(8, state._max_connections // 4))
+        general_cap = max(1, state._max_connections - reserved_cap - state._active_authed_ws)
+        if state._active_general_connections >= general_cap:
+            in_reserved_lane = True
+            header_timeout_s = 1.5
+        else:
+            in_reserved_lane = False
+            in_general = True
+            state._active_general_connections += 1
+            header_timeout_s = 10.0
         headers: dict[str, str] = {}
         header_lines = 0
-        async with asyncio.timeout(10.0):
-            req_line = (await reader.readline()).decode("ascii", errors="replace").strip()
+        header_bytes = 0
+        async with asyncio.timeout(header_timeout_s):
+            try:
+                raw_req_line = await reader.readline()
+            except (ValueError, asyncio.LimitOverrunError):
+                await _send_http_json(
+                    writer,
+                    414,
+                    "URI Too Long",
+                    {"ok": False, "error": "Request line too long"},
+                )
+                return
+            if not raw_req_line:
+                writer.close()
+                return
+            if len(raw_req_line) > MAX_HTTP_HEADER_BYTES:
+                await _send_http_json(
+                    writer,
+                    414,
+                    "URI Too Long",
+                    {"ok": False, "error": "Request line too long"},
+                )
+                return
+            header_bytes += len(raw_req_line)
+            req_line = raw_req_line.decode("ascii", errors="replace").strip()
             if not req_line:
                 writer.close()
                 return
@@ -4876,9 +5557,41 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             path = raw_target.split("?", 1)[0]
 
             while True:
-                hline = (await reader.readline()).decode("ascii", errors="replace")
-                if hline in ("\r\n", "\n", ""):
+                try:
+                    raw_hline = await reader.readline()
+                except (ValueError, asyncio.LimitOverrunError):
+                    await _send_http_json(
+                        writer,
+                        431,
+                        "Request Header Fields Too Large",
+                        {"ok": False, "error": "HTTP headers exceed size limit"},
+                    )
+                    return
+                if raw_hline == b"":
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error": "Truncated HTTP headers"},
+                    )
+                    return
+                if raw_hline in (b"\r\n", b"\n"):
                     break
+                header_bytes += len(raw_hline)
+                if header_bytes > MAX_HTTP_HEADER_BYTES:
+                    await _send_http_json(
+                        writer,
+                        431,
+                        "Request Header Fields Too Large",
+                        {"ok": False, "error": "HTTP headers exceed size limit"},
+                    )
+                    return
+                hline = raw_hline.decode("ascii", errors="replace")
+                line_body = (
+                    hline[:-2]
+                    if hline.endswith("\r\n")
+                    else (hline[:-1] if hline.endswith("\n") else hline)
+                )
                 header_lines += 1
                 if header_lines > MAX_HTTP_HEADERS:
                     await _send_http_json(
@@ -4888,46 +5601,37 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error": "Too many HTTP headers"},
                     )
                     return
-                if ":" in hline:
-                    k, v = hline.split(":", 1)
-                    kl = k.strip().lower()
-                    vs = v.strip()
-                    if kl == "content-length" and kl in headers:
-                        await _send_http_json(
-                            writer,
-                            400,
-                            "Bad Request",
-                            {"ok": False, "error": "Duplicate Content-Length header"},
-                        )
-                        return
-                    headers[kl] = vs
+                if "\r" in line_body or not line_body or line_body[0] in (" ", "\t") or ":" not in line_body:
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error": "Malformed HTTP header"},
+                    )
+                    return
+                k, v = line_body.split(":", 1)
+                if not _HTTP_HEADER_NAME_RE.fullmatch(k):
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error": "Malformed HTTP header"},
+                    )
+                    return
+                kl = k.lower()
+                vs = v.strip()
+                if kl in ("content-length", "transfer-encoding", "authorization", "host") and kl in headers:
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error": f"Duplicate {kl} header"},
+                    )
+                    return
+                headers[kl] = vs
 
-        if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
-            if method != "GET":
-                await _send_http_json(
-                    writer,
-                    405,
-                    "Method Not Allowed",
-                    {"ok": False, "error": "WebSocket upgrade requires GET"},
-                )
-                return
-            sec_key = headers.get("sec-websocket-key", "").strip()
-            try:
-                key_ok = bool(sec_key) and len(base64.b64decode(sec_key, validate=True)) == 16
-            except ValueError:
-                key_ok = False
-            if not key_ok:
-                await _send_http_json(
-                    writer,
-                    400,
-                    "Bad Request",
-                    {"ok": False, "error": "Invalid or missing Sec-WebSocket-Key"},
-                )
-                return
-            await _handle_ws(state, headers, reader, writer, raw_target=raw_target)
-            return
-
-        if path in ("/", "/healthz") and method in ("GET", "HEAD"):
+        is_liveness = path in ("/", "/healthz") and method in ("GET", "HEAD")
+        if is_liveness:
             await _send_http_json(
                 writer,
                 200,
@@ -4945,13 +5649,86 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     "idle_bg_timeout_s": state.idle_bg_timeout_s,
                 },
                 send_body=(method != "HEAD"),
+                drain_timeout_s=0.25 if in_reserved_lane else 5.0,
+            )
+            return
+
+        if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+            sec_key = headers.get("sec-websocket-key", "").strip()
+            try:
+                key_ok = bool(sec_key) and len(base64.b64decode(sec_key, validate=True)) == 16
+            except ValueError:
+                key_ok = False
+            if in_reserved_lane:
+                # Recompute after header-read awaits so concurrent WS promotions are reflected.
+                current_general_cap = max(0, state._max_connections - reserved_cap - state._active_authed_ws)
+                general_overflow = max(0, state._active_general_connections - current_general_cap)
+                reserved_ws_cap = max(1, reserved_cap // 2) - general_overflow
+                if method != "GET" or not key_ok or state._active_reserved_preauth_ws >= reserved_ws_cap:
+                    await _send_http_json(
+                        writer,
+                        503,
+                        "Service Unavailable",
+                        {"ok": False, "error": "Server busy: general connection limit reached"},
+                        drain_timeout_s=0.25,
+                    )
+                    return
+                in_reserved_preauth = True
+                state._active_reserved_preauth_ws += 1
+            else:
+                if method != "GET":
+                    await _send_http_json(
+                        writer,
+                        405,
+                        "Method Not Allowed",
+                        {"ok": False, "error": "WebSocket upgrade requires GET"},
+                    )
+                    return
+                if not key_ok:
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error": "Invalid or missing Sec-WebSocket-Key"},
+                    )
+                    return
+
+            def _mark_ws_authed() -> None:
+                nonlocal in_general, in_reserved_preauth, in_authed_ws
+                if in_general:
+                    in_general = False
+                    state._active_general_connections = max(0, state._active_general_connections - 1)
+                if in_reserved_preauth:
+                    in_reserved_preauth = False
+                    state._active_reserved_preauth_ws = max(0, state._active_reserved_preauth_ws - 1)
+                if not in_authed_ws:
+                    in_authed_ws = True
+                    state._active_authed_ws += 1
+
+            await _handle_ws(
+                state,
+                headers,
+                reader,
+                writer,
+                raw_target=raw_target,
+                on_authed=_mark_ws_authed,
+                auth_timeout_s=2.0 if in_reserved_lane else WS_AUTH_TIMEOUT_S,
             )
             return
 
         auth = headers.get("authorization", "")
         token = auth[7:].strip() if auth.startswith("Bearer ") else ""
         if not _safe_digest_equal(state.secret, token):
-            await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "Unauthorized"})
+            if in_reserved_lane:
+                await _send_http_json(
+                    writer,
+                    503,
+                    "Service Unavailable",
+                    {"ok": False, "error": "Server busy: general connection limit reached"},
+                    drain_timeout_s=0.25,
+                )
+            else:
+                await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "Unauthorized"})
             return
 
         if path == "/health" and method == "GET":
@@ -4983,41 +5760,45 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/devices/heartbeat" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             await _handle_devices_heartbeat(state, body, writer)
             return
 
         if path == "/devices/rename" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             await _handle_devices_rename(state, body, writer)
             return
 
         if path == "/devices/disconnect" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             await _handle_devices_disconnect(state, body, writer)
             return
 
         if path == "/campaign/register-lease" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             lease_obj = body.get("campaign_lease") if isinstance(body.get("campaign_lease"), dict) else body
-            raw_dev_id = str(body.get("device_id") or "mobile").strip().lower()
-            device_id = "desktop" if raw_dev_id == "desktop" else "mobile"
+            if "device_id" not in body:
+                device_id = "mobile"
+            else:
+                raw_dev = body["device_id"]
+                if isinstance(raw_dev, str) and raw_dev.strip().lower() in VALID_DEVICE_SLOTS:
+                    device_id = raw_dev.strip().lower()
+                else:
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error": f"Invalid device_id {raw_dev!r}; expected 'mobile' or 'desktop'."},
+                    )
+                    return
             session_id = str(body.get("session_id") or "")
             try:
                 rec = state.campaign_ledger.register_or_verify_wave(
@@ -5026,13 +5807,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     session_id=session_id,
                     now_ms=state.now_ms(),
                 )
-            except CampaignBudgetConflictError as exc:
-                await _send_http_json(
-                    writer,
-                    409,
-                    "Conflict",
-                    {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                )
+            except (CampaignLedgerFullError, CampaignBudgetConflictError) as exc:
+                await _send_http_json(writer, *_campaign_error_response(exc))
                 return
             except Exception as exc:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
@@ -5041,22 +5817,36 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/rpc" and method == "POST":
-            try:
-                payload = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            payload = await _read_json_or_400(reader, headers, writer)
+            if payload is None:
                 return
 
-            req_phase = str(payload.get("phase") or "").strip().upper()
+            try:
+                req_phase = _opt_strict_phase(payload)
+            except ValueError as exc:
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+                return
             if req_phase == "INVESTIGATE":
                 try:
-                    _validate_phase0_relay_payload(payload, slot="mobile")
+                    inv_env = extract_chaos_envelope_v2(payload)
+                    if inv_env is not None:
+                        _validate_envelope_wrapper_consistency(payload, inv_env)
+                    inv_slot = _resolve_envelope_target_slot(inv_env) if inv_env is not None else "mobile"
+                    _validate_phase0_relay_payload(payload, slot=inv_slot)
                 except Phase0MutationForbiddenError as exc:
                     await _send_http_json(
                         writer,
                         403,
                         "Forbidden",
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
+                    )
+                    return
+                except ValueError as exc:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
                     )
                     return
 
@@ -5066,75 +5856,65 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 return
             try:
                 parsed_timeout_ms = float(raw_timeout_ms)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
                 return
             if not math.isfinite(parsed_timeout_ms):
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
                 return
 
-            env_v3 = extract_chaos_envelope_v3(payload)
-            if env_v3 is not None and str(env_v3.get("target_slot") or "").strip().lower() == "desktop":
-                if not state.is_desktop_online():
-                    await _send_http_json(
-                        writer,
-                        503,
-                        "Unavailable",
-                        {"ok": False, "error": DESKTOP_DISCONNECTED_MSG},
-                    )
-                    return
-
+            target_slot = "mobile"
             env_v2 = extract_chaos_envelope_v2(payload)
             if env_v2 is not None:
                 try:
+                    _validate_envelope_wrapper_consistency(payload, env_v2)
                     _reject_mixed_envelope_fields(payload, env_v2)
+                    target_slot = _resolve_envelope_target_slot(env_v2)
+                    env_raw_phase = _opt_strict_phase(env_v2)
+                    pre_phase = env_raw_phase or req_phase
+                    _check_investigate_envelope_guard(payload, env_v2, pre_phase)
                     edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
-                    env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or "").strip().upper()
-                    if env_phase == "INVESTIGATE" and (
-                        bool(payload.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
-                    ):
-                        raise Phase0MutationForbiddenError(
-                            "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
-                        )
+                    env_phase = env_raw_phase or str(edge_meta.get("phase") or "").strip().upper() or req_phase
+                    _check_investigate_envelope_guard(payload, env_v2, env_phase)
                 except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {
-                            "ok": False,
-                            "error_code": getattr(exc, "code", None) or _lease_err_code(msg),
-                            "error": f"Blind relay pre-admission rejected envelope: {msg}",
-                        },
-                    )
+                    err_body: dict[str, Any] = {
+                        "ok": False,
+                        "error": f"Blind relay pre-admission rejected envelope: {exc}",
+                    }
+                    err_code = getattr(exc, "code", None) or _lease_err_code(str(exc))
+                    err_body["error_code"] = err_code
+                    await _send_http_json(writer, 403, "Forbidden", err_body)
                     return
-                if not state.is_mobile_online():
+                try:
+                    _opt_strict_bool(payload, "contains_mutations", False)
+                    _opt_strict_bool(env_v2, "contains_mutations", False)
+                except ValueError as exc:
+                    await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+                    return
+                if target_slot == "desktop":
+                    if not state.is_desktop_ws_online():
+                        await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": DESKTOP_DISCONNECTED_MSG})
+                        return
+                elif not state.is_mobile_online():
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
-                if isinstance(env_v2.get("campaign_lease"), dict) and not edge_meta.get("passthrough"):
+                if isinstance(env_v2.get("campaign_lease"), dict):
                     try:
                         env_sid = _resolve_envelope_session_id(payload, env_v2)
                         state.campaign_ledger.verify_active_step_lease(
                             env_v2["campaign_lease"],
-                            device_id="mobile",
+                            device_id=target_slot,
                             session_id=env_sid,
                             now_ms=state.now_ms(),
                         )
-                    except CampaignBudgetConflictError as exc:
-                        await _send_http_json(
-                            writer,
-                            409,
-                            "Conflict",
-                            {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                        )
-                        return
                     except Exception as exc:
                         await _send_http_json(
                             writer,
-                            403,
-                            "Forbidden",
-                            {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
+                            *_campaign_error_response(
+                                exc,
+                                error_prefix="Blind relay pre-admission rejected envelope: ",
+                                prefer_exc_code=True,
+                            ),
                         )
                         return
                 action_payload: dict[str, Any] = env_v2
@@ -5149,7 +5929,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             else:
                 try:
                     _reject_forbidden_step_keys(payload, "/rpc payload")
-                    _reject_nested_containers_in_doc(payload, "/rpc payload")
                     bad_rpc_keys = (_ACTION_CONTAINER_KEYS | {"goal"}).intersection(
                         str(k).strip().lower() for k in payload.keys()
                     )
@@ -5157,12 +5936,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         raise ValueError(
                             f"PAYLOAD_INVALID: /rpc does not accept container/goal key(s): {sorted(bad_rpc_keys)}"
                         )
-                    if not isinstance(payload.get("cmd"), str) or not payload["cmd"].strip():
-                        raise ValueError("CWE78_CMD_REJECTED: /rpc requires a non-empty string 'cmd'")
-                    if _chaos_crypto is not None:
-                        _chaos_crypto.validate_task_commands_v3(payload, "mobile")
-                    else:
-                        _fallback_validate_mobile_task(payload)
                 except Phase0MutationForbiddenError as exc:
                     await _send_http_json(
                         writer,
@@ -5171,13 +5944,38 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                     )
                     return
+                except ValueError as exc:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {"ok": False, "error_code": "PAYLOAD_INVALID", "error": str(exc)},
+                    )
+                    return
+                try:
+                    _opt_strict_bool(payload, "contains_mutations", False)
+                except ValueError as exc:
+                    await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+                    return
+                try:
+                    if _chaos_crypto is not None:
+                        _chaos_crypto.validate_task_commands_v3(
+                            {
+                                k: v
+                                for k, v in payload.items()
+                                if k not in ("campaign_lease", "target_nickname", "session_id", "timeout_ms", "phase", "contains_mutations")
+                            },
+                            "mobile",
+                        )
+                    else:
+                        _fallback_validate_mobile_task(payload)
                 except Exception as exc:
                     msg = str(exc)
                     await _send_http_json(
                         writer,
                         403,
                         "Forbidden",
-                        {"ok": False, "error_code": getattr(exc, "code", None) or _lease_err_code(msg), "error": msg},
+                        {"ok": False, "error_code": getattr(exc, "code", _lease_err_code(msg)), "error": msg},
                     )
                     return
                 lease_obj = payload.get("campaign_lease")
@@ -5185,8 +5983,10 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     is_mut = _is_mutating_rpc_payload(payload, slot="mobile")
                     if is_mut:
                         try:
-                            existing_rec = state.campaign_ledger._entries.get(
-                                ("mobile", str(lease_obj.get("campaign_id") or "").strip())
+                            existing_rec = state.campaign_ledger.get_active_entry(
+                                str(lease_obj.get("campaign_id") or ""),
+                                device_id="mobile",
+                                now_ms=state.now_ms(),
                             )
                             _verify_plaintext_rpc_step_digest(payload, lease_obj, existing_rec)
                         except Exception as exc:
@@ -5201,31 +6001,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     if not state.is_mobile_online():
                         await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                         return
-                    try:
-                        state.campaign_ledger.verify_active_step_lease(
-                            lease_obj,
-                            device_id="mobile",
-                            session_id=str(payload.get("session_id") or ""),
-                            now_ms=state.now_ms(),
-                            advance_wave=is_mut,
-                        )
-                    except CampaignBudgetConflictError as exc:
-                        await _send_http_json(
-                            writer,
-                            409,
-                            "Conflict",
-                            {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                        )
-                        return
-                    except Exception as exc:
-                        msg = str(exc)
-                        await _send_http_json(
-                            writer,
-                            403,
-                            "Forbidden",
-                            {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                        )
-                        return
+                    if is_mut:
+                        try:
+                            state.campaign_ledger.verify_active_step_lease(
+                                lease_obj,
+                                device_id="mobile",
+                                session_id=str(payload.get("session_id") or ""),
+                                now_ms=state.now_ms(),
+                            )
+                        except Exception as exc:
+                            await _send_http_json(writer, *_campaign_error_response(exc))
+                            return
                 elif _is_mutating_rpc_payload(payload, slot="mobile"):
                     await _send_http_json(
                         writer,
@@ -5244,21 +6030,27 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 action_payload = payload
 
             timeout_s = min(30.0, max(3.0, parsed_timeout_ms / 1000.0))
-            result = await send_phone_action(state, action_payload, timeout_s=timeout_s, max_timeout_s=30.0)
+            result = await send_slot_action(state, target_slot, action_payload, timeout_s=timeout_s, max_timeout_s=30.0)
             await _send_http_json(writer, 200, "OK", result)
             return
 
         if path == "/batch" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
 
-            req_phase = str(body.get("phase") or "").strip().upper()
+            try:
+                req_phase = _opt_strict_phase(body)
+            except ValueError as exc:
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+                return
             if req_phase == "INVESTIGATE":
                 try:
-                    _validate_phase0_relay_payload(body, slot="mobile")
+                    inv_env = extract_chaos_envelope_v2(body)
+                    if inv_env is not None:
+                        _validate_envelope_wrapper_consistency(body, inv_env)
+                    inv_slot = _resolve_envelope_target_slot(inv_env) if inv_env is not None else "mobile"
+                    _validate_phase0_relay_payload(body, slot=inv_slot)
                 except Phase0MutationForbiddenError as exc:
                     await _send_http_json(
                         writer,
@@ -5267,48 +6059,49 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                     )
                     return
-
-            env_v3 = extract_chaos_envelope_v3(body)
-            if env_v3 is not None and str(env_v3.get("target_slot") or "").strip().lower() == "desktop":
-                if not state.is_desktop_online():
+                except ValueError as exc:
                     await _send_http_json(
                         writer,
-                        503,
-                        "Unavailable",
-                        {"ok": False, "error": DESKTOP_DISCONNECTED_MSG},
+                        403,
+                        "Forbidden",
+                        {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
                     )
                     return
 
             env_v2 = extract_chaos_envelope_v2(body)
             if env_v2 is not None:
                 try:
+                    _validate_envelope_wrapper_consistency(body, env_v2)
                     _reject_mixed_envelope_fields(body, env_v2)
+                    target_slot = _resolve_envelope_target_slot(env_v2)
+                    env_raw_phase = _opt_strict_phase(env_v2)
+                    pre_phase = env_raw_phase or req_phase
+                    _check_investigate_envelope_guard(body, env_v2, pre_phase)
                     edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
-                    env_phase = str(env_v2.get("phase") or edge_meta.get("phase") or "").strip().upper()
-                    if env_phase == "INVESTIGATE" and (
-                        bool(body.get("contains_mutations", False)) or bool(env_v2.get("contains_mutations", False))
-                    ):
-                        raise Phase0MutationForbiddenError(
-                            "PHASE0_MUTATION_FORBIDDEN: INVESTIGATE envelope flagged contains_mutations"
-                        )
+                    env_phase = env_raw_phase or str(edge_meta.get("phase") or "").strip().upper() or req_phase
+                    _check_investigate_envelope_guard(body, env_v2, env_phase)
                 except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {
-                            "ok": False,
-                            "error_code": getattr(exc, "code", None) or _lease_err_code(msg),
-                            "error": f"Blind relay pre-admission rejected envelope: {msg}",
-                        },
-                    )
+                    err_body: dict[str, Any] = {
+                        "ok": False,
+                        "error": f"Blind relay pre-admission rejected envelope: {exc}",
+                    }
+                    err_code = getattr(exc, "code", None) or _lease_err_code(str(exc))
+                    err_body["error_code"] = err_code
+                    await _send_http_json(writer, 403, "Forbidden", err_body)
                     return
-                if not state.is_mobile_online():
+                try:
+                    _opt_strict_bool(body, "contains_mutations", False)
+                    _opt_strict_bool(env_v2, "contains_mutations", False)
+                except ValueError as exc:
+                    await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+                    return
+                if target_slot == "desktop":
+                    if not state.is_desktop_ws_online():
+                        await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": DESKTOP_DISCONNECTED_MSG})
+                        return
+                elif not state.is_mobile_online():
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
-                # Keeps replay check for passthrough v3.2 envelopes (tests/test_single_approval_law.py:916)
-                # in an isolated ledger so unverified envelopes cannot pollute state.campaign_ledger.
                 if isinstance(env_v2.get("campaign_lease"), dict):
                     try:
                         env_sid = _resolve_envelope_session_id(body, env_v2)
@@ -5319,34 +6112,29 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         )
                         target_ledger.register_or_verify_wave(
                             env_v2["campaign_lease"],
-                            device_id="mobile",
+                            device_id=target_slot,
                             session_id=env_sid,
                             now_ms=state.now_ms(),
                             source="batch",
                             allow_pre_registered_once=True,
                         )
-                    except CampaignBudgetConflictError as exc:
-                        await _send_http_json(
-                            writer,
-                            409,
-                            "Conflict",
-                            {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                        )
-                        return
                     except Exception as exc:
                         await _send_http_json(
                             writer,
-                            403,
-                            "Forbidden",
-                            {"ok": False, "error": f"Blind relay pre-admission rejected envelope: {exc}"},
+                            *_campaign_error_response(
+                                exc,
+                                error_prefix="Blind relay pre-admission rejected envelope: ",
+                                prefer_exc_code=True,
+                            ),
                         )
                         return
-                state.active_runs += 1
-                try:
-                    async with state.task_lock:
-                        result = await send_phone_action(state, env_v2, timeout_s=30.0)
-                finally:
-                    state.active_runs = max(0, state.active_runs - 1)
+                if target_slot == "desktop":
+                    async with state.desktop_task_lock:
+                        result = await send_slot_action(state, "desktop", env_v2, timeout_s=30.0)
+                else:
+                    async with _active_run(state):
+                        async with state.task_lock:
+                            result = await send_slot_action(state, "mobile", env_v2, timeout_s=30.0)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -5360,7 +6148,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 return
 
             try:
-                _reject_forbidden_step_keys(body, "/batch payload")
+                _reject_forbidden_step_keys(body, "/batch")
             except Phase0MutationForbiddenError as exc:
                 await _send_http_json(
                     writer,
@@ -5369,44 +6157,26 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                 )
                 return
-
-            lease_obj = body.get("campaign_lease")
-            if body.get("waves") is not None:
-                if not isinstance(lease_obj, dict):
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {
-                            "ok": False,
-                            "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                            "error": "403 UNLEASED_MUTATION_FORBIDDEN: /batch waves[] requires CampaignApprovalLease",
-                        },
-                    )
-                    return
-                try:
-                    _verify_plaintext_lease_digests(body, lease_obj)
-                except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                    )
-                    return
+            try:
+                _validate_plaintext_container_keys(body, "/batch")
+                _reject_nested_containers_in_doc(body, "/batch")
+            except ValueError as exc:
                 await _send_http_json(
                     writer,
-                    400,
-                    "Bad Request",
-                    {
-                        "ok": False,
-                        "error_code": "UNSUPPORTED_CONTAINER",
-                        "error": "Plaintext /batch waves[] execution is unsupported on relay; send item_groups[] or per-wave sealed ChaosEnvelope v3 envelopes (not waves[] on mobile).",
-                    },
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": str(exc)},
                 )
                 return
+            try:
+                _opt_strict_bool(body, "contains_mutations", False)
+                stop_bg = _opt_strict_bool(body, "stop_bg_on_complete", True)
+                cont_err = _opt_strict_bool(body, "continue_on_error", False)
+            except ValueError as exc:
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+                return
 
+            lease_obj = body.get("campaign_lease")
             if isinstance(body.get("item_groups"), list):
                 if not isinstance(lease_obj, dict):
                     await _send_http_json(
@@ -5448,24 +6218,9 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         source="batch",
                         allow_pre_registered_once=True,
                     )
-                except CampaignBudgetConflictError as exc:
-                    await _send_http_json(
-                        writer,
-                        409,
-                        "Conflict",
-                        {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                    )
-                    return
                 except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                    )
+                    await _send_http_json(writer, *_campaign_error_response(exc))
                     return
-                state.active_runs += 1
                 try:
                     async with state.task_lock:
                         result = await _execute_campaign_item_groups_async(
@@ -5473,7 +6228,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             body["item_groups"],
                             campaign_id=str(lease_obj.get("campaign_id") or ""),
                             approvals_before=approvals_before,
-                            stop_bg_on_complete=bool(body.get("stop_bg_on_complete", True)),
+                            stop_bg_on_complete=stop_bg,
                         )
                 except Phase0MutationForbiddenError as exc:
                     await _send_http_json(
@@ -5483,8 +6238,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                     )
                     return
-                finally:
-                    state.active_runs = max(0, state.active_runs - 1)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -5494,23 +6247,43 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     writer,
                     400,
                     "Bad Request",
-                    {"ok": False, "error": "'steps' must be a JSON array."},
+                    {"ok": False, "error_code": "PAYLOAD_INVALID", "error": "'steps' must be a JSON array."},
                 )
                 return
+            for s_idx, s in enumerate(steps):
+                if isinstance(s, dict):
+                    try:
+                        _reject_forbidden_step_keys(s, f"/batch steps[{s_idx}]")
+                    except Phase0MutationForbiddenError as exc:
+                        await _send_http_json(
+                            writer,
+                            403,
+                            "Forbidden",
+                            {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
+                        )
+                        return
+                    try:
+                        _opt_strict_bool(s, "continue_on_error", False)
+                    except ValueError as exc:
+                        await _send_http_json(
+                            writer,
+                            400,
+                            "Bad Request",
+                            {"ok": False, "error": str(exc)},
+                        )
+                        return
             try:
-                _reject_nested_containers_in_doc(body, "/batch")
-                if not isinstance(lease_obj, dict):
-                    if _chaos_crypto is not None:
-                        _chaos_crypto.validate_task_commands_v3(body, "mobile")
-                    else:
-                        _fallback_validate_mobile_task(body)
+                if _chaos_crypto is not None:
+                    _chaos_crypto.validate_task_commands_v3({"steps": steps}, "mobile")
+                else:
+                    _fallback_validate_mobile_task({"steps": steps})
             except Exception as exc:
                 msg = str(exc)
                 await _send_http_json(
                     writer,
                     403,
                     "Forbidden",
-                    {"ok": False, "error_code": getattr(exc, "code", None) or _lease_err_code(msg), "error": msg},
+                    {"ok": False, "error_code": getattr(exc, "code", _lease_err_code(msg)), "error": msg},
                 )
                 return
             has_mut = any(_is_mutating_rpc_payload(s, slot="mobile") for s in steps if isinstance(s, dict))
@@ -5551,44 +6324,22 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         source="batch",
                         allow_pre_registered_once=True,
                     )
-                except CampaignBudgetConflictError as exc:
-                    await _send_http_json(
-                        writer,
-                        409,
-                        "Conflict",
-                        {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                    )
-                    return
                 except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                    )
+                    await _send_http_json(writer, *_campaign_error_response(exc))
                     return
-            stop_bg = bool(body.get("stop_bg_on_complete", True))
-            cont_err = bool(body.get("continue_on_error", False))
-            state.active_runs += 1
-            try:
-                async with state.task_lock:
-                    result = await run_batch_steps(
-                        state,
-                        steps,
-                        stop_bg_on_complete=stop_bg,
-                        continue_on_error=cont_err,
-                    )
-            finally:
-                state.active_runs = max(0, state.active_runs - 1)
+            async with state.task_lock:
+                result = await run_batch_steps(
+                    state,
+                    steps,
+                    stop_bg_on_complete=stop_bg,
+                    continue_on_error=cont_err,
+                )
             await _send_http_json(writer, 200, "OK", result)
             return
 
         if path == "/goal" and method == "POST":
-            try:
-                body = await _read_http_json_body(reader, headers)
-            except Exception as exc:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Bad JSON: {exc}"})
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
                 return
             if _require_e2ee_v2_enabled():
                 await _send_http_json(
@@ -5596,6 +6347,16 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     403,
                     "Forbidden",
                     {"ok": False, "error": "CHAOS_REQUIRE_E2EE_V2 rejects plaintext /goal requests"},
+                )
+                return
+            try:
+                _reject_forbidden_step_keys(body, "/goal")
+            except Phase0MutationForbiddenError as exc:
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                 )
                 return
             goal = str(body.get("goal") or "").strip()
@@ -5609,40 +6370,55 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 return
             try:
                 max_steps = _require_strict_int(body.get("max_steps", 15), "max_steps")
+                stop_bg = _opt_strict_bool(body, "stop_bg_on_complete", True)
+                req_phase = _opt_strict_phase(body)
             except ValueError as exc:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
                 return
-            stop_bg = bool(body.get("stop_bg_on_complete", True))
-            try:
-                _reject_forbidden_step_keys(body, "/goal payload")
-            except Phase0MutationForbiddenError as exc:
-                await _send_http_json(
-                    writer,
-                    403,
-                    "Forbidden",
-                    {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
-                )
-                return
-            raw_phase = body.get("phase")
-            if raw_phase is not None and not isinstance(raw_phase, str):
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid phase"})
-                return
-            req_phase = (raw_phase or "").strip().upper()
-            if req_phase and req_phase not in {"INVESTIGATE", "EXECUTE_SILENTLY", "APPROVE_ONCE", "REPORT_ALL"}:
-                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid phase: {req_phase}"})
-                return
-            if req_phase == "INVESTIGATE" and "campaign_lease" in body and body.get("campaign_lease") is not None:
-                await _send_http_json(
-                    writer,
-                    403,
-                    "Forbidden",
-                    {
-                        "ok": False,
-                        "error_code": "PHASE0_MUTATION_FORBIDDEN",
-                        "error": "PHASE0_MUTATION_FORBIDDEN: /goal INVESTIGATE cannot attach campaign_lease",
-                    },
-                )
-                return
+            if req_phase == "INVESTIGATE":
+                try:
+                    if _opt_strict_bool(body, "contains_mutations", False):
+                        await _send_http_json(
+                            writer,
+                            403,
+                            "Forbidden",
+                            {
+                                "ok": False,
+                                "error_code": "PHASE0_MUTATION_FORBIDDEN",
+                                "error": "PHASE0_MUTATION_FORBIDDEN: /goal INVESTIGATE flagged contains_mutations",
+                            },
+                        )
+                        return
+                except ValueError as exc:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {
+                            "ok": False,
+                            "error_code": "PHASE0_MUTATION_FORBIDDEN",
+                            "error": f"PHASE0_MUTATION_FORBIDDEN: {exc}",
+                        },
+                    )
+                    return
+                if body.get("campaign_lease") is not None:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {
+                            "ok": False,
+                            "error_code": "PHASE0_MUTATION_FORBIDDEN",
+                            "error": "PHASE0_MUTATION_FORBIDDEN: /goal INVESTIGATE cannot attach campaign_lease",
+                        },
+                    )
+                    return
+            else:
+                try:
+                    _opt_strict_bool(body, "contains_mutations", False)
+                except ValueError as exc:
+                    await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
+                    return
             if req_phase == "EXECUTE_SILENTLY" and not isinstance(body.get("campaign_lease"), dict):
                 await _send_http_json(
                     writer,
@@ -5685,25 +6461,10 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         allow_pre_registered_once=True,
                     )
                     goal_preauth = req_phase in ("", "EXECUTE_SILENTLY")
-                except CampaignBudgetConflictError as exc:
-                    await _send_http_json(
-                        writer,
-                        409,
-                        "Conflict",
-                        {"ok": False, "error_code": "APPROVAL_BUDGET_EXCEEDED", "error": str(exc)},
-                    )
-                    return
                 except Exception as exc:
-                    msg = str(exc)
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
-                    )
+                    await _send_http_json(writer, *_campaign_error_response(exc))
                     return
 
-            state.active_runs += 1
             try:
                 async with state.task_lock:
                     result = await run_goal_loop(
@@ -5723,8 +6484,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "status": "error", "error": f"Goal execution failed: {exc}"},
                 )
                 return
-            finally:
-                state.active_runs = max(0, state.active_runs - 1)
             if result.get("error_code") in ("UNLEASED_MUTATION_FORBIDDEN", "PHASE0_MUTATION_FORBIDDEN"):
                 await _send_http_json(writer, 403, "Forbidden", result)
             else:
@@ -5733,10 +6492,19 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
 
         await _send_http_json(writer, 404, "Not Found", {"ok": False, "error": "Not found"})
     except Exception:
+        pass
+    finally:
         try:
             writer.close()
         except Exception:
             pass
+        if in_general:
+            state._active_general_connections = max(0, state._active_general_connections - 1)
+        if in_reserved_preauth:
+            state._active_reserved_preauth_ws = max(0, state._active_reserved_preauth_ws - 1)
+        if in_authed_ws:
+            state._active_authed_ws = max(0, state._active_authed_ws - 1)
+        state._active_connections = max(0, state._active_connections - 1)
 
 
 async def _shutdown_relay_state(state: RelayState) -> None:
@@ -5745,6 +6513,7 @@ async def _shutdown_relay_state(state: RelayState) -> None:
         if not fut.done():
             fut.set_result({"ok": False, "error": "Relay shutting down"})
     state.pending.clear()
+    state._pending_owners.clear()
     writers = [w for w in (state.phone_writer, state.desktop_writer) if w is not None]
     state.phone_writer = None
     state.desktop_writer = None
@@ -5762,7 +6531,7 @@ async def _shutdown_relay_state(state: RelayState) -> None:
             pass
     if state._bg_tasks:
         pending_bg = list(state._bg_tasks)
-        _, still_pending = await asyncio.wait(pending_bg, timeout=2.0)
+        _done, still_pending = await asyncio.wait(pending_bg, timeout=2.0)
         if still_pending:
             for task in still_pending:
                 task.cancel()
@@ -5831,7 +6600,7 @@ def main() -> None:
         with open(args.vault, encoding="utf-8") as vf:
             secret = str(json.load(vf).get("relay_secret_hex", "")).strip()
     if len(secret) < 32:
-        raise SystemExit("CHAOS_CONTROL_SECRET environment variable (>=32 hex chars) is required.")
+        raise SystemExit("CHAOS_CONTROL_SECRET environment variable (>=32 characters) is required.")
     asyncio.run(serve(args.host, args.port, secret, args.tls_cert, args.tls_key))
 
 

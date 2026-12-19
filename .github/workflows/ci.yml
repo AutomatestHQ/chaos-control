@@ -43,6 +43,7 @@ jobs:
         run: |
           bash -n upgrade-desktop.sh
           python3 scripts/ci/verify_desktop_bundle.py --verify-temp
+          python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py
 
       - name: Run Relay v1.3.0 unit and integration tests
         run: |
