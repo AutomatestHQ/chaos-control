@@ -10,6 +10,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Pure-JDK-17 immutable owner-supremacy firewall and non-sensitive CommandTrace ring
@@ -28,6 +29,8 @@ import java.util.Set;
  *      timestamp (never screen text, typed input, passwords, or PII).
  */
 final class OwnerPolicy {
+    private static final Pattern STRICT_ANDROID_PACKAGE_RE =
+            Pattern.compile("^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$");
     private static final Set<String> ESCAPE_OPS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList("home", "back", "stop_bg", "session.close"))
     );
@@ -74,15 +77,14 @@ final class OwnerPolicy {
             if (raw == null) {
                 return "";
             }
-            String trimmed = raw.trim();
-            if (trimmed.isEmpty()) {
+            if (raw.isEmpty()) {
                 return "";
             }
-            if (trimmed.length() > 64) {
+            if (raw.length() > 64) {
                 return "[INVALID_TOKEN]";
             }
-            for (int i = 0; i < trimmed.length(); i++) {
-                char ch = trimmed.charAt(i);
+            for (int i = 0; i < raw.length(); i++) {
+                char ch = raw.charAt(i);
                 boolean ok = (ch >= 'a' && ch <= 'z')
                         || (ch >= 'A' && ch <= 'Z')
                         || (ch >= '0' && ch <= '9')
@@ -91,7 +93,7 @@ final class OwnerPolicy {
                     return "[INVALID_TOKEN]";
                 }
             }
-            return trimmed;
+            return raw;
         }
     }
 
@@ -127,10 +129,22 @@ final class OwnerPolicy {
         this.allowMainDisplay = allowMainDisplay;
     }
 
+    private static boolean isHiddenOrSpaceCodePoint(int cp) {
+        return cp == 0x034F
+                || cp == 0x180E
+                || Character.isISOControl(cp)
+                || Character.getType(cp) == Character.FORMAT
+                || Character.isWhitespace(cp)
+                || Character.isSpaceChar(cp);
+    }
+
     private static boolean hasHiddenOrControlChar(String raw) {
         for (int i = 0; i < raw.length(); i++) {
             int cp = raw.codePointAt(i);
-            if (Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT) {
+            if (cp == 0x034F
+                    || cp == 0x180E
+                    || Character.isISOControl(cp)
+                    || Character.getType(cp) == Character.FORMAT) {
                 return true;
             }
             if (Character.isSupplementaryCodePoint(cp)) {
@@ -147,9 +161,7 @@ final class OwnerPolicy {
         StringBuilder sb = new StringBuilder(raw.length());
         for (int i = 0; i < raw.length(); i++) {
             int cp = raw.codePointAt(i);
-            if (Character.isWhitespace(cp)
-                    || Character.isISOControl(cp)
-                    || Character.getType(cp) == Character.FORMAT) {
+            if (isHiddenOrSpaceCodePoint(cp)) {
                 if (Character.isSupplementaryCodePoint(cp)) {
                     i++;
                 }
@@ -210,7 +222,7 @@ final class OwnerPolicy {
         if (blockedPackages.isEmpty()) {
             return false;
         }
-        if (visiblePackages == null) {
+        if (visiblePackages == null || visiblePackages.isEmpty()) {
             return true;
         }
         for (String pkg : visiblePackages) {
@@ -231,8 +243,11 @@ final class OwnerPolicy {
             Collection<String> visiblePackages,
             boolean paused
     ) {
-        String normCmd = cmd == null ? "" : cmd.trim().toLowerCase(Locale.ROOT);
-        if (normCmd.isEmpty() || hasHiddenOrControlChar(normCmd)) {
+        if (cmd == null || hasHiddenOrControlChar(cmd)) {
+            return Decision.deny("INVALID_COMMAND", "empty or malformed command");
+        }
+        String normCmd = cmd.trim().toLowerCase(Locale.ROOT);
+        if (normCmd.isEmpty()) {
             return Decision.deny("INVALID_COMMAND", "empty or malformed command");
         }
         if (ESCAPE_OPS.contains(normCmd)) {
@@ -246,15 +261,15 @@ final class OwnerPolicy {
                 return Decision.deny("BLOCKED_APP_TARGET", "launch target package missing or malformed");
             }
             String normTarget = normalizePackage(targetPackage);
-            if (normTarget.isEmpty()) {
-                return Decision.deny("BLOCKED_APP_TARGET", "launch target package missing");
+            if (normTarget.isEmpty() || !STRICT_ANDROID_PACKAGE_RE.matcher(normTarget).matches()) {
+                return Decision.deny("BLOCKED_APP_TARGET", "launch target must be a resolved Android package name");
             }
             if (blockedPackages.contains(normTarget)) {
                 return Decision.deny("BLOCKED_APP_TARGET", "launch target is blocked by owner policy");
             }
             return Decision.allow();
         }
-        if (!blockedPackages.isEmpty() && visiblePackages == null) {
+        if (!blockedPackages.isEmpty() && (visiblePackages == null || visiblePackages.isEmpty())) {
             return Decision.deny("UNKNOWN_VISIBLE_PACKAGES", "visible packages unknown under owner policy");
         }
         if (blocksAny(visiblePackages)) {

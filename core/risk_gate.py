@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import unicodedata
 from typing import Any
 
@@ -335,28 +336,20 @@ _CLI_WRAPPER_BINS: frozenset[str] = frozenset({
     "strace",
 })
 
-_CLI_WRAPPER_FLAG_WITH_ARG: frozenset[str] = frozenset({
-    "-n",
-    "-u",
-    "-s",
-    "-k",
-    "-c",
-    "-i",
-    "-o",
-    "-e",
-    "-t",
-    "-p",
-    "-d",
-    "-I",
-    "-L",
-    "-P",
-    "-C",
-    "--adjustment",
-    "--signal",
-    "--kill-after",
-    "--chdir",
-    "--unset",
-})
+_CLI_WRAPPER_FLAGS_WITH_ARG: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "-C", "--unset", "--chdir", "--argv0"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
+    "nohup": frozenset(),
+    "xargs": frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars"}),
+    "busybox": frozenset(),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "setsid": frozenset(),
+    "command": frozenset(),
+    "exec": frozenset({"-a"}),
+    "strace": frozenset({"-e", "-o", "-p", "-s", "-u", "-P", "-E"}),
+}
 
 _CLI_CRITICAL_BINS: frozenset[str] = frozenset({
     "rm",
@@ -495,17 +488,20 @@ def _max_tier(current: str, candidate: str) -> str:
 def _normalize_key_tokens(raw: str) -> frozenset[str]:
     norm = _normalize_text(raw)
     norm = norm.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
-    norm = norm.replace(" ", "")
-    if norm.startswith("keycode_"):
-        norm = norm[len("keycode_") :]
+    norm = norm.replace("factory-reset", "factory\x00reset").replace("factory_reset", "factory\x00reset")
+    norm = re.sub(r"[\s_]+", "+", norm)
+    if norm.startswith("keycode+"):
+        norm = norm[len("keycode+") :]
+    if norm == "factory\x00reset":
+        return frozenset({"factory_reset"})
     if norm in _ANDROID_KEYCODE_MAP:
         return frozenset({_ANDROID_KEYCODE_MAP[norm]})
-    if norm in ("factory-reset", "factory_reset"):
-        return frozenset({"factory_reset"})
-    parts = [p for p in re.split(r"[+\-]", norm) if p]
+    parts = [p for p in re.split(r"[+\-]+", norm) if p]
     mapped: set[str] = set()
     for p in parts:
-        tok = p[len("keycode_") :] if p.startswith("keycode_") else p
+        tok = "factory_reset" if p == "factory\x00reset" else p
+        if tok.startswith("keycode_"):
+            tok = tok[len("keycode_") :]
         tok = _ANDROID_KEYCODE_MAP.get(tok, tok)
         tok = _KEY_ALIAS_MAP.get(tok, tok)
         if tok:
@@ -547,14 +543,26 @@ def _extract_inspect_strings(obj: Any, *, _in_inspect: bool = False, _seen: set[
     out: list[str] = []
     if isinstance(obj, dict):
         _seen.add(obj_id)
-        for k, v in obj.items():
-            k_low = _strip_invisible(str(k)).strip().lower()
-            if _in_inspect or k_low in _TEXT_INSPECT_FIELDS or k_low == "params" or k_low == "options":
-                out.extend(_extract_inspect_strings(v, _in_inspect=(k_low in _TEXT_INSPECT_FIELDS or _in_inspect), _seen=_seen))
-    elif isinstance(obj, (list, tuple)) and _in_inspect:
+        try:
+            for k, v in obj.items():
+                k_low = _strip_invisible(str(k)).strip().lower()
+                if _in_inspect or k_low in _TEXT_INSPECT_FIELDS or k_low in ("params", "options"):
+                    out.extend(
+                        _extract_inspect_strings(
+                            v,
+                            _in_inspect=(_in_inspect or k_low in _TEXT_INSPECT_FIELDS),
+                            _seen=_seen,
+                        )
+                    )
+        finally:
+            _seen.discard(obj_id)
+    elif isinstance(obj, (list, tuple)):
         _seen.add(obj_id)
-        for item in obj:
-            out.extend(_extract_inspect_strings(item, _in_inspect=True, _seen=_seen))
+        try:
+            for item in obj:
+                out.extend(_extract_inspect_strings(item, _in_inspect=_in_inspect, _seen=_seen))
+        finally:
+            _seen.discard(obj_id)
     return out
 
 
@@ -570,7 +578,9 @@ def _normalize_binary_name(raw_bin: str) -> str:
     return base
 
 
-def _unwrap_argv_binaries(argv: list[str]) -> list[str]:
+def _unwrap_argv_binaries(argv: list[str], _depth: int = 0) -> list[str]:
+    if _depth > 8:
+        return []
     binaries: list[str] = []
     idx = 0
     while idx < len(argv):
@@ -590,21 +600,35 @@ def _unwrap_argv_binaries(argv: list[str]) -> list[str]:
             continue
         binaries.append(base)
         if base in _CLI_WRAPPER_BINS:
+            flags_with_arg = _CLI_WRAPPER_FLAGS_WITH_ARG[base]
             idx += 1
-            if base == "timeout" and idx < len(argv):
-                while idx < len(argv) and argv[idx].startswith("-"):
-                    if argv[idx] in _CLI_WRAPPER_FLAG_WITH_ARG:
-                        idx += 2
-                    else:
-                        idx += 1
-                if idx < len(argv) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", str(argv[idx]).strip()):
+            while idx < len(argv):
+                cur = _strip_invisible(str(argv[idx])).strip()
+                if not cur.startswith("-") or cur == "-":
+                    break
+                if cur == "--":
                     idx += 1
-            else:
-                while idx < len(argv) and str(argv[idx]).startswith("-"):
-                    if str(argv[idx]) in _CLI_WRAPPER_FLAG_WITH_ARG:
-                        idx += 2
-                    else:
-                        idx += 1
+                    break
+                if base == "env" and (cur == "-S" or cur == "--split-string" or cur.startswith("--split-string=")):
+                    split_val = cur.split("=", 1)[1] if cur.startswith("--split-string=") else (
+                        _strip_invisible(str(argv[idx + 1])).strip() if idx + 1 < len(argv) else ""
+                    )
+                    if split_val:
+                        try:
+                            sub_argv = shlex.split(split_val)
+                        except ValueError:
+                            sub_argv = split_val.split()
+                        binaries.extend(_unwrap_argv_binaries(sub_argv, _depth + 1))
+                    idx += 1 if cur.startswith("--split-string=") else 2
+                    continue
+                if cur in flags_with_arg:
+                    idx += 2
+                else:
+                    idx += 1
+            if base == "timeout" and idx < len(argv):
+                dur = _strip_invisible(str(argv[idx])).strip()
+                if re.match(r"^\d+(?:\.\d+)?[smhd]?$", dur):
+                    idx += 1
             continue
         break
     return binaries
@@ -613,16 +637,32 @@ def _unwrap_argv_binaries(argv: list[str]) -> list[str]:
 def _extract_cli_binaries(step: dict[str, Any]) -> tuple[list[str], list[str]]:
     binaries: list[str] = []
     argv_strs: list[str] = []
-    argv = step.get("argv")
-    if isinstance(argv, list) and argv:
-        argv_strs = [str(a) for a in argv]
-        binaries.extend(_unwrap_argv_binaries(argv_strs))
-    for field in ("binary", "bin", "command", "executable"):
-        cand = step.get(field)
-        if isinstance(cand, str) and cand.strip():
-            parts = cand.strip().split()
-            binaries.extend(_unwrap_argv_binaries(parts))
-            argv_strs.extend(parts)
+    sources: list[dict[str, Any]] = [step]
+    for sub in ("params", "options"):
+        if isinstance(step.get(sub), dict):
+            sources.append(step[sub])
+    for src in sources:
+        argv = src.get("argv")
+        if isinstance(argv, (list, tuple)) and argv:
+            cur_strs = [_strip_invisible(str(a)) for a in argv]
+            argv_strs.extend(cur_strs)
+            binaries.extend(_unwrap_argv_binaries(cur_strs))
+        elif isinstance(argv, str) and argv.strip():
+            try:
+                cur_strs = shlex.split(_strip_invisible(argv))
+            except ValueError:
+                cur_strs = _strip_invisible(argv).split()
+            argv_strs.extend(cur_strs)
+            binaries.extend(_unwrap_argv_binaries(cur_strs))
+        for field in ("binary", "bin", "command", "executable"):
+            cand = src.get(field)
+            if isinstance(cand, str) and cand.strip():
+                try:
+                    parts = shlex.split(_strip_invisible(cand.strip()))
+                except ValueError:
+                    parts = _strip_invisible(cand.strip()).split()
+                binaries.extend(_unwrap_argv_binaries(parts))
+                argv_strs.extend(parts)
     return binaries, argv_strs
 
 
@@ -634,22 +674,31 @@ def _is_truthy_non_false(val: Any) -> bool:
     return True
 
 
+def _step_sources(step: dict[str, Any]) -> list[dict[str, Any]]:
+    sources: list[dict[str, Any]] = [step]
+    for sub in ("params", "options"):
+        if isinstance(step.get(sub), dict):
+            sources.append(step[sub])
+    return sources
+
+
 def _is_display_zero(step: dict[str, Any]) -> bool:
-    surface = _strip_invisible(str(step.get("execution_surface") or "")).strip().lower()
-    if surface in ("foreground", "display_0", "display0", "main", "main_display"):
-        return True
-    screen = _strip_invisible(str(step.get("screen") or "")).strip().lower()
-    if screen in ("main", "display_0", "display0", "0"):
-        return True
-    if "allow_main_display" in step and _is_truthy_non_false(step.get("allow_main_display")):
-        return True
-    disp = step.get("display_id")
-    if isinstance(disp, bool):
-        return False
-    if isinstance(disp, (int, float)) and disp == 0:
-        return True
-    if isinstance(disp, str) and disp.strip() in ("0", "0.0"):
-        return True
+    for src in _step_sources(step):
+        surface = _strip_invisible(str(src.get("execution_surface") or "")).strip().lower()
+        if surface in ("foreground", "display_0", "display0", "main", "main_display"):
+            return True
+        screen = _strip_invisible(str(src.get("screen") or "")).strip().lower()
+        if screen in ("main", "display_0", "display0", "0"):
+            return True
+        if "allow_main_display" in src and _is_truthy_non_false(src.get("allow_main_display")):
+            return True
+        disp = src.get("display_id")
+        if isinstance(disp, bool):
+            continue
+        if isinstance(disp, (int, float)) and disp == 0:
+            return True
+        if isinstance(disp, str) and _strip_invisible(disp).strip() in ("0", "0.0"):
+            return True
     return False
 
 
@@ -696,20 +745,21 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
                         add_hit(cat, f"cjk_keyword:{term}")
                         break
 
-    # 2. Dangerous key combinations (incl. repeated modifiers, subsets, and Android KEYCODE_*).
+    # 2. Dangerous key combinations (incl. params/options, repeated modifiers, subsets, and Android KEYCODE_*).
     key_candidates: list[str] = []
-    for key_field in ("key", "keycode", "key_combo", "hotkey", "shortcut"):
-        raw = step.get(key_field)
-        if isinstance(raw, str) and raw.strip():
-            key_candidates.append(raw)
-        elif isinstance(raw, int) and not isinstance(raw, bool):
-            key_candidates.append(str(raw))
-    keys_list = step.get("keys")
-    if keys_list is not None:
-        if not isinstance(keys_list, list) or not all(isinstance(k, (str, int)) and not isinstance(k, bool) for k in keys_list):
-            raise TypeError("step.keys must be a list of strings or ints")
-        if keys_list:
-            key_candidates.append("+".join(str(k) for k in keys_list))
+    for src in _step_sources(step):
+        for key_field in ("key", "keycode", "key_combo", "hotkey", "shortcut"):
+            raw = src.get(key_field)
+            if isinstance(raw, str) and raw.strip():
+                key_candidates.append(raw)
+            elif isinstance(raw, int) and not isinstance(raw, bool):
+                key_candidates.append(str(raw))
+        keys_list = src.get("keys")
+        if keys_list is not None:
+            if not isinstance(keys_list, list) or not all(isinstance(k, (str, int)) and not isinstance(k, bool) for k in keys_list):
+                raise TypeError("step.keys must be a list of strings or ints")
+            if keys_list:
+                key_candidates.append("+".join(str(k) for k in keys_list))
     for cand in key_candidates:
         tokens = _normalize_key_tokens(cand)
         for combo in _RISKY_KEY_COMBOS:
@@ -723,7 +773,7 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
 
     # 4. Scoped CLI executable & wrapper risk tiering.
     if cmd == "cli.exec_scoped":
-        if "shell" in step and _is_truthy_non_false(step.get("shell")):
+        if any("shell" in src and _is_truthy_non_false(src.get("shell")) for src in _step_sources(step)):
             add_hit("cli_exec_critical", "cli_shell_true")
         binaries, argv_strs = _extract_cli_binaries(step)
         if not binaries:
@@ -736,8 +786,12 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
                     add_hit("cli_exec_high", f"cli_binary:{binary}")
                 else:
                     reasons.append(f"cli_binary:{binary}")
-        joined_args = " ".join(argv_strs).lower()
-        if ("find" in binaries and " -delete" in joined_args) or ("--checkpoint-action=exec=" in joined_args) or ("system(" in joined_args):
+        joined_args = _strip_invisible(" ".join(argv_strs)).lower()
+        if (
+            ("find" in binaries and re.search(r"(?:^|\s)-(?:delete|exec|execdir|ok)(?:\s|$)", joined_args))
+            or ("--checkpoint-action=exec=" in joined_args)
+            or ("system(" in joined_args)
+        ):
             add_hit("cli_exec_critical", "cli_destructive_flag")
 
     return {
@@ -814,8 +868,14 @@ def build_dry_run_preview(plan: dict[str, Any], *, slot: str = "mobile") -> dict
     risky_steps: list[dict[str, Any]] = []
     step_entries = _collect_plan_steps(plan)
 
+    plan_display_ctx = {
+        k: plan[k]
+        for k in ("execution_surface", "screen", "display_id", "allow_main_display")
+        if k in plan
+    }
     for path, step in step_entries:
-        info = classify_step_risk(step)
+        effective_step = {**plan_display_ctx, **step} if (plan_display_ctx and path != "plan") else step
+        info = classify_step_risk(effective_step)
         overall_tier = _max_tier(overall_tier, info["risk_tier"])
         categories.update(info["categories"])
         if info["requires_phase1_review"]:
@@ -835,17 +895,42 @@ def build_dry_run_preview(plan: dict[str, Any], *, slot: str = "mobile") -> dict
     }
 
 
-def _force_nested_taint(obj: Any) -> Any:
+def _force_nested_taint(obj: Any, _seen: set[int] | None = None) -> Any:
+    if _seen is None:
+        _seen = set()
     if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            if k == "untrusted_screen_content":
-                out[k] = True
-            else:
-                out[k] = _force_nested_taint(v)
-        return out
+        obj_id = id(obj)
+        if obj_id in _seen:
+            raise ValueError("CYCLIC_PAYLOAD: cyclic object cannot be taint-wrapped")
+        _seen.add(obj_id)
+        try:
+            out: dict[str, Any] = {}
+            for k, v in obj.items():
+                if k == "untrusted_screen_content":
+                    out[k] = True
+                else:
+                    out[k] = _force_nested_taint(v, _seen)
+            return out
+        finally:
+            _seen.discard(obj_id)
     if isinstance(obj, list):
-        return [_force_nested_taint(i) for i in obj]
+        obj_id = id(obj)
+        if obj_id in _seen:
+            raise ValueError("CYCLIC_PAYLOAD: cyclic object cannot be taint-wrapped")
+        _seen.add(obj_id)
+        try:
+            return [_force_nested_taint(i, _seen) for i in obj]
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(obj, tuple):
+        obj_id = id(obj)
+        if obj_id in _seen:
+            raise ValueError("CYCLIC_PAYLOAD: cyclic object cannot be taint-wrapped")
+        _seen.add(obj_id)
+        try:
+            return tuple(_force_nested_taint(i, _seen) for i in obj)
+        finally:
+            _seen.discard(obj_id)
     return copy.deepcopy(obj)
 
 

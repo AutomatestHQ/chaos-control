@@ -36,6 +36,8 @@ from core.safe_fs import (
 
 _EVENT_SLUG_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_ACRONYM_BOUNDARY_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_KEY_SEP_RE = re.compile(r"[-./:\s]+")
 
 # Matches secret-bearing field names (after hyphen->underscore & camelCase splitting)
 # while preserving benign action keys such as `key`, `keys`, `hotkey`, `key_combo`.
@@ -102,8 +104,16 @@ _PASSWORD_NODE_TEXT_KEYS: frozenset[str] = frozenset({
 })
 
 
+def _decode_key_str(raw: Any) -> str:
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw).decode("utf-8", errors="replace")
+    return _scrub_utf8_text(str(raw))
+
+
 def _norm_key_snake(raw: str) -> str:
-    return _CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw.strip()).replace("-", "_").lower()
+    split = _ACRONYM_BOUNDARY_RE.sub(r"\1_\2", raw.strip())
+    split = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", split)
+    return _KEY_SEP_RE.sub("_", split).lower().strip("_")
 
 
 def _scrub_utf8_text(val: str) -> str:
@@ -139,11 +149,14 @@ def _assign_unique(target: dict[str, Any], key: str, value: Any) -> None:
 
 
 def _is_password_node(d: dict[Any, Any]) -> bool:
-    pw = d.get("password")
-    if pw is True:
-        return True
-    if isinstance(pw, str) and pw.strip().lower() == "true":
-        return True
+    for raw_k, val in d.items():
+        k_norm = _norm_key_snake(_decode_key_str(raw_k))
+        if k_norm in ("password", "is_password"):
+            if val is True or (isinstance(val, str) and val.strip().lower() == "true"):
+                return True
+        elif k_norm in ("input_type", "type"):
+            if isinstance(val, str) and val.strip().lower() == "password":
+                return True
     return False
 
 
@@ -163,7 +176,7 @@ def _sanitize_audit_value(
             pw_node = _is_password_node(val)
             cleaned: dict[str, Any] = {}
             for k, v in val.items():
-                ks = _scrub_utf8_text(str(k))
+                ks = _decode_key_str(k)
                 k_snake = _norm_key_snake(ks)
                 safe_k = _redact_literal_secrets(str(scrub_sensitive_telemetry(ks)), lit_re)
                 if pw_node and k_snake in _PASSWORD_NODE_TEXT_KEYS:
@@ -344,8 +357,10 @@ class CampaignAuditLog:
                     os.close(dfd)
                 return record
 
-            # Non-POSIX fallback
+            # Non-POSIX fallback (mirrors dirfd symlink/non-regular checks via lstat)
             parent = self.path.parent
+            if parent.is_symlink():
+                raise OSError(errno.ELOOP, f"Refusing symlink audit parent directory: {parent}")
             if not parent.exists():
                 parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             from core.safe_fs import fsync_parent_dir, open_regular_write
@@ -358,6 +373,9 @@ class CampaignAuditLog:
                     fd = -1
                     if self.max_backups == 0:
                         try:
+                            cur_st = os.lstat(self.path)
+                            if not stat.S_ISREG(cur_st.st_mode):
+                                raise OSError(errno.ELOOP, f"Refusing to unlink non-regular audit log: {self.path.name}")
                             os.unlink(self.path)
                         except FileNotFoundError:
                             pass
@@ -365,8 +383,21 @@ class CampaignAuditLog:
                         for idx in range(self.max_backups, 0, -1):
                             src = self.path if idx == 1 else self.path.with_name(f"{self.path.name}.{idx - 1}")
                             dst = self.path.with_name(f"{self.path.name}.{idx}")
-                            if src.exists():
-                                os.replace(src, dst)
+                            try:
+                                src_st = os.lstat(src)
+                            except FileNotFoundError:
+                                continue
+                            if not stat.S_ISREG(src_st.st_mode):
+                                raise OSError(errno.ELOOP, f"Refusing to rotate non-regular audit file: {src.name}")
+                            try:
+                                dst_st = os.lstat(dst)
+                                if not stat.S_ISREG(dst_st.st_mode):
+                                    raise OSError(errno.ELOOP, f"Refusing to overwrite non-regular audit backup: {dst.name}")
+                            except FileNotFoundError:
+                                pass
+                            os.replace(src, dst)
+                            if os.name == "posix":
+                                os.chmod(dst, 0o600)
                     fsync_parent_dir(self.path)
                     fd = open_regular_write(self.path, mode=0o600, flags=os.O_APPEND)
                 self._write_all(fd, line)

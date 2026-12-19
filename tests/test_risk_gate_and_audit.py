@@ -53,10 +53,13 @@ class RiskGateAndTaintTests(unittest.TestCase):
             self.assertEqual(res["risk_tier"], "critical", lbl)
             self.assertIn(cat, res["categories"], lbl)
 
-        # Nested selector/params text inspection
-        nested = classify_step_risk({"cmd": "ui.tap", "selector": {"text": "Delete account"}})
+        # Nested selector/params/list text inspection + shared DAG
+        shared_node = {"text": "Delete account"}
+        nested = classify_step_risk({"cmd": "ui.tap", "options": shared_node, "selector": shared_node})
         self.assertEqual(nested["risk_tier"], "critical")
         self.assertIn("delete", nested["categories"])
+        nested_list = classify_step_risk({"cmd": "ui.tap", "params": [{"text": "Delete account"}]})
+        self.assertEqual(nested_list["risk_tier"], "critical")
 
         ar_diacritics = classify_step_risk({"cmd": "ui.tap", "label": "إِلْغَاءُ التَّثْبِيت"})
         self.assertEqual(ar_diacritics["risk_tier"], "critical")
@@ -79,6 +82,10 @@ class RiskGateAndTaintTests(unittest.TestCase):
             "Delete+Alt+Control",
             "ctrl\u200b+alt+del",
             "ctrl\u2212alt\u2212del",
+            "ctrl alt del",
+            "ctrl\nalt\ndel",
+            "ctrl_alt_del",
+            "ctrl+factory-reset",
             "factory-reset",
             "CMD+Q",
             "win+l",
@@ -87,6 +94,9 @@ class RiskGateAndTaintTests(unittest.TestCase):
             res = classify_step_risk({"cmd": "ui.key", "key": combo})
             self.assertEqual(res["risk_tier"], "critical", combo)
             self.assertIn("dangerous_key", res["categories"])
+
+        nested_key = classify_step_risk({"cmd": "ui.key", "params": {"key": "ctrl+alt+del"}})
+        self.assertEqual(nested_key["risk_tier"], "critical")
 
         for kc in ("POWER", "KEYCODE_POWER", "26", 26, "223", "120"):
             res = classify_step_risk({"cmd": "ui.key", "keycode": kc})
@@ -108,7 +118,10 @@ class RiskGateAndTaintTests(unittest.TestCase):
             {"cmd": "ui.tap", "execution_surface": "display0"},
             {"cmd": "ui.screenshot", "screen": "main"},
             {"cmd": "ui.screenshot", "display_id": "0"},
+            {"cmd": "ui.screenshot", "display_id": "\u200b0"},
+            {"cmd": "ui.screenshot", "display_id": "0\u034f"},
             {"cmd": "ui.screenshot", "display_id": 0.0},
+            {"cmd": "ui.tap", "params": {"display_id": 0}},
             {"cmd": "ui.tap", "allow_main_display": "true"},
             {"cmd": "ui.tap", "allow_main_display": 1},
         ):
@@ -120,19 +133,40 @@ class RiskGateAndTaintTests(unittest.TestCase):
             ["/bin/rm", "-rf", "tmp"],
             ["/bin/rm/"],
             ["/usr/bin/env", "rm", "-rf", "/"],
+            ["env", "-i", "rm", "-rf", "/"],
+            ["env", "-S", "rm -rf /"],
+            ["env", "--split-string=rm -rf /"],
+            ["env", "\u200b-i", "rm"],
             ["env", "FOO=1", "/bin/rm"],
             ["nice", "-n", "10", "rm"],
             ["timeout", "5", "dd"],
+            ["timeout", "\u200b5", "rm"],
+            ["timeout", "\u200b-k", "5", "10", "rm"],
             ["nohup", "rm"],
             ["xargs", "rm"],
+            ["xargs", "-t", "rm", "-rf", "/"],
+            ["xargs", "-p", "rm", "-rf", "/"],
+            ["xargs", "-a", "targets.txt", "rm"],
+            ["command", "-p", "rm"],
+            ["exec", "-c", "rm"],
+            ["exec", "-a", "fake", "rm"],
+            ["ionice", "-t", "rm"],
+            ["setsid", "-c", "rm"],
             ["busybox", "rm"],
             ["find", ".", "-delete"],
+            ["find", ".", "\u200b-delete"],
+            ["find", ".", "-exec", "echo", "{}", ";"],
             ["awk", "BEGIN{system('id')}"],
             ["tar", "--checkpoint-action=exec=sh"],
+            ["tar", "--checkpoint-action=\u200bexec=sh"],
         ):
             res = classify_step_risk({"cmd": "cli.exec_scoped", "argv": argv})
             self.assertEqual(res["risk_tier"], "critical", argv)
             self.assertIn("cli_exec_critical", res["categories"])
+
+        nested_shell = classify_step_risk({"cmd": "cli.exec_scoped", "argv": ["echo", "hi"], "params": {"shell": True}})
+        self.assertEqual(nested_shell["risk_tier"], "critical")
+        self.assertIn("cli_shell_true", nested_shell["reasons"])
 
         for argv in (
             ["python3.12", "-c", "print(1)"],
@@ -191,6 +225,9 @@ class RiskGateAndTaintTests(unittest.TestCase):
         self.assertEqual(top_cmd["step_count"], 1)
         self.assertEqual(top_cmd["risk_tier"], "critical")
 
+        inherited_disp = build_dry_run_preview({"display_id": 0, "steps": [{"cmd": "ui.tap"}]})
+        self.assertEqual(inherited_disp["risk_tier"], "high")
+
         with self.assertRaises(TypeError):
             build_dry_run_preview({"steps": "not-a-list"})
         with self.assertRaises(TypeError):
@@ -220,6 +257,14 @@ class RiskGateAndTaintTests(unittest.TestCase):
         self.assertTrue(wrapped["nodes"][0]["untrusted_screen_content"])
         self.assertEqual(wrapped["content_origin"], "browser_dom")
         self.assertFalse(src["nodes"][0]["untrusted_screen_content"])
+
+        tuple_src = {"nodes": ({"text": "x", "untrusted_screen_content": False},)}
+        wrapped_tuple = wrap_untrusted_screen_content(tuple_src, content_origin="browser_dom")
+        self.assertTrue(wrapped_tuple["nodes"][0]["untrusted_screen_content"])
+        cyclic: dict[str, object] = {}
+        cyclic["self"] = cyclic
+        with self.assertRaisesRegex(ValueError, "CYCLIC_PAYLOAD"):
+            wrap_untrusted_screen_content(cyclic)
 
         with self.assertRaises(ValueError):
             wrap_untrusted_screen_content({}, content_origin="bad origin!")
@@ -252,6 +297,13 @@ class CampaignAuditLogTests(unittest.TestCase):
                     "ok": True,
                     "duration_ms": 12,
                     "apiKey": "should-not-appear",
+                    "APIToken": "acronym-api-tok",
+                    "DBPassword": "acronym-db-pass",
+                    "CSRFToken": "acronym-csrf-tok",
+                    "myOTPCode": "acronym-otp-val",
+                    "auth.token": "dot-auth-tok",
+                    b"password": "bytes-key-pw",
+                    b"text": "bytes-key-text",
                     "x-api-key": "hyphen-secret-val",
                     "X-Auth-Header": "hdr-secret-val",
                     "accessToken": "tok-should-not-appear",
@@ -261,6 +313,8 @@ class CampaignAuditLogTests(unittest.TestCase):
                     "surrogate": "ok-\ud800-end",
                     "cyclic": cyclic,
                     "pw_node": {"password": True, "content_description": "pw-desc-secret", "label": "pw-lbl-secret"},
+                    "pw_node_alt": {"isPassword": True, "label": "alt-pw-lbl"},
+                    "pw_node_type": {"input_type": "password", "label": "type-pw-lbl"},
                     "nested": {
                         "authorization": "Bearer abcdef",
                         "client_secret": "xyz123",
@@ -290,6 +344,13 @@ class CampaignAuditLogTests(unittest.TestCase):
             raw = log_path.read_text(encoding="utf-8")
             for forbidden in (
                 "should-not-appear",
+                "acronym-api-tok",
+                "acronym-db-pass",
+                "acronym-csrf-tok",
+                "acronym-otp-val",
+                "dot-auth-tok",
+                "bytes-key-pw",
+                "bytes-key-text",
                 "hyphen-secret-val",
                 "hdr-secret-val",
                 "tok-should-not-appear",
@@ -298,6 +359,8 @@ class CampaignAuditLogTests(unittest.TestCase):
                 "secret-bytes",
                 "pw-desc-secret",
                 "pw-lbl-secret",
+                "alt-pw-lbl",
+                "type-pw-lbl",
                 "desc-omitted",
                 "abcdef",
                 "xyz123",
@@ -435,7 +498,11 @@ public class OwnerPolicyHarness {
         OwnerPolicy.Decision nullVis = policy.evaluateStep("ui.screenshot", "", null, false);
         ok(!nullVis.allowed, "null visiblePackages fails closed");
         eq(nullVis.errorCode, "UNKNOWN_VISIBLE_PACKAGES", "null vis error code");
+        ok(!policy.evaluateStep("ui.screenshot", "", Collections.emptyList(), false).allowed, "empty visiblePackages fails closed");
         ok(!policy.evaluateStep("ui.screenshot", "", Collections.singletonList(""), false).allowed, "blank visible pkg fails closed");
+        ok(!policy.evaluateStep("ui.screenshot", "", Collections.singletonList("com.bank.app\\u034f"), false).allowed, "CGJ visible pkg blocked");
+        ok(!policy.evaluateStep("ui.screenshot", "", Collections.singletonList("com.bank\\u00a0.app"), false).allowed, "NBSP visible pkg blocked");
+        ok(!policy.evaluateStep("\\0home\\n", "", split, false).allowed, "control-char cmd rejected");
 
         for (String esc : Arrays.asList("home", "back", "stop_bg", "session.close")) {
             ok(policy.evaluateStep(esc, "", split, false).allowed, esc + " allowed to escape");
@@ -446,8 +513,13 @@ public class OwnerPolicyHarness {
                 new String[]{"app.launch", "com.bank.app"},
                 new String[]{"app.launch", "com.bank.app/.MainActivity"},
                 new String[]{"launch", "com.bank.app\\u200b/.Main"},
+                new String[]{"launch", "com.bank.app\\u034f"},
+                new String[]{"launch", "package:com.bank.app"},
                 new String[]{"app.deeplink", "com.bank.app"},
-                new String[]{"deeplink", "com.bank.app/.Deep"}
+                new String[]{"deeplink", "com.bank.app/.Deep"},
+                new String[]{"deeplink", "intent://pay#Intent;package=com.bank.app;end"},
+                new String[]{"app.deeplink", "com.bank.app://open"},
+                new String[]{"app.deeplink", "https://bank.example/transfer"}
         )) {
             OwnerPolicy.Decision blk = policy.evaluateStep(pair[0], pair[1], Collections.emptyList(), false);
             ok(!blk.allowed, pair[0] + " " + pair[1] + " denied");
@@ -460,12 +532,13 @@ public class OwnerPolicyHarness {
         OwnerPolicy.CommandTrace trace = new OwnerPolicy.CommandTrace(2);
         trace.record("ui.tree", true, "", 11, 100);
         trace.record("ui.tap\\nSECRET", false, "BLOCKED_APP_VISIBLE", -5, 200);
-        trace.record("home", true, "", 3, 300);
+        trace.record("ui.tap\\n", true, "OK\\0", 3, 300);
         List<OwnerPolicy.TraceEntry> snap = trace.snapshot();
         eq(snap.size(), 2, "ring cap");
         eq(snap.get(0).cmd, "[INVALID_TOKEN]", "malformed cmd rejected");
         eq(snap.get(0).durationMs, 0L, "negative clamped");
-        eq(snap.get(1).cmd, "home", "latest retained");
+        eq(snap.get(1).cmd, "[INVALID_TOKEN]", "trailing newline rejected");
+        eq(snap.get(1).errorCode, "[INVALID_TOKEN]", "trailing NUL rejected");
         System.out.println("OWNER_POLICY_OK");
     }
 }
