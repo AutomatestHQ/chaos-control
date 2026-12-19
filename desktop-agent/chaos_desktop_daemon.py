@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import importlib.util
@@ -29,6 +30,7 @@ import re
 import ssl
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -72,12 +74,14 @@ _MAX_TASK_BYTES = 2 * 1024 * 1024
 _MAX_WS_MESSAGE_BYTES = 4 * 1024 * 1024
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WS_BACKOFF_SCHEDULE_S: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_VALID_SERVER_WS_OPCODES = frozenset({0x0, 0x1, 0x2, 0x8, 0x9, 0xA})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_TASK_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _der_read_tlv(buf: bytes, offset: int) -> tuple[int, int, int, int]:
-    """Return (tag, header_end, value_end, next_offset) for one ASN.1 DER TLV."""
+    """Return (tag, header_end, value_end, next_offset) for one minimal ASN.1 DER TLV."""
     if offset + 2 > len(buf):
         raise ValueError("Truncated DER TLV header")
     tag = buf[offset]
@@ -89,7 +93,12 @@ def _der_read_tlv(buf: bytes, offset: int) -> tuple[int, int, int, int]:
         num_bytes = first_len & 0x7F
         if num_bytes == 0 or num_bytes > 4 or offset + 2 + num_bytes > len(buf):
             raise ValueError("Invalid DER length encoding")
-        length = int.from_bytes(buf[offset + 2 : offset + 2 + num_bytes], "big")
+        len_bytes = buf[offset + 2 : offset + 2 + num_bytes]
+        if len_bytes[0] == 0:
+            raise ValueError("Non-minimal DER length encoding")
+        length = int.from_bytes(len_bytes, "big")
+        if length < 0x80 or (num_bytes > 1 and length < (1 << (8 * (num_bytes - 1)))):
+            raise ValueError("Non-minimal DER length encoding")
         hdr_end = offset + 2 + num_bytes
     val_end = hdr_end + length
     if val_end > len(buf):
@@ -122,17 +131,24 @@ def _normalize_ws_url(raw_url: str) -> str:
     clean = (raw_url or "").strip()
     if not clean:
         return ""
-    if clean.startswith("https://"):
-        clean = "wss://" + clean[len("https://") :]
-    elif clean.startswith("http://"):
-        clean = "ws://" + clean[len("http://") :]
-    parsed = urllib.parse.urlsplit(clean)
-    if parsed.scheme.lower() not in ("ws", "wss") or not parsed.hostname:
+    parsed_in = urllib.parse.urlsplit(clean)
+    scheme = parsed_in.scheme.lower()
+    if scheme == "https":
+        scheme = "wss"
+    elif scheme == "http":
+        scheme = "ws"
+    if scheme not in ("ws", "wss") or not parsed_in.hostname:
         return ""
-    path = (parsed.path or "").rstrip("/")
+    host = parsed_in.hostname.strip().lower()
+    if scheme == "ws" and host not in _LOOPBACK_HOSTS:
+        raise cc.ChaosSecurityError(
+            "INSECURE_RELAY_WS_URL",
+            f"Refusing plaintext ws:// connection to non-loopback host {host!r}; use wss://",
+        )
+    path = (parsed_in.path or "").rstrip("/")
     if not path.endswith("/ws"):
         path = f"{path}/ws"
-    return urllib.parse.urlunsplit((parsed.scheme.lower(), parsed.netloc, path, "", ""))
+    return urllib.parse.urlunsplit((scheme, parsed_in.netloc, path, "", ""))
 
 
 def resolve_desktop_relay_ws_url(
@@ -167,44 +183,70 @@ def resolve_desktop_relay_ws_url(
     return _normalize_ws_url(cand)
 
 
+def _local_placeholder_spki_hashes(secrets_dir: Path) -> set[str]:
+    hashes: set[str] = set()
+    for fname in ("relay_leaf_primary.pem", "relay_leaf_standby_next.pem"):
+        pem_path = secrets_dir / fname
+        if os.path.islink(pem_path) or not os.path.lexists(pem_path):
+            continue
+        raw = read_regular_file(pem_path, limit=_MAX_SECRET_BYTES)
+        if not raw:
+            continue
+        try:
+            d = cc._stdlib_decode_priv_pem(raw.decode("utf-8"))
+            pub_pt = cc._p256_scalar_mul(d, (cc._P256_GX, cc._P256_GY))
+            if pub_pt is not None:
+                spki_der = cc._stdlib_encode_spki_der(pub_pt)
+                hashes.add(hashlib.sha256(spki_der).hexdigest().lower())
+        except Exception:
+            continue
+    return hashes
+
+
+def _require_hex64_pin(val: Any, label: str) -> str:
+    clean = str(val or "").strip().lower()
+    if not _HEX64_RE.fullmatch(clean):
+        raise cc.ChaosSecurityError("RELAY_PIN_INVALID", f"Invalid 64-hex SPKI pin configured in {label}")
+    return clean
+
+
 def resolve_desktop_spki_pins(secrets_dir: Path) -> tuple[str, ...]:
-    """Return explicit TLS SPKI SHA-256 pins to enforce (skipping local dummy placeholder keys)."""
+    """Return explicit TLS SPKI SHA-256 pins; fail closed on malformed pins, skip only exact local dummy key hashes."""
     pins: list[str] = []
     for env_key in ("CHAOS_RELAY_SPKI_PIN_SHA256", "CHAOS_RELAY_NEXT_SPKI_PIN_SHA256"):
-        val = os.environ.get(env_key, "").strip().lower()
-        if _HEX64_RE.fullmatch(val):
-            pins.append(val)
+        raw_val = os.environ.get(env_key, "").strip()
+        if raw_val:
+            pins.append(_require_hex64_pin(raw_val, env_key))
     if pins:
         return tuple(dict.fromkeys(pins))
 
     desk_cfg = secrets_dir / "desktop_relay_config.json"
     if os.path.lexists(desk_cfg):
-        try:
-            doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
-            raw_pins = doc.get("relay_spki_pins") if isinstance(doc, dict) else None
-            if isinstance(raw_pins, list):
-                for item in raw_pins:
-                    val = str(item or "").strip().lower()
-                    if _HEX64_RE.fullmatch(val):
-                        pins.append(val)
-                if pins:
-                    return tuple(dict.fromkeys(pins))
-        except Exception:
-            pass
+        doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
+        if isinstance(doc, dict) and "relay_spki_pins" in doc and doc["relay_spki_pins"] is not None:
+            raw_pins = doc["relay_spki_pins"]
+            if not isinstance(raw_pins, list) or not raw_pins:
+                raise cc.ChaosSecurityError("RELAY_PIN_INVALID", "desktop_relay_config.json relay_spki_pins must be a non-empty list")
+            for item in raw_pins:
+                pins.append(_require_hex64_pin(item, "desktop_relay_config.json"))
+            return tuple(dict.fromkeys(pins))
 
     pins_file = secrets_dir / "relay_spki_pins.json"
     if os.path.lexists(pins_file):
         force_env = os.environ.get("CHAOS_ENFORCE_RELAY_SPKI_PIN", "").strip().lower() in ("1", "true", "yes")
-        local_placeholder = os.path.lexists(secrets_dir / "relay_leaf_primary.pem")
-        try:
-            doc = _read_json_safe(pins_file, _MAX_CONFIG_BYTES)
-            if isinstance(doc, dict) and (force_env or bool(doc.get("enforce")) or not local_placeholder):
-                for key in ("relay_spki_pin_sha256", "relay_next_spki_pin_sha256"):
-                    val = str(doc.get(key) or "").strip().lower()
-                    if _HEX64_RE.fullmatch(val):
-                        pins.append(val)
-        except Exception:
-            pass
+        doc = _read_json_safe(pins_file, _MAX_CONFIG_BYTES)
+        if not isinstance(doc, dict):
+            raise cc.ChaosSecurityError("RELAY_PIN_INVALID", "relay_spki_pins.json must be a JSON object")
+        enforce = force_env or bool(doc.get("enforce"))
+        dummy_hashes = set() if enforce else _local_placeholder_spki_hashes(secrets_dir)
+        for key in ("relay_spki_pin_sha256", "relay_next_spki_pin_sha256"):
+            raw_val = str(doc.get(key) or "").strip()
+            if not raw_val:
+                continue
+            pin = _require_hex64_pin(raw_val, f"relay_spki_pins.json:{key}")
+            if not enforce and pin in dummy_hashes:
+                continue
+            pins.append(pin)
     return tuple(dict.fromkeys(pins))
 
 
@@ -232,11 +274,20 @@ async def _ws_read_server_frame(
         raise _WsClientProtocolError("Server WebSocket frame must not be masked")
     fin = bool(b0 & 0x80)
     opcode = b0 & 0x0F
+    if opcode not in _VALID_SERVER_WS_OPCODES:
+        raise _WsClientProtocolError(f"Reserved server WebSocket opcode: {opcode:#x}")
     length = b1 & 0x7F
     if length == 126:
         length = struct.unpack("!H", await reader.readexactly(2))[0]
+        if length < 126:
+            raise _WsClientProtocolError("Non-minimal 16-bit WebSocket payload length")
     elif length == 127:
-        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+        raw_len = struct.unpack("!Q", await reader.readexactly(8))[0]
+        if raw_len & (1 << 63) or raw_len < 65536:
+            raise _WsClientProtocolError("Invalid or non-minimal 64-bit WebSocket payload length")
+        length = raw_len
+    if opcode >= 0x8 and (not fin or length > 125):
+        raise _WsClientProtocolError("Invalid server WebSocket control frame")
     if length > max_payload_bytes:
         raise _WsClientProtocolError("Server WebSocket frame exceeds MAX_MESSAGE_BYTES")
     payload = await reader.readexactly(length) if length else b""
@@ -271,36 +322,41 @@ class DesktopRelayWsClient:
         spki_pins: tuple[str, ...] = (),
         ping_interval_s: float = 20.0,
         auth_timeout_s: float = 10.0,
+        read_timeout_s: float | None = None,
         backoff_schedule_s: tuple[float, ...] = _WS_BACKOFF_SCHEDULE_S,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.daemon = daemon
         self.relay_ws_url = _normalize_ws_url(relay_ws_url)
         self.relay_secret = relay_secret
-        self.spki_pins = tuple(p.strip().lower() for p in spki_pins if _HEX64_RE.fullmatch(p.strip().lower()))
+        self.spki_pins = tuple(_require_hex64_pin(p, "DesktopRelayWsClient") for p in spki_pins)
         self.ping_interval_s = max(0.5, float(ping_interval_s))
         self.auth_timeout_s = max(1.0, float(auth_timeout_s))
+        self.read_timeout_s = max(2.0, float(read_timeout_s if read_timeout_s is not None else self.ping_interval_s * 2.5))
         self.backoff_schedule_s = tuple(max(0.05, float(x)) for x in backoff_schedule_s) or (1.0,)
         self._ssl_context = ssl_context
         self._write_lock = asyncio.Lock()
-        self._rpc_lock = asyncio.Lock()
         self._rpc_tasks: set[asyncio.Task[None]] = set()
         self._writer: asyncio.StreamWriter | None = None
+        self._last_rx_mono: float = 0.0
+        self._revoked: bool = False
         self.connected = False
 
     def _build_target_url(self) -> tuple[str, int, str, bool]:
         parsed = urllib.parse.urlsplit(self.relay_ws_url)
         use_tls = parsed.scheme == "wss"
-        host = parsed.hostname or ""
+        host = (parsed.hostname or "").strip().lower()
         if not host:
             raise ValueError("Invalid relay_ws_url host")
+        if not use_tls and host not in _LOOPBACK_HOSTS:
+            raise cc.ChaosSecurityError("INSECURE_RELAY_WS_URL", f"Refusing non-loopback ws:// host {host!r}")
         port = parsed.port or (443 if use_tls else 80)
-        qs: dict[str, str] = {
-            "slot": "desktop",
-            "nickname": self.daemon.nickname,
-            "platform": str(self.daemon.device_entry.get("platform") or "linux"),
-        }
-        if self.daemon._pending_reconnect:
+        with self.daemon._state_lock:
+            nick = self.daemon.nickname
+            plat = str(self.daemon.device_entry.get("platform") or "linux")
+            want_reconn = self.daemon._pending_reconnect
+        qs: dict[str, str] = {"slot": "desktop", "nickname": nick, "platform": plat}
+        if want_reconn:
             qs["reconnect"] = "1"
         path = parsed.path or "/ws"
         target = f"{path}?{urllib.parse.urlencode(qs)}"
@@ -342,7 +398,8 @@ class DesktopRelayWsClient:
     async def _handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, host: str, port: int, target: str, use_tls: bool) -> None:
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
         default_port = 443 if use_tls else 80
-        host_hdr = host if port == default_port else f"{host}:{port}"
+        disp_host = f"[{host}]" if ":" in host else host
+        host_hdr = disp_host if port == default_port else f"{disp_host}:{port}"
         req = (
             f"GET {target} HTTP/1.1\r\n"
             f"Host: {host_hdr}\r\n"
@@ -358,13 +415,18 @@ class DesktopRelayWsClient:
         if len(raw_hdr) > 16_384:
             raise _WsClientProtocolError("Oversized WebSocket upgrade response")
         lines = raw_hdr.decode("iso-8859-1").split("\r\n")
-        if not lines or " 101" not in lines[0]:
+        status_parts = lines[0].split(" ", 2) if lines else []
+        if len(status_parts) < 2 or not status_parts[0].startswith("HTTP/1.") or status_parts[1] != "101":
             raise ConnectionError(f"WebSocket upgrade rejected: {lines[0] if lines else 'empty'}")
         hdrs: dict[str, str] = {}
         for line in lines[1:]:
             if ":" in line:
                 k, v = line.split(":", 1)
                 hdrs[k.strip().lower()] = v.strip()
+        if hdrs.get("upgrade", "").lower() != "websocket":
+            raise _WsClientProtocolError("Missing Upgrade: websocket header")
+        if "upgrade" not in [t.strip().lower() for t in hdrs.get("connection", "").split(",")]:
+            raise _WsClientProtocolError("Missing Connection: Upgrade header")
         expected_accept = base64.b64encode(hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
         got_accept = hdrs.get("sec-websocket-accept", "")
         if not hmac.compare_digest(expected_accept, got_accept):
@@ -374,14 +436,20 @@ class DesktopRelayWsClient:
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        *,
+        timeout_s: float | None = None,
     ) -> dict[str, Any] | None:
+        eff_timeout = self.read_timeout_s if timeout_s is None else max(0.5, float(timeout_s))
+        deadline = time.monotonic() + eff_timeout
         frag_buf = bytearray()
         frag_opcode = 0
         while True:
-            fin, opcode, payload = await _ws_read_server_frame(reader)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("WebSocket message read deadline exceeded")
+            fin, opcode, payload = await asyncio.wait_for(_ws_read_server_frame(reader), timeout=remaining)
+            self._last_rx_mono = time.monotonic()
             if opcode >= 0x8:
-                if not fin or len(payload) > 125:
-                    raise _WsClientProtocolError("Invalid server WebSocket control frame")
                 if opcode == 0x8:
                     if len(payload) == 1:
                         raise _WsClientProtocolError("Invalid server close frame payload length")
@@ -426,36 +494,51 @@ class DesktopRelayWsClient:
                 "error_code": "ENVELOPE_REQUIRED",
                 "error": "Desktop WS requires a signed ChaosEnvelope v3 payload",
             }
-        self.daemon.registry.reload()
-        active_dev = self.daemon.registry.get_active_device("desktop")
-        if active_dev is None or self.daemon.registry.is_spki_revoked(str(self.daemon.device_entry["spki_sha256"])):
-            return {
-                "ok": False,
-                "error_code": "DEVICE_SPKI_REVOKED",
-                "error": f"Desktop device '{self.daemon.nickname}' has been revoked by owner",
-            }
-        if active_dev.get("nickname") and active_dev["nickname"] != self.daemon.nickname:
-            self.daemon.update_local_nickname(str(active_dev["nickname"]))
+        with self.daemon._state_lock:
+            if self.daemon.disconnected_by_user or self.daemon._pending_reconnect:
+                return {
+                    "ok": False,
+                    "error_code": "DEVICE_DISCONNECTED",
+                    "error": "Desktop device is currently disconnected by user",
+                }
+            self.daemon.registry.reload()
+            active_dev = self.daemon.registry.get_active_device("desktop")
+            if active_dev is None or self.daemon.registry.is_spki_revoked(str(self.daemon.device_entry["spki_sha256"])):
+                self._revoked = True
+                self.daemon.executor.reap_if_idle(idle_timeout_s=0.0)
+                return {
+                    "ok": False,
+                    "error_code": "DEVICE_SPKI_REVOKED",
+                    "error": f"Desktop device '{self.daemon.nickname}' has been revoked by owner",
+                }
+            if active_dev.get("nickname") and active_dev["nickname"] != self.daemon.nickname:
+                self.daemon.update_local_nickname(str(active_dev["nickname"]))
+            revoked_snap = set(self.daemon.registry.revoked_spkis)
+            cur_nick = self.daemon.nickname
+
         task_id = _sanitize_task_id(payload.get("task_id"), fallback="ws-rpc")
         try:
+            # Execute outside _state_lock so long browser/CLI steps never stall the WS event loop.
+            # Serialization and Playwright thread affinity are enforced by _exec_pool(max_workers=1).
             exec_res = self.daemon.executor.execute_verified_envelope_v3(
                 payload,
                 owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
                 e2ee_key=self.daemon.vault["e2ee_master_key"],
                 expected_owner_hash=self.daemon.vault["owner_hash"],
                 replay_cache=self.daemon.replay_cache,
-                revoked_spkis=self.daemon.registry.revoked_spkis,
+                revoked_spkis=revoked_snap,
             )
             scrubbed = scrub_sensitive_telemetry(exec_res)
             exec_ok = bool(exec_res.get("ok", True))
-            self.daemon.learning.record_execution_trace(
-                nickname=self.daemon.nickname,
-                slot="desktop",
-                app_or_domain=str(payload.get("app") or "desktop-ws"),
-                goal_key=task_id,
-                attempts=[{"ok": exec_ok, "cmd": "desktop-ws-batch", "steps": exec_res.get("steps_executed", 0)}],
-                verified_success=exec_ok,
-            )
+            with self.daemon._state_lock:
+                self.daemon.learning.record_execution_trace(
+                    nickname=cur_nick,
+                    slot="desktop",
+                    app_or_domain=str(payload.get("app") or "desktop-ws"),
+                    goal_key=task_id,
+                    attempts=[{"ok": exec_ok, "cmd": "desktop-ws-batch", "steps": exec_res.get("steps_executed", 0)}],
+                    verified_success=exec_ok,
+                )
             return scrubbed if isinstance(scrubbed, dict) else {"ok": exec_ok, "output": scrubbed}
         except Exception as exc:
             code = str(getattr(exc, "code", "EXECUTION_ERROR"))
@@ -466,16 +549,24 @@ class DesktopRelayWsClient:
             }
 
     async def _handle_rpc_task(self, writer: asyncio.StreamWriter, req_id: str, payload: Any) -> None:
-        async with self._rpc_lock:
-            result = await asyncio.to_thread(self._run_rpc_envelope_sync, payload)
+        result = await self.daemon._run_on_exec_thread(self._run_rpc_envelope_sync, payload)
         try:
             await self._send_json(writer, {"type": "rpc_result", "id": req_id, "result": result})
         except Exception:
             pass
+        if self._revoked:
+            try:
+                await self._send_frame(writer, 0x8, b"")
+            except Exception:
+                pass
+            writer.close()
 
     async def _ping_loop(self, writer: asyncio.StreamWriter) -> None:
         while not writer.is_closing():
             await asyncio.sleep(self.ping_interval_s)
+            if (time.monotonic() - self._last_rx_mono) >= self.read_timeout_s:
+                writer.close()
+                return
             await self._send_frame(writer, 0x9, b"ping")
 
     async def run_once(self) -> None:
@@ -491,72 +582,82 @@ class DesktopRelayWsClient:
             timeout=10.0,
         )
         self._writer = writer
+        self._last_rx_mono = time.monotonic()
         ping_task: asyncio.Task[None] | None = None
         try:
             if use_tls:
                 self._verify_peer_pin(writer)
             await self._handshake(reader, writer, host, port, target, use_tls)
 
-            challenge = await asyncio.wait_for(self._read_message(reader, writer), timeout=self.auth_timeout_s)
+            challenge = await self._read_message(reader, writer, timeout_s=self.auth_timeout_s)
             if not challenge or challenge.get("type") != "challenge" or not isinstance(challenge.get("nonce"), str):
                 raise _WsClientProtocolError("Relay did not send challenge nonce")
             nonce = challenge["nonce"]
             mac = hmac.new(self.relay_secret.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
-            auth_msg: dict[str, Any] = {
-                "type": "auth",
-                "hmac": mac,
-                "slot": "desktop",
-                "nickname": self.daemon.nickname,
-                "platform": str(self.daemon.device_entry.get("platform") or "linux"),
-                "device_id": str(self.daemon.device_entry.get("device_id") or ""),
-                "capabilities": list(
-                    self.daemon.device_entry.get("capabilities")
-                    or ["browser", "cli-scoped", "desktop-ui", "shaft-cli", "shaft-mcp"]
-                ),
-                "readiness": self.daemon.executor.get_readiness(),
-            }
-            if self.daemon._pending_reconnect:
-                auth_msg["reconnect"] = True
+            readiness = await self.daemon._run_on_exec_thread(self.daemon.executor.get_readiness)
+            with self.daemon._state_lock:
+                pre_disc_epoch = self.daemon._disconnect_epoch
+                auth_msg: dict[str, Any] = {
+                    "type": "auth",
+                    "hmac": mac,
+                    "slot": "desktop",
+                    "nickname": self.daemon.nickname,
+                    "platform": str(self.daemon.device_entry.get("platform") or "linux"),
+                    "device_id": str(self.daemon.device_entry.get("device_id") or ""),
+                    "capabilities": list(
+                        self.daemon.device_entry.get("capabilities")
+                        or ["browser", "cli-scoped", "desktop-ui", "shaft-cli", "shaft-mcp"]
+                    ),
+                    "readiness": readiness,
+                }
+                if self.daemon._pending_reconnect:
+                    auth_msg["reconnect"] = True
             await self._send_json(writer, auth_msg)
 
-            auth_resp = await asyncio.wait_for(self._read_message(reader, writer), timeout=self.auth_timeout_s)
+            auth_resp = await self._read_message(reader, writer, timeout_s=self.auth_timeout_s)
             if not auth_resp:
                 raise ConnectionError("Relay closed socket before authed confirmation")
             if auth_resp.get("event") in ("remote_disconnect", "device_disconnected"):
-                self.daemon.disconnected_by_user = True
-                self.daemon.executor.reap_if_idle(idle_timeout_s=0.0)
+                with self.daemon._state_lock:
+                    self.daemon.disconnected_by_user = True
+                    self.daemon._pending_reconnect = False
+                    self.daemon._disconnect_epoch += 1
+                await self.daemon._run_on_exec_thread(self.daemon.executor.reap_if_idle, 0.0)
                 return
             if auth_resp.get("type") != "authed":
                 raise ConnectionError(f"Relay rejected WS auth: {scrub_sensitive_telemetry(str(auth_resp.get('error') or auth_resp))}")
             eff_nick = str(auth_resp.get("nickname") or "").strip()
-            if eff_nick and eff_nick != self.daemon.nickname:
-                self.daemon.update_local_nickname(eff_nick)
-            self.daemon.disconnected_by_user = False
-            self.daemon._pending_reconnect = False
-            self.connected = True
-            self.daemon._ws_connected = True
-            try:
-                self.daemon.registry.touch_heartbeat("desktop")
-            except Exception:
-                pass
+            if eff_nick:
+                await asyncio.to_thread(self.daemon.update_local_nickname, eff_nick)
+            with self.daemon._state_lock:
+                if self.daemon._disconnect_epoch != pre_disc_epoch:
+                    raise ConnectionError("Disconnect state changed during WebSocket authentication")
+                self.daemon.disconnected_by_user = False
+                self.daemon._pending_reconnect = False
+                self.connected = True
+                self.daemon._ws_connected = True
+            await asyncio.to_thread(self.daemon._touch_heartbeat_safe)
 
             ping_task = asyncio.create_task(self._ping_loop(writer))
-            while True:
-                msg = await self._read_message(reader, writer)
+            while not self._revoked:
+                msg = await self._read_message(reader, writer, timeout_s=self.read_timeout_s)
                 if msg is None:
                     break
                 evt = str(msg.get("event") or "")
                 mtype = str(msg.get("type") or "")
                 if evt == "device_renamed" and str(msg.get("slot") or "") == "desktop":
                     new_nick = str(msg.get("nickname") or "").strip()
-                    if new_nick and new_nick != self.daemon.nickname:
-                        self.daemon.update_local_nickname(new_nick)
+                    if new_nick:
+                        await asyncio.to_thread(self.daemon.update_local_nickname, new_nick)
                     continue
                 if evt in ("remote_disconnect", "device_disconnected") and (
                     str(msg.get("slot") or "desktop") == "desktop"
                 ) and (evt == "remote_disconnect" or bool(msg.get("disconnected_by_user", False))):
-                    self.daemon.disconnected_by_user = True
-                    self.daemon.executor.reap_if_idle(idle_timeout_s=0.0)
+                    with self.daemon._state_lock:
+                        self.daemon.disconnected_by_user = True
+                        self.daemon._pending_reconnect = False
+                        self.daemon._disconnect_epoch += 1
+                    await self.daemon._run_on_exec_thread(self.daemon.executor.reap_if_idle, 0.0)
                     try:
                         await self._send_frame(writer, 0x8, b"")
                     except Exception:
@@ -570,7 +671,8 @@ class DesktopRelayWsClient:
                         task.add_done_callback(self._rpc_tasks.discard)
         finally:
             self.connected = False
-            self.daemon._ws_connected = False
+            with self.daemon._state_lock:
+                self.daemon._ws_connected = False
             if ping_task is not None:
                 ping_task.cancel()
                 try:
@@ -602,7 +704,7 @@ class DesktopRelayWsClient:
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
         attempt = 0
-        while stop_event is None or not stop_event.is_set():
+        while (stop_event is None or not stop_event.is_set()) and not self._revoked:
             if self.daemon.disconnected_by_user and not self.daemon._pending_reconnect:
                 wait_s = self.daemon.heartbeat_interval_s
                 if stop_event is not None:
@@ -613,21 +715,30 @@ class DesktopRelayWsClient:
                         pass
                 else:
                     await asyncio.sleep(wait_s)
-                await asyncio.to_thread(self.daemon._probe_relay_heartbeat)
+                if self.daemon.relay_url:
+                    await asyncio.to_thread(self.daemon._probe_relay_heartbeat)
                 continue
+            t_start = time.monotonic()
             try:
                 await self.run_once()
-                attempt = 0
-                if self.daemon.disconnected_by_user:
+                if (time.monotonic() - t_start) >= 5.0:
+                    attempt = 0
+                else:
+                    attempt += 1
+                if self.daemon.disconnected_by_user or self._revoked:
                     continue
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
-            if stop_event is not None and stop_event.is_set():
+            except Exception as exc:
+                print(
+                    f"[desktop_ws] reconnect after error: {scrub_sensitive_telemetry(str(exc))}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                attempt += 1
+            if (stop_event is not None and stop_event.is_set()) or self._revoked:
                 return
-            base = self.backoff_schedule_s[min(attempt, len(self.backoff_schedule_s) - 1)]
-            attempt += 1
+            base = self.backoff_schedule_s[min(attempt - 1 if attempt > 0 else 0, len(self.backoff_schedule_s) - 1)]
             delay = base + random.uniform(0.0, 0.25 * base)
             if stop_event is not None:
                 try:
@@ -807,46 +918,69 @@ class StandaloneDesktopDaemon:
         self.heartbeat_interval_s = max(1.0, float(heartbeat_interval_s))
         self.disconnected_by_user: bool = False
         self._pending_reconnect: bool = bool(reconnect_on_start)
+        self._disconnect_epoch: int = 0
         self._last_heartbeat_mono: float = 0.0
         self._ws_connected: bool = False
+        self._state_lock = threading.RLock()
+        self._exec_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="chaos-desk-exec",
+        )
+        if not self.relay_url and self.relay_ws_url:
+            parsed_ws = urllib.parse.urlsplit(self.relay_ws_url)
+            if parsed_ws.scheme in ("ws", "wss") and parsed_ws.netloc:
+                http_scheme = "https" if parsed_ws.scheme == "wss" else "http"
+                self.relay_url = f"{http_scheme}://{parsed_ws.netloc}"
+
+    def _touch_heartbeat_safe(self) -> None:
+        with self._state_lock:
+            try:
+                self.registry.touch_heartbeat("desktop")
+            except Exception:
+                pass
+
+    async def _run_on_exec_thread(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._exec_pool, lambda: fn(*args, **kwargs))
 
     def update_local_nickname(self, new_nickname: str) -> str:
         clean_new = validate_nickname(new_nickname)
-        if clean_new == self.nickname:
+        with self._state_lock:
+            if clean_new == self.nickname:
+                return clean_new
+
+            old_queue_dir = self.queue_dir
+            old_results_dir = self.results_dir
+            updated_entry = self.registry.rename_device("desktop", clean_new)
+            self.nickname = clean_new
+            self.device_entry = updated_entry
+            self.executor.nickname = clean_new
+
+            new_queue_dir, new_results_dir = _ensure_0700_bus_tree(self.bus_root, clean_new)
+
+            if old_queue_dir.is_dir() and old_queue_dir != new_queue_dir:
+                for pending in sorted(old_queue_dir.glob("task-*.json")):
+                    if not pending.is_symlink() and pending.is_file() and not pending.name.startswith("DONE_"):
+                        dest = new_queue_dir / pending.name
+                        if not dest.exists():
+                            pending.rename(dest)
+                            fsync_parent_dir(dest)
+                if not any(old_queue_dir.iterdir()):
+                    old_queue_dir.rmdir()
+
+            if old_results_dir.is_dir() and old_results_dir != new_results_dir:
+                for artifact in sorted(old_results_dir.iterdir()):
+                    if not artifact.is_symlink() and artifact.is_file() and not artifact.name.startswith("DONE_"):
+                        dest = new_results_dir / artifact.name
+                        if not dest.exists():
+                            artifact.rename(dest)
+                            fsync_parent_dir(dest)
+                if not any(old_results_dir.iterdir()):
+                    old_results_dir.rmdir()
+
+            self.queue_dir = new_queue_dir
+            self.results_dir = new_results_dir
             return clean_new
-
-        old_queue_dir = self.queue_dir
-        old_results_dir = self.results_dir
-        updated_entry = self.registry.rename_device("desktop", clean_new)
-        self.nickname = clean_new
-        self.device_entry = updated_entry
-        self.executor.nickname = clean_new
-
-        new_queue_dir, new_results_dir = _ensure_0700_bus_tree(self.bus_root, clean_new)
-
-        if old_queue_dir.is_dir() and old_queue_dir != new_queue_dir:
-            for pending in sorted(old_queue_dir.glob("task-*.json")):
-                if not pending.is_symlink() and pending.is_file() and not pending.name.startswith("DONE_"):
-                    dest = new_queue_dir / pending.name
-                    if not dest.exists():
-                        pending.rename(dest)
-                        fsync_parent_dir(dest)
-            if not any(old_queue_dir.iterdir()):
-                old_queue_dir.rmdir()
-
-        if old_results_dir.is_dir() and old_results_dir != new_results_dir:
-            for artifact in sorted(old_results_dir.iterdir()):
-                if not artifact.is_symlink() and artifact.is_file() and not artifact.name.startswith("DONE_"):
-                    dest = new_results_dir / artifact.name
-                    if not dest.exists():
-                        artifact.rename(dest)
-                        fsync_parent_dir(dest)
-            if not any(old_results_dir.iterdir()):
-                old_results_dir.rmdir()
-
-        self.queue_dir = new_queue_dir
-        self.results_dir = new_results_dir
-        return clean_new
 
     def send_heartbeat_once(self, *, reconnect: bool = False) -> dict[str, Any]:
         if not self.relay_url or len(self.relay_secret) < 16:
@@ -883,19 +1017,25 @@ class StandaloneDesktopDaemon:
 
         if isinstance(data, dict):
             server_nick = str(data.get("nickname") or "").strip()
-            if server_nick and server_nick != self.nickname:
-                try:
-                    self.update_local_nickname(server_nick)
-                except Exception:
-                    pass
-            self.disconnected_by_user = bool(data.get("disconnected_by_user", False))
+            with self._state_lock:
+                if server_nick and server_nick != self.nickname:
+                    try:
+                        self.update_local_nickname(server_nick)
+                    except Exception:
+                        pass
+                new_disc = bool(data.get("disconnected_by_user", False))
+                if new_disc and not self.disconnected_by_user:
+                    self._disconnect_epoch += 1
+                self.disconnected_by_user = new_disc
+                if self.disconnected_by_user:
+                    self._pending_reconnect = False
+                else:
+                    try:
+                        self.registry.touch_heartbeat("desktop")
+                    except Exception:
+                        pass
             if self.disconnected_by_user:
                 self.executor.reap_if_idle(idle_timeout_s=0.0)
-            else:
-                try:
-                    self.registry.touch_heartbeat("desktop")
-                except Exception:
-                    pass
             return data
         return {"ok": False, "error": "Malformed heartbeat response"}
 
@@ -938,22 +1078,24 @@ class StandaloneDesktopDaemon:
                 probed_this_tick = True
                 heartbeat_ok = self._probe_relay_heartbeat()
 
-        if self.disconnected_by_user or self._pending_reconnect:
-            self.executor.reap_if_idle(idle_timeout_s=0.0)
-            return []
+        with self._state_lock:
+            if self.disconnected_by_user or self._pending_reconnect:
+                self.executor.reap_if_idle(idle_timeout_s=0.0)
+                return []
 
-        self.registry.reload()
-        active_dev = self.registry.get_active_device("desktop")
-        if active_dev is None or self.registry.is_spki_revoked(str(self.device_entry["spki_sha256"])):
-            raise cc.ChaosSecurityError(
-                "DEVICE_SPKI_REVOKED",
-                f"Desktop device '{self.nickname}' has been revoked by owner",
-            )
-        if active_dev.get("nickname") and active_dev["nickname"] != self.nickname:
-            self.update_local_nickname(str(active_dev["nickname"]))
+            self.registry.reload()
+            active_dev = self.registry.get_active_device("desktop")
+            if active_dev is None or self.registry.is_spki_revoked(str(self.device_entry["spki_sha256"])):
+                raise cc.ChaosSecurityError(
+                    "DEVICE_SPKI_REVOKED",
+                    f"Desktop device '{self.nickname}' has been revoked by owner",
+                )
+            if active_dev.get("nickname") and active_dev["nickname"] != self.nickname:
+                self.update_local_nickname(str(active_dev["nickname"]))
 
         processed_results: list[dict[str, Any]] = []
-        pending_files = self._list_pending_task_files()
+        with self._state_lock:
+            pending_files = self._list_pending_task_files()
         if pending_files and has_relay and not self._ws_connected:
             if not probed_this_tick:
                 heartbeat_ok = self._probe_relay_heartbeat()
@@ -1072,7 +1214,7 @@ class StandaloneDesktopDaemon:
         try:
             interval = max(0.2, poll_interval_s)
             while stop_event is None or not stop_event.is_set():
-                await asyncio.to_thread(self.process_queue_once)
+                await self._run_on_exec_thread(self.process_queue_once)
                 if stop_event is not None:
                     try:
                         await asyncio.wait_for(stop_event.wait(), timeout=interval)
@@ -1090,6 +1232,11 @@ class StandaloneDesktopDaemon:
                     await ws_task
                 except (asyncio.CancelledError, Exception):
                     pass
+            try:
+                await self._run_on_exec_thread(self.executor.reap_if_idle, 0.0)
+            except Exception:
+                pass
+            self._exec_pool.shutdown(wait=False, cancel_futures=True)
 
     def serve_forever(self, poll_interval_s: float = 2.0) -> None:
         if self.relay_ws_url and len(self.relay_secret) >= 16:

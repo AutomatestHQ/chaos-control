@@ -511,6 +511,93 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
                 mgr_real.open_session(headless=True)
             self.assertEqual(err.exception.code, "UNSUPPORTED_BACKEND")
 
+        # Reject flag-injection session name and non-loopback CDP attach host.
+        with self.assertRaises(cc.ChaosSecurityError):
+            shaft_bridge.BrowserSessionManager(session_name="--bad-flag")
+        with self.assertRaises(cc.ChaosSecurityError) as attach_err:
+            mgr_mock.open_session(attach_url="http://evil.example:9222")
+        self.assertEqual(attach_err.exception.code, "BROWSER_SCHEME_FORBIDDEN")
+
+        # Reject symlink storage_state path.
+        real_state = self.td / "real-state.json"
+        real_state.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+        sym_state = self.td / "sym-state.json"
+        sym_state.symlink_to(real_state)
+        with self.assertRaises(cc.ChaosSecurityError) as sym_err:
+            mgr_mock.storage_load(sym_state)
+        self.assertEqual(sym_err.exception.code, "STORAGE_STATE_INVALID")
+
+        # shaft-cli returning exit 0 with {"ok": false} must raise BROWSER_BACKEND_FAILED.
+        mgr_cli = shaft_bridge.BrowserSessionManager(mock_backend=False, shaft_cli_path=sys.executable)
+        with mock.patch.object(
+            shaft_bridge,
+            "_default_subprocess_runner",
+            return_value={"returncode": 0, "stdout": json.dumps({"ok": False, "error": "boom"}), "stderr": ""},
+        ):
+            with self.assertRaises(cc.ChaosSecurityError) as cli_err:
+                mgr_cli._run_shaft_cli(["browser", "url"])
+            self.assertEqual(cli_err.exception.code, "BROWSER_BACKEND_FAILED")
+
+    async def test_ws_security_hardening_and_vault_symlink_guards(self) -> None:
+        # 1. Non-loopback ws:// must fail closed.
+        with self.assertRaises(cc.ChaosSecurityError) as ws_err:
+            desktop_daemon._normalize_ws_url("ws://relay.example.com/ws")
+        self.assertEqual(ws_err.exception.code, "INSECURE_RELAY_WS_URL")
+
+        # 2. Malformed SPKI pin in env must fail closed (never silently dropped).
+        with mock.patch.dict("os.environ", {"CHAOS_RELAY_SPKI_PIN_SHA256": "not-hex"}, clear=False):
+            with self.assertRaises(cc.ChaosSecurityError) as pin_err:
+                desktop_daemon.resolve_desktop_spki_pins(self.secrets_dir)
+            self.assertEqual(pin_err.exception.code, "RELAY_PIN_INVALID")
+
+        # 3. Local placeholder pin hash skipped, real pin preserved.
+        ph_dir = self.td / "ph_sec"
+        ph_dir.mkdir()
+        ph_pem, ph_spki = cc.generate_p256_keypair()
+        (ph_dir / "relay_leaf_primary.pem").write_text(ph_pem, encoding="utf-8")
+        ph_hash = hashlib.sha256(ph_spki).hexdigest()
+        real_hash = "b" * 64
+        (ph_dir / "relay_spki_pins.json").write_text(
+            json.dumps({"relay_spki_pin_sha256": ph_hash, "relay_next_spki_pin_sha256": real_hash}),
+            encoding="utf-8",
+        )
+        self.assertEqual(desktop_daemon.resolve_desktop_spki_pins(ph_dir), (real_hash,))
+
+        # 4. RFC 6455 frame validation rejects non-minimal 16-bit length, oversized control frame, reserved opcode.
+        for bad_frame in (
+            bytes([0x81, 126, 0x00, 0x05]) + b"hello",
+            bytes([0x89, 126, 0x00, 0x7E]),
+            bytes([0x8B, 0x00]),
+        ):
+            r = asyncio.StreamReader()
+            r.feed_data(bad_frame)
+            r.feed_eof()
+            with self.assertRaises(desktop_daemon._WsClientProtocolError):
+                await desktop_daemon._ws_read_server_frame(r)
+
+        # 5. export-vault-bundle fails closed on missing vault, symlinked registry.json, and symlinked output.
+        empty_dir = self.td / "empty_sec"
+        empty_dir.mkdir()
+        with self.assertRaises(SystemExit):
+            sealer_cli.export_vault_bundle(empty_dir)
+
+        sym_dir = self.td / "sym_sec"
+        v_sym = cc.generate_owner_vault(sym_dir, owner_identifier="owner@example.com")
+        secret_file = sym_dir / "owner_signing_key.pem"
+        reg_sym = sym_dir / "registry.json"
+        if reg_sym.exists():
+            reg_sym.unlink()
+        reg_sym.symlink_to(secret_file)
+        with self.assertRaises(SystemExit):
+            sealer_cli.export_vault_bundle(sym_dir, vault=v_sym)
+
+        reg_sym.unlink()
+        DeviceRegistry(v_sym)
+        sym_out = self.td / "sym_out.json"
+        sym_out.symlink_to(self.td / "target_out.json")
+        with self.assertRaises(SystemExit):
+            sealer_cli.export_vault_bundle(sym_dir, output_path=sym_out, vault=v_sym)
+
 
 if __name__ == "__main__":
     unittest.main()

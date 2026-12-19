@@ -1391,31 +1391,47 @@ def export_vault_bundle(
     registry: DeviceRegistry | None = None,
 ) -> dict[str, Any]:
     """Export public signed registry metadata into a zero-secret v3 vault bundle (0600)."""
+    from core.safe_fs import read_regular_file
+
     sec_dir = Path(secrets_dir).expanduser().resolve()
+    if vault is None:
+        key_path = sec_dir / "owner_signing_key.pem"
+        if not os.path.lexists(key_path) or os.path.islink(key_path):
+            raise SystemExit(f"Vault not initialized in {sec_dir}; refusing to generate new keys during export.")
+    reg_path = registry.path if registry is not None else (sec_dir / "registry.json")
+    if os.path.islink(reg_path) or not os.path.lexists(reg_path):
+        raise SystemExit(f"Missing or symlinked registry.json in {sec_dir}; refusing to export.")
     eff_vault = vault if vault is not None else cc.generate_owner_vault(sec_dir)
     eff_reg = registry if registry is not None else DeviceRegistry(eff_vault)
-    reg_raw = eff_reg.path.read_text(encoding="utf-8") if eff_reg.path.is_file() else "{}"
+    raw_reg = read_regular_file(eff_reg.path, limit=1024 * 1024)
+    if raw_reg is None:
+        raise SystemExit(f"Refusing to read non-regular or oversized registry.json: {eff_reg.path}")
+    reg_doc = json.loads(raw_reg.decode("utf-8"))
+    eff_reg._verify_doc(reg_doc)
+    raw_target = (
+        Path(output_path).expanduser()
+        if output_path is not None
+        else (sec_dir / "chaos-control-e2ee-vault-v3.json")
+    )
+    if os.path.islink(raw_target):
+        raise SystemExit(f"Refusing to write vault bundle through symlink: {raw_target}")
+    target = raw_target.parent.resolve() / raw_target.name
     bundle = {
         "schema": "chaos-control-e2ee-vault/v3",
         "owner_hash": str(eff_vault["owner_hash"]),
         "owner_kid": str(eff_vault["kid"]),
         "owner_pub_spki_b64": str(eff_vault["owner_pub_spki_b64"]),
         "files": {
-            "registry.json": reg_raw,
+            "registry.json": json.dumps(reg_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         },
     }
-    target = (
-        Path(output_path).expanduser().resolve()
-        if output_path is not None
-        else (sec_dir / "chaos-control-e2ee-vault-v3.json")
-    )
     _write_0600(target, json.dumps(bundle, indent=2, sort_keys=True) + "\n")
     return {"ok": True, "output_path": str(target), "owner_hash": bundle["owner_hash"]}
 
 
 def cmd_export_vault_bundle(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
-    out_p = Path(args.output).expanduser().resolve() if args.output else None
+    out_p = Path(args.output).expanduser() if args.output else None
     info = export_vault_bundle(secrets_dir, output_path=out_p)
     print(json.dumps(info, indent=2, sort_keys=True))
     return 0
