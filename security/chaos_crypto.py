@@ -1104,7 +1104,10 @@ def _build_canonical_aad(
         "task_id": task_id,
         "v": v,
     }
-    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    try:
+        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope v2 header contains invalid Unicode surrogate") from exc
 
 
 def _build_signature_transcript(aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -2328,7 +2331,10 @@ def _build_canonical_aad_v3(
         aad_obj["phase"] = phase
     if campaign_lease is not None:
         aad_obj["campaign_lease"] = campaign_lease
-    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    try:
+        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope v3 header contains invalid Unicode surrogate") from exc
 
 
 def _build_signature_transcript_v3(aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -2651,7 +2657,7 @@ def _verify_outer_headers_and_signature_v3(
 
     if expected_target_nickname:
         exp_nick = expected_target_nickname.strip().lower()
-        if not hmac.compare_digest(exp_nick.encode("utf-8"), target_nickname.encode("utf-8")):
+        if not _safe_digest_eq(exp_nick, target_nickname):
             raise ChaosSecurityError(
                 "TARGET_DEVICE_MISMATCH",
                 f"Envelope target_nickname '{target_nickname}' != '{exp_nick}'",

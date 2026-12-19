@@ -237,6 +237,27 @@ class SafeFsHardeningTests(unittest.TestCase):
                 self.assertFalse(safe_fs.consume_control_marker(sym_dir / "keep.marker", expected_epoch=1))
                 self.assertTrue(real_marker.exists())
 
+            # TOCTOU swap to directory between os.stat and os.replace (ENOTDIR on Linux) returns False cleanly
+            m_swap = root / "swap.marker"
+            safe_fs.atomic_write_regular_file(m_swap, b'{"generation_epoch": 1}')
+            real_replace = os.replace
+
+            def _swap_to_dir(src, dst, *args, **kwargs):
+                if str(src) == "swap.marker" or Path(src) == m_swap:
+                    dir_fd = kwargs.get("src_dir_fd")
+                    if dir_fd is not None:
+                        os.unlink(src, dir_fd=dir_fd)
+                        os.mkdir(src, dir_fd=dir_fd)
+                    else:
+                        os.unlink(m_swap)
+                        os.mkdir(m_swap)
+                return real_replace(src, dst, *args, **kwargs)
+
+            with mock.patch("core.safe_fs.os.replace", side_effect=_swap_to_dir):
+                self.assertFalse(safe_fs.consume_control_marker(m_swap, expected_epoch=1))
+            self.assertTrue(m_swap.is_dir())
+            self.assertEqual([p.name for p in root.glob(".claimed-*")], [])
+
     def test_daemon_task_id_traversal_sanitized_and_contained(self) -> None:
         self.assertNotIn("/", daemon_mod._sanitize_task_id("../../pwned"))
         self.assertNotIn("\\", daemon_mod._sanitize_task_id("..\\..\\pwned"))
@@ -403,6 +424,11 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             self.assertFalse(r["background_ready"])
             self.assertFalse(r["foreground_ready"])
             self.assertFalse(r["guide_ready"])
+            self.assertEqual(r["runtime_ready"], plat == bridge_mod.detect_desktop_platform())
+            with mock.patch.object(live_adapter, "_probe_live_runtime_ready", return_value=False):
+                r_down = live_adapter.readiness_probe()
+            self.assertFalse(r_down["runtime_ready"])
+            self.assertEqual(r_down["supported_ops"], [])
 
     def test_runner_typeerror_not_swallowed_and_observe_state_propagates_error(self) -> None:
         calls = {"n": 0}
@@ -418,21 +444,91 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
         self.assertIn("internal runner bug", res["error"])
         self.assertEqual(calls["n"], 1)
 
+        # Positional-only stdin_text is NOT passed as keyword argument
+        pos_only_calls = {"n": 0}
+
+        def _pos_only_runner(argv: list[str], stdin_text: str | None = None, /) -> dict[str, Any]:
+            pos_only_calls["n"] += 1
+            return {"returncode": 0, "stdout": json.dumps({"ok": True, "windows": []}), "stderr": ""}
+
+        pos_adapter = bridge_mod.select_os_ui_adapter("linux", runner=_pos_only_runner)
+        self.assertTrue(pos_adapter.window_list()["ok"])
+        self.assertEqual(pos_only_calls["n"], 1)
+
         with tempfile.TemporaryDirectory() as td:
+            sec_dir = Path(td) / "secrets"
+            ws_dir = Path(td) / "ws"
+            ws_dir.mkdir()
+            vault = cc.generate_owner_vault(sec_dir)
+            dev_spki = cc.spki_sha256_hex(vault["owner_pub_spki_b64"])
             exe = bridge_mod.DesktopBatchExecutor(
                 nickname="rog",
-                device_spki_sha256="a" * 64,
-                allowed_workspace_roots=[td],
+                device_spki_sha256=dev_spki,
+                allowed_workspace_roots=[ws_dir],
                 platform_name="linux",
                 ui_runner=lambda _argv, stdin_text=None: {
                     "returncode": 0,
-                    "stdout": json.dumps({"ok": False, "error_code": "UNSUPPORTED_BACKEND", "error": "no atspi"}),
+                    "stdout": json.dumps({"ok": False, "error_code": "UNSUPPORTED_BACKEND", "error": "no atspi token=" + "ghp_" + "1234567890" * 2}),
                     "stderr": "",
                 },
             )
             obs = exe.execute_step({"cmd": "ui.observe_state"})
             self.assertFalse(obs["ok"])
             self.assertEqual(obs["error_code"], "UNSUPPORTED_BACKEND")
+            self.assertNotIn("ghp_" + "1234567890" * 2, json.dumps(obs))
+
+            # execute_verified_envelope_v3 propagates failed step status (Phase 0 and steps[])
+            now_ms = int(time.time() * 1000)
+            p0_env = cc.seal_task_envelope_v3(
+                {"steps": [{"cmd": "ui.observe_state"}]},
+                vault,
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256=dev_spki,
+                batch_preauthorized=False,
+                phase="INVESTIGATE",
+                now_ms=now_ms,
+            )
+            p0_res = exe.execute_verified_envelope_v3(
+                p0_env,
+                owner_pub_spki_b64=vault["owner_pub_spki_b64"],
+                e2ee_key=vault["e2ee_master_key"],
+                expected_owner_hash=vault["owner_hash"],
+                replay_cache=cc.BoundedReplayCache(),
+                now_ms=now_ms,
+            )
+            self.assertFalse(p0_res["ok"])
+            self.assertEqual(p0_res["status"], "error")
+
+            batch_steps = [{"cmd": "ui.observe_state"}]
+            batch_env = cc.seal_task_envelope_v3(
+                {"steps": batch_steps},
+                vault,
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256=dev_spki,
+                batch_preauthorized=True,
+                now_ms=now_ms,
+            )
+            batch_res = exe.execute_verified_envelope_v3(
+                batch_env,
+                owner_pub_spki_b64=vault["owner_pub_spki_b64"],
+                e2ee_key=vault["e2ee_master_key"],
+                expected_owner_hash=vault["owner_hash"],
+                replay_cache=cc.BoundedReplayCache(),
+                now_ms=now_ms,
+            )
+            self.assertFalse(batch_res["ok"])
+            self.assertEqual(batch_res["status"], "error")
+
+            # Verify scripts/chaos_control.py _safe_bus_task_path blocks traversal
+            sealer = _load_mod("test_safe_fs_sealer", REPO_ROOT / "scripts" / "chaos_control.py")
+            with self.assertRaises(ValueError):
+                sealer._safe_bus_task_path(ws_dir, "../../evil", "t1")
+            with self.assertRaises(ValueError):
+                sealer._safe_bus_task_path(ws_dir, "queue/desktop/rog", "..")
+            safe_p = sealer._safe_bus_task_path(ws_dir, "queue/desktop/rog", "../../x")
+            self.assertEqual(safe_p.resolve().parent, (ws_dir / "queue/desktop/rog").resolve())
 
     def test_secret_env_scrubbing_and_linux_atspi_script_syntax_and_fault_isolation(self) -> None:
         fake_env = {
@@ -465,20 +561,27 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             "class _State:\n"
             "    def contains(self, _s): return True\n"
             "class _Node:\n"
-            "    def __init__(self, name, role='panel', children=(), fail_ext=False, fail_state=False, fail_text=False):\n"
+            "    def __init__(self, name, role='panel', children=(), fail_ext=False, fail_state=False, fail_text=False, fail_role=False, secret_text='', protected=False):\n"
             "        self._name, self._role, self._children = name, role, list(children)\n"
-            "        self._fail_ext, self._fail_state, self._fail_text = fail_ext, fail_state, fail_text\n"
+            "        self._fail_ext, self._fail_state, self._fail_text, self._fail_role = fail_ext, fail_state, fail_text, fail_role\n"
+            "        self._secret_text, self._protected = secret_text, protected\n"
             "    def get_name(self): return self._name\n"
-            "    def get_role_name(self): return self._role\n"
+            "    def get_role_name(self):\n"
+            "        if self._fail_role: raise RuntimeError('role fail')\n"
+            "        return self._role\n"
             "    def get_text_iface(self):\n"
             "        if self._fail_text: raise RuntimeError('text fail')\n"
+            "        if self._secret_text:\n"
+            "            s = self._secret_text\n"
+            "            return types.SimpleNamespace(get_character_count=lambda: len(s), get_text=lambda _a, _b: s)\n"
             "        return None\n"
             "    def get_extents(self, _c):\n"
             "        if self._fail_ext: raise RuntimeError('ext fail')\n"
             "        return types.SimpleNamespace(x=1, y=2, width=10, height=20)\n"
             "    def get_state_set(self):\n"
             "        if self._fail_state: raise RuntimeError('state fail')\n"
-            "        return _State()\n"
+            "        prot = self._protected\n"
+            "        return types.SimpleNamespace(contains=lambda st: True if st == 1 else prot)\n"
             "    def get_child_count(self): return len(self._children)\n"
             "    def get_child_at_index(self, i): return self._children[i]\n"
             "class _BadApp:\n"
@@ -487,10 +590,12 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             "    def get_child_at_index(self, _i): raise RuntimeError('dead')\n"
             "good_win = _Node('Main Window', 'frame')\n"
             "good_app = _Node('Editor', 'application', [good_win])\n"
+            "broken_role_pw = _Node('PwFallback', 'text', fail_role=True, secret_text='SUPER_SECRET_PW')\n"
+            "protected_pw = _Node('ProtField', 'text', secret_text='PROTECTED_SECRET', protected=True)\n"
             "broken_child = _Node('Inner', 'label', fail_ext=True, fail_state=True, fail_text=True)\n"
-            "parent_node = _Node('Outer', 'panel', [broken_child], fail_ext=True)\n"
+            "parent_node = _Node('Outer', 'panel', [broken_child, broken_role_pw, protected_pw], fail_ext=True)\n"
             "desk = _Node('desk', 'desktop frame', [_BadApp(), good_app, parent_node])\n"
-            "atspi = types.SimpleNamespace(CoordType=types.SimpleNamespace(SCREEN=0), StateType=types.SimpleNamespace(ENABLED=1), get_desktop=lambda _i: desk)\n"
+            "atspi = types.SimpleNamespace(CoordType=types.SimpleNamespace(SCREEN=0), StateType=types.SimpleNamespace(ENABLED=1, PROTECTED=2), get_desktop=lambda _i: desk)\n"
             "gi = types.ModuleType('gi')\n"
             "gi.require_version = lambda _a, _b: None\n"
             "repo = types.ModuleType('gi.repository')\n"
@@ -525,6 +630,33 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
         names = [n["name"] for n in tr["nodes"]]
         self.assertIn("Outer", names)
         self.assertIn("Inner", names)
+        self.assertNotIn("SUPER_SECRET_PW", tr_proc.stdout)
+        self.assertNotIn("PROTECTED_SECRET", tr_proc.stdout)
+
+        # Atspi.get_desktop(0) failure returns structured UNSUPPORTED_BACKEND JSON (exit 0)
+        desk_fail_harness = (
+            "import sys, types\n"
+            "def _boom(_i): raise RuntimeError('dbus down')\n"
+            "atspi = types.SimpleNamespace(get_desktop=_boom)\n"
+            "gi = types.ModuleType('gi')\n"
+            "gi.require_version = lambda _a, _b: None\n"
+            "repo = types.ModuleType('gi.repository')\n"
+            "repo.Atspi = atspi\n"
+            "sys.modules['gi'] = gi\n"
+            "sys.modules['gi.repository'] = repo\n"
+        ) + bridge_mod._LINUX_ATSPI_SCRIPT
+        df_proc = subprocess.run(
+            [sys.executable, "-I", "-W", "error::SyntaxWarning", "-c", desk_fail_harness],
+            input=json.dumps({"op": "window_list"}),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        df = json.loads(df_proc.stdout)
+        self.assertFalse(df["ok"])
+        self.assertEqual(df["error_code"], "UNSUPPORTED_BACKEND")
 
     def test_desktop_macro_dsl_steps_use_live_ui_tree_and_skip_password_nodes(self) -> None:
         with tempfile.TemporaryDirectory() as td:

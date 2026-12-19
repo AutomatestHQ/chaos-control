@@ -41,6 +41,7 @@ public final class ChaosRelayService extends Service {
     private final AtomicBoolean explicitReconnectPending = new AtomicBoolean(false);
     private final Object reconnectLock = new Object();
     private long explicitReconnectGen = 0L;
+    private int latestStartId = -1;
     private final ExecutorService rpcPool = Executors.newFixedThreadPool(2);
     private final ScheduledExecutorService heartbeatExec = Executors.newSingleThreadScheduledExecutor();
     private final ChaosEnvelopeVerifier envelopeVerifier = new ChaosEnvelopeVerifier();
@@ -80,6 +81,7 @@ public final class ChaosRelayService extends Service {
         promoteToForeground("Connecting outbound WSS to Gemini Relay...");
         if (intent != null && ACTION_START.equals(action)) {
             synchronized (reconnectLock) {
+                latestStartId = startId;
                 explicitReconnectGen++;
                 explicitReconnectPending.set(true);
             }
@@ -110,6 +112,7 @@ public final class ChaosRelayService extends Service {
                 }
 
                 ScheduledFuture<?> pinger = null;
+                Rfc6455TlsWebSocket createdWs = null;
                 try {
                     mgr.setRelayState("CONNECTING");
                     updateNotification("Connecting to Gemini Relay...");
@@ -127,7 +130,13 @@ public final class ChaosRelayService extends Service {
                             + "&platform=android" + (sendReconnect ? "&reconnect=1" : "");
                     URI uri = URI.create(wsUrl);
                     Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
-                    activeSocket = ws;
+                    synchronized (reconnectLock) {
+                        if (!running.get()) {
+                            break;
+                        }
+                        createdWs = ws;
+                        activeSocket = ws;
+                    }
                     ws.connect(12_000);
                     attempt = 0;
 
@@ -157,9 +166,16 @@ public final class ChaosRelayService extends Service {
                     }
                 } finally {
                     if (pinger != null) pinger.cancel(true);
-                    Rfc6455TlsWebSocket s = activeSocket;
-                    activeSocket = null;
-                    if (s != null) s.close();
+                    Rfc6455TlsWebSocket toClose = null;
+                    synchronized (reconnectLock) {
+                        if (createdWs != null && activeSocket == createdWs) {
+                            toClose = activeSocket;
+                            activeSocket = null;
+                        } else if (createdWs != null) {
+                            toClose = createdWs;
+                        }
+                    }
+                    if (toClose != null) toClose.close();
                 }
 
                 if (!running.get()) break;
@@ -196,10 +212,31 @@ public final class ChaosRelayService extends Service {
                     }
                 } else if ("remote_disconnect".equals(event)) {
                     if ("mobile".equals(slot)) {
-                        running.set(false);
-                        mgr.appendLog("Disconnected from mobile device manager.");
-                        stopEverything();
-                        stopSelf();
+                        final boolean shouldStop;
+                        final long disconnectGen;
+                        final int stopStartId;
+                        synchronized (reconnectLock) {
+                            shouldStop = (activeSocket == ws);
+                            if (shouldStop) {
+                                running.set(false);
+                                explicitReconnectGen++;
+                                explicitReconnectPending.set(false);
+                                disconnectGen = explicitReconnectGen;
+                                stopStartId = latestStartId;
+                            } else {
+                                disconnectGen = -1L;
+                                stopStartId = -1;
+                            }
+                        }
+                        if (shouldStop) {
+                            mgr.appendLog("Disconnected from mobile device manager.");
+                            stopEverythingForSocket(ws, disconnectGen);
+                            if (stopStartId >= 0) {
+                                stopSelf(stopStartId);
+                            } else {
+                                stopSelf();
+                            }
+                        }
                     }
                 }
                 return;
@@ -688,18 +725,39 @@ public final class ChaosRelayService extends Service {
     }
 
     private void stopEverything() {
-        running.set(false);
+        final long gen;
         synchronized (reconnectLock) {
+            running.set(false);
             explicitReconnectGen++;
             explicitReconnectPending.set(false);
+            gen = explicitReconnectGen;
         }
-        Rfc6455TlsWebSocket s = activeSocket;
-        activeSocket = null;
+        stopEverythingForSocket(null, gen);
+    }
+
+    private void stopEverythingForSocket(Rfc6455TlsWebSocket expectedSocket, long expectedGen) {
+        final Rfc6455TlsWebSocket s;
+        final Thread t;
+        synchronized (reconnectLock) {
+            if (expectedSocket != null && activeSocket != null && activeSocket != expectedSocket) {
+                return;
+            }
+            if (explicitReconnectGen != expectedGen) {
+                return;
+            }
+            s = activeSocket;
+            activeSocket = null;
+            t = netThread;
+        }
         if (s != null) {
             new Thread(s::close, "chaoscontrol-ws-close").start();
         }
-        Thread t = netThread;
         if (t != null) t.interrupt();
+        synchronized (reconnectLock) {
+            if (explicitReconnectGen != expectedGen) {
+                return;
+            }
+        }
         ShizukuBridgeManager.get(this).releaseBackgroundScreensNow();
         ShizukuBridgeManager.get(this).setRelayState("DISCONNECTED");
         releaseWakeLock();

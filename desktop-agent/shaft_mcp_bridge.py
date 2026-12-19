@@ -157,6 +157,7 @@ _LINUX_ATSPI_SCRIPT = (
     "        return\n"
     "    name = ''\n"
     "    role = ''\n"
+    "    role_ok = False\n"
     "    txt = ''\n"
     "    bounds = [0, 0, 0, 0]\n"
     "    enabled = False\n"
@@ -166,10 +167,20 @@ _LINUX_ATSPI_SCRIPT = (
     "        pass\n"
     "    try:\n"
     "        role = acc.get_role_name() or ''\n"
+    "        role_ok = True\n"
     "    except Exception:\n"
     "        pass\n"
     "    is_pw = role == 'password text'\n"
-    "    if not is_pw:\n"
+    "    try:\n"
+    "        ss = acc.get_state_set()\n"
+    "        if ss is not None:\n"
+    "            enabled = bool(ss.contains(Atspi.StateType.ENABLED))\n"
+    "            prot = getattr(Atspi.StateType, 'PROTECTED', None)\n"
+    "            if prot is not None and ss.contains(prot):\n"
+    "                is_pw = True\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    if role_ok and not is_pw:\n"
     "        try:\n"
     "            ti = acc.get_text_iface()\n"
     "            if ti is not None:\n"
@@ -182,12 +193,6 @@ _LINUX_ATSPI_SCRIPT = (
     "        ext = acc.get_extents(Atspi.CoordType.SCREEN)\n"
     "        if ext is not None:\n"
     "            bounds = [int(ext.x), int(ext.y), int(ext.x + ext.width), int(ext.y + ext.height)]\n"
-    "    except Exception:\n"
-    "        pass\n"
-    "    try:\n"
-    "        ss = acc.get_state_set()\n"
-    "        if ss is not None:\n"
-    "            enabled = bool(ss.contains(Atspi.StateType.ENABLED))\n"
     "    except Exception:\n"
     "        pass\n"
     "    out.append({'name': '' if is_pw else name, 'text': '' if is_pw else (txt or name),\n"
@@ -204,7 +209,11 @@ _LINUX_ATSPI_SCRIPT = (
     "        except Exception:\n"
     "            continue\n"
     "        _walk(child, out, limit)\n"
-    "desk = Atspi.get_desktop(0)\n"
+    "try:\n"
+    "    desk = Atspi.get_desktop(0)\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': str(exc)}))\n"
+    "    sys.exit(0)\n"
     "if op == 'window_list':\n"
     "    wins = []\n"
     "    try:\n"
@@ -413,9 +422,11 @@ class BaseDesktopUiAdapter:
         accepts_stdin = False
         try:
             params = inspect.signature(runner).parameters
-            accepts_stdin = "stdin_text" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            )
+            stdin_param = params.get("stdin_text")
+            accepts_stdin = (
+                stdin_param is not None
+                and stdin_param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         except (TypeError, ValueError):
             accepts_stdin = False
         self._runner_sig_fn = runner
@@ -720,7 +731,8 @@ class BaseDesktopUiAdapter:
             "background_ready": bg_ready,
             "foreground_ready": fg_ready,
             "guide_ready": guide_ready,
-            "supported_ops": sorted(self._supported_ops),
+            "runtime_ready": bool(live_ok),
+            "supported_ops": sorted(self._supported_ops) if live_ok else [],
             "missing_deps": missing,
             "shaft_mcp_installed": bool(runtime["shaft_mcp_installed"]),
             "playwright_available": bool(runtime["playwright_available"]),
@@ -1208,7 +1220,7 @@ class DesktopBatchExecutor:
                 return {"ok": False, "cmd": cmd, "error_code": "INVALID_SELECTOR", "error": "ui.assert_header requires 'header' or 'text'"}
             tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
             if tree.get("ok") is not True:
-                return tree
+                return scrub_sensitive_telemetry(tree)
             match = _find_desktop_node(list(tree.get("nodes") or []), {"text": expected})
             if match is None:
                 return {
@@ -1239,7 +1251,7 @@ class DesktopBatchExecutor:
             for idx in range(max_scrolls + 1):
                 tree = self.ui_adapter.ui_tree(max_nodes)
                 if tree.get("ok") is not True:
-                    return tree
+                    return scrub_sensitive_telemetry(tree)
                 match = _find_desktop_node(list(tree.get("nodes") or []), selector)
                 if match is not None:
                     return {
@@ -1259,7 +1271,7 @@ class DesktopBatchExecutor:
                         window_title=str(step.get("window_title") or ""),
                     )
                     if scr.get("ok") is not True:
-                        return scr
+                        return scrub_sensitive_telemetry(scr)
             return {
                 "ok": False,
                 "cmd": cmd,
@@ -1275,7 +1287,7 @@ class DesktopBatchExecutor:
                 return {"ok": False, "cmd": cmd, "error_code": "INVALID_SELECTOR", "error": "ui.if_present_tap requires a selector"}
             tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
             if tree.get("ok") is not True:
-                return tree
+                return scrub_sensitive_telemetry(tree)
             match = _find_desktop_node(list(tree.get("nodes") or []), selector, for_tap=True)
             if match is None:
                 return {
@@ -1294,7 +1306,7 @@ class DesktopBatchExecutor:
                 window_title=str(step.get("window_title") or ""),
             )
             if act.get("ok") is not True:
-                return act
+                return scrub_sensitive_telemetry(act)
             return {
                 "ok": True,
                 "cmd": cmd,
@@ -1316,7 +1328,7 @@ class DesktopBatchExecutor:
             while True:
                 tree = self.ui_adapter.ui_tree(max_nodes)
                 if tree.get("ok") is not True:
-                    return tree
+                    return scrub_sensitive_telemetry(tree)
                 polls += 1
                 digest = hashlib.sha256(
                     json.dumps(tree.get("nodes") or [], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -1352,7 +1364,7 @@ class DesktopBatchExecutor:
             tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
             a11y_ms = round((time.monotonic() - t0) * 1000.0, 2)
             if tree.get("ok") is not True:
-                return tree
+                return scrub_sensitive_telemetry(tree)
             return cc.build_three_layer_observation(
                 device_state={"slot": "desktop", "nickname": self.nickname, "platform": self.platform_name, "driver": self.ui_adapter.backend_driver},
                 nodes=list(tree.get("nodes") or []),
@@ -1440,9 +1452,10 @@ class DesktopBatchExecutor:
                 if stop_bg:
                     stop_res = self.execute_step({"cmd": "stop_bg"})
                     teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
+            all_ok = all(not isinstance(r, dict) or r.get("ok") is not False for r in results)
             return {
-                "ok": True,
-                "status": "completed",
+                "ok": all_ok,
+                "status": "completed" if all_ok else "error",
                 "phase": "INVESTIGATE",
                 "approvals_before_execution": 0,
                 "approvals_during_execution": 0,
@@ -1549,9 +1562,10 @@ class DesktopBatchExecutor:
             if stop_bg:
                 stop_res = self.execute_step({"cmd": "stop_bg"})
                 teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
+        all_ok = all(not isinstance(r, dict) or r.get("ok") is not False for r in results)
         return {
-            "ok": True,
-            "status": "completed",
+            "ok": all_ok,
+            "status": "completed" if all_ok else "error",
             "task_id": lease.task_id,
             "target_nickname": lease.target_nickname,
             "target_slot": lease.target_slot,

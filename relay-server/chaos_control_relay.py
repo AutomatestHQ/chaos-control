@@ -487,9 +487,7 @@ def verify_drive_file_single_owner(
                     dklen=32,
                 ).hex()
 
-        if not candidate_hash or not hmac.compare_digest(
-            clean_expected.encode("utf-8"), candidate_hash.encode("utf-8")
-        ):
+        if not candidate_hash or not _safe_digest_equal(clean_expected, candidate_hash):
             raise DriveSingleOwnerError(
                 "DRIVE_FIREWALL_REJECTED: owner_hash mismatch against expected single-owner lock"
             )
@@ -805,7 +803,10 @@ def _build_canonical_aad_v2_stdlib(
         "task_id": task_id,
         "v": v,
     }
-    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    try:
+        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("ENVELOPE_MALFORMED: header contains invalid Unicode surrogate") from exc
 
 
 def _build_canonical_aad_v3_stdlib(
@@ -849,7 +850,10 @@ def _build_canonical_aad_v3_stdlib(
         aad_obj["phase"] = phase
     if campaign_lease is not None:
         aad_obj["campaign_lease"] = campaign_lease
-    return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    try:
+        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("ENVELOPE_MALFORMED: header contains invalid Unicode surrogate") from exc
 
 
 def _build_sig_transcript(prefix: bytes, aad: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
@@ -4434,6 +4438,10 @@ async def _handle_ws(
                         0x1,
                         json.dumps({"event": "remote_disconnect", "slot": ws_slot}).encode("utf-8"),
                     )
+                    try:
+                        await _send_ws_frame_locked(state, writer, 0x8, struct.pack("!H", 1000), timeout_s=1.0)
+                    except Exception:
+                        pass
                     break
                 await _send_ws_frame_locked(
                     state,

@@ -27,7 +27,7 @@ SECRET_RES = (
     re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?:/home/|/media/|/Users/)[A-Za-z0-9._-]+"),
-    re.compile(r"(?:[A-Za-z]:)?\\+Users\\+[A-Za-z0-9._-]+"),
+    re.compile(r"(?i)(?:[A-Za-z]:)?\\+Users\\+[A-Za-z0-9._-]+"),
 )
 
 
@@ -64,6 +64,7 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
 class PortableSkillPackageTests(unittest.TestCase):
     def test_skill_package_portability_links_and_hygiene(self) -> None:
         self.assertTrue(SKILL_DIR.is_dir(), "skills/chaos-control/ must exist")
+        self.assertFalse(SKILL_DIR.is_symlink(), "skills/chaos-control/ must not be a symlink")
         all_entries = list(SKILL_DIR.rglob("*"))
         for entry in all_entries:
             self.assertFalse(entry.is_symlink(), f"Symlink disallowed in skill package: {entry}")
@@ -129,6 +130,20 @@ class Turn5PerfAndCryptoStrictnessTests(unittest.TestCase):
             relay_mod._unmask_ws_payload(b"abcd", mask, chunk_size=4.0)  # type: ignore[arg-type]
         self.assertFalse(relay_mod._safe_digest_equal("\ud800", "a"))
         self.assertFalse(relay_mod._safe_digest_equal("a", "\ud800"))
+        self.assertIsInstance(
+            relay_mod._build_canonical_aad_v2_stdlib(
+                v=2, alg="ECDSA-P256+AES-256-GCM", kid="k", owner_hash="h",
+                session_id="\ud800", task_id="t", issued_at_ms=1, expires_at_ms=2, seq=1, nonce_b64="n",
+            ),
+            bytes,
+        )
+        with self.assertRaisesRegex(ValueError, "ENVELOPE_MALFORMED"):
+            relay_mod._build_canonical_aad_v3_stdlib(
+                v=3, alg="ECDSA-P256+AES-256-GCM", kid="k", owner_hash="h",
+                target_nickname="\ud800", target_slot="mobile", target_device_spki_sha256="a" * 64,
+                batch_preauthorized=False, steps_sha256="b" * 64, session_id="s", task_id="t",
+                issued_at_ms=1, expires_at_ms=2, seq=1, nonce_b64="n",
+            )
 
         self.assertEqual(relay_mod._redact_large_fields({"jpeg_base64": None}), {"jpeg_base64": None})
         self.assertEqual(
@@ -141,6 +156,27 @@ class Turn5PerfAndCryptoStrictnessTests(unittest.TestCase):
         self.assertFalse(cc._safe_digest_eq("é" * 64, "a" * 64))
         self.assertFalse(cc._safe_digest_eq("\ud800", "a"))
         self.assertFalse(cc._safe_digest_eq("a", "\ud800"))
+        # v2 AAD uses ensure_ascii=True so lone surrogates serialize cleanly; v3 uses ensure_ascii=False.
+        self.assertIsInstance(
+            cc._build_canonical_aad(
+                v=2, alg="ECDSA-P256+AES-256-GCM", kid="k", owner_hash="h",
+                session_id="\ud800", task_id="t", issued_at_ms=1, expires_at_ms=2, seq=1, nonce_b64="n",
+            ),
+            bytes,
+        )
+        with self.assertRaises(cc.ChaosSecurityError) as ctx3:
+            cc._build_canonical_aad_v3(
+                v=3, alg="ECDSA-P256+AES-256-GCM", kid="k", owner_hash="h",
+                target_nickname="\ud800", target_slot="mobile", target_device_spki_sha256="a" * 64,
+                batch_preauthorized=False, steps_sha256="b" * 64, session_id="s", task_id="t",
+                issued_at_ms=1, expires_at_ms=2, seq=1, nonce_b64="n",
+            )
+        self.assertEqual(ctx3.exception.code, "ENVELOPE_MALFORMED")
+        self.assertTrue(any(p.search("AIza" + "A" * 35) for p in SECRET_RES))
+        self.assertTrue(any(p.search("GOCSPX-" + "B" * 24) for p in SECRET_RES))
+        self.assertTrue(any(p.search("xoxb-1234567890-abc") for p in SECRET_RES))
+        self.assertTrue(any(p.search(r"C:\Users\alice\doc.txt") for p in SECRET_RES))
+        self.assertTrue(any(p.search(r"C:\users\bob\doc.txt") for p in SECRET_RES))
         self.assertFalse(cc._safe_digest_eq(None, "a"))
         self.assertFalse(cc._safe_digest_eq(123, "123"))
         with self.assertRaises(ValueError):

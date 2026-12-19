@@ -210,6 +210,8 @@ def atomic_write_regular_file(
     fd, tmp_str = tempfile.mkstemp(dir=parent, prefix=".tmp-chaos-")
     tmp_path = Path(tmp_str)
     try:
+        if os.name == "posix" and parent_mode is not None:
+            os.chmod(parent, parent_mode)
         try:
             _write_all_and_sync(fd, data, mode)
         finally:
@@ -268,7 +270,7 @@ def consume_control_marker(
                 return False
             if stat.S_ISDIR(lstat.st_mode):
                 return False
-            # Pre-create an empty regular file so rename(dir, file) fails atomically with EISDIR.
+            # Pre-create an empty regular file so rename(dir, file) fails atomically with ENOTDIR/EISDIR.
             for _ in range(16):
                 cand = f".claimed-{os.getpid()}-{secrets.token_hex(12)}"
                 try:
@@ -288,7 +290,7 @@ def consume_control_marker(
                 return False
             try:
                 os.replace(target.name, claimed_name, src_dir_fd=dfd, dst_dir_fd=dfd)
-            except (FileNotFoundError, IsADirectoryError):
+            except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
                 return False
             try:
                 rfd = os.open(
@@ -309,13 +311,15 @@ def consume_control_marker(
                 finally:
                     os.close(rfd)
         finally:
-            if placeholder_created and claimed_name is not None:
-                try:
-                    os.unlink(claimed_name, dir_fd=dfd)
-                except FileNotFoundError:
-                    pass
-                _fsync_dir_fd(dfd)
-            os.close(dfd)
+            try:
+                if placeholder_created and claimed_name is not None:
+                    try:
+                        os.unlink(claimed_name, dir_fd=dfd)
+                    except (FileNotFoundError, IsADirectoryError):
+                        pass
+                    _fsync_dir_fd(dfd)
+            finally:
+                os.close(dfd)
     else:
         try:
             lstat = os.lstat(target)
@@ -326,7 +330,7 @@ def consume_control_marker(
         claimed_path = target.with_name(f".claimed-{os.getpid()}-{secrets.token_hex(12)}")
         try:
             os.replace(target, claimed_path)
-        except (FileNotFoundError, IsADirectoryError):
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             return False
         try:
             raw = read_regular_file(claimed_path, limit=limit)
@@ -334,7 +338,7 @@ def consume_control_marker(
             try:
                 os.unlink(claimed_path)
                 fsync_parent_dir(target)
-            except FileNotFoundError:
+            except (FileNotFoundError, IsADirectoryError):
                 pass
 
     if raw is None or not raw:

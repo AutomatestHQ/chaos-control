@@ -873,6 +873,12 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
             "device_renamed",
             "remote_disconnect",
             "Disconnected from mobile device manager.",
+            "explicitReconnectPending",
+            "explicitReconnectGen",
+            "reconnectLock",
+            "&reconnect=1",
+            "activeSocket == ws",
+            "stopSelf(stopStartId)",
         ):
             self.assertIn(required_svc_token, relay_svc_java)
 
