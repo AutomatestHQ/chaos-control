@@ -591,6 +591,7 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
                 str(pure_classes),
                 str(pkg_dir / "SealedConfig.java"),
                 str(pkg_dir / "ZeroPcPairingManager.java"),
+                str(pkg_dir / "SwipeValidator.java"),
                 str(pkg_dir / "ShaftMcpMobileAdapter.java"),
             ],
             capture_output=True,
@@ -671,6 +672,7 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
             str(pkg_dir / "SealedPairingDefaults.java"),
             str(pkg_dir / "ChaosConfigStore.java"),
             str(pkg_dir / "ZeroPcPairingManager.java"),
+            str(pkg_dir / "SwipeValidator.java"),
             str(pkg_dir / "ShaftMcpMobileAdapter.java"),
             str(pkg_dir / "ChaosEnvelopeVerifier.java"),
         ]

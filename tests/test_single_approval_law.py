@@ -772,6 +772,7 @@ public final class SalJavaHarness {{
                 "javac", "--release", "17", "-encoding", "UTF-8", "-d", str(classes_dir),
                 *(str(p) for p in stubs_dir.rglob("*.java")),
                 str(scratch_pkg / "SealedConfig.java"),
+                str(java_dir / "SwipeValidator.java"),
                 str(java_dir / "ShaftMcpMobileAdapter.java"),
                 str(java_dir / "ChaosEnvelopeVerifier.java"),
                 str(harness),

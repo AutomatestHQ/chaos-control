@@ -1,0 +1,238 @@
+package org.automatest.chaoscontrol;
+
+/**
+ * Pure-JDK-17 thread-safe state machine managing ChaosRelayService's reconnect flag
+ * generation, active/authenticated socket ownership, loop fencing, and remote disconnect
+ * teardown (zero Android or org.json dependencies for direct JDK 17 concurrency testing).
+ */
+final class RelayReconnectStateMachine {
+    static final class StartDecision {
+        final boolean shouldStartLoop;
+        final boolean explicitReconnectPending;
+        final long explicitReconnectGen;
+
+        StartDecision(boolean shouldStartLoop, boolean explicitReconnectPending, long explicitReconnectGen) {
+            this.shouldStartLoop = shouldStartLoop;
+            this.explicitReconnectPending = explicitReconnectPending;
+            this.explicitReconnectGen = explicitReconnectGen;
+        }
+    }
+
+    static final class ConnectParams {
+        final long connectReconnectGen;
+        final boolean sendReconnect;
+        final long authReconnectGen;
+
+        ConnectParams(long connectReconnectGen, boolean sendReconnect) {
+            this.connectReconnectGen = connectReconnectGen;
+            this.sendReconnect = sendReconnect;
+            this.authReconnectGen = sendReconnect ? connectReconnectGen : -1L;
+        }
+    }
+
+    static final class DisconnectPlan {
+        final boolean shouldStop;
+        final long disconnectGen;
+        final int stopStartId;
+
+        DisconnectPlan(boolean shouldStop, long disconnectGen, int stopStartId) {
+            this.shouldStop = shouldStop;
+            this.disconnectGen = disconnectGen;
+            this.stopStartId = stopStartId;
+        }
+    }
+
+    static final class StopPlan {
+        final boolean shouldProceed;
+        final long expectedGen;
+        final Object socketToClose;
+        final Object threadToInterrupt;
+
+        StopPlan(boolean shouldProceed, long expectedGen, Object socketToClose, Object threadToInterrupt) {
+            this.shouldProceed = shouldProceed;
+            this.expectedGen = expectedGen;
+            this.socketToClose = socketToClose;
+            this.threadToInterrupt = threadToInterrupt;
+        }
+    }
+
+    private final Object lock = new Object();
+    private boolean running = false;
+    private boolean explicitReconnectPending = false;
+    private long explicitReconnectGen = 0L;
+    private int latestStartId = -1;
+    private Object loopThread = null;
+    private Object activeSocket = null;
+    private Object authedSocket = null;
+
+    StartDecision onActionStart(boolean isExplicitStartAction, int startId) {
+        synchronized (lock) {
+            if (isExplicitStartAction) {
+                latestStartId = startId;
+                if (activeSocket == null || activeSocket != authedSocket) {
+                    explicitReconnectGen++;
+                    explicitReconnectPending = true;
+                }
+            }
+            boolean shouldStart = !running;
+            if (shouldStart) {
+                running = true;
+            }
+            return new StartDecision(shouldStart, explicitReconnectPending, explicitReconnectGen);
+        }
+    }
+
+    boolean onLoopThreadCreated(Object thread) {
+        synchronized (lock) {
+            if (!running) {
+                return false;
+            }
+            loopThread = thread;
+            return true;
+        }
+    }
+
+    boolean isCurrentLoop(Object thread) {
+        synchronized (lock) {
+            return running && loopThread == thread;
+        }
+    }
+
+    boolean isActiveSocket(Object thread, Object socket) {
+        synchronized (lock) {
+            return running && loopThread == thread && activeSocket == socket;
+        }
+    }
+
+    void onConfigMissing(Object thread) {
+        synchronized (lock) {
+            if (loopThread == thread) {
+                running = false;
+            }
+        }
+    }
+
+    ConnectParams beginConnectAttempt() {
+        synchronized (lock) {
+            return new ConnectParams(explicitReconnectGen, explicitReconnectPending);
+        }
+    }
+
+    boolean onSocketCreated(Object thread, Object socket) {
+        synchronized (lock) {
+            if (!running || loopThread != thread) {
+                return false;
+            }
+            activeSocket = socket;
+            if (authedSocket != null && authedSocket != socket) {
+                authedSocket = null;
+            }
+            return true;
+        }
+    }
+
+    void onAuthed(Object socket, long authReconnectGen) {
+        synchronized (lock) {
+            if (activeSocket == socket) {
+                authedSocket = socket;
+            }
+            if (authReconnectGen >= 0L && explicitReconnectGen == authReconnectGen) {
+                explicitReconnectPending = false;
+            }
+        }
+    }
+
+    Object onLoopIterationExit(Object createdSocket) {
+        synchronized (lock) {
+            Object toClose = null;
+            if (createdSocket != null && activeSocket == createdSocket) {
+                toClose = activeSocket;
+                activeSocket = null;
+            } else if (createdSocket != null) {
+                toClose = createdSocket;
+            }
+            if (createdSocket != null && authedSocket == createdSocket) {
+                authedSocket = null;
+            }
+            return toClose;
+        }
+    }
+
+    boolean onLoopExit(Object thread) {
+        synchronized (lock) {
+            return loopThread == thread;
+        }
+    }
+
+    DisconnectPlan onRemoteDisconnect(Object socket) {
+        synchronized (lock) {
+            if (activeSocket != socket) {
+                return new DisconnectPlan(false, -1L, -1);
+            }
+            running = false;
+            explicitReconnectGen++;
+            explicitReconnectPending = false;
+            authedSocket = null;
+            return new DisconnectPlan(true, explicitReconnectGen, latestStartId);
+        }
+    }
+
+    StopPlan onStopEverything() {
+        final long gen;
+        synchronized (lock) {
+            running = false;
+            explicitReconnectGen++;
+            explicitReconnectPending = false;
+            gen = explicitReconnectGen;
+        }
+        return prepareStopForSocket(null, gen);
+    }
+
+    StopPlan prepareStopForSocket(Object expectedSocket, long expectedGen) {
+        synchronized (lock) {
+            if (expectedSocket != null && activeSocket != null && activeSocket != expectedSocket) {
+                return new StopPlan(false, expectedGen, null, null);
+            }
+            if (explicitReconnectGen != expectedGen) {
+                return new StopPlan(false, expectedGen, null, null);
+            }
+            Object s = activeSocket;
+            activeSocket = null;
+            if (authedSocket == s || expectedSocket == null) {
+                authedSocket = null;
+            }
+            return new StopPlan(true, expectedGen, s, loopThread);
+        }
+    }
+
+    boolean isCurrentGeneration(long expectedGen) {
+        synchronized (lock) {
+            return explicitReconnectGen == expectedGen;
+        }
+    }
+
+    // Read-only state snapshots for deterministic JDK 17 behavioral tests.
+    boolean isRunning() {
+        synchronized (lock) {
+            return running;
+        }
+    }
+
+    boolean isExplicitReconnectPending() {
+        synchronized (lock) {
+            return explicitReconnectPending;
+        }
+    }
+
+    long explicitReconnectGen() {
+        synchronized (lock) {
+            return explicitReconnectGen;
+        }
+    }
+
+    Object authedSocket() {
+        synchronized (lock) {
+            return authedSocket;
+        }
+    }
+}
