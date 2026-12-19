@@ -973,8 +973,9 @@ class CryptoStrictnessParityTests(unittest.TestCase):
             with self.assertRaises(cc.ChaosSecurityError) as ctx:
                 cc._stdlib_decode_spki_der(bad)
             self.assertEqual(ctx.exception.code, "SPKI_INVALID")
-            with self.assertRaises(cc.ChaosSecurityError):
+            with self.assertRaises(cc.ChaosSecurityError) as ctx_b64:
                 cc._decode_and_check_owner_spki(base64.b64encode(bad).decode("ascii"))
+            self.assertEqual(ctx_b64.exception.code, "SPKI_INVALID")
             for backend in ("stdlib", "cryptography", "openssl"):
                 if backend == "cryptography" and not cc._HAS_CRYPTOGRAPHY:
                     continue
@@ -1204,9 +1205,45 @@ class CryptoStrictnessParityTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "CAMPAIGN_LEASE_INVALID")
 
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.seal_task_envelope_v3(
+                task,
+                self.vault,
+                target_nickname="s25",
+                target_slot="mobile",
+                target_device_spki_sha256=self.dev_spki,
+                phase="EXECUTE_SILENTLY",
+                campaign_lease="not-a-dict",  # type: ignore[arg-type]
+                ttl_ms=600_000,
+                now_ms=self.now_ms,
+            )
+        self.assertEqual(ctx.exception.code, "CAMPAIGN_LEASE_INVALID")
+
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.seal_task_envelope_v3(
+                task,
+                self.vault,
+                target_nickname="s25",
+                target_slot="mobile",
+                target_device_spki_sha256=self.dev_spki,
+                phase="EXECUTE_SILENTLY",
+                campaign_lease=dict(base_lease, issued_at_ms=0, expires_at_ms=1000),
+                ttl_ms=600_000,
+                now_ms=self.now_ms,
+            )
+        self.assertEqual(ctx.exception.code, "TTL_WINDOW_INVALID")
+
+        # Non-JSON-serializable extra lease key maps cleanly to ENVELOPE_MALFORMED
+        bad_obj_lease = copy.deepcopy(good_env)
+        bad_obj_lease["campaign_lease"]["extra"] = object()
+        with self.assertRaises(cc.ChaosSecurityError) as ctx:
+            cc.verify_envelope_v3_signature_only(bad_obj_lease, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms)
+        self.assertEqual(ctx.exception.code, "ENVELOPE_MALFORMED")
+
     def test_v2_header_and_verify_non_bytes_strictness(self) -> None:
         valid_der = base64.b64decode(self.vault["owner_pub_spki_b64"])
         sig = cc.ecdsa_p256_sign(self.vault["signing_priv_pem"], b"msg", backend="stdlib")
+        sig_empty = cc.ecdsa_p256_sign(self.vault["signing_priv_pem"], b"", backend="stdlib")
         for backend in ("stdlib", "cryptography", "openssl"):
             if backend == "cryptography" and not cc._HAS_CRYPTOGRAPHY:
                 continue
@@ -1214,6 +1251,10 @@ class CryptoStrictnessParityTests(unittest.TestCase):
                 continue
             self.assertFalse(cc.ecdsa_p256_verify(None, b"msg", sig, backend=backend))  # type: ignore[arg-type]
             self.assertFalse(cc.ecdsa_p256_verify(valid_der, b"msg", None, backend=backend))  # type: ignore[arg-type]
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, None, sig_empty, backend=backend))  # type: ignore[arg-type]
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, "msg", sig, backend=backend))  # type: ignore[arg-type]
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, memoryview(b"msg"), sig, backend=backend))  # type: ignore[arg-type]
+            self.assertFalse(cc.ecdsa_p256_verify(valid_der, 42, sig, backend=backend))  # type: ignore[arg-type]
             self.assertFalse(cc.ecdsa_p256_verify("a" * 91, b"msg", sig, backend=backend))  # type: ignore[arg-type]
             self.assertFalse(cc.ecdsa_p256_verify(valid_der, b"msg", "abc", backend=backend))  # type: ignore[arg-type]
             # Overlong DER sig length & trailing byte

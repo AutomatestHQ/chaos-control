@@ -650,9 +650,14 @@ def ecdsa_p256_sign(priv_pem: str, message: bytes, backend: str | None = None) -
 
 def ecdsa_p256_verify(spki_der: bytes, message: bytes, sig_der: bytes, backend: str | None = None) -> bool:
     """Verify an ASN.1 DER ECDSA-P256-SHA256 signature against SPKI DER public key."""
-    if not isinstance(spki_der, (bytes, bytearray)) or not isinstance(sig_der, (bytes, bytearray)):
+    if (
+        not isinstance(spki_der, (bytes, bytearray))
+        or not isinstance(message, (bytes, bytearray))
+        or not isinstance(sig_der, (bytes, bytearray))
+    ):
         return False
     spki_bytes = bytes(spki_der)
+    message = bytes(message)
     sig_bytes = bytes(sig_der)
     try:
         _stdlib_decode_spki_der(spki_bytes)
@@ -1116,7 +1121,7 @@ def _build_canonical_aad(
     }
     try:
         return json.dumps(aad_obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    except (UnicodeEncodeError, ValueError) as exc:
+    except (UnicodeEncodeError, ValueError, TypeError) as exc:
         raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope v2 header is not strict JSON") from exc
 
 
@@ -2493,7 +2498,7 @@ def _build_canonical_aad_v3(
         return json.dumps(
             aad_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         ).encode("utf-8")
-    except (UnicodeEncodeError, ValueError) as exc:
+    except (UnicodeEncodeError, ValueError, TypeError) as exc:
         raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope v3 header is not strict JSON") from exc
 
 
@@ -2614,16 +2619,25 @@ def seal_task_envelope_v3(
         if isinstance(campaign_lease, CampaignApprovalLease):
             lease_obj = campaign_lease
         else:
+            if not isinstance(campaign_lease, dict):
+                raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "campaign_lease must be a JSON object")
             raw_lease = dict(campaign_lease)
-            if raw_lease.get("steps_sha256") is None or raw_lease.get("steps_sha256") == "":
+            if raw_lease.get("steps_sha256") is None or (
+                isinstance(raw_lease.get("steps_sha256"), str) and not raw_lease["steps_sha256"].strip()
+            ):
                 raw_lease["steps_sha256"] = steps_digest
             if raw_lease.get("issued_at_ms") is None:
                 raw_lease["issued_at_ms"] = issued_ms
             if raw_lease.get("expires_at_ms") is None:
                 raw_lease["expires_at_ms"] = expires_ms
             lease_obj = CampaignApprovalLease.from_dict(raw_lease, phase=clean_phase or "EXECUTE_SILENTLY")
-        if lease_obj.steps_sha256 and not _safe_digest_eq(lease_obj.steps_sha256, steps_digest):
+        if not lease_obj.steps_sha256 or not _safe_digest_eq(lease_obj.steps_sha256, steps_digest):
             raise ChaosSecurityError("STEPS_DIGEST_MISMATCH", "campaign_lease steps_sha256 does not match task steps")
+        if lease_obj.issued_at_ms < 0 or expires_ms > lease_obj.expires_at_ms:
+            raise ChaosSecurityError(
+                "TTL_WINDOW_INVALID",
+                "campaign_lease issued_at_ms must be >= 0 and cover envelope expires_at_ms",
+            )
         lease_wire = lease_obj.to_wire_dict()
         if clean_phase is None:
             clean_phase = "EXECUTE_SILENTLY"
