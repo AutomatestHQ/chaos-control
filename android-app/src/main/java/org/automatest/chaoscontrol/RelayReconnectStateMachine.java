@@ -10,11 +10,18 @@ final class RelayReconnectStateMachine {
         final boolean shouldStartLoop;
         final boolean explicitReconnectPending;
         final long explicitReconnectGen;
+        final long loopGen;
 
-        StartDecision(boolean shouldStartLoop, boolean explicitReconnectPending, long explicitReconnectGen) {
+        StartDecision(
+                boolean shouldStartLoop,
+                boolean explicitReconnectPending,
+                long explicitReconnectGen,
+                long loopGen
+        ) {
             this.shouldStartLoop = shouldStartLoop;
             this.explicitReconnectPending = explicitReconnectPending;
             this.explicitReconnectGen = explicitReconnectGen;
+            this.loopGen = loopGen;
         }
     }
 
@@ -60,6 +67,7 @@ final class RelayReconnectStateMachine {
     private boolean running = false;
     private boolean explicitReconnectPending = false;
     private long explicitReconnectGen = 0L;
+    private long loopGen = 0L;
     private int latestStartId = -1;
     private Object loopThread = null;
     private Object activeSocket = null;
@@ -77,14 +85,16 @@ final class RelayReconnectStateMachine {
             boolean shouldStart = !running;
             if (shouldStart) {
                 running = true;
+                loopThread = null;
+                loopGen++;
             }
-            return new StartDecision(shouldStart, explicitReconnectPending, explicitReconnectGen);
+            return new StartDecision(shouldStart, explicitReconnectPending, explicitReconnectGen, loopGen);
         }
     }
 
-    boolean onLoopThreadCreated(Object thread) {
+    boolean onLoopThreadCreated(Object thread, long expectedLoopGen) {
         synchronized (lock) {
-            if (!running) {
+            if (!running || loopGen != expectedLoopGen) {
                 return false;
             }
             loopThread = thread;
@@ -135,9 +145,9 @@ final class RelayReconnectStateMachine {
         synchronized (lock) {
             if (activeSocket == socket) {
                 authedSocket = socket;
-            }
-            if (authReconnectGen >= 0L && explicitReconnectGen == authReconnectGen) {
-                explicitReconnectPending = false;
+                if (authReconnectGen >= 0L && explicitReconnectGen == authReconnectGen) {
+                    explicitReconnectPending = false;
+                }
             }
         }
     }
@@ -170,6 +180,7 @@ final class RelayReconnectStateMachine {
                 return new DisconnectPlan(false, -1L, -1);
             }
             running = false;
+            loopGen++;
             explicitReconnectGen++;
             explicitReconnectPending = false;
             authedSocket = null;
@@ -178,14 +189,18 @@ final class RelayReconnectStateMachine {
     }
 
     StopPlan onStopEverything() {
-        final long gen;
         synchronized (lock) {
             running = false;
+            loopGen++;
             explicitReconnectGen++;
             explicitReconnectPending = false;
-            gen = explicitReconnectGen;
+            Object s = activeSocket;
+            activeSocket = null;
+            authedSocket = null;
+            Object t = loopThread;
+            loopThread = null;
+            return new StopPlan(true, explicitReconnectGen, s, t);
         }
-        return prepareStopForSocket(null, gen);
     }
 
     StopPlan prepareStopForSocket(Object expectedSocket, long expectedGen) {
@@ -201,7 +216,9 @@ final class RelayReconnectStateMachine {
             if (authedSocket == s || expectedSocket == null) {
                 authedSocket = null;
             }
-            return new StopPlan(true, expectedGen, s, loopThread);
+            Object t = loopThread;
+            loopThread = null;
+            return new StopPlan(true, expectedGen, s, t);
         }
     }
 

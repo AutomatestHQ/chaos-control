@@ -11,7 +11,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.regex.Pattern;
 
 /**
  * Pure-JDK-17 `shaft-mcp` v3 Mobile Action Adapter & Password-Node Scrubber for ChaosControl v3.0.1.
@@ -673,11 +672,6 @@ public final class ShaftMcpMobileAdapter {
                     "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state"
             ))
     );
-
-    private static final double MIN_SCROLL_SWIPE_DIST_PX = 120.0;
-    private static final long MIN_SCROLL_SWIPE_DURATION_MS = 180L;
-    private static final Pattern STRICT_DECIMAL_DOUBLE_RE =
-            Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
 
     private static void runRecoveryNavSafe(List<Map<String, Object>> recNav, StepExecutor executor) throws Exception {
         if (recNav == null || recNav.isEmpty()) return;

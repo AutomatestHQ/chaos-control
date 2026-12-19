@@ -907,7 +907,7 @@ public class ReconnectAndSwipeHarness {
         RelayReconnectStateMachine.StartDecision d1 = sm.onActionStart(true, 10);
         ok(d1.shouldStartLoop && d1.explicitReconnectPending, "start arms reconnect");
         Thread t1 = new Thread("t1");
-        ok(sm.onLoopThreadCreated(t1), "register t1");
+        ok(sm.onLoopThreadCreated(t1, d1.loopGen), "register t1");
         RelayReconnectStateMachine.ConnectParams c1 = sm.beginConnectAttempt();
         ok(c1.sendReconnect && c1.authReconnectGen == d1.explicitReconnectGen, "attempt 1 sends reconnect");
         Object s1 = new Object();
@@ -917,6 +917,10 @@ public class ReconnectAndSwipeHarness {
         ok(c2.sendReconnect && c2.authReconnectGen == d1.explicitReconnectGen, "retry retains reconnect=1");
         Object s2 = new Object();
         ok(sm.onSocketCreated(t1, s2), "s2 created");
+        // Late authed for failed s1 with same gen must NOT clear reconnect flag while s2 is unauthed
+        sm.onAuthed(s1, c2.authReconnectGen);
+        ok(sm.isExplicitReconnectPending(), "stale s1 authed must not clear flag for active s2");
+        eq(sm.authedSocket(), null, "stale s1 must not become authedSocket");
         sm.onAuthed(s2, c2.authReconnectGen);
         ok(!sm.isExplicitReconnectPending(), "matching authed clears reconnect");
         eq(sm.authedSocket(), s2, "s2 authed");
@@ -925,15 +929,16 @@ public class ReconnectAndSwipeHarness {
         RelayReconnectStateMachine.StartDecision dRed = sm.onActionStart(true, 11);
         ok(!dRed.shouldStartLoop && !dRed.explicitReconnectPending, "redundant start keeps flag cleared");
 
-        // 3. Stale authed after stop/start does NOT clear newer explicitReconnectPending
+        // 3. Stale authed after atomic stop/start does NOT clear newer explicitReconnectPending
         long oldGen = c2.authReconnectGen;
         RelayReconnectStateMachine.StopPlan stop1 = sm.onStopEverything();
-        ok(stop1.shouldProceed && stop1.socketToClose == s2, "stop1 closes s2");
+        ok(stop1.shouldProceed && stop1.socketToClose == s2 && stop1.threadToInterrupt == t1, "stop1 atomic close+interrupt");
         ok(!sm.onSocketCreated(t1, new Object()), "stopped loop cannot attach socket");
         RelayReconnectStateMachine.StartDecision d2 = sm.onActionStart(true, 12);
         ok(d2.shouldStartLoop && d2.explicitReconnectPending, "restart re-arms reconnect");
+        ok(!sm.onLoopThreadCreated(t1, d1.loopGen), "stale loopGen ABA rejected");
         Thread t2 = new Thread("t2");
-        ok(sm.onLoopThreadCreated(t2), "register t2");
+        ok(sm.onLoopThreadCreated(t2, d2.loopGen), "register t2");
         Object s3 = new Object();
         ok(sm.onSocketCreated(t2, s3), "s3 created");
         sm.onAuthed(s2, oldGen);
@@ -944,25 +949,29 @@ public class ReconnectAndSwipeHarness {
         RelayReconnectStateMachine.DisconnectPlan ign = sm.onRemoteDisconnect(s2);
         ok(!ign.shouldStop && sm.isRunning(), "superseded disconnect ignored");
 
-        // 5. ACTION_START racing remote_disconnect fences stale thread loop & exit DISCONNECTED
+        // 5. ACTION_START racing remote_disconnect fences stale thread BEFORE t3 registers
         RelayReconnectStateMachine.DisconnectPlan disc = sm.onRemoteDisconnect(s3);
         ok(disc.shouldStop && disc.stopStartId == 12, "active disconnect stops with latestStartId");
         RelayReconnectStateMachine.StartDecision d3 = sm.onActionStart(true, 13);
-        Thread t3 = new Thread("t3");
-        ok(sm.onLoopThreadCreated(t3), "register t3");
+        ok(d3.shouldStartLoop && d3.explicitReconnectPending, "restart after disconnect starts new loop");
+        ok(!sm.isCurrentLoop(t2), "t2 fenced out before t3 registers");
+        ok(!sm.onLoopExit(t2), "t2 cannot clobber DISCONNECTED before t3 registers");
+        sm.onConfigMissing(t2);
+        ok(sm.isRunning(), "t2 onConfigMissing cannot stop new loop before t3 registers");
         ok(!sm.prepareStopForSocket(s3, disc.disconnectGen).shouldProceed, "stale stop blocked by gen");
         ok(!sm.isCurrentGeneration(disc.disconnectGen), "stale gen rejected");
-        ok(!sm.isCurrentLoop(t2), "t2 fenced out");
-        ok(!sm.onLoopExit(t2), "t2 cannot clobber DISCONNECTED state");
+        Thread t3 = new Thread("t3");
+        ok(sm.onLoopThreadCreated(t3, d3.loopGen), "register t3");
         ok(sm.isCurrentLoop(t3) && sm.onLoopExit(t3), "t3 remains owner");
 
         // 6. Stop before loopThread registered prevents thread start
         RelayReconnectStateMachine sm2 = new RelayReconnectStateMachine();
-        ok(sm2.onActionStart(true, 1).shouldStartLoop, "sm2 start");
+        RelayReconnectStateMachine.StartDecision sm2d1 = sm2.onActionStart(true, 1);
+        ok(sm2d1.shouldStartLoop, "sm2 start");
         ok(sm2.onStopEverything().shouldProceed, "sm2 stop");
-        ok(!sm2.onLoopThreadCreated(new Thread("late")), "late loop thread blocked");
+        ok(!sm2.onLoopThreadCreated(new Thread("late"), sm2d1.loopGen), "late loop thread blocked");
 
-        // 7. SwipeValidator shared checks
+        // 7. SwipeValidator shared & boundary checks
         Map<String, Object> okSwipe = new HashMap<>();
         okSwipe.put("dx", 0); okSwipe.put("dy", 200); okSwipe.put("duration_ms", 250L);
         eq(SwipeValidator.validateReadOnlySwipe(okSwipe, "INVESTIGATE"), null, "valid swipe");
@@ -972,9 +981,26 @@ public class ReconnectAndSwipeHarness {
         Map<String, Object> boolDur = new HashMap<>();
         boolDur.put("dx", 0); boolDur.put("dy", 200); boolDur.put("duration_ms", Boolean.TRUE);
         ok(SwipeValidator.validateReadOnlySwipe(boolDur, "INVESTIGATE") != null, "bool duration rejected");
+        Map<String, Object> fracDur = new HashMap<>();
+        fracDur.put("dx", 0); fracDur.put("dy", 200); fracDur.put("duration_ms", 180.5);
+        ok(SwipeValidator.validateReadOnlySwipe(fracDur, "INVESTIGATE") != null, "frac duration rejected");
+        Map<String, Object> negDur = new HashMap<>();
+        negDur.put("dx", 0); negDur.put("dy", 200); negDur.put("duration_ms", -200);
+        ok(SwipeValidator.validateReadOnlySwipe(negDur, "INVESTIGATE") != null, "neg duration rejected");
         Map<String, Object> nanCoord = new HashMap<>();
         nanCoord.put("x1", "NaN"); nanCoord.put("y1", 0); nanCoord.put("x2", 200); nanCoord.put("y2", 0); nanCoord.put("duration_ms", 250);
         ok(SwipeValidator.validateReadOnlySwipe(nanCoord, "INVESTIGATE") != null, "NaN coord rejected");
+        Map<String, Object> ovf = new HashMap<>();
+        ovf.put("x1", -1e308); ovf.put("y1", 0); ovf.put("x2", 1e308); ovf.put("y2", 0); ovf.put("duration_ms", 250);
+        ok(SwipeValidator.validateReadOnlySwipe(ovf, "INVESTIGATE") != null, "overflow delta rejected");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull(" 42 ", true), Long.valueOf(42L), "trimmed ASCII int");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull("+42", true), null, "plus prefix rejected");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull("\\u0661\\u0662", true), null, "non-ASCII digits rejected");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull(new java.math.BigDecimal("180.0"), false), Long.valueOf(180L), "exact BigDecimal");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull(new java.math.BigDecimal("180.5"), false), null, "inexact BigDecimal");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull(java.math.BigInteger.valueOf(180L), false), Long.valueOf(180L), "exact BigInteger");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull(0x1.0p63, false), null, "2^63 double rejected");
+        eq(SwipeValidator.parseStrictIntegralLongOrNull((double) Long.MIN_VALUE, false), Long.valueOf(Long.MIN_VALUE), "MIN_VALUE double ok");
         System.out.println("PURE_JDK_HELPERS_OK");
     }
 }

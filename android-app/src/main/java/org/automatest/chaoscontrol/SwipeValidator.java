@@ -14,6 +14,7 @@ final class SwipeValidator {
     static final long MIN_SCROLL_SWIPE_DURATION_MS = 180L;
     private static final Pattern STRICT_DECIMAL_DOUBLE_RE =
             Pattern.compile("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?");
+    private static final Pattern STRICT_ASCII_INT_RE = Pattern.compile("-?[0-9]+");
 
     private SwipeValidator() {
     }
@@ -116,7 +117,7 @@ final class SwipeValidator {
         }
         if (allowString && val instanceof String) {
             String s = ((String) val).trim();
-            if (s.isEmpty() || s.charAt(0) == '+') {
+            if (!STRICT_ASCII_INT_RE.matcher(s).matches()) {
                 return null;
             }
             try {

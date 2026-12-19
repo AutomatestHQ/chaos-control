@@ -78,7 +78,7 @@ public final class ChaosRelayService extends Service {
         if (decision.shouldStartLoop) {
             acquireWakeLock();
             ShizukuBridgeManager.get(this).ensureBoundAsync();
-            startReconnectLoop();
+            startReconnectLoop(decision.loopGen);
         }
         return START_STICKY;
     }
@@ -87,7 +87,7 @@ public final class ChaosRelayService extends Service {
         return reconnectState.isCurrentLoop(self);
     }
 
-    private void startReconnectLoop() {
+    private void startReconnectLoop(long expectedLoopGen) {
         final Thread loopThread = new Thread(() -> {
             final Thread self = Thread.currentThread();
             int attempt = 0;
@@ -173,7 +173,7 @@ public final class ChaosRelayService extends Service {
             mgr.setRelayState("DISCONNECTED");
         }, "chaoscontrol-wss-loop");
         loopThread.setDaemon(true);
-        if (reconnectState.onLoopThreadCreated(loopThread)) {
+        if (reconnectState.onLoopThreadCreated(loopThread, expectedLoopGen)) {
             loopThread.start();
         }
     }
@@ -200,10 +200,12 @@ public final class ChaosRelayService extends Service {
                         if (plan.shouldStop) {
                             mgr.appendLog("Disconnected from mobile device manager.");
                             stopEverythingForSocket(ws, plan.disconnectGen);
-                            if (plan.stopStartId >= 0) {
-                                stopSelf(plan.stopStartId);
-                            } else {
-                                stopSelf();
+                            if (reconnectState.isCurrentGeneration(plan.disconnectGen)) {
+                                if (plan.stopStartId >= 0) {
+                                    stopSelf(plan.stopStartId);
+                                } else {
+                                    stopSelf();
+                                }
                             }
                         }
                     }
