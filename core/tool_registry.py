@@ -727,6 +727,12 @@ def export_openapi_31() -> dict[str, Any]:
         },
         "paths": paths,
         "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                },
+            },
             "schemas": {
                 "CoordSpace": {
                     "type": "string",
@@ -734,6 +740,7 @@ def export_openapi_31() -> dict[str, Any]:
                 },
             },
         },
+        "security": [{"bearerAuth": []}],
     }
 
 
@@ -756,6 +763,8 @@ def verify_registry_parity() -> list[str]:
     expected_all_ro = set(cc.PHASE0_READONLY_OPS)
     expected_shared = set(cc.SHARED_V3_COMMANDS)
     expected_desktop_only = set(cc.DESKTOP_ONLY_V3_COMMANDS)
+    expected_mobile_allowed = set(cc.MOBILE_ALLOWED_V3_COMMANDS)
+    expected_desktop_allowed = set(cc.DESKTOP_ALLOWED_V3_COMMANDS)
     expected_v3_mut = set(cc.MUTATING_OPS) & (expected_shared | expected_desktop_only)
 
     if shared_names != expected_shared:
@@ -767,6 +776,17 @@ def verify_registry_parity() -> list[str]:
         errors.append(
             f"desktop-only v3 mismatch: reg_only={sorted(desktop_only_names - expected_desktop_only)}, "
             f"crypto_only={sorted(expected_desktop_only - desktop_only_names)}"
+        )
+    if shared_names != expected_mobile_allowed:
+        errors.append(
+            f"MOBILE_ALLOWED_V3_COMMANDS mismatch: reg_only={sorted(shared_names - expected_mobile_allowed)}, "
+            f"crypto_only={sorted(expected_mobile_allowed - shared_names)}"
+        )
+    desktop_all_names = shared_names | desktop_only_names
+    if desktop_all_names != expected_desktop_allowed:
+        errors.append(
+            f"DESKTOP_ALLOWED_V3_COMMANDS mismatch: reg_only={sorted(desktop_all_names - expected_desktop_allowed)}, "
+            f"crypto_only={sorted(expected_desktop_allowed - desktop_all_names)}"
         )
     if mobile_ro != expected_mobile_ro:
         errors.append(

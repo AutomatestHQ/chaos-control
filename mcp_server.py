@@ -19,12 +19,17 @@ Tool surface:
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
+import hashlib
 import hmac
 import http.server
 import ipaddress
 import json
 import os
 import sys
+import threading
+import time
 from typing import Any, Callable
 
 from core.device_registry import build_device_capabilities, build_device_guide
@@ -38,7 +43,17 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 MAX_MCP_MESSAGE_BYTES = 1024 * 1024
 MIN_BEARER_TOKEN_LEN = 16
 BEARER_ENV_VAR = "CHAOS_MCP_BEARER_TOKEN"
+MAX_LEASE_FUTURE_SKEW_MS = 300_000
+MAX_HTTP_CONCURRENCY = 16
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_ALLOWED_EXECUTE_ARGS = frozenset({"campaign_lease", "envelope_v3", "steps", "item_groups", "waves"})
+_MAX_LEDGER_ENTRIES = 4096
+
+
+class _JsonRpcInvalidParams(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(f"{code}: {message}")
 
 
 def validate_loopback_host(host: str) -> str:
@@ -92,6 +107,43 @@ def _jsonrpc_error(req_id: Any, code: int, message: str, data: dict[str, Any] | 
     return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
+def _is_valid_loopback_host_header(raw_host: str, expected_port: int) -> bool:
+    if not raw_host or any(ch.isspace() for ch in raw_host) or "@" in raw_host or "/" in raw_host or "\\" in raw_host:
+        return False
+    host = raw_host
+    port_str: str | None = None
+    if raw_host.startswith("["):
+        end = raw_host.find("]")
+        if end < 0:
+            return False
+        host = raw_host[1:end]
+        rest = raw_host[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            port_str = rest[1:]
+            if not port_str:
+                return False
+    elif ":" in raw_host:
+        if raw_host.count(":") != 1:
+            return False
+        host, port_str = raw_host.split(":", 1)
+        if not port_str:
+            return False
+    if port_str is not None:
+        if not (port_str.isascii() and port_str.isdigit()) or int(port_str) != int(expected_port):
+            return False
+    try:
+        validate_loopback_host(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 class ChaosMcpDispatcher:
     """Stateless JSON-RPC 2.0 MCP handler enforcing Phase 0 and single-lease campaign gates."""
 
@@ -101,10 +153,33 @@ class ChaosMcpDispatcher:
         slot: str = "desktop",
         execute_campaign_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         execute_readonly_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        owner_spki_der: bytes | None = None,
+        owner_pub_spki_b64: str | None = None,
+        expected_owner_hash: str = "",
+        envelope_verifier_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
+        replay_cache: cc.BoundedReplayCache | None = None,
+        now_ms_fn: Callable[[], int] | None = None,
     ) -> None:
-        self.slot = (slot or "desktop").strip().lower()
+        clean_slot = (slot or "desktop").strip().lower()
+        if clean_slot not in ("mobile", "desktop"):
+            raise ValueError(f"Invalid MCP slot '{slot}'; expected 'mobile' or 'desktop'")
+        self.slot = clean_slot
         self._execute_campaign_fn = execute_campaign_fn
         self._execute_readonly_fn = execute_readonly_fn
+        if owner_spki_der is not None:
+            if not isinstance(owner_spki_der, (bytes, bytearray)):
+                raise ValueError("owner_spki_der must be bytes")
+            self._owner_pub_spki_b64 = base64.b64encode(bytes(owner_spki_der)).decode("ascii")
+        elif owner_pub_spki_b64 is not None:
+            self._owner_pub_spki_b64 = str(owner_pub_spki_b64).strip()
+        else:
+            self._owner_pub_spki_b64 = ""
+        self._expected_owner_hash = (expected_owner_hash or "").strip().lower()
+        self._envelope_verifier_fn = envelope_verifier_fn
+        self._replay_cache = replay_cache if replay_cache is not None else cc.BoundedReplayCache()
+        self._now_ms_fn = now_ms_fn if now_ms_fn is not None else (lambda: int(round(time.time() * 1000)))
+        self._ledger_lock = threading.Lock()
+        self._campaign_ledger: dict[str, dict[str, Any]] = {}
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
@@ -136,9 +211,46 @@ class ChaosMcpDispatcher:
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": export_mcp_tools()}}
         if method == "tools/call":
-            result = self._handle_tool_call(params)
+            try:
+                result = self._handle_tool_call(params)
+            except _JsonRpcInvalidParams as exc:
+                return None if is_notification else _jsonrpc_error(
+                    req_id, -32602, str(exc), {"error_code": exc.code}
+                )
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": result}
         return None if is_notification else _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+
+    def _invoke_readonly(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self._execute_readonly_fn is not None
+        try:
+            res = self._execute_readonly_fn(name, payload)
+        except Exception:
+            return _tool_result(
+                {"ok": False, "error_code": "EXECUTION_FAILED", "error": "Read-only tool execution failed"},
+                is_error=True,
+            )
+        if not isinstance(res, dict):
+            return _tool_result(
+                {"ok": False, "error_code": "EXECUTION_FAILED", "error": "Invalid tool callback result"},
+                is_error=True,
+            )
+        return _tool_result(res)
+
+    def _invoke_campaign(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self._execute_campaign_fn is not None
+        try:
+            res = self._execute_campaign_fn(payload)
+        except Exception:
+            return _tool_result(
+                {"ok": False, "error_code": "EXECUTION_FAILED", "error": "Campaign execution failed"},
+                is_error=True,
+            )
+        if not isinstance(res, dict):
+            return _tool_result(
+                {"ok": False, "error_code": "EXECUTION_FAILED", "error": "Invalid campaign callback result"},
+                is_error=True,
+            )
+        return _tool_result(res)
 
     def _handle_tool_call(self, params: dict[str, Any]) -> dict[str, Any]:
         name = str(params.get("name") or "").strip()
@@ -150,6 +262,8 @@ class ChaosMcpDispatcher:
                 {"ok": False, "error_code": "INVALID_ARGUMENTS", "error": "Tool arguments must be an object"},
                 is_error=True,
             )
+        if any(str(k).strip().lower() == "cmd" for k in args.keys()):
+            raise _JsonRpcInvalidParams("PAYLOAD_INVALID", "Direct tool arguments must not contain 'cmd'")
 
         spec = TOOLS_BY_NAME.get(name)
         if spec is None:
@@ -183,9 +297,19 @@ class ChaosMcpDispatcher:
                     {"ok": False, "error_code": "INVALID_ARGUMENTS", "error": "plan must be an object"},
                     is_error=True,
                 )
-            target_slot = str(args.get("slot") or self.slot).strip().lower()
+            raw_slot = args.get("slot")
+            target_slot = (
+                self.slot
+                if raw_slot is None
+                else (raw_slot.strip().lower() if isinstance(raw_slot, str) else "")
+            )
+            if target_slot not in ("mobile", "desktop"):
+                return _tool_result(
+                    {"ok": False, "error_code": "INVALID_ARGUMENTS", "error": "slot must be 'mobile' or 'desktop'"},
+                    is_error=True,
+                )
             try:
-                scan_task_payload(plan, "plan")
+                scan_task_payload(args, "campaign.plan_dry_run")
                 preview = build_dry_run_preview(plan, slot=target_slot)
             except Exception as exc:
                 return _tool_result(
@@ -198,14 +322,14 @@ class ChaosMcpDispatcher:
             steps = args.get("steps")
             try:
                 scan_task_payload(args, "investigate_readonly")
-                validated = cc.validate_phase0_investigate_steps(steps)
+                validated = cc.validate_phase0_investigate_steps(steps, slot=self.slot)
             except Exception as exc:
                 return _tool_result(
                     {"ok": False, "error_code": getattr(exc, "code", "PHASE0_MUTATION_FORBIDDEN"), "error": str(exc)},
                     is_error=True,
                 )
             if self._execute_readonly_fn is not None:
-                return _tool_result(self._execute_readonly_fn(name, {"steps": validated}))
+                return self._invoke_readonly(name, {"steps": copy.deepcopy(validated)})
             return _tool_result({"ok": True, "cmd": name, "phase": "INVESTIGATE", "validated_steps": len(validated)})
 
         if name in ("campaign.execute_approved", "execute_approved_campaign"):
@@ -220,36 +344,170 @@ class ChaosMcpDispatcher:
                     is_error=True,
                 )
             try:
+                unexpected = sorted(set(args.keys()) - _ALLOWED_EXECUTE_ARGS)
+                if unexpected:
+                    raise cc.ChaosSecurityError(
+                        "PAYLOAD_INVALID",
+                        f"Unexpected argument key(s) in {name}: {unexpected}",
+                    )
                 scan_bundle_payload(args, name)
-                lease = cc.CampaignApprovalLease.from_dict(lease_raw)
-                expected_digest = cc.compute_steps_sha256(
-                    {k: args[k] for k in ("steps", "item_groups", "waves") if k in args}
-                )
-                if lease.steps_sha256 and not cc._safe_digest_eq(expected_digest, lease.steps_sha256):
+                containers = {k: args[k] for k in ("steps", "item_groups", "waves") if k in args}
+                if len(containers) != 1:
+                    raise cc.ChaosSecurityError(
+                        "PAYLOAD_INVALID",
+                        "Exactly one of 'steps', 'item_groups', or 'waves' is required",
+                    )
+                lease = cc.CampaignApprovalLease.from_dict(lease_raw, target_slot=self.slot)
+                if not lease.steps_sha256 or not cc._is_hex64(lease.steps_sha256):
+                    raise cc.ChaosSecurityError(
+                        "CAMPAIGN_LEASE_INVALID",
+                        "Non-empty 64-char hex steps_sha256 is required",
+                    )
+                if not cc._is_hex64(lease.plan_digest_sha256):
+                    raise cc.ChaosSecurityError(
+                        "CAMPAIGN_LEASE_INVALID",
+                        "plan_digest_sha256 must be 64-char hex",
+                    )
+                now_ms = int(self._now_ms_fn())
+                if now_ms > lease.expires_at_ms:
+                    raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease has expired")
+                if lease.issued_at_ms > now_ms + MAX_LEASE_FUTURE_SKEW_MS:
+                    raise cc.ChaosSecurityError(
+                        "CLOCK_SKEW_EXCEEDED",
+                        "CampaignApprovalLease issued_at_ms exceeds future clock-skew limit",
+                    )
+                expected_digest = cc.compute_steps_sha256(containers)
+                if not cc._safe_digest_eq(expected_digest, lease.steps_sha256):
                     raise cc.ChaosSecurityError(
                         "STEPS_DIGEST_MISMATCH",
                         "Payload digest does not match campaign_lease.steps_sha256",
                     )
+                cc.validate_task_commands_v3(containers, self.slot)
+
+                env_v3 = args.get("envelope_v3")
+                env_replay_tuple: tuple[str, str, int] | None = None
+                if self._envelope_verifier_fn is not None:
+                    if not isinstance(env_v3, dict):
+                        raise cc.ChaosSecurityError("ENVELOPE_MISSING", "Signed envelope_v3 object is required")
+                    ver = self._envelope_verifier_fn(copy.deepcopy(env_v3), copy.deepcopy(args))
+                    if not isinstance(ver, dict) or not ver.get("verified"):
+                        raise cc.ChaosSecurityError("SIGNATURE_INVALID", "envelope_v3 verification failed")
+                    if "steps_sha256" in ver and not cc._safe_digest_eq(expected_digest, str(ver["steps_sha256"]).lower()):
+                        raise cc.ChaosSecurityError(
+                            "STEPS_DIGEST_MISMATCH",
+                            "Verified envelope steps_sha256 does not match payload",
+                        )
+                    if isinstance(ver.get("campaign_lease"), dict) and (
+                        _canonical_json(ver["campaign_lease"]) != _canonical_json(lease_raw)
+                    ):
+                        raise cc.ChaosSecurityError(
+                            "CAMPAIGN_LEASE_INVALID",
+                            "campaign_lease does not match verified envelope_v3",
+                        )
+                elif self._owner_pub_spki_b64:
+                    if not isinstance(env_v3, dict):
+                        raise cc.ChaosSecurityError("ENVELOPE_MISSING", "Signed envelope_v3 object is required")
+                    ver = cc.verify_envelope_v3_signature_only(
+                        env_v3,
+                        self._owner_pub_spki_b64,
+                        expected_owner_hash=self._expected_owner_hash,
+                        now_ms=now_ms,
+                    )
+                    if ver.get("target_slot") != self.slot:
+                        raise cc.ChaosSecurityError(
+                            "TARGET_DEVICE_MISMATCH",
+                            f"Envelope target_slot '{ver.get('target_slot')}' != '{self.slot}'",
+                        )
+                    env_lease = ver.get("campaign_lease")
+                    if not isinstance(env_lease, dict):
+                        raise cc.ChaosSecurityError(
+                            "CAMPAIGN_LEASE_INVALID",
+                            "Signed envelope_v3 must embed campaign_lease",
+                        )
+                    if _canonical_json(env_lease) != _canonical_json(lease_raw):
+                        raise cc.ChaosSecurityError(
+                            "CAMPAIGN_LEASE_INVALID",
+                            "campaign_lease does not match signed envelope_v3",
+                        )
+                    if not cc._safe_digest_eq(expected_digest, str(ver.get("steps_sha256") or "").lower()):
+                        raise cc.ChaosSecurityError(
+                            "STEPS_DIGEST_MISMATCH",
+                            "Signed envelope_v3 steps_sha256 does not match payload",
+                        )
+                    env_replay_tuple = (
+                        str(env_v3["nonce_b64"]),
+                        f"{ver['target_nickname']}:{str(env_v3.get('session_id', 'default')).strip()}",
+                        int(ver["seq"]),
+                    )
+                else:
+                    raise cc.ChaosSecurityError(
+                        "VERIFIER_UNCONFIGURED",
+                        "owner_spki_der or envelope_verifier_fn must be configured for campaign execution",
+                    )
+
+                if self._execute_campaign_fn is None:
+                    return _tool_result(
+                        {
+                            "ok": False,
+                            "error_code": "DISPATCH_UNCONFIGURED",
+                            "error": "No campaign execution transport configured on MCP server",
+                        },
+                        is_error=True,
+                    )
+
+                lease_fp = hashlib.sha256(_canonical_json(lease.to_wire_dict()).encode("utf-8")).hexdigest()
+                with self._ledger_lock:
+                    existing = self._campaign_ledger.get(lease.campaign_id)
+                    if existing is not None:
+                        if not cc._safe_digest_eq(existing["plan_digest_sha256"], lease.plan_digest_sha256):
+                            raise cc.ApprovalBudgetExceededError(
+                                f"Campaign '{lease.campaign_id}' plan_digest_sha256 mismatch against prior execution"
+                            )
+                        if lease.max_waves != existing["max_waves"]:
+                            raise cc.ApprovalBudgetExceededError(
+                                f"Campaign '{lease.campaign_id}' max_waves mismatch against prior execution"
+                            )
+                        if lease.wave_index in existing["waves_executed"] or lease_fp in existing["used_leases"]:
+                            raise cc.ApprovalBudgetExceededError(
+                                f"Campaign '{lease.campaign_id}' lease replayed or wave already executed"
+                            )
+                        if len(existing["waves_executed"]) >= existing["max_waves"]:
+                            raise cc.ApprovalBudgetExceededError(
+                                f"Campaign '{lease.campaign_id}' approval budget exhausted"
+                            )
+                    if env_replay_tuple is not None:
+                        self._replay_cache.check(*env_replay_tuple)
+                        self._replay_cache.commit(*env_replay_tuple)
+                    entry = self._campaign_ledger.setdefault(
+                        lease.campaign_id,
+                        {
+                            "plan_digest_sha256": lease.plan_digest_sha256,
+                            "max_waves": lease.max_waves,
+                            "waves_executed": set(),
+                            "used_leases": set(),
+                            "max_expires_at_ms": lease.expires_at_ms,
+                        },
+                    )
+                    entry["waves_executed"].add(lease.wave_index)
+                    entry["used_leases"].add(lease_fp)
+                    entry["max_expires_at_ms"] = max(entry["max_expires_at_ms"], lease.expires_at_ms)
+                    if len(self._campaign_ledger) > _MAX_LEDGER_ENTRIES:
+                        expired_ids = [
+                            cid for cid, meta in self._campaign_ledger.items() if now_ms > meta["max_expires_at_ms"]
+                        ]
+                        for cid in expired_ids:
+                            del self._campaign_ledger[cid]
             except Exception as exc:
                 return _tool_result(
                     {"ok": False, "error_code": getattr(exc, "code", "CAMPAIGN_LEASE_INVALID"), "error": str(exc)},
                     is_error=True,
                 )
-            if self._execute_campaign_fn is None:
-                return _tool_result(
-                    {
-                        "ok": False,
-                        "error_code": "DISPATCH_UNCONFIGURED",
-                        "error": "No campaign execution transport configured on MCP server",
-                    },
-                    is_error=True,
-                )
-            return _tool_result(self._execute_campaign_fn(dict(args)))
+            return self._invoke_campaign(copy.deepcopy(args))
 
         # Remaining Phase 0 read-only tools.
         try:
             scan_task_payload(args, name)
-            cc.validate_phase0_investigate_steps([{"cmd": name, **args}])
+            cc.validate_phase0_investigate_steps([{**args, "cmd": name}], slot=self.slot)
         except Exception as exc:
             return _tool_result(
                 {"ok": False, "error_code": getattr(exc, "code", "PHASE0_MUTATION_FORBIDDEN"), "error": str(exc)},
@@ -264,22 +522,54 @@ class ChaosMcpDispatcher:
                 },
                 is_error=True,
             )
-        return _tool_result(self._execute_readonly_fn(name, dict(args)))
+        return self._invoke_readonly(name, copy.deepcopy(args))
+
+
+def _drain_oversized_line(reader: Any, *, is_bytes: bool) -> None:
+    newline = b"\n" if is_bytes else "\n"
+    while True:
+        chunk = reader.readline(65536)
+        if not chunk or chunk.endswith(newline):
+            return
 
 
 def serve_stdio(dispatcher: ChaosMcpDispatcher, *, in_stream: Any = None, out_stream: Any = None) -> int:
     src = sys.stdin if in_stream is None else in_stream
     dst = sys.stdout if out_stream is None else out_stream
+    reader = getattr(src, "buffer", None) or src
+
     while True:
-        raw_line = src.readline(MAX_MCP_MESSAGE_BYTES + 1)
+        raw_line = reader.readline(MAX_MCP_MESSAGE_BYTES + 1)
         if not raw_line:
             return 0
-        if len(raw_line) > MAX_MCP_MESSAGE_BYTES:
-            err = _jsonrpc_error(None, -32600, "Message exceeds max byte limit")
-            dst.write(json.dumps(err, separators=(",", ":")) + "\n")
-            dst.flush()
-            continue
-        stripped = raw_line.strip()
+        is_bytes = isinstance(raw_line, (bytes, bytearray))
+        if is_bytes:
+            if len(raw_line) > MAX_MCP_MESSAGE_BYTES:
+                if not raw_line.endswith(b"\n"):
+                    _drain_oversized_line(reader, is_bytes=True)
+                err = _jsonrpc_error(None, -32600, "Message exceeds max byte limit")
+                dst.write(json.dumps(err, separators=(",", ":")) + "\n")
+                dst.flush()
+                continue
+            try:
+                line_text = bytes(raw_line).decode("utf-8")
+            except UnicodeDecodeError:
+                err = _jsonrpc_error(None, -32700, "Parse error")
+                dst.write(json.dumps(err, separators=(",", ":")) + "\n")
+                dst.flush()
+                continue
+        else:
+            byte_len = len(raw_line.encode("utf-8", errors="surrogatepass"))
+            if len(raw_line) > MAX_MCP_MESSAGE_BYTES or byte_len > MAX_MCP_MESSAGE_BYTES:
+                if not raw_line.endswith("\n"):
+                    _drain_oversized_line(reader, is_bytes=False)
+                err = _jsonrpc_error(None, -32600, "Message exceeds max byte limit")
+                dst.write(json.dumps(err, separators=(",", ":")) + "\n")
+                dst.flush()
+                continue
+            line_text = raw_line
+
+        stripped = line_text.strip()
         if not stripped:
             continue
         try:
@@ -289,7 +579,11 @@ def serve_stdio(dispatcher: ChaosMcpDispatcher, *, in_stream: Any = None, out_st
             dst.write(json.dumps(err, separators=(",", ":")) + "\n")
             dst.flush()
             continue
-        resp = dispatcher.handle_message(msg)
+        try:
+            resp = dispatcher.handle_message(msg)
+        except Exception:
+            req_id = msg.get("id") if isinstance(msg, dict) else None
+            resp = _jsonrpc_error(req_id, -32603, "Internal error")
         if resp is not None:
             dst.write(json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n")
             dst.flush()
@@ -304,8 +598,12 @@ def create_http_server(
 ) -> http.server.ThreadingHTTPServer:
     safe_host = validate_loopback_host(host)
     token = require_bearer_token(bearer_token)
+    req_sem = threading.BoundedSemaphore(MAX_HTTP_CONCURRENCY)
+    srv_holder: list[http.server.ThreadingHTTPServer] = []
 
     class McpHttpHandler(http.server.BaseHTTPRequestHandler):
+        timeout = 10
+
         def log_message(self, fmt: str, *args: Any) -> None:
             # Never leak headers or tokens to logs.
             return
@@ -324,37 +622,61 @@ def create_http_server(
             self.wfile.write(raw)
 
         def do_POST(self) -> None:  # noqa: N802
-            if self.path not in ("/mcp", "/"):
-                self._send_json(404, {"ok": False, "error": "Not found"})
-                return
-            if not verify_bearer_header(self.headers.get("Authorization"), token):
-                self._send_json(401, {"ok": False, "error_code": "UNAUTHORIZED", "error": "Valid bearer token required"})
-                return
-            cl_vals = self.headers.get_all("Content-Length") or []
-            if len(cl_vals) != 1:
-                self._send_json(400, {"ok": False, "error": "Exactly one Content-Length header required"})
+            if not req_sem.acquire(blocking=False):
+                self._send_json(503, {"ok": False, "error": "Server busy"})
                 return
             try:
-                clen = int(cl_vals[0])
-            except ValueError:
-                self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
-                return
-            if clen < 0 or clen > MAX_MCP_MESSAGE_BYTES:
-                self._send_json(413, {"ok": False, "error": "Payload size out of bounds"})
-                return
-            raw_body = self.rfile.read(clen)
-            try:
-                msg = json.loads(raw_body.decode("utf-8"))
-            except Exception:
-                self._send_json(400, _jsonrpc_error(None, -32700, "Parse error"))
-                return
-            resp = dispatcher.handle_message(msg)
-            if resp is None:
-                self._send_json(202, None)
-            else:
-                self._send_json(200, resp)
+                bound_port = srv_holder[0].server_address[1] if srv_holder else int(port)
+                host_vals = self.headers.get_all("Host") or []
+                if len(host_vals) != 1 or not _is_valid_loopback_host_header(host_vals[0].strip(), bound_port):
+                    self._send_json(400, {"ok": False, "error": "Valid loopback Host header required"})
+                    return
+                if self.headers.get_all("Transfer-Encoding"):
+                    self._send_json(400, {"ok": False, "error": "Transfer-Encoding not supported"})
+                    return
+                if self.path not in ("/mcp", "/"):
+                    self._send_json(404, {"ok": False, "error": "Not found"})
+                    return
+                auth_vals = self.headers.get_all("Authorization") or []
+                if len(auth_vals) != 1 or not verify_bearer_header(auth_vals[0], token):
+                    self._send_json(401, {"ok": False, "error_code": "UNAUTHORIZED", "error": "Valid bearer token required"})
+                    return
+                cl_vals = self.headers.get_all("Content-Length") or []
+                if len(cl_vals) != 1:
+                    self._send_json(400, {"ok": False, "error": "Exactly one Content-Length header required"})
+                    return
+                cl_str = cl_vals[0].strip()
+                if not (cl_str and cl_str.isascii() and cl_str.isdigit()):
+                    self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
+                    return
+                clen = int(cl_str)
+                if clen < 0 or clen > MAX_MCP_MESSAGE_BYTES:
+                    self._send_json(413, {"ok": False, "error": "Payload size out of bounds"})
+                    return
+                raw_body = self.rfile.read(clen)
+                if len(raw_body) != clen:
+                    self._send_json(400, {"ok": False, "error": "Incomplete request body"})
+                    return
+                try:
+                    msg = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    self._send_json(400, _jsonrpc_error(None, -32700, "Parse error"))
+                    return
+                try:
+                    resp = dispatcher.handle_message(msg)
+                except Exception:
+                    self._send_json(500, _jsonrpc_error(None, -32603, "Internal error"))
+                    return
+                if resp is None:
+                    self._send_json(202, None)
+                else:
+                    self._send_json(200, resp)
+            finally:
+                req_sem.release()
 
-    return http.server.ThreadingHTTPServer((safe_host, int(port)), McpHttpHandler)
+    srv = http.server.ThreadingHTTPServer((safe_host, int(port)), McpHttpHandler)
+    srv_holder.append(srv)
+    return srv
 
 
 def main(argv: list[str] | None = None) -> int:

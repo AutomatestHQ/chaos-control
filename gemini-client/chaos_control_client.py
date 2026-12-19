@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import ssl
 import sys
@@ -138,6 +139,18 @@ def _http_json(
             return {"ok": False, "status": he.code, "error": err_body}
 
 
+def _coerce_cli_coord(val: float, coord_space: str, name: str) -> int | float:
+    if not math.isfinite(val):
+        raise ValueError(f"COORD_INVALID: {name}={val!r} must be finite")
+    if coord_space == "norm1000":
+        return validate_norm1000_value(val, name)
+    if coord_space == "px":
+        if not val.is_integer():
+            raise ValueError(f"COORD_INVALID: {name}={val!r} must be an integer when coord_space=px")
+        return int(val)
+    return int(val) if val.is_integer() else val
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Gemini -> ChaosControl Phone HTTPS RPC Client")
     p.add_argument("--vault", help="Path to chaos-control-pairing-vault.json")
@@ -175,14 +188,14 @@ def main(argv: list[str] | None = None) -> int:
     p_tree.add_argument("--max-nodes", type=int, default=80)
 
     p_tap = sub.add_parser("tap", help="Tap [x, y] on the target display.")
-    p_tap.add_argument("x", type=int)
-    p_tap.add_argument("y", type=int)
+    p_tap.add_argument("x", type=float)
+    p_tap.add_argument("y", type=float)
 
     p_sw = sub.add_parser("swipe", help="Swipe (x1,y1)->(x2,y2) on the target display.")
-    p_sw.add_argument("x1", type=int)
-    p_sw.add_argument("y1", type=int)
-    p_sw.add_argument("x2", type=int)
-    p_sw.add_argument("y2", type=int)
+    p_sw.add_argument("x1", type=float)
+    p_sw.add_argument("y1", type=float)
+    p_sw.add_argument("x2", type=float)
+    p_sw.add_argument("y2", type=float)
     p_sw.add_argument("--duration-ms", type=int, default=300)
 
     p_ty = sub.add_parser("type", help="Inject full Unicode text into the focused field.")
@@ -304,15 +317,16 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "tree":
         payload["max_nodes"] = args.max_nodes
     elif args.cmd == "tap":
-        if args.coord_space == "norm1000":
-            validate_norm1000_value(args.x, "x")
-            validate_norm1000_value(args.y, "y")
-        payload["x"], payload["y"] = args.x, args.y
+        payload["x"] = _coerce_cli_coord(args.x, args.coord_space, "x")
+        payload["y"] = _coerce_cli_coord(args.y, args.coord_space, "y")
     elif args.cmd == "swipe":
-        if args.coord_space == "norm1000":
-            for nm, val in (("x1", args.x1), ("y1", args.y1), ("x2", args.x2), ("y2", args.y2)):
-                validate_norm1000_value(val, nm)
-        payload.update(x1=args.x1, y1=args.y1, x2=args.x2, y2=args.y2, duration_ms=args.duration_ms)
+        payload.update(
+            x1=_coerce_cli_coord(args.x1, args.coord_space, "x1"),
+            y1=_coerce_cli_coord(args.y1, args.coord_space, "y1"),
+            x2=_coerce_cli_coord(args.x2, args.coord_space, "x2"),
+            y2=_coerce_cli_coord(args.y2, args.coord_space, "y2"),
+            duration_ms=args.duration_ms,
+        )
     elif args.cmd == "type":
         payload["text"] = args.text
     elif args.cmd == "key":

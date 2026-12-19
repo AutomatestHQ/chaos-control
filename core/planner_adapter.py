@@ -9,8 +9,11 @@ Security invariants:
     (Gemini uses `x-goog-api-key`, Anthropic uses `x-api-key`, OpenAI/OpenRouter/xAI use
     `Authorization: Bearer ...`).
   - `local_openai_compat` refuses non-loopback plaintext `http://` URLs fail-closed.
-  - Strict response byte cap, HTTP error secret redaction, `norm1000` coordinate validation
-    (`0..1000`, non-bool, finite), and refusal to emit `campaign_lease` or bypass flags.
+  - Strict response byte cap, HTTP error secret redaction, redirect refusal, `norm1000` coordinate
+    validation (`0..1000`, non-bool, finite), and refusal to emit `campaign_lease` or bypass flags.
+  - Note (F13): `HttpBYOKPlanner` currently operates in JSON-only response mode (structured JSON
+    plan objects via `responseMimeType`/`response_format`/prompt contract) rather than native
+    provider `tool_calls` wire round-tripping.
 """
 
 from __future__ import annotations
@@ -27,17 +30,24 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
 
-from core.risk_gate import _BYPASS_FLAGS
+from core.audit_log import _norm_key_snake
+from core.risk_gate import _BYPASS_FLAGS, _strip_invisible
+from core.task_file import reject_bypass_flags
 from core.version import APP_VERSION
 
 MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_TIMEOUT_S = 30.0
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _SECRET_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "token", "access_token", "authorization", "secret"})
+_FORBIDDEN_PLAN_KEYS: frozenset[str] = frozenset({
+    "campaign_lease",
+    "batch_preauthorized",
+}) | _BYPASS_FLAGS
+_FORBIDDEN_PLAN_KEYS_COMPACT: frozenset[str] = frozenset(k.replace("_", "") for k in _FORBIDDEN_PLAN_KEYS)
 _REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s,;\"']+"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"(?i)((?:x-goog-api-key|x-api-key|api[_-]?key)\s*[:=]\s*)[^\s,;\"'&]+"),
+    re.compile(r"(?i)((?:x-goog-api-key|x-api-key|api[_-]?key)[\"']?\s*[:=]\s*[\"']?)[^\s,;\"'&]+"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bxai-[A-Za-z0-9_-]{12,}\b"),
@@ -140,6 +150,9 @@ def redact_secrets(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
     for sec in extra_secrets:
         if sec:
             out = out.replace(sec, "[REDACTED]")
+            quoted = urllib.parse.quote(sec, safe="")
+            if quoted and quoted != sec:
+                out = out.replace(quoted, "[REDACTED]")
     for pat in _REDACT_PATTERNS:
         if pat.groups >= 1:
             out = pat.sub(r"\1[REDACTED]", out)
@@ -169,8 +182,10 @@ def validate_provider_base_url(provider_id: str, raw_url: str) -> str:
     scheme = parsed.scheme.lower()
     if scheme not in ("https", "http"):
         raise PlannerError("PROVIDER_URL_INVALID", f"Unsupported URL scheme '{scheme}' for '{provider_id}'")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise PlannerError("PROVIDER_URL_INVALID", "Embedded credentials in provider URL are forbidden")
+    if parsed.fragment:
+        raise PlannerError("PROVIDER_URL_INVALID", "URL fragments are forbidden in provider base URL")
     if not parsed.hostname:
         raise PlannerError("PROVIDER_URL_INVALID", f"Missing hostname in provider URL for '{provider_id}'")
     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
@@ -192,37 +207,74 @@ def validate_provider_base_url(provider_id: str, raw_url: str) -> str:
 
 
 def _reject_lease_or_bypass(obj: Any, where: str = "plan", _depth: int = 0) -> None:
-    if _depth > 20:
-        raise PlannerError("PLAN_INVALID", f"Plan exceeds max nesting depth at {where}")
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            kl = str(k).strip().lower()
-            if kl in ("campaign_lease", "batch_preauthorized") or kl in _BYPASS_FLAGS:
-                raise PlannerError(
-                    "AUTO_APPROVAL_FORBIDDEN",
-                    f"Planner must never emit '{kl}' at {where} (owner approval required)",
-                )
-            _reject_lease_or_bypass(v, f"{where}.{kl}", _depth + 1)
-    elif isinstance(obj, list):
-        for idx, item in enumerate(obj):
-            _reject_lease_or_bypass(item, f"{where}[{idx}]", _depth + 1)
+    try:
+        reject_bypass_flags(obj, where)
+    except ValueError as exc:
+        raise PlannerError("AUTO_APPROVAL_FORBIDDEN", str(exc)) from None
+
+    def _walk(node: Any, path: str, depth: int) -> None:
+        if depth > 24:
+            raise PlannerError("PLAN_INVALID", f"Plan exceeds max nesting depth at {path}")
+        if isinstance(node, dict):
+            for k, v in node.items():
+                clean_k = _strip_invisible(str(k)).strip()
+                snake_k = _norm_key_snake(clean_k)
+                compact_k = snake_k.replace("_", "")
+                if snake_k in _FORBIDDEN_PLAN_KEYS or compact_k in _FORBIDDEN_PLAN_KEYS_COMPACT:
+                    raise PlannerError(
+                        "AUTO_APPROVAL_FORBIDDEN",
+                        f"Planner must never emit '{snake_k}' at {path} (owner approval required)",
+                    )
+                _walk(v, f"{path}.{snake_k}", depth + 1)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]", depth + 1)
+
+    _walk(obj, where, _depth)
 
 
 def _validate_plan_coords(plan: dict[str, Any]) -> None:
-    def _walk(node: Any) -> None:
+    def _walk(node: Any, inherited_space: str = "", depth: int = 0) -> None:
+        if depth > 20:
+            raise PlannerError("PLAN_INVALID", "Plan exceeds max nesting depth")
         if isinstance(node, dict):
-            space = str(node.get("coord_space") or "").strip().lower()
-            if space == "norm1000":
+            raw_space = node.get("coord_space")
+            if raw_space is not None and not isinstance(raw_space, str):
+                raise ValueError("COORD_INVALID: coord_space must be a string")
+            cur_space = (
+                raw_space.strip().lower()
+                if isinstance(raw_space, str) and raw_space.strip()
+                else inherited_space
+            )
+            if cur_space == "norm1000":
                 for k in ("x", "y", "x1", "y1", "x2", "y2"):
                     if k in node and node[k] is not None:
                         validate_norm1000_value(node[k], k)
+                if "bounds" in node and node["bounds"] is not None:
+                    b = node["bounds"]
+                    if not isinstance(b, list) or len(b) != 4:
+                        raise ValueError("COORD_INVALID: bounds must be a 4-element array in norm1000")
+                    for idx, bv in enumerate(b):
+                        validate_norm1000_value(bv, f"bounds[{idx}]")
+            elif "bounds" in node and node["bounds"] is not None:
+                b = node["bounds"]
+                if not isinstance(b, list) or len(b) != 4:
+                    raise ValueError("COORD_INVALID: bounds must be a 4-element array")
             for v in node.values():
-                _walk(v)
+                _walk(v, cur_space, depth + 1)
         elif isinstance(node, list):
             for item in node:
-                _walk(item)
+                _walk(item, inherited_space, depth + 1)
 
     _walk(plan)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise PlannerError(
+            "PROVIDER_REDIRECT_FORBIDDEN",
+            "Provider HTTP redirect refused to prevent credential forwarding or downgrade",
+        )
 
 
 def _read_bounded_bytes(resp: Any, limit: int) -> bytes:
@@ -357,10 +409,19 @@ class HttpBYOKPlanner:
                 else self.profile.default_base_url
             )
         )
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(float(timeout_s))
+            or float(timeout_s) <= 0.0
+        ):
+            raise PlannerError("PROVIDER_CONFIG_INVALID", "timeout_s must be a finite positive number")
+        if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
+            raise PlannerError("PROVIDER_CONFIG_INVALID", "max_response_bytes must be a positive integer")
         self.base_url = validate_provider_base_url(provider_id, raw_base)
         self._api_key = resolved_key
         self.timeout_s = float(timeout_s)
-        self.max_response_bytes = int(max_response_bytes)
+        self.max_response_bytes = max_response_bytes
         self.ca_file = ca_file
 
     def _endpoint_and_body(
@@ -455,8 +516,12 @@ class HttpBYOKPlanner:
         req = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
         ctx = ssl.create_default_context(cafile=self.ca_file) if self.ca_file else ssl.create_default_context()
         extra_sec = (self._api_key,) if self._api_key else ()
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx),
+            _NoRedirectHandler(),
+        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s, context=ctx) as resp:
+            with opener.open(req, timeout=self.timeout_s) as resp:
                 raw = _read_bounded_bytes(resp, self.max_response_bytes)
         except urllib.error.HTTPError as he:
             detail = ""

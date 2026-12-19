@@ -4286,14 +4286,22 @@ async def _execute_drive_task_payload(
             "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
             include_output_none=True,
         )
-    raw_goal_early = task_doc.get("goal")
-    if isinstance(raw_goal_early, str) and raw_goal_early.strip() and not _legacy_goal_enabled():
-        return _drive_error_result(
-            task_id,
-            "LEGACY_GOAL_DISABLED: Drive 'goal' execution requires CHAOS_ALLOW_LEGACY_GOAL=1 and CHAOS_REQUIRE_E2EE_V2 unset",
-            error_code="LEGACY_GOAL_DISABLED",
-            include_approvals=True,
-        )
+    if "goal" in task_doc and task_doc.get("goal") is not None:
+        raw_goal_early = task_doc.get("goal")
+        if not _legacy_goal_enabled():
+            return _drive_error_result(
+                task_id,
+                "LEGACY_GOAL_DISABLED: Drive 'goal' execution requires CHAOS_ALLOW_LEGACY_GOAL=1 and CHAOS_REQUIRE_E2EE_V2 unset",
+                error_code="LEGACY_GOAL_DISABLED",
+                include_approvals=True,
+            )
+        if not isinstance(raw_goal_early, str):
+            return _drive_error_result(
+                task_id,
+                "PAYLOAD_INVALID: Drive 'goal' must be a string",
+                error_code="PAYLOAD_INVALID",
+                include_approvals=True,
+            )
     try:
         top_doc = (
             {k: v for k, v in task_doc.items() if k != "item_groups"}

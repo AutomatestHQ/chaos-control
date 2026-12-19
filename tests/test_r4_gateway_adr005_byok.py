@@ -8,19 +8,25 @@ Relay /goal opt-in gate, and PR #67 F13 parity.
 from __future__ import annotations
 
 import asyncio
+import base64
+import http.client
 import http.server
 import importlib.util
 import io
 import json
 import os
 import re
+import shutil
+import socket
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -149,6 +155,121 @@ class _LoopbackMockProvider:
         self._thread.join(timeout=2.0)
 
 
+def _copy_gate_fixture(dst_root: Path) -> None:
+    rels = (
+        "core/__init__.py",
+        "core/version.py",
+        "core/campaign_runner.py",
+        "core/planner_adapter.py",
+        "core/tool_registry.py",
+        "mcp_server.py",
+        "security/__init__.py",
+        "security/chaos_crypto.py",
+        "scripts/chaos_control.py",
+        "scripts/ci/check_single_approval_law.py",
+        "relay-server/chaos_control_relay.py",
+        "desktop-agent/chaos_desktop_daemon.py",
+        "desktop-agent/shaft_mcp_bridge.py",
+        "gemini-client/chaos_control_client.py",
+        "skills/chaos-control/SKILL.md",
+        "android-app/src/main/java/org/automatest/chaoscontrol/ChaosEnvelopeVerifier.java",
+        "android-app/src/main/java/org/automatest/chaoscontrol/ShaftMcpMobileAdapter.java",
+        "android-app/src/main/java/org/automatest/chaoscontrol/ChaosRelayService.java",
+    )
+    for rel in rels:
+        src = REPO_ROOT / rel
+        if not src.exists():
+            continue
+        dst = dst_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def _run_ci_gate(repo_root: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "ci" / "check_single_approval_law.py"), "--repo-root", str(repo_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _find_android_api36_tools() -> tuple[Path, Path, Path, Path]:
+    sdk_candidates = [
+        os.environ.get("ANDROID_SDK_ROOT", ""),
+        os.environ.get("ANDROID_HOME", ""),
+        "/tmp/android-sdk",
+        "/usr/local/lib/android/sdk",
+    ]
+    for raw in sdk_candidates:
+        if not raw:
+            continue
+        sdk = Path(raw)
+        bt = sdk / "build-tools" / "36.0.0"
+        plat = sdk / "platforms" / "android-36" / "android.jar"
+        shizuku = Path(os.environ.get("SHIZUKU_LIBS_DIR", "/tmp/shizuku-libs"))
+        if bt.is_dir() and plat.is_file() and shizuku.is_dir():
+            return bt, plat, shizuku, sdk
+    raise FileNotFoundError("Android API 36 SDK build-tools/36.0.0, platforms/android-36, or SHIZUKU_LIBS_DIR not found")
+
+
+class _RedirectMockProvider:
+    def __init__(self, target_url: str, status: int = 302) -> None:
+        self.target_url = target_url
+        self.status = status
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(clen)
+                self.send_response(outer.status)
+                self.send_header("Location", outer.target_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        self._srv = Server(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+        self._thread.join(timeout=2.0)
+
+
+def _http_raw_request(host: str, port: int, path: str, body: bytes, headers: dict[str, str] | list[tuple[str, str]]) -> tuple[int, str]:
+    conn = http.client.HTTPConnection(host, port, timeout=5.0)
+    try:
+        conn.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
+        items = headers.items() if isinstance(headers, dict) else headers
+        for k, v in items:
+            conn.putheader(k, v)
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8", errors="replace")
+    finally:
+        conn.close()
+
+
+def _http_raw_socket_status(host: str, port: int, raw_req: bytes) -> int:
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        sock.sendall(raw_req)
+        data = sock.recv(1024).decode("latin-1", errors="replace")
+    first_line = data.splitlines()[0] if data else ""
+    parts = first_line.split()
+    return int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+
+
 class Round4AllowlistAndAdr005Tests(unittest.TestCase):
     def test_four_way_allowlist_and_f13_mutating_parity(self) -> None:
         verifier_src = _JAVA_VERIFIER.read_text(encoding="utf-8")
@@ -215,6 +336,47 @@ class Round4AllowlistAndAdr005Tests(unittest.TestCase):
         gate = _load_mod("ci_gate_mod", REPO_ROOT / "scripts" / "ci" / "check_single_approval_law.py")
         self.assertEqual(gate.audit_single_approval_law(REPO_ROOT), [])
 
+        # F10 negative drift-injection tests on isolated temp copies
+        with tempfile.TemporaryDirectory() as td:
+            f13_root = Path(td) / "f13"
+            _copy_gate_fixture(f13_root)
+            relay_p = f13_root / "relay-server" / "chaos_control_relay.py"
+            relay_src = relay_p.read_text(encoding="utf-8")
+            mutated = relay_src.replace('"desktop.act_background", ', "", 1)
+            self.assertNotEqual(mutated, relay_src)
+            relay_p.write_text(mutated, encoding="utf-8")
+            res = _run_ci_gate(f13_root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("_FALLBACK_MUTATING_OPS", res.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            adr_root = Path(td) / "adr005"
+            _copy_gate_fixture(adr_root)
+            cc_p = adr_root / "security" / "chaos_crypto.py"
+            cc_src = cc_p.read_text(encoding="utf-8")
+            mutated = cc_src.replace("MAX_EXECUTION_GATE_APPROVALS = 1", "MAX_EXECUTION_GATE_APPROVALS = 2", 1)
+            self.assertNotEqual(mutated, cc_src)
+            cc_p.write_text(mutated, encoding="utf-8")
+            res = _run_ci_gate(adr_root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("MAX_EXECUTION_GATE_APPROVALS", res.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            reg_root = Path(td) / "reg"
+            _copy_gate_fixture(reg_root)
+            reg_p = reg_root / "core" / "tool_registry.py"
+            reg_src = reg_p.read_text(encoding="utf-8")
+            mutated = reg_src.replace(
+                '"device.guide",\n        "Return secret-free Markdown',
+                '"device.guide_drifted",\n        "Return secret-free Markdown',
+                1,
+            )
+            self.assertNotEqual(mutated, reg_src)
+            reg_p.write_text(mutated, encoding="utf-8")
+            res = _run_ci_gate(reg_root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("tool_registry.py", res.stderr)
+
 
 class Round4ToolRegistryAndClientTests(unittest.TestCase):
     def test_tool_registry_parity_and_deterministic_exporters(self) -> None:
@@ -230,6 +392,8 @@ class Round4ToolRegistryAndClientTests(unittest.TestCase):
         self.assertIn("/tools/device.capabilities", oa31["paths"])
         self.assertIn("/tools/campaign.execute_approved", oa31["paths"])
         self.assertEqual(oa31["components"]["schemas"]["CoordSpace"]["enum"], ["px", "dp", "norm1000"])
+        self.assertEqual(oa31["components"]["securitySchemes"]["bearerAuth"], {"type": "http", "scheme": "bearer"})
+        self.assertEqual(oa31["security"], [{"bearerAuth": []}])
 
         mcp_tools = tr.export_mcp_tools()
         mcp_names = {t["name"] for t in mcp_tools}
@@ -322,28 +486,99 @@ class Round4ToolRegistryAndClientTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CHAOS_CONTROL_RELAY_URL": "http://127.0.0.1:9", "CHAOS_CONTROL_SECRET": _TEST_SECRET}):
             with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
                 gc.main(["--coord-space", "norm1000", "tap", "1200", "500"])
+            # Non-integral px coordinate rejected before HTTP dispatch
+            with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
+                gc.main(["--coord-space", "px", "tap", "10.5", "20"])
+            # Valid float norm1000 coordinates accepted and forwarded for tap/swipe
+            captured: list[dict[str, Any]] = []
+            def _fake_http(method: str, url: str, secret: str, payload: dict[str, Any] | None = None, ca_file: str | None = None) -> dict[str, Any]:
+                captured.append(dict(payload or {}))
+                return {"ok": True}
+            with mock.patch.object(gc, "_http_json", side_effect=_fake_http), tempfile.TemporaryDirectory() as td2:
+                lease_path = Path(td2) / "lease.json"
+                now_ms = int(round(time.time() * 1000))
+                lease = CampaignRunner().seal_lease(
+                    {"steps": [{"cmd": "tap"}]},
+                    campaign_id="cli-norm1000",
+                    target_nickname="phone",
+                    target_slot="mobile",
+                    target_device_spki_sha256="b" * 64,
+                    now_ms=now_ms,
+                )
+                lease_path.write_text(json.dumps(lease.to_wire_dict()), encoding="utf-8")
+                self.assertEqual(gc.main(["--coord-space", "norm1000", "--campaign-lease", str(lease_path), "tap", "500.5", "250.25"]), 0)
+                self.assertEqual(gc.main(["--coord-space", "norm1000", "swipe", "100.5", "200.25", "800.75", "900.5"]), 0)
+            self.assertEqual(captured[0]["coord_space"], "norm1000")
+            self.assertEqual(captured[0]["x"], 500.5)
+            self.assertEqual(captured[0]["y"], 250.25)
+            self.assertEqual(captured[1]["coord_space"], "norm1000")
+            self.assertEqual(captured[1]["x1"], 100.5)
+            self.assertEqual(captured[1]["y2"], 900.5)
 
 
 class Round4McpServerTests(unittest.TestCase):
-    def _make_signed_lease(self, item_groups: list[dict[str, Any]]) -> dict[str, Any]:
-        plan = {"campaign_id": "mcp-camp-1", "item_groups": item_groups}
-        lease = CampaignRunner().seal_lease(
-            plan,
-            campaign_id="mcp-camp-1",
+    def setUp(self) -> None:
+        self._vault_td = tempfile.TemporaryDirectory()
+        self.vault = cc.generate_owner_vault(self._vault_td.name)
+        self.owner_spki_der = base64.b64decode(self.vault["owner_pub_spki_b64"])
+
+    def tearDown(self) -> None:
+        self._vault_td.cleanup()
+
+    def _make_signed_campaign(
+        self,
+        item_groups: list[dict[str, Any]],
+        *,
+        slot: str = "desktop",
+        campaign_id: str = "mcp-camp-1",
+        now_ms: int | None = None,
+        ttl_ms: int = 120_000,
+        wave_index: int = 0,
+        max_waves: int = 1,
+        plan_digest_override: str | None = None,
+        seq: int = 1,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        eff_now = int(round(time.time() * 1000)) if now_ms is None else now_ms
+        task_payload = {"item_groups": item_groups}
+        steps_sha = cc.compute_steps_sha256(task_payload)
+        plan_sha = plan_digest_override or cc.compute_plan_digest_sha256(item_groups)
+        lease = cc.CampaignApprovalLease(
+            campaign_id=campaign_id,
+            plan_digest_sha256=plan_sha,
+            steps_sha256=steps_sha,
+            issued_at_ms=eff_now,
+            expires_at_ms=eff_now + ttl_ms,
             target_nickname="desk",
-            target_slot="desktop",
+            target_slot=slot,
             target_device_spki_sha256="a" * 64,
+            wave_index=wave_index,
+            max_waves=max_waves,
         )
-        return lease.to_wire_dict()
+        env = cc.seal_task_envelope_v3(
+            task_payload,
+            self.vault,
+            target_nickname="desk",
+            target_slot=slot,
+            target_device_spki_sha256="a" * 64,
+            batch_preauthorized=True,
+            seq=seq,
+            ttl_ms=ttl_ms,
+            now_ms=eff_now,
+            phase="EXECUTE_SILENTLY",
+            campaign_lease=lease,
+        )
+        return lease.to_wire_dict(), env
 
     def test_stdio_protocol_and_lease_enforcement(self) -> None:
         executed: list[dict[str, Any]] = []
         dispatcher = mcp_server.ChaosMcpDispatcher(
             slot="desktop",
+            owner_spki_der=self.owner_spki_der,
+            expected_owner_hash=self.vault["owner_hash"],
             execute_campaign_fn=lambda args: (executed.append(args) or {"ok": True, "executed": True}),
         )
         groups = [{"item_id": "g1", "steps": [{"cmd": "ui.tree"}]}]
-        lease = self._make_signed_lease(groups)
+        lease, env = self._make_signed_campaign(groups)
 
         msgs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
@@ -355,7 +590,7 @@ class Round4McpServerTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "campaign.plan_dry_run", "arguments": {"plan": {"steps": [{"cmd": "ui.tap", "text": "Pay now"}]}}}},
             {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "tap", "arguments": {"x": 10, "y": 20}}},
             {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "campaign.execute_approved", "arguments": {"item_groups": groups}}},
-            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "campaign.execute_approved", "arguments": {"campaign_lease": lease, "item_groups": groups}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "campaign.execute_approved", "arguments": {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups}}},
         ]
         in_buf = io.StringIO("\n".join(json.dumps(m) for m in msgs) + "\n")
         out_buf = io.StringIO()
@@ -377,8 +612,175 @@ class Round4McpServerTests(unittest.TestCase):
         self.assertTrue(resps[9]["result"]["structuredContent"]["executed"])
         self.assertEqual(len(executed), 1)
 
+    def test_f1_campaign_lease_crypto_expiry_digest_replay(self) -> None:
+        groups = [{"item_id": "g1", "steps": [{"cmd": "ui.tree"}]}]
+        lease, env = self._make_signed_campaign(groups)
+
+        def _call(disp: mcp_server.ChaosMcpDispatcher, arguments: dict[str, Any]) -> dict[str, Any]:
+            resp = disp.handle_message({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "campaign.execute_approved", "arguments": arguments},
+            })
+            assert resp is not None
+            return resp
+
+        # Unconfigured verifier fails closed
+        d_unconf = mcp_server.ChaosMcpDispatcher(slot="desktop", execute_campaign_fn=lambda a: {"ok": True})
+        r_unconf = _call(d_unconf, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+        self.assertEqual(r_unconf["result"]["structuredContent"]["error_code"], "VERIFIER_UNCONFIGURED")
+
+        # Missing envelope_v3 fails closed
+        d_ok = mcp_server.ChaosMcpDispatcher(
+            slot="desktop",
+            owner_spki_der=self.owner_spki_der,
+            expected_owner_hash=self.vault["owner_hash"],
+            execute_campaign_fn=lambda a: {"ok": True},
+        )
+        r_no_env = _call(d_ok, {"campaign_lease": lease, "item_groups": groups})
+        self.assertEqual(r_no_env["result"]["structuredContent"]["error_code"], "ENVELOPE_MISSING")
+
+        # Forged signature fails closed
+        forged_env = dict(env)
+        sig_raw = bytearray(base64.b64decode(env["sig_b64"]))
+        sig_raw[-1] ^= 0x01
+        forged_env["sig_b64"] = base64.b64encode(bytes(sig_raw)).decode("ascii")
+        r_forged = _call(d_ok, {"campaign_lease": lease, "envelope_v3": forged_env, "item_groups": groups})
+        self.assertEqual(r_forged["result"]["structuredContent"]["error_code"], "SIGNATURE_INVALID")
+
+        # Expired lease fails closed
+        old_now = int(round(time.time() * 1000)) - 200_000
+        exp_lease, exp_env = self._make_signed_campaign(groups, campaign_id="camp-exp", now_ms=old_now, ttl_ms=60_000)
+        r_exp = _call(d_ok, {"campaign_lease": exp_lease, "envelope_v3": exp_env, "item_groups": groups})
+        self.assertEqual(r_exp["result"]["structuredContent"]["error_code"], "TTL_EXPIRED")
+
+        # Future issued_at_ms > now + 300_000 fails closed via callback path
+        d_cb = mcp_server.ChaosMcpDispatcher(
+            slot="desktop",
+            envelope_verifier_fn=lambda e, a: {"verified": True},
+            execute_campaign_fn=lambda a: {"ok": True},
+        )
+        fut_now = int(round(time.time() * 1000)) + 400_000
+        fut_lease, fut_env = self._make_signed_campaign(groups, campaign_id="camp-fut", now_ms=fut_now, ttl_ms=60_000)
+        r_fut = _call(d_cb, {"campaign_lease": fut_lease, "envelope_v3": fut_env, "item_groups": groups})
+        self.assertEqual(r_fut["result"]["structuredContent"]["error_code"], "CLOCK_SKEW_EXCEEDED")
+
+        # Empty steps_sha256 fails closed
+        empty_sha_lease = dict(lease, steps_sha256="")
+        r_empty = _call(d_cb, {"campaign_lease": empty_sha_lease, "envelope_v3": env, "item_groups": groups})
+        self.assertEqual(r_empty["result"]["structuredContent"]["error_code"], "CAMPAIGN_LEASE_INVALID")
+
+        # Tampered payload fails digest check
+        tampered_groups = [{"item_id": "g1", "steps": [{"cmd": "ping"}]}]
+        r_tamper = _call(d_ok, {"campaign_lease": lease, "envelope_v3": env, "item_groups": tampered_groups})
+        self.assertEqual(r_tamper["result"]["structuredContent"]["error_code"], "STEPS_DIGEST_MISMATCH")
+
+        # Forbidden 'cmd' and unexpected key in execute_approved args
+        r_cmd = _call(d_ok, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups, "cmd": "ping"})
+        self.assertEqual(r_cmd["error"]["code"], -32602)
+        self.assertEqual(r_cmd["error"]["data"]["error_code"], "PAYLOAD_INVALID")
+        r_extra = _call(d_ok, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups, "extra": 1})
+        self.assertEqual(r_extra["result"]["structuredContent"]["error_code"], "PAYLOAD_INVALID")
+
+        # Target slot mismatch between envelope and dispatcher fails closed
+        mob_lease, mob_env = self._make_signed_campaign(groups, slot="mobile", campaign_id="camp-slot")
+        r_slot = _call(d_ok, {"campaign_lease": mob_lease, "envelope_v3": mob_env, "item_groups": groups})
+        self.assertEqual(r_slot["result"]["structuredContent"]["error_code"], "TARGET_DEVICE_MISMATCH")
+
+        # Replay of identical lease fails with APPROVAL_BUDGET_EXCEEDED
+        r_first = _call(d_ok, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+        self.assertFalse(r_first["result"]["isError"])
+        r_replay = _call(d_ok, {"campaign_lease": lease, "envelope_v3": env, "item_groups": groups})
+        self.assertEqual(r_replay["result"]["structuredContent"]["error_code"], "APPROVAL_BUDGET_EXCEEDED")
+
+        # Duplicate campaign_id with mismatched plan_digest_sha256 fails with APPROVAL_BUDGET_EXCEEDED
+        l_bad_plan, e_bad_plan = self._make_signed_campaign(
+            groups,
+            campaign_id="mcp-camp-1",
+            plan_digest_override="f" * 64,
+            seq=2,
+        )
+        r_plan_mismatch = _call(d_ok, {"campaign_lease": l_bad_plan, "envelope_v3": e_bad_plan, "item_groups": groups})
+        self.assertEqual(r_plan_mismatch["result"]["structuredContent"]["error_code"], "APPROVAL_BUDGET_EXCEEDED")
+
+    def test_f2_cmd_overwrite_and_slot_enforcement(self) -> None:
+        called: list[tuple[str, dict[str, Any]]] = []
+        d_mob = mcp_server.ChaosMcpDispatcher(
+            slot="mobile",
+            execute_readonly_fn=lambda name, args: (called.append((name, args)) or {"ok": True}),
+        )
+        r_cmd = d_mob.handle_message({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "swipe", "arguments": {"cmd": "ping", "x1": 0, "y1": 0, "x2": 10, "y2": 10, "duration_ms": 10}},
+        })
+        assert r_cmd is not None
+        self.assertEqual(r_cmd["error"]["code"], -32602)
+        self.assertEqual(r_cmd["error"]["data"]["error_code"], "PAYLOAD_INVALID")
+        self.assertEqual(called, [])
+
+        # Desktop-only read-only tool rejected on mobile slot directly and in investigate_readonly
+        r_desk_direct = d_mob.handle_message({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "desktop.window_list", "arguments": {}},
+        })
+        assert r_desk_direct is not None
+        self.assertTrue(r_desk_direct["result"]["isError"])
+        self.assertEqual(r_desk_direct["result"]["structuredContent"]["error_code"], "PHASE0_MUTATION_FORBIDDEN")
+
+        r_desk_inv = d_mob.handle_message({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "investigate_readonly", "arguments": {"steps": [{"cmd": "desktop.window_list"}]}},
+        })
+        assert r_desk_inv is not None
+        self.assertTrue(r_desk_inv["result"]["isError"])
+        self.assertEqual(r_desk_inv["result"]["structuredContent"]["error_code"], "PHASE0_MUTATION_FORBIDDEN")
+        self.assertEqual(called, [])
+
+    def test_f6_stdio_oversized_line_drains_tail(self) -> None:
+        dispatcher = mcp_server.ChaosMcpDispatcher(slot="desktop")
+        smuggled = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+        oversized = ("{" + ('"a":"' + "x" * (mcp_server.MAX_MCP_MESSAGE_BYTES + 200)) + '"}' + smuggled + "\n")
+        next_ok = json.dumps({"jsonrpc": "2.0", "id": 100, "method": "ping"}) + "\n"
+
+        # Binary stream (BytesIO mirroring stdin.buffer)
+        out_bin = io.StringIO()
+        self.assertEqual(
+            mcp_server.serve_stdio(dispatcher, in_stream=io.BytesIO((oversized + next_ok).encode("utf-8")), out_stream=out_bin),
+            0,
+        )
+        resps_bin = [json.loads(line) for line in out_bin.getvalue().splitlines()]
+        self.assertEqual(len(resps_bin), 2)
+        self.assertEqual(resps_bin[0]["error"]["code"], -32600)
+        self.assertEqual(resps_bin[1]["id"], 100)
+        self.assertNotIn(99, [r.get("id") for r in resps_bin])
+
+        # Text stream multi-byte UTF-8 overflow (char count < limit, byte count > limit)
+        utf8_chars = "\u00e9" * (mcp_server.MAX_MCP_MESSAGE_BYTES // 2 + 500)
+        utf8_oversized = f'{{"pad":"{utf8_chars}"}}{smuggled}\n'
+        self.assertLess(len(utf8_oversized), mcp_server.MAX_MCP_MESSAGE_BYTES)
+        self.assertGreater(len(utf8_oversized.encode("utf-8")), mcp_server.MAX_MCP_MESSAGE_BYTES)
+        out_txt = io.StringIO()
+        self.assertEqual(
+            mcp_server.serve_stdio(dispatcher, in_stream=io.StringIO(utf8_oversized + next_ok), out_stream=out_txt),
+            0,
+        )
+        resps_txt = [json.loads(line) for line in out_txt.getvalue().splitlines()]
+        self.assertEqual(len(resps_txt), 2)
+        self.assertEqual(resps_txt[0]["error"]["code"], -32600)
+        self.assertEqual(resps_txt[1]["id"], 100)
+
     def test_http_loopback_only_and_constant_time_bearer_auth(self) -> None:
-        dispatcher = mcp_server.ChaosMcpDispatcher(slot="mobile")
+        dispatcher = mcp_server.ChaosMcpDispatcher(
+            slot="mobile",
+            execute_readonly_fn=lambda name, args: (_ for _ in ()).throw(RuntimeError("secret-db-password-xyz")),
+        )
         for bad_host in ("0.0.0.0", "::", "192.168.1.5", "example.com"):
             with self.assertRaisesRegex(ValueError, "MCP_NON_LOOPBACK_FORBIDDEN"):
                 mcp_server.create_http_server(dispatcher, host=bad_host, port=0, bearer_token="tok-0123456789abcdef")
@@ -391,8 +793,10 @@ class Round4McpServerTests(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+            port = srv.server_address[1]
+            url = f"http://127.0.0.1:{port}/mcp"
             body = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            body_bytes = json.dumps(body).encode("utf-8")
             c_no, _ = _http_post_raw(url, body)
             self.assertEqual(c_no, 401)
             c_bad, _ = _http_post_raw(url, body, {"Authorization": "Bearer wrong-token-000000000"})
@@ -400,6 +804,50 @@ class Round4McpServerTests(unittest.TestCase):
             c_ok, r_ok = _http_post_raw(url, body, {"Authorization": f"Bearer {token}"})
             self.assertEqual(c_ok, 200)
             self.assertEqual(r_ok["result"], {})
+
+            # F9 HTTP header hardening
+            c_host, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": "evil.example.com", "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
+            self.assertEqual(c_host, 400)
+            c_port, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": "127.0.0.1:1", "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
+            self.assertEqual(c_port, 400)
+            c_te, _ = _http_raw_request("127.0.0.1", port, "/mcp", b"0\r\n\r\n", {"Host": f"127.0.0.1:{port}", "Transfer-Encoding": "chunked", "Authorization": f"Bearer {token}"})
+            self.assertEqual(c_te, 400)
+            c_dup_auth, _ = _http_raw_request(
+                "127.0.0.1", port, "/mcp", body_bytes,
+                [("Host", f"127.0.0.1:{port}"), ("Authorization", f"Bearer {token}"), ("Authorization", "Bearer extra"), ("Content-Length", str(len(body_bytes)))],
+            )
+            self.assertEqual(c_dup_auth, 401)
+            for bad_cl in ("10a", "+10"):
+                c_cl, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": f"127.0.0.1:{port}", "Authorization": f"Bearer {token}", "Content-Length": bad_cl})
+                self.assertEqual(c_cl, 400)
+            raw_ar_cl = (
+                f"POST /mcp HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Authorization: Bearer {token}\r\n"
+                f"Content-Length: \u0661\u0660\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8") + body_bytes
+            self.assertEqual(_http_raw_socket_status("127.0.0.1", port, raw_ar_cl), 400)
+
+            # F9 callback exception safety + plan_dry_run slot validation
+            c_cb, r_cb = _http_post_raw(
+                url,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ping", "arguments": {}}},
+                {"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(c_cb, 200)
+            self.assertTrue(r_cb["result"]["isError"])
+            self.assertEqual(r_cb["result"]["structuredContent"]["error_code"], "EXECUTION_FAILED")
+            self.assertNotIn("secret-db-password-xyz", json.dumps(r_cb))
+
+            c_dry, r_dry = _http_post_raw(
+                url,
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "campaign.plan_dry_run", "arguments": {"plan": {"steps": []}, "slot": "tablet"}}},
+                {"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(c_dry, 200)
+            self.assertTrue(r_dry["result"]["isError"])
+            self.assertEqual(r_dry["result"]["structuredContent"]["error_code"], "INVALID_ARGUMENTS")
         finally:
             srv.shutdown()
             srv.server_close()
@@ -509,6 +957,164 @@ class Round4BYOKPlannerTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_f3_redirect_blocked_without_forwarding_auth(self) -> None:
+        target = _LoopbackMockProvider()
+        target.start()
+        try:
+            for status in (302, 307):
+                redir = _RedirectMockProvider(f"{target.base_url}/chat/completions", status=status)
+                redir.start()
+                try:
+                    local = pa.HttpBYOKPlanner(
+                        "local_openai_compat",
+                        base_url=redir.base_url,
+                        api_key="redirect-secret-token-xyz",
+                    )
+                    with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_REDIRECT_FORBIDDEN"):
+                        local.plan(goal="inspect", observation={}, tools=[])
+                finally:
+                    redir.stop()
+            self.assertEqual(target.requests, [])
+        finally:
+            target.stop()
+
+    def test_f5_f7_f8_hardening(self) -> None:
+        # F5: obfuscated bypass and lease keys rejected recursively
+        for bad_key in ("confirmRisky", "confirm-risky", "confirm\u200brisky", "campaignLease", "batch-preauthorized"):
+            with self.assertRaisesRegex(pa.PlannerError, "AUTO_APPROVAL_FORBIDDEN"):
+                pa.FakePlanner({bad_key: True}).plan(goal="x", observation={}, tools=[])
+            with self.assertRaisesRegex(pa.PlannerError, "AUTO_APPROVAL_FORBIDDEN"):
+                pa.FakePlanner({"steps": [{"cmd": "ui.tree", bad_key: True}]}).plan(goal="x", observation={}, tools=[])
+
+        # F7: JSON-quoted api_key and URL-encoded extra secret redacted
+        red_json = pa.redact_secrets('{"api_key": "plainNonSkSecret99", "x-api-key":"anotherPlainKey88"}')
+        self.assertNotIn("plainNonSkSecret99", red_json)
+        self.assertNotIn("anotherPlainKey88", red_json)
+        raw_sec = "tok/a+b=c?d"
+        encoded_sec = urllib.parse.quote(raw_sec, safe="")
+        red_enc = pa.redact_secrets(f"failed with {encoded_sec}", extra_secrets=(raw_sec,))
+        self.assertNotIn(encoded_sec, red_enc)
+        self.assertIn("[REDACTED]", red_enc)
+
+        # F8: empty userinfo '@', fragment, inherited coord_space, bounds, timeout_s, max_response_bytes
+        with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_URL_INVALID"):
+            pa.validate_provider_base_url("local_openai_compat", "http://:@127.0.0.1:11434/v1")
+        with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_URL_INVALID"):
+            pa.validate_provider_base_url("openai", "https://api.openai.com/v1#frag")
+        with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
+            pa.FakePlanner({"coord_space": "norm1000", "steps": [{"cmd": "ui.tap", "x": 1500, "y": 50}]}).plan(goal="x", observation={}, tools=[])
+        with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
+            pa.FakePlanner({"coord_space": "norm1000", "item_groups": [{"steps": [{"cmd": "ui.tap", "bounds": [0, 0, 1200, 100]}]}]}).plan(goal="x", observation={}, tools=[])
+        with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
+            pa.FakePlanner({"coord_space": "norm1000", "waves": [{"steps": [{"cmd": "ui.tap", "bounds": [0, 0, 100]}]}]}).plan(goal="x", observation={}, tools=[])
+        for bad_to in (0, -1, float("nan"), float("inf"), True):
+            with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_CONFIG_INVALID"):
+                pa.HttpBYOKPlanner("local_openai_compat", base_url="http://127.0.0.1:11434/v1", timeout_s=bad_to)
+        for bad_max in (0, -10, True, 1.5):
+            with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_CONFIG_INVALID"):
+                pa.HttpBYOKPlanner("local_openai_compat", base_url="http://127.0.0.1:11434/v1", max_response_bytes=bad_max)
+
+
+class Round4AndroidCoordSpaceTests(unittest.TestCase):
+    def test_f11_java_resolve_coord_px_api36(self) -> None:
+        bt_dir, plat_jar, shizuku_dir, _ = _find_android_api36_tools()
+        java_dir = REPO_ROOT / "android-app" / "src" / "main" / "java"
+        aidl_dir = REPO_ROOT / "android-app" / "src" / "main" / "aidl"
+        res_dir = REPO_ROOT / "android-app" / "src" / "main" / "res"
+        manifest = REPO_ROOT / "android-app" / "src" / "main" / "AndroidManifest.xml"
+        with tempfile.TemporaryDirectory() as td:
+            gen_dir = Path(td) / "gen"
+            cls_dir = Path(td) / "classes"
+            res_zip = Path(td) / "res.zip"
+            apk_tmp = Path(td) / "tmp.apk"
+            gen_dir.mkdir()
+            cls_dir.mkdir()
+            r_cmp = subprocess.run(
+                [str(bt_dir / "aapt2"), "compile", "--dir", str(res_dir), "-o", str(res_zip)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_cmp.returncode, 0, msg=r_cmp.stderr + r_cmp.stdout)
+            r_lnk = subprocess.run(
+                [
+                    str(bt_dir / "aapt2"), "link",
+                    "-I", str(plat_jar),
+                    "--manifest", str(manifest),
+                    "--java", str(gen_dir),
+                    "-o", str(apk_tmp),
+                    str(res_zip),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_lnk.returncode, 0, msg=r_lnk.stderr + r_lnk.stdout)
+            aidl_files = sorted(aidl_dir.rglob("*.aidl"))
+            for af in aidl_files:
+                r_aidl = subprocess.run(
+                    [str(bt_dir / "aidl"), f"-I{aidl_dir}", f"-o{gen_dir}", str(af)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r_aidl.returncode, 0, msg=r_aidl.stderr + r_aidl.stdout)
+            sources = [str(p) for p in sorted(java_dir.rglob("*.java"))] + [str(p) for p in sorted(gen_dir.rglob("*.java"))]
+            harness = Path(td) / "CoordHarness.java"
+            harness.write_text(
+                """package org.automatest.chaoscontrol;
+public final class CoordHarness {
+    private static void eq(int got, int exp, String label) {
+        if (got != exp) throw new AssertionError(label + ": got=" + got + " exp=" + exp);
+    }
+    private static void bad(Object val, String cs, int dim, int dpi, String label) {
+        try {
+            ChaosBgUserService.resolveCoordPx(val, cs, dim, dpi, "x");
+            throw new AssertionError(label + ": expected IllegalArgumentException");
+        } catch (IllegalArgumentException expected) {
+        }
+    }
+    public static void main(String[] args) {
+        eq(ChaosBgUserService.resolveCoordPx(345, "px", 1080, 450, "x"), 345, "px");
+        eq(ChaosBgUserService.resolveCoordPx(100, "dp", 1080, 320, "x"), 200, "dp");
+        eq(ChaosBgUserService.resolveCoordPx(0, "norm1000", 1080, 450, "x"), 0, "norm0");
+        eq(ChaosBgUserService.resolveCoordPx(500, "norm1000", 1080, 450, "x"), 540, "norm500");
+        eq(ChaosBgUserService.resolveCoordPx(500.5, "norm1000", 1080, 450, "x"), 541, "norm500.5");
+        eq(ChaosBgUserService.resolveCoordPx(1000, "norm1000", 1080, 450, "x"), 1079, "norm1000 clamp");
+        eq(ChaosBgUserService.resolveCoordPx(1000, "norm1000", 2340, 450, "y"), 2339, "norm1000 y clamp");
+        bad(-0.1, "norm1000", 1080, 450, "neg");
+        bad(1000.1, "norm1000", 1080, 450, "over");
+        bad(Double.NaN, "norm1000", 1080, 450, "nan");
+        bad(Double.POSITIVE_INFINITY, "norm1000", 1080, 450, "inf");
+        bad(Boolean.TRUE, "norm1000", 1080, 450, "bool");
+        bad("500", "norm1000", 1080, 450, "str");
+        bad(500, "em", 1080, 450, "bad_cs");
+        bad(500, "norm1000", 0, 450, "zero_dim");
+        System.out.println("COORD_HARNESS_OK");
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            sources.append(str(harness))
+            cp = os.pathsep.join([str(plat_jar), *[str(j) for j in sorted(shizuku_dir.glob("*.jar"))]])
+            r_javac = subprocess.run(
+                ["javac", "--release", "17", "-encoding", "UTF-8", "-cp", cp, "-d", str(cls_dir), *sources],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_javac.returncode, 0, msg=r_javac.stderr + r_javac.stdout)
+            run_cp = os.pathsep.join([str(cls_dir), cp])
+            r_run = subprocess.run(
+                ["java", "-cp", run_cp, "org.automatest.chaoscontrol.CoordHarness"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_run.returncode, 0, msg=r_run.stderr + r_run.stdout)
+            self.assertIn("COORD_HARNESS_OK", r_run.stdout)
+
 
 class Round4RelayLegacyGoalGateTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -557,6 +1163,14 @@ class Round4RelayLegacyGoalGateTests(unittest.IsolatedAsyncioTestCase):
         # Drive goal task fails closed with LEGACY_GOAL_DISABLED
         drv = await relay._execute_drive_task_payload(self.state, "t-drv-legacy", {"goal": "read screen"})
         self.assertEqual(drv.get("error_code"), "LEGACY_GOAL_DISABLED")
+
+        # F4: non-string Drive goal blocked with LEGACY_GOAL_DISABLED when disabled, PAYLOAD_INVALID when enabled
+        drv_arr = await relay._execute_drive_task_payload(self.state, "t-drv-arr", {"goal": ["read screen"]})
+        self.assertEqual(drv_arr.get("error_code"), "LEGACY_GOAL_DISABLED")
+        os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
+        os.environ.pop("CHAOS_REQUIRE_E2EE_V2", None)
+        drv_arr_en = await relay._execute_drive_task_payload(self.state, "t-drv-arr-en", {"goal": ["read screen"]})
+        self.assertEqual(drv_arr_en.get("error_code"), "PAYLOAD_INVALID")
 
         # Even if CHAOS_ALLOW_LEGACY_GOAL=1, CHAOS_REQUIRE_E2EE_V2=1 still disables /goal and Drive goal
         os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"

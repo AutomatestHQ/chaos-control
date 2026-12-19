@@ -458,8 +458,21 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             case "tap":
             case "ui.tap": {
                 int displayId = resolveTargetDisplayId(req);
-                int x = req.getInt("x");
-                int y = req.getInt("y");
+                String coordSpace;
+                try {
+                    coordSpace = parseCoordSpaceOrThrow(req);
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "INVALID_COORD_SPACE", iae.getMessage());
+                }
+                int x;
+                int y;
+                try {
+                    int[] metrics = "px".equals(coordSpace) ? null : queryDisplayMetrics(displayId);
+                    x = resolveCoordPx(req.opt("x"), coordSpace, metrics == null ? 0 : metrics[0], metrics == null ? 160 : metrics[2], "x");
+                    y = resolveCoordPx(req.opt("y"), coordSpace, metrics == null ? 0 : metrics[1], metrics == null ? 160 : metrics[2], "y");
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "COORD_INVALID", iae.getMessage());
+                }
                 boolean doubleTap = req.optBoolean("double", false);
                 long longPressMs = 0L;
                 if (req.has("long_press_ms")) {
@@ -492,12 +505,31 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 return attachPostStateIfRequested(resp, req, displayId, ownerPolicy);
             }
 
-            case "swipe": {
+            case "swipe":
+            case "ui.swipe": {
                 int displayId = resolveTargetDisplayId(req);
-                int x1 = req.getInt("x1");
-                int y1 = req.getInt("y1");
-                int x2 = req.getInt("x2");
-                int y2 = req.getInt("y2");
+                String coordSpace;
+                try {
+                    coordSpace = parseCoordSpaceOrThrow(req);
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "INVALID_COORD_SPACE", iae.getMessage());
+                }
+                int x1;
+                int y1;
+                int x2;
+                int y2;
+                try {
+                    int[] metrics = "px".equals(coordSpace) ? null : queryDisplayMetrics(displayId);
+                    int w = metrics == null ? 0 : metrics[0];
+                    int h = metrics == null ? 0 : metrics[1];
+                    int dpi = metrics == null ? 160 : metrics[2];
+                    x1 = resolveCoordPx(req.opt("x1"), coordSpace, w, dpi, "x1");
+                    y1 = resolveCoordPx(req.opt("y1"), coordSpace, h, dpi, "y1");
+                    x2 = resolveCoordPx(req.opt("x2"), coordSpace, w, dpi, "x2");
+                    y2 = resolveCoordPx(req.opt("y2"), coordSpace, h, dpi, "y2");
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "COORD_INVALID", iae.getMessage());
+                }
                 int dur = Math.max(50, Math.min(5000, req.optInt("duration_ms", 300)));
                 execSwipe(displayId, x1, y1, x2, y2, dur);
                 return attachPostStateIfRequested(
@@ -2690,6 +2722,58 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    private static String parseCoordSpaceOrThrow(JSONObject req) {
+        if (!req.has("coord_space") || req.isNull("coord_space")) {
+            return "px";
+        }
+        Object raw = req.opt("coord_space");
+        if (!(raw instanceof String)) {
+            throw new IllegalArgumentException("coord_space must be a string");
+        }
+        return AndroidTreeCompact.normalizeCoordSpace((String) raw);
+    }
+
+    static int resolveCoordPx(Object rawVal, String coordSpace, int dim, int dpi, String fieldName) {
+        if (rawVal == null || rawVal instanceof Boolean || !(rawVal instanceof Number)) {
+            throw new IllegalArgumentException(fieldName + " must be a finite non-boolean number");
+        }
+        double val = ((Number) rawVal).doubleValue();
+        if (!Double.isFinite(val)) {
+            throw new IllegalArgumentException(fieldName + " must be a finite number");
+        }
+        String cs = AndroidTreeCompact.normalizeCoordSpace(coordSpace);
+        if ("px".equals(cs)) {
+            long px = Math.round(val);
+            if (px < Integer.MIN_VALUE || px > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException(fieldName + " out of int range");
+            }
+            return (int) px;
+        }
+        if ("dp".equals(cs)) {
+            double scale = (dpi > 0 ? dpi : 160) / 160.0;
+            long px = Math.round(val * scale);
+            if (px < Integer.MIN_VALUE || px > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException(fieldName + " out of int range");
+            }
+            return (int) px;
+        }
+        if (dim <= 0) {
+            throw new IllegalArgumentException("Display dimension must be positive for norm1000");
+        }
+        if (val < 0.0 || val > 1000.0) {
+            throw new IllegalArgumentException(fieldName + " out of norm1000 range [0, 1000]");
+        }
+        long px = Math.round((val / 1000.0) * dim);
+        int maxIdx = dim - 1;
+        if (px < 0L) {
+            return 0;
+        }
+        if (px > maxIdx) {
+            return maxIdx;
+        }
+        return (int) px;
     }
 
     private static int[] queryDisplayMetrics(int displayId) {
