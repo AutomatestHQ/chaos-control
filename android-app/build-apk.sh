@@ -110,8 +110,26 @@ fi
 
 BUILD_DIR="$SCRIPT_DIR/build"
 VERIFIED_SHIZUKU_DIR="$BUILD_DIR/verified-shizuku"
-python3 -c 'import pathlib, shutil, sys; p = pathlib.Path(sys.argv[1]); shutil.rmtree(p, ignore_errors=True)' "$BUILD_DIR"
-mkdir -p "$BUILD_DIR/gen" "$BUILD_DIR/aidl-gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
+python3 - "$BUILD_DIR" <<'PY'
+import os
+import shutil
+import sys
+
+p = sys.argv[1]
+if os.path.lexists(p):
+    if os.path.islink(p):
+        print(f"[ERROR] Refusing symlinked build directory: {p}", file=sys.stderr)
+        sys.exit(1)
+    if not os.path.isdir(p):
+        print(f"[ERROR] Refusing non-directory build path: {p}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        shutil.rmtree(p)
+    except FileNotFoundError:
+        pass
+PY
+mkdir -m 0700 "$BUILD_DIR"
+mkdir -m 0700 "$BUILD_DIR/gen" "$BUILD_DIR/aidl-gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
 
 echo "[0/6] Verifying pinned Shizuku 13.1.5 JAR SHA-256 digests and version metadata..."
 python3 - "$SHIZUKU_LIBS" "$SHIZUKU_SHA256_MANIFEST" "$VERIFIED_SHIZUKU_DIR" <<'PY'

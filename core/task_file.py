@@ -99,6 +99,24 @@ def scan_task_payload(obj: Any, where: str = "task") -> None:
     _scan_task_obj(obj, where)
 
 
+def scan_bundle_payload(doc: dict[str, Any], where: str = "bundle") -> None:
+    """Scan a full bundle or lease document for secret keys, bypass flags, and invalid max_steps.
+
+    Excludes only the verified string header key ``envelope_v3.session_id`` so signed
+    ``ChaosEnvelope v3`` headers pass while all other ``envelope_v3`` fields remain scanned.
+    """
+    reject_bypass_flags(doc, where)
+    env = doc.get("envelope_v3")
+    if isinstance(env, dict):
+        filtered = dict(doc)
+        filtered["envelope_v3"] = {
+            k: v for k, v in env.items() if not (k == "session_id" and isinstance(v, str))
+        }
+    else:
+        filtered = doc
+    scan_task_payload(filtered, where)
+
+
 def load_task_file(path: str | Path) -> dict[str, Any]:
     """Load and validate a secret-free JSON task file using safe regular-file reads."""
     target = Path(path)

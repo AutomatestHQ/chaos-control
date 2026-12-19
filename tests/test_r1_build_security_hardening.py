@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import errno
 import hashlib
 import importlib.util
 import io
@@ -89,6 +90,8 @@ class BuildApkHardeningTests(unittest.TestCase):
         malformed_manifest: bool = False,
         symlink_manifest: bool = False,
         symlink_version: bool = False,
+        symlink_api_jar: bool = False,
+        fifo_api_jar: bool = False,
         include_zipalign_in_bt: bool = True,
     ) -> dict[str, Path]:
         app_dir = root / "android-app"
@@ -128,6 +131,12 @@ class BuildApkHardeningTests(unittest.TestCase):
             jar_p = libs_dir / name
             if tamper_api_jar and name == "shizuku-api.jar":
                 jar_p.write_bytes(payload[:-1] + bytes([payload[-1] ^ 0x01]))
+            elif symlink_api_jar and name == "shizuku-api.jar":
+                real_jar = root / "real-shizuku-api.jar"
+                real_jar.write_bytes(payload)
+                jar_p.symlink_to(real_jar)
+            elif fifo_api_jar and name == "shizuku-api.jar":
+                os.mkfifo(jar_p)
             else:
                 jar_p.write_bytes(payload)
             manifest_lines.append(f"{digest}  {name}")
@@ -236,19 +245,47 @@ class BuildApkHardeningTests(unittest.TestCase):
             self.assertFalse((fx["build_dir"] / "verified-shizuku" / "shizuku-api.jar").exists())
 
     def test_shizuku_manifest_rejects_bad_entries_and_symlinks(self) -> None:
-        for name, kwargs in (
-            ("dup", {"dup_manifest": True}),
-            ("extra", {"extra_manifest_line": f"{'a' * 64}  extra.jar"}),
-            ("malformed", {"malformed_manifest": True}),
-            ("symlink_manifest", {"symlink_manifest": True}),
-            ("symlink_version", {"symlink_version": True}),
-            ("traversal_version", {"app_version_src": 'APP_VERSION = "../evil"\n'}),
-            ("bad_ast_version", {"app_version_src": "APP_VERSION = 1 + 1\n"}),
+        eloop_msg = os.strerror(errno.ELOOP)
+        for name, kwargs, expected_errs in (
+            ("dup", {"dup_manifest": True}, ("Duplicate entry in SHA-256 manifest: shizuku-aidl.jar",)),
+            ("extra", {"extra_manifest_line": f"{'a' * 64}  extra.jar"}, ("Unexpected entry in SHA-256 manifest: extra.jar",)),
+            ("malformed", {"malformed_manifest": True}, ("Malformed SHA-256 manifest line",)),
+            ("symlink_manifest", {"symlink_manifest": True}, ("Cannot read SHA-256 manifest", eloop_msg)),
+            ("symlink_jar", {"symlink_api_jar": True}, ("Cannot stage Shizuku JAR", eloop_msg)),
+            ("fifo_jar", {"fifo_api_jar": True}, ("Cannot stage Shizuku JAR", "Not a regular file")),
+            ("symlink_version", {"symlink_version": True}, ("Cannot read version file", eloop_msg)),
+            ("traversal_version", {"app_version_src": 'APP_VERSION = "../evil"\n'}, ("Invalid APP_VERSION value: '../evil'",)),
+            ("bad_ast_version", {"app_version_src": "APP_VERSION = 1 + 1\n"}, ("APP_VERSION must be a string literal",)),
         ):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
                 fx = self._make_stub_build_fixture(Path(td), **kwargs)
                 p = self._run_stub_build(fx)
                 self.assertEqual(p.returncode, 1, msg=p.stderr)
+                for expected in expected_errs:
+                    self.assertIn(expected, p.stderr)
+
+    def test_f4_build_dir_symlink_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            outside = tmp / "outside"
+            outside.mkdir()
+            sentinel = outside / "keep.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+            fx = self._make_stub_build_fixture(tmp)
+            fx["build_dir"].symlink_to(outside)
+            p = self._run_stub_build(fx)
+            self.assertEqual(p.returncode, 1, msg=p.stderr)
+            self.assertIn("Refusing symlinked build directory", p.stderr)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fx = self._make_stub_build_fixture(tmp)
+            fx["build_dir"].write_text("not-a-dir", encoding="utf-8")
+            p = self._run_stub_build(fx)
+            self.assertEqual(p.returncode, 1, msg=p.stderr)
+            self.assertIn("Refusing non-directory build path", p.stderr)
+            self.assertEqual(fx["build_dir"].read_text(encoding="utf-8"), "not-a-dir")
 
     def test_verify_only_happy_path_verified_staging_epoch_and_path_warn(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -367,26 +404,29 @@ class BundleParityAndUpgraderTests(unittest.TestCase):
             "desktop-agent/chaos_desktop_daemon.py",
             "desktop-agent/install_service.py",
         )
-        for case, version_src, use_symlink in (
-            ("traversal", 'APP_VERSION = "../evil"\n', False),
-            ("bad_ast", "APP_VERSION = 1 + 1\n", False),
-            ("symlink", 'APP_VERSION = "3.2.0"\n', True),
+        eloop_msg = os.strerror(errno.ELOOP)
+        for case, version_src, use_symlink, expected_errs in (
+            ("traversal", 'APP_VERSION = "../evil"\n', False, ("Invalid APP_VERSION value in core/version.py: '../evil'",)),
+            ("bad_ast", "APP_VERSION = 1 + 1\n", False, ("APP_VERSION in core/version.py must be a string literal",)),
+            ("symlink", 'APP_VERSION = "3.2.0"\n', True, ("Cannot read core/version.py:", eloop_msg)),
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 src = Path(td) / "bundle"
+                manifest_rels = list(req_files)
                 for rel in req_files:
                     p = src / rel
                     p.parent.mkdir(parents=True, exist_ok=True)
                     if rel == "core/version.py" and use_symlink:
-                        real = Path(td) / "real_version.py"
+                        real = src / "core" / "real_version.py"
                         real.write_text(version_src, encoding="utf-8")
+                        manifest_rels.append("core/real_version.py")
                         p.symlink_to(real)
                     elif rel == "core/version.py":
                         p.write_text(version_src, encoding="utf-8")
                     else:
                         p.write_text("# stub\n", encoding="utf-8")
                 lines = []
-                for rel in req_files:
+                for rel in manifest_rels:
                     digest = hashlib.sha256((src / rel).read_bytes()).hexdigest()
                     lines.append(f"{digest}  {rel}")
                 (src / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -396,6 +436,10 @@ class BundleParityAndUpgraderTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(proc.returncode, 1, msg=proc.stderr)
+                for expected in expected_errs:
+                    self.assertIn(expected, proc.stderr)
+                if use_symlink:
+                    self.assertNotIn("Path escapes source directory", proc.stderr)
 
 
 class InstallServiceValidationTests(unittest.TestCase):
@@ -772,6 +816,180 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
             self.assertEqual(check["status"], "fail")
             self.assertIn("symlink", check["detail"].lower())
             self.assertNotIn("Missing", check["detail"])
+
+    def test_f1_bundle_root_secret_and_max_steps_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sec_dir = self._init_vault(tmp)
+            vault = cc.generate_owner_vault(sec_dir)
+            real_vault = tmp / "real_vault.json"
+            real_vault.write_text(
+                json.dumps({"relay_http_url": "https://relay.example.com", "relay_secret_hex": "a" * 64}),
+                encoding="utf-8",
+            )
+            plan = {"steps": [{"cmd": "ping"}]}
+            steps_sha = cc.compute_steps_sha256(plan)
+            ok_lease = cc.CampaignApprovalLease(
+                campaign_id="c1",
+                plan_digest_sha256="a" * 64,
+                steps_sha256=steps_sha,
+                issued_at_ms=1_000,
+                expires_at_ms=60_000,
+            ).to_wire_dict()
+
+            bad_bundles = (
+                ("root_api_key", {"campaign_lease": ok_lease, "api_key": "secret", "plan": plan}),
+                ("root_max_steps", {"campaign_lease": ok_lease, "max_steps": 9999, "plan": plan}),
+                (
+                    "env_api_key",
+                    {"campaign_lease": ok_lease, "envelope_v3": {"session_id": "s1", "api_key": "x"}, "plan": plan},
+                ),
+                (
+                    "env_priv_pem",
+                    {
+                        "campaign_lease": ok_lease,
+                        "envelope_v3": {"session_id": "s1", "signing_priv_pem": "PEM"},
+                        "plan": plan,
+                    },
+                ),
+                (
+                    "env_max_steps",
+                    {"campaign_lease": ok_lease, "envelope_v3": {"session_id": "s1", "max_steps": 9999}, "plan": plan},
+                ),
+                (
+                    "env_session_dict_secret",
+                    {"campaign_lease": ok_lease, "envelope_v3": {"session_id": {"api_key": "x"}}, "plan": plan},
+                ),
+            )
+            for name, doc in bad_bundles:
+                bf = tmp / f"f1_{name}.json"
+                bf.write_text(json.dumps(doc), encoding="utf-8")
+                with self.subTest(client="chaos_control", case=name), self.assertRaises(ValueError):
+                    cc_cli.main(["campaign", "execute", "--secrets-dir", str(sec_dir), "--plan-bundle", str(bf)])
+                with self.subTest(client="gemini_client", case=name), self.assertRaises(ValueError):
+                    gemini_client.main(
+                        ["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(bf)]
+                    )
+
+            ok_plan = tmp / "ok_plan.json"
+            ok_plan.write_text(json.dumps(plan), encoding="utf-8")
+            for name, doc in (
+                ("lease_root_api_key", {"campaign_lease": ok_lease, "api_key": "secret"}),
+                ("lease_root_max_steps", {"campaign_lease": ok_lease, "max_steps": 9999}),
+            ):
+                lf = tmp / f"f1_{name}.json"
+                lf.write_text(json.dumps(doc), encoding="utf-8")
+                with self.subTest(client="chaos_control_lease", case=name), self.assertRaises(ValueError):
+                    cc_cli.main([
+                        "campaign",
+                        "execute",
+                        "--secrets-dir",
+                        str(sec_dir),
+                        "--lease",
+                        str(lf),
+                        "--plan",
+                        str(ok_plan),
+                    ])
+                with self.subTest(client="gemini_client_lease", case=name), self.assertRaises(ValueError):
+                    gemini_client.main(
+                        ["--vault", str(real_vault), "--campaign-lease", str(lf), "ping"]
+                    )
+
+            # Falsy "plan": {} must NOT silently fall back to bundle root
+            falsy_plan_bundle = tmp / "f1_falsy_plan.json"
+            falsy_plan_bundle.write_text(
+                json.dumps({"campaign_lease": ok_lease, "steps": plan["steps"], "plan": {}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                cc_cli.main([
+                    "campaign",
+                    "execute",
+                    "--secrets-dir",
+                    str(sec_dir),
+                    "--plan-bundle",
+                    str(falsy_plan_bundle),
+                ])
+            self.assertEqual(ctx.exception.code, "STEPS_DIGEST_MISMATCH")
+
+            # Legitimate signed envelope_v3 (including string session_id) must pass scan_bundle_payload
+            env_v3 = cc.seal_task_envelope_v3(
+                plan,
+                vault,
+                target_nickname="desk1",
+                target_slot="desktop",
+                target_device_spki_sha256="c" * 64,
+                session_id="sess-legit-01",
+                campaign_lease=ok_lease,
+                ttl_ms=30_000,
+                now_ms=1_000,
+            )
+            good_bundle = tmp / "f1_good_env.json"
+            good_bundle.write_text(
+                json.dumps({"campaign_lease": ok_lease, "envelope_v3": env_v3, "steps": plan["steps"]}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(gemini_client, "_http_json", return_value={"ok": True}):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = gemini_client.main(
+                        ["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(good_bundle)]
+                    )
+                self.assertEqual(rc, 0)
+
+    def test_f3_strict_json_rejects_dups_and_nan(self) -> None:
+        bad_payloads = (
+            ("dup_keys", '{"a": 1, "a": 2}'),
+            ("nan", '{"x": NaN}'),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sec_dir = self._init_vault(tmp)
+            vault = cc.generate_owner_vault(sec_dir)
+            cc_cli.DeviceRegistry(vault)
+            valid_lock = (sec_dir / "owner_identity_lock.json").read_text(encoding="utf-8")
+            valid_reg = (sec_dir / "registry.json").read_text(encoding="utf-8")
+            valid_pins = json.dumps({
+                "relay_spki_pin_sha256": "a" * 64,
+                "relay_next_spki_pin_sha256": "b" * 64,
+            })
+
+            for case, raw in bad_payloads:
+                req_f = tmp / f"pair_{case}.json"
+                req_f.write_text(raw, encoding="utf-8")
+                with self.subTest(site="cmd_pair_phone", case=case), self.assertRaises(ValueError):
+                    cc_cli.main([
+                        "pair-phone",
+                        "--secrets-dir",
+                        str(sec_dir),
+                        "--request-file",
+                        str(req_f),
+                    ])
+
+                pins_dir = tmp / f"pins_{case}"
+                pins_dir.mkdir()
+                (pins_dir / "relay_spki_pins.json").write_text(raw, encoding="utf-8")
+                with self.subTest(site="_resolve_relay_spki_pins", case=case), self.assertRaises(ValueError):
+                    cc_cli._resolve_relay_spki_pins(pins_dir, None, None)
+
+                (sec_dir / "registry.json").write_text(raw, encoding="utf-8")
+                with self.subTest(site="export_vault_bundle", case=case), self.assertRaises(ValueError):
+                    cc_cli.export_vault_bundle(sec_dir, vault=vault)
+                (sec_dir / "registry.json").write_text(valid_reg, encoding="utf-8")
+
+                expected_tok = "Duplicate JSON key" if case == "dup_keys" else "Non-finite JSON constant"
+                for fname, restore in (
+                    ("owner_identity_lock.json", valid_lock),
+                    ("registry.json", valid_reg),
+                    ("relay_spki_pins.json", valid_pins),
+                ):
+                    target = sec_dir / fname
+                    target.write_text(raw, encoding="utf-8")
+                    with self.subTest(site=f"doctor_{fname}", case=case):
+                        check, _ = cc_cli._doctor_check_spki_and_vault(sec_dir)
+                        self.assertEqual(check["status"], "fail")
+                        self.assertIn(expected_tok, check["detail"])
+                    target.write_text(restore, encoding="utf-8")
 
 
 class PrintRenderDriveEnvTests(unittest.TestCase):

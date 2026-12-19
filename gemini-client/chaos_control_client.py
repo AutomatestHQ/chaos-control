@@ -27,7 +27,7 @@ from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E
 from core.task_file import (  # noqa: E402
     MAX_TASK_FILE_BYTES,
     parse_json_strict_bytes,
-    reject_bypass_flags,
+    scan_bundle_payload,
     scan_task_payload,
 )
 from core.version import APP_VERSION  # noqa: E402
@@ -229,10 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         bundle = _read_json_safe(args.plan_bundle, limit=262_144, label="plan bundle")
         if not isinstance(bundle, dict):
             raise ValueError(f"Plan bundle must be a JSON object: {args.plan_bundle}")
-        reject_bypass_flags(bundle, "plan_bundle")
-        for k in ("plan", "steps", "item_groups", "waves"):
-            if k in bundle:
-                scan_task_payload(bundle[k], f"plan_bundle.{k}")
+        scan_bundle_payload(bundle, "plan_bundle")
         lease_raw = bundle.get("campaign_lease")
         if not isinstance(lease_raw, dict):
             print(json.dumps({"ok": False, "error_code": "UNLEASED_MUTATION_FORBIDDEN", "error": "campaign_lease required"}))
@@ -275,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_l = _read_json_safe(args.campaign_lease, limit=65_536, label="campaign lease")
         if not isinstance(raw_l, dict):
             raise ValueError(f"Campaign lease must be a JSON object: {args.campaign_lease}")
-        reject_bypass_flags(raw_l, "campaign_lease")
+        scan_bundle_payload(raw_l, "campaign_lease")
         lease_doc = raw_l.get("campaign_lease") if isinstance(raw_l.get("campaign_lease"), dict) else raw_l
         try:
             _cc.CampaignApprovalLease.from_dict(lease_doc)

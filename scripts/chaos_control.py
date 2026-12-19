@@ -74,7 +74,7 @@ from core.task_file import (  # noqa: E402
     load_task_file,
     parse_json_strict_bytes,
     reject_bypass_flags,
-    scan_task_payload,
+    scan_bundle_payload,
 )
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
@@ -333,9 +333,9 @@ def _resolve_relay_spki_pins(
         raw_pins = _read_text_safe(pins_file, limit=65_536, label="relay SPKI pins")
         _chmod_regular_0600(pins_file, label="relay SPKI pins")
         try:
-            parsed = json.loads(raw_pins)
+            parsed = parse_json_strict_bytes(raw_pins.encode("utf-8"), allow_list_root=True)
             saved = parsed if isinstance(parsed, dict) else {}
-        except Exception:
+        except json.JSONDecodeError:
             saved = {}
 
     def _norm_pin(val: str | None, key_name: str, priv_filename: str) -> str:
@@ -1123,7 +1123,7 @@ def cmd_pair_phone(args: argparse.Namespace) -> int:
     registry = DeviceRegistry(vault)
     aliases = [a.strip() for a in (args.aliases or "").split(",") if a.strip()]
 
-    req_doc = json.loads(_read_text_safe(Path(args.request_file).expanduser(), limit=65_536, label="pairing request"))
+    req_doc = _read_strict_json_safe(Path(args.request_file).expanduser(), limit=65_536, label="pairing request")
     verified = cc.verify_zero_pc_pairing_request(req_doc)
     entry = registry.enroll_device(
         slot="mobile",
@@ -1516,7 +1516,7 @@ def export_vault_bundle(
     raw_reg = read_regular_file(eff_reg.path, limit=1024 * 1024)
     if raw_reg is None:
         raise SystemExit(f"Refusing to read non-regular or oversized registry.json: {eff_reg.path}")
-    reg_doc = json.loads(raw_reg.decode("utf-8"))
+    reg_doc = parse_json_strict_bytes(raw_reg)
     eff_reg._verify_doc(reg_doc)
     raw_target = (
         Path(output_path).expanduser()
@@ -1719,7 +1719,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
         )
 
     try:
-        lock_doc = json.loads(_read_text_safe(id_lock_path, limit=65_536, label="owner identity lock"))
+        lock_doc = _read_strict_json_safe(id_lock_path, limit=65_536, label="owner identity lock")
         expected_owner_hash = str(lock_doc.get("owner_hash", "")).strip().lower()
         if not HEX64_RE.fullmatch(expected_owner_hash):
             raise ValueError("owner_hash is not a 64-char hex digest")
@@ -1735,7 +1735,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
         )
 
     try:
-        reg_doc = json.loads(_read_text_safe(reg_path, limit=262_144, label="device registry"))
+        reg_doc = _read_strict_json_safe(reg_path, limit=262_144, label="device registry")
         if not isinstance(reg_doc, dict):
             raise ValueError("registry.json is not a JSON object")
         if str(reg_doc.get("version", "")) != REGISTRY_VERSION or reg_doc.get("schema") != REGISTRY_SCHEMA:
@@ -1805,7 +1805,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
     pins_file = sec_dir / "relay_spki_pins.json"
     if os.path.lexists(pins_file):
         try:
-            pins_doc = json.loads(_read_text_safe(pins_file, limit=65_536, label="relay SPKI pins"))
+            pins_doc = _read_strict_json_safe(pins_file, limit=65_536, label="relay SPKI pins")
             if not isinstance(pins_doc, dict):
                 raise ValueError("relay_spki_pins.json must be a JSON object")
             for key in ("relay_spki_pin_sha256", "relay_next_spki_pin_sha256"):
@@ -2257,17 +2257,16 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         envelope_v3: dict[str, Any] | None = None
         if args.plan_bundle:
             bundle = _read_strict_json_safe(Path(args.plan_bundle), limit=262_144, label="campaign plan bundle")
-            for k in ("plan", "steps", "item_groups", "waves"):
-                if k in bundle:
-                    scan_task_payload(bundle[k], f"plan_bundle.{k}")
+            scan_bundle_payload(bundle, "plan_bundle")
             lease_raw = bundle.get("campaign_lease") or bundle
-            plan = bundle.get("plan") or bundle
+            plan = bundle["plan"] if "plan" in bundle else bundle
             if isinstance(bundle.get("target"), dict):
                 target_meta = bundle["target"]
             if isinstance(bundle.get("envelope_v3"), dict):
                 envelope_v3 = bundle["envelope_v3"]
         else:
             lease_doc = _read_strict_json_safe(Path(args.lease), limit=262_144, label="campaign lease")
+            scan_bundle_payload(lease_doc, "campaign_lease")
             lease_raw = lease_doc.get("campaign_lease") if isinstance(lease_doc.get("campaign_lease"), dict) else lease_doc
             plan = load_task_file(args.plan)
             if isinstance(lease_doc.get("target"), dict):
