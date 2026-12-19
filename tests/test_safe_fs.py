@@ -417,16 +417,20 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             )
             self.assertEqual(malformed_adapter.ui_tree()["error_code"], "BACKEND_EXEC_FAILED")
 
-            # Live readiness probe truthfully reports unsupported mutating/guide ops as False
+            # Live readiness probe truthfully reports ops matching _supported_ops and host availability
             live_adapter = bridge_mod.select_os_ui_adapter(plat, which_fn=lambda b: f"/usr/bin/{b}")
+            host_ok = plat == bridge_mod.detect_desktop_platform()
             with mock.patch.object(live_adapter, "_probe_live_runtime_ready", return_value=True):
                 r = live_adapter.readiness_probe()
-            self.assertFalse(r["background_ready"])
-            self.assertFalse(r["foreground_ready"])
-            self.assertFalse(r["guide_ready"])
-            self.assertEqual(r["runtime_ready"], plat == bridge_mod.detect_desktop_platform())
+            self.assertIs(r["background_ready"], host_ok)
+            self.assertIs(r["foreground_ready"], host_ok)
+            self.assertIs(r["guide_ready"], False)
+            self.assertIs(r["runtime_ready"], host_ok)
             with mock.patch.object(live_adapter, "_probe_live_runtime_ready", return_value=False):
                 r_down = live_adapter.readiness_probe()
+            self.assertFalse(r_down["background_ready"])
+            self.assertFalse(r_down["foreground_ready"])
+            self.assertFalse(r_down["guide_ready"])
             self.assertFalse(r_down["runtime_ready"])
             self.assertEqual(r_down["supported_ops"], [])
 
@@ -630,7 +634,13 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
         self.assertTrue(tr["ok"])
         names = [n["name"] for n in tr["nodes"]]
         self.assertIn("Outer", names)
-        self.assertIn("Inner", names)
+        self.assertNotIn("Inner", names)
+        self.assertNotIn("Inner", tr_proc.stdout)
+        masked_labels = [n for n in tr["nodes"] if n.get("role") == "label"]
+        self.assertEqual(len(masked_labels), 1)
+        self.assertEqual(masked_labels[0]["name"], "")
+        self.assertEqual(masked_labels[0]["text"], "")
+        self.assertTrue(masked_labels[0]["masked"])
         self.assertNotIn("SUPER_SECRET_PW", tr_proc.stdout)
         self.assertNotIn("PROTECTED_SECRET", tr_proc.stdout)
         self.assertNotIn("STATE_FAIL_SECRET", tr_proc.stdout)

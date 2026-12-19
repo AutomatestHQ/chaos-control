@@ -537,6 +537,7 @@ class DesktopRelayWsClient:
 
         task_id = _sanitize_task_id(payload.get("task_id"), fallback="ws-rpc")
         try:
+            self.daemon.executor.reload_blocked_apps()
             # Execute outside _state_lock so long browser/CLI steps never stall the WS event loop.
             # Serialization and Playwright thread affinity are enforced by _exec_pool(max_workers=1).
             exec_res = self.daemon.executor.execute_verified_envelope_v3(
@@ -936,6 +937,7 @@ class StandaloneDesktopDaemon:
             platform_name=platform_name or str(dev.get("platform", "")),
             extra_scrub_env=extra_scrub,
             mock_backend=mock_backend,
+            secrets_dir=self.secrets_dir,
         )
 
         resolved_url, resolved_sec = resolve_desktop_relay_credentials(
@@ -1187,6 +1189,7 @@ class StandaloneDesktopDaemon:
                 continue
             task_id = _sanitize_task_id(raw_doc.get("task_id"), fallback=task_file.stem.replace("task-", "", 1))
             try:
+                self.executor.reload_blocked_apps()
                 exec_res = self.executor.execute_verified_envelope_v3(
                     raw_doc,
                     owner_pub_spki_b64=self.vault["owner_pub_spki_b64"],

@@ -147,12 +147,17 @@ def scrub_sensitive_telemetry(payload: Any, *, _parent_key: str = "") -> Any:
     if isinstance(payload, (list, tuple)):
         return [scrub_sensitive_telemetry(item) for item in payload]
     if isinstance(payload, dict):
+        role_low = str(payload.get("role", "")).strip().lower()
+        subrole_low = str(payload.get("subrole", "")).strip().lower()
         is_pw_node = bool(
             payload.get("password") is True
             or payload.get("is_password") is True
             or payload.get("isPassword") is True
+            or payload.get("protected") is True
             or str(payload.get("input_type", "")).lower() == "password"
             or str(payload.get("type", "")).lower() == "password"
+            or role_low in ("password text", "axsecuretextfield")
+            or subrole_low == "axsecuretextfield"
         )
         cleaned: dict[str, Any] = {}
         for raw_k, raw_v in payload.items():

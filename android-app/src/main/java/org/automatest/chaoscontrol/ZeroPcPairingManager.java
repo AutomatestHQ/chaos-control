@@ -108,6 +108,9 @@ public final class ZeroPcPairingManager {
     }
 
     private final DeviceIdentity identity;
+    private final Object pairingLock = new Object();
+    private boolean pairingInProgress = false;
+    private volatile String activePairingSessionToken = null;
     private volatile String pendingNickname = "";
     private volatile String pendingChallengeNonce = "";
     private volatile String sealedStateJson = null;
@@ -131,6 +134,51 @@ public final class ZeroPcPairingManager {
 
     public int getWirelessLoopbackPort() {
         return wirelessLoopbackPort;
+    }
+
+    public boolean isPairingInProgress() {
+        synchronized (pairingLock) {
+            return pairingInProgress;
+        }
+    }
+
+    /**
+     * Acquire the single-instance pairing session lock for `nickname`.
+     * Rejects concurrent overlapping handshakes with `IllegalStateException("PAIRING_ALREADY_IN_PROGRESS")`.
+     */
+    public String beginPairingSession(String nickname) {
+        String cleanNick = validateNickname(nickname);
+        synchronized (pairingLock) {
+            if (this.pairingInProgress) {
+                throw new IllegalStateException("PAIRING_ALREADY_IN_PROGRESS");
+            }
+            String token = generateRandomHex(16);
+            this.pairingInProgress = true;
+            this.activePairingSessionToken = token;
+            this.pendingNickname = cleanNick;
+            this.pendingChallengeNonce = "";
+            return token;
+        }
+    }
+
+    /**
+     * Release the single-instance pairing session lock (safe to call in `finally:`).
+     * Prevents a mismatched token from unlocking an active session owned by another caller.
+     */
+    public void endPairingSession(String token) {
+        synchronized (pairingLock) {
+            if (!this.pairingInProgress) {
+                return;
+            }
+            String active = this.activePairingSessionToken;
+            if (token == null || active == null || !constantTimeEquals(active, token)) {
+                throw new SecurityException("PAIRING_SESSION_TOKEN_MISMATCH");
+            }
+            this.activePairingSessionToken = null;
+            this.pendingNickname = "";
+            this.pendingChallengeNonce = "";
+            this.pairingInProgress = false;
+        }
     }
 
     /**

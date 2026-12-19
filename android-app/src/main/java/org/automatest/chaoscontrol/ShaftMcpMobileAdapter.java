@@ -72,6 +72,9 @@ public final class ShaftMcpMobileAdapter {
                     "ui.wait_idle",
                     "ui.tree",
                     "ui.tap",
+                    "ui.double_tap",
+                    "ui.long_press",
+                    "ui.drag",
                     "ui.swipe",
                     "ui.type",
                     "ui.replace_text",
@@ -190,6 +193,59 @@ public final class ShaftMcpMobileAdapter {
             case "ui.swipe":
                 out.put("cmd", "swipe");
                 break;
+
+            case "ui.drag": {
+                boolean hasPair = out.containsKey("x1") && out.containsKey("y1")
+                        && out.containsKey("x2") && out.containsKey("y2");
+                if (!hasPair) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.drag requires x1, y1, x2, y2");
+                }
+                for (String k : new String[]{"x1", "y1", "x2", "y2"}) {
+                    Double v = SwipeValidator.parseFiniteDoubleOrNull(out.get(k));
+                    if (v == null || v < 0.0) {
+                        throw new SecurityException("PAYLOAD_INVALID: ui.drag '" + k + "' must be a non-negative finite number");
+                    }
+                    out.put(k, Math.round(v));
+                }
+                if (!out.containsKey("duration_ms")) {
+                    out.put("duration_ms", 300L);
+                }
+                String dragErr = SwipeValidator.validateReadOnlySwipe(out, "ui.drag");
+                if (dragErr != null) {
+                    throw new SecurityException("PAYLOAD_INVALID: " + dragErr);
+                }
+                Long dragDur = SwipeValidator.parseStrictIntegralLongOrNull(out.get("duration_ms"), false);
+                if (dragDur == null || dragDur > 5000L) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.drag duration_ms must be an integer in [180, 5000]");
+                }
+                out.put("cmd", "swipe");
+                out.put("duration_ms", dragDur);
+                out.put("gesture", "drag");
+                break;
+            }
+
+            case "ui.double_tap": {
+                resolveTapCoordsOrThrow(out, "ui.double_tap");
+                out.put("cmd", "tap");
+                out.put("double", Boolean.TRUE);
+                out.put("long_press_ms", 0L);
+                break;
+            }
+
+            case "ui.long_press": {
+                resolveTapCoordsOrThrow(out, "ui.long_press");
+                Object rawMs = out.containsKey("long_press_ms")
+                        ? out.get("long_press_ms")
+                        : (out.containsKey("duration_ms") ? out.get("duration_ms") : Long.valueOf(500L));
+                Long pressMs = SwipeValidator.parseStrictIntegralLongOrNull(rawMs, false);
+                if (pressMs == null || pressMs < 100L || pressMs > 5000L) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.long_press duration must be an integer in [100, 5000] ms");
+                }
+                out.put("cmd", "tap");
+                out.put("double", Boolean.FALSE);
+                out.put("long_press_ms", pressMs);
+                break;
+            }
 
             case "ui.type":
                 out.put("cmd", "type");
@@ -755,6 +811,35 @@ public final class ShaftMcpMobileAdapter {
             }
             executor.execute(normalizeStepMap(rStep));
         }
+    }
+
+    private static void resolveTapCoordsOrThrow(Map<String, Object> out, String opName) {
+        if (out.containsKey("x") && out.containsKey("y")) {
+            Double x = SwipeValidator.parseFiniteDoubleOrNull(out.get("x"));
+            Double y = SwipeValidator.parseFiniteDoubleOrNull(out.get("y"));
+            if (x == null || y == null || x < 0.0 || y < 0.0) {
+                throw new SecurityException("PAYLOAD_INVALID: " + opName + " requires non-negative finite x, y");
+            }
+            out.put("x", Math.round(x));
+            out.put("y", Math.round(y));
+            return;
+        }
+        if (out.get("bounds") instanceof List) {
+            List<?> b = (List<?>) out.get("bounds");
+            if (b.size() == 4) {
+                Double l = SwipeValidator.parseFiniteDoubleOrNull(b.get(0));
+                Double t = SwipeValidator.parseFiniteDoubleOrNull(b.get(1));
+                Double r = SwipeValidator.parseFiniteDoubleOrNull(b.get(2));
+                Double bot = SwipeValidator.parseFiniteDoubleOrNull(b.get(3));
+                if (l == null || t == null || r == null || bot == null || l < 0.0 || t < 0.0 || r < l || bot < t) {
+                    throw new SecurityException("PAYLOAD_INVALID: " + opName + " has invalid bounds");
+                }
+                out.put("x", Math.round((l + r) / 2.0));
+                out.put("y", Math.round((t + bot) / 2.0));
+                return;
+            }
+        }
+        throw new SecurityException("PAYLOAD_INVALID: " + opName + " requires x, y or 4-element bounds");
     }
 
     static String validateReadOnlySwipe(Map<String, Object> step) {
