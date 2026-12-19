@@ -489,9 +489,7 @@ def verify_drive_file_single_owner(
                     dklen=32,
                 ).hex()
 
-        if not candidate_hash or not hmac.compare_digest(
-            clean_expected.encode("utf-8"), candidate_hash.encode("utf-8")
-        ):
+        if not candidate_hash or not _safe_digest_equal(clean_expected, candidate_hash):
             raise DriveSingleOwnerError(
                 "DRIVE_FIREWALL_REJECTED: owner_hash mismatch against expected single-owner lock"
             )
@@ -1964,7 +1962,7 @@ def _validate_phase0_step_fallback(step: dict[str, Any], idx: int, *, slot: str 
         raise Phase0MutationForbiddenError(
             f"PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly opcode '{cmd}' rejected in step {idx}"
         )
-    if cmd in ("swipe", "ui.swipe", "swipe_scroll"):
+    if cmd in ("swipe", "ui.swipe"):
         try:
             if all(k in step for k in ("x1", "y1", "x2", "y2")):
                 dx = _finite_coord_float(step["x2"]) - _finite_coord_float(step["x1"])
@@ -2193,7 +2191,7 @@ def _verify_plaintext_rpc_step_digest(
     rpc_step = {
         k: v
         for k, v in payload.items()
-        if k not in ("campaign_lease", "target_nickname", "session_id", "timeout_ms", "phase")
+        if k not in ("campaign_lease", "target_nickname", "session_id", "timeout_ms", "phase", "contains_mutations")
     }
     single_sha = (
         _chaos_crypto.compute_steps_sha256([rpc_step])
@@ -2314,8 +2312,8 @@ def _verify_plaintext_lease_digests(
     if _chaos_crypto is not None:
         if any(k in doc for k in ("cmd", "steps", "item_groups", "waves")):
             _chaos_crypto.validate_task_commands_v3(doc, "mobile")
-        else:
-            raise ValueError("CWE78_CMD_REJECTED: task payload must contain an action")
+        elif not (isinstance(doc.get("goal"), str) and doc["goal"].strip()):
+            raise ValueError("CWE78_CMD_REJECTED: task payload must contain an action or goal")
     else:
         _fallback_validate_mobile_task(doc)
     _reject_nested_containers_in_doc(doc, "task payload")
@@ -2510,8 +2508,9 @@ def _validate_phase0_relay_payload(
     if _chaos_crypto is not None:
         if payload_norm_keys.intersection({"cmd", "steps", "item_groups", "waves"}):
             try:
+                _reject_nested_containers_in_doc(payload, "Phase 0 payload")
                 _chaos_crypto.validate_phase0_investigate_steps(payload, slot=slot)
-            except _chaos_crypto.ReadOnlyViolationError as exc:
+            except (_chaos_crypto.ReadOnlyViolationError, ValueError) as exc:
                 raise Phase0MutationForbiddenError(str(exc)) from exc
             return
         if env_v2 is not None or (allow_goal and isinstance(payload.get("goal"), str) and payload["goal"].strip()):
@@ -4128,11 +4127,6 @@ async def _execute_drive_task_payload(
             "CHAOS_REQUIRE_E2EE_V2 is enabled: unencrypted task payloads are rejected.",
             include_output_none=True,
         )
-    if not isinstance(task_doc.get("item_groups"), list):
-        try:
-            _reject_forbidden_step_keys(task_doc, "Drive task")
-        except Phase0MutationForbiddenError as exc:
-            return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
     if not isinstance(task_doc.get("item_groups"), list):
         try:
             _reject_forbidden_step_keys(task_doc, "Drive task")
