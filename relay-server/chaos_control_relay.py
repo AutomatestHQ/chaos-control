@@ -201,10 +201,18 @@ DEFAULT_DESKTOP_CAPABILITIES = [
     "shaft-mcp",
 ]
 
-GOOGLE_AGENT_UA = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
-)
+def _resolve_user_agent(default_ua: str) -> str:
+    raw = os.environ.get("CHAOS_CONTROL_USER_AGENT", "")
+    if not raw:
+        return default_ua
+    if len(raw) > 256:
+        raise ValueError("CHAOS_CONTROL_USER_AGENT must not exceed 256 characters")
+    if any(not (0x20 <= ord(ch) <= 0x7E) for ch in raw):
+        raise ValueError("CHAOS_CONTROL_USER_AGENT must contain only printable ASCII characters (0x20-0x7E)")
+    return raw.strip() or default_ua
+
+
+DEFAULT_USER_AGENT = _resolve_user_agent(f"ChaosControl-Relay/{RELAY_VERSION}")
 
 DEFAULT_GDRIVE_QUEUE_FOLDER_ID = "REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID"
 DEFAULT_GDRIVE_RESULTS_FOLDER_ID = "REPLACE_WITH_GDRIVE_RESULTS_FOLDER_ID"
@@ -3349,7 +3357,7 @@ def _http_request_bytes(
         _url_origin(url)
     except ValueError as exc:
         raise RuntimeError(f"Refused unsafe URL on {method} {base_url}: {exc}") from exc
-    req_headers = {"User-Agent": GOOGLE_AGENT_UA, **headers}
+    req_headers = {"User-Agent": DEFAULT_USER_AGENT, **headers}
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     opener = urllib.request.build_opener(_SafeRedirectHandler())
     try:

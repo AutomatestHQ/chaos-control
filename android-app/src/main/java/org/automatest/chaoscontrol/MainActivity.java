@@ -61,8 +61,7 @@ import java.util.regex.Pattern;
 public final class MainActivity extends Activity implements ShizukuBridgeManager.StatusListener {
     private static final String CHAOSTERM_PKG_PRIMARY = "io.shafthq.chaosterm.android";
     private static final String CHAOSTERM_PKG_FALLBACK = "org.automatest.chaosterminal";
-    private static final String GOOGLE_AGENT_UA =
-            "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)";
+    private static final String DEFAULT_USER_AGENT = "ChaosControl-Android";
     private static final Pattern NICKNAME_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9_-]{1,23}$");
     private static final long DEVICES_POLL_INTERVAL_MS = 6_000L;
 
@@ -587,7 +586,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             conn.setConnectTimeout(5_000);
             conn.setReadTimeout(5_000);
             conn.setUseCaches(false);
-            conn.setRequestProperty("User-Agent", GOOGLE_AGENT_UA);
+            conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT);
             conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("Authorization", "Bearer " + secret);
             if (bodyObj != null) {

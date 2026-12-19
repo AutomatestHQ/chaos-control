@@ -70,7 +70,9 @@ class Wave2AndroidV32ContractTests(unittest.TestCase):
         self.assertIn("android.permission.SYSTEM_ALERT_WINDOW", perms)
 
         build_sh = (REPO_ROOT / "android-app/build-apk.sh").read_text(encoding="utf-8")
-        self.assertIn("chaos-control-v3.2.0.apk", build_sh)
+        self.assertIn("chaos-control-v${APP_VERSION}.apk", build_sh)
+        self.assertIn("core/version.py", build_sh)
+        self.assertIn("ast.parse", build_sh)
 
     def test_02_warm_shizuku_lease_trampoline_recovery_and_guide_hud_contracts(self) -> None:
         shizuku_java = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ShizukuBridgeManager.java").read_text(encoding="utf-8")

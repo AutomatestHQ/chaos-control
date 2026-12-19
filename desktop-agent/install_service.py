@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,61 @@ LEGACY_V1_SYSTEMD_UNITS: tuple[str, ...] = (
     "chaos-control-relay.service",
     "chaos-control-tunnel.service",
 )
+
+
+def _validate_no_ctrl(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    for ch in value:
+        cp = ord(ch)
+        if cp < 0x20 or cp == 0x7F or (0x80 <= cp <= 0x9F) or ch in ("\u2028", "\u2029"):
+            raise ValueError(f"{label} contains forbidden control character")
+    return value
+
+
+def _validate_systemd_token(value: str, label: str) -> str:
+    checked = _validate_no_ctrl(value, label)
+    for ch in ('"', "\\", "%", "$"):
+        if ch in checked:
+            raise ValueError(f"{label} contains forbidden systemd character {ch!r}")
+    return checked
+
+
+def _validate_windows_arg_token(value: str, label: str) -> str:
+    checked = _validate_no_ctrl(value, label)
+    if '"' in checked:
+        raise ValueError(f"{label} contains forbidden quote character")
+    if checked.endswith("\\"):
+        raise ValueError(f"{label} must not end with a backslash")
+    return checked
+
+
+def _validate_relay_url(relay_url: str) -> str:
+    raw = _validate_no_ctrl(relay_url, "relay_url")
+    clean = raw.strip()
+    if not clean:
+        return ""
+    for ch in clean:
+        if ch.isspace() or ch in ('"', "'", "\\", "%", "$"):
+            raise ValueError(f"relay_url contains forbidden character {ch!r}")
+    parsed = urllib.parse.urlsplit(clean)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"relay_url must use http or https scheme: {clean!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("relay_url must not contain userinfo")
+    if "?" in clean or "#" in clean or parsed.query or parsed.fragment:
+        raise ValueError(f"relay_url must not contain query or fragment: {clean!r}")
+    if not parsed.hostname:
+        raise ValueError(f"relay_url must include a hostname: {clean!r}")
+    if parsed.netloc.endswith(":"):
+        raise ValueError(f"relay_url must not have an empty port: {clean!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"relay_url has invalid port: {clean!r}") from exc
+    if port is not None and port == 0:
+        raise ValueError(f"relay_url port must not be 0: {clean!r}")
+    return clean
 
 
 def default_service_manifest_path(platform_name: str, home_dir: Path | None = None) -> Path:
@@ -56,17 +112,71 @@ def render_service_manifest(
     python_executable: str | None = None,
     daemon_script: str | Path | None = None,
 ) -> str:
-    plat = (platform_name or "").strip().lower()
-    clean_nick = validate_nickname(nickname)
-    py_exe = python_executable or sys.executable or "python3"
-    daemon_py = str(
-        Path(daemon_script).resolve()
+    plat = _validate_no_ctrl(platform_name or "", "platform_name").strip().lower()
+    raw_nick = _validate_no_ctrl(nickname, "nickname")
+    clean_nick = validate_nickname(raw_nick)
+    raw_py = python_executable if python_executable is not None else (sys.executable or "python3")
+    py_exe = _validate_no_ctrl(raw_py, "python_executable")
+    if not py_exe.strip():
+        raise ValueError("python_executable must not be empty")
+    raw_daemon = (
+        _validate_no_ctrl(os.fspath(daemon_script), "daemon_script")
         if daemon_script is not None
-        else (REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py").resolve()
+        else str((REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py").resolve())
     )
-    sec_dir = str(Path(secrets_dir).expanduser().resolve())
-    ws_root = str(Path(workspace_root).expanduser().resolve())
-    clean_relay = (relay_url or "").strip()
+    if isinstance(daemon_script, str) and not daemon_script.strip():
+        raise ValueError("daemon_script must not be empty")
+    if not raw_daemon.strip():
+        raise ValueError("daemon_script must not be empty")
+    daemon_py = _validate_no_ctrl(str(Path(raw_daemon).resolve()), "daemon_script")
+    raw_sec = _validate_no_ctrl(os.fspath(secrets_dir), "secrets_dir")
+    if isinstance(secrets_dir, str) and not secrets_dir.strip():
+        raise ValueError("secrets_dir must not be empty")
+    if not raw_sec.strip():
+        raise ValueError("secrets_dir must not be empty")
+    sec_dir = _validate_no_ctrl(str(Path(raw_sec).expanduser().resolve()), "secrets_dir")
+    raw_ws = _validate_no_ctrl(os.fspath(workspace_root), "workspace_root")
+    if isinstance(workspace_root, str) and not workspace_root.strip():
+        raise ValueError("workspace_root must not be empty")
+    if not raw_ws.strip():
+        raise ValueError("workspace_root must not be empty")
+    ws_root = _validate_no_ctrl(str(Path(raw_ws).expanduser().resolve()), "workspace_root")
+    clean_relay = _validate_relay_url(relay_url or "")
+
+    if plat == "linux":
+        for val, lbl in (
+            (py_exe, "python_executable"),
+            (daemon_py, "daemon_script"),
+            (sec_dir, "secrets_dir"),
+            (ws_root, "workspace_root"),
+            (clean_nick, "nickname"),
+        ):
+            _validate_systemd_token(val, lbl)
+        if clean_relay:
+            _validate_systemd_token(clean_relay, "relay_url")
+    elif plat == "windows":
+        for val, lbl in (
+            (py_exe, "python_executable"),
+            (daemon_py, "daemon_script"),
+            (sec_dir, "secrets_dir"),
+            (ws_root, "workspace_root"),
+            (clean_nick, "nickname"),
+        ):
+            _validate_windows_arg_token(val, lbl)
+        if clean_relay:
+            _validate_windows_arg_token(clean_relay, "relay_url")
+    elif plat == "macos":
+        for val, lbl in (
+            (py_exe, "python_executable"),
+            (daemon_py, "daemon_script"),
+            (sec_dir, "secrets_dir"),
+            (ws_root, "workspace_root"),
+            (clean_nick, "nickname"),
+        ):
+            _validate_no_ctrl(val, lbl)
+        if clean_relay:
+            _validate_no_ctrl(clean_relay, "relay_url")
+
     relay_tail = f' --relay-url "{clean_relay}"' if clean_relay else ""
 
     if plat == "linux":

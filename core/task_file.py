@@ -60,6 +60,63 @@ def _scan_task_obj(obj: Any, where: str, *, _depth: int = 0) -> None:
             _scan_task_obj(item, f"{where}[{idx}]", _depth=_depth + 1)
 
 
+def parse_json_strict_bytes(raw: bytes, *, allow_list_root: bool = False) -> Any:
+    """Decode UTF-8 JSON strictly (no duplicate keys, no non-finite constants)."""
+    try:
+        doc = json.loads(
+            raw.decode("utf-8"),
+            parse_constant=_reject_non_finite,
+            object_pairs_hook=_no_duplicate_keys_hook,
+        )
+    except (UnicodeDecodeError, RecursionError) as exc:
+        raise ValueError(f"Malformed JSON task file: {exc}") from exc
+    if allow_list_root:
+        if not isinstance(doc, (dict, list)):
+            raise ValueError("JSON root must be an object or array")
+    elif not isinstance(doc, dict):
+        raise ValueError("Task file root must be a JSON object")
+    return doc
+
+
+def reject_bypass_flags(obj: Any, where: str = "payload", *, _depth: int = 0) -> None:
+    """Recursively reject approval-bypass flags anywhere in `obj`."""
+    if _depth > 24:
+        raise ValueError(f"Payload exceeds maximum nesting depth at {where}")
+    if isinstance(obj, dict):
+        for raw_k, raw_v in obj.items():
+            clean_k = _strip_invisible(str(raw_k)).strip()
+            snake_k = _norm_key_snake(clean_k)
+            if snake_k in _BYPASS_FLAGS:
+                raise ValueError(f"Forbidden bypass flag '{snake_k}' rejected at {where}")
+            reject_bypass_flags(raw_v, f"{where}.{snake_k}", _depth=_depth + 1)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            reject_bypass_flags(item, f"{where}[{idx}]", _depth=_depth + 1)
+
+
+def scan_task_payload(obj: Any, where: str = "task") -> None:
+    """Recursively reject secret keys, bypass flags, and invalid max_steps."""
+    _scan_task_obj(obj, where)
+
+
+def scan_bundle_payload(doc: dict[str, Any], where: str = "bundle") -> None:
+    """Scan a full bundle or lease document for secret keys, bypass flags, and invalid max_steps.
+
+    Excludes only the verified string header key ``envelope_v3.session_id`` so signed
+    ``ChaosEnvelope v3`` headers pass while all other ``envelope_v3`` fields remain scanned.
+    """
+    reject_bypass_flags(doc, where)
+    env = doc.get("envelope_v3")
+    if isinstance(env, dict):
+        filtered = dict(doc)
+        filtered["envelope_v3"] = {
+            k: v for k, v in env.items() if not (k == "session_id" and isinstance(v, str))
+        }
+    else:
+        filtered = doc
+    scan_task_payload(filtered, where)
+
+
 def load_task_file(path: str | Path) -> dict[str, Any]:
     """Load and validate a secret-free JSON task file using safe regular-file reads."""
     target = Path(path)
@@ -74,15 +131,6 @@ def load_task_file(path: str | Path) -> dict[str, Any]:
     raw = read_regular_file(target, limit=MAX_TASK_FILE_BYTES)
     if raw is None:
         raise FileNotFoundError(f"Task file missing or not a regular file: {target}")
-    try:
-        doc = json.loads(
-            raw.decode("utf-8"),
-            parse_constant=_reject_non_finite,
-            object_pairs_hook=_no_duplicate_keys_hook,
-        )
-    except (UnicodeDecodeError, RecursionError) as exc:
-        raise ValueError(f"Malformed JSON task file: {exc}") from exc
-    if not isinstance(doc, dict):
-        raise ValueError("Task file root must be a JSON object")
-    _scan_task_obj(doc, "task")
+    doc = parse_json_strict_bytes(raw)
+    scan_task_payload(doc, "task")
     return doc

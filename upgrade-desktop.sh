@@ -75,10 +75,12 @@ fi
 # Fail-closed verification: SHA256SUMS.txt integrity, path traversal guard,
 # required core files, and zero unverified payload files.
 python3 - "$SOURCE_DIR" "$MANIFEST" <<'PY'
+import ast
 import hashlib
 import hmac
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -108,6 +110,8 @@ PAYLOAD_DIRS = (
     "desktop-agent",
     "relay-server",
     "docs",
+    "gemini-client",
+    "skills",
 )
 EXCLUDED_DIRS = {"__pycache__", ".secrets", "secrets", ".pytest_cache"}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
@@ -207,9 +211,64 @@ for dname in PAYLOAD_DIRS:
                 )
                 sys.exit(1)
 
-ver_ns: dict[str, object] = {}
-exec((source_dir / "core" / "version.py").read_text(encoding="utf-8"), ver_ns)
-app_version = str(ver_ns.get("APP_VERSION", "unknown"))
+version_path = source_dir / "core" / "version.py"
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_nonblock = getattr(os, "O_NONBLOCK", 0)
+o_cloexec = getattr(os, "O_CLOEXEC", 0)
+
+
+def _read_regular_bytes(path: Path, limit: int = 65_536) -> bytes:
+    fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Not a regular file: {path}")
+        if st.st_size > limit:
+            raise ValueError(f"File exceeds {limit} bytes: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"File exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+try:
+    version_src = _read_regular_bytes(version_path, limit=65_536).decode("utf-8")
+except (OSError, ValueError, UnicodeDecodeError) as exc:
+    print(f"[ERROR] Cannot read core/version.py: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+tree = ast.parse(version_src, filename=str(version_path))
+found_versions: list[str] = []
+for node in tree.body:
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "APP_VERSION":
+                if not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
+                    print("[ERROR] APP_VERSION in core/version.py must be a string literal", file=sys.stderr)
+                    sys.exit(1)
+                found_versions.append(node.value.value)
+    elif isinstance(node, ast.AnnAssign):
+        if isinstance(node.target, ast.Name) and node.target.id == "APP_VERSION":
+            if node.value is None or not isinstance(node.value, ast.Constant) or not isinstance(node.value.value, str):
+                print("[ERROR] APP_VERSION in core/version.py must be a string literal", file=sys.stderr)
+                sys.exit(1)
+            found_versions.append(node.value.value)
+if len(found_versions) != 1 or not found_versions[0].strip():
+    print("[ERROR] Expected exactly one non-empty APP_VERSION literal in core/version.py", file=sys.stderr)
+    sys.exit(1)
+app_version = found_versions[0].strip()
+if not re.fullmatch(r"[0-9A-Za-z._-]+", app_version) or app_version in (".", "..") or ".." in app_version:
+    print(f"[ERROR] Invalid APP_VERSION value in core/version.py: {app_version!r}", file=sys.stderr)
+    sys.exit(1)
 print(f"[OK] Verified ChaosControl v{app_version}: {len(verified_paths)} bundle file(s) and all {len(REQUIRED_CORE_FILES)} core modules.")
 PY
 
@@ -242,14 +301,16 @@ PAYLOAD_FILES = {
     "LICENSE",
     "README.md",
 }
-PAYLOAD_DIRS = {
+PAYLOAD_DIRS = (
     "scripts",
     "core",
     "security",
     "desktop-agent",
     "relay-server",
     "docs",
-}
+    "gemini-client",
+    "skills",
+)
 EXCLUDED_DIRS = {"__pycache__", ".secrets", "secrets", ".pytest_cache"}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")

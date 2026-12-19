@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+*.pem
+*.key
+tests/
+scripts/
+*.md
+.git/
+*.sh

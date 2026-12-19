@@ -67,7 +67,7 @@ def _http_json_req(
     bearer: str = TEST_RELAY_SECRET,
 ) -> tuple[int, dict[str, Any]]:
     headers = {
-        "User-Agent": relay.GOOGLE_AGENT_UA,
+        "User-Agent": relay.DEFAULT_USER_AGENT,
         "Accept": "application/json",
         "Authorization": f"Bearer {bearer}",
     }

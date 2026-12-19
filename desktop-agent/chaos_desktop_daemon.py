@@ -49,10 +49,18 @@ from core.safe_fs import atomic_write_regular_file, fsync_parent_dir, read_regul
 from core.version import APP_VERSION  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
-GOOGLE_AGENT_UA = (
-    "Mozilla/5.0 (compatible; Google-Agent; "
-    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
-)
+def _resolve_user_agent(default_ua: str) -> str:
+    raw = os.environ.get("CHAOS_CONTROL_USER_AGENT", "")
+    if not raw:
+        return default_ua
+    if len(raw) > 256:
+        raise ValueError("CHAOS_CONTROL_USER_AGENT must not exceed 256 characters")
+    if any(not (0x20 <= ord(ch) <= 0x7E) for ch in raw):
+        raise ValueError("CHAOS_CONTROL_USER_AGENT must contain only printable ASCII characters (0x20-0x7E)")
+    return raw.strip() or default_ua
+
+
+DEFAULT_USER_AGENT = _resolve_user_agent(f"ChaosControl-Desktop/{APP_VERSION}")
 
 
 def _load_bridge_module() -> Any:
@@ -406,7 +414,7 @@ class DesktopRelayWsClient:
         req = (
             f"GET {target} HTTP/1.1\r\n"
             f"Host: {host_hdr}\r\n"
-            f"User-Agent: {GOOGLE_AGENT_UA}\r\n"
+            f"User-Agent: {DEFAULT_USER_AGENT}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -1029,7 +1037,7 @@ class StandaloneDesktopDaemon:
             f"{self.relay_url}/devices/heartbeat",
             data=json.dumps(payload).encode("utf-8"),
             headers={
-                "User-Agent": GOOGLE_AGENT_UA,
+                "User-Agent": DEFAULT_USER_AGENT,
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "Authorization": f"Bearer {self.relay_secret}",

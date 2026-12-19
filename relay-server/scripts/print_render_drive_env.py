@@ -11,13 +11,70 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import errno
+import io
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
 DEFAULT_QUEUE_FOLDER_ID = "REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID"
 DEFAULT_RESULTS_FOLDER_ID = "REPLACE_WITH_GDRIVE_RESULTS_FOLDER_ID"
+MAX_RCLONE_CONFIG_BYTES = 1_048_576
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_NON_REGULAR_OPEN_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "ELOOP", None),
+        getattr(errno, "ENXIO", None),
+        getattr(errno, "ENOTDIR", None),
+        getattr(errno, "EISDIR", None),
+        getattr(errno, "EMLINK", None),
+    )
+    if e is not None
+)
+
+
+def _read_regular_text(path: Path, *, limit: int = MAX_RCLONE_CONFIG_BYTES) -> str:
+    open_flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(path, open_flags)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"rclone config file not found: {path}") from None
+    except OSError as exc:
+        if exc.errno in _NON_REGULAR_OPEN_ERRNOS:
+            raise ValueError(f"Refusing non-regular rclone config path: {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular rclone config path: {path}")
+        if st.st_size > limit:
+            raise ValueError(f"rclone config exceeds maximum size ({limit} bytes): {path}")
+        chunks: list[bytes] = []
+        total = 0
+        target_read = limit + 1
+        while total < target_read:
+            try:
+                chunk = os.read(fd, min(65536, target_read - total))
+            except BlockingIOError as exc:
+                raise ValueError(f"Refusing blocking rclone config path: {path}") from exc
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"rclone config exceeds maximum size ({limit} bytes): {path}")
+    finally:
+        os.close(fd)
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"rclone config is not valid UTF-8: {path}") from exc
 
 
 def extract_drive_env_from_rclone(
@@ -26,12 +83,9 @@ def extract_drive_env_from_rclone(
     queue_folder_id: str = DEFAULT_QUEUE_FOLDER_ID,
     results_folder_id: str = DEFAULT_RESULTS_FOLDER_ID,
 ) -> tuple[str, dict[str, str]]:
-    if not config_path.is_file():
-        raise FileNotFoundError(f"rclone config file not found: {config_path}")
-
+    raw_text = _read_regular_text(config_path)
     parser = configparser.RawConfigParser()
-    with config_path.open(encoding="utf-8") as fh:
-        parser.read_file(fh)
+    parser.read_file(io.StringIO(raw_text))
 
     drive_sections = [
         sec for sec in parser.sections()
@@ -134,6 +188,12 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "WARNING: client_id or client_secret is empty in rclone.conf (remote uses rclone's internal client). "
             "Configure your own Google OAuth Desktop/Web client in rclone or supply GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET.",
+            file=sys.stderr,
+        )
+
+    if not args.masked:
+        print(
+            "WARNING: Printing unmasked OAuth credentials to stdout; redirect to a private file or pass --masked for terminal preview.",
             file=sys.stderr,
         )
 
