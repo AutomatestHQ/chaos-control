@@ -238,7 +238,7 @@ def _asn1_len(n: int) -> bytes:
 
 
 def _asn1_read_tlv(buf: bytes, idx: int = 0) -> tuple[int, bytes, int]:
-    if idx + 2 > len(buf):
+    if idx < 0 or idx + 2 > len(buf):
         raise ChaosSecurityError("ASN1_PARSE_ERROR", "Truncated DER TLV header")
     tag = buf[idx]
     b1 = buf[idx + 1]
@@ -714,15 +714,21 @@ def derive_ecdh_shared_key(
     backend: str | None = None,
 ) -> bytes:
     """Derive a 256-bit symmetric key via ECDH P-256 + HKDF-SHA256."""
-    peer_der = base64.b64decode(peer_pub_spki_b64)
+    try:
+        peer_der = _decode_strict_b64(peer_pub_spki_b64, "peer_pub_spki_b64", max_len=2048)
+    except ValueError as exc:
+        raise ChaosSecurityError("ECDH_INVALID", str(exc)) from exc
     mode = _resolve_backend(backend)
     if mode == "cryptography":
         priv = _crypto_ser.load_pem_private_key(priv_pem.encode("ascii"), password=None)
         pub = _crypto_ser.load_der_public_key(peer_der)
-        if not isinstance(priv, _crypto_ec.EllipticCurvePrivateKey) or not isinstance(
-            pub, _crypto_ec.EllipticCurvePublicKey
+        if (
+            not isinstance(priv, _crypto_ec.EllipticCurvePrivateKey)
+            or not isinstance(pub, _crypto_ec.EllipticCurvePublicKey)
+            or not isinstance(priv.curve, _crypto_ec.SECP256R1)
+            or not isinstance(pub.curve, _crypto_ec.SECP256R1)
         ):
-            raise ChaosSecurityError("ECDH_INVALID", "Expected NIST P-256 ECDH keys")
+            raise ChaosSecurityError("ECDH_INVALID", "Expected NIST P-256 (secp256r1) ECDH keys")
         shared_z = priv.exchange(_crypto_ec.ECDH(), pub)
     else:
         d = _stdlib_decode_priv_pem(priv_pem)
@@ -788,11 +794,15 @@ def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes
 
 def spki_sha256_hex(spki_b64_or_der: str | bytes) -> str:
     """Compute lowercase 64-char SHA-256 hex digest of SubjectPublicKeyInfo DER."""
-    der = (
-        base64.b64decode(spki_b64_or_der.strip())
-        if isinstance(spki_b64_or_der, str)
-        else spki_b64_or_der
-    )
+    if isinstance(spki_b64_or_der, str):
+        try:
+            der = _decode_strict_b64(spki_b64_or_der, "spki_b64", max_len=4096)
+        except ValueError as exc:
+            raise ChaosSecurityError("SPKI_INVALID", str(exc)) from exc
+    elif isinstance(spki_b64_or_der, bytes):
+        der = spki_b64_or_der
+    else:
+        raise ChaosSecurityError("SPKI_INVALID", "SPKI input must be a base64 string or bytes")
     return hashlib.sha256(der).hexdigest()
 
 
@@ -1838,6 +1848,50 @@ def is_mutating_step(step: dict[str, Any]) -> bool:
     return False
 
 
+_PHASE0_NESTED_FORBIDDEN_KEYS: frozenset[str] = _FORBIDDEN_PAYLOAD_KEYS | frozenset({
+    "campaign_lease",
+    "item_groups",
+    "waves",
+    "steps",
+    "recovery_nav",
+    "scroll_steps",
+})
+
+
+def _reject_forbidden_keys_recursive(
+    obj: Any, *, where: str, _seen: set[int] | None = None, _depth: int = 0
+) -> None:
+    if _depth > 16:
+        raise ReadOnlyViolationError(f"Excessive nesting depth forbidden in {where}")
+    if _seen is None:
+        _seen = set()
+    if isinstance(obj, dict):
+        obj_id = id(obj)
+        if obj_id in _seen:
+            raise ReadOnlyViolationError(f"Cyclic container forbidden in {where}")
+        _seen.add(obj_id)
+        try:
+            bad_keys = sorted(
+                _PHASE0_NESTED_FORBIDDEN_KEYS.intersection(str(k).strip().lower() for k in obj.keys())
+            )
+            if bad_keys:
+                raise ReadOnlyViolationError(f"Forbidden key(s) in {where}: {bad_keys}")
+            for k, v in obj.items():
+                _reject_forbidden_keys_recursive(v, where=f"{where}.{k}", _seen=_seen, _depth=_depth + 1)
+        finally:
+            _seen.discard(obj_id)
+    elif isinstance(obj, (list, tuple)):
+        obj_id = id(obj)
+        if obj_id in _seen:
+            raise ReadOnlyViolationError(f"Cyclic container forbidden in {where}")
+        _seen.add(obj_id)
+        try:
+            for i, item in enumerate(obj):
+                _reject_forbidden_keys_recursive(item, where=f"{where}[{i}]", _seen=_seen, _depth=_depth + 1)
+        finally:
+            _seen.discard(obj_id)
+
+
 def validate_phase0_investigate_steps(
     steps_or_task: list[dict[str, Any]] | dict[str, Any],
     *,
@@ -1853,9 +1907,7 @@ def validate_phase0_investigate_steps(
 
     allowed_ops = MOBILE_PHASE0_READONLY_OPS if (slot or "").strip().lower() == "mobile" else PHASE0_READONLY_OPS
     for idx, step in enumerate(steps):
-        bad_keys = _FORBIDDEN_PAYLOAD_KEYS.intersection(str(k).strip().lower() for k in step.keys())
-        if bad_keys:
-            raise ReadOnlyViolationError(f"Forbidden key(s) in Phase 0 step {idx}: {sorted(bad_keys)}")
+        _reject_forbidden_keys_recursive(step, where=f"Phase 0 step {idx}")
         cmd = str(step.get("cmd") or "").strip().lower()
         if not cmd:
             raise ReadOnlyViolationError(f"Phase 0 step {idx} missing 'cmd'")
@@ -2260,6 +2312,10 @@ class CampaignApprovalLease:
                 "CAMPAIGN_LEASE_INVALID",
                 f"wave_index ({self.wave_index}) must satisfy 0 <= wave_index < max_waves ({self.max_waves})",
             )
+        if isinstance(self.issued_at_ms, bool) or not isinstance(self.issued_at_ms, int) or self.issued_at_ms < 0:
+            raise ChaosSecurityError("TTL_WINDOW_INVALID", "CampaignApprovalLease issued_at_ms must be >= 0")
+        if isinstance(self.expires_at_ms, bool) or not isinstance(self.expires_at_ms, int):
+            raise ChaosSecurityError("TTL_WINDOW_INVALID", "CampaignApprovalLease expires_at_ms must be an integer")
         ttl = int(self.expires_at_ms) - int(self.issued_at_ms)
         if ttl <= 0 or ttl > MAX_CAMPAIGN_LEASE_TTL_MS:
             raise ChaosSecurityError(
@@ -2344,6 +2400,8 @@ class CampaignApprovalLease:
                 raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", f"{field} must be a string")
             return val
 
+        if "schema_version" in raw and not isinstance(raw["schema_version"], str):
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "schema_version must be a string")
         return cls(
             campaign_id=_strict_str("campaign_id"),
             plan_digest_sha256=_strict_str("plan_digest_sha256"),
@@ -2874,6 +2932,8 @@ def _verify_outer_headers_and_signature_v3(
             )
 
     # Strict TTL & clock-skew check
+    if issued_at_ms < 0:
+        raise ChaosSecurityError("TTL_WINDOW_INVALID", "Envelope issued_at_ms must be >= 0")
     ttl = expires_at_ms - issued_at_ms
     ttl_bound = MAX_CAMPAIGN_LEASE_TTL_MS if raw_campaign_lease is not None else MAX_ENVELOPE_TTL_MS
     if ttl <= 0 or ttl > ttl_bound:

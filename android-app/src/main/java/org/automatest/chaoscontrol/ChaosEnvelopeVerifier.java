@@ -703,9 +703,19 @@ public final class ChaosEnvelopeVerifier {
         }
 
         long ttlBound = (campaignLeaseMap != null) ? MAX_CAMPAIGN_TTL_MS : MAX_TTL_MS;
+        if (issuedAtMs < 0L) {
+            throw new SecurityException("TTL_WINDOW_INVALID: envelope issued_at_ms must be >= 0");
+        }
         long ttl = expiresAtMs - issuedAtMs;
         if (ttl <= 0L || ttl > ttlBound) {
             throw new SecurityException("TTL_WINDOW_INVALID: envelope TTL out of range");
+        }
+        if (campaignLeaseMap != null) {
+            long leaseExpiresAtMs = strictLeaseLong(campaignLeaseMap, "expires_at_ms", 0L);
+            if (leaseExpiresAtMs <= 0L || expiresAtMs > leaseExpiresAtMs) {
+                throw new SecurityException(
+                        "TTL_WINDOW_INVALID: envelope expires_at_ms exceeds campaign_lease expires_at_ms");
+            }
         }
         if (nowMs > expiresAtMs) {
             throw new SecurityException("TTL_EXPIRED: envelope expired");

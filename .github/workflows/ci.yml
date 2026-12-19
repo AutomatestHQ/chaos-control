@@ -11,18 +11,22 @@ permissions:
 
 jobs:
   verify:
-    name: CWE-798 Zero-PII Hygiene, Relay v1.3.0, Zero-Trust v2.0.0 & Autonomy v3.2.0 + API 35 APK Tests
+    name: CWE-798 Zero-PII, Py ${{ matrix.python-version }}, Relay, Zero-Trust & API 35 APK Tests
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
     env:
       PYTHONPATH: .:relay-server
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Set up Temurin JDK 17 for pure-Java & Android API 35 APK builds
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v4
