@@ -1535,6 +1535,8 @@ class CampaignLeaseLedger:
             if require_steps_sha:
                 raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex plan/steps digests")
             raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
+        if require_steps_sha and not _HEX64_RE.fullmatch(lease_steps_sha):
+            raise ValueError("STEPS_DIGEST_MISMATCH: /rpc campaign_lease requires 64-hex steps_sha256")
         if not cid or len(cid) > 128:
             raise ValueError("campaign_lease missing valid campaign_id (<=128 chars) or 64-hex plan_digest_sha256")
         if max_budget != 1 or consumed != 1 or mid_pol != "FORBIDDEN" or post_pol != "FORBIDDEN":
@@ -4245,13 +4247,12 @@ async def _execute_drive_task_payload(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    norm_task_map = {str(k).strip().lower(): v for k, v in task_doc.items()}
-    norm_v = norm_task_map.get("v")
-    if (
-        norm_task_map.keys() & {"chaos_envelope_v2", "chaos_envelope_v3"}
-        or norm_task_map.get("alg") == _ENVELOPE_ALG
-        or (not isinstance(norm_v, bool) and norm_v in (2, 3))
-        or str(norm_task_map.get("version") or "").strip() in ("2.0", "3.0")
+    if any(
+        (kn := str(k).strip().lower()) in ("chaos_envelope_v2", "chaos_envelope_v3")
+        or (kn == "alg" and v == _ENVELOPE_ALG)
+        or (kn == "v" and not isinstance(v, bool) and v in (2, 3))
+        or (kn == "version" and str(v or "").strip() in ("2.0", "3.0"))
+        for k, v in task_doc.items()
     ):
         return _drive_error_result(
             task_id,

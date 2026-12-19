@@ -84,7 +84,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 | `android-app/` | Android Shizuku Agent (`v3.2.0`) | `org.automatest.chaoscontrol` (`versionCode=34`), in-place upgrade E2EE/SPKI sync, edge-to-edge `WindowInsets`, `Open ChaosTerminal`, `Connected Devices` manager, `CONTROL` sub-badge icons. |
 | `desktop-agent/` | Standalone Desktop Node (`v3.2.0`) | `chaos_desktop_daemon.py` (15s relay heartbeats, auto-rename sync, remote disconnect pause), `shaft_mcp_bridge.py`, `install_service.py`. |
 | `relay-server/` | Blind E2EE Cloud Relay (`v1.3.0`) | Pure-stdlib `asyncio` WSS/HTTPS relay with live multi-device presence (`/devices`, `/devices/heartbeat`, `/devices/rename`, `/devices/disconnect`). |
-| `scripts/ci/check_zero_pii.py` | CWE-798 & SHA-Pin Gate | Blocks tracked secrets/keystores/APKs/registries, non-example emails, hardcoded Drive IDs, Render hosting URLs, personal device IDs/paths, `SEALED_MODE = true` in templates, and unpinned GitHub Actions. |
+| `scripts/ci/check_zero_pii.py` | CWE-798 & SHA-Pin Gate | Blocks tracked secrets/keystores/APKs/registries, non-example emails, hardcoded Drive IDs, hosted relay/tunnel URLs, personal device IDs/paths, `SEALED_MODE = true` in templates, and unpinned GitHub Actions. |
 | `scripts/ci/check_relay_parity.py` | Relay AST Parity Gate | Read-only AST validator checking standalone symbols, routes, imports, and `--include-private` normalized symbol/constant drift. |
 
 ## Monorepo Architecture & Self-Hosted Relay

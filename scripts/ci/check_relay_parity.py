@@ -281,7 +281,7 @@ def check_parity(
         if extra_shared_routes:
             drift.append(f"extra shared routes vs upstream: {', '.join(extra_shared_routes)}")
 
-        if all_symbols:
+        if all_symbols or include_private:
             relay_non_private = {
                 sym for sym in relay_symbols if not sym.startswith("_") and sym not in required_symbol_set
             }

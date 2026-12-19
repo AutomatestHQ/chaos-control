@@ -812,28 +812,39 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         raise SystemExit(
             "Missing relay URL: pass --relay-url (or CHAOS_RELAY_URL) or --relay-ws-url."
         )
+    if explicit_ws_url:
+        parsed_ws = urllib.parse.urlsplit(explicit_ws_url)
+        ws_scheme = parsed_ws.scheme.lower()
+        if (
+            ws_scheme not in ("ws", "wss")
+            or not parsed_ws.hostname
+            or parsed_ws.username is not None
+            or parsed_ws.password is not None
+        ):
+            raise SystemExit(
+                f"Invalid --relay-ws-url {explicit_ws_url!r}; expected ws:// or wss:// URL with host and no userinfo."
+            )
     if raw_relay_url:
+        parsed_http = urllib.parse.urlsplit(raw_relay_url)
         relay_http_url = raw_relay_url
     else:
         parsed_ws = urllib.parse.urlsplit(explicit_ws_url)
-        ws_scheme = parsed_ws.scheme.lower()
-        if ws_scheme not in ("ws", "wss") or not parsed_ws.netloc:
-            raise SystemExit(
-                f"Invalid --relay-ws-url {explicit_ws_url!r}; expected ws:// or wss:// URL with host."
-            )
-        http_scheme = "https" if ws_scheme == "wss" else "http"
+        http_scheme = "https" if parsed_ws.scheme.lower() == "wss" else "http"
         base_path = parsed_ws.path.rstrip("/")
         if base_path.endswith("/ws"):
             base_path = base_path[:-3]
         relay_http_url = urllib.parse.urlunsplit((http_scheme, parsed_ws.netloc, base_path, "", "")).rstrip("/")
+        parsed_http = urllib.parse.urlsplit(relay_http_url)
     if explicit_ws_url:
         relay_ws_url = explicit_ws_url
+    elif parsed_http.scheme.lower() in ("https", "http") and parsed_http.hostname:
+        ws_scheme = "wss" if parsed_http.scheme.lower() == "https" else "ws"
+        ws_path = parsed_http.path.rstrip("/")
+        if not ws_path.endswith("/ws"):
+            ws_path = ws_path + "/ws"
+        relay_ws_url = urllib.parse.urlunsplit((ws_scheme, parsed_http.netloc, ws_path, "", ""))
     else:
-        relay_ws_url = (
-            "wss://" + relay_http_url[len("https://") :] + "/ws"
-            if relay_http_url.startswith("https://")
-            else relay_http_url
-        )
+        relay_ws_url = relay_http_url
 
     device_nick = validate_nickname(getattr(args, "device_nickname", "") or "phone")
     device_spki_sha = cc.spki_sha256_hex(vault["device_ecdh_pub_spki_b64"])

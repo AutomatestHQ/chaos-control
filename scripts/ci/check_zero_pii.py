@@ -61,10 +61,10 @@ ONRENDER_RE = re.compile(
 )
 PERSONAL_DEVICE_ID_RE = re.compile(r"\bdev-(?:desktop|mobile)-[0-9a-f]{12}\b", re.IGNORECASE)
 PERSONAL_HOME_RE = re.compile(
-    r"(?:" + r"/home/|/media/|/Users/" + r")(?!example\b|user\b|runner\b)[A-Za-z0-9._-]+"
+    r"(?:" + r"/home/|/media/|(?i:/users/)" + r")(?!example(?![A-Za-z0-9._-])|user(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+"
 )
 WINDOWS_HOME_RE = re.compile(
-    r"(?i)(?:[A-Za-z]:)?\\+" + r"Users\\+" + r"(?!example\b|user\b|runner\b|alice\b|bob\b)[A-Za-z0-9._-]+"
+    r"(?i)(?:[A-Za-z]:)?\\+" + r"Users\\+" + r"(?!example(?![A-Za-z0-9._-])|user(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-])|alice(?![A-Za-z0-9._-])|bob(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+"
 )
 HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
 USES_LINE_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
