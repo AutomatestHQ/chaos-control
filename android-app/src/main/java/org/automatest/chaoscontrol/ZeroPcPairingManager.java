@@ -23,7 +23,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import javax.crypto.Mac;
@@ -109,8 +108,8 @@ public final class ZeroPcPairingManager {
     }
 
     private final DeviceIdentity identity;
-    private final AtomicBoolean pairingInProgress = new AtomicBoolean(false);
     private final Object pairingLock = new Object();
+    private boolean pairingInProgress = false;
     private volatile String activePairingSessionToken = null;
     private volatile String pendingNickname = "";
     private volatile String pendingChallengeNonce = "";
@@ -138,7 +137,9 @@ public final class ZeroPcPairingManager {
     }
 
     public boolean isPairingInProgress() {
-        return pairingInProgress.get();
+        synchronized (pairingLock) {
+            return pairingInProgress;
+        }
     }
 
     /**
@@ -147,16 +148,17 @@ public final class ZeroPcPairingManager {
      */
     public String beginPairingSession(String nickname) {
         String cleanNick = validateNickname(nickname);
-        if (!pairingInProgress.compareAndSet(false, true)) {
-            throw new IllegalStateException("PAIRING_ALREADY_IN_PROGRESS");
-        }
-        String token = generateRandomHex(16);
         synchronized (pairingLock) {
+            if (this.pairingInProgress) {
+                throw new IllegalStateException("PAIRING_ALREADY_IN_PROGRESS");
+            }
+            String token = generateRandomHex(16);
+            this.pairingInProgress = true;
             this.activePairingSessionToken = token;
             this.pendingNickname = cleanNick;
             this.pendingChallengeNonce = "";
+            return token;
         }
-        return token;
     }
 
     /**
@@ -165,7 +167,7 @@ public final class ZeroPcPairingManager {
      */
     public void endPairingSession(String token) {
         synchronized (pairingLock) {
-            if (!pairingInProgress.get()) {
+            if (!this.pairingInProgress) {
                 return;
             }
             String active = this.activePairingSessionToken;
@@ -173,8 +175,9 @@ public final class ZeroPcPairingManager {
                 throw new SecurityException("PAIRING_SESSION_TOKEN_MISMATCH");
             }
             this.activePairingSessionToken = null;
+            this.pendingNickname = "";
             this.pendingChallengeNonce = "";
-            this.pairingInProgress.set(false);
+            this.pairingInProgress = false;
         }
     }
 

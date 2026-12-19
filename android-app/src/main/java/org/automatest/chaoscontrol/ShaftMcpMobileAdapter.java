@@ -197,17 +197,15 @@ public final class ShaftMcpMobileAdapter {
             case "ui.drag": {
                 boolean hasPair = out.containsKey("x1") && out.containsKey("y1")
                         && out.containsKey("x2") && out.containsKey("y2");
-                boolean hasDelta = out.containsKey("dx") || out.containsKey("dy");
-                if (!hasPair && !hasDelta) {
-                    throw new SecurityException("PAYLOAD_INVALID: ui.drag requires x1,y1,x2,y2 or dx,dy");
+                if (!hasPair) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.drag requires x1, y1, x2, y2");
                 }
-                if (hasPair) {
-                    for (String k : new String[]{"x1", "y1", "x2", "y2"}) {
-                        Double v = SwipeValidator.parseFiniteDoubleOrNull(out.get(k));
-                        if (v == null || v < 0.0) {
-                            throw new SecurityException("PAYLOAD_INVALID: ui.drag '" + k + "' must be a non-negative finite number");
-                        }
+                for (String k : new String[]{"x1", "y1", "x2", "y2"}) {
+                    Double v = SwipeValidator.parseFiniteDoubleOrNull(out.get(k));
+                    if (v == null || v < 0.0) {
+                        throw new SecurityException("PAYLOAD_INVALID: ui.drag '" + k + "' must be a non-negative finite number");
                     }
+                    out.put(k, Math.round(v));
                 }
                 if (!out.containsKey("duration_ms")) {
                     out.put("duration_ms", 300L);

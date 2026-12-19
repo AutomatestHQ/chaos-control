@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -157,6 +158,22 @@ public class R3JavaHarness {
         overDrag.put("duration_ms", 5001L);
         expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(overDrag), SecurityException.class, "5000", "over cap drag");
 
+        // ui.drag rejects dx/dy-only payloads and rounds finite floats to Long
+        Map<String, Object> deltaDrag = new LinkedHashMap<>();
+        deltaDrag.put("cmd", "ui.drag");
+        deltaDrag.put("dx", 200); deltaDrag.put("dy", 0);
+        expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(deltaDrag), SecurityException.class, "x1, y1, x2, y2", "dx/dy-only drag");
+
+        Map<String, Object> floatDrag = new LinkedHashMap<>();
+        floatDrag.put("cmd", "ui.drag");
+        floatDrag.put("x1", 100.4); floatDrag.put("y1", 200.6);
+        floatDrag.put("x2", 450.4); floatDrag.put("y2", 200.4);
+        Map<String, Object> fdOut = ShaftMcpMobileAdapter.normalizeStepMap(floatDrag);
+        check(Long.valueOf(100L).equals(fdOut.get("x1")), "float drag x1 rounded");
+        check(Long.valueOf(201L).equals(fdOut.get("y1")), "float drag y1 rounded");
+        check(Long.valueOf(450L).equals(fdOut.get("x2")), "float drag x2 rounded");
+        check(Long.valueOf(200L).equals(fdOut.get("y2")), "float drag y2 rounded");
+
         // 2. ui.double_tap
         Map<String, Object> dt = new LinkedHashMap<>();
         dt.put("cmd", "ui.double_tap");
@@ -169,6 +186,16 @@ public class R3JavaHarness {
         Map<String, Object> badDt = new LinkedHashMap<>();
         badDt.put("cmd", "ui.double_tap");
         expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(badDt), SecurityException.class, "PAYLOAD_INVALID", "missing coords dt");
+        for (Object badVal : new Object[]{Boolean.TRUE, Double.NaN, Double.POSITIVE_INFINITY, -1.0}) {
+            Map<String, Object> bDt = new LinkedHashMap<>();
+            bDt.put("cmd", "ui.double_tap");
+            bDt.put("x", badVal); bDt.put("y", 10);
+            expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(bDt), SecurityException.class, "PAYLOAD_INVALID", "bad dt " + badVal);
+        }
+        Map<String, Object> badBoundsDt = new LinkedHashMap<>();
+        badBoundsDt.put("cmd", "ui.double_tap");
+        badBoundsDt.put("bounds", Arrays.asList(100, 20, 50, 120));
+        expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(badBoundsDt), SecurityException.class, "PAYLOAD_INVALID", "inverted bounds dt");
 
         // 3. ui.long_press
         Map<String, Object> lp = new LinkedHashMap<>();
@@ -186,6 +213,11 @@ public class R3JavaHarness {
         Map<String, Object> lpHigh = new LinkedHashMap<>(lp);
         lpHigh.put("long_press_ms", 5001);
         expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(lpHigh), SecurityException.class, "PAYLOAD_INVALID", "high long_press");
+        for (Object badVal : new Object[]{Boolean.FALSE, Double.NaN, Double.NEGATIVE_INFINITY, -5}) {
+            Map<String, Object> bLp = new LinkedHashMap<>(lp);
+            bLp.put("x", badVal);
+            expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(bLp), SecurityException.class, "PAYLOAD_INVALID", "bad lp " + badVal);
+        }
 
         // 4. ZeroPcPairingManager multi-threaded single-instance pairing lock
         ZeroPcPairingManager.DeviceIdentity id = ZeroPcPairingManager.generateOrLoadDeviceIdentity("r3-test-alias");
@@ -232,17 +264,22 @@ public class R3JavaHarness {
         expectThrows(() -> mgr.endPairingSession("deadbeef"), SecurityException.class, "PAIRING_SESSION_TOKEN_MISMATCH", "wrong token");
         check(mgr.isPairingInProgress(), "lock still held");
 
-        // Winner token releases cleanly and next session succeeds
+        // Winner token releases cleanly, clears pendingNickname, and next session succeeds
         mgr.endPairingSession(winnerTok.get());
         check(!mgr.isPairingInProgress(), "released");
+        java.lang.reflect.Field pnField = ZeroPcPairingManager.class.getDeclaredField("pendingNickname");
+        pnField.setAccessible(true);
+        check("".equals(pnField.get(mgr)), "pendingNickname cleared on endPairingSession");
         mgr.endPairingSession(winnerTok.get()); // idempotent release
         String tok2 = mgr.beginPairingSession("phone_next");
         try {
             check(mgr.isPairingInProgress(), "reacquired");
+            check("phone_next".equals(pnField.get(mgr)), "pendingNickname updated");
         } finally {
             mgr.endPairingSession(tok2);
         }
         check(!mgr.isPairingInProgress(), "released finally");
+        check("".equals(pnField.get(mgr)), "pendingNickname cleared after finally");
         System.out.println("R3_JAVA_OK");
     }
 }
@@ -280,17 +317,31 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
         argv = win.build_window_query_argv()
         self.assertNotIn("-ExecutionPolicy", argv)
         self.assertNotIn("Bypass", argv)
-        self.assertIn("Walk-UiaNode", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("TreeWalker]::ControlViewWalker", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("BoundingRectangle", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("InvokePattern", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("ValuePattern", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("ScrollPattern", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("SetFocus", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("focus_stolen", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("minimized", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertIn("active", bridge._WINDOWS_UIA_SCRIPT)
-        self.assertNotIn("[double]::IsFinite", bridge._WINDOWS_UIA_SCRIPT)
+        s = bridge._WINDOWS_UIA_SCRIPT
+        for tok in (
+            "Walk-UiaNode",
+            "TreeWalker]::ControlViewWalker",
+            "BoundingRectangle",
+            "InvokePattern",
+            "ValuePattern",
+            "ScrollPattern",
+            "SetFocus",
+            "focus_stolen",
+            "minimized",
+            "active",
+            "NativeWindowHandle",
+            "ControlType]::Window",
+            "[bool]$SkipPassword = $true",
+            "$skipPw = ($act -ne 'read')",
+            "if ($winEl -eq $null)",
+            "$isPw = $true",
+            "$wLimit = [Math]::Min($allWins.Count, 64)",
+            "$null -eq $before -or $null -eq $after -or $before -ne $after",
+        ):
+            self.assertIn(tok, s)
+        self.assertNotIn("[double]::IsFinite", s)
+        self.assertEqual(s.count("{"), s.count("}"))
+        self.assertEqual(s.count("("), s.count(")"))
         self.assertEqual(
             win._supported_ops,
             frozenset({"window_list", "ui_tree", "focus_window", "act_background", "ui_replace_text", "scroll"}),
@@ -299,8 +350,43 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
     def test_macos_ax_script_contains_ui_tree_actions_and_permission_missing(self) -> None:
         mac = bridge.MacOsAccessibilityAdapter()
         s = bridge._MACOS_AX_SCRIPT
-        for tok in ("ui_tree", "focus_window", "act_background", "ui_replace_text", "AXPress", "AXScroll", "PERMISSION_MISSING", "bounds", "active", "minimized", "focus_stolen", "isSecureEl"):
+        for tok in (
+            "ui_tree",
+            "focus_window",
+            "act_background",
+            "ui_replace_text",
+            "AXPress",
+            "AXScroll",
+            "PERMISSION_MISSING",
+            "bounds",
+            "active",
+            "minimized",
+            "focus_stolen",
+            "isSecureEl",
+            "axsecuretextfield",
+            "return true",
+            "roleOk",
+            "subroleOk",
+            "findTargetWindows",
+            "AX scroll direction unsupported",
+            "isFinite(rawMax)",
+            "Math.min(procs.length, 64)",
+            "focus_window target required",
+            "before === null || after === null || before !== after",
+        ):
             self.assertIn(tok, s)
+        self.assertEqual(s.count("{"), s.count("}"))
+        self.assertEqual(s.count("("), s.count(")"))
+        node_bin = shutil.which("node")
+        if node_bin:
+            chk = subprocess.run(
+                [node_bin, "-e", "const fs=require('fs'); new Function(fs.readFileSync(0,'utf8'));"],
+                input=s,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(chk.returncode, 0, msg=chk.stderr)
         self.assertIn("ui_tree", mac._supported_ops)
         self.assertIn("act_background", mac._supported_ops)
 
@@ -446,6 +532,87 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
         guide_no = _run_atspi_script(harness, {"op": "guide_annotate", "label": "tip"})
         self.assertEqual(guide_no["error_code"], "UNSUPPORTED_BACKEND")
 
+        # 5. Unmatched window_title fails closed instead of falling back to desk
+        unmatched = _run_atspi_script(harness, {"op": "act_background", "action": "invoke", "window_title": "DoesNotExist", "selector": "RunBg"})
+        self.assertFalse(unmatched["ok"])
+        self.assertEqual(unmatched["error_code"], "ELEMENT_NOT_FOUND")
+
+        # 6. Negative drag coords rejected
+        neg_drag = _run_atspi_script(harness, {"op": "drag", "x1": -5, "y1": 10, "x2": 200, "y2": 200})
+        self.assertFalse(neg_drag["ok"])
+        self.assertEqual(neg_drag["error_code"], "PAYLOAD_INVALID")
+
+        # 7. Drag releases b1r in finally even when abs raises, and ui_replace_text uses UTF-8 byte length
+        drag_err_harness = harness + (
+            "MOUSE_EVS = []\n"
+            "def _mouse_boom(x, y, ev):\n"
+            "    MOUSE_EVS.append((x, y, ev))\n"
+            "    if ev == 'abs': raise RuntimeError('abs boom')\n"
+            "    return True\n"
+            "atspi.generate_mouse_event = _mouse_boom\n"
+            "import atexit\n"
+            "atexit.register(lambda: sys.stderr.write('EVENTS=' + json.dumps(MOUSE_EVS)))\n"
+        )
+        script = drag_err_harness + bridge._LINUX_ATSPI_SCRIPT
+        proc = subprocess.run(
+            [sys.executable, "-I", "-W", "error::SyntaxWarning", "-c", script],
+            input=json.dumps({"op": "drag", "x1": 10, "y1": 10, "x2": 200, "y2": 200}),
+            text=True, encoding="utf-8", capture_output=True, timeout=10, check=True,
+        )
+        d_res = json.loads(proc.stdout)
+        self.assertFalse(d_res["ok"])
+        self.assertEqual(d_res["error_code"], "BACKEND_EXEC_FAILED")
+        self.assertIn('["b1p"'.replace('["', ''), proc.stderr.replace(' ', ''))
+        self.assertIn('"b1r"', proc.stderr)
+
+        utf8_sample = "مرحبا 🚀"
+        utf8_harness = harness + (
+            "INSERTED = []\n"
+            "class _InsertOnlyEdit:\n"
+            "    def delete_text(self, a, b): return True\n"
+            "    def insert_text(self, pos, val, length):\n"
+            "        INSERTED.append((pos, val, length))\n"
+            "        return True\n"
+            "edit_box._edit = _InsertOnlyEdit()\n"
+            "import atexit\n"
+            "atexit.register(lambda: sys.stderr.write('INS=' + json.dumps(INSERTED)))\n"
+        )
+        u_proc = subprocess.run(
+            [sys.executable, "-I", "-W", "error::SyntaxWarning", "-c", utf8_harness + bridge._LINUX_ATSPI_SCRIPT],
+            input=json.dumps({"op": "ui_replace_text", "selector": "QueryBox", "text": utf8_sample}),
+            text=True, encoding="utf-8", capture_output=True, timeout=10, check=True,
+        )
+        self.assertTrue(json.loads(u_proc.stdout)["ok"])
+        ins = json.loads(u_proc.stderr.split("INS=", 1)[1])
+        self.assertEqual(ins[0][2], len(utf8_sample.encode("utf-8")))
+        self.assertNotEqual(ins[0][2], len(utf8_sample))
+
+        # 8. Missing state_set in window_list and focus_window redacts app/title/focused and reports focus_stolen=True
+        masked_win = (
+            "bad_win = _Node('SECRET_WIN', 'frame', fail_state=True, comp=_Comp('SECRET_WIN'))\n"
+            "app1._children.append(bad_win)\n"
+        )
+        wl_m = _run_atspi_script(harness + masked_win, {"op": "window_list"})
+        masked_entries = [w for w in wl_m["windows"] if w.get("masked")]
+        self.assertEqual(len(masked_entries), 1)
+        self.assertEqual(masked_entries[0]["app"], "")
+        self.assertEqual(masked_entries[0]["title"], "")
+        self.assertIsNone(masked_entries[0]["active"])
+        self.assertNotIn("SECRET_WIN", json.dumps(wl_m))
+
+        foc_m = _run_atspi_script(harness + masked_win, {"op": "focus_window", "target": "SECRET_WIN"})
+        self.assertTrue(foc_m["ok"])
+        self.assertTrue(foc_m["masked"])
+        self.assertEqual(foc_m["focused"], "")
+        self.assertTrue(foc_m["focus_stolen"])
+        self.assertNotIn("SECRET_WIN", json.dumps(foc_m))
+
+        # 9. Missing active window returns None -> conservative focus_stolen=True
+        no_act = "ACTIVE_WIN['title'] = 'NoSuchWindow'\n"
+        bg_unk = _run_atspi_script(harness + no_act, {"op": "act_background", "action": "invoke", "selector": "RunBg"})
+        self.assertTrue(bg_unk["ok"])
+        self.assertTrue(bg_unk["focus_stolen"])
+
 
 class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
     def test_compact_desktop_tree_and_norm1000_validation(self) -> None:
@@ -456,14 +623,18 @@ class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
             {"name": "TopLeft", "role": "button", "bounds": [10, 20, 100, 60]},  # duplicate
             {"name": "Occluded", "role": "button", "bounds": [10, 20, 50, 50], "occluded": True},
             {"name": "PW", "text": "SUPER_PW_123", "role": "password text", "password": True, "bounds": [10, 80, 100, 110]},
+            {"name": "AxPW", "text": "AX_SECRET_456", "role": "AXTextField", "subrole": "AXSecureTextField", "bounds": [10, 90, 100, 115]},
+            {"name": "ProtPW", "text": "PROT_SECRET_789", "role": "text", "protected": True, "bounds": [10, 95, 100, 118]},
             {"name": "Mail", "text": "user@example.com", "role": "label", "bounds": [10, 120, 120, 150]},
         ]
         res = bridge.compact_desktop_tree(nodes, coord_space="norm1000", without_repeats=True)
         self.assertTrue(res["untrusted_screen_content"])
         self.assertEqual(res["content_origin"], "desktop_ui_tree")
         names = [n["name"] for n in res["nodes"]]
-        self.assertEqual(names, ["TopLeft", "TopRight", "", "Mail", "Lower"])
+        self.assertEqual(names, ["TopLeft", "TopRight", "", "", "", "Mail", "Lower"])
         self.assertNotIn("SUPER_PW_123", json.dumps(res))
+        self.assertNotIn("AX_SECRET_456", json.dumps(res))
+        self.assertNotIn("PROT_SECRET_789", json.dumps(res))
         self.assertNotIn("user@example.com", json.dumps(res))
         self.assertEqual(res["nodes"][0]["ref"], "@n1")
 
@@ -504,9 +675,11 @@ class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
         self.assertEqual(fail_res["error_code"], "UNSUPPORTED_BACKEND")
         self.assertEqual(wrote, [])
 
-        # Write failure triggers clear cleanup
+        # Write failure tries restoring original (does NOT blindly call clear_clipboard_fn)
         cleared = []
-        def _boom_write(_s):
+        write_calls = []
+        def _boom_write(s):
+            write_calls.append(s)
             raise RuntimeError("clip write err")
         w_fail = bridge.clipboard_paste_with_restore(
             "hello",
@@ -516,7 +689,27 @@ class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
             clear_clipboard_fn=lambda: cleared.append(True),
         )
         self.assertFalse(w_fail["ok"])
-        self.assertEqual(cleared, [True])
+        self.assertFalse(w_fail["clipboard_restored"])
+        self.assertEqual(write_calls, ["hello", "orig"])
+        self.assertEqual(cleared, [])
+
+        # Restore failure in finally after successful write falls back to clear_clipboard_fn
+        cleared2 = []
+        state2 = {"n": 0}
+        def _fail_on_restore(s):
+            state2["n"] += 1
+            if state2["n"] >= 2:
+                raise RuntimeError("restore failed")
+        r_fail = bridge.clipboard_paste_with_restore(
+            "temp-secret",
+            read_clipboard_fn=lambda: "orig",
+            write_clipboard_fn=_fail_on_restore,
+            paste_fn=lambda: {"ok": True},
+            clear_clipboard_fn=lambda: cleared2.append(True),
+        )
+        self.assertTrue(r_fail["ok"])
+        self.assertFalse(r_fail["clipboard_restored"])
+        self.assertEqual(cleared2, [True])
 
     def test_guide_overlay_and_shell_false_launch_deeplink(self) -> None:
         spec = bridge.build_guide_overlay_spec([{"label": "Click", "bounds": [0, 0, 100, 40]}], label="Hint", platform_name="linux")
@@ -605,12 +798,117 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 secrets_dir=sec,
             )
             self.assertEqual(exe.execute_step({"cmd": "desktop.focus_window", "title": "1Password"})["error_code"], "BLOCKED_APP_VISIBLE")
+            # Substring / title-vs-app bypass caught via live window_list metadata
+            self.assertEqual(exe.execute_step({"cmd": "desktop.focus_window", "title": "Vault"})["error_code"], "BLOCKED_APP_VISIBLE")
             self.assertEqual(exe.execute_step({"cmd": "desktop.act_background", "action": "invoke", "window_title": "Bitwarden", "selector": "ok"})["error_code"], "BLOCKED_APP_VISIBLE")
+            # cli.exec_scoped argv[0] check
+            self.assertEqual(exe.execute_step({"cmd": "cli.exec_scoped", "argv": ["1password", "--version"]})["error_code"], "BLOCKED_APP_VISIBLE")
             wl = exe.execute_step({"cmd": "desktop.window_list"})
             self.assertTrue(wl["ok"])
             self.assertEqual([w["title"] for w in wl["windows"]], ["Editor"])
             obs = exe.execute_step({"cmd": "ui.observe_state", "exclude_packages": []})
             self.assertNotIn("MasterPW", json.dumps(obs))
+
+            # Active blocked window blocks focus_window, act_background, drag, double_tap, long_press, browser.*, cli.exec_scoped, guide.*
+            def _active_blocked_runner(_argv, *, stdin_text=None):
+                req = json.loads(stdin_text or "{}")
+                if req.get("op") == "window_list":
+                    return {"returncode": 0, "stdout": json.dumps({"ok": True, "windows": [{"title": "1Password Vault", "app": "1password", "active": True}]}), "stderr": ""}
+                return {"returncode": 0, "stdout": json.dumps({"ok": True, "nodes": []}), "stderr": ""}
+
+            exe_blk = bridge.DesktopBatchExecutor(
+                nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                platform_name="linux", ui_runner=_active_blocked_runner, secrets_dir=sec, mock_backend=True,
+            )
+            for step in (
+                {"cmd": "desktop.window_list"},
+                {"cmd": "desktop.focus_window", "title": "Editor"},
+                {"cmd": "desktop.act_background", "action": "invoke", "selector": "ok"},
+                {"cmd": "ui.drag", "x1": 0, "y1": 0, "x2": 200, "y2": 200, "duration_ms": 300},
+                {"cmd": "ui.double_tap", "x": 10, "y": 20},
+                {"cmd": "ui.long_press", "x": 10, "y": 20, "long_press_ms": 500},
+                {"cmd": "browser.open"},
+                {"cmd": "browser.navigate", "url": "https://example.com"},
+                {"cmd": "cli.exec_scoped", "argv": ["echo", "hi"]},
+                {"cmd": "guide.annotate", "label": "tip"},
+                {"cmd": "guide.clear"},
+            ):
+                self.assertEqual(exe_blk.execute_step(step)["error_code"], "BLOCKED_APP_VISIBLE", msg=step)
+
+            # Failed window_list or masked/missing active fails closed when blocked_apps is non-empty
+            for bad_wl in (
+                {"ok": False, "error_code": "UNSUPPORTED_BACKEND"},
+                {"ok": True, "windows": [{"app": "", "title": "", "masked": True, "active": None}]},
+                {"ok": True, "windows": [{"app": "code", "title": "Editor"}]},
+            ):
+                exe_unk = bridge.DesktopBatchExecutor(
+                    nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                    platform_name="linux",
+                    ui_runner=lambda _a, *, stdin_text=None, _bw=bad_wl: {"returncode": 0, "stdout": json.dumps(_bw), "stderr": ""},
+                    secrets_dir=sec,
+                )
+                self.assertEqual(exe_unk.execute_step({"cmd": "desktop.window_list"})["error_code"], "BLOCKED_APP_VISIBLE")
+                self.assertEqual(exe_unk.execute_step({"cmd": "ui.drag", "x1": 0, "y1": 0, "x2": 200, "y2": 200})["error_code"], "BLOCKED_APP_VISIBLE")
+
+            # ui.wait_tree_settle ignores churn in blocked-app nodes
+            tick = {"n": 0}
+            def _churn_runner(_argv, *, stdin_text=None):
+                req = json.loads(stdin_text or "{}")
+                if req.get("op") == "window_list":
+                    return {"returncode": 0, "stdout": json.dumps({"ok": True, "windows": [{"title": "Editor", "app": "code", "active": True}]}), "stderr": ""}
+                tick["n"] += 1
+                nodes = [{"name": "Editor", "app": "code"}, {"name": f"tick-{tick['n']}", "app": "1password"}]
+                return {"returncode": 0, "stdout": json.dumps({"ok": True, "nodes": nodes}), "stderr": ""}
+
+            exe_settle = bridge.DesktopBatchExecutor(
+                nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                platform_name="linux", ui_runner=_churn_runner, secrets_dir=sec,
+            )
+            settle = exe_settle.execute_step({"cmd": "ui.wait_tree_settle", "timeout_ms": 500, "poll_ms": 20, "settle_polls": 2})
+            self.assertTrue(settle["ok"])
+            self.assertTrue(settle["settled"])
+
+            # act_background read returns scrubbed bounded value + ui.key wired to adapter.key + app.launch/deeplink fail closed when missing
+            read_res = bridge.select_os_ui_adapter(
+                "linux",
+                runner=lambda _a, *, stdin_text=None: {"returncode": 0, "stdout": json.dumps({"ok": True, "value": "hello owner@example.com", "focus_stolen": False}), "stderr": ""},
+            ).act_background("read", selector="lbl")
+            self.assertTrue(read_res["ok"])
+            self.assertNotIn("owner@example.com", read_res["value"])
+            self.assertIn("[REDACTED_EMAIL]", read_res["value"])
+
+            key_calls = []
+            exe_wire = bridge.DesktopBatchExecutor(
+                nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                platform_name="linux",
+                ui_runner=lambda _a, *, stdin_text=None: (key_calls.append(json.loads(stdin_text or "{}")), {"returncode": 0, "stdout": json.dumps({"ok": True, "focus_stolen": False}), "stderr": ""})[1],
+                which_fn=lambda _b: None,
+            )
+            self.assertTrue(exe_wire.execute_step({"cmd": "ui.key", "keycode": "ENTER", "keyval": 65293})["ok"])
+            self.assertEqual(key_calls[-1]["op"], "key")
+            self.assertEqual(exe_wire.execute_step({"cmd": "app.launch", "app_id": "org.example.App"})["error_code"], "UNSUPPORTED_BACKEND")
+            self.assertEqual(exe_wire.execute_step({"cmd": "app.deeplink", "uri": "https://example.com"})["error_code"], "UNSUPPORTED_BACKEND")
+            with self.assertRaises(cc.ChaosSecurityError):
+                exe_wire.execute_step({"cmd": "app.deeplink", "uri": "javascript:alert(1)"})
+
+            # Unknown top-level key rejected (e.g. typo blockedApps)
+            bp.write_text('{"blockedApps":["1password"]}', encoding="utf-8")
+            with self.assertRaises(cc.ChaosSecurityError) as unk_ctx:
+                bridge.load_blocked_apps(sec)
+            self.assertEqual(unk_ctx.exception.code, "BLOCKED_APPS_INVALID")
+
+            # Symlinked secrets_dir rejected by load_blocked_apps, save_blocked_apps, and DesktopBatchExecutor
+            sym_sec = Path(td) / "secrets_link"
+            sym_sec.symlink_to(sec)
+            with self.assertRaises(cc.ChaosSecurityError):
+                bridge.load_blocked_apps(sym_sec)
+            with self.assertRaises(cc.ChaosSecurityError):
+                bridge.save_blocked_apps(sym_sec, ["keepass"])
+            with self.assertRaises(cc.ChaosSecurityError):
+                bridge.DesktopBatchExecutor(
+                    nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                    platform_name="linux", secrets_dir=sym_sec,
+                )
 
             # Duplicate key rejection
             bp.write_text('{"blocked_apps":["a"],"blocked_apps":["b"]}', encoding="utf-8")
@@ -700,11 +998,38 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 self.assertEqual(rc, 4)
                 self.assertEqual(json.loads(buf.getvalue())["exit_reason"], "already_running")
 
-            # 4. Zero-secret leakage when corrupt file exception embeds token + email + PEM
+            # 4. Symlinked secrets_dir and symlinked bus_root -> explicit_reject (exit 2)
+            sym_sec = tmp / "sec_symlink"
+            sym_sec.symlink_to(sec)
+            rep_sym_sec = cc_cli.run_doctor_checks(
+                secrets_dir=sym_sec, bus_root=bus, install_dir=inst, bin_dir=bdir,
+                service_manifest=manifest, home_dir=home, skip_systemd=True,
+                path_env=f"{bdir}{os.pathsep}/usr/bin",
+            )
+            self.assertEqual(rep_sym_sec["exit_reason"], "explicit_reject")
+            self.assertEqual(rep_sym_sec["exit_code"], 2)
+
+            sym_bus = tmp / "bus_symlink"
+            sym_bus.symlink_to(bus)
+            rep_sym_bus = cc_cli.run_doctor_checks(
+                secrets_dir=sec, bus_root=sym_bus, install_dir=inst, bin_dir=bdir,
+                service_manifest=manifest, home_dir=home, skip_systemd=True,
+                path_env=f"{bdir}{os.pathsep}/usr/bin",
+            )
+            self.assertEqual(rep_sym_bus["exit_reason"], "explicit_reject")
+            self.assertEqual(rep_sym_bus["exit_code"], 2)
+
+            # 5. Zero-secret leakage when corrupt file exception embeds token + email + synthetic PEM + raw hex
             (sec / "owner_signing_key.pem").unlink()
             (sec / "owner_signing_key.pem").write_text("k", encoding="utf-8")
             os.chmod(sec / "owner_signing_key.pem", 0o600)
-            fake_secret = "Bearer SUPER_SECRET_TOKEN_XYZ999 owner@example.com"
+            synth_pem = (
+                "-----BEGIN " + "EC PRIVATE KEY-----\n"
+                "MHcCAQEEISYNTHETICKEYBODYFORTESTINGONLY1234567890\n"
+                "-----END " + "EC PRIVATE KEY-----"
+            )
+            raw_hex = "deadbeef" * 8
+            fake_secret = f"Bearer SUPER_SECRET_TOKEN_XYZ999 owner@example.com {raw_hex}\n{synth_pem}"
             with mock.patch.object(cc_cli, "_read_strict_json_safe", side_effect=ValueError(fake_secret)):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
@@ -716,6 +1041,8 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 raw = buf.getvalue()
                 self.assertNotIn("SUPER_SECRET_TOKEN_XYZ999", raw)
                 self.assertNotIn("owner@example.com", raw)
+                self.assertNotIn("MHcCAQEEISYNTHETICKEYBODY", raw)
+                self.assertNotIn(raw_hex, raw)
 
     def test_desktop_pairing_lock_exclusive_0600_and_symlink_reject(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -726,16 +1053,56 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     with cc_cli.acquire_pairing_lock(sec, label="test2"):
                         pass
+                # cmd_revoke shares the pairing lock
+                with self.assertRaises(FileExistsError):
+                    cc_cli.cmd_revoke(SimpleNamespace(secrets_dir=str(sec), nickname="rog"))
             self.assertFalse((sec / ".pairing.lock").exists())
 
-            # Symlink lock rejected without touching target
+            # Symlink secrets_dir and regular-file secrets_dir rejected with PermissionError
+            sym_sec = Path(td) / "sec_link"
+            sym_sec.symlink_to(sec)
+            with self.assertRaises(PermissionError) as sym_dir_ctx:
+                with cc_cli.acquire_pairing_lock(sym_sec, label="symdir"):
+                    pass
+            self.assertIn("EXPLICIT_REJECT", str(sym_dir_ctx.exception))
+
+            file_sec = Path(td) / "sec_file"
+            file_sec.write_text("not a dir", encoding="utf-8")
+            with self.assertRaises(PermissionError) as file_dir_ctx:
+                with cc_cli.acquire_pairing_lock(file_sec, label="filedir"):
+                    pass
+            self.assertIn("EXPLICIT_REJECT", str(file_dir_ctx.exception))
+
+            # Symlink lock rejected with PermissionError (EXPLICIT_REJECT) without touching target
             tgt = Path(td) / "target"
             tgt.write_text("KEEP", encoding="utf-8")
             (sec / ".pairing.lock").symlink_to(tgt)
-            with self.assertRaises(FileExistsError):
+            with self.assertRaises(PermissionError) as sym_lock_ctx:
                 with cc_cli.acquire_pairing_lock(sec, label="sym"):
                     pass
+            self.assertIn("EXPLICIT_REJECT", str(sym_lock_ctx.exception))
             self.assertEqual(tgt.read_text(encoding="utf-8"), "KEEP")
+            (sec / ".pairing.lock").unlink()
+
+            # Stale dead-PID lock (>300s old) recovered atomically; live-PID old lock and dead-PID fresh lock stay rejected
+            lock_p = sec / ".pairing.lock"
+            lock_p.write_text(json.dumps({"pid": os.getpid(), "created_at": time.time() - 600, "label": "live"}), encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                with cc_cli.acquire_pairing_lock(sec, label="vs_live"):
+                    pass
+
+            dead_pid = 999_999_999
+            lock_p.write_text(json.dumps({"pid": dead_pid, "created_at": time.time() - 30, "label": "fresh_dead"}), encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                with cc_cli.acquire_pairing_lock(sec, label="vs_fresh_dead"):
+                    pass
+
+            lock_p.write_text(json.dumps({"pid": dead_pid, "created_at": time.time() - 600, "label": "stale_dead"}), encoding="utf-8")
+            with mock.patch("os.kill", side_effect=ProcessLookupError):
+                with cc_cli.acquire_pairing_lock(sec, label="recovered") as rec_lp:
+                    self.assertTrue(rec_lp.is_file())
+                    self.assertEqual(json.loads(rec_lp.read_text(encoding="utf-8"))["label"], "recovered")
+            self.assertFalse(lock_p.exists())
 
 
 if __name__ == "__main__":

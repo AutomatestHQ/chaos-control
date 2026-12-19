@@ -422,10 +422,10 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             host_ok = plat == bridge_mod.detect_desktop_platform()
             with mock.patch.object(live_adapter, "_probe_live_runtime_ready", return_value=True):
                 r = live_adapter.readiness_probe()
-            self.assertEqual(r["background_ready"], host_ok and "act_background" in live_adapter._supported_ops)
-            self.assertEqual(r["foreground_ready"], host_ok and "focus_window" in live_adapter._supported_ops)
-            self.assertFalse(r["guide_ready"])
-            self.assertEqual(r["runtime_ready"], host_ok)
+            self.assertIs(r["background_ready"], host_ok)
+            self.assertIs(r["foreground_ready"], host_ok)
+            self.assertIs(r["guide_ready"], False)
+            self.assertIs(r["runtime_ready"], host_ok)
             with mock.patch.object(live_adapter, "_probe_live_runtime_ready", return_value=False):
                 r_down = live_adapter.readiness_probe()
             self.assertFalse(r_down["background_ready"])

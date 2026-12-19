@@ -48,6 +48,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1122,25 +1123,67 @@ def cmd_seal_task(args: argparse.Namespace) -> int:
 @contextmanager
 def acquire_pairing_lock(secrets_dir: str | Path, *, label: str = "pairing") -> Iterator[Path]:
     """Acquire an exclusive `0600` non-blocking pairing lock file (`O_CREAT|O_EXCL|O_NOFOLLOW`)."""
-    sec_dir = Path(secrets_dir).expanduser().resolve()
-    sec_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    raw_sec = Path(secrets_dir).expanduser()
+    if raw_sec.is_symlink():
+        raise PermissionError(f"EXPLICIT_REJECT: refusing symlink secrets directory {raw_sec.name}")
+    if os.path.lexists(raw_sec):
+        try:
+            raw_st = raw_sec.lstat()
+        except OSError as exc:
+            raise PermissionError(f"EXPLICIT_REJECT: cannot inspect secrets directory {raw_sec.name}") from exc
+        if not stat.S_ISDIR(raw_st.st_mode):
+            raise PermissionError(f"EXPLICIT_REJECT: secrets directory is not a directory {raw_sec.name}")
+    else:
+        raw_sec.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if raw_sec.is_symlink() or not stat.S_ISDIR(raw_sec.lstat().st_mode):
+            raise PermissionError(f"EXPLICIT_REJECT: secrets directory is not a real directory {raw_sec.name}")
+    sec_dir = raw_sec.resolve()
     if os.name == "posix":
-        os.chmod(sec_dir, 0o700)
+        dfd = os.open(raw_sec, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        try:
+            os.fchmod(dfd, 0o700)
+        finally:
+            os.close(dfd)
     lock_path = sec_dir / ".pairing.lock"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(lock_path, flags, 0o600)
-    except FileExistsError as exc:
-        raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}") from exc
-    except OSError as exc:
-        if exc.errno == getattr(errno, "ELOOP", -1):
-            raise PermissionError(f"EXPLICIT_REJECT: refusing symlink pairing lock {lock_path.name}") from exc
-        raise
+    fd = -1
+    for attempt in range(2):
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+            break
+        except FileExistsError as exc:
+            try:
+                lst = os.lstat(lock_path)
+            except FileNotFoundError:
+                if attempt == 0:
+                    continue
+                raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}") from exc
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                raise PermissionError("EXPLICIT_REJECT: pairing lock is not a regular file") from exc
+            if attempt == 0 and _try_unlink_stale_pairing_lock(lock_path, lst):
+                continue
+            raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}") from exc
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ELOOP", -1):
+                raise PermissionError("EXPLICIT_REJECT: pairing lock is not a regular file") from exc
+            raise
+    if fd < 0:
+        raise FileExistsError(f"PAIRING_ALREADY_IN_PROGRESS: lock held at {lock_path.name}")
+    our_stat: os.stat_result | None = None
     try:
         if os.name == "posix":
             os.fchmod(fd, 0o600)
-        body = (json.dumps({"pid": os.getpid(), "label": label}, sort_keys=True) + "\n").encode("utf-8")
-        os.write(fd, body)
+        our_stat = os.fstat(fd)
+        body = (
+            json.dumps({"created_at": time.time(), "label": label, "pid": os.getpid()}, sort_keys=True) + "\n"
+        ).encode("utf-8")
+        view = memoryview(body)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write to pairing lock")
+            written += n
         os.fsync(fd)
         os.close(fd)
         fd = -1
@@ -1152,14 +1195,60 @@ def acquire_pairing_lock(secrets_dir: str | Path, *, label: str = "pairing") -> 
             except OSError:
                 pass
         try:
-            os.unlink(lock_path)
+            if our_stat is not None:
+                cur_stat = os.lstat(lock_path)
+                if cur_stat.st_ino == our_stat.st_ino and cur_stat.st_dev == our_stat.st_dev:
+                    os.unlink(lock_path)
+            else:
+                os.unlink(lock_path)
         except FileNotFoundError:
             pass
 
 
+def _try_unlink_stale_pairing_lock(lock_path: Path, lst: os.stat_result, *, max_age_s: float = 300.0) -> bool:
+    raw = read_regular_file(lock_path, limit=512)
+    if raw is None:
+        return False
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    pid = doc.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    raw_ts = doc.get("created_at")
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        created_at = float(raw_ts)
+    else:
+        created_at = float(lst.st_mtime)
+    if (time.time() - created_at) <= max_age_s:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    except (PermissionError, OSError):
+        return False
+    else:
+        return False
+    try:
+        cur = os.lstat(lock_path)
+        if cur.st_ino == lst.st_ino and cur.st_dev == lst.st_dev:
+            os.unlink(lock_path)
+            return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def cmd_pair_phone(args: argparse.Namespace) -> int:
-    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
-    with acquire_pairing_lock(secrets_dir, label="pair-phone"):
+    raw_sec = Path(args.secrets_dir).expanduser()
+    with acquire_pairing_lock(raw_sec, label="pair-phone"):
+        secrets_dir = raw_sec.resolve()
         vault = cc.generate_owner_vault(secrets_dir, owner_identifier=args.owner_email or "owner@example.com")
         registry = DeviceRegistry(vault)
         aliases = [a.strip() for a in (args.aliases or "").split(",") if a.strip()]
@@ -1203,9 +1292,9 @@ def _relay_post_json(relay_url: str, path: str, secret: str, payload: dict[str, 
 
 
 def cmd_enroll_desktop(args: argparse.Namespace) -> int:
-    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
-    with acquire_pairing_lock(secrets_dir, label="enroll-desktop"):
-        return _cmd_enroll_desktop_locked(args, secrets_dir)
+    raw_sec = Path(args.secrets_dir).expanduser()
+    with acquire_pairing_lock(raw_sec, label="enroll-desktop"):
+        return _cmd_enroll_desktop_locked(args, raw_sec.resolve())
 
 
 def _cmd_enroll_desktop_locked(args: argparse.Namespace, secrets_dir: Path) -> int:
@@ -1594,23 +1683,25 @@ def cmd_export_vault_bundle(args: argparse.Namespace) -> int:
 
 
 def cmd_revoke(args: argparse.Namespace) -> int:
-    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
-    vault = cc.generate_owner_vault(secrets_dir)
-    registry = DeviceRegistry(vault)
-    revoked = registry.revoke_device(args.nickname)
-    export_vault_bundle(secrets_dir, vault=vault, registry=registry)
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "revoked_nickname": revoked["nickname"],
-                "slot": revoked["slot"],
-                "tombstoned_spki_sha256": revoked["spki_sha256"],
-            },
-            indent=2,
-            sort_keys=True,
+    raw_sec = Path(args.secrets_dir).expanduser()
+    with acquire_pairing_lock(raw_sec, label="revoke"):
+        secrets_dir = raw_sec.resolve()
+        vault = cc.generate_owner_vault(secrets_dir)
+        registry = DeviceRegistry(vault)
+        revoked = registry.revoke_device(args.nickname)
+        export_vault_bundle(secrets_dir, vault=vault, registry=registry)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "revoked_nickname": revoked["nickname"],
+                    "slot": revoked["slot"],
+                    "tombstoned_spki_sha256": revoked["spki_sha256"],
+                },
+                indent=2,
+                sort_keys=True,
+            )
         )
-    )
     return 0
 
 
@@ -1743,8 +1834,26 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
     }
 
 
+_RAW_HEX_SECRET_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+
+
+def _scrub_doctor_text(val: str) -> str:
+    return _RAW_HEX_SECRET_RE.sub("[REDACTED_HEX]", str(scrub_sensitive_telemetry(val)))
+
+
 def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | None]:
     q_sec = shlex.quote(str(sec_dir))
+    if sec_dir.is_symlink():
+        return (
+            {
+                "name": "spki_and_vault",
+                "status": "fail",
+                "error_kind": "explicit_reject",
+                "detail": f"Refusing symlink secrets directory: {sec_dir}",
+                "fix": f"Replace symlink with a real 0700 directory at {q_sec}",
+            },
+            None,
+        )
     pub_path = sec_dir / "owner_signing_pub.spki.b64"
     priv_path = sec_dir / "owner_signing_key.pem"
     id_lock_path = sec_dir / "owner_identity_lock.json"
@@ -2181,14 +2290,14 @@ def run_doctor_checks(
     """Run read-only local node health diagnostics across permissions, vault/SPKI, bus, systemd, and PATH."""
     home = (home_dir or Path.home()).expanduser().resolve()
     sec_dir = (
-        Path(secrets_dir).expanduser().resolve()
+        Path(secrets_dir).expanduser()
         if secrets_dir
-        else (home / ".chaos-control" / "secrets").resolve()
+        else (home / ".chaos-control" / "secrets")
     )
     bus_path = (
-        Path(bus_root).expanduser().resolve()
+        Path(bus_root).expanduser()
         if bus_root
-        else (home / ".chaos-control" / "bus").resolve()
+        else (home / ".chaos-control" / "bus")
     )
     inst_path = (
         Path(install_dir).expanduser().resolve()
@@ -2232,9 +2341,9 @@ def run_doctor_checks(
     checks = [c_perms, c_vault, c_bus, c_systemd, c_path]
     for chk in checks:
         if "detail" in chk:
-            chk["detail"] = scrub_sensitive_telemetry(str(chk["detail"]))
+            chk["detail"] = _scrub_doctor_text(str(chk["detail"]))
         if "fix" in chk:
-            chk["fix"] = scrub_sensitive_telemetry(str(chk["fix"]))
+            chk["fix"] = _scrub_doctor_text(str(chk["fix"]))
 
     has_fail = any(c["status"] == "fail" for c in checks)
     has_warn = any(c["status"] == "warn" for c in checks)
@@ -2314,7 +2423,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "status": "fail",
             "exit_reason": "explicit_reject",
             "exit_code": DOCTOR_EXIT_CODES["explicit_reject"],
-            "checks": [{"name": "doctor", "status": "fail", "error_kind": "explicit_reject", "detail": scrub_sensitive_telemetry(f"Permission rejected: {exc}")}],
+            "checks": [{"name": "doctor", "status": "fail", "error_kind": "explicit_reject", "detail": _scrub_doctor_text(f"Permission rejected: {exc}")}],
         }
     except Exception as exc:
         report = {
@@ -2322,7 +2431,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "status": "fail",
             "exit_reason": "fail",
             "exit_code": DOCTOR_EXIT_CODES["fail"],
-            "checks": [{"name": "doctor", "status": "fail", "error_kind": "fail", "detail": scrub_sensitive_telemetry(f"Diagnostics error: {exc}")}],
+            "checks": [{"name": "doctor", "status": "fail", "error_kind": "fail", "detail": _scrub_doctor_text(f"Diagnostics error: {exc}")}],
         }
     return _emit_doctor_report(report, as_json=bool(args.json))
 
