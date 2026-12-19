@@ -39,12 +39,22 @@ final class TextInsertPolicy {
                     + "|\\bgithub_pat_[A-Za-z0-9_]{16,}"
                     + "|\\bAIza[0-9A-Za-z_-]{20,}"
                     + "|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]*"
-                    + "|-----BEGIN\\s+[A-Z0-9 ]*PRIVATE\\s+KEY-----"
+                    + "|-----BEGIN[ \\t]++(?:[A-Z0-9-]{1,32}[ \\t]++){0,4}PRIVATE[ \\t]++KEY-----[\\s\\S]*?(?:-----END[ \\t]++(?:[A-Z0-9-]{1,32}[ \\t]++){0,4}PRIVATE[ \\t]++KEY-----|$)"
                     + "|\\b[a-fA-F0-9]{64}\\b"
                     + ")"
     );
     private static final Pattern PAN_CANDIDATE_RE = Pattern.compile("(?<!\\d)(?:\\d[ -]?){12,18}\\d(?!\\d)");
     private static final Pattern OTP_TOKEN_RE = Pattern.compile("(?<!\\d)\\d{4,8}(?!\\d)");
+    private static final Pattern CAMEL_SPLIT_RE = Pattern.compile("([a-z0-9])([A-Z])");
+    private static final Pattern HINT_SENSITIVE_RE = Pattern.compile(
+            "(?i)(?:^|[^a-z0-9])(?:"
+                    + "pass(?:word|wd|code|phrase)?"
+                    + "|pwd|pin|otp|cvv|cvc|ssn|secret|token|mnemonic|iban|pan|2fa|mfa|totp"
+                    + "|api[\\s_-]?key|auth(?:orization)?|private[\\s_-]?key"
+                    + "|seed(?:[\\s_-]+phrase)?|card(?:[\\s_-]+number)?|account[\\s_-]+number"
+                    + "|verification[\\s_-]+code|one[\\s_-]+time[\\s_-]+code"
+                    + ")(?:$|[^a-z0-9])"
+    );
 
     private TextInsertPolicy() {
     }
@@ -111,6 +121,34 @@ final class TextInsertPolicy {
             return new InsertOutcome(true, true, "VERIFIED", STAGE_VERIFY, safeMethod, redacted, "");
         }
         return new InsertOutcome(false, true, UNKNOWN_NO_RETRY, STAGE_VERIFY, safeMethod, redacted, "post-insert verification did not confirm expected text; do not retry");
+    }
+
+    static boolean containsSensitive(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        if (SECRET_TOKEN_RE.matcher(text).find()) {
+            return true;
+        }
+        Matcher panMatcher = PAN_CANDIDATE_RE.matcher(text);
+        while (panMatcher.find()) {
+            if (isLuhnValidPan(panMatcher.group())) {
+                return true;
+            }
+        }
+        return OTP_TOKEN_RE.matcher(text).find();
+    }
+
+    static boolean hintLooksSensitive(String hint) {
+        if (hint == null) {
+            return false;
+        }
+        String trimmed = hint.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        String spaced = CAMEL_SPLIT_RE.matcher(trimmed).replaceAll("$1 $2");
+        return HINT_SENSITIVE_RE.matcher(spaced).find();
     }
 
     static String redactEcho(String text, boolean isPassword) {

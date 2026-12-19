@@ -392,6 +392,45 @@ final class ShizukuBridgeManager {
         });
     }
 
+    private JSONObject checkOwnerPolicySnapshot(
+            String cmd,
+            JSONObject req,
+            boolean isTeardown,
+            boolean wantsMain,
+            OwnerPolicy policy,
+            boolean paused,
+            boolean allowMain,
+            long tStartNs
+    ) throws Exception {
+        String effCmd = OwnerPolicy.resolvePolicyCommand(cmd, req.optString("keycode", ""));
+        String targetPkg = req.optString("package", "").trim();
+        boolean isDeeplinkWithoutExplicitPkg = ("deeplink".equals(effCmd) || "app.deeplink".equals(effCmd))
+                && targetPkg.isEmpty();
+        if (!isTeardown) {
+            OwnerPolicy.Decision quickDec = policy.evaluateStep(effCmd, targetPkg, null, paused);
+            // Only reject immediately for pause or blocked launch target; visible-package check runs on real windows.
+            if (!quickDec.allowed && ("OWNER_PAUSED".equals(quickDec.errorCode)
+                    || ("BLOCKED_APP_TARGET".equals(quickDec.errorCode) && !isDeeplinkWithoutExplicitPkg)
+                    || "INVALID_COMMAND".equals(quickDec.errorCode))) {
+                JSONObject denied = new JSONObject()
+                        .put("ok", false)
+                        .put("error_code", quickDec.errorCode)
+                        .put("error", quickDec.reason);
+                recordTrace(cmd, false, quickDec.errorCode, tStartNs);
+                return denied;
+            }
+        }
+        if (wantsMain && !"ping".equals(effCmd) && !"session.close".equals(effCmd) && !isTeardown && !allowMain) {
+            appendLog("BLOCKED Display-0 request (" + cmd + "): Allow Main Screen is OFF.");
+            recordTrace(cmd, false, "MAIN_DISPLAY_LOCKED", tStartNs);
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("error_code", "MAIN_DISPLAY_LOCKED")
+                    .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
+        }
+        return null;
+    }
+
     JSONObject executeRpc(JSONObject req) {
         long tStartNs = System.nanoTime();
         String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
@@ -400,29 +439,17 @@ final class ShizukuBridgeManager {
             String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
             boolean isTeardown = isTeardownCmd(cmd, surface);
             final long entryEpoch = enforceEpochOrStopGate(req, isTeardown);
+            boolean wantsMain = "foreground".equals(surface)
+                    || "main".equalsIgnoreCase(req.optString("screen", "background").trim())
+                    || req.optInt("display_id", -1) == 0;
+
             ChaosConfigStore cfg = ChaosConfigStore.get(appCtx);
             OwnerPolicy policy = buildOwnerPolicy();
             boolean paused = cfg.isPaused();
             boolean allowMain = policy.effectiveAllowMainDisplay(cfg.allowMainDisplay());
-
-            if (!isTeardown) {
-                OwnerPolicy.Decision quickDec = policy.evaluateStep(
-                        cmd,
-                        req.optString("package", "").trim(),
-                        null,
-                        paused
-                );
-                // Only reject immediately for pause or blocked launch target; visible-package check runs on real windows.
-                if (!quickDec.allowed && ("OWNER_PAUSED".equals(quickDec.errorCode)
-                        || "BLOCKED_APP_TARGET".equals(quickDec.errorCode)
-                        || "INVALID_COMMAND".equals(quickDec.errorCode))) {
-                    JSONObject denied = new JSONObject()
-                            .put("ok", false)
-                            .put("error_code", quickDec.errorCode)
-                            .put("error", quickDec.reason);
-                    recordTrace(cmd, false, quickDec.errorCode, tStartNs);
-                    return denied;
-                }
+            JSONObject initialDeny = checkOwnerPolicySnapshot(cmd, req, isTeardown, wantsMain, policy, paused, allowMain, tStartNs);
+            if (initialDeny != null) {
+                return initialDeny;
             }
 
             if ("guide.annotate".equals(cmd) || ("guide".equals(surface) && "annotate".equals(cmd))) {
@@ -434,17 +461,6 @@ final class ShizukuBridgeManager {
                 JSONObject res = ChaosGuideOverlayManager.get(appCtx).clear();
                 recordTrace(cmd, res.optBoolean("ok", false), res.optString("error_code", ""), tStartNs);
                 return res;
-            }
-            boolean wantsMain = "foreground".equals(surface)
-                    || "main".equalsIgnoreCase(req.optString("screen", "background").trim())
-                    || req.optInt("display_id", -1) == 0;
-            if (wantsMain && !"ping".equals(cmd) && !allowMain) {
-                appendLog("BLOCKED Display-0 request (" + cmd + "): Allow Main Screen is OFF.");
-                recordTrace(cmd, false, "MAIN_DISPLAY_LOCKED", tStartNs);
-                return new JSONObject()
-                        .put("ok", false)
-                        .put("error_code", "MAIN_DISPLAY_LOCKED")
-                        .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
             }
 
             if (!isTeardown) {
@@ -458,6 +474,15 @@ final class ShizukuBridgeManager {
                             .put("error_code", gate.errorCode)
                             .put("error", "Command rejected by queue gate: " + gate.errorCode);
                 }
+            }
+
+            // Re-read owner policy immediately after queue wait (TOCTOU guard).
+            paused = cfg.isPaused();
+            policy = buildOwnerPolicy();
+            allowMain = policy.effectiveAllowMainDisplay(cfg.allowMainDisplay());
+            JSONObject postQueueDeny = checkOwnerPolicySnapshot(cmd, req, isTeardown, wantsMain, policy, paused, allowMain, tStartNs);
+            if (postQueueDeny != null) {
+                return postQueueDeny;
             }
 
             if (!isTeardown && !userStopRequested.get()) {
@@ -487,6 +512,14 @@ final class ShizukuBridgeManager {
                     }
                     enforceEpochOrStopGate(req, false);
                 }
+            }
+            // Re-read owner policy immediately after binder wait before dispatching (TOCTOU guard).
+            paused = cfg.isPaused();
+            policy = buildOwnerPolicy();
+            allowMain = policy.effectiveAllowMainDisplay(cfg.allowMainDisplay());
+            JSONObject postBindDeny = checkOwnerPolicySnapshot(cmd, req, isTeardown, wantsMain, policy, paused, allowMain, tStartNs);
+            if (postBindDeny != null) {
+                return postBindDeny;
             }
             JSONObject forwarded = new JSONObject(req.toString());
             forwarded.put("owner_paused", paused);

@@ -32,7 +32,7 @@ final class OwnerPolicy {
     private static final Pattern STRICT_ANDROID_PACKAGE_RE =
             Pattern.compile("^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$");
     private static final Set<String> ESCAPE_OPS = Collections.unmodifiableSet(
-            new HashSet<>(Arrays.asList("home", "back", "stop_bg", "session.close"))
+            new HashSet<>(Arrays.asList("home", "back", "stop_bg", "session.close", "ping"))
     );
     private static final Set<String> LAUNCH_OPS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList("launch", "app.launch", "deeplink", "app.deeplink"))
@@ -200,6 +200,58 @@ final class OwnerPolicy {
 
     boolean effectiveAllowMainDisplay(boolean remoteRequestedMainDisplay) {
         return allowMainDisplay && remoteRequestedMainDisplay;
+    }
+
+    /**
+     * Normalize key injection commands (`key`/`ui.key`) targeting HOME/BACK into their escape op names.
+     */
+    static String resolvePolicyCommand(String cmd, String keycode) {
+        if (cmd == null) {
+            return "";
+        }
+        String normCmd = cmd.trim().toLowerCase(Locale.ROOT);
+        if (("key".equals(normCmd) || "ui.key".equals(normCmd)) && keycode != null) {
+            String rawKey = keycode.trim().toUpperCase(Locale.ROOT);
+            if ("HOME".equals(rawKey) || "KEYCODE_HOME".equals(rawKey) || "3".equals(rawKey)) {
+                return "home";
+            }
+            if ("BACK".equals(rawKey) || "KEYCODE_BACK".equals(rawKey) || "4".equals(rawKey)) {
+                return "back";
+            }
+        }
+        return normCmd;
+    }
+
+    /**
+     * Strict union merge of remote-requested `exclude_packages` with owner-blocked packages.
+     * Rejects null, blank, hidden/control-character, or malformed package names.
+     */
+    static Set<String> mergeExcludePackages(List<String> requested, Set<String> ownerBlocked) {
+        Set<String> merged = new HashSet<>(normalizePackages(ownerBlocked));
+        if (requested != null) {
+            for (int i = 0; i < requested.size(); i++) {
+                String raw = requested.get(i);
+                if (raw == null) {
+                    throw new IllegalArgumentException(
+                            "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] must not be null");
+                }
+                if (hasHiddenOrControlChar(raw)) {
+                    throw new IllegalArgumentException(
+                            "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] contains hidden/control characters");
+                }
+                String clean = raw.trim().toLowerCase(Locale.ROOT);
+                int slash = clean.indexOf('/');
+                if (slash >= 0) {
+                    clean = clean.substring(0, slash);
+                }
+                if (clean.isEmpty() || !STRICT_ANDROID_PACKAGE_RE.matcher(clean).matches()) {
+                    throw new IllegalArgumentException(
+                            "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] is not a valid Android package name");
+                }
+                merged.add(clean);
+            }
+        }
+        return Collections.unmodifiableSet(merged);
     }
 
     /**

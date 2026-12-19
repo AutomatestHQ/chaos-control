@@ -360,7 +360,12 @@ public final class ChaosRelayService extends Service {
         } catch (Throwable t) {
             mgr.appendLog("Envelope/RPC security rejection: " + t.getMessage());
             try {
-                return new JSONObject().put("ok", false).put("error", t.getMessage());
+                JSONObject err = new JSONObject().put("ok", false).put("error", t.getMessage());
+                String msg = t.getMessage();
+                if (msg != null && msg.startsWith("EXCLUDE_PACKAGES_INVALID")) {
+                    err.put("error_code", "EXCLUDE_PACKAGES_INVALID");
+                }
+                return err;
             } catch (Exception ignored) {
                 return new JSONObject();
             }
@@ -378,11 +383,15 @@ public final class ChaosRelayService extends Service {
         OwnerPolicy policy = mgr.buildOwnerPolicy();
         boolean paused = cfg.isPaused();
         normalized = applyOwnerPolicyToStep(normalized, policy, paused, cfg.allowMainDisplay());
-        if (!isTeardown && !"ping".equals(cmd) && !"stop_bg".equals(cmd) && !"session.close".equals(cmd)) {
+        String effCmd = OwnerPolicy.resolvePolicyCommand(cmd, normalized.optString("keycode", ""));
+        String targetPkg = normalized.optString("package", "").trim();
+        boolean isDeeplinkWithoutExplicitPkg = ("deeplink".equals(effCmd) || "app.deeplink".equals(effCmd))
+                && targetPkg.isEmpty();
+        if (!isTeardown && !"ping".equals(effCmd) && !"stop_bg".equals(effCmd) && !"session.close".equals(effCmd)) {
             OwnerPolicy.Decision preDec = policy.evaluateStep(
-                    cmd, normalized.optString("package", "").trim(), null, paused);
+                    effCmd, targetPkg, null, paused);
             if (!preDec.allowed && ("OWNER_PAUSED".equals(preDec.errorCode)
-                    || "BLOCKED_APP_TARGET".equals(preDec.errorCode)
+                    || ("BLOCKED_APP_TARGET".equals(preDec.errorCode) && !isDeeplinkWithoutExplicitPkg)
                     || "INVALID_COMMAND".equals(preDec.errorCode))) {
                 long ms = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
                 mgr.commandTrace().record(cmd, false, preDec.errorCode, ms, System.currentTimeMillis());
@@ -411,17 +420,26 @@ public final class ChaosRelayService extends Service {
     ) throws Exception {
         java.util.List<String> remoteExclude = new java.util.ArrayList<>();
         if (step.has("exclude_packages") && !step.isNull("exclude_packages")) {
-            JSONArray arr = step.optJSONArray("exclude_packages");
-            if (arr != null) {
-                for (int i = 0; i < arr.length(); i++) {
-                    String p = arr.optString(i, "").trim();
-                    if (!p.isEmpty()) {
-                        remoteExclude.add(p);
-                    }
+            Object rawExclude = step.opt("exclude_packages");
+            if (!(rawExclude instanceof JSONArray)) {
+                throw new IllegalArgumentException(
+                        "EXCLUDE_PACKAGES_INVALID: exclude_packages must be a JSON array of non-blank strings");
+            }
+            JSONArray arr = (JSONArray) rawExclude;
+            for (int i = 0; i < arr.length(); i++) {
+                if (arr.isNull(i) || !(arr.opt(i) instanceof String)) {
+                    throw new IllegalArgumentException(
+                            "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] must be a non-blank string");
                 }
+                String rawItem = (String) arr.opt(i);
+                if (rawItem.trim().isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] must not be blank");
+                }
+                remoteExclude.add(rawItem);
             }
         }
-        java.util.Set<String> mergedExclude = policy.effectiveExcludedPackages(remoteExclude);
+        java.util.Set<String> mergedExclude = OwnerPolicy.mergeExcludePackages(remoteExclude, policy.blockedPackages());
         if (!mergedExclude.isEmpty()) {
             step.put("exclude_packages", new JSONArray(mergedExclude));
         }

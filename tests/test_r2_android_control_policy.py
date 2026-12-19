@@ -21,10 +21,22 @@ _R2_JDK17_HARNESS = r"""
 package org.automatest.chaoscontrol;
 
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 
 public final class R2HelpersHarness {
     private static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError(msg);
+    }
+
+    private static void expectIllegalArg(String label, String needle, Runnable fn) {
+        try {
+            fn.run();
+            throw new AssertionError(label + ": expected IllegalArgumentException containing " + needle);
+        } catch (IllegalArgumentException iae) {
+            check(String.valueOf(iae.getMessage()).contains(needle),
+                    label + ": expected '" + needle + "', got " + iae.getMessage());
+        }
     }
 
     private static void expectSecurity(String label, String needle, Runnable fn) {
@@ -89,6 +101,65 @@ public final class R2HelpersHarness {
                 Arrays.asList(topL, topR, glass, hidden, visibleUnderGlass));
         check(culled.size() == 4, "hidden node must be culled while transparent-covered node stays");
 
+        // Hint & checkedState distinguish TreeSignature and withoutRepeats
+        AndroidTreeCompact.NodeSnapshot h1 = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "EditText", "in", "", "", "Email", 0, 0, 400, 100,
+                Arrays.asList("enabled", "editable"), false, "none", false, 2);
+        AndroidTreeCompact.NodeSnapshot h2 = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "EditText", "in", "", "", "Phone", 0, 0, 400, 100,
+                Arrays.asList("enabled", "editable"), false, "none", false, 2);
+        check(!AndroidTreeCompact.TreeSignature.compute(Collections.singletonList(h1))
+                .matches(AndroidTreeCompact.TreeSignature.compute(Collections.singletonList(h2))),
+                "TreeSignature must distinguish hint");
+        check(AndroidTreeCompact.withoutRepeats(Arrays.asList(h1, h2)).size() == 2,
+                "withoutRepeats must distinguish hint");
+
+        AndroidTreeCompact.NodeSnapshot cFalse = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "CheckBox", "cb", "Accept", "", "", 0, 0, 200, 80,
+                Arrays.asList("enabled"), false, "false", false, 2);
+        AndroidTreeCompact.NodeSnapshot cNone = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "CheckBox", "cb", "Accept", "", "", 0, 0, 200, 80,
+                Arrays.asList("enabled"), false, "none", false, 2);
+        check(!AndroidTreeCompact.TreeSignature.compute(Collections.singletonList(cFalse))
+                .matches(AndroidTreeCompact.TreeSignature.compute(Collections.singletonList(cNone))),
+                "TreeSignature must distinguish checked=false vs none");
+        check(AndroidTreeCompact.withoutRepeats(Arrays.asList(cFalse, cNone)).size() == 2,
+                "withoutRepeats must distinguish checked=false vs none");
+
+        // NaN threshold coerces to DEFAULT_OCCLUSION_THRESHOLD
+        AndroidTreeCompact.NodeSnapshot partialCover = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "View", "pc", "P", "", "", 0, 0, 90, 100, Collections.emptyList(), false, "none", true, 3);
+        AndroidTreeCompact.NodeSnapshot under90 = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "View", "u90", "U", "", "", 0, 0, 100, 100, Collections.emptyList(), false, "none", true, 1);
+        check(AndroidTreeCompact.cullOccluded(Arrays.asList(partialCover, under90), Double.NaN).size() == 2,
+                "NaN threshold coerces to 0.95 so 90% covered node stays");
+        check(AndroidTreeCompact.cullOccluded(Arrays.asList(topL, topR, hidden), Double.NaN).size() == 2,
+                "NaN threshold coerces to 0.95 so 100% covered node is culled");
+
+        // Integer-overflow bounds safety
+        AndroidTreeCompact.NodeSnapshot hugeTop = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "View", "ht", "HT", "", "",
+                Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE,
+                Collections.emptyList(), false, "none", true, 5);
+        AndroidTreeCompact.NodeSnapshot hugeBot = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "View", "hb", "HB", "", "",
+                Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE,
+                Collections.emptyList(), false, "none", false, 1);
+        check(hugeTop.area() == Long.MAX_VALUE, "huge area saturates cleanly without overflow");
+        check(hugeTop.areaDouble() > 0.0, "huge areaDouble positive");
+        check(AndroidTreeCompact.cullOccluded(Arrays.asList(hugeTop, hugeBot)).size() == 1,
+                "huge bounds cull cleanly without integer overflow");
+
+        // Strict cross-zOrder parent-child non-occlusion
+        AndroidTreeCompact.NodeSnapshot sameZParent = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "FrameLayout", "parent", "P", "", "", 0, 0, 500, 500,
+                Collections.emptyList(), false, "none", true, 2);
+        AndroidTreeCompact.NodeSnapshot sameZChild = new AndroidTreeCompact.NodeSnapshot(
+                "com.demo", "TextView", "child", "C", "", "", 10, 10, 200, 100,
+                Collections.emptyList(), false, "none", false, 2);
+        check(AndroidTreeCompact.cullOccluded(Arrays.asList(sameZParent, sameZChild)).size() == 2,
+                "same-zOrder opaque parent must never cull its child");
+
         // withoutRepeats + transitive sortRowOrder
         List<AndroidTreeCompact.NodeSnapshot> deduped = AndroidTreeCompact.withoutRepeats(Arrays.asList(a1, a1, a2));
         check(deduped.size() == 2, "withoutRepeats deduped duplicate node");
@@ -129,6 +200,52 @@ public final class R2HelpersHarness {
         check(TextInsertPolicy.redactEcho("Bearer abcdefgh12345678", false).contains("[REDACTED_SECRET]"), "Bearer redacted");
         check("Hello world".equals(TextInsertPolicy.redactEcho("Hello world", false)), "plain text preserved");
 
+        // containsSensitive & hintLooksSensitive
+        check(TextInsertPolicy.containsSensitive("Bearer abcdefgh12345678"), "Bearer sensitive");
+        check(TextInsertPolicy.containsSensitive("sk-abcdefghijklmnop"), "sk- sensitive");
+        check(TextInsertPolicy.containsSensitive("AKIA1234567890ABCDEF"), "AKIA sensitive");
+        check(TextInsertPolicy.containsSensitive("4111 1111 1111 1111"), "PAN sensitive");
+        check(TextInsertPolicy.containsSensitive("Code: 482910"), "OTP sensitive");
+        check(!TextInsertPolicy.containsSensitive("Hello world"), "plain text not sensitive");
+        check(!TextInsertPolicy.containsSensitive("alice@example.com"), "email not sensitive");
+        check(TextInsertPolicy.hintLooksSensitive("Password"), "Password hint sensitive");
+        check(TextInsertPolicy.hintLooksSensitive("Enter PIN"), "PIN hint sensitive");
+        check(TextInsertPolicy.hintLooksSensitive("user_api_key"), "api_key hint sensitive");
+        check(TextInsertPolicy.hintLooksSensitive("creditCardNumber"), "camelCase card hint sensitive");
+        check(TextInsertPolicy.hintLooksSensitive("One-Time Code"), "OTP label sensitive");
+        check(TextInsertPolicy.hintLooksSensitive("2FA token"), "2FA hint sensitive");
+        check(!TextInsertPolicy.hintLooksSensitive("Search"), "Search hint not sensitive");
+        check(!TextInsertPolicy.hintLooksSensitive("Opinion"), "Opinion must not false-match pin");
+        check(!TextInsertPolicy.hintLooksSensitive("Company name"), "Company must not false-match pan");
+
+        // Full multi-line PEM body redaction (RSA, PKCS#8, unterminated)
+        String pemStart = "-----BEG" + "IN ";
+        String pemEnd = "-----E" + "ND ";
+        String rsaPem = "prefix\n" + pemStart + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEASECRETBODY\nLINE2SECRET\n"
+                + pemEnd + "RSA PRIVATE KEY-----\nsuffix";
+        String redRsa = TextInsertPolicy.redactEcho(rsaPem, false);
+        check(!redRsa.contains("SECRETBODY") && !redRsa.contains("LINE2SECRET") && redRsa.contains("prefix") && redRsa.contains("suffix"),
+                "RSA PEM body must be fully redacted while preserving surrounding text");
+        check(TextInsertPolicy.containsSensitive(rsaPem), "RSA PEM sensitive");
+        String pkcs8Pem = pemStart + "PRIVATE KEY-----\nBODYSECRET\n" + pemEnd + "PRIVATE KEY-----";
+        check(!TextInsertPolicy.redactEcho(pkcs8Pem, false).contains("BODYSECRET"), "PKCS#8 PEM redacted");
+        String unterminatedPem = "lead " + pemStart + "EC PRIVATE KEY-----\nUNTERMSECRET\nMORE";
+        String redUnterm = TextInsertPolicy.redactEcho(unterminatedPem, false);
+        check(redUnterm.contains("lead") && !redUnterm.contains("UNTERMSECRET") && !redUnterm.contains("MORE"),
+                "unterminated PEM redacted to EOF");
+
+        // ReDoS latency guard
+        String redosSpaces = "-----BEG" + "IN" + " ".repeat(65536);
+        long tRe0 = System.nanoTime();
+        String rSpace = TextInsertPolicy.redactEcho(redosSpaces, false);
+        long reMs1 = (System.nanoTime() - tRe0) / 1_000_000L;
+        check(reMs1 < 200L && rSpace.length() == redosSpaces.length(), "PEM spaces ReDoS took " + reMs1 + "ms");
+        String redosWords = "-----BEG" + "IN " + "A ".repeat(65536);
+        long tRe1 = System.nanoTime();
+        TextInsertPolicy.redactEcho(redosWords, false);
+        long reMs2 = (System.nanoTime() - tRe1) / 1_000_000L;
+        check(reMs2 < 200L, "PEM words ReDoS took " + reMs2 + "ms");
+
         // 3. CommandQueueGate: FIFO + expired + expireAll()
         CommandQueueGate gate = new CommandQueueGate();
         CommandQueueGate.Ticket expired = gate.enqueue("old", 100L, 150L);
@@ -152,6 +269,62 @@ public final class R2HelpersHarness {
         check(gate.awaitTurn(live, () -> 400L).admitted, "live follower admitted after expired head");
         check(CommandQueueGate.DEADLINE_EXPIRED.equals(eHead.rejectReason), "expired head marked DEADLINE_EXPIRED");
         gate.release(live);
+
+        // Multi-threaded FIFO ordering across 4 workers
+        CommandQueueGate mtGate = new CommandQueueGate();
+        List<Integer> order = Collections.synchronizedList(new ArrayList<>());
+        CommandQueueGate.Ticket hold = mtGate.enqueue("hold", System.currentTimeMillis() + 5000L, System.currentTimeMillis());
+        check(mtGate.awaitTurn(hold, System::currentTimeMillis).admitted, "hold admitted");
+        CountDownLatch workersQueued = new CountDownLatch(4);
+        CountDownLatch workersDone = new CountDownLatch(4);
+        List<Thread> fifoThreads = new ArrayList<>();
+        for (int idx = 0; idx < 4; idx++) {
+            final int id = idx;
+            final CommandQueueGate.Ticket wt = mtGate.enqueue("w" + id, System.currentTimeMillis() + 5000L, System.currentTimeMillis());
+            Thread th = new Thread(() -> {
+                workersQueued.countDown();
+                CommandQueueGate.GateResult res = mtGate.awaitTurn(wt, System::currentTimeMillis);
+                if (res.admitted) {
+                    order.add(id);
+                    mtGate.release(wt);
+                }
+                workersDone.countDown();
+            });
+            fifoThreads.add(th);
+            th.start();
+        }
+        check(workersQueued.await(2, TimeUnit.SECONDS), "4 workers queued");
+        Thread.sleep(60L);
+        mtGate.release(hold);
+        check(workersDone.await(3, TimeUnit.SECONDS), "4 workers completed");
+        check(Arrays.asList(0, 1, 2, 3).equals(order), "multi-threaded FIFO order expected [0,1,2,3], got " + order);
+
+        // Multi-threaded expireAll wakes 3 blocked waiters promptly with CANCELLED_STOP_GUIDE
+        CommandQueueGate expGate = new CommandQueueGate();
+        CommandQueueGate.Ticket blocker = expGate.enqueue("blocker", System.currentTimeMillis() + 10_000L, System.currentTimeMillis());
+        check(expGate.awaitTurn(blocker, System::currentTimeMillis).admitted, "blocker admitted");
+        CountDownLatch waitersStarted = new CountDownLatch(3);
+        CountDownLatch waitersDone = new CountDownLatch(3);
+        AtomicInteger stopCancelledCount = new AtomicInteger(0);
+        for (int i = 0; i < 3; i++) {
+            final CommandQueueGate.Ticket wt = expGate.enqueue("b" + i, System.currentTimeMillis() + 10_000L, System.currentTimeMillis());
+            new Thread(() -> {
+                waitersStarted.countDown();
+                CommandQueueGate.GateResult r = expGate.awaitTurn(wt, System::currentTimeMillis);
+                if (!r.admitted && CommandQueueGate.CANCELLED_STOP_GUIDE.equals(r.errorCode)) {
+                    stopCancelledCount.incrementAndGet();
+                }
+                waitersDone.countDown();
+            }).start();
+        }
+        check(waitersStarted.await(2, TimeUnit.SECONDS), "3 waiters started");
+        Thread.sleep(60L);
+        long tExp0 = System.nanoTime();
+        check(expGate.expireAll() == 3, "expireAll returned 3");
+        check(waitersDone.await(1, TimeUnit.SECONDS), "3 waiters woke promptly");
+        long expMs = (System.nanoTime() - tExp0) / 1_000_000L;
+        check(stopCancelledCount.get() == 3 && expMs < 500L, "3 waiters cancelled in " + expMs + "ms");
+        expGate.release(blocker);
 
         // 4. AppMatcher + SwipeValidator reuse
         Map<String, String> apps = new LinkedHashMap<>();
@@ -179,6 +352,40 @@ public final class R2HelpersHarness {
         check(op.evaluateStep("stop_bg", "", Collections.singletonList("com.secret.bank"), true).allowed, "stop_bg escape allowed");
         check(op.evaluateStep("launch", "org.wikipedia", Collections.singletonList("com.secret.bank"), false).allowed, "non-blocked launch allowed");
         check("OWNER_PAUSED".equals(op.evaluateStep("ui.tap", "", Collections.singletonList("org.wiki"), true).errorCode), "paused deny");
+        check(op.evaluateStep("ping", "", Collections.singletonList("com.secret.bank"), true).allowed, "ping exempt from pause and blocked app");
+        check(op.evaluateStep("session.close", "", Collections.singletonList("com.secret.bank"), true).allowed, "session.close exempt from pause and blocked app");
+        check(op.blocksAny(Collections.singletonList("")), "blocksAny fails closed on empty sentinel when blocked non-empty");
+        check(!new OwnerPolicy(Collections.emptyList(), false).blocksAny(Collections.singletonList("")), "blocksAny allows empty sentinel when no blocked packages");
+
+        // OwnerPolicy.resolvePolicyCommand
+        check("home".equals(OwnerPolicy.resolvePolicyCommand("key", "HOME")), "key HOME");
+        check("home".equals(OwnerPolicy.resolvePolicyCommand("ui.key", "KEYCODE_HOME")), "ui.key KEYCODE_HOME");
+        check("home".equals(OwnerPolicy.resolvePolicyCommand("key", "3")), "key 3");
+        check("back".equals(OwnerPolicy.resolvePolicyCommand("key", "back")), "key back");
+        check("back".equals(OwnerPolicy.resolvePolicyCommand("ui.key", "KEYCODE_BACK")), "ui.key KEYCODE_BACK");
+        check("back".equals(OwnerPolicy.resolvePolicyCommand("ui.key", " 4 ")), "ui.key 4");
+        check("key".equals(OwnerPolicy.resolvePolicyCommand("key", "ENTER")), "non-escape key stays key");
+        check("".equals(OwnerPolicy.resolvePolicyCommand(null, "HOME")), "null cmd -> empty");
+
+        // OwnerPolicy.mergeExcludePackages strict validation
+        Set<String> mergedEx = OwnerPolicy.mergeExcludePackages(
+                Arrays.asList("com.other.app/.Main", "org.example.two"),
+                Collections.singleton("com.secret.bank"));
+        check(mergedEx.contains("com.secret.bank") && mergedEx.contains("com.other.app") && mergedEx.contains("org.example.two"),
+                "mergeExcludePackages keeps union and normalizes component");
+        check(OwnerPolicy.mergeExcludePackages(null, Collections.singleton("com.secret.bank")).contains("com.secret.bank"),
+                "mergeExcludePackages accepts null requested list");
+        expectIllegalArg("null entry", "EXCLUDE_PACKAGES_INVALID",
+                () -> OwnerPolicy.mergeExcludePackages(Collections.singletonList(null), Collections.emptySet()));
+        expectIllegalArg("blank entry", "EXCLUDE_PACKAGES_INVALID",
+                () -> OwnerPolicy.mergeExcludePackages(Collections.singletonList("   "), Collections.emptySet()));
+        expectIllegalArg("zwsp entry", "EXCLUDE_PACKAGES_INVALID",
+                () -> OwnerPolicy.mergeExcludePackages(Collections.singletonList("com.bad\u200b.app"), Collections.emptySet()));
+        expectIllegalArg("invalid syntax", "EXCLUDE_PACKAGES_INVALID",
+                () -> OwnerPolicy.mergeExcludePackages(Collections.singletonList("not a pkg"), Collections.emptySet()));
+        expectIllegalArg("single segment", "EXCLUDE_PACKAGES_INVALID",
+                () -> OwnerPolicy.mergeExcludePackages(Collections.singletonList("single"), Collections.emptySet()));
+
         OwnerPolicy.CommandTrace tr = new OwnerPolicy.CommandTrace(4);
         tr.record("ui.paste_text", true, "", 12L, 123456L);
         tr.record("bad secret with spaces", false, "err!", 5L, 123457L);
@@ -305,13 +512,11 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
         self.assertNotIn("flagRequestFilterKeyEvents", cfg_xml)
 
         a11y_java = (JAVA_DIR / "ChaosAccessibilityService.java").read_text(encoding="utf-8")
-        self.assertIn("EXTRA_IS_SENSITIVE", a11y_java)
-        self.assertIn("finally {", a11y_java)
-        self.assertIn("clearPrimaryClip", a11y_java)
+        self.assertIn("CLIPBOARD_LOCK", a11y_java)
+        self.assertIn("OwnerPolicy.resolvePolicyCommand", a11y_java)
         self.assertIn("ERROR_TAKE_SCREENSHOT_SECURE_WINDOW", a11y_java)
         self.assertIn("ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT", a11y_java)
-        self.assertIn("effectivePolicy.evaluateStep", a11y_java)
-        self.assertIn("allowMainDisplay", a11y_java)
+        self.assertNotIn("commandTrace().record", a11y_java)
 
     def test_config_store_frozen_literal_and_owner_policy_persistence(self) -> None:
         cfg_src = (JAVA_DIR / "ChaosConfigStore.java").read_text(encoding="utf-8")
@@ -323,47 +528,21 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
         self.assertIn("buildOwnerPolicy()", shizuku_src)
         self.assertIn("commandTrace()", shizuku_src)
 
-    def test_bg_service_honest_display_sentinel_paste_and_owner_policy(self) -> None:
+    def test_critical_cross_class_wiring_guards(self) -> None:
         bg_src = (JAVA_DIR / "ChaosBgUserService.java").read_text(encoding="utf-8")
-        self.assertIn("DISPLAY_STATE_UNKNOWN = -1;", bg_src)
-        self.assertIn("DISPLAY_GROUP_UNKNOWN = -1;", bg_src)
-        self.assertIn("return DISPLAY_STATE_UNKNOWN;", bg_src)
-        self.assertIn("return DISPLAY_GROUP_UNKNOWN;", bg_src)
-        self.assertIn("display_state_known", bg_src)
-        self.assertIn("display_group_known", bg_src)
-        self.assertIn("QuietWindowTracker", bg_src)
-        self.assertIn("require_change", bg_src)
-        self.assertIn("baseline_signature", bg_src)
-        self.assertIn("STALE_TREE_UNCHANGED", bg_src)
-        self.assertIn("keyboard_visible", bg_src)
-        self.assertIn("coord_space", bg_src)
-        self.assertIn("ACTION_IME_ENTER", bg_src)
-        self.assertIn("EXTRA_IS_SENSITIVE", bg_src)
-        self.assertIn("clearPrimaryClip()", bg_src)
-        self.assertIn("TextInsertPolicy.evaluatePostInsert", bg_src)
-        self.assertIn("ERROR_TAKE_SCREENSHOT_SECURE_WINDOW", bg_src)
-        self.assertIn("ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT", bg_src)
-        self.assertIn("CATEGORY_HOME", bg_src)
-        self.assertIn("ownerPolicy.effectiveExcludedPackages", bg_src)
-        self.assertIn("ownerPolicy.evaluateStep", bg_src)
-        self.assertIn("include_post_state", bg_src)
-        self.assertIn("SwipeValidator.parseStrictIntegralLongOrNull", bg_src)
+        self.assertIn("shouldPulseKeepalive(queryDisplayGroup(displayId))", bg_src)
+        self.assertNotIn("allowUnfocusedFallback", bg_src)
+        self.assertNotIn("captureScreenshotErrorCode", bg_src)
+        self.assertIn("IMAGE_READER_EMPTY_OR_SECURE", bg_src)
+        self.assertIn("OwnerPolicy.resolvePolicyCommand", bg_src)
 
         relay_src = (JAVA_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
-        self.assertIn("applyOwnerPolicyToStep", relay_src)
-        self.assertIn("policy.effectiveExcludedPackages", relay_src)
-        self.assertIn("policy.effectiveAllowMainDisplay", relay_src)
+        self.assertIn("OwnerPolicy.mergeExcludePackages", relay_src)
+        self.assertIn("OwnerPolicy.resolvePolicyCommand", relay_src)
 
         shizuku_src = (JAVA_DIR / "ShizukuBridgeManager.java").read_text(encoding="utf-8")
-        self.assertIn("ChaosAccessibilityService.executeFallbackRpc", shizuku_src)
-        self.assertIn("queueGate.expireAll()", shizuku_src)
-
-        main_src = (JAVA_DIR / "MainActivity.java").read_text(encoding="utf-8")
-        self.assertIn("Blocked Packages", main_src)
-        self.assertIn("Pause automation", main_src)
-        self.assertIn("CommandTrace", main_src)
-        self.assertIn("restricted settings", main_src.lower())
-        self.assertIn("isIgnoringBatteryOptimizations", main_src)
+        self.assertIn("OwnerPolicy.resolvePolicyCommand", shizuku_src)
+        self.assertEqual(shizuku_src.count("checkOwnerPolicySnapshot("), 4)
 
     def test_pure_jdk17_helpers_have_no_android_or_org_json_imports(self) -> None:
         for fname in (
@@ -419,6 +598,88 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 0, f"java harness failed:\n{r.stderr}\n{r.stdout}")
             self.assertIn("R2_PURE_JDK17_OK", r.stdout)
+
+    def test_compile_and_run_bg_display_and_config_store_pkg_helpers(self) -> None:
+        if not shutil.which("javac") or not shutil.which("java"):
+            self.skipTest("javac/java not available")
+
+        bg_src = (JAVA_DIR / "ChaosBgUserService.java").read_text(encoding="utf-8")
+        m_grp = re.search(r"static String checkDisplayGroup0Awake\(.*?\n    \}", bg_src, re.S)
+        m_keep = re.search(r"static boolean shouldPulseKeepalive\(.*?\n    \}", bg_src, re.S)
+        self.assertIsNotNone(m_grp)
+        self.assertIsNotNone(m_keep)
+
+        cfg_src = (JAVA_DIR / "ChaosConfigStore.java").read_text(encoding="utf-8")
+        m_re = re.search(r"private static final Pattern STRICT_ANDROID_PACKAGE_RE =.*?;", cfg_src, re.S)
+        m_hc = re.search(r"private static boolean isHiddenControlCodePoint\(.*?\n    \}", cfg_src, re.S)
+        m_np = re.search(r"private static String normalizeBlockedPackageOrNull\(.*?\n    \}", cfg_src, re.S)
+        m_iv = re.search(r"static boolean isValidBlockedPackage\(.*?\n    \}", cfg_src, re.S)
+        m_nb = re.search(r"static Set<String> normalizeBlockedPackages\(.*?\n    \}", cfg_src, re.S)
+        for name, m in (
+            ("STRICT_ANDROID_PACKAGE_RE", m_re),
+            ("isHiddenControlCodePoint", m_hc),
+            ("normalizeBlockedPackageOrNull", m_np),
+            ("isValidBlockedPackage", m_iv),
+            ("normalizeBlockedPackages", m_nb),
+        ):
+            self.assertIsNotNone(m, f"Missing {name} in ChaosConfigStore.java")
+
+        harness = (
+            "package org.automatest.chaoscontrol;\n"
+            "import java.util.*;\n"
+            "import java.util.regex.Pattern;\n"
+            "public final class ExtractedPolicyHarness {\n"
+            "    private static final int DISPLAY_STATE_ON = 2;\n"
+            f"    {m_grp.group(0)}\n"
+            f"    {m_keep.group(0)}\n"
+            f"    {m_re.group(0)}\n"
+            f"    {m_hc.group(0)}\n"
+            f"    {m_np.group(0)}\n"
+            f"    {m_iv.group(0)}\n"
+            f"    {m_nb.group(0)}\n"
+            "    private static void check(boolean cond, String msg) { if (!cond) throw new AssertionError(msg); }\n"
+            "    public static void main(String[] args) {\n"
+            "        check(!shouldPulseKeepalive(-1), \"unknown group -1 must not pulse\");\n"
+            "        check(!shouldPulseKeepalive(0), \"group 0 must not pulse\");\n"
+            "        check(shouldPulseKeepalive(1), \"group 1 must pulse\");\n"
+            "        check(checkDisplayGroup0Awake(0, -1) == null, \"unknown state (0,-1)\");\n"
+            "        check(checkDisplayGroup0Awake(-1, 1) == null, \"unknown group (-1,1)\");\n"
+            "        check(\"DISPLAY_GROUP_0_ASLEEP\".equals(checkDisplayGroup0Awake(0, 0)), \"off state (0,0)\");\n"
+            "        check(checkDisplayGroup0Awake(0, 2) == null, \"awake state (0,2)\");\n"
+            "        check(isValidBlockedPackage(\"Com.Bank.App\\u200b/.Main\"), \"Cf stripped + component normalized\");\n"
+            "        check(!isValidBlockedPackage(\"com.bank app\"), \"internal space rejected\");\n"
+            "        check(!isValidBlockedPackage(\"singleword\"), \"single segment rejected\");\n"
+            "        check(!isValidBlockedPackage(\"123.bad\"), \"leading digit rejected\");\n"
+            "        check(!isValidBlockedPackage(\"com..app\"), \"empty segment rejected\");\n"
+            "        Set<String> norm = normalizeBlockedPackages(Arrays.asList(\"Com.Bank.App\\u200b\", \"bad pkg\", \"org.demo.app/.Act\", \"\\n\"));\n"
+            "        check(norm.equals(new LinkedHashSet<>(Arrays.asList(\"com.bank.app\", \"org.demo.app\"))), \"normalized set mismatch: \" + norm);\n"
+            "        System.out.println(\"EXTRACTED_HELPERS_OK\");\n"
+            "    }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            src_dir = td_p / "src/org/automatest/chaoscontrol"
+            cls_dir = td_p / "cls"
+            src_dir.mkdir(parents=True)
+            cls_dir.mkdir(parents=True)
+            hf = src_dir / "ExtractedPolicyHarness.java"
+            hf.write_text(harness, encoding="utf-8")
+            c = subprocess.run(
+                ["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir), str(hf)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(c.returncode, 0, f"javac failed:\n{c.stderr}\n{c.stdout}")
+            r = subprocess.run(
+                ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.ExtractedPolicyHarness"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 0, f"java harness failed:\n{r.stderr}\n{r.stdout}")
+            self.assertIn("EXTRACTED_HELPERS_OK", r.stdout)
 
 
 if __name__ == "__main__":

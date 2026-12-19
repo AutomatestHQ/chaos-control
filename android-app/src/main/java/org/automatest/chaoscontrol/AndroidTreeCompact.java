@@ -23,6 +23,8 @@ final class AndroidTreeCompact {
     static final long QUIET_MS = 250L;
     static final long CAP_MS = 2500L;
     static final double DEFAULT_OCCLUSION_THRESHOLD = 0.95;
+    static final int MAX_OCCLUDERS = 64;
+    static final String WINDOW_OCCLUDER_CLASS = "__window_occluder__";
 
     static final int CHECKED_STATE_FALSE = 0;
     static final int CHECKED_STATE_TRUE = 1;
@@ -85,10 +87,24 @@ final class AndroidTreeCompact {
         }
 
         long area() {
-            if (right <= left || bottom <= top) {
+            long w = (long) right - (long) left;
+            long h = (long) bottom - (long) top;
+            if (w <= 0L || h <= 0L) {
                 return 0L;
             }
-            return (long) (right - left) * (long) (bottom - top);
+            if (h > Long.MAX_VALUE / w) {
+                return Long.MAX_VALUE;
+            }
+            return w * h;
+        }
+
+        double areaDouble() {
+            double w = (double) ((long) right - (long) left);
+            double h = (double) ((long) bottom - (long) top);
+            if (w <= 0.0 || h <= 0.0) {
+                return 0.0;
+            }
+            return w * h;
         }
 
         private String signatureRecord() {
@@ -100,6 +116,8 @@ final class AndroidTreeCompact {
             appendLenField(sb, id);
             appendLenField(sb, text);
             appendLenField(sb, desc);
+            appendLenField(sb, hint);
+            appendLenField(sb, checkedState);
             appendLenField(sb, left + "," + top + "," + right + "," + bottom);
             appendLenField(sb, String.join(",", sortedFlags));
             return sb.toString();
@@ -240,86 +258,104 @@ final class AndroidTreeCompact {
         if (topmostFirstNodes == null || topmostFirstNodes.isEmpty()) {
             return Collections.emptyList();
         }
-        double clamped = Math.max(0.0, Math.min(1.0, threshold));
+        double effThreshold = Double.isNaN(threshold) ? DEFAULT_OCCLUSION_THRESHOLD : threshold;
+        double clamped = Math.max(0.0, Math.min(1.0, effThreshold));
         List<int[]> occluders = new ArrayList<>();
         List<NodeSnapshot> kept = new ArrayList<>(topmostFirstNodes.size());
         for (NodeSnapshot node : topmostFirstNodes) {
             if (node == null) {
                 continue;
             }
-            long area = node.area();
-            if (area <= 0L) {
+            double area = node.areaDouble();
+            if (area <= 0.0) {
                 continue;
             }
-            double covered = coveredAreaUnion(node.left, node.top, node.right, node.bottom, occluders);
-            if ((covered / (double) area) >= clamped) {
+            double covered = coveredAreaUnion(node.left, node.top, node.right, node.bottom, node.zOrder, occluders);
+            if ((covered / area) >= clamped) {
                 continue;
             }
             kept.add(node);
-            if (node.opaque) {
-                occluders.add(new int[]{node.left, node.top, node.right, node.bottom});
+            if (node.opaque && occluders.size() < MAX_OCCLUDERS) {
+                occluders.add(new int[]{node.left, node.top, node.right, node.bottom, node.zOrder});
             }
         }
         return kept;
     }
 
-    private static double coveredAreaUnion(int l, int t, int r, int b, List<int[]> occluders) {
+    private static double coveredAreaUnion(int l, int t, int r, int b, int nodeZ, List<int[]> occluders) {
         if (occluders.isEmpty()) {
             return 0.0;
         }
+        int[] xsRaw = new int[occluders.size() * 2];
+        int xCount = 0;
         List<int[]> clipped = new ArrayList<>();
-        TreeSet<Integer> xs = new TreeSet<>();
         for (int[] occ : occluders) {
+            // Only cull against strictly higher zOrder so parents/siblings never occlude each other.
+            if (occ[4] <= nodeZ) {
+                continue;
+            }
             int cl = Math.max(l, occ[0]);
             int ct = Math.max(t, occ[1]);
             int cr = Math.min(r, occ[2]);
             int cb = Math.min(b, occ[3]);
             if (cr > cl && cb > ct) {
+                if (cl == l && ct == t && cr == r && cb == b) {
+                    return ((double) ((long) r - (long) l)) * ((double) ((long) b - (long) t));
+                }
                 clipped.add(new int[]{cl, ct, cr, cb});
-                xs.add(cl);
-                xs.add(cr);
+                xsRaw[xCount++] = cl;
+                xsRaw[xCount++] = cr;
             }
         }
         if (clipped.isEmpty()) {
             return 0.0;
         }
-        Integer[] xArr = xs.toArray(new Integer[0]);
+        Arrays.sort(xsRaw, 0, xCount);
+        int uniqX = 1;
+        for (int i = 1; i < xCount; i++) {
+            if (xsRaw[i] != xsRaw[uniqX - 1]) {
+                xsRaw[uniqX++] = xsRaw[i];
+            }
+        }
+        int[][] yBuf = new int[clipped.size()][2];
         double total = 0.0;
-        for (int i = 0; i + 1 < xArr.length; i++) {
-            int x0 = xArr[i];
-            int x1 = xArr[i + 1];
+        for (int i = 0; i + 1 < uniqX; i++) {
+            int x0 = xsRaw[i];
+            int x1 = xsRaw[i + 1];
             if (x1 <= x0) {
                 continue;
             }
-            List<int[]> yIntervals = new ArrayList<>();
+            int yCount = 0;
             for (int[] c : clipped) {
                 if (c[0] <= x0 && c[2] >= x1) {
-                    yIntervals.add(new int[]{c[1], c[3]});
+                    yBuf[yCount][0] = c[1];
+                    yBuf[yCount][1] = c[3];
+                    yCount++;
                 }
             }
-            if (yIntervals.isEmpty()) {
+            if (yCount == 0) {
                 continue;
             }
-            yIntervals.sort((a, z) -> {
+            Arrays.sort(yBuf, 0, yCount, (a, z) -> {
                 int cmp = Integer.compare(a[0], z[0]);
                 return cmp != 0 ? cmp : Integer.compare(a[1], z[1]);
             });
-            long yLen = 0L;
-            int curStart = yIntervals.get(0)[0];
-            int curEnd = yIntervals.get(0)[1];
-            for (int j = 1; j < yIntervals.size(); j++) {
-                int s = yIntervals.get(j)[0];
-                int e = yIntervals.get(j)[1];
+            double yLen = 0.0;
+            int curStart = yBuf[0][0];
+            int curEnd = yBuf[0][1];
+            for (int j = 1; j < yCount; j++) {
+                int s = yBuf[j][0];
+                int e = yBuf[j][1];
                 if (s <= curEnd) {
                     curEnd = Math.max(curEnd, e);
                 } else {
-                    yLen += (long) (curEnd - curStart);
+                    yLen += (double) ((long) curEnd - (long) curStart);
                     curStart = s;
                     curEnd = e;
                 }
             }
-            yLen += (long) (curEnd - curStart);
-            total += (double) (x1 - x0) * (double) yLen;
+            yLen += (double) ((long) curEnd - (long) curStart);
+            total += ((double) ((long) x1 - (long) x0)) * yLen;
         }
         return total;
     }

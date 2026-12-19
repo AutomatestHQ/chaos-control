@@ -540,15 +540,28 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         saveBlockedBtn.setOnClickListener(v -> {
             String raw = blockedPkgsInput.getText() == null ? "" : blockedPkgsInput.getText().toString();
             List<String> parsed = new ArrayList<>();
+            int rejected = 0;
             for (String part : raw.split("[,\\r\\n]+")) {
-                if (!part.trim().isEmpty()) {
-                    parsed.add(part.trim());
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) {
+                    if (ChaosConfigStore.isValidBlockedPackage(trimmed)) {
+                        parsed.add(trimmed);
+                    } else {
+                        rejected++;
+                    }
                 }
             }
             cfg.setBlockedPackages(parsed);
             blockedPkgsInput.setText(String.join("\n", cfg.blockedPackages()));
-            ShizukuBridgeManager.get(this).appendLog("Updated owner blocked_packages (" + cfg.blockedPackages().size() + ").");
-            Toast.makeText(this, "Blocked packages saved", Toast.LENGTH_SHORT).show();
+            String summary = "Updated owner blocked_packages (" + cfg.blockedPackages().size() + ")"
+                    + (rejected > 0 ? "; rejected " + rejected + " invalid entr" + (rejected == 1 ? "y." : "ies.") : ".");
+            ShizukuBridgeManager.get(this).appendLog(summary);
+            Toast.makeText(
+                    this,
+                    rejected > 0
+                            ? "Saved (" + cfg.blockedPackages().size() + "); rejected " + rejected + " invalid"
+                            : "Blocked packages saved",
+                    rejected > 0 ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
         });
         cardPolicy.addView(saveBlockedBtn);
 
