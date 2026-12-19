@@ -53,6 +53,21 @@ jobs:
         run: |
           python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v
 
+      - name: Run Relay v1.3.0 standalone tests without security.chaos_crypto
+        run: |
+          PYTHONPATH=relay-server python3 -W error::SyntaxWarning -c '
+          import sys, unittest
+          class _BlockSecurity:
+              def find_spec(self, fullname, path, target=None):
+                  if fullname == "security" or fullname.startswith("security."):
+                      raise ModuleNotFoundError("blocked for standalone relay CI")
+                  return None
+          sys.meta_path.insert(0, _BlockSecurity())
+          suite = unittest.defaultTestLoader.discover("relay-server/tests")
+          res = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(0 if res.wasSuccessful() else 1)
+          '
+
       - name: Run ChaosControl v2.0.0, v3.0.1, v3.1.1 & v3.2.0 + API 35 APK tests
         run: |
           python3 -W error::SyntaxWarning -m unittest discover -s tests -v

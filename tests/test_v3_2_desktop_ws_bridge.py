@@ -503,9 +503,14 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mgr_mock.dom_snapshot()["fields"]["#q"], "ok")
         self.assertTrue(mgr_mock.close_session()["ok"])
 
+        import os
+
         mgr_real = shaft_bridge.BrowserSessionManager(mock_backend=False, shaft_cli_path="/nonexistent/shaft-cli")
-        with mock.patch("shutil.which", return_value=None), mock.patch.dict(
-            sys.modules, {"playwright": None, "playwright.sync_api": None}
+        with (
+            mock.patch("shutil.which", return_value=None),
+            mock.patch.object(Path, "home", return_value=self.td),
+            mock.patch.dict(os.environ, {"CHAOS_SHAFT_CLI_PATH": "", "PIPX_BIN_DIR": "", "UV_TOOL_BIN_DIR": ""}),
+            mock.patch.dict(sys.modules, {"playwright": None, "playwright.sync_api": None}),
         ):
             with self.assertRaises(cc.ChaosSecurityError) as err:
                 mgr_real.open_session(headless=True)

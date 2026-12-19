@@ -564,5 +564,64 @@ public class OwnerPolicyHarness {
             self.assertIn("OWNER_POLICY_OK", rp.stdout)
 
 
+class LuhnPanRedactorTests(unittest.TestCase):
+    def test_luhn_preserves_timestamps_filenames_and_non_luhn_while_redacting_real_pans(self) -> None:
+        from core.learning_engine import _luhn_valid, scrub_sensitive_telemetry
+
+        # Sanity-check our Luhn-valid synthetic fixtures:
+        # 13-digit Luhn-valid epoch-like value: 1734567890124 -> compute check digit cleanly
+        def _with_luhn(prefix: str) -> str:
+            for d in "0123456789":
+                if _luhn_valid(prefix + d):
+                    return prefix + d
+            raise AssertionError("No Luhn check digit found")
+
+        luhn_13 = _with_luhn("173456789012")
+        luhn_19 = _with_luhn("173456789012345678")
+        non_luhn_16 = "1234567890123456"
+        self.assertFalse(_luhn_valid(non_luhn_16))
+        self.assertFalse(_luhn_valid("0000000000000000"))
+
+        payload = {
+            "json_ts": f'{{"addedOn":{luhn_13},"updatedOn":{luhn_13},"created_at":"{luhn_13}"}}',
+            "created_at": luhn_13,
+            "temp_file": f"/tmp/cli-payload-{luhn_19}.txt",
+            "epoch_file": f"report-{luhn_13}-v2.json",
+            "order_id": f"order={non_luhn_16}",
+            "visa_contig": "card=4532015112830366",
+            "visa_space": "paid with 4532 0151 1283 0366 ok",
+            "visa_dbl_space": "4532  0151  1283  0366",
+            "visa_dash": "card 4532-0151-1283-0366.",
+            "visa_pfx": "card-4532015112830366 visa-4532015112830366 report-4532015112830366-v2.json",
+            "visa_sfx": "4532015112830366-x 4532015112830366.txt",
+            "visa_ts_key": "created_at=4532015112830366 card_at:4532015112830366",
+            "amex_dash": "amex 3782-822463-10005",
+            "mc_contig": "5555555555554444",
+            "pw_node": {"password": True, "text": "hunter2"},
+            "email": "dev@example.com",
+            "sms_msg": "Your OTP code is 482910",
+            "tok": "Bearer abcdef1234567890",
+        }
+        out = scrub_sensitive_telemetry(payload)
+        self.assertEqual(out["json_ts"], payload["json_ts"])
+        self.assertEqual(out["created_at"], luhn_13)
+        self.assertEqual(out["temp_file"], payload["temp_file"])
+        self.assertEqual(out["epoch_file"], payload["epoch_file"])
+        self.assertEqual(out["order_id"], payload["order_id"])
+        self.assertEqual(out["visa_contig"], "card=[REDACTED_PAN]")
+        self.assertEqual(out["visa_space"], "paid with [REDACTED_PAN] ok")
+        self.assertEqual(out["visa_dbl_space"], "[REDACTED_PAN]")
+        self.assertEqual(out["visa_dash"], "card [REDACTED_PAN].")
+        self.assertEqual(out["visa_pfx"], "card-[REDACTED_PAN] visa-[REDACTED_PAN] report-[REDACTED_PAN]-v2.json")
+        self.assertEqual(out["visa_sfx"], "[REDACTED_PAN]-x [REDACTED_PAN].txt")
+        self.assertEqual(out["visa_ts_key"], "created_at=[REDACTED_PAN] card_at:[REDACTED_PAN]")
+        self.assertEqual(out["amex_dash"], "amex [REDACTED_PAN]")
+        self.assertEqual(out["mc_contig"], "[REDACTED_PAN]")
+        self.assertEqual(out["pw_node"]["text"], "[REDACTED_PASSWORD]")
+        self.assertEqual(out["email"], "[REDACTED_EMAIL]")
+        self.assertIn("[REDACTED_OTP]", out["sms_msg"])
+        self.assertEqual(out["tok"], "[REDACTED_TOKEN]")
+
+
 if __name__ == "__main__":
     unittest.main()

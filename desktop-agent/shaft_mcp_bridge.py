@@ -78,39 +78,140 @@ def detect_desktop_platform(override: str | None = None) -> str:
     return "linux"
 
 
-def discover_shaft_runtime(runtime_root: str | Path | None = None) -> dict[str, Any]:
+def _is_executable_file(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        if os.name == "nt":
+            return True
+        return os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _candidate_bin_names(name: str) -> list[str]:
+    if os.name == "nt" and not Path(name).suffix:
+        return [f"{name}.cmd", f"{name}.exe", f"{name}.bat", name]
+    return [name]
+
+
+def _resolve_shaft_binary(
+    name: str,
+    *,
+    runtime_root: str | Path | None = None,
+    env_override: str = "",
+    which_fn: Callable[[str], str | None] | None = None,
+    home: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """
+    Resolve a `shaft-cli` / `shaft-mcp` executable across explicit override, PATH,
+    ChaosControl runtime root, and standard user tool bin directories (`~/.local/bin`,
+    `pipx`, `uv`). Returns `(resolved_path, non_pii_source_label)`.
+    """
+    eff_which = which_fn if which_fn is not None else shutil.which
+    clean_env = (env_override or "").strip()
+    if clean_env:
+        env_p = Path(clean_env).expanduser()
+        if _is_executable_file(env_p):
+            return str(env_p), "env"
+
+    from_path = eff_which(name)
+    if from_path:
+        return from_path, "path"
+
+    eff_home = (Path(home) if home is not None else Path.home()).expanduser()
+    base = (
+        Path(runtime_root).expanduser().resolve()
+        if runtime_root is not None
+        else (eff_home / ".chaos-control" / "runtime" / "shaft")
+    )
+    candidates: list[tuple[Path, str]] = [(base / "bin", "runtime_root")]
+    candidates.append((eff_home / ".local" / "bin", "user_local_bin"))
+    pipx_bin = os.environ.get("PIPX_BIN_DIR", "").strip()
+    if pipx_bin:
+        candidates.append((Path(pipx_bin).expanduser(), "pipx_bin"))
+    uv_bin = os.environ.get("UV_TOOL_BIN_DIR", "").strip()
+    if uv_bin:
+        candidates.append((Path(uv_bin).expanduser(), "uv_tool_bin"))
+    uv_bin_subdir = "Scripts" if os.name == "nt" else "bin"
+    uv_tools_dir = eff_home / ".local" / "share" / "uv" / "tools"
+    if uv_tools_dir.is_dir():
+        try:
+            for tool_dir in sorted(uv_tools_dir.iterdir()):
+                if tool_dir.is_dir():
+                    candidates.append((tool_dir / uv_bin_subdir, "uv_tool_bin"))
+        except OSError:
+            pass
+
+    names = _candidate_bin_names(name)
+    seen_dirs: set[Path] = set()
+    for bin_dir, source in candidates:
+        try:
+            canon_dir = bin_dir.resolve()
+        except OSError:
+            canon_dir = bin_dir
+        if canon_dir in seen_dirs:
+            continue
+        seen_dirs.add(canon_dir)
+        for cand_name in names:
+            cand = bin_dir / cand_name
+            if _is_executable_file(cand):
+                return str(cand), source
+    return None, None
+
+
+def discover_shaft_runtime(
+    runtime_root: str | Path | None = None,
+    *,
+    which_fn: Callable[[str], str | None] | None = None,
+    home: Path | None = None,
+) -> dict[str, Any]:
     """
     Auto-discover local `shaft-cli` / `shaft-mcp` binaries and browser automation engines
     (Playwright / Selenium WebDriver BiDi) without interactive prompts.
     """
+    eff_which = which_fn if which_fn is not None else shutil.which
+    eff_home = (Path(home) if home is not None else Path.home()).expanduser()
     base = (
         Path(runtime_root).expanduser().resolve()
         if runtime_root is not None
-        else (Path.home() / ".chaos-control" / "runtime" / "shaft")
+        else (eff_home / ".chaos-control" / "runtime" / "shaft")
     )
     env_cli = os.environ.get("CHAOS_SHAFT_CLI_PATH", "").strip()
-    shaft_cli = (
-        env_cli
-        if (env_cli and Path(env_cli).is_file())
-        else (shutil.which("shaft-cli") or str(base / "bin" / "shaft-cli"))
+    cli_path, cli_source = _resolve_shaft_binary(
+        "shaft-cli",
+        runtime_root=base,
+        env_override=env_cli,
+        which_fn=eff_which,
+        home=eff_home,
     )
-    shaft_mcp = shutil.which("shaft-mcp") or str(base / "bin" / "shaft-mcp")
-    playwright_bin = shutil.which("playwright")
+    mcp_path, mcp_source = _resolve_shaft_binary(
+        "shaft-mcp",
+        runtime_root=base,
+        which_fn=eff_which,
+        home=eff_home,
+    )
+    shaft_cli = cli_path or str(base / "bin" / "shaft-cli")
+    shaft_mcp = mcp_path or str(base / "bin" / "shaft-mcp")
+    playwright_bin = eff_which("playwright")
     try:
         playwright_py = importlib.util.find_spec("playwright") is not None
     except (ImportError, ValueError):
         playwright_py = False
-    xvfb_bin = shutil.which("Xvfb")
+    xvfb_bin = eff_which("Xvfb")
+    probe_sources = sorted({s for s in (cli_source, mcp_source) if s})
 
     return {
         "pinned_repo": PINNED_SHAFT_REPO,
         "pinned_release": os.environ.get("CHAOS_SHAFT_VERSION", PINNED_SHAFT_RELEASE_TAG),
         "runtime_root": str(base),
         "shaft_cli_path": shaft_cli,
-        "shaft_cli_installed": Path(shaft_cli).is_file(),
+        "shaft_cli_installed": cli_path is not None,
         "shaft_mcp_path": shaft_mcp,
-        "shaft_mcp_installed": Path(shaft_mcp).is_file(),
+        "shaft_mcp_installed": mcp_path is not None,
         "playwright_available": bool(playwright_bin or playwright_py),
+        "browser_engine_ready": bool(playwright_bin or playwright_py or cli_path is not None),
+        "probe_sources": probe_sources,
         "xvfb_available": bool(xvfb_bin),
         "non_interactive_lease_mode": True,
     }
@@ -708,7 +809,7 @@ class BaseDesktopUiAdapter:
 
     def readiness_probe(self, portal_store: "WaylandPortalTokenStore | None" = None) -> dict[str, Any]:
         """Return a 100% secret-free desktop autonomy readiness snapshot reflecting live availability."""
-        runtime = discover_shaft_runtime()
+        runtime = discover_shaft_runtime(which_fn=self._which)
         missing = self._missing_deps()
         host_match = self._runner is not None or self.platform_name == detect_desktop_platform()
         wayland_probe = (
@@ -724,31 +825,37 @@ class BaseDesktopUiAdapter:
         )
         live_ok = True if self._runner is not None else (host_match and not missing and self._probe_live_runtime_ready())
         if self._runner is not None:
-            bg_ready = bool(host_match and not missing)
+            ui_bg_ready = bool(host_match and not missing)
             fg_ready = bool(host_match and not missing)
             guide_ready = bool(host_match and not missing)
         else:
-            bg_ready = bool(live_ok and "act_background" in self._supported_ops)
+            ui_bg_ready = bool(live_ok and "act_background" in self._supported_ops)
             if self.platform_name == "linux":
-                bg_ready = bg_ready and bool(wayland_probe["dbus_portal_available"] or runtime["xvfb_available"])
+                ui_bg_ready = ui_bg_ready and bool(wayland_probe["dbus_portal_available"] or runtime["xvfb_available"])
             fg_ready = bool(live_ok and "focus_window" in self._supported_ops)
             guide_ready = bool(
                 live_ok
                 and "guide_annotate" in self._supported_ops
                 and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or self.platform_name != "linux")
             )
+        browser_ready = bool(runtime["browser_engine_ready"])
         return {
             "platform": self.platform_name,
             "driver": self.backend_driver,
             "requires_elevation": False,
-            "background_ready": bg_ready,
+            "background_ready": ui_bg_ready,
+            "ui_background_ready": ui_bg_ready,
+            "browser_background_ready": browser_ready,
+            "browser_engine_ready": browser_ready,
             "foreground_ready": fg_ready,
             "guide_ready": guide_ready,
             "runtime_ready": bool(live_ok),
             "supported_ops": sorted(self._supported_ops) if live_ok else [],
             "missing_deps": missing,
+            "shaft_cli_installed": bool(runtime["shaft_cli_installed"]),
             "shaft_mcp_installed": bool(runtime["shaft_mcp_installed"]),
             "playwright_available": bool(runtime["playwright_available"]),
+            "probe_sources": list(runtime["probe_sources"]),
             "xvfb_available": bool(runtime["xvfb_available"]),
             "wayland": wayland_probe,
         }
@@ -999,12 +1106,13 @@ class BrowserSessionManager:
         self._owns_page: bool = False
 
     def _resolve_shaft_cli(self) -> str | None:
-        if self.shaft_cli_path and Path(self.shaft_cli_path).is_file():
+        if self.shaft_cli_path and _is_executable_file(Path(self.shaft_cli_path)):
             return self.shaft_cli_path
-        env_cli = os.environ.get("CHAOS_SHAFT_CLI_PATH", "").strip()
-        if env_cli and Path(env_cli).is_file():
-            return env_cli
-        return shutil.which("shaft-cli")
+        resolved, _src = _resolve_shaft_binary(
+            "shaft-cli",
+            env_override=os.environ.get("CHAOS_SHAFT_CLI_PATH", ""),
+        )
+        return resolved
 
     def _run_shaft_cli(self, args: list[str], *, timeout_s: float = 30.0) -> dict[str, Any]:
         cli = self._resolve_shaft_cli()
@@ -1589,13 +1697,28 @@ class ScopedCliRunner:
             errors="replace",
             timeout=bounded_timeout,
         )
-        return scrub_sensitive_telemetry({
+        # Scrub BEFORE truncating so a secret straddling the 16,384-char boundary cannot partially leak.
+        # total_chars/total_bytes reflect the scrubbed output so exact secret lengths are not leaked.
+        max_chars = 16384
+        scrubbed_out = scrub_sensitive_telemetry(proc.stdout)
+        scrubbed_err = scrub_sensitive_telemetry(proc.stderr)
+        out_total_chars = len(scrubbed_out)
+        err_total_chars = len(scrubbed_err)
+        out_total_bytes = len(scrubbed_out.encode("utf-8"))
+        err_total_bytes = len(scrubbed_err.encode("utf-8"))
+        return {
             "ok": proc.returncode == 0,
             "cmd": "cli.exec_scoped",
             "returncode": proc.returncode,
-            "stdout": proc.stdout[:16384],
-            "stderr": proc.stderr[:16384],
-        })
+            "stdout": scrubbed_out[:max_chars],
+            "stdout_truncated": out_total_chars > max_chars,
+            "stdout_total_chars": out_total_chars,
+            "stdout_total_bytes": out_total_bytes,
+            "stderr": scrubbed_err[:max_chars],
+            "stderr_truncated": err_total_chars > max_chars,
+            "stderr_total_chars": err_total_chars,
+            "stderr_total_bytes": err_total_bytes,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -2072,21 +2195,50 @@ class DesktopBatchExecutor:
             else []
         )
         results = []
+        unexpected_findings: list[dict[str, Any]] = []
+        all_ok = True
+        ts_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
         teardown_stop_bg_verified = False
         try:
             for idx, step in enumerate(steps):
                 self.epoch_guard.validate_step(step)
                 lease.authorize_step(idx, step, now_ms=now_ms)
                 res = self.execute_step(step)
-                results.append(res if isinstance(res, dict) else {"ok": True, "result": res})
+                res_dict = res if isinstance(res, dict) else {"ok": True, "result": res}
+                results.append(res_dict)
+                if res_dict.get("transport_uncertain"):
+                    if cc.resolve_step_retry_policy(step, transport_uncertain=True) == cc.UNKNOWN_NO_RETRY:
+                        unexpected_findings.append({
+                            "step_index": idx,
+                            "cmd": str(step.get("cmd") or ""),
+                            "reason": cc.UNKNOWN_NO_RETRY,
+                            "action": "SKIPPED_LEFT_UNTOUCHED",
+                            "timestamp_ms": ts_ms,
+                        })
+                        all_ok = False
+                        break
+                if res_dict.get("ok") is False:
+                    if str(step.get("on_fail") or "").strip().lower() == "skip_and_record":
+                        excerpt = scrub_sensitive_telemetry(
+                            str(res_dict.get("error") or res_dict.get("stderr") or res_dict.get("stdout") or "unknown")
+                        )[:512]
+                        unexpected_findings.append({
+                            "step_index": idx,
+                            "cmd": str(step.get("cmd") or ""),
+                            "reason": f"STEP_FAILED:{excerpt}",
+                            "action": "SKIPPED_LEFT_UNTOUCHED",
+                            "timestamp_ms": ts_ms,
+                        })
+                        continue
+                    all_ok = False
         finally:
             if stop_bg:
                 stop_res = self.execute_step({"cmd": "stop_bg"})
                 teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
-        all_ok = all(not isinstance(r, dict) or r.get("ok") is not False for r in results)
+        status = "error" if not all_ok else ("COMPLETED_WITH_SKIPS" if unexpected_findings else "completed")
         return {
             "ok": all_ok,
-            "status": "completed" if all_ok else "error",
+            "status": status,
             "task_id": lease.task_id,
             "target_nickname": lease.target_nickname,
             "target_slot": lease.target_slot,
@@ -2099,7 +2251,7 @@ class DesktopBatchExecutor:
             "steps_sha256": lease.steps_sha256,
             "steps_executed": len(results),
             "results": results,
-            "unexpected_findings": [],
+            "unexpected_findings": unexpected_findings,
         }
 
     def reap_if_idle(self, idle_timeout_s: float = 90.0, now_monotonic: float | None = None) -> bool:

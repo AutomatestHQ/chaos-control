@@ -74,27 +74,68 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _OTP_CONTEXT_RE = re.compile(
     r"(?i)\b(?:otp|code|passcode|pin|verification|2fa|mfa)\b([^\d]{0,16})\b(\d{4,8})\b"
 )
-_CARD_DIGITS_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
+_CARD_DIGITS_RE = re.compile(r"(?<!\d)\d(?:[ -]{0,2}\d){12,18}(?!\d)")
+_TIMESTAMP_KEY_NAME_RE = re.compile(
+    r"(?i)^(?:added_?on|updated_?on|created_?at|modified_?at|deleted_?at|timestamp|epoch|[a-z0-9_]+_(?:ms|us|ns|ts|time))$"
+)
+_TIMESTAMP_KEY_PREFIX_RE = re.compile(
+    r"""(?i)(?:added_?on|updated_?on|created_?at|modified_?at|deleted_?at|timestamp|epoch|[a-z0-9_]+_(?:ms|us|ns|ts|time))["']?\s*[:=]\s*["']?$"""
+)
+_FILENAME_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
+_FILENAME_SUFFIX_RE = re.compile(r"^(?:\.(?:txt|json|log|tmp|bin|xml|png|jpg|jpeg|csv|bak)\b|-[A-Za-z0-9_])")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
 
 _MAX_LEARNING_BYTES = 1024 * 1024
 
 
+def _luhn_valid(digits: str) -> bool:
+    if not (13 <= len(digits) <= 19) or not digits.isdigit() or len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = ord(ch) - 48
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def _redact_luhn_pan(match: re.Match[str], *, parent_key: str = "") -> str:
+    raw = match.group(0)
+    has_sep = (" " in raw) or ("-" in raw)
+    digits = raw.replace(" ", "").replace("-", "")
+    if not _luhn_valid(digits):
+        return raw
+    if not has_sep:
+        src = match.string
+        prefix = src[max(0, match.start() - 64) : match.start()]
+        suffix = src[match.end() : match.end() + 16]
+        if len(digits) == 13 and digits[0] in ("1", "2"):
+            if (parent_key and _TIMESTAMP_KEY_NAME_RE.fullmatch(parent_key.strip())) or _TIMESTAMP_KEY_PREFIX_RE.search(prefix):
+                return raw
+        if len(digits) in (13, 19) and digits[0] == "1":
+            if _FILENAME_PREFIX_RE.search(prefix) or _FILENAME_SUFFIX_RE.search(suffix):
+                return raw
+    return "[REDACTED_PAN]"
+
+
 def _write_0600(path: Path, text: str) -> None:
     atomic_write_regular_file(path, text.encode("utf-8"), mode=0o600)
 
 
-def _scrub_string(val: str) -> str:
+def _scrub_string(val: str, *, parent_key: str = "") -> str:
     out = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", val)
     out = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", out)
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
     out = _OTP_CONTEXT_RE.sub(lambda m: m.group(0)[: len(m.group(0)) - len(m.group(2))] + "[REDACTED_OTP]", out)
-    out = _CARD_DIGITS_RE.sub("[REDACTED_PAN]", out)
+    out = _CARD_DIGITS_RE.sub(lambda m: _redact_luhn_pan(m, parent_key=parent_key), out)
     return out
 
 
-def scrub_sensitive_telemetry(payload: Any) -> Any:
+def scrub_sensitive_telemetry(payload: Any, *, _parent_key: str = "") -> Any:
     """
     Recursively scrub passwords, `password=True` UI nodes, tokens, Bearer headers, emails,
     OTPs, and PANs from execution traces before saving any self-learning artifact.
@@ -102,7 +143,7 @@ def scrub_sensitive_telemetry(payload: Any) -> Any:
     if payload is None or isinstance(payload, (bool, int, float)):
         return payload
     if isinstance(payload, str):
-        return _scrub_string(payload)
+        return _scrub_string(payload, parent_key=_parent_key)
     if isinstance(payload, (list, tuple)):
         return [scrub_sensitive_telemetry(item) for item in payload]
     if isinstance(payload, dict):
@@ -135,7 +176,7 @@ def scrub_sensitive_telemetry(payload: Any) -> Any:
             ):
                 cleaned[key_str] = "[REDACTED_PASSWORD]"
                 continue
-            cleaned[key_str] = scrub_sensitive_telemetry(raw_v)
+            cleaned[key_str] = scrub_sensitive_telemetry(raw_v, _parent_key=key_str)
         return cleaned
     return _scrub_string(str(payload))
 

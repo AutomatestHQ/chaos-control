@@ -82,7 +82,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private static final int VD_FLAG_STEAL_TOP_FOCUS_DISABLED = 1 << 16;
 
     private static final int DISPLAY_IME_POLICY_LOCAL = 0;
+    private static final int DISPLAY_STATE_ON = 2;
     private static final int USER_ACTIVITY_EVENT_TOUCH = 2;
+    private static final long FORCE_MOVE_SETTLE_POLL_MS = 200L;
+    private static final int FORCE_MOVE_SETTLE_ATTEMPTS = 3;
+    private static final long SCREENSHOT_WAIT_POLL_MS = 50L;
+    private static final int SCREENSHOT_WAIT_ATTEMPTS = 12;
 
     private static final Pattern SAFE_PKG_OR_COMP = Pattern.compile("^[A-Za-z0-9._]+(/[A-Za-z0-9._$]+)?$");
     private static final Pattern SAFE_URI = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*://[^\\s]+$");
@@ -162,7 +167,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             case "start_bg":
             case "create": {
                 VirtualScreen existing = getOrCreatePrimaryBgScreen(req);
-                return existing.toStatusJson().put("ok", true);
+                int group = queryDisplayGroup(existing.displayId);
+                int mainState = queryDisplayState(0);
+                JSONObject status = existing.toStatusJson();
+                if (checkDisplayGroup0Awake(group, mainState) != null) {
+                    return status
+                            .put("ok", false)
+                            .put("error_code", "DISPLAY_GROUP_0_ASLEEP")
+                            .put("main_display_state", mainState)
+                            .put("error", "Background display shares display_group 0 while main Display 0 is asleep (state=" + mainState + ").");
+                }
+                return status.put("ok", true);
             }
 
             case "stop_bg":
@@ -174,12 +189,24 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
             case "launch": {
                 int displayId = resolveTargetDisplayId(req);
+                boolean forceMove = req.optBoolean("force_move", false);
                 String target = req.getString("package").trim();
                 if (!SAFE_PKG_OR_COMP.matcher(target).matches()) {
                     return err("Invalid package or component name: " + target);
                 }
                 String pkgOnly = target.contains("/") ? target.substring(0, target.indexOf('/')) : target;
-                if (displayId != 0 && !req.optBoolean("force_move", false)) {
+                if (displayId != 0) {
+                    int group = queryDisplayGroup(displayId);
+                    int mainState = queryDisplayState(0);
+                    if (checkDisplayGroup0Awake(group, mainState) != null) {
+                        return errWithCode(cmd, "DISPLAY_GROUP_0_ASLEEP",
+                                "Background display " + displayId + " shares display_group 0 while main Display 0 is asleep (state=" + mainState + ").")
+                                .put("display_id", displayId)
+                                .put("display_group", group)
+                                .put("main_display_state", mainState);
+                    }
+                }
+                if (displayId != 0 && !forceMove) {
                     String fg0 = queryForegroundPackageOnDisplay(0);
                     if (pkgOnly.equals(fg0)) {
                         return err("App '" + pkgOnly + "' is currently open on your main screen (Display 0). "
@@ -191,18 +218,56 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 List<String> argv = Arrays.asList(
                         "/system/bin/am", "start", "--display", String.valueOf(displayId), "-n", component);
                 String out = execProcess(argv, 10_000L);
+                boolean launchErrored = out.contains("Error:") || out.contains("Exception");
+                boolean sawWarning = !launchErrored && out.contains(TRAMPOLINE_DELIVERED_WARNING);
+                Boolean hasWindowOnTarget = Boolean.TRUE;
+                if (!launchErrored && displayId != 0 && forceMove && !sawWarning) {
+                    hasWindowOnTarget = waitForPackageWindowOnDisplay(displayId, pkgOnly, FORCE_MOVE_SETTLE_ATTEMPTS, FORCE_MOVE_SETTLE_POLL_MS);
+                }
                 boolean trampolineRecovered = false;
-                if (displayId != 0 && out.contains(TRAMPOLINE_DELIVERED_WARNING)) {
-                    execProcess(Arrays.asList("/system/bin/am", "force-stop", pkgOnly), 6_000L);
-                    out = execProcess(Arrays.asList(
-                            "/system/bin/am", "start", "-S", "--display", String.valueOf(displayId), "-n", component), 10_000L);
-                    trampolineRecovered = !out.contains("Error:") && !out.contains("Exception");
+                String recoveryMethod = "none";
+                if (!launchErrored && displayId != 0 && (sawWarning || (forceMove && !Boolean.TRUE.equals(hasWindowOnTarget)))) {
+                    if (hasWindowOnTarget == null) {
+                        return errWithCode(cmd, "UIA_QUERY_UNAVAILABLE",
+                                "Refused destructive force-stop for '" + pkgOnly + "' because target display window check failed.")
+                                .put("display_id", displayId)
+                                .put("component", component)
+                                .put("trampoline_recovered", false)
+                                .put("recovery_method", "skipped_query_unavailable");
+                    }
+                    String fg0Now = queryForegroundPackageOnDisplay(0);
+                    if (fg0Now == null) {
+                        return errWithCode(cmd, "UIA_QUERY_UNAVAILABLE",
+                                "Refused destructive force-stop for '" + pkgOnly + "' because Display 0 foreground check failed.")
+                                .put("display_id", displayId)
+                                .put("component", component)
+                                .put("trampoline_recovered", false)
+                                .put("recovery_method", "skipped_query_unavailable");
+                    }
+                    boolean fgOnMain = pkgOnly.equals(fg0Now);
+                    if (!shouldAttemptForceMoveRecovery(displayId, forceMove, sawWarning, Boolean.TRUE.equals(hasWindowOnTarget), fgOnMain)) {
+                        if (fgOnMain) {
+                            return errWithCode(cmd, "ACTIVE_ON_MAIN_DISPLAY",
+                                    "Refused destructive force-stop for '" + pkgOnly + "' because it is actively foregrounded on Display 0.")
+                                    .put("display_id", displayId)
+                                    .put("component", component)
+                                    .put("trampoline_recovered", false)
+                                    .put("recovery_method", "refused_foreground_on_display_0");
+                        }
+                    } else {
+                        recoveryMethod = sawWarning ? "warning_triggered" : "missing_target_window";
+                        execProcess(Arrays.asList("/system/bin/am", "force-stop", pkgOnly), 6_000L);
+                        out = execProcess(Arrays.asList(
+                                "/system/bin/am", "start", "-S", "--display", String.valueOf(displayId), "-n", component), 10_000L);
+                        trampolineRecovered = !out.contains("Error:") && !out.contains("Exception");
+                    }
                 }
                 return new JSONObject()
                         .put("ok", !out.contains("Error:") && !out.contains("Exception"))
                         .put("display_id", displayId)
                         .put("component", component)
                         .put("trampoline_recovered", trampolineRecovered)
+                        .put("recovery_method", recoveryMethod)
                         .put("stdout", out.trim());
             }
 
@@ -305,10 +370,27 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (s == null) {
                     return err("Background display " + displayId + " is not active.");
                 }
+                int group = queryDisplayGroup(displayId);
+                int mainState = queryDisplayState(0);
+                if (checkDisplayGroup0Awake(group, mainState) != null) {
+                    return errWithCode(cmd, "DISPLAY_GROUP_0_ASLEEP",
+                            "Background display " + displayId + " shares display_group 0 while main Display 0 is asleep (state=" + mainState + ").")
+                            .put("display_id", displayId)
+                            .put("display_group", group)
+                            .put("main_display_state", mainState);
+                }
+                pulseIfManaged(displayId);
                 int maxShort = req.optInt("max_short", 768);
                 int maxLong = req.optInt("max_long", 1568);
                 int quality = req.optInt("quality", 80);
-                return s.captureJpegJson(maxShort, maxLong, quality).put("ok", true);
+                try {
+                    return s.captureJpegJson(maxShort, maxLong, quality).put("ok", true);
+                } catch (DisplayGroup0AsleepException asleep) {
+                    return errWithCode(cmd, "DISPLAY_GROUP_0_ASLEEP", asleep.getMessage())
+                            .put("display_id", displayId)
+                            .put("display_group", 0)
+                            .put("main_display_state", asleep.mainDisplayState);
+                }
             }
 
             case "ui.assert_header": {
@@ -1040,8 +1122,83 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         try {
             return withDisplayWindows(displayId, ChaosBgUserService::findForegroundPackage);
         } catch (Throwable ignored) {
-            return "";
+            return null;
         }
+    }
+
+    private Boolean queryHasWindowForPackage(int displayId, String pkgOnly) {
+        if (pkgOnly == null || pkgOnly.isEmpty()) {
+            return Boolean.FALSE;
+        }
+        try {
+            return withDisplayWindows(displayId, windows -> {
+                if (windows == null) {
+                    return Boolean.FALSE;
+                }
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        continue;
+                    }
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root != null && root.getPackageName() != null
+                            && pkgOnly.equals(root.getPackageName().toString())) {
+                        return Boolean.TRUE;
+                    }
+                }
+                return Boolean.FALSE;
+            });
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private Boolean waitForPackageWindowOnDisplay(int displayId, String pkgOnly, int attempts, long pollMs) {
+        boolean sawQueryFailure = false;
+        for (int i = 0; i < attempts; i++) {
+            Boolean present = queryHasWindowForPackage(displayId, pkgOnly);
+            if (Boolean.TRUE.equals(present)) {
+                return Boolean.TRUE;
+            }
+            if (present == null) {
+                sawQueryFailure = true;
+            }
+            if (i + 1 < attempts) {
+                try {
+                    Thread.sleep(pollMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+        }
+        return sawQueryFailure ? null : Boolean.FALSE;
+    }
+
+    private static final class DisplayGroup0AsleepException extends IllegalStateException {
+        final int mainDisplayState;
+
+        DisplayGroup0AsleepException(int displayId, int mainDisplayState) {
+            super("Background display " + displayId + " shares display_group 0 while main Display 0 is asleep (state=" + mainDisplayState + ").");
+            this.mainDisplayState = mainDisplayState;
+        }
+    }
+
+    static String checkDisplayGroup0Awake(int displayGroupId, int mainDisplayState) {
+        return (displayGroupId == 0 && mainDisplayState != DISPLAY_STATE_ON)
+                ? "DISPLAY_GROUP_0_ASLEEP"
+                : null;
+    }
+
+    static boolean shouldAttemptForceMoveRecovery(
+            int displayId,
+            boolean forceMove,
+            boolean sawTrampolineWarning,
+            boolean hasWindowOnTargetDisplay,
+            boolean foregroundOnMainDisplay) {
+        if (displayId == 0 || foregroundOnMainDisplay) {
+            return false;
+        }
+        return sawTrampolineWarning || (forceMove && !hasWindowOnTargetDisplay);
     }
 
     private JSONObject buildCompactTree(int displayId, int maxNodes) throws Exception {
@@ -1333,13 +1490,31 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         JSONObject captureJpegJson(int maxShort, int maxLong, int quality) throws Exception {
             Bitmap snap;
             int rw, rh;
-            synchronized (frameLock) {
-                if (latestFrame == null) {
+            int attempts = 0;
+            while (true) {
+                synchronized (frameLock) {
+                    if (latestFrame != null) {
+                        rw = width;
+                        rh = height;
+                        snap = Bitmap.createBitmap(latestFrame, 0, 0, rw, rh);
+                        break;
+                    }
+                }
+                int group = queryDisplayGroup(displayId);
+                int mainState = queryDisplayState(0);
+                if (checkDisplayGroup0Awake(group, mainState) != null) {
+                    throw new DisplayGroup0AsleepException(displayId, mainState);
+                }
+                if (attempts >= SCREENSHOT_WAIT_ATTEMPTS) {
                     throw new IllegalStateException("No frame rendered on background display " + displayId + " yet; launch an app first.");
                 }
-                rw = width;
-                rh = height;
-                snap = Bitmap.createBitmap(latestFrame, 0, 0, rw, rh);
+                attempts++;
+                try {
+                    Thread.sleep(SCREENSHOT_WAIT_POLL_MS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted while waiting for frame on background display " + displayId, ie);
+                }
             }
             double scale = Math.min(1.0, Math.min(
                     (double) maxShort / Math.min(rw, rh),
@@ -1493,6 +1668,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             return info.getClass().getField("displayGroupId").getInt(info);
         } catch (Throwable ignored) {
             return 0;
+        }
+    }
+
+    private static int queryDisplayState(int displayId) {
+        try {
+            Object dmg = Class.forName("android.hardware.display.DisplayManagerGlobal")
+                    .getMethod("getInstance").invoke(null);
+            Object info = dmg.getClass().getMethod("getDisplayInfo", int.class).invoke(dmg, displayId);
+            return info.getClass().getField("state").getInt(info);
+        } catch (Throwable ignored) {
+            return DISPLAY_STATE_ON;
         }
     }
 

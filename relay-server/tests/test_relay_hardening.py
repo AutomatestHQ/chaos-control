@@ -1752,6 +1752,56 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.state.desktop_writer = None
 
+    async def test_cycle1_asn1_negative_idx_cmd_digest_batch_unleased_waves_and_shutdown_drain(self) -> None:
+        # #14: _asn1_read_tlv rejects negative idx
+        with self.assertRaisesRegex(ValueError, "ASN1_PARSE_ERROR"):
+            relay._asn1_read_tlv(b"\x02\x01\x01", -1)
+
+        # #14: _verify_plaintext_lease_digests rejects non-canonical keys and mismatched cmd digest
+        with self.assertRaisesRegex(ValueError, "Non-canonical container key"):
+            relay._verify_plaintext_lease_digests({"STEPS": [{"cmd": "ping"}]}, {"steps_sha256": "0" * 64})
+        with self.assertRaisesRegex(ValueError, "cmd digest"):
+            relay._verify_plaintext_lease_digests({"cmd": "ping"}, {"steps_sha256": "0" * 64})
+
+        # #14: unleased /batch waves (including non-canonical case) returns 403 UNLEASED_MUTATION_FORBIDDEN matching Drive
+        for key in ("waves", "WAVES", " waves "):
+            c_uw, b_uw = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", {key: [{"steps": [{"cmd": "ping"}]}]}
+            )
+            self.assertEqual(c_uw, 403)
+            self.assertEqual(b_uw["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
+        # #51: _shutdown_relay_state sets _shutting_down and drains in-flight executor writes before returning
+        td = tempfile.TemporaryDirectory()
+        st = relay.RelayState(TEST_SECRET, devices_state_path=Path(td.name) / "state.json")
+        loop = asyncio.get_running_loop()
+        write_started = asyncio.Event()
+        gate = threading.Event()
+        orig_write = st._write_devices_state_bytes
+
+        def _slow_write(seq: int, raw: bytes) -> None:
+            loop.call_soon_threadsafe(write_started.set)
+            gate.wait(timeout=2.0)
+            orig_write(seq, raw)
+
+        st._write_devices_state_bytes = _slow_write  # type: ignore[method-assign]
+        save_task = asyncio.create_task(st.save_devices_state_async())
+        await asyncio.wait_for(write_started.wait(), timeout=2.0)
+        shutdown_task = asyncio.create_task(relay._shutdown_relay_state(st))
+        await _wait_until(lambda: st._shutting_down)
+        self.assertFalse(shutdown_task.done())
+        gate.set()
+        await asyncio.wait_for(shutdown_task, timeout=2.0)
+        self.assertTrue(st._shutting_down)
+        self.assertEqual(len(st._state_save_futures), 0)
+        await asyncio.gather(save_task, return_exceptions=True)
+        # Queued post-shutdown _flush_devices_state_bytes_async must be a no-op
+        writes_after: list[int] = []
+        st._write_devices_state_bytes = lambda seq, _raw: writes_after.append(seq)  # type: ignore[method-assign]
+        await st._flush_devices_state_bytes_async(st._state_written_seq + 1, b"{}")
+        self.assertEqual(writes_after, [])
+        td.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
