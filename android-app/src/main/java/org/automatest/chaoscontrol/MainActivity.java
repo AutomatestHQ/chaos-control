@@ -17,6 +17,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -119,6 +121,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     // Card 4: Live Gemini RPC Audit Log
     private TextView consoleView;
+
+    // Card 5: Owner Policy, Pause, Trace & Android Hardening Hints
+    private Switch pauseSwitch;
+    private boolean updatingPauseUi = false;
+    private EditText blockedPkgsInput;
+    private TextView batteryWarningView;
+    private TextView a11yHintView;
+    private TextView traceView;
 
     private final Runnable periodicDevicesPoller = new Runnable() {
         @Override
@@ -492,6 +502,113 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         consoleView.setLayoutParams(conLp);
         card4.addView(consoleView);
         page.addView(card4);
+
+        // Card 5: Owner Policy, Pause, Non-Sensitive CommandTrace & System Hints
+        LinearLayout cardPolicy = makeCard();
+        cardPolicy.addView(makeText("5. Owner Policy & Safety Controls", 16, true, true));
+
+        pauseSwitch = new Switch(this);
+        pauseSwitch.setText("Pause automation (also available as Quick Settings tile)");
+        pauseSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        pauseSwitch.setChecked(cfg.isPaused());
+        pauseSwitch.setPadding(0, dp(6), 0, dp(6));
+        pauseSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (updatingPauseUi) {
+                return;
+            }
+            cfg.setPaused(isChecked);
+            if (isChecked) {
+                ShizukuBridgeManager.get(this).expireQueuedCommands();
+                ShizukuBridgeManager.get(this).appendLog("Owner paused automation.");
+            } else {
+                ShizukuBridgeManager.get(this).appendLog("Owner resumed automation.");
+            }
+            refreshStatuses();
+        });
+        cardPolicy.addView(pauseSwitch);
+
+        cardPolicy.addView(makeText("Blocked Packages (one per line or comma-separated)", 12, true, false));
+        blockedPkgsInput = makeInput(String.join("\n", cfg.blockedPackages()), false);
+        blockedPkgsInput.setSingleLine(false);
+        blockedPkgsInput.setMinLines(2);
+        blockedPkgsInput.setMaxLines(4);
+        blockedPkgsInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        blockedPkgsInput.setHint("e.g. com.example.bank");
+        cardPolicy.addView(blockedPkgsInput);
+
+        Button saveBlockedBtn = makeSecondaryButton("Save Blocked Packages");
+        saveBlockedBtn.setOnClickListener(v -> {
+            String raw = blockedPkgsInput.getText() == null ? "" : blockedPkgsInput.getText().toString();
+            List<String> parsed = new ArrayList<>();
+            int rejected = 0;
+            for (String part : raw.split("[,\\r\\n]+")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) {
+                    if (ChaosConfigStore.isValidBlockedPackage(trimmed)) {
+                        parsed.add(trimmed);
+                    } else {
+                        rejected++;
+                    }
+                }
+            }
+            cfg.setBlockedPackages(parsed);
+            blockedPkgsInput.setText(String.join("\n", cfg.blockedPackages()));
+            String summary = "Updated owner blocked_packages (" + cfg.blockedPackages().size() + ")"
+                    + (rejected > 0 ? "; rejected " + rejected + " invalid entr" + (rejected == 1 ? "y." : "ies.") : ".");
+            ShizukuBridgeManager.get(this).appendLog(summary);
+            Toast.makeText(
+                    this,
+                    rejected > 0
+                            ? "Saved (" + cfg.blockedPackages().size() + "); rejected " + rejected + " invalid"
+                            : "Blocked packages saved",
+                    rejected > 0 ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
+        });
+        cardPolicy.addView(saveBlockedBtn);
+
+        a11yHintView = makeText(
+                Build.VERSION.SDK_INT >= 33
+                        ? "Android 13+ sideloaded hint: if Accessibility fallback is greyed out, open App Info -> 3-dot menu -> Allow restricted settings first."
+                        : "Accessibility fallback is optional and non-exported; enable it only if Shizuku is unavailable.",
+                12, false, false);
+        a11yHintView.setPadding(0, dp(10), 0, dp(4));
+        cardPolicy.addView(a11yHintView);
+
+        Button openA11yBtn = makeSecondaryButton("Open Accessibility Settings");
+        openA11yBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (Throwable t) {
+                Toast.makeText(this, "Cannot open Accessibility settings", Toast.LENGTH_SHORT).show();
+            }
+        });
+        cardPolicy.addView(openA11yBtn);
+
+        batteryWarningView = makeText("", 12, true, false);
+        batteryWarningView.setPadding(0, dp(10), 0, dp(4));
+        cardPolicy.addView(batteryWarningView);
+
+        Button batteryBtn = makeSecondaryButton("Battery Optimization Settings");
+        batteryBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Throwable t) {
+                Toast.makeText(this, "Cannot open battery settings", Toast.LENGTH_SHORT).show();
+            }
+        });
+        cardPolicy.addView(batteryBtn);
+
+        cardPolicy.addView(makeText("Recent Non-Sensitive CommandTrace (tokens/status/ms only)", 12, true, false));
+        traceView = new TextView(this);
+        traceView.setTypeface(Typeface.MONOSPACE);
+        traceView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        traceView.setTextIsSelectable(true);
+        traceView.setPadding(cPad, cPad, cPad, cPad);
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        trLp.topMargin = dp(4);
+        traceView.setLayoutParams(trLp);
+        cardPolicy.addView(traceView);
+        page.addView(cardPolicy);
 
         rootScroll.addView(page);
         setContentView(rootScroll);
@@ -1093,6 +1210,50 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         renderConnectedDevicesUi();
         consoleView.setText(mgr.snapshotLogs());
+        if (pauseSwitch != null && pauseSwitch.isChecked() != cfg.isPaused()) {
+            updatingPauseUi = true;
+            try {
+                pauseSwitch.setChecked(cfg.isPaused());
+            } finally {
+                updatingPauseUi = false;
+            }
+        }
+        if (batteryWarningView != null) {
+            boolean ignoring = isIgnoringBatteryOptimizations();
+            batteryWarningView.setText(ignoring
+                    ? "Battery optimization: Unrestricted (OK)"
+                    : "OEM battery warning: Battery optimization is active; background relay may be killed unless set to Unrestricted.");
+        }
+        if (traceView != null) {
+            traceView.setText(formatCommandTrace(mgr.commandTrace().snapshot()));
+        }
+    }
+
+    private boolean isIgnoringBatteryOptimizations() {
+        try {
+            PowerManager pm = getSystemService(PowerManager.class);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String formatCommandTrace(List<OwnerPolicy.TraceEntry> entries) {
+        if (entries == null || entries.isEmpty()) {
+            return "No commands traced yet.";
+        }
+        StringBuilder sb = new StringBuilder();
+        int start = Math.max(0, entries.size() - 20);
+        for (int i = entries.size() - 1; i >= start; i--) {
+            OwnerPolicy.TraceEntry e = entries.get(i);
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(e.tsMs)
+                    .append("  ").append(e.cmd)
+                    .append("  ok=").append(e.ok)
+                    .append(e.errorCode.isEmpty() ? "" : " err=" + e.errorCode)
+                    .append("  ").append(e.durationMs).append("ms");
+        }
+        return sb.toString();
     }
 
     private void applyThemeInPlace() {
@@ -1130,6 +1291,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         styleInput(wsUrlInput, p);
         styleInput(secretInput, p);
         allowMainSwitch.setTextColor(p.textPrimary);
+        if (pauseSwitch != null) pauseSwitch.setTextColor(p.textPrimary);
+        if (blockedPkgsInput != null) styleInput(blockedPkgsInput, p);
 
         GradientDrawable conBg = new GradientDrawable();
         conBg.setColor(p.bgConsole);
@@ -1137,6 +1300,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         conBg.setStroke(dp(1), p.border);
         consoleView.setBackground(conBg);
         consoleView.setTextColor(0xFFE2E8F0);
+        if (traceView != null) {
+            GradientDrawable trBg = new GradientDrawable();
+            trBg.setColor(p.bgConsole);
+            trBg.setCornerRadius(dp(10));
+            trBg.setStroke(dp(1), p.border);
+            traceView.setBackground(trBg);
+            traceView.setTextColor(0xFFE2E8F0);
+        }
         refreshStatuses();
     }
 

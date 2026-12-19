@@ -48,6 +48,8 @@ final class ShizukuBridgeManager {
     private final ArrayDeque<String> logs = new ArrayDeque<>();
     private final Shizuku.UserServiceArgs serviceArgs;
     private final Object takeoverLock = new Object();
+    private final CommandQueueGate queueGate = new CommandQueueGate();
+    private final OwnerPolicy.CommandTrace commandTrace = new OwnerPolicy.CommandTrace(100);
     private final AtomicLong generationEpoch = new AtomicLong(1L);
     private final AtomicLong userStopCancelSeq = new AtomicLong(0L);
     private final AtomicBoolean userStopRequested = new AtomicBoolean(false);
@@ -353,10 +355,25 @@ final class ShizukuBridgeManager {
         throw new SecurityException("GENERATION_EPOCH_INVALID: generation_epoch must be an integer");
     }
 
+    OwnerPolicy.CommandTrace commandTrace() {
+        return commandTrace;
+    }
+
+    OwnerPolicy buildOwnerPolicy() {
+        ChaosConfigStore cfg = ChaosConfigStore.get(appCtx);
+        return new OwnerPolicy(cfg.blockedPackages(), cfg.allowMainDisplay());
+    }
+
+    int expireQueuedCommands() {
+        return queueGate.expireAll();
+    }
+
     void onUserStopGuide() {
         final long stopEpoch = bumpTakeover();
+        int cancelledQueued = queueGate.expireAll();
         clearBatchLeaseState();
         appendLog("USER_STOPPED_GUIDE: generation_epoch=" + stopEpoch
+                + "; cancelled_queued=" + cancelledQueued
                 + "; aborting active batch and releasing background displays.");
         stopCleanupExec.execute(() -> {
             if (!isStopCleanupCurrent(stopEpoch)) {
@@ -375,31 +392,113 @@ final class ShizukuBridgeManager {
         });
     }
 
+    private JSONObject checkOwnerPolicySnapshot(
+            String cmd,
+            JSONObject req,
+            boolean isTeardown,
+            boolean wantsMain,
+            OwnerPolicy policy,
+            boolean paused,
+            boolean allowMain,
+            long tStartNs
+    ) throws Exception {
+        String effCmd = OwnerPolicy.resolvePolicyCommand(cmd, req.optString("keycode", ""));
+        String targetPkg = req.optString("package", "").trim();
+        boolean isDeeplinkWithoutExplicitPkg = ("deeplink".equals(effCmd) || "app.deeplink".equals(effCmd))
+                && targetPkg.isEmpty();
+        if (!isTeardown) {
+            OwnerPolicy.Decision quickDec = policy.evaluateStep(effCmd, targetPkg, null, paused);
+            // Only reject immediately for pause or blocked launch target; visible-package check runs on real windows.
+            if (!quickDec.allowed && ("OWNER_PAUSED".equals(quickDec.errorCode)
+                    || ("BLOCKED_APP_TARGET".equals(quickDec.errorCode) && !isDeeplinkWithoutExplicitPkg)
+                    || "INVALID_COMMAND".equals(quickDec.errorCode))) {
+                JSONObject denied = new JSONObject()
+                        .put("ok", false)
+                        .put("error_code", quickDec.errorCode)
+                        .put("error", quickDec.reason);
+                recordTrace(cmd, false, quickDec.errorCode, tStartNs);
+                return denied;
+            }
+        }
+        if (wantsMain && !"ping".equals(effCmd) && !"session.close".equals(effCmd) && !isTeardown && !allowMain) {
+            appendLog("BLOCKED Display-0 request (" + cmd + "): Allow Main Screen is OFF.");
+            recordTrace(cmd, false, "MAIN_DISPLAY_LOCKED", tStartNs);
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("error_code", "MAIN_DISPLAY_LOCKED")
+                    .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
+        }
+        return null;
+    }
+
     JSONObject executeRpc(JSONObject req) {
+        long tStartNs = System.nanoTime();
+        String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+        CommandQueueGate.Ticket ticket = null;
         try {
-            String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
             String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
             boolean isTeardown = isTeardownCmd(cmd, surface);
             final long entryEpoch = enforceEpochOrStopGate(req, isTeardown);
-            if ("guide.annotate".equals(cmd) || ("guide".equals(surface) && "annotate".equals(cmd))) {
-                return ChaosGuideOverlayManager.get(appCtx).annotate(req, () -> !isBatchCancelled(entryEpoch));
-            }
-            if ("guide.clear".equals(cmd) || ("guide".equals(surface) && "clear".equals(cmd))) {
-                return ChaosGuideOverlayManager.get(appCtx).clear();
-            }
             boolean wantsMain = "foreground".equals(surface)
                     || "main".equalsIgnoreCase(req.optString("screen", "background").trim())
                     || req.optInt("display_id", -1) == 0;
-            if (wantsMain && !"ping".equals(cmd) && !ChaosConfigStore.get(appCtx).allowMainDisplay()) {
-                appendLog("BLOCKED Display-0 request (" + cmd + "): Allow Main Screen is OFF.");
-                return new JSONObject()
-                        .put("ok", false)
-                        .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
+
+            ChaosConfigStore cfg = ChaosConfigStore.get(appCtx);
+            OwnerPolicy policy = buildOwnerPolicy();
+            boolean paused = cfg.isPaused();
+            boolean allowMain = policy.effectiveAllowMainDisplay(cfg.allowMainDisplay());
+            JSONObject initialDeny = checkOwnerPolicySnapshot(cmd, req, isTeardown, wantsMain, policy, paused, allowMain, tStartNs);
+            if (initialDeny != null) {
+                return initialDeny;
+            }
+
+            if ("guide.annotate".equals(cmd) || ("guide".equals(surface) && "annotate".equals(cmd))) {
+                JSONObject res = ChaosGuideOverlayManager.get(appCtx).annotate(req, () -> !isBatchCancelled(entryEpoch));
+                recordTrace(cmd, res.optBoolean("ok", false), res.optString("error_code", ""), tStartNs);
+                return res;
+            }
+            if ("guide.clear".equals(cmd) || ("guide".equals(surface) && "clear".equals(cmd))) {
+                JSONObject res = ChaosGuideOverlayManager.get(appCtx).clear();
+                recordTrace(cmd, res.optBoolean("ok", false), res.optString("error_code", ""), tStartNs);
+                return res;
+            }
+
+            if (!isTeardown) {
+                long deadlineMs = System.currentTimeMillis() + Math.max(1_000L, Math.min(60_000L, req.optLong("deadline_ms_delta", 30_000L)));
+                ticket = queueGate.enqueue(cmd, deadlineMs, System.currentTimeMillis());
+                CommandQueueGate.GateResult gate = queueGate.awaitTurn(ticket, System::currentTimeMillis);
+                if (!gate.admitted) {
+                    recordTrace(cmd, false, gate.errorCode, tStartNs);
+                    return new JSONObject()
+                            .put("ok", false)
+                            .put("error_code", gate.errorCode)
+                            .put("error", "Command rejected by queue gate: " + gate.errorCode);
+                }
+            }
+
+            // Re-read owner policy immediately after queue wait (TOCTOU guard).
+            paused = cfg.isPaused();
+            policy = buildOwnerPolicy();
+            allowMain = policy.effectiveAllowMainDisplay(cfg.allowMainDisplay());
+            JSONObject postQueueDeny = checkOwnerPolicySnapshot(cmd, req, isTeardown, wantsMain, policy, paused, allowMain, tStartNs);
+            if (postQueueDeny != null) {
+                return postQueueDeny;
             }
 
             if (!isTeardown && !userStopRequested.get()) {
                 touchBatchLease();
             }
+
+            // Fallback to opt-in AccessibilityService when Shizuku (uid 2000) is unavailable.
+            if (!isUserServiceBound() && (!isShizukuRunning() || !hasShizukuPermission())) {
+                if (ChaosAccessibilityService.isAvailable()) {
+                    JSONObject fb = ChaosAccessibilityService.executeFallbackRpc(req, policy, paused, allowMain);
+                    appendLog("RPC " + cmd + " [a11y_fallback] -> ok=" + fb.optBoolean("ok", false));
+                    recordTrace(cmd, fb.optBoolean("ok", false), fb.optString("error_code", ""), tStartNs);
+                    return fb;
+                }
+            }
+
             boolean warmHit = isUserServiceBound();
             long t0 = System.nanoTime();
             IChaosBgService svc = awaitService(6_000L);
@@ -414,7 +513,19 @@ final class ShizukuBridgeManager {
                     enforceEpochOrStopGate(req, false);
                 }
             }
-            String raw = svc.executeJson(req.toString());
+            // Re-read owner policy immediately after binder wait before dispatching (TOCTOU guard).
+            paused = cfg.isPaused();
+            policy = buildOwnerPolicy();
+            allowMain = policy.effectiveAllowMainDisplay(cfg.allowMainDisplay());
+            JSONObject postBindDeny = checkOwnerPolicySnapshot(cmd, req, isTeardown, wantsMain, policy, paused, allowMain, tStartNs);
+            if (postBindDeny != null) {
+                return postBindDeny;
+            }
+            JSONObject forwarded = new JSONObject(req.toString());
+            forwarded.put("owner_paused", paused);
+            forwarded.put("owner_allow_main_display", allowMain);
+            forwarded.put("owner_blocked_packages", new org.json.JSONArray(policy.blockedPackages()));
+            String raw = svc.executeJson(forwarded.toString());
             if (!isTeardown && isBatchCancelled(entryEpoch)) {
                 final long stopEpoch = generationEpoch.get();
                 stopCleanupExec.execute(() -> {
@@ -429,17 +540,28 @@ final class ShizukuBridgeManager {
             if ("stop_bg".equals(cmd) || "release".equals(cmd)) {
                 clearBatchLeaseState();
             }
+            recordTrace(cmd, resp.optBoolean("ok", false), resp.optString("error_code", ""), tStartNs);
             appendLog("RPC " + cmd + " -> ok=" + resp.optBoolean("ok", false)
                     + (resp.has("display_id") ? " (display " + resp.optInt("display_id") + ")" : ""));
             return resp;
         } catch (Throwable t) {
             appendLog("RPC error: " + t.getMessage());
             try {
+                recordTrace(cmd, false, "RPC_ERROR", tStartNs);
                 return new JSONObject().put("ok", false).put("error", t.getMessage());
             } catch (Exception ignored) {
                 return new JSONObject();
             }
+        } finally {
+            if (ticket != null) {
+                queueGate.release(ticket);
+            }
         }
+    }
+
+    private void recordTrace(String cmd, boolean ok, String errorCode, long startNs) {
+        long ms = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+        commandTrace.record(cmd, ok, errorCode, ms, System.currentTimeMillis());
     }
 
     void releaseBackgroundScreensNow() {

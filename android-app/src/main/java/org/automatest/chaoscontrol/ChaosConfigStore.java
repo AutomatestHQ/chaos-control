@@ -7,14 +7,26 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 final class ChaosConfigStore {
     private static final String PREFS = "chaos_control_prefs";
+    private static final Pattern STRICT_ANDROID_PACKAGE_RE =
+            Pattern.compile("^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$");
     static final String KEY_SEALED_OWNER_SPKI_B64 = "sealed_owner_spki_b64";
     static final String KEY_SEALED_DEFAULTS_SHA256 = "sealed_defaults_sha256";
+    static final String KEY_BLOCKED_PACKAGES = "blocked_packages_csv";
+    static final String KEY_PAUSED = "owner_paused";
     private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
     private static volatile ChaosConfigStore instance;
 
@@ -28,6 +40,8 @@ final class ChaosConfigStore {
     private volatile boolean allowMainDisplay;
     private volatile boolean notificationsEnabled;
     private volatile String themeMode; // "dark" | "light"
+    private volatile Set<String> blockedPackages;
+    private volatile boolean paused;
 
     private ChaosConfigStore(Context appCtx) {
         this(appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE));
@@ -95,6 +109,8 @@ final class ChaosConfigStore {
         this.allowMainDisplay = prefs.getBoolean("allow_main_display", false);
         this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
         this.themeMode = prefs.getString("theme_mode", "dark");
+        this.blockedPackages = parseBlockedPackages(prefs.getString(KEY_BLOCKED_PACKAGES, ""));
+        this.paused = prefs.getBoolean(KEY_PAUSED, false);
     }
 
     private static boolean isNonEmpty(String s) {
@@ -161,6 +177,88 @@ final class ChaosConfigStore {
     boolean allowMainDisplay() { return allowMainDisplay; }
     boolean notificationsEnabled() { return notificationsEnabled; }
     String themeMode() { return themeMode; }
+    Set<String> blockedPackages() { return blockedPackages; }
+    boolean isPaused() { return paused; }
+
+    void setBlockedPackages(Collection<String> packages) {
+        Set<String> normalized = normalizeBlockedPackages(packages);
+        this.blockedPackages = normalized;
+        final String serialized = String.join(",", normalized);
+        IO_EXEC.execute(() -> prefs.edit().putString(KEY_BLOCKED_PACKAGES, serialized).apply());
+    }
+
+    void setPaused(boolean isPaused) {
+        this.paused = isPaused;
+        IO_EXEC.execute(() -> prefs.edit().putBoolean(KEY_PAUSED, isPaused).apply());
+    }
+
+    private static Set<String> parseBlockedPackages(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return Collections.emptySet();
+        }
+        String[] parts = raw.split("[,\\r\\n]+");
+        List<String> list = new ArrayList<>(parts.length);
+        for (String p : parts) {
+            if (p != null && !p.trim().isEmpty()) {
+                list.add(p.trim());
+            }
+        }
+        return normalizeBlockedPackages(list);
+    }
+
+    private static boolean isHiddenControlCodePoint(int cp) {
+        return cp == 0x034F
+                || cp == 0x180E
+                || Character.isISOControl(cp)
+                || Character.getType(cp) == Character.FORMAT;
+    }
+
+    private static String normalizeBlockedPackageOrNull(String pkg) {
+        if (pkg == null) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder(pkg.length());
+        for (int i = 0; i < pkg.length(); i++) {
+            int cp = pkg.codePointAt(i);
+            if (isHiddenControlCodePoint(cp)) {
+                if (Character.isSupplementaryCodePoint(cp)) {
+                    i++;
+                }
+                continue;
+            }
+            sb.appendCodePoint(cp);
+            if (Character.isSupplementaryCodePoint(cp)) {
+                i++;
+            }
+        }
+        String clean = sb.toString().trim().toLowerCase(Locale.ROOT);
+        int slash = clean.indexOf('/');
+        if (slash >= 0) {
+            clean = clean.substring(0, slash);
+        }
+        if (clean.isEmpty() || !STRICT_ANDROID_PACKAGE_RE.matcher(clean).matches()) {
+            return null;
+        }
+        return clean;
+    }
+
+    static boolean isValidBlockedPackage(String pkg) {
+        return normalizeBlockedPackageOrNull(pkg) != null;
+    }
+
+    static Set<String> normalizeBlockedPackages(Collection<String> packages) {
+        if (packages == null || packages.isEmpty()) {
+            return Collections.emptySet();
+        }
+        TreeSet<String> out = new TreeSet<>();
+        for (String pkg : packages) {
+            String clean = normalizeBlockedPackageOrNull(pkg);
+            if (clean != null) {
+                out.add(clean);
+            }
+        }
+        return Collections.unmodifiableSet(new LinkedHashSet<>(out));
+    }
 
     byte[] e2eeKeyBytesOrNull() {
         String hex = e2eeKeyHex == null ? "" : e2eeKeyHex.trim().toLowerCase(Locale.ROOT);

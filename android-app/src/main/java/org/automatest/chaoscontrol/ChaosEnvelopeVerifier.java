@@ -49,7 +49,7 @@ import javax.crypto.spec.SecretKeySpec;
  *      decryption (Encrypt-then-Sign / AEAD-then-Sign).
  *   5. Bounded 512-slot replay-nonce ring buffer + per-session monotonic sequence guard.
  *   6. RFC 5869 HKDF-SHA256 per-envelope key derivation + AES/GCM/NoPadding (128-bit tag).
- *   7. Strict command allowlists: 12-command v2 allowlist + 32-command `shaft-mcp` mobile v3
+ *   7. Strict command allowlists: 12-command v2 allowlist + 33-command `shaft-mcp` mobile v3
  *      allowlist, rejecting desktop-only (`browser.*`, `desktop.*`, `cli.exec_scoped`) and shell
  *      commands fail-closed (`SLOT_CMD_FORBIDDEN` / `CWE78_CMD_REJECTED`).
  */
@@ -146,6 +146,7 @@ public final class ChaosEnvelopeVerifier {
                     "ui.swipe",
                     "ui.type",
                     "ui.replace_text",
+                    "ui.paste_text",
                     "ui.key",
                     "ui.screenshot",
                     "ui.assert_header",
@@ -191,6 +192,7 @@ public final class ChaosEnvelopeVerifier {
                     "type",
                     "ui.type",
                     "ui.replace_text",
+                    "ui.paste_text",
                     "deeplink",
                     "app.deeplink",
                     "key",

@@ -1,0 +1,852 @@
+package org.automatest.chaoscontrol;
+
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PersistableBundle;
+import android.util.Base64;
+import android.view.Display;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Opt-in, non-exported AccessibilityService fallback used only when Shizuku (uid 2000) is unavailable.
+ *
+ * Security guarantees:
+ *   - android:exported="false", android:isAccessibilityTool="false" in chaos_accessibility_config.xml
+ *   - Zero exported command surfaces or BroadcastReceivers; invoked strictly in-process.
+ *   - Never reads TYPE_INPUT_METHOD events or keyboard keystrokes.
+ *   - Enforces ChaosConfigStore.allowMainDisplay() and OwnerPolicy across ALL visible windows.
+ */
+public final class ChaosAccessibilityService extends AccessibilityService {
+    private static final int MAX_TREE_SCAN = 4500;
+    private static final int MAX_TREE_DEPTH = 75;
+    private static final int MAX_CLICKABLE_ANCESTOR_DEPTH = 12;
+    private static final Object CLIPBOARD_LOCK = new Object();
+    private static final ExecutorService SCREENSHOT_EXEC = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "chaoscontrol-a11y-shot");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static volatile ChaosAccessibilityService activeInstance;
+
+    static boolean isAvailable() {
+        return activeInstance != null;
+    }
+
+    static ChaosAccessibilityService instanceOrNull() {
+        return activeInstance;
+    }
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        activeInstance = this;
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent event) {
+        // Intentionally never reads TYPE_INPUT_METHOD or keystroke text payloads.
+        if (event == null || event.getEventType() == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            return;
+        }
+    }
+
+    @Override
+    public void onInterrupt() {
+        // No persistent speech/gesture state held.
+    }
+
+    static JSONObject executeFallbackRpc(
+            JSONObject req,
+            OwnerPolicy ownerPolicy,
+            boolean paused,
+            boolean allowMainDisplay
+    ) {
+        ChaosAccessibilityService svc = activeInstance;
+        if (svc == null) {
+            return errJson("A11Y_UNAVAILABLE", "Accessibility fallback service is not enabled by the owner.");
+        }
+        return svc.handleInternalRpc(req, ownerPolicy, paused, allowMainDisplay);
+    }
+
+    private static final class PasteResult {
+        final boolean ok;
+        final String reason;
+
+        PasteResult(boolean ok, String reason) {
+            this.ok = ok;
+            this.reason = reason;
+        }
+    }
+
+    private JSONObject handleInternalRpc(
+            JSONObject req,
+            OwnerPolicy ownerPolicy,
+            boolean paused,
+            boolean allowMainDisplay
+    ) {
+        String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+        String effCmd = OwnerPolicy.resolvePolicyCommand(cmd, req.optString("keycode", ""));
+        try {
+            if (!"ping".equals(effCmd) && !"stop_bg".equals(effCmd)
+                    && !"session.close".equals(effCmd) && !"guide.clear".equals(effCmd)
+                    && !allowMainDisplay) {
+                return errJson("MAIN_DISPLAY_LOCKED",
+                        "Accessibility fallback targets the main display; Allow Main Screen is OFF.");
+            }
+            List<AccessibilityWindowInfo> windows = safeGetWindows();
+            Set<String> visiblePkgs = collectVisiblePackages(windows);
+            String targetPkg = req.optString("package", "").trim();
+            OwnerPolicy effectivePolicy = ownerPolicy == null
+                    ? ShizukuBridgeManager.get(this).buildOwnerPolicy()
+                    : ownerPolicy;
+            OwnerPolicy.Decision dec = effectivePolicy.evaluateStep(effCmd, targetPkg, visiblePkgs, paused);
+            if (!dec.allowed) {
+                return errJson(dec.errorCode, dec.reason);
+            }
+
+            JSONObject resp;
+            switch (cmd) {
+                case "ping":
+                    resp = new JSONObject()
+                            .put("ok", true)
+                            .put("backend", "accessibility_fallback")
+                            .put("display_id", Display.DEFAULT_DISPLAY)
+                            .put("visible_windows", windows.size());
+                    break;
+
+                case "session.close":
+                    resp = new JSONObject()
+                            .put("ok", true)
+                            .put("backend", "accessibility_fallback")
+                            .put("display_id", Display.DEFAULT_DISPLAY);
+                    break;
+
+                case "tree":
+                case "ui.tree": {
+                    int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
+                    String coordSpace;
+                    try {
+                        coordSpace = AndroidTreeCompact.normalizeCoordSpace(req.optString("coord_space", "px"));
+                    } catch (IllegalArgumentException iae) {
+                        resp = errJson("INVALID_COORD_SPACE", iae.getMessage());
+                        break;
+                    }
+                    resp = buildTree(windows, maxNodes, coordSpace)
+                            .put("ok", true)
+                            .put("backend", "accessibility_fallback")
+                            .put("display_id", Display.DEFAULT_DISPLAY);
+                    break;
+                }
+
+                case "tap":
+                case "ui.tap": {
+                    int x = req.getInt("x");
+                    int y = req.getInt("y");
+                    int longPressMs = Math.max(0, Math.min(5000, req.optInt("long_press_ms", 0)));
+                    boolean doubleTap = req.optBoolean("double", false);
+                    boolean dispatched;
+                    if (doubleTap) {
+                        dispatched = dispatchTap(x, y, 50L) && sleepQuiet(80L) && dispatchTap(x, y, 50L);
+                    } else if (longPressMs > 0) {
+                        dispatched = dispatchTap(x, y, longPressMs);
+                    } else {
+                        AccessibilityNodeInfo hit = findNodeAt(windows, x, y);
+                        AccessibilityNodeInfo clickable = findClickableAncestor(hit, MAX_CLICKABLE_ANCESTOR_DEPTH);
+                        dispatched = (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                                || dispatchTap(x, y, 50L);
+                    }
+                    resp = new JSONObject()
+                            .put("ok", dispatched)
+                            .put("backend", "accessibility_fallback")
+                            .put("display_id", Display.DEFAULT_DISPLAY)
+                            .put("tap", new JSONArray().put(x).put(y));
+                    break;
+                }
+
+                case "swipe":
+                case "ui.swipe": {
+                    int x1 = req.getInt("x1");
+                    int y1 = req.getInt("y1");
+                    int x2 = req.getInt("x2");
+                    int y2 = req.getInt("y2");
+                    long dur = Math.max(50L, Math.min(5000L, req.optLong("duration_ms", 300L)));
+                    boolean ok = dispatchSwipe(x1, y1, x2, y2, dur);
+                    resp = new JSONObject()
+                            .put("ok", ok)
+                            .put("backend", "accessibility_fallback")
+                            .put("display_id", Display.DEFAULT_DISPLAY);
+                    break;
+                }
+
+                case "type":
+                case "replace_text":
+                case "ui.paste_text": {
+                    String text = req.getString("text");
+                    boolean replaceAll = "replace_text".equals(cmd) || req.optBoolean("replace_existing", false)
+                            || req.optBoolean("clear_first", false);
+                    boolean preferPaste = "ui.paste_text".equals(cmd);
+                    resp = performTextInsert(windows, text, replaceAll, preferPaste)
+                            .put("backend", "accessibility_fallback")
+                            .put("display_id", Display.DEFAULT_DISPLAY);
+                    break;
+                }
+
+                case "key":
+                case "ui.key": {
+                    String kc = req.optString("keycode", "").trim().toUpperCase(Locale.ROOT);
+                    int globalAction = mapGlobalAction(kc);
+                    if (globalAction < 0) {
+                        resp = errJson("UNSUPPORTED_A11Y_KEY", "Keycode unsupported in accessibility fallback: " + kc);
+                    } else {
+                        boolean ok = performGlobalAction(globalAction);
+                        resp = new JSONObject().put("ok", ok).put("backend", "accessibility_fallback").put("keycode", kc);
+                    }
+                    break;
+                }
+
+                case "screenshot":
+                case "ui.screenshot":
+                    resp = captureScreenshotCompat();
+                    break;
+
+                default:
+                    resp = errJson("A11Y_UNSUPPORTED_CMD", "Unsupported command in accessibility fallback: " + cmd);
+                    break;
+            }
+            return resp;
+        } catch (Throwable t) {
+            return errJson("A11Y_ERROR", t.getClass().getSimpleName() + ": " + t.getMessage());
+        }
+    }
+
+    private List<AccessibilityWindowInfo> safeGetWindows() {
+        try {
+            List<AccessibilityWindowInfo> list = getWindows();
+            return list == null ? new ArrayList<>() : list;
+        } catch (Throwable t) {
+            return new ArrayList<>();
+        }
+    }
+
+    private static Set<String> collectVisiblePackages(List<AccessibilityWindowInfo> windows) {
+        Set<String> pkgs = new LinkedHashSet<>();
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                continue;
+            }
+            AccessibilityNodeInfo root = w.getRoot();
+            String p = (root != null && root.getPackageName() != null)
+                    ? root.getPackageName().toString().trim()
+                    : "";
+            if (p.isEmpty()) {
+                if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION
+                        || (w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM && (w.isActive() || w.isFocused()))) {
+                    pkgs.add("");
+                }
+                continue;
+            }
+            pkgs.add(p);
+        }
+        return pkgs;
+    }
+
+    private JSONObject buildTree(List<AccessibilityWindowInfo> windows, int maxNodes, String coordSpace) throws Exception {
+        List<AndroidTreeCompact.NodeSnapshot> collected = new ArrayList<>();
+        List<int[]> appWindowBounds = new ArrayList<>();
+        int[] visited = {0};
+        boolean keyboardVisible = false;
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null) continue;
+            if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                keyboardVisible = true;
+                continue;
+            }
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null) continue;
+            int zOrder = w.getLayer();
+            String rootPkg = root.getPackageName() == null ? "" : root.getPackageName().toString().trim();
+            // AccessibilityWindowInfo does not expose compositor alpha, so translucent bottom sheets,
+            // dialogs, and scrims cannot be distinguished from opaque windows. Annotate lower-zOrder
+            // nodes as possibly_occluded instead of destructively dropping them (avoids false ELEMENT_NOT_FOUND).
+            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION
+                    && root.isVisibleToUser()
+                    && appWindowBounds.size() < AndroidTreeCompact.MAX_OCCLUDERS) {
+                Rect wb = new Rect();
+                w.getBoundsInScreen(wb);
+                if (wb.right > wb.left && wb.bottom > wb.top) {
+                    appWindowBounds.add(new int[]{wb.left, wb.top, wb.right, wb.bottom, zOrder});
+                }
+            }
+            collectNodeSnapshots(root, rootPkg, 0, maxNodes, collected, visited, zOrder);
+        }
+        collected.sort((a, b) -> Integer.compare(b.zOrder, a.zOrder));
+        List<AndroidTreeCompact.NodeSnapshot> culled = AndroidTreeCompact.cullOccluded(collected);
+        List<AndroidTreeCompact.NodeSnapshot> deduped = AndroidTreeCompact.withoutRepeats(culled);
+        List<AndroidTreeCompact.NodeSnapshot> ordered = AndroidTreeCompact.sortRowOrder(deduped);
+        AndroidTreeCompact.TreeSignature sig = AndroidTreeCompact.TreeSignature.compute(ordered);
+
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        int sw = dm != null ? dm.widthPixels : 1080;
+        int sh = dm != null ? dm.heightPixels : 2340;
+        int dpi = dm != null ? dm.densityDpi : 450;
+
+        JSONArray arr = new JSONArray();
+        int count = Math.min(maxNodes, ordered.size());
+        for (int i = 0; i < count; i++) {
+            AndroidTreeCompact.NodeSnapshot n = ordered.get(i);
+            int[] cb = AndroidTreeCompact.convertBounds(n.left, n.top, n.right, n.bottom, sw, sh, dpi, coordSpace);
+            JSONObject item = new JSONObject();
+            item.put("ref", "@n" + (i + 1));
+            item.put("class", n.cls);
+            if (!n.pkg.isEmpty()) item.put("package", n.pkg);
+            item.put("bounds", new JSONArray().put(cb[0]).put(cb[1]).put(cb[2]).put(cb[3]));
+            item.put("center", new JSONArray().put((cb[0] + cb[2]) / 2).put((cb[1] + cb[3]) / 2));
+            if (AndroidTreeCompact.isOverlappedByHigherZWindow(n, appWindowBounds)) {
+                item.put("possibly_occluded", true);
+            }
+            if (n.flags.contains("password")) item.put("password", true);
+            if (!n.flags.contains("enabled")) item.put("enabled", false);
+            if (!n.text.isEmpty()) item.put("text", n.text);
+            if (!n.desc.isEmpty()) item.put("desc", n.desc);
+            if (!n.hint.isEmpty()) item.put("hint", n.hint);
+            if (!n.id.isEmpty()) {
+                item.put("id", n.id.contains(":id/") ? n.id.substring(n.id.indexOf(":id/") + 4) : n.id);
+                if (n.id.contains(":id/")) {
+                    item.put("resource_id", n.id);
+                }
+            }
+            if (n.selected) item.put("selected", true);
+            item.put("checked", n.checkedState);
+            JSONArray cleanFlags = new JSONArray();
+            for (String fl : n.flags) {
+                if (!"password".equals(fl)) {
+                    cleanFlags.put(fl);
+                }
+            }
+            item.put("flags", cleanFlags);
+            arr.put(item);
+        }
+        return new JSONObject()
+                .put("coord_space", coordSpace)
+                .put("keyboard_visible", keyboardVisible)
+                .put("tree_signature", sig.sha256Hex)
+                .put("total_xml_nodes", visited[0])
+                .put("returned_nodes", arr.length())
+                .put("nodes", arr);
+    }
+
+    private static void collectNodeSnapshots(
+            AccessibilityNodeInfo n,
+            String inheritedPkg,
+            int depth,
+            int maxNodes,
+            List<AndroidTreeCompact.NodeSnapshot> out,
+            int[] visited,
+            int zOrder
+    ) {
+        if (visited[0]++ >= MAX_TREE_SCAN || depth > MAX_TREE_DEPTH || out.size() >= maxNodes * 2) {
+            return;
+        }
+        boolean isPw = n.isPassword();
+        String text = isPw ? "[REDACTED_PASSWORD]" : (n.getText() == null ? "" : n.getText().toString().trim());
+        String desc = isPw ? "[REDACTED_PASSWORD]" : (n.getContentDescription() == null ? "" : n.getContentDescription().toString().trim());
+        String hint = AndroidTreeCompact.extractTextHint(n.getHintText() == null ? "" : n.getHintText().toString(), isPw);
+        String resId = n.getViewIdResourceName() == null ? "" : n.getViewIdResourceName().trim();
+        String pkg = n.getPackageName() == null ? inheritedPkg : n.getPackageName().toString().trim();
+        if (pkg.isEmpty()) pkg = inheritedPkg;
+        String clsFull = n.getClassName() == null ? "" : n.getClassName().toString();
+        String shortCls = clsFull.contains(".") ? clsFull.substring(clsFull.lastIndexOf('.') + 1) : clsFull;
+        boolean clickable = n.isClickable();
+        boolean editable = ChaosBgUserService.isEditableNode(n);
+        boolean scrollable = n.isScrollable();
+        boolean focused = n.isFocused();
+        boolean selected = n.isSelected();
+        String checkedState = ChaosBgUserService.readTriStateChecked(n);
+
+        if (!text.isEmpty() || !desc.isEmpty() || !hint.isEmpty() || !resId.isEmpty()
+                || clickable || editable || scrollable || focused || selected) {
+            Rect b = new Rect();
+            n.getBoundsInScreen(b);
+            if (b.right > b.left && b.bottom > b.top) {
+                List<String> flags = new ArrayList<>(AndroidTreeCompact.buildFlagsList(
+                        clickable, editable, scrollable, focused, selected, checkedState, n.isEnabled()));
+                if (isPw) {
+                    flags.add("password");
+                }
+                out.add(new AndroidTreeCompact.NodeSnapshot(
+                        pkg, shortCls, resId, text, desc, hint,
+                        b.left, b.top, b.right, b.bottom, flags, selected, checkedState,
+                        false, zOrder));
+            }
+        }
+        int count = n.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = n.getChild(i);
+            if (child != null) {
+                collectNodeSnapshots(child, pkg, depth + 1, maxNodes, out, visited, zOrder);
+            }
+        }
+    }
+
+    private JSONObject performTextInsert(
+            List<AccessibilityWindowInfo> windows,
+            String text,
+            boolean replaceAll,
+            boolean preferPaste
+    ) throws Exception {
+        AccessibilityNodeInfo target = findFocusedEditableRecursive(windows);
+        if (target == null) {
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("typed", false)
+                    .put("committed", false)
+                    .put("stage", TextInsertPolicy.STAGE_FOCUS)
+                    .put("method", "none")
+                    .put("reason", "No editable node holds focus");
+        }
+        boolean isPw = target.isPassword();
+        boolean isEditable = ChaosBgUserService.isEditableNode(target);
+        CharSequence hintCs = target.getHintText();
+        boolean hintSensitive = TextInsertPolicy.hintLooksSensitive(hintCs == null ? "" : hintCs.toString());
+        boolean suppressVerify = isPw || hintSensitive;
+        boolean isSensitive = suppressVerify || TextInsertPolicy.containsSensitive(text);
+        boolean performed = false;
+        String usedMethod = "none";
+        String pasteFailReason = "";
+        for (String method : TextInsertPolicy.planMethods(isEditable, preferPaste)) {
+            if ("set_text".equals(method)) {
+                Bundle args = new Bundle();
+                String merged = text;
+                if (!replaceAll && TextInsertPolicy.canRewrite(suppressVerify, isEditable)) {
+                    CharSequence cur = target.getText();
+                    String before = (cur == null || target.isShowingHintText()) ? "" : cur.toString();
+                    int s = target.getTextSelectionStart();
+                    int e = target.getTextSelectionEnd();
+                    if (s < 0 || e < 0 || s > before.length() || e > before.length()) {
+                        s = before.length();
+                        e = before.length();
+                    }
+                    int lo = Math.min(s, e);
+                    int hi = Math.max(s, e);
+                    merged = before.substring(0, lo) + text + before.substring(hi);
+                }
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged);
+                if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    performed = true;
+                    usedMethod = "set_text";
+                    break;
+                }
+            } else if ("paste".equals(method)) {
+                PasteResult pr = performClipboardPaste(target, text, isSensitive, suppressVerify, replaceAll);
+                if (pr.ok) {
+                    performed = true;
+                    usedMethod = "paste";
+                    break;
+                }
+                pasteFailReason = pr.reason;
+            }
+        }
+        boolean canVerify = !suppressVerify && target.refresh();
+        CharSequence afterCs = canVerify ? target.getText() : null;
+        String after = afterCs == null ? "" : afterCs.toString();
+        boolean matched = canVerify && after.contains(text);
+        TextInsertPolicy.InsertOutcome outcome = TextInsertPolicy.evaluatePostInsert(
+                performed, canVerify, matched, suppressVerify, after, usedMethod);
+        String reason = (!performed && !pasteFailReason.isEmpty()) ? pasteFailReason : outcome.reason;
+        JSONObject out = new JSONObject()
+                .put("ok", outcome.ok)
+                .put("typed", performed)
+                .put("committed", outcome.committed)
+                .put("outcome", outcome.outcome)
+                .put("stage", outcome.stage)
+                .put("method", outcome.method)
+                .put("verified", suppressVerify ? JSONObject.NULL : Boolean.valueOf(matched))
+                .put("reason", reason);
+        if (!isSensitive) {
+            out.put("value", TextInsertPolicy.redactEcho(outcome.value, false));
+        }
+        return out;
+    }
+
+    private PasteResult performClipboardPaste(
+            AccessibilityNodeInfo target,
+            String text,
+            boolean isSensitive,
+            boolean suppressVerify,
+            boolean clearFirst
+    ) {
+        synchronized (CLIPBOARD_LOCK) {
+            boolean deviceLocked = ChaosBgUserService.isDeviceLockedSafe(this);
+            boolean canRead = ChaosBgUserService.canReadClipboardOp(this);
+            if (!ChaosBgUserService.canSafelyOverwriteClipboard(deviceLocked, canRead, false, true)) {
+                return new PasteResult(false, ChaosBgUserService.CLIPBOARD_ACCESS_REFUSED_REASON);
+            }
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            if (cm == null) {
+                return new PasteResult(false, "ClipboardManager unavailable");
+            }
+            final boolean hadPrev;
+            final ClipData prev;
+            final boolean readOk;
+            try {
+                hadPrev = cm.hasPrimaryClip();
+                prev = hadPrev ? cm.getPrimaryClip() : null;
+                readOk = !hadPrev || prev != null;
+            } catch (Throwable ignored) {
+                return new PasteResult(false, "Existing clipboard unreadable; refusing destructive paste");
+            }
+            if (!ChaosBgUserService.canSafelyOverwriteClipboard(deviceLocked, canRead, hadPrev, readOk)) {
+                return new PasteResult(false, "Existing clipboard unreadable; refusing destructive paste");
+            }
+            boolean attemptedWrite = false;
+            try {
+                ClipData clip = ClipData.newPlainText("chaos_paste", text);
+                if (isSensitive && Build.VERSION.SDK_INT >= 33) {
+                    PersistableBundle extras = new PersistableBundle();
+                    extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                    clip.getDescription().setExtras(extras);
+                }
+                attemptedWrite = true;
+                cm.setPrimaryClip(clip);
+                String prePaste = null;
+                if (!suppressVerify && clearFirst) {
+                    prePaste = "";
+                } else if (!suppressVerify) {
+                    CharSequence cur = target.getText();
+                    prePaste = cur == null ? "" : cur.toString();
+                }
+                if (clearFirst) {
+                    Bundle clear = new Bundle();
+                    clear.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "");
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clear);
+                }
+                boolean pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+                if (pasted) {
+                    waitForPasteConsumption(target, text, prePaste, suppressVerify);
+                }
+                return pasted ? new PasteResult(true, "") : new PasteResult(false, "ACTION_PASTE rejected");
+            } catch (Throwable t) {
+                return new PasteResult(false, "Clipboard paste failed: " + t.getClass().getSimpleName());
+            } finally {
+                if (attemptedWrite) {
+                    if (hadPrev && prev != null) {
+                        try {
+                            cm.setPrimaryClip(prev);
+                        } catch (Throwable restoreErr) {
+                            try {
+                                cm.clearPrimaryClip();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    } else if (!hadPrev) {
+                        try {
+                            cm.clearPrimaryClip();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void waitForPasteConsumption(
+            AccessibilityNodeInfo target,
+            String text,
+            String prePaste,
+            boolean suppressVerify
+    ) {
+        long start = System.currentTimeMillis();
+        long minSettleMs = start + 180L;
+        long deadlineMs = start + 500L;
+        boolean alreadyContained = prePaste != null && prePaste.contains(text);
+        while (true) {
+            try {
+                Thread.sleep(60L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            long now = System.currentTimeMillis();
+            if (!suppressVerify && (!alreadyContained || now >= minSettleMs) && target.refresh()) {
+                CharSequence cur = target.getText();
+                if (cur != null && cur.toString().contains(text)) {
+                    break;
+                }
+            }
+            if (now >= deadlineMs || (suppressVerify && now >= minSettleMs)) {
+                break;
+            }
+        }
+    }
+
+    private static AccessibilityNodeInfo findFocusedEditableRecursive(List<AccessibilityWindowInfo> windows) {
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null) continue;
+            AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (ChaosBgUserService.isEditableNode(f)) {
+                return f;
+            }
+            AccessibilityNodeInfo walked = walkForEditableFocus(root, 0, new int[]{0});
+            if (walked != null) {
+                return walked;
+            }
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo walkForEditableFocus(AccessibilityNodeInfo n, int depth, int[] visited) {
+        if (n == null || depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) {
+            return null;
+        }
+        if (ChaosBgUserService.isEditableNode(n) && (n.isFocused() || n.isAccessibilityFocused())) {
+            return n;
+        }
+        int count = n.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo hit = walkForEditableFocus(n.getChild(i), depth + 1, visited);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo findNodeAt(List<AccessibilityWindowInfo> windows, int x, int y) {
+        Rect r = new Rect();
+        for (int i = windows.size() - 1; i >= 0; i--) {
+            AccessibilityWindowInfo w = windows.get(i);
+            if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null) continue;
+            AccessibilityNodeInfo hit = findDeepestAt(root, x, y, r, 0, new int[]{0});
+            if (hit != null) {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo findDeepestAt(
+            AccessibilityNodeInfo n, int x, int y, Rect scratch, int depth, int[] visited) {
+        if (n == null || depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) return null;
+        n.getBoundsInScreen(scratch);
+        if (!scratch.contains(x, y)) return null;
+        for (int i = n.getChildCount() - 1; i >= 0; i--) {
+            AccessibilityNodeInfo hit = findDeepestAt(n.getChild(i), x, y, scratch, depth + 1, visited);
+            if (hit != null) return hit;
+        }
+        return n;
+    }
+
+    private static AccessibilityNodeInfo findClickableAncestor(AccessibilityNodeInfo node, int maxLevels) {
+        AccessibilityNodeInfo cur = node;
+        for (int i = 0; i < maxLevels && cur != null; i++) {
+            if (cur.isClickable() && cur.isEnabled()) {
+                return cur;
+            }
+            cur = cur.getParent();
+        }
+        return null;
+    }
+
+    private boolean dispatchTap(int x, int y, long durationMs) {
+        Path p = new Path();
+        p.moveTo(x, y);
+        GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(p, 0L, Math.max(20L, Math.min(5000L, durationMs)));
+        return dispatchGestureBlocking(new GestureDescription.Builder().addStroke(stroke).build(), durationMs + 1500L);
+    }
+
+    private boolean dispatchSwipe(int x1, int y1, int x2, int y2, long durationMs) {
+        Path p = new Path();
+        p.moveTo(x1, y1);
+        p.lineTo(x2, y2);
+        GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(p, 0L, Math.max(50L, Math.min(5000L, durationMs)));
+        return dispatchGestureBlocking(new GestureDescription.Builder().addStroke(stroke).build(), durationMs + 1500L);
+    }
+
+    private boolean dispatchGestureBlocking(GestureDescription desc, long timeoutMs) {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicBoolean completed = new AtomicBoolean(false);
+        boolean started = dispatchGesture(desc, new GestureResultCallback() {
+            @Override
+            public void onCompleted(GestureDescription gestureDescription) {
+                completed.set(true);
+                latch.countDown();
+            }
+
+            @Override
+            public void onCancelled(GestureDescription gestureDescription) {
+                completed.set(false);
+                latch.countDown();
+            }
+        }, null);
+        if (!started) {
+            return false;
+        }
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        return completed.get();
+    }
+
+    private JSONObject captureScreenshotCompat() throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Bitmap> bmpRef = new AtomicReference<>();
+        AtomicInteger errRef = new AtomicInteger(0);
+        takeScreenshot(Display.DEFAULT_DISPLAY, SCREENSHOT_EXEC, new TakeScreenshotCallback() {
+            @Override
+            public void onSuccess(ScreenshotResult screenshot) {
+                try {
+                    Bitmap hw = Bitmap.wrapHardwareBuffer(screenshot.getHardwareBuffer(), screenshot.getColorSpace());
+                    if (hw != null) {
+                        bmpRef.set(hw.copy(Bitmap.Config.ARGB_8888, false));
+                        hw.recycle();
+                    }
+                    screenshot.getHardwareBuffer().close();
+                } catch (Throwable ignored) {
+                } finally {
+                    latch.countDown();
+                }
+            }
+
+            @Override
+            public void onFailure(int errorCode) {
+                errRef.set(errorCode);
+                latch.countDown();
+            }
+        });
+        if (!latch.await(5_000L, TimeUnit.MILLISECONDS)) {
+            return errJson("SCREENSHOT_TIMEOUT", "Accessibility takeScreenshot timed out.");
+        }
+        int err = errRef.get();
+        if (err != 0) {
+            if (err == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                return errJson("ERROR_TAKE_SCREENSHOT_SECURE_WINDOW",
+                        "Screenshot blocked by FLAG_SECURE window.");
+            }
+            if (err == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                return errJson("ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT",
+                        "Screenshot rate-limited; retry after interval.");
+            }
+            return errJson("SCREENSHOT_FAILED", "takeScreenshot failed with error code " + err);
+        }
+        Bitmap bmp = bmpRef.get();
+        if (bmp == null) {
+            return errJson("SCREENSHOT_FAILED", "takeScreenshot returned null bitmap.");
+        }
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG, 80, bos);
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        bmp.recycle();
+        return new JSONObject()
+                .put("ok", true)
+                .put("backend", "accessibility_fallback")
+                .put("display_id", Display.DEFAULT_DISPLAY)
+                .put("width", w)
+                .put("height", h)
+                .put("jpeg_base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
+    }
+
+    private static int mapGlobalAction(String kc) {
+        switch (kc) {
+            case "BACK":
+            case "KEYCODE_BACK":
+            case "4":
+                return GLOBAL_ACTION_BACK;
+            case "HOME":
+            case "KEYCODE_HOME":
+            case "3":
+                return GLOBAL_ACTION_HOME;
+            case "RECENTS":
+            case "APP_SWITCH":
+            case "KEYCODE_APP_SWITCH":
+            case "187":
+                return GLOBAL_ACTION_RECENTS;
+            default:
+                return -1;
+        }
+    }
+
+    private static boolean sleepQuiet(long ms) {
+        try {
+            Thread.sleep(ms);
+            return true;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static JSONObject errJson(String code, String msg) {
+        try {
+            return new JSONObject().put("ok", false).put("error_code", code).put("error", msg);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    static Collection<String> sanitizeVisiblePackages(Collection<String> raw) {
+        if (raw == null) return new ArrayList<>();
+        List<String> out = new ArrayList<>();
+        for (String p : raw) {
+            if (p != null && !p.trim().isEmpty()) {
+                out.add(p.trim());
+            }
+        }
+        return out;
+    }
+}

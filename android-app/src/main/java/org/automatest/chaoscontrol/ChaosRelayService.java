@@ -360,7 +360,12 @@ public final class ChaosRelayService extends Service {
         } catch (Throwable t) {
             mgr.appendLog("Envelope/RPC security rejection: " + t.getMessage());
             try {
-                return new JSONObject().put("ok", false).put("error", t.getMessage());
+                JSONObject err = new JSONObject().put("ok", false).put("error", t.getMessage());
+                String msg = t.getMessage();
+                if (msg != null && msg.startsWith("EXCLUDE_PACKAGES_INVALID")) {
+                    err.put("error_code", "EXCLUDE_PACKAGES_INVALID");
+                }
+                return err;
             } catch (Exception ignored) {
                 return new JSONObject();
             }
@@ -368,11 +373,34 @@ public final class ChaosRelayService extends Service {
     }
 
     private JSONObject executeSingleNormalizedRpc(ShizukuBridgeManager mgr, JSONObject stepObj) throws Exception {
+        long t0 = System.nanoTime();
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
         validateTaskEpochIfPresent(mgr, stepObj);
         JSONObject normalized = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(stepObj.toString()));
         String cmd = normalized.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
         String surface = normalized.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
         boolean isTeardown = ShizukuBridgeManager.isTeardownCmd(cmd, surface);
+        OwnerPolicy policy = mgr.buildOwnerPolicy();
+        boolean paused = cfg.isPaused();
+        normalized = applyOwnerPolicyToStep(normalized, policy, paused, cfg.allowMainDisplay());
+        String effCmd = OwnerPolicy.resolvePolicyCommand(cmd, normalized.optString("keycode", ""));
+        String targetPkg = normalized.optString("package", "").trim();
+        boolean isDeeplinkWithoutExplicitPkg = ("deeplink".equals(effCmd) || "app.deeplink".equals(effCmd))
+                && targetPkg.isEmpty();
+        if (!isTeardown && !"ping".equals(effCmd) && !"stop_bg".equals(effCmd) && !"session.close".equals(effCmd)) {
+            OwnerPolicy.Decision preDec = policy.evaluateStep(
+                    effCmd, targetPkg, null, paused);
+            if (!preDec.allowed && ("OWNER_PAUSED".equals(preDec.errorCode)
+                    || ("BLOCKED_APP_TARGET".equals(preDec.errorCode) && !isDeeplinkWithoutExplicitPkg)
+                    || "INVALID_COMMAND".equals(preDec.errorCode))) {
+                long ms = Math.max(0L, (System.nanoTime() - t0) / 1_000_000L);
+                mgr.commandTrace().record(cmd, false, preDec.errorCode, ms, System.currentTimeMillis());
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("error_code", preDec.errorCode)
+                        .put("error", preDec.reason);
+            }
+        }
         long entryEpoch = mgr.currentGenerationEpoch();
         JSONObject rawRes = mgr.executeRpc(normalized);
         if (!isTeardown && mgr.isBatchCancelled(entryEpoch)) {
@@ -382,6 +410,51 @@ public final class ChaosRelayService extends Service {
             return new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawRes.toString()));
         }
         return rawRes;
+    }
+
+    private static JSONObject applyOwnerPolicyToStep(
+            JSONObject step,
+            OwnerPolicy policy,
+            boolean paused,
+            boolean localAllowMain
+    ) throws Exception {
+        java.util.List<String> remoteExclude = new java.util.ArrayList<>();
+        if (step.has("exclude_packages") && !step.isNull("exclude_packages")) {
+            Object rawExclude = step.opt("exclude_packages");
+            if (!(rawExclude instanceof JSONArray)) {
+                throw new IllegalArgumentException(
+                        "EXCLUDE_PACKAGES_INVALID: exclude_packages must be a JSON array of non-blank strings");
+            }
+            JSONArray arr = (JSONArray) rawExclude;
+            for (int i = 0; i < arr.length(); i++) {
+                if (arr.isNull(i) || !(arr.opt(i) instanceof String)) {
+                    throw new IllegalArgumentException(
+                            "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] must be a non-blank string");
+                }
+                String rawItem = (String) arr.opt(i);
+                if (rawItem.trim().isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "EXCLUDE_PACKAGES_INVALID: exclude_packages[" + i + "] must not be blank");
+                }
+                remoteExclude.add(rawItem);
+            }
+        }
+        java.util.Set<String> mergedExclude = OwnerPolicy.mergeExcludePackages(remoteExclude, policy.blockedPackages());
+        if (!mergedExclude.isEmpty()) {
+            step.put("exclude_packages", new JSONArray(mergedExclude));
+        }
+        boolean remoteWantsMain = "main".equalsIgnoreCase(step.optString("screen", "background").trim())
+                || "foreground".equalsIgnoreCase(step.optString("execution_surface", "").trim())
+                || step.optInt("display_id", -1) == 0;
+        boolean effectiveAllowMain = policy.effectiveAllowMainDisplay(localAllowMain);
+        if (remoteWantsMain && !effectiveAllowMain) {
+            step.put("owner_allow_main_display", false);
+        } else {
+            step.put("owner_allow_main_display", effectiveAllowMain);
+        }
+        step.put("owner_paused", paused);
+        step.put("owner_blocked_packages", new JSONArray(policy.blockedPackages()));
+        return step;
     }
 
     @SuppressWarnings("unchecked")
@@ -450,9 +523,13 @@ public final class ChaosRelayService extends Service {
                                 if (mgr.isBatchCancelled(startEpoch)) {
                                     throw new SecurityException("USER_STOPPED_GUIDE: batch cancelled by user Stop Guide tap");
                                 }
-                                JSONObject stepJson = new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(stepMap, false));
-                                validateTaskEpochIfPresent(mgr, stepJson);
-                                JSONObject res = mgr.executeRpc(stepJson);
+                JSONObject stepJson = applyOwnerPolicyToStep(
+                        new JSONObject(ShaftMcpMobileAdapter.MiniJson.stringify(stepMap, false)),
+                        mgr.buildOwnerPolicy(),
+                        ChaosConfigStore.get(this).isPaused(),
+                        ChaosConfigStore.get(this).allowMainDisplay());
+                validateTaskEpochIfPresent(mgr, stepJson);
+                JSONObject res = mgr.executeRpc(stepJson);
                                 String stepCmd = stepJson.optString("cmd", "");
                                 String resRaw = ("tree".equals(stepCmd) || "ui.observe_state".equals(stepCmd))
                                         ? ShaftMcpMobileAdapter.redactSensitiveNodes(res.toString())
@@ -514,7 +591,11 @@ public final class ChaosRelayService extends Service {
                         break;
                     }
                     validateTaskEpochIfPresent(mgr, prevalidatedRawSteps.getJSONObject(i));
-                    JSONObject step = prevalidatedSteps.get(i);
+                    JSONObject step = applyOwnerPolicyToStep(
+                            prevalidatedSteps.get(i),
+                            mgr.buildOwnerPolicy(),
+                            ChaosConfigStore.get(this).isPaused(),
+                            ChaosConfigStore.get(this).allowMainDisplay());
                     String cmd = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
                     if ("wait_ms".equals(cmd)) {
                         long ms = Math.max(0L, Math.min(60_000L, step.optLong("ms", 1000L)));

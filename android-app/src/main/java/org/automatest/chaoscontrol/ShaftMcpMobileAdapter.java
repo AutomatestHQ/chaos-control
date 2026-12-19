@@ -48,6 +48,8 @@ public final class ShaftMcpMobileAdapter {
             ))
     );
 
+    public static final int MAX_PASTE_TEXT_LENGTH = 65_536;
+
     public static final Set<String> MOBILE_ALLOWED_V3_COMMANDS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
                     "ping",
@@ -73,6 +75,7 @@ public final class ShaftMcpMobileAdapter {
                     "ui.swipe",
                     "ui.type",
                     "ui.replace_text",
+                    "ui.paste_text",
                     "ui.key",
                     "ui.screenshot",
                     "ui.assert_header",
@@ -206,6 +209,29 @@ public final class ShaftMcpMobileAdapter {
                 break;
             }
 
+            case "ui.paste_text": {
+                if (!out.containsKey("text") || !(out.get("text") instanceof String)) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.paste_text requires string 'text'");
+                }
+                String pasteText = (String) out.get("text");
+                if (pasteText.length() > MAX_PASTE_TEXT_LENGTH) {
+                    throw new SecurityException(
+                            "PAYLOAD_INVALID: ui.paste_text 'text' exceeds max length " + MAX_PASTE_TEXT_LENGTH);
+                }
+                if (out.containsKey("replace_existing") && !(out.get("replace_existing") instanceof Boolean)) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.paste_text 'replace_existing' must be boolean");
+                }
+                if (out.containsKey("clear_first") && !(out.get("clear_first") instanceof Boolean)) {
+                    throw new SecurityException("PAYLOAD_INVALID: ui.paste_text 'clear_first' must be boolean");
+                }
+                out.put("cmd", "ui.paste_text");
+                out.put("text", pasteText);
+                if (Boolean.TRUE.equals(out.get("replace_existing"))) {
+                    out.put("clear_first", Boolean.TRUE);
+                }
+                break;
+            }
+
             case "ui.key": {
                 String kc = String.valueOf(out.getOrDefault("keycode", "")).trim().toUpperCase(Locale.ROOT);
                 String screen = String.valueOf(out.getOrDefault("screen", "background")).trim().toLowerCase(Locale.ROOT);
@@ -279,6 +305,39 @@ public final class ShaftMcpMobileAdapter {
     }
 
     /**
+     * Normalize a package or component token identically to OwnerPolicy:
+     * strip Unicode format (Cf), control, and whitespace characters, lowercase with Locale.ROOT,
+     * and drop any trailing `/component` suffix.
+     */
+    static String normalizePackageToken(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            int cp = raw.codePointAt(i);
+            boolean hiddenOrSpace = cp == 0x034F
+                    || cp == 0x180E
+                    || Character.isISOControl(cp)
+                    || Character.getType(cp) == Character.FORMAT
+                    || Character.isWhitespace(cp)
+                    || Character.isSpaceChar(cp);
+            if (!hiddenOrSpace) {
+                sb.appendCodePoint(cp);
+            }
+            if (Character.isSupplementaryCodePoint(cp)) {
+                i++;
+            }
+        }
+        String clean = sb.toString().toLowerCase(Locale.ROOT);
+        int slash = clean.indexOf('/');
+        if (slash >= 0) {
+            clean = clean.substring(0, slash);
+        }
+        return clean;
+    }
+
+    /**
      * Mask any Set-of-Mark box belonging to a package in `excludePackages`.
      */
     public static List<Map<String, Object>> maskExcludedPackages(
@@ -287,17 +346,25 @@ public final class ShaftMcpMobileAdapter {
     ) {
         List<Map<String, Object>> out = new ArrayList<>();
         if (somBoxes == null) return out;
-        Set<String> excluded = excludePackages == null ? Collections.emptySet() : excludePackages;
+        Set<String> normalizedExcluded = new HashSet<>();
+        if (excludePackages != null) {
+            for (String ex : excludePackages) {
+                String norm = normalizePackageToken(ex);
+                if (!norm.isEmpty()) {
+                    normalizedExcluded.add(norm);
+                }
+            }
+        }
         for (Map<String, Object> box : somBoxes) {
             if (box == null) {
                 continue;
             }
             Object rawPkg = box.get("package");
-            String pkg = rawPkg instanceof String ? ((String) rawPkg).trim() : "";
-            if (!pkg.isEmpty() && excluded.contains(pkg)) {
+            String normPkg = rawPkg instanceof String ? normalizePackageToken((String) rawPkg) : "";
+            if (!normPkg.isEmpty() && normalizedExcluded.contains(normPkg)) {
                 Map<String, Object> masked = new LinkedHashMap<>();
                 masked.put("ref", box.getOrDefault("ref", ""));
-                masked.put("package", pkg);
+                masked.put("package", normPkg);
                 masked.put("masked", Boolean.TRUE);
                 masked.put("text", "[MASKED_PACKAGE]");
                 out.add(masked);

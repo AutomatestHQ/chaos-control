@@ -1,11 +1,19 @@
 package org.automatest.chaoscontrol;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.AppOpsManager;
+import android.app.KeyguardManager;
 import android.app.UiAutomation;
 import android.content.AttributionSource;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
@@ -13,14 +21,17 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.system.Os;
 import android.util.Base64;
 import android.util.SparseArray;
@@ -41,6 +52,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -82,8 +94,11 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private static final int VD_FLAG_STEAL_TOP_FOCUS_DISABLED = 1 << 16;
 
     private static final int DISPLAY_IME_POLICY_LOCAL = 0;
+    private static final int DISPLAY_STATE_UNKNOWN = -1;
+    private static final int DISPLAY_GROUP_UNKNOWN = -1;
     private static final int DISPLAY_STATE_ON = 2;
     private static final int USER_ACTIVITY_EVENT_TOUCH = 2;
+    private static final int MAX_CLICKABLE_ANCESTOR_DEPTH = 12;
     private static final long FORCE_MOVE_SETTLE_POLL_MS = 200L;
     private static final int FORCE_MOVE_SETTLE_ATTEMPTS = 3;
     private static final long SCREENSHOT_WAIT_POLL_MS = 50L;
@@ -91,10 +106,38 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private static final Pattern SAFE_PKG_OR_COMP = Pattern.compile("^[A-Za-z0-9._]+(/[A-Za-z0-9._$]+)?$");
     private static final Pattern SAFE_URI = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*://[^\\s]+$");
+    private static final String OPSTR_READ_CLIPBOARD = "android:read_clipboard";
+    private static final String PERM_READ_CLIPBOARD_BG = "android.permission.READ_CLIPBOARD_IN_BACKGROUND";
+    static final String CLIPBOARD_ACCESS_REFUSED_REASON =
+            "Clipboard read access unavailable or device locked; refusing destructive clipboard overwrite";
+    private static final Object CLIPBOARD_LOCK = new Object();
+
+    private static final class ProcResult {
+        final int exitCode;
+        final boolean timedOut;
+        final String output;
+
+        ProcResult(int exitCode, boolean timedOut, String output) {
+            this.exitCode = exitCode;
+            this.timedOut = timedOut;
+            this.output = output;
+        }
+    }
+
+    private static final class PasteResult {
+        final boolean ok;
+        final String reason;
+
+        PasteResult(boolean ok, String reason) {
+            this.ok = ok;
+            this.reason = reason;
+        }
+    }
 
     private final Context shellCtx;
     private final Map<Integer, VirtualScreen> screens = new HashMap<>();
     private final AtomicLong cancelGen = new AtomicLong(0L);
+    private final OwnerPolicy.CommandTrace commandTrace = new OwnerPolicy.CommandTrace(100);
     private volatile Integer primaryBgDisplayId = null;
     private volatile long lastCommandAt = System.currentTimeMillis();
 
@@ -126,13 +169,20 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     @Override
     public String executeJson(String requestJson) throws RemoteException {
         lastCommandAt = System.currentTimeMillis();
+        long startNs = System.nanoTime();
+        String cmd = "";
+        boolean ok = false;
+        String errCode = "";
         try {
             JSONObject req = new JSONObject(requestJson == null || requestJson.isEmpty() ? "{}" : requestJson);
-            String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+            cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
             JSONObject out = dispatch(cmd, req);
+            ok = out.optBoolean("ok", false);
+            errCode = out.optString("error_code", "");
             return out.toString();
         } catch (Throwable t) {
             Throwable root = unwrap(t);
+            errCode = root.getClass().getSimpleName();
             try {
                 return new JSONObject()
                         .put("ok", false)
@@ -141,10 +191,44 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             } catch (Exception e) {
                 return "{\"ok\":false,\"error\":\"internal serialization error\"}";
             }
+        } finally {
+            long durMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+            commandTrace.record(cmd, ok, errCode, durMs, System.currentTimeMillis());
         }
     }
 
     private JSONObject dispatch(String cmd, JSONObject req) throws Exception {
+        OwnerPolicy ownerPolicy = extractOwnerPolicy(req);
+        boolean ownerPaused = req.optBoolean("owner_paused", false);
+        if (!"ping".equals(cmd) && !"stop_bg".equals(cmd) && !"release".equals(cmd) && !"session.close".equals(cmd)) {
+            boolean wantsMainCheck = "main".equalsIgnoreCase(req.optString("screen", "background").trim())
+                    || "foreground".equalsIgnoreCase(req.optString("execution_surface", "").trim())
+                    || req.optInt("display_id", -1) == 0;
+            if (wantsMainCheck && !ownerPolicy.effectiveAllowMainDisplay(true)) {
+                return errWithCode(cmd, "MAIN_DISPLAY_LOCKED",
+                        "Main screen (Display 0) access denied by owner policy.");
+            }
+            if (ownerPaused) {
+                String effCmd = policyCommandName(cmd, req);
+                OwnerPolicy.Decision pauseDec = ownerPolicy.evaluateStep(
+                        effCmd, req.optString("package", "").trim(), null, true);
+                if (!pauseDec.allowed) {
+                    return errWithCode(cmd, pauseDec.errorCode, pauseDec.reason);
+                }
+            } else if (!ownerPolicy.blockedPackages().isEmpty()) {
+                String effCmd = policyCommandName(cmd, req);
+                String targetPkg = req.optString("package", "").trim();
+                boolean isDeeplinkWithoutExplicitPkg = ("deeplink".equals(effCmd) || "app.deeplink".equals(effCmd))
+                        && targetPkg.isEmpty();
+                int policyDisplayId = resolveExistingOrDefaultDisplayId(req);
+                Set<String> visiblePkgs = queryVisiblePackagesOnDisplay(policyDisplayId);
+                OwnerPolicy.Decision dec = ownerPolicy.evaluateStep(
+                        effCmd, targetPkg, visiblePkgs, false);
+                if (!dec.allowed && !(isDeeplinkWithoutExplicitPkg && "BLOCKED_APP_TARGET".equals(dec.errorCode))) {
+                    return errWithCode(cmd, dec.errorCode, dec.reason);
+                }
+            }
+        }
         switch (cmd) {
             case "ping": {
                 JSONArray arr = new JSONArray();
@@ -169,12 +253,20 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 VirtualScreen existing = getOrCreatePrimaryBgScreen(req);
                 int group = queryDisplayGroup(existing.displayId);
                 int mainState = queryDisplayState(0);
-                JSONObject status = existing.toStatusJson();
+                boolean groupKnown = group != DISPLAY_GROUP_UNKNOWN;
+                boolean stateKnown = mainState != DISPLAY_STATE_UNKNOWN;
+                JSONObject status = existing.toStatusJson()
+                        .put("display_group_known", groupKnown)
+                        .put("display_state_known", stateKnown)
+                        .put("main_display_state", mainState);
+                if (!groupKnown || !stateKnown) {
+                    status.put("display_state_warning",
+                            "Hidden display metadata unavailable (group_known=" + groupKnown + ", state_known=" + stateKnown + ").");
+                }
                 if (checkDisplayGroup0Awake(group, mainState) != null) {
                     return status
                             .put("ok", false)
                             .put("error_code", "DISPLAY_GROUP_0_ASLEEP")
-                            .put("main_display_state", mainState)
                             .put("error", "Background display shares display_group 0 while main Display 0 is asleep (state=" + mainState + ").");
                 }
                 return status.put("ok", true);
@@ -195,15 +287,19 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return err("Invalid package or component name: " + target);
                 }
                 String pkgOnly = target.contains("/") ? target.substring(0, target.indexOf('/')) : target;
+                int launchGroup = DISPLAY_GROUP_UNKNOWN;
+                int launchMainState = DISPLAY_STATE_UNKNOWN;
                 if (displayId != 0) {
-                    int group = queryDisplayGroup(displayId);
-                    int mainState = queryDisplayState(0);
-                    if (checkDisplayGroup0Awake(group, mainState) != null) {
+                    launchGroup = queryDisplayGroup(displayId);
+                    launchMainState = queryDisplayState(0);
+                    if (checkDisplayGroup0Awake(launchGroup, launchMainState) != null) {
                         return errWithCode(cmd, "DISPLAY_GROUP_0_ASLEEP",
-                                "Background display " + displayId + " shares display_group 0 while main Display 0 is asleep (state=" + mainState + ").")
+                                "Background display " + displayId + " shares display_group 0 while main Display 0 is asleep (state=" + launchMainState + ").")
                                 .put("display_id", displayId)
-                                .put("display_group", group)
-                                .put("main_display_state", mainState);
+                                .put("display_group", launchGroup)
+                                .put("display_group_known", launchGroup != DISPLAY_GROUP_UNKNOWN)
+                                .put("main_display_state", launchMainState)
+                                .put("display_state_known", launchMainState != DISPLAY_STATE_UNKNOWN);
                     }
                 }
                 if (displayId != 0 && !forceMove) {
@@ -263,35 +359,79 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         trampolineRecovered = !out.contains("Error:") && !out.contains("Exception");
                     }
                 }
-                return new JSONObject()
+                boolean launchGroupKnown = launchGroup != DISPLAY_GROUP_UNKNOWN;
+                boolean launchStateKnown = launchMainState != DISPLAY_STATE_UNKNOWN;
+                JSONObject launchResp = new JSONObject()
                         .put("ok", !out.contains("Error:") && !out.contains("Exception"))
                         .put("display_id", displayId)
+                        .put("display_group", launchGroup)
+                        .put("display_group_known", launchGroupKnown)
+                        .put("main_display_state", launchMainState)
+                        .put("display_state_known", launchStateKnown)
                         .put("component", component)
                         .put("trampoline_recovered", trampolineRecovered)
                         .put("recovery_method", recoveryMethod)
                         .put("stdout", out.trim());
+                if (displayId != 0 && (!launchGroupKnown || !launchStateKnown)) {
+                    launchResp.put("display_state_warning",
+                            "Hidden display metadata unavailable (group_known=" + launchGroupKnown
+                                    + ", state_known=" + launchStateKnown + ").");
+                }
+                return launchResp;
             }
 
             case "deeplink": {
                 int displayId = resolveTargetDisplayId(req);
                 String uri = req.getString("uri").trim();
+                if (isForbiddenDeeplinkScheme(uri)) {
+                    return errWithCode(cmd, "DEEPLINK_SCHEME_FORBIDDEN",
+                            "Deeplink scheme is forbidden (intent:// and android-app:// trampolines are blocked).");
+                }
                 if (!SAFE_URI.matcher(uri).matches()) {
                     return err("Rejected unsafe URI format.");
+                }
+                String pkg = req.optString("package", "").trim();
+                if (!pkg.isEmpty() && !SAFE_PKG_OR_COMP.matcher(pkg).matches()) {
+                    return err("Invalid package filter: " + pkg);
+                }
+                String pinnedPkg = "";
+                if (!ownerPolicy.blockedPackages().isEmpty()) {
+                    if (!pkg.isEmpty()) {
+                        OwnerPolicy.Decision pkgDec = ownerPolicy.evaluateStep("deeplink", pkg, null, false);
+                        if (!pkgDec.allowed) {
+                            return errWithCode(cmd, pkgDec.errorCode, pkgDec.reason);
+                        }
+                    }
+                    Set<String> resolved = resolveIntentPackages(uri, pkg);
+                    if (resolved == null || (pkg.isEmpty() && resolved.isEmpty())) {
+                        return errWithCode(cmd, "BLOCKED_APP_TARGET",
+                                "Unable to resolve deeplink target packages under owner policy.");
+                    }
+                    for (String rPkg : resolved) {
+                        if (ownerPolicy.blocksAny(Collections.singletonList(rPkg))) {
+                            return errWithCode(cmd, "BLOCKED_APP_TARGET",
+                                    "Deeplink target resolves to owner-blocked package: " + rPkg);
+                        }
+                    }
+                    if (pkg.isEmpty() && resolved.size() == 1) {
+                        pinnedPkg = resolved.iterator().next();
+                    }
                 }
                 List<String> argv = new ArrayList<>(Arrays.asList(
                         "/system/bin/am", "start", "--display", String.valueOf(displayId),
                         "-a", "android.intent.action.VIEW", "-d", uri));
-                String pkg = req.optString("package", "").trim();
                 if (!pkg.isEmpty()) {
-                    if (!SAFE_PKG_OR_COMP.matcher(pkg).matches()) {
-                        return err("Invalid package filter: " + pkg);
-                    }
+                    argv.add(pkg.contains("/") ? "-n" : "-p");
                     argv.add(pkg);
+                } else if (!pinnedPkg.isEmpty()) {
+                    argv.add("-p");
+                    argv.add(pinnedPkg);
                 }
                 pulseIfManaged(displayId);
-                String out = execProcess(argv, 10_000L);
+                ProcResult pr = execProcessResult(argv, 10_000L);
+                String out = pr.output;
                 return new JSONObject()
-                        .put("ok", !out.contains("Error:"))
+                        .put("ok", !pr.timedOut && pr.exitCode == 0 && !out.contains("Error:") && !out.contains("Exception"))
                         .put("display_id", displayId)
                         .put("stdout", out.trim());
             }
@@ -300,23 +440,55 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int displayId = resolveTargetDisplayId(req);
                 pulseIfManaged(displayId);
                 int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
+                String coordSpace;
+                try {
+                    coordSpace = AndroidTreeCompact.normalizeCoordSpace(req.optString("coord_space", "px"));
+                } catch (IllegalArgumentException iae) {
+                    return errWithCode(cmd, "INVALID_COORD_SPACE", iae.getMessage());
+                }
                 int[] metrics = queryDisplayMetrics(displayId);
-                JSONObject tree = buildCompactTree(displayId, maxNodes);
+                JSONObject tree = buildCompactTree(displayId, maxNodes, null, coordSpace);
                 tree.put("ok", true);
                 tree.put("display_id", displayId);
                 tree.put("viewport", new JSONArray().put(metrics[0]).put(metrics[1]));
                 return tree;
             }
 
-            case "tap": {
+            case "tap":
+            case "ui.tap": {
                 int displayId = resolveTargetDisplayId(req);
                 int x = req.getInt("x");
                 int y = req.getInt("y");
-                execTap(displayId, x, y);
-                return new JSONObject()
+                boolean doubleTap = req.optBoolean("double", false);
+                long longPressMs = 0L;
+                if (req.has("long_press_ms")) {
+                    Long parsed = SwipeValidator.parseStrictIntegralLongOrNull(req.opt("long_press_ms"), false);
+                    if (parsed == null || parsed < 0L || parsed > 5000L) {
+                        return errWithCode(cmd, "INVALID_LONG_PRESS", "long_press_ms must be an integer in [0, 5000].");
+                    }
+                    longPressMs = parsed;
+                }
+                if (doubleTap) {
+                    execTap(displayId, x, y);
+                    Thread.sleep(80L);
+                    execTap(displayId, x, y);
+                } else if (longPressMs > 0L) {
+                    execSwipe(displayId, x, y, x, y, (int) Math.max(100L, longPressMs));
+                } else if (req.optBoolean("prefer_a11y_click", false)) {
+                    boolean clicked = tryA11yClickWithAncestor(displayId, x, y, MAX_CLICKABLE_ANCESTOR_DEPTH);
+                    if (!clicked) {
+                        execTap(displayId, x, y);
+                    }
+                } else {
+                    execTap(displayId, x, y);
+                }
+                JSONObject resp = new JSONObject()
                         .put("ok", true)
                         .put("display_id", displayId)
-                        .put("tap", new JSONArray().put(x).put(y));
+                        .put("tap", new JSONArray().put(x).put(y))
+                        .put("double", doubleTap)
+                        .put("long_press_ms", longPressMs);
+                return attachPostStateIfRequested(resp, req, displayId, ownerPolicy);
             }
 
             case "swipe": {
@@ -327,16 +499,23 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int y2 = req.getInt("y2");
                 int dur = Math.max(50, Math.min(5000, req.optInt("duration_ms", 300)));
                 execSwipe(displayId, x1, y1, x2, y2, dur);
-                return new JSONObject().put("ok", true).put("display_id", displayId);
+                return attachPostStateIfRequested(
+                        new JSONObject().put("ok", true).put("display_id", displayId), req, displayId, ownerPolicy);
             }
 
             case "type":
-            case "replace_text": {
+            case "replace_text":
+            case "ui.paste_text": {
                 int displayId = resolveTargetDisplayId(req);
                 pulseIfManaged(displayId);
                 String text = req.getString("text");
-                boolean replaceAll = "replace_text".equals(cmd) || req.optBoolean("replace_existing", false);
-                return injectFocusedUnicodeText(displayId, text, replaceAll).put("ok", true);
+                boolean replaceAll = "replace_text".equals(cmd)
+                        || req.optBoolean("replace_existing", false)
+                        || req.optBoolean("clear_first", false);
+                boolean preferPaste = "ui.paste_text".equals(cmd);
+                boolean submit = req.optBoolean("press_enter", false) || req.optBoolean("submit", false);
+                JSONObject res = injectFocusedUnicodeText(displayId, text, replaceAll, preferPaste, submit);
+                return attachPostStateIfRequested(res, req, displayId, ownerPolicy);
             }
 
             case "key": {
@@ -349,14 +528,20 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if ("4".equals(code) && req.optBoolean("forbid_root_back", false)) {
                     String fg = queryForegroundPackageOnDisplay(displayId);
                     String fgLow = fg == null ? "" : fg.trim().toLowerCase(Locale.ROOT);
-                    if (fgLow.isEmpty() || isLauncherPackage(fgLow) || "com.android.systemui".equals(fgLow)) {
+                    Set<String> dynLaunchers = queryLauncherPackages();
+                    boolean isHome = dynLaunchers.isEmpty()
+                            ? isLauncherPackage(fgLow)
+                            : isLauncherPackage(fgLow, dynLaunchers);
+                    if (fgLow.isEmpty() || isHome || "com.android.systemui".equals(fgLow)) {
                         return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
                     }
                 }
                 pulseIfManaged(displayId);
                 execProcess(Arrays.asList(
                         "/system/bin/input", "-d", String.valueOf(displayId), "keyevent", code), 6_000L);
-                return new JSONObject().put("ok", true).put("display_id", displayId).put("keycode", code);
+                return attachPostStateIfRequested(
+                        new JSONObject().put("ok", true).put("display_id", displayId).put("keycode", code),
+                        req, displayId, ownerPolicy);
             }
 
             case "screenshot": {
@@ -373,31 +558,66 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 int group = queryDisplayGroup(displayId);
                 int mainState = queryDisplayState(0);
+                boolean groupKnown = group != DISPLAY_GROUP_UNKNOWN;
+                boolean stateKnown = mainState != DISPLAY_STATE_UNKNOWN;
                 if (checkDisplayGroup0Awake(group, mainState) != null) {
                     return errWithCode(cmd, "DISPLAY_GROUP_0_ASLEEP",
                             "Background display " + displayId + " shares display_group 0 while main Display 0 is asleep (state=" + mainState + ").")
                             .put("display_id", displayId)
                             .put("display_group", group)
-                            .put("main_display_state", mainState);
+                            .put("display_group_known", groupKnown)
+                            .put("main_display_state", mainState)
+                            .put("display_state_known", stateKnown);
                 }
                 pulseIfManaged(displayId);
                 int maxShort = req.optInt("max_short", 768);
                 int maxLong = req.optInt("max_long", 1568);
                 int quality = req.optInt("quality", 80);
                 try {
-                    return s.captureJpegJson(maxShort, maxLong, quality).put("ok", true);
+                    JSONObject shot = s.captureJpegJson(maxShort, maxLong, quality)
+                            .put("ok", true)
+                            .put("display_group", group)
+                            .put("display_group_known", groupKnown)
+                            .put("main_display_state", mainState)
+                            .put("display_state_known", stateKnown);
+                    if (!groupKnown || !stateKnown) {
+                        shot.put("display_state_warning",
+                                "Hidden display metadata unavailable (group_known=" + groupKnown + ", state_known=" + stateKnown + ").");
+                    }
+                    return shot;
                 } catch (DisplayGroup0AsleepException asleep) {
                     return errWithCode(cmd, "DISPLAY_GROUP_0_ASLEEP", asleep.getMessage())
                             .put("display_id", displayId)
                             .put("display_group", 0)
-                            .put("main_display_state", asleep.mainDisplayState);
+                            .put("display_group_known", true)
+                            .put("main_display_state", asleep.mainDisplayState)
+                            .put("display_state_known", true);
+                } catch (SecurityException se) {
+                    return errWithCode(cmd, "IMAGE_READER_EMPTY_OR_SECURE",
+                            "ImageReader capture blocked or empty (possibly FLAG_SECURE): " + se.getMessage())
+                            .put("display_id", displayId);
                 }
             }
 
             case "ui.assert_header": {
                 int displayId = resolveTargetDisplayId(req);
                 String expected = req.optString("expect_header", req.optString("text", "")).trim();
+                boolean requireChange = req.optBoolean("require_change", false);
+                String baselineSig = req.optString("baseline_signature", "").trim();
                 JSONObject tree = buildCompactTree(displayId, 60);
+                String curSig = tree.optString("tree_signature", "");
+                boolean changed = !baselineSig.isEmpty() && !curSig.isEmpty() && !baselineSig.equals(curSig);
+                if (requireChange && (baselineSig.isEmpty() || !changed)) {
+                    return new JSONObject()
+                            .put("ok", false)
+                            .put("cmd", cmd)
+                            .put("display_id", displayId)
+                            .put("matched", false)
+                            .put("changed", changed)
+                            .put("tree_signature", curSig)
+                            .put("error_code", "STALE_TREE_UNCHANGED")
+                            .put("error", "Tree signature did not change relative to baseline_signature.");
+                }
                 JSONArray nodes = tree.optJSONArray("nodes");
                 boolean matched = false;
                 if (nodes != null && !expected.isEmpty()) {
@@ -409,17 +629,44 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         }
                     }
                 }
-                return new JSONObject().put("ok", matched).put("cmd", cmd).put("display_id", displayId).put("matched", matched);
+                return new JSONObject()
+                        .put("ok", matched)
+                        .put("cmd", cmd)
+                        .put("display_id", displayId)
+                        .put("matched", matched)
+                        .put("changed", changed)
+                        .put("tree_signature", curSig);
             }
 
             case "ui.wait_tree_settle": {
                 int displayId = resolveTargetDisplayId(req);
-                int pollMs = Math.max(50, Math.min(500, req.optInt("poll_ms", 120)));
-                JSONObject prev = buildCompactTree(displayId, 60);
-                Thread.sleep(pollMs);
-                JSONObject curr = buildCompactTree(displayId, 60);
-                boolean settled = prev.optInt("returned_nodes", -1) == curr.optInt("returned_nodes", -2);
-                return new JSONObject().put("ok", true).put("cmd", cmd).put("display_id", displayId).put("settled", settled);
+                int pollMs = Math.max(50, Math.min(250, req.optInt("poll_ms", 100)));
+                long firstChangeMs = Math.max(50L, Math.min(2500L, req.optLong("first_change_ms", AndroidTreeCompact.FIRST_CHANGE_MS)));
+                long quietMs = Math.max(50L, Math.min(2500L, req.optLong("quiet_ms", AndroidTreeCompact.QUIET_MS)));
+                long capMs = Math.max(quietMs, Math.min(5000L, req.optLong("cap_ms", AndroidTreeCompact.CAP_MS)));
+                long startMs = SystemClock.elapsedRealtime();
+                String baselineSig = req.optString("baseline_signature", "").trim();
+                JSONObject firstTree = buildCompactTree(displayId, 60);
+                String initialSig = baselineSig.isEmpty() ? firstTree.optString("tree_signature", "") : baselineSig;
+                AndroidTreeCompact.QuietWindowTracker tracker =
+                        new AndroidTreeCompact.QuietWindowTracker(initialSig, startMs, firstChangeMs, quietMs, capMs);
+                AndroidTreeCompact.QuietWindowStatus status =
+                        tracker.update(firstTree.optString("tree_signature", ""), startMs);
+                while (!status.done) {
+                    Thread.sleep(pollMs);
+                    JSONObject curr = buildCompactTree(displayId, 60);
+                    status = tracker.update(curr.optString("tree_signature", ""), SystemClock.elapsedRealtime());
+                }
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", cmd)
+                        .put("display_id", displayId)
+                        .put("settled", status.settled)
+                        .put("changed", status.changed)
+                        .put("reason", status.reason)
+                        .put("elapsed_ms", status.elapsedMs)
+                        .put("baseline_signature", initialSig)
+                        .put("tree_signature", status.signature);
             }
 
             case "ui.scroll_until_visible": {
@@ -434,7 +681,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     selRef = optStrictString(req, "node_ref");
                     String rawDir = optStrictString(req, "direction").trim().toLowerCase(Locale.ROOT);
                     direction = rawDir.isEmpty() ? "down" : rawDir;
-                    excludedPkgs = extractExcludedPackages(req);
+                    excludedPkgs = ownerPolicy.effectiveExcludedPackages(extractExcludedPackages(req));
                 } catch (IllegalArgumentException iae) {
                     String msg = String.valueOf(iae.getMessage());
                     String code = msg.startsWith("EXCLUDE_PACKAGES_INVALID") ? "EXCLUDE_PACKAGES_INVALID" : "INVALID_SELECTOR";
@@ -520,7 +767,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     selDesc = optStrictString(req, "content_desc");
                     selResId = optStrictString(req, "resource_id");
                     selRef = optStrictString(req, "node_ref");
-                    excludedPkgs = extractExcludedPackages(req);
+                    excludedPkgs = ownerPolicy.effectiveExcludedPackages(extractExcludedPackages(req));
                 } catch (IllegalArgumentException iae) {
                     String msg = String.valueOf(iae.getMessage());
                     String code = msg.startsWith("EXCLUDE_PACKAGES_INVALID") ? "EXCLUDE_PACKAGES_INVALID" : "INVALID_SELECTOR";
@@ -559,7 +806,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 long tStart = System.nanoTime();
                 final Set<String> excludedPkgs;
                 try {
-                    excludedPkgs = extractExcludedPackages(req);
+                    excludedPkgs = ownerPolicy.effectiveExcludedPackages(extractExcludedPackages(req));
                 } catch (IllegalArgumentException iae) {
                     return errWithCode(cmd, "EXCLUDE_PACKAGES_INVALID", String.valueOf(iae.getMessage()));
                 }
@@ -609,11 +856,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 long maskMs = (System.nanoTime() - tMask0) / 1_000_000L;
                 String fgPkg = fgOut[0] == null ? "" : fgOut[0];
+                String normFg = ShaftMcpMobileAdapter.normalizePackageToken(fgPkg);
                 String reportedFg = excludedPkgs.isEmpty()
                         ? fgPkg
-                        : (safeTrim(fgPkg).isEmpty()
+                        : (normFg.isEmpty()
                                 ? "[UNKNOWN_PACKAGE]"
-                                : (excludedPkgs.contains(safeTrim(fgPkg)) ? "[MASKED_PACKAGE]" : fgPkg));
+                                : ((excludedPkgs.contains(normFg) || excludedPkgs.contains(safeTrim(fgPkg))) ? "[MASKED_PACKAGE]" : fgPkg));
                 JSONObject devState = new JSONObject()
                         .put("display_id", displayId)
                         .put("foreground_package", reportedFg)
@@ -800,7 +1048,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         for (int i = 0; i < masked.size(); i++) {
             Map<String, Object> m = masked.get(i);
             if (m == null || Boolean.TRUE.equals(m.get("masked"))) continue;
-            if (nodeStr(m, "package").isEmpty()) {
+            if (ShaftMcpMobileAdapter.normalizePackageToken(nodeStr(m, "package")).isEmpty()) {
                 Map<String, Object> redacted = new LinkedHashMap<>();
                 redacted.put("ref", m.getOrDefault("ref", ""));
                 redacted.put("package", "[UNKNOWN_PACKAGE]");
@@ -1028,7 +1276,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return "";
     }
 
-    private static String execProcess(List<String> argv, long timeoutMs) throws Exception {
+    private static ProcResult execProcessResult(List<String> argv, long timeoutMs) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(argv);
         pb.redirectErrorStream(true);
         Process p = pb.start();
@@ -1039,14 +1287,24 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 sb.append(line).append('\n');
             }
         }
-        p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
-        return sb.toString();
+        boolean finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+        if (!finished) {
+            p.destroyForcibly();
+            return new ProcResult(-1, true, sb.toString());
+        }
+        return new ProcResult(p.exitValue(), false, sb.toString());
+    }
+
+    private static String execProcess(List<String> argv, long timeoutMs) throws Exception {
+        return execProcessResult(argv, timeoutMs).output;
     }
 
     private static String mapKeyCode(String name) {
         switch (name) {
-            case "BACK": return "4";
-            case "HOME": return "3";
+            case "BACK":
+            case "KEYCODE_BACK": return "4";
+            case "HOME":
+            case "KEYCODE_HOME": return "3";
             case "ENTER": return "66";
             case "DEL":
             case "BACKSPACE": return "67";
@@ -1185,9 +1443,13 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     }
 
     static String checkDisplayGroup0Awake(int displayGroupId, int mainDisplayState) {
-        return (displayGroupId == 0 && mainDisplayState != DISPLAY_STATE_ON)
+        return (displayGroupId == 0 && mainDisplayState >= 0 && mainDisplayState != DISPLAY_STATE_ON)
                 ? "DISPLAY_GROUP_0_ASLEEP"
                 : null;
+    }
+
+    static boolean shouldPulseKeepalive(int displayGroupId) {
+        return displayGroupId > 0;
     }
 
     static boolean shouldAttemptForceMoveRecovery(
@@ -1203,26 +1465,103 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     }
 
     private JSONObject buildCompactTree(int displayId, int maxNodes) throws Exception {
-        return buildCompactTree(displayId, maxNodes, null);
+        return buildCompactTree(displayId, maxNodes, null, "px");
     }
 
     private JSONObject buildCompactTree(int displayId, int maxNodes, String[] fgPkgOut) throws Exception {
+        return buildCompactTree(displayId, maxNodes, fgPkgOut, "px");
+    }
+
+    private JSONObject buildCompactTree(int displayId, int maxNodes, String[] fgPkgOut, String rawCoordSpace) throws Exception {
+        final String coordSpace = AndroidTreeCompact.normalizeCoordSpace(rawCoordSpace);
+        final int[] metrics = queryDisplayMetrics(displayId);
         return withDisplayWindows(displayId, windows -> {
             if (fgPkgOut != null && fgPkgOut.length > 0) {
                 fgPkgOut[0] = findForegroundPackage(windows);
             }
-            JSONArray items = new JSONArray();
+            boolean keyboardVisible = false;
+            List<AndroidTreeCompact.NodeSnapshot> collected = new ArrayList<>();
+            List<int[]> appWindowBounds = new ArrayList<>();
             int[] totalVisited = {0};
             int[] labeledCount = {0};
 
             if (windows != null) {
-                for (int i = windows.size() - 1; i >= 0; i--) {
-                    AccessibilityNodeInfo root = windows.get(i).getRoot();
+                for (AccessibilityWindowInfo win : windows) {
+                    if (win == null) continue;
+                    if (win.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                        keyboardVisible = true;
+                        continue;
+                    }
+                    AccessibilityNodeInfo root = win.getRoot();
                     if (root != null) {
+                        int zOrder = win.getLayer();
                         String rootPkg = root.getPackageName() == null ? "" : root.getPackageName().toString().trim();
-                        collectCompactNodes(root, rootPkg, 0, maxNodes, items, totalVisited, labeledCount);
+                        // AccessibilityWindowInfo does not expose compositor alpha, so translucent bottom sheets,
+                        // dialogs, and scrims cannot be distinguished from opaque windows. Annotate lower-zOrder
+                        // nodes as possibly_occluded instead of destructively dropping them (avoids false ELEMENT_NOT_FOUND).
+                        if (win.getType() == AccessibilityWindowInfo.TYPE_APPLICATION
+                                && root.isVisibleToUser()
+                                && appWindowBounds.size() < AndroidTreeCompact.MAX_OCCLUDERS) {
+                            Rect wb = new Rect();
+                            win.getBoundsInScreen(wb);
+                            if (wb.right > wb.left && wb.bottom > wb.top) {
+                                appWindowBounds.add(new int[]{wb.left, wb.top, wb.right, wb.bottom, zOrder});
+                            }
+                        }
+                        JSONArray rawItems = new JSONArray();
+                        collectCompactNodes(root, rootPkg, 0, maxNodes * 2, rawItems, totalVisited, labeledCount);
+                        for (int j = 0; j < rawItems.length(); j++) {
+                            JSONObject raw = rawItems.optJSONObject(j);
+                            if (raw != null) {
+                                collected.add(jsonItemToSnapshot(raw, zOrder));
+                            }
+                        }
                     }
                 }
+            }
+
+            collected.sort((a, b) -> Integer.compare(b.zOrder, a.zOrder));
+            List<AndroidTreeCompact.NodeSnapshot> culled = AndroidTreeCompact.cullOccluded(collected);
+            List<AndroidTreeCompact.NodeSnapshot> deduped = AndroidTreeCompact.withoutRepeats(culled);
+            List<AndroidTreeCompact.NodeSnapshot> ordered = AndroidTreeCompact.sortRowOrder(deduped);
+            AndroidTreeCompact.TreeSignature sig = AndroidTreeCompact.TreeSignature.compute(ordered);
+
+            JSONArray items = new JSONArray();
+            int limit = Math.min(maxNodes, ordered.size());
+            for (int i = 0; i < limit; i++) {
+                AndroidTreeCompact.NodeSnapshot sn = ordered.get(i);
+                int[] cb = AndroidTreeCompact.convertBounds(
+                        sn.left, sn.top, sn.right, sn.bottom, metrics[0], metrics[1], metrics[2], coordSpace);
+                JSONObject item = new JSONObject();
+                item.put("ref", "@n" + (i + 1));
+                item.put("class", sn.cls);
+                if (!sn.pkg.isEmpty()) item.put("package", sn.pkg);
+                item.put("center", new JSONArray().put((cb[0] + cb[2]) / 2).put((cb[1] + cb[3]) / 2));
+                item.put("bounds", new JSONArray().put(cb[0]).put(cb[1]).put(cb[2]).put(cb[3]));
+                if (AndroidTreeCompact.isOverlappedByHigherZWindow(sn, appWindowBounds)) {
+                    item.put("possibly_occluded", true);
+                }
+                if (sn.flags.contains("password")) item.put("password", true);
+                if (!sn.flags.contains("enabled")) item.put("enabled", false);
+                if (!sn.text.isEmpty()) item.put("text", sn.text);
+                if (!sn.desc.isEmpty()) item.put("desc", sn.desc);
+                if (!sn.hint.isEmpty()) item.put("hint", sn.hint);
+                if (!sn.id.isEmpty()) {
+                    item.put("id", sn.id.contains(":id/") ? sn.id.substring(sn.id.indexOf(":id/") + 4) : sn.id);
+                    if (sn.id.contains(":id/")) {
+                        item.put("resource_id", sn.id);
+                    }
+                }
+                if (sn.selected) item.put("selected", true);
+                item.put("checked", sn.checkedState);
+                JSONArray cleanFlags = new JSONArray();
+                for (String fl : sn.flags) {
+                    if (!"password".equals(fl)) {
+                        cleanFlags.put(fl);
+                    }
+                }
+                item.put("flags", cleanFlags);
+                items.put(item);
             }
 
             String quality;
@@ -1236,10 +1575,72 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
             return new JSONObject()
                     .put("tree_quality", quality)
+                    .put("coord_space", coordSpace)
+                    .put("keyboard_visible", keyboardVisible)
+                    .put("tree_signature", sig.sha256Hex)
                     .put("total_xml_nodes", totalVisited[0])
                     .put("returned_nodes", items.length())
                     .put("nodes", items);
         });
+    }
+
+    static String readTriStateChecked(AccessibilityNodeInfo n) {
+        if (n == null) {
+            return "none";
+        }
+        boolean legacyChecked = n.isChecked();
+        boolean checkable = n.isCheckable();
+        try {
+            Method getChecked = AccessibilityNodeInfo.class.getMethod("getChecked");
+            Object val = getChecked.invoke(n);
+            if (val instanceof Integer) {
+                return AndroidTreeCompact.triStateCheckedFromCode((Integer) val, legacyChecked, checkable);
+            }
+        } catch (Throwable ignored) {
+            // API < 36 fallback to legacy boolean checked/checkable.
+        }
+        return AndroidTreeCompact.triStateChecked(Boolean.valueOf(legacyChecked), checkable);
+    }
+
+    static boolean isEditableNode(AccessibilityNodeInfo n) {
+        if (n == null) {
+            return false;
+        }
+        CharSequence cls = n.getClassName();
+        return n.isEditable() || (cls != null && cls.toString().contains("EditText"));
+    }
+
+    private static AndroidTreeCompact.NodeSnapshot jsonItemToSnapshot(JSONObject raw, int zOrder) {
+        JSONArray b = raw.optJSONArray("bounds");
+        int l = b != null ? b.optInt(0, 0) : 0;
+        int t = b != null ? b.optInt(1, 0) : 0;
+        int r = b != null ? b.optInt(2, 0) : 0;
+        int bot = b != null ? b.optInt(3, 0) : 0;
+        List<String> flags = new ArrayList<>();
+        JSONArray fa = raw.optJSONArray("flags");
+        if (fa != null) {
+            for (int i = 0; i < fa.length(); i++) {
+                flags.add(fa.optString(i, ""));
+            }
+        }
+        if (raw.optBoolean("password", false) && !flags.contains("password")) {
+            flags.add("password");
+        }
+        String resOrId = raw.optString("resource_id", raw.optString("id", ""));
+        return new AndroidTreeCompact.NodeSnapshot(
+                raw.optString("package", ""),
+                raw.optString("class", ""),
+                resOrId,
+                raw.optString("text", ""),
+                raw.optString("desc", ""),
+                raw.optString("hint", ""),
+                l, t, r, bot,
+                flags,
+                raw.optBoolean("selected", false),
+                raw.optString("checked", "none"),
+                false,
+                zOrder
+        );
     }
 
     private static void collectCompactNodes(
@@ -1253,18 +1654,31 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         if (totalVisited[0]++ >= MAX_TREE_SCAN || depth > MAX_TREE_DEPTH || items.length() >= maxNodes) {
             return;
         }
-        String text = n.getText() == null ? "" : n.getText().toString().trim();
-        String desc = n.getContentDescription() == null ? "" : n.getContentDescription().toString().trim();
+        boolean isPw = n.isPassword();
+        String rawText = n.getText() == null ? "" : n.getText().toString().trim();
+        String rawDesc = n.getContentDescription() == null ? "" : n.getContentDescription().toString().trim();
+        String rawHint = "";
+        try {
+            CharSequence hcs = n.getHintText();
+            rawHint = hcs == null ? "" : hcs.toString();
+        } catch (Throwable ignored) {
+        }
+        String text = rawText;
+        String desc = rawDesc;
+        String hint = AndroidTreeCompact.extractTextHint(rawHint, isPw);
         String resId = n.getViewIdResourceName() == null ? "" : n.getViewIdResourceName().trim();
         String rawPkg = n.getPackageName() == null ? "" : n.getPackageName().toString().trim();
         String pkg = rawPkg.isEmpty() ? safeTrim(inheritedPkg) : rawPkg;
         String clsFull = n.getClassName() == null ? "" : n.getClassName().toString();
         boolean clickable = n.isClickable();
-        boolean editable = n.isEditable() || clsFull.contains("EditText");
+        boolean editable = isEditableNode(n);
         boolean scrollable = n.isScrollable();
         boolean focused = n.isFocused();
+        boolean selected = n.isSelected();
+        String checkedState = readTriStateChecked(n);
 
-        if (!text.isEmpty() || !desc.isEmpty() || !resId.isEmpty() || clickable || editable || scrollable || focused) {
+        if (!text.isEmpty() || !desc.isEmpty() || !hint.isEmpty() || !resId.isEmpty()
+                || clickable || editable || scrollable || focused || selected) {
             Rect b = new Rect();
             n.getBoundsInScreen(b);
             if (b.right > b.left && b.bottom > b.top) {
@@ -1276,20 +1690,24 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (!pkg.isEmpty()) item.put("package", pkg);
                 item.put("center", new JSONArray().put((b.left + b.right) / 2).put((b.top + b.bottom) / 2));
                 item.put("bounds", new JSONArray().put(b.left).put(b.top).put(b.right).put(b.bottom));
-                boolean isPw = n.isPassword();
                 if (isPw) item.put("password", true);
                 if (!n.isEnabled()) item.put("enabled", false);
                 if (!text.isEmpty()) item.put("text", isPw ? "[REDACTED_PASSWORD]" : text);
                 if (!desc.isEmpty()) item.put("desc", isPw ? "[REDACTED_PASSWORD]" : desc);
+                if (!hint.isEmpty()) item.put("hint", hint);
                 if (!resId.isEmpty()) item.put("resource_id", resId);
                 if (!shortId.isEmpty()) item.put("id", shortId);
+                if (selected) item.put("selected", true);
+                item.put("checked", checkedState);
 
                 JSONArray flags = new JSONArray();
                 if (clickable) flags.put("clickable");
                 if (editable) flags.put("editable");
                 if (scrollable) flags.put("scrollable");
                 if (focused) flags.put("focused");
-                if (n.isChecked()) flags.put("checked");
+                if (selected) flags.put("selected");
+                if ("true".equals(checkedState)) flags.put("checked");
+                if ("mixed".equals(checkedState)) flags.put("checked_mixed");
                 if (n.isEnabled()) flags.put("enabled");
                 item.put("flags", flags);
 
@@ -1309,64 +1727,610 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
-    private JSONObject injectFocusedUnicodeText(int displayId, String text, boolean replaceAll) throws Exception {
+    private JSONObject injectFocusedUnicodeText(
+            int displayId,
+            String text,
+            boolean replaceAll,
+            boolean preferPaste,
+            boolean submit
+    ) throws Exception {
         return withDisplayWindows(displayId, windows -> {
-            JSONObject res = new JSONObject();
-            AccessibilityNodeInfo target = null;
-            if (windows != null) {
-                for (AccessibilityWindowInfo w : windows) {
-                    AccessibilityNodeInfo root = w.getRoot();
-                    if (root != null) {
-                        AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                        if (f != null && f.isEditable()) {
-                            target = f;
+            JSONObject res = new JSONObject().put("display_id", displayId);
+            AccessibilityNodeInfo target = findFocusedEditableExpanded(windows);
+            if (target == null) {
+                return res.put("ok", false)
+                        .put("typed", false)
+                        .put("committed", false)
+                        .put("stage", TextInsertPolicy.STAGE_FOCUS)
+                        .put("method", "none")
+                        .put("reason", "No editable field holds focus on display " + displayId);
+            }
+
+            boolean isPw = target.isPassword();
+            boolean isEditable = isEditableNode(target);
+            CharSequence hintCs = null;
+            try {
+                hintCs = target.getHintText();
+            } catch (Throwable ignored) {
+            }
+            boolean hintSensitive = TextInsertPolicy.hintLooksSensitive(hintCs == null ? "" : hintCs.toString());
+            boolean suppressVerify = isPw || hintSensitive;
+            boolean isSensitive = suppressVerify || TextInsertPolicy.containsSensitive(text);
+            boolean inserted = false;
+            String usedMethod = "none";
+            String pasteFailReason = "";
+
+            for (String method : TextInsertPolicy.planMethods(isEditable, preferPaste)) {
+                if ("set_text".equals(method)) {
+                    final int lo;
+                    final String merged;
+                    if (replaceAll || !TextInsertPolicy.canRewrite(suppressVerify, isEditable)) {
+                        lo = 0;
+                        merged = text;
+                    } else {
+                        CharSequence cur = target.getText();
+                        String before = (cur == null || target.isShowingHintText()) ? "" : cur.toString();
+                        int s = target.getTextSelectionStart();
+                        int e = target.getTextSelectionEnd();
+                        if (s < 0 || e < 0 || s > before.length() || e > before.length()) {
+                            s = before.length();
+                            e = before.length();
+                        }
+                        lo = Math.min(s, e);
+                        int hi = Math.max(s, e);
+                        merged = before.substring(0, lo) + text + before.substring(hi);
+                    }
+                    Bundle args = new Bundle();
+                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged);
+                    if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                        int caret = replaceAll ? text.length() : (lo + text.length());
+                        Bundle sel = new Bundle();
+                        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caret);
+                        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caret);
+                        target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+                        inserted = true;
+                        usedMethod = "set_text";
+                        break;
+                    }
+                } else if ("paste".equals(method)) {
+                    PasteResult pr = pasteViaClipboard(target, text, isSensitive, suppressVerify, replaceAll);
+                    if (pr.ok) {
+                        inserted = true;
+                        usedMethod = "paste";
+                        break;
+                    }
+                    pasteFailReason = pr.reason;
+                } else if ("ime".equals(method)) {
+                    if (!isPw && !hintSensitive && !TextInsertPolicy.containsSensitive(text) && isSafeAsciiImeText(text)) {
+                        ProcResult pr = execProcessResult(Arrays.asList(
+                                "/system/bin/input", "-d", String.valueOf(displayId), "text", text), 6_000L);
+                        if (!pr.timedOut && pr.exitCode == 0) {
+                            inserted = true;
+                            usedMethod = "ime";
                             break;
                         }
                     }
                 }
             }
-            if (target == null) {
-                return res.put("typed", false).put("reason", "No editable field holds focus on display " + displayId);
-            }
-            final int lo;
-            final String merged;
-            if (replaceAll) {
-                lo = 0;
-                merged = text;
-            } else {
-                CharSequence cur = target.getText();
-                String before = (cur == null || target.isShowingHintText()) ? "" : cur.toString();
-                int s = target.getTextSelectionStart();
-                int e = target.getTextSelectionEnd();
-                if (s < 0 || e < 0 || s > before.length() || e > before.length()) {
-                    s = before.length();
-                    e = before.length();
-                }
-                lo = Math.min(s, e);
-                int hi = Math.max(s, e);
-                merged = before.substring(0, lo) + text + before.substring(hi);
-            }
 
-            Bundle args = new Bundle();
-            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged);
-            if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                return res.put("typed", false).put("reason", "Focused node rejected ACTION_SET_TEXT");
-            }
-            int caret = replaceAll ? text.length() : (lo + text.length());
-            Bundle sel = new Bundle();
-            sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caret);
-            sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caret);
-            target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+            boolean canVerify = !suppressVerify && target.refresh();
+            CharSequence after = canVerify ? target.getText() : null;
+            String afterStr = after == null ? "" : after.toString();
+            boolean matched = canVerify && afterStr.contains(text);
+            TextInsertPolicy.InsertOutcome outcome = TextInsertPolicy.evaluatePostInsert(
+                    inserted, canVerify, matched, suppressVerify, afterStr, usedMethod);
 
-            res.put("typed", true).put("display_id", displayId);
-            if (target.isPassword()) {
-                return res.put("verified", JSONObject.NULL);
+            res.put("ok", outcome.ok)
+                    .put("typed", inserted)
+                    .put("committed", outcome.committed)
+                    .put("outcome", outcome.outcome)
+                    .put("stage", outcome.stage)
+                    .put("method", outcome.method)
+                    .put("verified", suppressVerify ? JSONObject.NULL : Boolean.valueOf(matched));
+            if (!isSensitive) {
+                res.put("value", TextInsertPolicy.redactEcho(outcome.value, false));
             }
-            target.refresh();
-            CharSequence after = target.getText();
-            return res.put("verified", after != null && after.toString().contains(text))
-                    .put("value", after == null ? "" : after.toString());
+            String reason = (!inserted && !pasteFailReason.isEmpty()) ? pasteFailReason : outcome.reason;
+            if (!reason.isEmpty()) {
+                res.put("reason", reason);
+            }
+            if (inserted && submit) {
+                boolean imeEntered = performImeEnterOrFallback(displayId, target);
+                res.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", imeEntered);
+            }
+            return res;
         });
+    }
+
+    private static AccessibilityNodeInfo findFocusedEditableExpanded(List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return null;
+        }
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                continue;
+            }
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null) {
+                continue;
+            }
+            AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (isEditableNode(f)) {
+                return f;
+            }
+            AccessibilityNodeInfo walked = walkEditableNode(root, 0, new int[]{0});
+            if (walked != null) {
+                return walked;
+            }
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo walkEditableNode(
+            AccessibilityNodeInfo n, int depth, int[] visited) {
+        if (n == null || depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) {
+            return null;
+        }
+        if (isEditableNode(n) && (n.isFocused() || n.isAccessibilityFocused())) {
+            return n;
+        }
+        int count = n.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child = n.getChild(i);
+            AccessibilityNodeInfo hit = walkEditableNode(child, depth + 1, visited);
+            if (hit != null) {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    static boolean canSafelyOverwriteClipboard(
+            boolean deviceLocked,
+            boolean canReadClipboard,
+            boolean hasPrimaryClip,
+            boolean primaryClipReadSucceeded
+    ) {
+        if (deviceLocked || !canReadClipboard) {
+            return false;
+        }
+        return !hasPrimaryClip || primaryClipReadSucceeded;
+    }
+
+    static boolean isForbiddenDeeplinkScheme(String rawUri) {
+        if (rawUri == null) {
+            return false;
+        }
+        int idx = 0;
+        int len = rawUri.length();
+        while (idx < len) {
+            int cp = rawUri.codePointAt(idx);
+            boolean skip = cp == 0x034F
+                    || cp == 0x180E
+                    || Character.isISOControl(cp)
+                    || Character.getType(cp) == Character.FORMAT
+                    || Character.isWhitespace(cp)
+                    || Character.isSpaceChar(cp);
+            if (!skip) {
+                break;
+            }
+            idx += Character.charCount(cp);
+        }
+        String tail = rawUri.substring(idx);
+        int colon = tail.indexOf(':');
+        if (colon <= 0) {
+            return false;
+        }
+        StringBuilder scheme = new StringBuilder(colon);
+        for (int i = 0; i < colon; i++) {
+            int cp = tail.codePointAt(i);
+            boolean skip = cp == 0x034F
+                    || cp == 0x180E
+                    || Character.isISOControl(cp)
+                    || Character.getType(cp) == Character.FORMAT
+                    || Character.isWhitespace(cp)
+                    || Character.isSpaceChar(cp);
+            if (!skip) {
+                scheme.appendCodePoint(cp);
+            }
+            if (Character.isSupplementaryCodePoint(cp)) {
+                i++;
+            }
+        }
+        String norm = scheme.toString().toLowerCase(Locale.ROOT);
+        return "intent".equals(norm) || "android-app".equals(norm);
+    }
+
+    static boolean isDeviceLockedSafe(Context ctx) {
+        if (ctx == null) {
+            return true;
+        }
+        try {
+            KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            return km == null || km.isDeviceLocked();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    static boolean canReadClipboardOp(Context ctx) {
+        if (ctx == null) {
+            return false;
+        }
+        try {
+            AppOpsManager aom = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
+            if (aom == null) {
+                return false;
+            }
+            String opPkg = ctx.getOpPackageName();
+            if (opPkg == null || opPkg.trim().isEmpty()) {
+                opPkg = ctx.getPackageName();
+            }
+            if (opPkg == null || opPkg.trim().isEmpty()) {
+                return false;
+            }
+            if (aom.unsafeCheckOpNoThrow(OPSTR_READ_CLIPBOARD, android.os.Process.myUid(), opPkg) != AppOpsManager.MODE_ALLOWED) {
+                return false;
+            }
+            if (ctx.checkSelfPermission(PERM_READ_CLIPBOARD_BG) == PackageManager.PERMISSION_GRANTED) {
+                return true;
+            }
+            String defaultIme = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+            return defaultIme != null && defaultIme.startsWith(opPkg + "/");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private PasteResult pasteViaClipboard(
+            AccessibilityNodeInfo target,
+            String text,
+            boolean isSensitive,
+            boolean suppressVerify,
+            boolean clearFirst
+    ) {
+        synchronized (CLIPBOARD_LOCK) {
+            if (shellCtx == null) {
+                return new PasteResult(false, "Shell context unavailable");
+            }
+            boolean deviceLocked = isDeviceLockedSafe(shellCtx);
+            boolean canRead = canReadClipboardOp(shellCtx);
+            if (!canSafelyOverwriteClipboard(deviceLocked, canRead, false, true)) {
+                return new PasteResult(false, CLIPBOARD_ACCESS_REFUSED_REASON);
+            }
+            ClipboardManager cm = (ClipboardManager) shellCtx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) {
+                return new PasteResult(false, "ClipboardManager unavailable");
+            }
+            final boolean hadPrev;
+            final ClipData prev;
+            final boolean readOk;
+            try {
+                hadPrev = cm.hasPrimaryClip();
+                prev = hadPrev ? cm.getPrimaryClip() : null;
+                readOk = !hadPrev || prev != null;
+            } catch (Throwable ignored) {
+                return new PasteResult(false, "Existing clipboard unreadable; refusing destructive paste");
+            }
+            if (!canSafelyOverwriteClipboard(deviceLocked, canRead, hadPrev, readOk)) {
+                return new PasteResult(false, "Existing clipboard unreadable; refusing destructive paste");
+            }
+            boolean attemptedWrite = false;
+            try {
+                ClipData clip = ClipData.newPlainText("chaos_paste", text);
+                if (isSensitive && Build.VERSION.SDK_INT >= 33) {
+                    PersistableBundle extras = new PersistableBundle();
+                    extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                    clip.getDescription().setExtras(extras);
+                }
+                attemptedWrite = true;
+                cm.setPrimaryClip(clip);
+                String prePaste = null;
+                if (!suppressVerify && clearFirst) {
+                    prePaste = "";
+                } else if (!suppressVerify) {
+                    CharSequence cur = target.getText();
+                    prePaste = cur == null ? "" : cur.toString();
+                }
+                if (clearFirst) {
+                    Bundle clear = new Bundle();
+                    clear.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "");
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clear);
+                }
+                boolean pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+                if (pasted) {
+                    waitForPasteConsumption(target, text, prePaste, suppressVerify);
+                }
+                return pasted ? new PasteResult(true, "") : new PasteResult(false, "ACTION_PASTE rejected");
+            } catch (Throwable t) {
+                return new PasteResult(false, "Clipboard paste failed: " + t.getClass().getSimpleName());
+            } finally {
+                if (attemptedWrite) {
+                    if (hadPrev && prev != null) {
+                        try {
+                            cm.setPrimaryClip(prev);
+                        } catch (Throwable restoreErr) {
+                            try {
+                                cm.clearPrimaryClip();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    } else if (!hadPrev) {
+                        try {
+                            cm.clearPrimaryClip();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void waitForPasteConsumption(
+            AccessibilityNodeInfo target,
+            String text,
+            String prePaste,
+            boolean suppressVerify
+    ) {
+        long start = System.currentTimeMillis();
+        long minSettleMs = start + 180L;
+        long deadlineMs = start + 500L;
+        boolean alreadyContained = prePaste != null && prePaste.contains(text);
+        while (true) {
+            try {
+                Thread.sleep(60L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            long now = System.currentTimeMillis();
+            if (!suppressVerify && (!alreadyContained || now >= minSettleMs) && target.refresh()) {
+                CharSequence cur = target.getText();
+                if (cur != null && cur.toString().contains(text)) {
+                    break;
+                }
+            }
+            if (now >= deadlineMs || (suppressVerify && now >= minSettleMs)) {
+                break;
+            }
+        }
+    }
+
+    private boolean performImeEnterOrFallback(int displayId, AccessibilityNodeInfo target) {
+        try {
+            if (target != null && target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            execProcess(Arrays.asList(
+                    "/system/bin/input", "-d", String.valueOf(displayId), "keyevent", "66"), 6_000L);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isSafeAsciiImeText(String text) {
+        if (text == null || text.isEmpty() || text.length() > 256) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x21 || c > 0x7E) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private JSONObject attachPostStateIfRequested(
+            JSONObject resp,
+            JSONObject req,
+            int displayId,
+            OwnerPolicy ownerPolicy
+    ) {
+        if (req == null || !req.optBoolean("include_post_state", false)) {
+            return resp;
+        }
+        try {
+            OwnerPolicy effectivePolicy = ownerPolicy == null ? extractOwnerPolicy(req) : ownerPolicy;
+            Set<String> excludedPkgs = effectivePolicy.effectiveExcludedPackages(extractExcludedPackages(req));
+            if (!effectivePolicy.blockedPackages().isEmpty()) {
+                Set<String> visiblePkgs = queryVisiblePackagesOnDisplay(displayId);
+                if (visiblePkgs == null || visiblePkgs.isEmpty()) {
+                    resp.put("post_state_error", "UNKNOWN_VISIBLE_PACKAGES");
+                    return resp;
+                }
+                if (effectivePolicy.blocksAny(visiblePkgs)) {
+                    resp.put("post_state_error", "BLOCKED_APP_VISIBLE");
+                    return resp;
+                }
+            }
+            String coordSpace = AndroidTreeCompact.normalizeCoordSpace(req.optString("coord_space", "px"));
+            JSONObject rawPost = buildCompactTree(displayId, Math.max(10, Math.min(120, req.optInt("max_nodes", 60))), null, coordSpace);
+            JSONObject postTree = new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawPost.toString()));
+            List<Map<String, Object>> nodes = jsonArrayToNodeMaps(postTree.optJSONArray("nodes"));
+            if (!effectivePolicy.blockedPackages().isEmpty()) {
+                Set<String> nodePkgs = new LinkedHashSet<>();
+                boolean sawBlankPkg = false;
+                for (Map<String, Object> n : nodes) {
+                    String np = ShaftMcpMobileAdapter.normalizePackageToken(nodeStr(n, "package"));
+                    if (np.isEmpty()) {
+                        sawBlankPkg = true;
+                        nodePkgs.add("");
+                    } else {
+                        nodePkgs.add(np);
+                    }
+                }
+                if (sawBlankPkg) {
+                    resp.put("post_state_error", "UNKNOWN_VISIBLE_PACKAGES");
+                    return resp;
+                }
+                if (!nodePkgs.isEmpty() && effectivePolicy.blocksAny(nodePkgs)) {
+                    resp.put("post_state_error", "BLOCKED_APP_VISIBLE");
+                    return resp;
+                }
+            }
+            if (!excludedPkgs.isEmpty()) {
+                List<Map<String, Object>> masked = maskExcludedOrUnknownPackages(nodes, excludedPkgs);
+                postTree.put("nodes", nodeMapsToJsonArray(masked));
+                postTree.put("returned_nodes", masked.size());
+            }
+            resp.put("post_state", postTree);
+        } catch (Throwable t) {
+            try {
+                resp.put("post_state_error", t.getMessage());
+            } catch (Exception ignored) {
+            }
+        }
+        return resp;
+    }
+
+    private boolean tryA11yClickWithAncestor(int displayId, int x, int y, int maxLevels) {
+        try {
+            return Boolean.TRUE.equals(withDisplayWindows(displayId, windows -> {
+                if (windows == null) return Boolean.FALSE;
+                Rect scratch = new Rect();
+                for (int i = windows.size() - 1; i >= 0; i--) {
+                    AccessibilityWindowInfo w = windows.get(i);
+                    if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root == null) continue;
+                    AccessibilityNodeInfo hit = findDeepestNodeAt(root, x, y, scratch, 0, new int[]{0});
+                    AccessibilityNodeInfo cur = hit;
+                    for (int lvl = 0; lvl < maxLevels && cur != null; lvl++) {
+                        if (cur.isClickable() && cur.isEnabled()) {
+                            return Boolean.valueOf(cur.performAction(AccessibilityNodeInfo.ACTION_CLICK));
+                        }
+                        cur = cur.getParent();
+                    }
+                }
+                return Boolean.FALSE;
+            }));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static AccessibilityNodeInfo findDeepestNodeAt(
+            AccessibilityNodeInfo n, int x, int y, Rect scratch, int depth, int[] visited) {
+        if (n == null || depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) return null;
+        n.getBoundsInScreen(scratch);
+        if (!scratch.contains(x, y)) return null;
+        for (int i = n.getChildCount() - 1; i >= 0; i--) {
+            AccessibilityNodeInfo hit = findDeepestNodeAt(n.getChild(i), x, y, scratch, depth + 1, visited);
+            if (hit != null) return hit;
+        }
+        return n;
+    }
+
+    private OwnerPolicy extractOwnerPolicy(JSONObject req) {
+        Set<String> ownerBlocked = new LinkedHashSet<>();
+        if (req != null && req.has("owner_blocked_packages") && !req.isNull("owner_blocked_packages")) {
+            JSONArray arr = req.optJSONArray("owner_blocked_packages");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String p = arr.optString(i, "").trim();
+                    if (!p.isEmpty()) {
+                        ownerBlocked.add(p);
+                    }
+                }
+            }
+        }
+        boolean allowMain = req == null || req.optBoolean("owner_allow_main_display", true);
+        return new OwnerPolicy(ownerBlocked, allowMain);
+    }
+
+    private static String policyCommandName(String cmd, JSONObject req) {
+        return OwnerPolicy.resolvePolicyCommand(cmd, req == null ? "" : req.optString("keycode", ""));
+    }
+
+    private int resolveExistingOrDefaultDisplayId(JSONObject req) {
+        String screen = req.optString("screen", "background").trim().toLowerCase(Locale.ROOT);
+        String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+        if ("main".equals(screen) || "foreground".equals(surface) || req.optInt("display_id", -1) == 0) {
+            return 0;
+        }
+        int explicit = req.optInt("display_id", -1);
+        synchronized (screens) {
+            if (explicit > 0 && screens.containsKey(explicit)) {
+                return explicit;
+            }
+            if (primaryBgDisplayId != null && screens.containsKey(primaryBgDisplayId)) {
+                return primaryBgDisplayId;
+            }
+            if (!screens.isEmpty()) {
+                return screens.values().iterator().next().displayId;
+            }
+        }
+        return 0;
+    }
+
+    private Set<String> queryVisiblePackagesOnDisplay(int displayId) {
+        try {
+            return withDisplayWindows(displayId, windows -> {
+                Set<String> pkgs = new LinkedHashSet<>();
+                if (windows != null) {
+                    for (AccessibilityWindowInfo w : windows) {
+                        if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+                        AccessibilityNodeInfo root = w.getRoot();
+                        String p = (root != null && root.getPackageName() != null)
+                                ? root.getPackageName().toString().trim()
+                                : "";
+                        if (p.isEmpty()) {
+                            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION
+                                    || (w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM
+                                    && (w.isActive() || w.isFocused()))) {
+                                pkgs.add("");
+                            }
+                            continue;
+                        }
+                        pkgs.add(p);
+                    }
+                }
+                return pkgs;
+            });
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private Set<String> resolveIntentPackages(String uri, String explicitPkg) {
+        if (shellCtx == null || isForbiddenDeeplinkScheme(uri)) {
+            return null;
+        }
+        try {
+            PackageManager pm = shellCtx.getPackageManager();
+            if (pm == null) {
+                return null;
+            }
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));
+            if (explicitPkg != null && !explicitPkg.isEmpty()) {
+                int slash = explicitPkg.indexOf('/');
+                if (slash >= 0) {
+                    intent.setPackage(explicitPkg.substring(0, slash));
+                } else {
+                    intent.setPackage(explicitPkg);
+                }
+            }
+            List<ResolveInfo> list = pm.queryIntentActivities(intent, 0);
+            Set<String> resolved = new LinkedHashSet<>();
+            if (list != null) {
+                for (ResolveInfo ri : list) {
+                    if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                        String p = ri.activityInfo.packageName.trim().toLowerCase(Locale.ROOT);
+                        if (!p.isEmpty()) {
+                            resolved.add(p);
+                        }
+                    }
+                }
+            }
+            return resolved;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static UiAutomation createUiAutomation(Looper looper, Context ctx) throws Exception {
@@ -1421,7 +2385,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             if (trusted && this.userActivityMethod != null) {
                 this.awakeExec = Executors.newSingleThreadScheduledExecutor();
                 this.awakeExec.scheduleWithFixedDelay(() -> {
-                    if (queryDisplayGroup(displayId) != 0) {
+                    if (shouldPulseKeepalive(queryDisplayGroup(displayId))) {
                         pulseUserActivity();
                     }
                 }, 0L, 4_000L, TimeUnit.MILLISECONDS);
@@ -1668,7 +2632,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             Object info = dmg.getClass().getMethod("getDisplayInfo", int.class).invoke(dmg, displayId);
             return info.getClass().getField("displayGroupId").getInt(info);
         } catch (Throwable ignored) {
-            return 0;
+            return DISPLAY_GROUP_UNKNOWN;
         }
     }
 
@@ -1679,8 +2643,42 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             Object info = dmg.getClass().getMethod("getDisplayInfo", int.class).invoke(dmg, displayId);
             return info.getClass().getField("state").getInt(info);
         } catch (Throwable ignored) {
-            return DISPLAY_STATE_ON;
+            return DISPLAY_STATE_UNKNOWN;
         }
+    }
+
+    private Set<String> queryLauncherPackages() {
+        Set<String> resolved = new LinkedHashSet<>();
+        if (shellCtx == null) {
+            return resolved;
+        }
+        try {
+            PackageManager pm = shellCtx.getPackageManager();
+            if (pm == null) {
+                return resolved;
+            }
+            Intent homeIntent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            List<ResolveInfo> list = pm.queryIntentActivities(homeIntent, 0);
+            if (list != null) {
+                for (ResolveInfo ri : list) {
+                    if (ri != null && ri.activityInfo != null && ri.activityInfo.packageName != null) {
+                        String p = ri.activityInfo.packageName.trim().toLowerCase(Locale.ROOT);
+                        if (!p.isEmpty()) {
+                            resolved.add(p);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return resolved;
+    }
+
+    static boolean isLauncherPackage(String pkg, Set<String> dynamicLaunchers) {
+        if (dynamicLaunchers != null && !dynamicLaunchers.isEmpty()) {
+            return AppMatcher.isLauncherPackage(pkg, dynamicLaunchers);
+        }
+        return isLauncherPackage(pkg);
     }
 
     static boolean isLauncherPackage(String pkg) {
