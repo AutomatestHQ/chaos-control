@@ -17,9 +17,11 @@ Operates 100% independently of any paired Android phone, with optional live Rela
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -60,6 +62,26 @@ DesktopBatchExecutor = _bridge.DesktopBatchExecutor
 _MAX_CONFIG_BYTES = 65_536
 _MAX_SECRET_BYTES = 4_096
 _MAX_TASK_BYTES = 2 * 1024 * 1024
+_SAFE_TASK_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _sanitize_task_id(raw: Any, fallback: str = "") -> str:
+    for candidate in (raw, fallback):
+        if isinstance(candidate, str):
+            cleaned = _SAFE_TASK_ID_RE.sub("_", candidate.strip())[:128]
+            if cleaned and cleaned not in (".", ".."):
+                return cleaned
+    seed = repr(raw if raw is not None else fallback).encode("utf-8", errors="replace")
+    return f"invalid-{hashlib.sha256(seed).hexdigest()[:12]}"
+
+
+def _result_file_path(results_dir: Path, task_id: str) -> Path:
+    safe_id = _sanitize_task_id(task_id)
+    results_resolved = results_dir.resolve()
+    out_file = results_dir / f"result-{safe_id}.json"
+    if out_file.resolve().parent != results_resolved:
+        raise cc.ChaosSecurityError("TASK_ID_INVALID", "Result path escapes results directory")
+    return out_file
 
 
 def _read_json_safe(path: Path, limit: int) -> dict[str, Any] | None:
@@ -102,11 +124,12 @@ def resolve_desktop_relay_credentials(
     )
 
     desk_cfg = secrets_dir / "desktop_relay_config.json"
+    desk_cfg_doc: dict[str, Any] | None = None
     if os.path.lexists(desk_cfg):
         try:
-            doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
-            if doc is not None and not relay_url:
-                relay_url = str(doc.get("relay_http_url") or "").strip()
+            desk_cfg_doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
+            if desk_cfg_doc is not None and not relay_url:
+                relay_url = str(desk_cfg_doc.get("relay_http_url") or "").strip()
         except Exception:
             pass
 
@@ -117,7 +140,7 @@ def resolve_desktop_relay_credentials(
             if doc is not None:
                 if not relay_url and explicit_relay_url != "__DISABLE__":
                     # Only auto-load vault URL if relay_secret or desktop_relay_config is present
-                    if desk_cfg.is_file() or os.environ.get("CHAOS_RELAY_URL"):
+                    if desk_cfg_doc is not None or os.environ.get("CHAOS_RELAY_URL"):
                         relay_url = str(doc.get("relay_http_url") or "").strip()
                 if not relay_secret:
                     relay_secret = str(doc.get("relay_secret_hex") or "").strip()
@@ -158,6 +181,7 @@ class StandaloneDesktopDaemon:
         idle_timeout_s: float = 90.0,
         relay_url: str = "",
         relay_secret: str = "",
+        relay_secret_env: str = "CHAOS_RELAY_SECRET",
         heartbeat_interval_s: float = 15.0,
         reconnect_on_start: bool = False,
     ) -> None:
@@ -179,17 +203,20 @@ class StandaloneDesktopDaemon:
         self.replay_cache = cc.BoundedReplayCache(max_entries=1024)
         self.learning = LearningEngine(self.secrets_dir / "learning")
         self.idle_timeout_s = float(idle_timeout_s)
+        extra_scrub = (relay_secret_env,) if relay_secret_env else ()
         self.executor = DesktopBatchExecutor(
             nickname=self.nickname,
             device_spki_sha256=str(dev["spki_sha256"]),
             allowed_workspace_roots=workspace_roots,
             platform_name=platform_name or str(dev.get("platform", "")),
+            extra_scrub_env=extra_scrub,
         )
 
         resolved_url, resolved_sec = resolve_desktop_relay_credentials(
             self.secrets_dir,
             explicit_relay_url=relay_url,
             explicit_relay_secret=relay_secret,
+            relay_secret_env=relay_secret_env,
         )
         self.relay_url = resolved_url
         self.relay_secret = resolved_sec
@@ -366,7 +393,7 @@ class StandaloneDesktopDaemon:
             except Exception:
                 raw_doc = None
             if raw_doc is None:
-                task_id = task_file.stem.replace("task-", "", 1)
+                task_id = _sanitize_task_id(task_file.stem.replace("task-", "", 1))
                 result_doc = {
                     "task_id": task_id,
                     "target_nickname": self.nickname,
@@ -378,11 +405,11 @@ class StandaloneDesktopDaemon:
                     "steps_executed": 0,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }
-                out_file = self.results_dir / f"result-{task_id}.json"
+                out_file = _result_file_path(self.results_dir, task_id)
                 _write_0600(out_file, json.dumps(result_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
                 processed_results.append(result_doc)
                 continue
-            task_id = str(raw_doc.get("task_id") or task_file.stem.replace("task-", "", 1))
+            task_id = _sanitize_task_id(raw_doc.get("task_id"), fallback=task_file.stem.replace("task-", "", 1))
             try:
                 exec_res = self.executor.execute_verified_envelope_v3(
                     raw_doc,
@@ -416,8 +443,8 @@ class StandaloneDesktopDaemon:
                     slot="desktop",
                     app_or_domain=str(raw_doc.get("app") or "desktop-session"),
                     goal_key=task_id,
-                    attempts=[{"ok": True, "cmd": "desktop-batch", "steps": exec_res.get("steps_executed", 0)}],
-                    verified_success=True,
+                    attempts=[{"ok": exec_ok, "cmd": "desktop-batch", "steps": exec_res.get("steps_executed", 0)}],
+                    verified_success=bool(exec_ok),
                     now_ms=now_ms,
                 )
             except Exception as exc:
@@ -434,7 +461,7 @@ class StandaloneDesktopDaemon:
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }
 
-            out_file = self.results_dir / f"result-{task_id}.json"
+            out_file = _result_file_path(self.results_dir, task_id)
             _write_0600(out_file, json.dumps(result_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
             processed_results.append(result_doc)
 
@@ -499,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
         workspace_roots=roots,
         relay_url=args.relay_url,
         relay_secret=explicit_sec,
+        relay_secret_env=args.relay_secret_env,
         heartbeat_interval_s=args.heartbeat_interval,
         reconnect_on_start=bool(args.reconnect),
     )

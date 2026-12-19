@@ -1346,7 +1346,10 @@ def _require_strict_int(value: Any, name: str) -> int:
 def _safe_digest_equal(a: str, b: str) -> bool:
     if not isinstance(a, str) or not isinstance(b, str):
         return False
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    try:
+        return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
 
 
 def _drive_query_escape(value: str) -> str:
@@ -2537,8 +2540,8 @@ async def _ws_send_frame(writer: asyncio.StreamWriter, opcode: int, payload: byt
 def _unmask_ws_payload(data: bytes, mask: bytes, chunk_size: int = 262_144) -> bytes:
     if len(mask) != 4:
         raise ValueError("WebSocket mask must be 4 bytes")
-    if chunk_size <= 0 or (chunk_size % 4) != 0:
-        raise ValueError("chunk_size must be a positive multiple of 4")
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0 or (chunk_size % 4) != 0:
+        raise ValueError("chunk_size must be a positive integer multiple of 4")
     n = len(data)
     if n == 0:
         return b""
@@ -4249,6 +4252,7 @@ async def _handle_ws(
     q_nick = (qs.get("nickname", [""])[0] or "").strip()
     q_plat = (qs.get("platform", [""])[0] or "").strip().lower()
     q_override = (qs.get("nickname_override", [""])[0] or "").strip().lower() in ("1", "true", "yes")
+    q_reconnect = (qs.get("reconnect", [""])[0] or "").strip().lower() in ("1", "true", "yes")
 
     sec_key = headers.get("sec-websocket-key", "")
     accept = base64.b64encode(hashlib.sha1((sec_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
@@ -4375,8 +4379,11 @@ async def _handle_ws(
                 caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
                 override = bool(msg.get("nickname_override", False)) or q_override
 
+                rejected_disconnect = False
                 async with state.write_lock:
-                    if ws_slot == "mobile":
+                    if state.devices[ws_slot].get("disconnected_by_user", False) and not q_reconnect:
+                        rejected_disconnect = True
+                    elif ws_slot == "mobile":
                         if state.phone_writer and state.phone_writer is not writer:
                             for fut in list(state.pending.values()):
                                 if not fut.done():
@@ -4402,6 +4409,7 @@ async def _handle_ws(
                             "nickname": eff_nick,
                             "slot": "mobile",
                         }
+                        state.save_devices_state()
                     else:
                         if state.desktop_writer and state.desktop_writer is not writer:
                             try:
@@ -4418,7 +4426,15 @@ async def _handle_ws(
                             capabilities=caps,
                             nickname_override=override,
                         )
-                    state.save_devices_state()
+                        state.save_devices_state()
+                if rejected_disconnect:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps({"event": "remote_disconnect", "slot": ws_slot}).encode("utf-8"),
+                    )
+                    break
                 await _send_ws_frame_locked(
                     state,
                     writer,

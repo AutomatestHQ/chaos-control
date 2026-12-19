@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import platform
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 
@@ -48,7 +50,10 @@ VALID_EXECUTION_SURFACES = frozenset({"background", "foreground", "guide"})
 _SCRUBBED_CHILD_ENV_PREFIXES = (
     "CHAOS_KS_PASS",
     "CHAOS_RELAY_SECRET",
+    "CHAOS_CONTROL_SECRET",
     "CHAOS_E2EE_",
+    "CHAOS_OWNER_PBKDF2_SALT_B64",
+    "SIGNING_KS_PASS",
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GDRIVE_CLIENT_SECRET",
@@ -137,8 +142,8 @@ _DEFAULT_BACKEND_TIMEOUT_S = 10.0
 _MAX_PORTAL_TOKEN_BYTES = 4_096
 
 _LINUX_ATSPI_SCRIPT = (
-    "import json, os, sys\n"
-    "req = json.loads(os.environ.get('CHAOS_UI_REQ', '{}'))\n"
+    "import json, sys\n"
+    "req = json.loads(sys.stdin.read() or '{}')\n"
     "op = req.get('op', '')\n"
     "try:\n"
     "    import gi\n"
@@ -150,46 +155,86 @@ _LINUX_ATSPI_SCRIPT = (
     "def _walk(acc, out, limit):\n"
     "    if acc is None or len(out) >= limit:\n"
     "        return\n"
+    "    name = ''\n"
+    "    role = ''\n"
+    "    txt = ''\n"
+    "    bounds = [0, 0, 0, 0]\n"
+    "    enabled = False\n"
     "    try:\n"
     "        name = acc.get_name() or ''\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    try:\n"
     "        role = acc.get_role_name() or ''\n"
-    "        txt = ''\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    is_pw = role == 'password text'\n"
+    "    if not is_pw:\n"
     "        try:\n"
     "            ti = acc.get_text_iface()\n"
-    "            if ti is not None and role not in ('password text',):\n"
+    "            if ti is not None:\n"
     "                cnt = ti.get_character_count()\n"
     "                if 0 < cnt <= 256:\n"
     "                    txt = ti.get_text(0, cnt) or ''\n"
     "        except Exception:\n"
     "            pass\n"
+    "    try:\n"
     "        ext = acc.get_extents(Atspi.CoordType.SCREEN)\n"
-    "        is_pw = role == 'password text'\n"
-    "        out.append({'name': '' if is_pw else name, 'text': '' if is_pw else (txt or name),\n"
-    "                    'role': role, 'password': is_pw,\n"
-    "                    'enabled': bool(acc.get_state_set().contains(Atspi.StateType.ENABLED)),\n"
-    "                    'bounds': [int(ext.x), int(ext.y), int(ext.x + ext.width), int(ext.y + ext.height)]})\n"
+    "        if ext is not None:\n"
+    "            bounds = [int(ext.x), int(ext.y), int(ext.x + ext.width), int(ext.y + ext.height)]\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    try:\n"
+    "        ss = acc.get_state_set()\n"
+    "        if ss is not None:\n"
+    "            enabled = bool(ss.contains(Atspi.StateType.ENABLED))\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "    out.append({'name': '' if is_pw else name, 'text': '' if is_pw else (txt or name),\n"
+    "                'role': role, 'password': is_pw, 'enabled': enabled, 'bounds': bounds})\n"
+    "    try:\n"
     "        n = acc.get_child_count()\n"
-    "        for i in range(min(n, 64)):\n"
-    "            if len(out) >= limit:\n"
-    "                break\n"
-    "            _walk(acc.get_child_at_index(i), out, limit)\n"
     "    except Exception:\n"
     "        return\n"
+    "    for i in range(min(n, 64)):\n"
+    "        if len(out) >= limit:\n"
+    "            break\n"
+    "        try:\n"
+    "            child = acc.get_child_at_index(i)\n"
+    "        except Exception:\n"
+    "            continue\n"
+    "        _walk(child, out, limit)\n"
     "desk = Atspi.get_desktop(0)\n"
     "if op == 'window_list':\n"
     "    wins = []\n"
-    "    for i in range(desk.get_child_count()):\n"
-    "        app = desk.get_child_at_index(i)\n"
-    "        if app is None:\n"
+    "    try:\n"
+    "        app_count = desk.get_child_count()\n"
+    "    except Exception:\n"
+    "        app_count = 0\n"
+    "    for i in range(app_count):\n"
+    "        try:\n"
+    "            app = desk.get_child_at_index(i)\n"
+    "            if app is None:\n"
+    "                continue\n"
+    "            app_name = app.get_name() or ''\n"
+    "            win_count = app.get_child_count()\n"
+    "        except Exception:\n"
     "            continue\n"
-    "        for j in range(app.get_child_count()):\n"
-    "            w = app.get_child_at_index(j)\n"
-    "            if w is not None:\n"
-    "                wins.append({'app': app.get_name() or '', 'title': w.get_name() or ''})\n"
+    "        for j in range(win_count):\n"
+    "            try:\n"
+    "                w = app.get_child_at_index(j)\n"
+    "                if w is not None:\n"
+    "                    wins.append({'app': app_name, 'title': w.get_name() or ''})\n"
+    "            except Exception:\n"
+    "                continue\n"
     "    print(json.dumps({'ok': True, 'windows': wins[:128]}))\n"
     "elif op == 'ui_tree':\n"
     "    nodes = []\n"
-    "    _walk(desk, nodes, max(10, min(250, int(req.get('max_nodes', 80)))))\n"
+    "    try:\n"
+    "        max_nodes = max(10, min(250, int(req.get('max_nodes', 80))))\n"
+    "    except Exception:\n"
+    "        max_nodes = 80\n"
+    "    _walk(desk, nodes, max_nodes)\n"
     "    print(json.dumps({'ok': True, 'nodes': nodes}))\n"
     "else:\n"
     "    print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': f'AT-SPI2 op {op!r} requires interactive session'}))\n"
@@ -197,7 +242,9 @@ _LINUX_ATSPI_SCRIPT = (
 
 _WINDOWS_UIA_SCRIPT = (
     "$ErrorActionPreference = 'Stop'\n"
-    "$req = $env:CHAOS_UI_REQ | ConvertFrom-Json\n"
+    "$raw = [Console]::In.ReadToEnd()\n"
+    "if ([string]::IsNullOrWhiteSpace($raw)) { $raw = '{}' }\n"
+    "$req = $raw | ConvertFrom-Json\n"
     "Add-Type -AssemblyName UIAutomationClient\n"
     "$root = [System.Windows.Automation.AutomationElement]::RootElement\n"
     "if ($req.op -eq 'window_list') {\n"
@@ -208,7 +255,7 @@ _WINDOWS_UIA_SCRIPT = (
     "  foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)) {\n"
     "    $wins += @{ title = [string]$el.Current.Name; pid = [int]$el.Current.ProcessId }\n"
     "  }\n"
-    "  @{ ok = $true; windows = $wins } | ConvertTo-Json -Compress -Depth 4\n"
+    "  @{ ok = $true; windows = @($wins) } | ConvertTo-Json -Compress -Depth 4\n"
     "} elseif ($req.op -eq 'ui_tree') {\n"
     "  $max = [Math]::Max(10, [Math]::Min(250, [int]$req.max_nodes))\n"
     "  $nodes = @()\n"
@@ -220,16 +267,17 @@ _WINDOWS_UIA_SCRIPT = (
     "    $nodes += @{ name = $nm; text = $nm; role = [string]$el.Current.ControlType.ProgrammaticName; "
     "id = [string]$el.Current.AutomationId; password = $isPw; enabled = [bool]$el.Current.IsEnabled }\n"
     "  }\n"
-    "  @{ ok = $true; nodes = $nodes } | ConvertTo-Json -Compress -Depth 4\n"
+    "  @{ ok = $true; nodes = @($nodes) } | ConvertTo-Json -Compress -Depth 4\n"
     "} else {\n"
     "  @{ ok = $false; error_code = 'UNSUPPORTED_BACKEND'; error = ('UIA op unsupported: ' + $req.op) } | ConvertTo-Json -Compress\n"
     "}\n"
 )
 
 _MACOS_AX_SCRIPT = (
-    "ObjC.import('stdlib');\n"
-    "var raw = $.getenv('CHAOS_UI_REQ') || '{}';\n"
-    "var req = JSON.parse(raw);\n"
+    "ObjC.import('Foundation');\n"
+    "var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;\n"
+    "var raw = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding).js || '{}';\n"
+    "var req = JSON.parse(raw.trim() || '{}');\n"
     "var se = Application('System Events');\n"
     "if (req.op === 'window_list') {\n"
     "  var procs = se.applicationProcesses.whose({backgroundOnly: false});\n"
@@ -242,16 +290,26 @@ _MACOS_AX_SCRIPT = (
 )
 
 
-def _default_subprocess_runner(argv: list[str], *, env_extra: dict[str, str] | None = None, timeout_s: float = _DEFAULT_BACKEND_TIMEOUT_S) -> dict[str, Any]:
-    env = ScopedCliRunner._sanitized_env()
+def _default_subprocess_runner(
+    argv: list[str],
+    *,
+    stdin_text: str | None = None,
+    env_extra: dict[str, str] | None = None,
+    timeout_s: float = _DEFAULT_BACKEND_TIMEOUT_S,
+    extra_scrub_env: Iterable[str] = (),
+) -> dict[str, Any]:
+    env = ScopedCliRunner._sanitized_env(extra_scrub_env=extra_scrub_env)
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
         [str(x) for x in argv],
+        input=stdin_text,
         env=env,
         shell=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=max(1.0, min(30.0, float(timeout_s))),
     )
     return {
@@ -330,15 +388,39 @@ class BaseDesktopUiAdapter:
     backend_driver: str = "generic"
     requires_elevation: bool = False
     _required_binaries: tuple[str, ...] = ()
+    _supported_ops: frozenset[str] = frozenset()
 
     def __init__(
         self,
         runner: Callable[..., dict[str, Any]] | None = None,
         *,
         which_fn: Callable[[str], str | None] | None = None,
+        extra_scrub_env: Iterable[str] = (),
     ) -> None:
         self._runner = runner
         self._which = which_fn or shutil.which
+        self._extra_scrub_env: tuple[str, ...] = tuple(
+            s.strip() for s in extra_scrub_env if isinstance(s, str) and s.strip()
+        )
+        self._runner_sig_fn: Callable[..., dict[str, Any]] | None = None
+        self._runner_accepts_stdin: bool = False
+        if runner is not None:
+            self._inspect_runner(runner)
+
+    def _inspect_runner(self, runner: Callable[..., dict[str, Any]]) -> bool:
+        if self._runner_sig_fn is runner:
+            return self._runner_accepts_stdin
+        accepts_stdin = False
+        try:
+            params = inspect.signature(runner).parameters
+            accepts_stdin = "stdin_text" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_stdin = False
+        self._runner_sig_fn = runner
+        self._runner_accepts_stdin = accepts_stdin
+        return accepts_stdin
 
     def _missing_deps(self) -> list[str]:
         if self._runner is not None:
@@ -370,15 +452,19 @@ class BaseDesktopUiAdapter:
                     cmd,
                     f"Backend {self.backend_driver} does not match host platform {detect_desktop_platform()!r}",
                 )
-        env_extra = {"CHAOS_UI_REQ": json.dumps(req_payload, ensure_ascii=False)}
+        payload_json = json.dumps(req_payload, ensure_ascii=False)
         try:
             if self._runner is not None:
-                try:
-                    raw = self._runner(argv, env_extra=env_extra)
-                except TypeError:
+                if self._inspect_runner(self._runner):
+                    raw = self._runner(argv, stdin_text=payload_json)
+                else:
                     raw = self._runner(argv)
             else:
-                raw = _default_subprocess_runner(argv, env_extra=env_extra)
+                raw = _default_subprocess_runner(
+                    argv,
+                    stdin_text=payload_json,
+                    extra_scrub_env=self._extra_scrub_env,
+                )
         except FileNotFoundError as exc:
             return self._unsupported(cmd, f"Backend binary not found: {exc}")
         except subprocess.TimeoutExpired:
@@ -593,6 +679,9 @@ class BaseDesktopUiAdapter:
             "annotation_count": 0 if clear else len(items),
         }
 
+    def _probe_live_runtime_ready(self) -> bool:
+        return True
+
     def readiness_probe(self, portal_store: "WaylandPortalTokenStore | None" = None) -> dict[str, Any]:
         """Return a 100% secret-free desktop autonomy readiness snapshot reflecting live availability."""
         runtime = discover_shaft_runtime()
@@ -609,17 +698,29 @@ class BaseDesktopUiAdapter:
                 "fallback_mode": self.backend_driver,
             }
         )
-        bg_ready = bool(host_match and not missing)
-        if self.platform_name == "linux" and self._runner is None:
-            bg_ready = bg_ready and bool(wayland_probe["dbus_portal_available"] or runtime["xvfb_available"])
-        guide_ready = bool(host_match and not missing and (self._runner is not None or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or self.platform_name != "linux"))
+        live_ok = True if self._runner is not None else (host_match and not missing and self._probe_live_runtime_ready())
+        if self._runner is not None:
+            bg_ready = bool(host_match and not missing)
+            fg_ready = bool(host_match and not missing)
+            guide_ready = bool(host_match and not missing)
+        else:
+            bg_ready = bool(live_ok and "act_background" in self._supported_ops)
+            if self.platform_name == "linux":
+                bg_ready = bg_ready and bool(wayland_probe["dbus_portal_available"] or runtime["xvfb_available"])
+            fg_ready = bool(live_ok and "focus_window" in self._supported_ops)
+            guide_ready = bool(
+                live_ok
+                and "guide_annotate" in self._supported_ops
+                and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or self.platform_name != "linux")
+            )
         return {
             "platform": self.platform_name,
             "driver": self.backend_driver,
             "requires_elevation": False,
             "background_ready": bg_ready,
-            "foreground_ready": bool(host_match and not missing),
+            "foreground_ready": fg_ready,
             "guide_ready": guide_ready,
+            "supported_ops": sorted(self._supported_ops),
             "missing_deps": missing,
             "shaft_mcp_installed": bool(runtime["shaft_mcp_installed"]),
             "playwright_available": bool(runtime["playwright_available"]),
@@ -635,6 +736,18 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
     backend_driver = "at-spi2+xvfb"
     requires_elevation = False
     _required_binaries = ("python3", "gdbus")
+    _supported_ops = frozenset({"window_list", "ui_tree"})
+
+    def _probe_live_runtime_ready(self) -> bool:
+        try:
+            res = _default_subprocess_runner(
+                ["python3", "-I", "-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"],
+                timeout_s=3.0,
+                extra_scrub_env=self._extra_scrub_env,
+            )
+            return res.get("returncode") == 0
+        except Exception:
+            return False
 
     def build_window_query_argv(self) -> list[str]:
         return [
@@ -650,7 +763,9 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
         ]
 
     def _build_op_argv(self, op: str) -> list[str] | None:
-        return ["python3", "-c", _LINUX_ATSPI_SCRIPT]
+        if self._runner is None and op not in self._supported_ops:
+            return None
+        return ["python3", "-I", "-c", _LINUX_ATSPI_SCRIPT]
 
 
 class WindowsUiAutomationAdapter(BaseDesktopUiAdapter):
@@ -660,6 +775,7 @@ class WindowsUiAutomationAdapter(BaseDesktopUiAdapter):
     backend_driver = "uiautomation-dotnet-user-token"
     requires_elevation = False
     _required_binaries = ("powershell.exe",)
+    _supported_ops = frozenset({"window_list", "ui_tree"})
 
     def build_window_query_argv(self) -> list[str]:
         ps_script = (
@@ -678,6 +794,8 @@ class WindowsUiAutomationAdapter(BaseDesktopUiAdapter):
         ]
 
     def _build_op_argv(self, op: str) -> list[str] | None:
+        if self._runner is None and op not in self._supported_ops:
+            return None
         return [
             "powershell.exe",
             "-NoLogo",
@@ -695,6 +813,7 @@ class MacOsAccessibilityAdapter(BaseDesktopUiAdapter):
     backend_driver = "axuielement-osascript"
     requires_elevation = False
     _required_binaries = ("osascript",)
+    _supported_ops = frozenset({"window_list"})
 
     def build_window_query_argv(self) -> list[str]:
         return [
@@ -706,6 +825,8 @@ class MacOsAccessibilityAdapter(BaseDesktopUiAdapter):
         ]
 
     def _build_op_argv(self, op: str) -> list[str] | None:
+        if self._runner is None and op not in self._supported_ops:
+            return None
         return ["osascript", "-l", "JavaScript", "-e", _MACOS_AX_SCRIPT]
 
 
@@ -765,13 +886,14 @@ def select_os_ui_adapter(
     runner: Callable[..., dict[str, Any]] | None = None,
     *,
     which_fn: Callable[[str], str | None] | None = None,
+    extra_scrub_env: Iterable[str] = (),
 ) -> BaseDesktopUiAdapter:
     plat = detect_desktop_platform(platform_name)
     if plat == "windows":
-        return WindowsUiAutomationAdapter(runner=runner, which_fn=which_fn)
+        return WindowsUiAutomationAdapter(runner=runner, which_fn=which_fn, extra_scrub_env=extra_scrub_env)
     if plat == "macos":
-        return MacOsAccessibilityAdapter(runner=runner, which_fn=which_fn)
-    return LinuxAtSpiAdapter(runner=runner, which_fn=which_fn)
+        return MacOsAccessibilityAdapter(runner=runner, which_fn=which_fn, extra_scrub_env=extra_scrub_env)
+    return LinuxAtSpiAdapter(runner=runner, which_fn=which_fn, extra_scrub_env=extra_scrub_env)
 
 
 # ---------------------------------------------------------------------------
@@ -869,10 +991,18 @@ class ScopedCliRunner:
     confined inside `allowed_workspace_roots`.
     """
 
-    def __init__(self, allowed_workspace_roots: list[str | Path]) -> None:
+    def __init__(
+        self,
+        allowed_workspace_roots: list[str | Path],
+        *,
+        extra_scrub_env: Iterable[str] = (),
+    ) -> None:
         if not allowed_workspace_roots:
             raise ValueError("allowed_workspace_roots cannot be empty")
         self.allowed_roots = [Path(r).expanduser().resolve() for r in allowed_workspace_roots]
+        self._extra_scrub_env: tuple[str, ...] = tuple(
+            s.strip() for s in extra_scrub_env if isinstance(s, str) and s.strip()
+        )
 
     def _resolve_scoped_cwd(self, requested_cwd: str | None) -> Path:
         target = (
@@ -888,11 +1018,14 @@ class ScopedCliRunner:
         return target
 
     @staticmethod
-    def _sanitized_env() -> dict[str, str]:
+    def _sanitized_env(extra_scrub_env: Iterable[str] = ()) -> dict[str, str]:
+        extra_exact = frozenset(
+            s.strip().upper() for s in extra_scrub_env if isinstance(s, str) and s.strip()
+        )
         clean_env: dict[str, str] = {}
         for k, v in os.environ.items():
             ku = k.upper()
-            if any(ku.startswith(pref) for pref in _SCRUBBED_CHILD_ENV_PREFIXES):
+            if ku in extra_exact or any(ku.startswith(pref) for pref in _SCRUBBED_CHILD_ENV_PREFIXES):
                 continue
             clean_env[k] = v
         clean_env["CI"] = "true"
@@ -913,10 +1046,12 @@ class ScopedCliRunner:
         proc = subprocess.run(
             argv,
             cwd=str(cwd),
-            env=self._sanitized_env(),
+            env=self._sanitized_env(extra_scrub_env=self._extra_scrub_env),
             shell=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=bounded_timeout,
         )
         return scrub_sensitive_telemetry({
@@ -948,13 +1083,19 @@ class DesktopBatchExecutor:
         platform_name: str | None = None,
         ui_runner: Callable[..., dict[str, Any]] | None = None,
         which_fn: Callable[[str], str | None] | None = None,
+        extra_scrub_env: Iterable[str] = (),
     ) -> None:
         self.nickname = nickname.strip().lower()
         self.device_spki_sha256 = device_spki_sha256.strip().lower()
         self.platform_name = detect_desktop_platform(platform_name)
-        self.ui_adapter = select_os_ui_adapter(self.platform_name, runner=ui_runner, which_fn=which_fn)
+        self.ui_adapter = select_os_ui_adapter(
+            self.platform_name,
+            runner=ui_runner,
+            which_fn=which_fn,
+            extra_scrub_env=extra_scrub_env,
+        )
         self.browser = BrowserSessionManager()
-        self.cli_runner = ScopedCliRunner(allowed_workspace_roots)
+        self.cli_runner = ScopedCliRunner(allowed_workspace_roots, extra_scrub_env=extra_scrub_env)
         self.budget_guard = cc.ApprovalBudgetGuard()
         self.epoch_guard = cc.GenerationEpochGuard()
         self.portal_store = WaylandPortalTokenStore()
@@ -1005,9 +1146,7 @@ class DesktopBatchExecutor:
                         )
             elif campaign_lease.steps_sha256:
                 single_digest = cc.compute_steps_sha256([step])
-                if not hmac.compare_digest(
-                    single_digest.encode("ascii"), campaign_lease.steps_sha256.encode("ascii")
-                ):
+                if not cc._safe_digest_eq(single_digest, campaign_lease.steps_sha256):
                     raise cc.ChaosSecurityError(
                         "STEPS_DIGEST_MISMATCH",
                         "Desktop mutating step digest does not match CampaignApprovalLease.steps_sha256",
@@ -1212,6 +1351,8 @@ class DesktopBatchExecutor:
             t0 = time.monotonic()
             tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
             a11y_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            if tree.get("ok") is not True:
+                return tree
             return cc.build_three_layer_observation(
                 device_state={"slot": "desktop", "nickname": self.nickname, "platform": self.platform_name, "driver": self.ui_adapter.backend_driver},
                 nodes=list(tree.get("nodes") or []),

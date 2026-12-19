@@ -38,13 +38,15 @@ public final class ChaosRelayService extends Service {
     private static final int NOTIF_ID = 7101;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean explicitReconnectPending = new AtomicBoolean(false);
+    private final Object reconnectLock = new Object();
+    private long explicitReconnectGen = 0L;
     private final ExecutorService rpcPool = Executors.newFixedThreadPool(2);
     private final ScheduledExecutorService heartbeatExec = Executors.newSingleThreadScheduledExecutor();
     private final ChaosEnvelopeVerifier envelopeVerifier = new ChaosEnvelopeVerifier();
 
     private volatile Thread netThread;
     private volatile Rfc6455TlsWebSocket activeSocket;
-    private volatile boolean explicitReconnectPending;
     private PowerManager.WakeLock wakeLock;
 
     @Override
@@ -77,7 +79,10 @@ public final class ChaosRelayService extends Service {
 
         promoteToForeground("Connecting outbound WSS to Gemini Relay...");
         if (intent != null && ACTION_START.equals(action)) {
-            explicitReconnectPending = true;
+            synchronized (reconnectLock) {
+                explicitReconnectGen++;
+                explicitReconnectPending.set(true);
+            }
         }
         if (running.compareAndSet(false, true)) {
             acquireWakeLock();
@@ -111,14 +116,19 @@ public final class ChaosRelayService extends Service {
                     String nick = cfg.deviceNickname();
                     String encNick = URLEncoder.encode(nick, StandardCharsets.UTF_8.name());
                     String sep = url.contains("?") ? "&" : "?";
-                    boolean sendReconnect = (attempt == 0) && explicitReconnectPending;
+                    final long connectReconnectGen;
+                    final boolean sendReconnect;
+                    synchronized (reconnectLock) {
+                        connectReconnectGen = explicitReconnectGen;
+                        sendReconnect = explicitReconnectPending.get();
+                    }
+                    final long authReconnectGen = sendReconnect ? connectReconnectGen : -1L;
                     String wsUrl = url + sep + "role=phone&slot=mobile&nickname=" + encNick
                             + "&platform=android" + (sendReconnect ? "&reconnect=1" : "");
                     URI uri = URI.create(wsUrl);
                     Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
                     activeSocket = ws;
                     ws.connect(12_000);
-                    explicitReconnectPending = false;
                     attempt = 0;
 
                     pinger = heartbeatExec.scheduleAtFixedRate(() -> {
@@ -130,7 +140,7 @@ public final class ChaosRelayService extends Service {
                     ws.readLoop(new Rfc6455TlsWebSocket.Listener() {
                         @Override
                         public void onTextMessage(String text) {
-                            handleIncomingFrame(ws, secret, text);
+                            handleIncomingFrame(ws, secret, text, authReconnectGen);
                         }
 
                         @Override
@@ -168,7 +178,7 @@ public final class ChaosRelayService extends Service {
         netThread.start();
     }
 
-    private void handleIncomingFrame(Rfc6455TlsWebSocket ws, String secret, String rawText) {
+    private void handleIncomingFrame(Rfc6455TlsWebSocket ws, String secret, String rawText, long authReconnectGen) {
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
         try {
@@ -211,6 +221,13 @@ public final class ChaosRelayService extends Service {
                         .put("sealed", SealedConfig.SEALED_MODE);
                 ws.sendText(auth.toString());
             } else if ("authed".equals(type)) {
+                if (authReconnectGen >= 0L) {
+                    synchronized (reconnectLock) {
+                        if (explicitReconnectGen == authReconnectGen) {
+                            explicitReconnectPending.set(false);
+                        }
+                    }
+                }
                 String serverNick = msg.optString("nickname", "").trim();
                 if (!serverNick.isEmpty() && !serverNick.equals(cfg.deviceNickname())) {
                     cfg.setDeviceNickname(serverNick);
@@ -672,6 +689,10 @@ public final class ChaosRelayService extends Service {
 
     private void stopEverything() {
         running.set(false);
+        synchronized (reconnectLock) {
+            explicitReconnectGen++;
+            explicitReconnectPending.set(false);
+        }
         Rfc6455TlsWebSocket s = activeSocket;
         activeSocket = null;
         if (s != null) {

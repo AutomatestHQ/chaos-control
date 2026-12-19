@@ -835,12 +835,9 @@ def verify_owner_identifier(owner_identifier: str, lock_dict: dict[str, Any]) ->
 
 def _write_secret_file(path: Path, content: bytes | str) -> None:
     raw = content.encode("utf-8") if isinstance(content, str) else content
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+    from core.safe_fs import atomic_write_regular_file
+
+    atomic_write_regular_file(path, raw, mode=0o600)
 
 
 def _coerce_e2ee_key(key_input: bytes | str) -> bytes:
@@ -1215,10 +1212,13 @@ def seal_task_envelope(
 
 
 def _safe_digest_eq(a: Any, b: Any) -> bool:
-    """UTF-8 constant-time equality that rejects non-strings without raising UnicodeEncodeError."""
+    """UTF-8 constant-time equality that rejects non-strings and lone surrogates."""
     if not isinstance(a, str) or not isinstance(b, str):
         return False
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    try:
+        return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
 
 
 def _require_non_bool_int(val: Any, field: str) -> int:

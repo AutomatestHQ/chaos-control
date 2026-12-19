@@ -120,11 +120,11 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
                 ("windows", "uiautomation-dotnet-user-token"),
                 ("macos", "axuielement-osascript"),
             ):
-                seen_calls: list[tuple[list[str], dict[str, str]]] = []
+                seen_calls: list[tuple[list[str], str]] = []
 
-                def _fake_runner(argv: list[str], *, env_extra: dict[str, str] | None = None) -> dict[str, Any]:
-                    seen_calls.append((list(argv), dict(env_extra or {})))
-                    req = json.loads((env_extra or {}).get("CHAOS_UI_REQ", "{}"))
+                def _fake_runner(argv: list[str], *, stdin_text: str | None = None) -> dict[str, Any]:
+                    seen_calls.append((list(argv), stdin_text or ""))
+                    req = json.loads(stdin_text or "{}")
                     return {
                         "returncode": 0,
                         "stdout": json.dumps({
@@ -154,7 +154,7 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
                 self.assertFalse(res["focus_stolen"])
                 self.assertEqual(res["driver"], expected_driver)
                 self.assertEqual(len(seen_calls), 1)
-                self.assertEqual(json.loads(seen_calls[-1][1]["CHAOS_UI_REQ"])["selector"], "#submit-btn")
+                self.assertEqual(json.loads(seen_calls[-1][1])["selector"], "#submit-btn")
 
                 g_res = exe.execute_step({
                     "cmd": "desktop.guide_annotate",

@@ -10,6 +10,7 @@ import errno
 import hmac
 import json
 import os
+import secrets
 import stat
 import tempfile
 from pathlib import Path
@@ -72,6 +73,29 @@ def open_regular_write(path: str | Path, mode: int = 0o600, flags: int = 0) -> i
         raise
 
 
+def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_size > limit:
+        return None
+    chunks: list[bytes] = []
+    total = 0
+    target_read = limit + 1
+    while total < target_read:
+        try:
+            chunk = os.read(fd, min(65536, target_read - total))
+        except BlockingIOError:
+            return None
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > limit:
+            return None
+    return b"".join(chunks)
+
+
 def read_regular_file(path: str | Path, limit: int = 65536) -> bytes | None:
     """Read up to `limit` bytes from a regular file without following symlinks or blocking.
 
@@ -91,50 +115,103 @@ def read_regular_file(path: str | Path, limit: int = 65536) -> bytes | None:
             return None
         raise
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        if st.st_size > limit:
-            return None
-        chunks: list[bytes] = []
-        total = 0
-        target_read = limit + 1
-        while total < target_read:
-            try:
-                chunk = os.read(fd, min(65536, target_read - total))
-            except BlockingIOError:
-                return None
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > limit:
-                return None
-        return b"".join(chunks)
+        return _read_fd_bounded(fd, limit)
     finally:
         os.close(fd)
 
 
-def atomic_write_regular_file(path: str | Path, data: bytes, mode: int = 0o600) -> None:
-    """Atomically write `data` to `path` (`mkstemp` -> `fchmod` -> `fsync` -> `os.replace` -> dir `fsync`)."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _fsync_dir_fd(dfd: int) -> None:
+    try:
+        os.fsync(dfd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise
+
+
+def _write_all_and_sync(fd: int, data: bytes, mode: int) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write")
+        written += n
     if os.name == "posix":
-        os.chmod(target.parent, 0o700)
-    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp-chaos-")
-    tmp_path = Path(tmp_name)
+        os.fchmod(fd, mode)
+    os.fsync(fd)
+
+
+def _supports_posix_dirfd() -> bool:
+    return (
+        os.name == "posix"
+        and os.open in os.supports_dir_fd
+        and os.rename in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+    )
+
+
+def atomic_write_regular_file(
+    path: str | Path,
+    data: bytes,
+    mode: int = 0o600,
+    *,
+    parent_mode: int | None = None,
+) -> None:
+    """Atomically write `data` to `path` (`dirfd` -> optional `fchmod` -> temp write -> `fchmod` -> `fsync` -> `os.replace` -> dir `fsync`)."""
+    target = Path(path)
+    if not target.name or target.name in (".", ".."):
+        raise ValueError(f"Invalid target filename: {target.name!r}")
+    parent = target.parent
+    if not (parent.exists() or parent.is_symlink()):
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    if _supports_posix_dirfd():
+        dfd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        tmp_name: str | None = None
+        try:
+            if parent_mode is not None:
+                os.fchmod(dfd, parent_mode)
+            fd = -1
+            for _ in range(16):
+                cand = f".tmp-chaos-{secrets.token_hex(12)}"
+                try:
+                    fd = os.open(
+                        cand,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
+                        mode,
+                        dir_fd=dfd,
+                    )
+                    tmp_name = cand
+                    break
+                except FileExistsError:
+                    continue
+            if fd < 0 or tmp_name is None:
+                raise OSError(errno.EEXIST, "Failed to allocate unique temporary file")
+            try:
+                _write_all_and_sync(fd, data, mode)
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, target.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            tmp_name = None
+            _fsync_dir_fd(dfd)
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dfd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.close(dfd)
+        return
+
+    fd, tmp_str = tempfile.mkstemp(dir=parent, prefix=".tmp-chaos-")
+    tmp_path = Path(tmp_str)
     try:
         try:
-            view = memoryview(data)
-            written = 0
-            while written < len(view):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError(errno.EIO, "short write")
-                written += n
-            if os.name == "posix":
-                os.fchmod(fd, mode)
-            os.fsync(fd)
+            _write_all_and_sync(fd, data, mode)
         finally:
             os.close(fd)
         os.replace(tmp_path, target)
@@ -160,28 +237,105 @@ def consume_control_marker(
     expected_lease_id: str | None = None,
     limit: int = 4096,
 ) -> bool:
-    """Safely read and unlink a control/interrupt marker without following symlinks or blocking.
+    """Atomically claim, safely read, and unlink a control/interrupt marker without following symlinks or blocking.
 
     Always removes non-directory entries at `path` (including symlinks, FIFOs,
     oversized files, corrupt JSON, and stale epoch/lease markers). Returns `True`
     only when a valid regular-file marker matches all requested expectations.
     """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit must be a non-negative integer")
     target = Path(path)
-    try:
-        lstat = os.lstat(target)
-    except FileNotFoundError:
-        return False
-    if stat.S_ISDIR(lstat.st_mode):
+    if not target.name or target.name in (".", ".."):
         return False
 
-    raw = read_regular_file(target, limit=limit)
-    try:
-        os.unlink(target)
-        fsync_parent_dir(target)
-    except FileNotFoundError:
-        pass
-    except IsADirectoryError:
-        return False
+    raw: bytes | None = None
+    if _supports_posix_dirfd():
+        try:
+            dfd = os.open(target.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno in _NON_REGULAR_OPEN_ERRNOS:
+                return False
+            raise
+        claimed_name: str | None = None
+        placeholder_created = False
+        try:
+            try:
+                lstat = os.stat(target.name, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            if stat.S_ISDIR(lstat.st_mode):
+                return False
+            # Pre-create an empty regular file so rename(dir, file) fails atomically with EISDIR.
+            for _ in range(16):
+                cand = f".claimed-{os.getpid()}-{secrets.token_hex(12)}"
+                try:
+                    pfd = os.open(
+                        cand,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
+                        0o600,
+                        dir_fd=dfd,
+                    )
+                    os.close(pfd)
+                    claimed_name = cand
+                    placeholder_created = True
+                    break
+                except FileExistsError:
+                    continue
+            if claimed_name is None:
+                return False
+            try:
+                os.replace(target.name, claimed_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except (FileNotFoundError, IsADirectoryError):
+                return False
+            try:
+                rfd = os.open(
+                    claimed_name,
+                    os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                    dir_fd=dfd,
+                )
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                if exc.errno in _NON_REGULAR_OPEN_ERRNOS:
+                    raw = None
+                else:
+                    raise
+            else:
+                try:
+                    raw = _read_fd_bounded(rfd, limit)
+                finally:
+                    os.close(rfd)
+        finally:
+            if placeholder_created and claimed_name is not None:
+                try:
+                    os.unlink(claimed_name, dir_fd=dfd)
+                except FileNotFoundError:
+                    pass
+                _fsync_dir_fd(dfd)
+            os.close(dfd)
+    else:
+        try:
+            lstat = os.lstat(target)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISDIR(lstat.st_mode):
+            return False
+        claimed_path = target.with_name(f".claimed-{os.getpid()}-{secrets.token_hex(12)}")
+        try:
+            os.replace(target, claimed_path)
+        except (FileNotFoundError, IsADirectoryError):
+            return False
+        try:
+            raw = read_regular_file(claimed_path, limit=limit)
+        finally:
+            try:
+                os.unlink(claimed_path)
+                fsync_parent_dir(target)
+            except FileNotFoundError:
+                pass
 
     if raw is None or not raw:
         return False
@@ -201,9 +355,12 @@ def consume_control_marker(
         actual_lease = doc.get("lease_id", doc.get("campaign_id"))
         if not isinstance(actual_lease, str):
             return False
-        if not hmac.compare_digest(
-            actual_lease.encode("utf-8"), expected_lease_id.encode("utf-8")
-        ):
+        try:
+            if not hmac.compare_digest(
+                actual_lease.encode("utf-8"), expected_lease_id.encode("utf-8")
+            ):
+                return False
+        except UnicodeEncodeError:
             return False
 
     return True

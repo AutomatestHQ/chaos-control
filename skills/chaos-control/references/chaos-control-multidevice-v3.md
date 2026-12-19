@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: MIT -->
 # ChaosControl v3.2 Multi-Device Protocol & Action Reference
 
 Reference for `ChaosControl v3.2.0` (`APP_VERSION="3.2.0"`, `APP_VERSION_CODE=34`, `MAX_APPROVALS=1`).
@@ -8,7 +9,7 @@ Reference for `ChaosControl v3.2.0` (`APP_VERSION="3.2.0"`, `APP_VERSION_CODE=34
 - Slots:
   - `mobile`: Android (`versionCode=34`), outbound TLS WSS to `relay-server/chaos_control_relay.py` (`?role=phone&slot=mobile&nickname=...&platform=android`, optional `&reconnect=1` on explicit user start only).
   - `desktop`: Linux (`AT-SPI2` + Wayland Portal `restore_token` / `libei`), Windows (user-token `.NET UIAutomation`), or macOS (`AXUIElement` / `osascript`).
-- Live desktop adapters run static scripts (`shell=False`, bounded timeout) receiving request JSON through `CHAOS_UI_REQ` env — never interpolated into script text — and return `UNSUPPORTED_BACKEND` / `BACKEND_EXEC_FAILED` when unavailable instead of synthetic `ok: true` stubs.
+- Live desktop adapters run static scripts (`shell=False`, bounded timeout, `python3 -I` on Linux) receiving request JSON through `stdin` — never interpolated into script text or environment variables — and return `UNSUPPORTED_BACKEND` / `BACKEND_EXEC_FAILED` when unavailable instead of synthetic `ok: true` stubs.
 
 ## 2. Desktop Primitives (`target_slot="desktop"`)
 

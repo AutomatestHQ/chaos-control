@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.device_registry import validate_nickname  # noqa: E402
+from core.safe_fs import atomic_write_regular_file  # noqa: E402
 from core.version import APP_VERSION  # noqa: E402
 
 LEGACY_V1_SYSTEMD_UNITS: tuple[str, ...] = (
@@ -183,13 +184,7 @@ def write_service_manifest(
         workspace_root=workspace_root,
         relay_url=relay_url,
     )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, content.encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.chmod(target, 0o600)
+    atomic_write_regular_file(target, content.encode("utf-8"), mode=0o600)
     return {
         "ok": True,
         "platform": platform_name.strip().lower(),

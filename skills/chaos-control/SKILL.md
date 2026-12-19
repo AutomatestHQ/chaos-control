@@ -1,6 +1,7 @@
 ---
 name: "chaos-control"
 description: "Canonical ChaosControl v3.2 multi-device execution contract enforcing ChaosEnvelope v3, BatchApprovalLease, and the Hard Single-Upfront-Approval Law (MAX_APPROVALS = 1)."
+license: "MIT"
 ---
 
 # ChaosControl v3.2 Execution Skill

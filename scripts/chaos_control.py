@@ -67,6 +67,7 @@ from core.device_registry import (  # noqa: E402
 )
 from core.learning_engine import LearningEngine  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
+from core.safe_fs import atomic_write_regular_file  # noqa: E402
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
@@ -107,13 +108,7 @@ def _load_verify_bundle_mod() -> Any:
 
 def _write_0600(path: Path, data: bytes | str) -> None:
     raw = data.encode("utf-8") if isinstance(data, str) else data
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, raw)
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+    atomic_write_regular_file(path, raw, mode=0o600)
 
 
 def _resolve_signing_keystore(
@@ -1247,7 +1242,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
             if "readiness" not in item:
                 if d.get("slot") == "desktop":
                     try:
-                        bridge = _load_desktop_bridge()
+                        bridge = _load_desktop_daemon_mod()._bridge
                         adapter = bridge.select_os_ui_adapter(d.get("platform") or None)
                         item["readiness"] = adapter.readiness_probe()
                     except Exception:
