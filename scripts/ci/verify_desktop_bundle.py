@@ -11,10 +11,12 @@ rejection, and unconditional preservation of secrets & `chaos-terminal.service`.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -65,7 +67,126 @@ EXCLUDED_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def _supports_posix_dirfd() -> bool:
+    return (
+        os.name == "posix"
+        and os.open in os.supports_dir_fd
+        and os.rename in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+
+
+def _assert_no_symlink_components_under(root: Path, target: Path) -> None:
+    """Reject symlink or non-directory intermediates and non-regular leaves under root."""
+    rel = target.relative_to(root)
+    if not rel.parts:
+        raise ValueError(f"Invalid destination equal to bundle root: {target}")
+    cur = root
+    for idx, part in enumerate(rel.parts):
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink component in desktop bundle output: {cur}")
+        try:
+            st = cur.lstat()
+        except FileNotFoundError:
+            return
+        if idx < len(rel.parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Refusing non-directory intermediate in desktop bundle output: {cur}")
+        elif not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular destination in desktop bundle output: {cur}")
+
+
+def _write_all_and_sync(fd: int, data: bytes, mode: int) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write copying bundle file")
+        written += n
+    if os.name == "posix":
+        os.fchmod(fd, mode)
+    os.fsync(fd)
+
+
+def _atomic_write_regular(dst: Path, data: bytes, mode: int) -> None:
+    """Atomically write data via O_CREAT|O_EXCL|O_NOFOLLOW temp + fstat + fsync + os.replace."""
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink destination: {dst}")
+    try:
+        st = dst.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing to overwrite non-regular destination: {dst}")
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if _supports_posix_dirfd():
+        dfd = os.open(dst.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        tmp_name: str | None = None
+        try:
+            wfd = -1
+            for _ in range(16):
+                cand = f".tmp-bundle-{secrets.token_hex(12)}"
+                try:
+                    wfd = os.open(
+                        cand,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                        mode,
+                        dir_fd=dfd,
+                    )
+                    tmp_name = cand
+                    break
+                except FileExistsError:
+                    continue
+            if wfd < 0 or tmp_name is None:
+                raise OSError(errno.EEXIST, "Failed to allocate unique temporary bundle file")
+            try:
+                if not stat.S_ISREG(os.fstat(wfd).st_mode):
+                    raise ValueError(f"Refusing non-regular temporary bundle file: {dst}")
+                _write_all_and_sync(wfd, data, mode)
+            finally:
+                os.close(wfd)
+            os.replace(tmp_name, dst.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            tmp_name = None
+            try:
+                os.fsync(dfd)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+                    raise
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dfd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.close(dfd)
+        return
+
+    fd, tmp_str = tempfile.mkstemp(dir=dst.parent, prefix=".tmp-bundle-")
+    tmp_path = Path(tmp_str)
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"Refusing non-regular temporary bundle file: {dst}")
+            _write_all_and_sync(fd, data, mode)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _assert_regular_nofollow(path: Path, *, label: str, required: bool = False) -> bool:
@@ -83,7 +204,7 @@ def _assert_regular_nofollow(path: Path, *, label: str, required: bool = False) 
     return True
 
 
-def _copy_regular_nofollow(src: Path, dst: Path) -> None:
+def _copy_regular_nofollow(src: Path, dst: Path, *, mode: int | None = None) -> None:
     """Copy a regular file without following symlinks or blocking on FIFOs."""
     if src.is_symlink():
         raise ValueError(f"Refusing symlink file in desktop bundle: {src}")
@@ -99,26 +220,11 @@ def _copy_regular_nofollow(src: Path, dst: Path) -> None:
                 break
             chunks.append(chunk)
         data = b"".join(chunks)
-        mode = stat.S_IMODE(st.st_mode)
+        dst_mode = (0o755 if (st.st_mode & stat.S_IXUSR) else 0o644) if mode is None else mode
     finally:
         os.close(rfd)
 
-    if dst.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink destination: {dst}")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    wfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW | _O_CLOEXEC, mode)
-    try:
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            n = os.write(wfd, view[written:])
-            if n <= 0:
-                raise OSError("short write copying bundle file")
-            written += n
-        if os.name == "posix":
-            os.fchmod(wfd, mode)
-    finally:
-        os.close(wfd)
+    _atomic_write_regular(dst, data, dst_mode)
 
 
 def _is_excluded_rel(parts: tuple[str, ...]) -> bool:
@@ -144,7 +250,10 @@ def sha256_file(path: Path) -> str:
 def build_desktop_bundle(repo_root: Path, output_dir: Path) -> dict[str, Any]:
     """Assemble a clean desktop bundle directory and deterministic sorted SHA256SUMS.txt."""
     src_root = Path(repo_root).expanduser().resolve()
-    out_root = Path(output_dir).expanduser().resolve()
+    out_raw = Path(output_dir).expanduser()
+    if out_raw.is_symlink():
+        raise ValueError(f"Refusing symlink output directory: {out_raw}")
+    out_root = out_raw.resolve()
 
     for req in REQUIRED_CORE_FILES:
         _assert_regular_nofollow(src_root / req, label="core file", required=True)
@@ -157,7 +266,9 @@ def build_desktop_bundle(repo_root: Path, output_dir: Path) -> dict[str, Any]:
         src_f = src_root / fname
         if _assert_regular_nofollow(src_f, label="top-level file"):
             dst_f = out_root / fname
-            _copy_regular_nofollow(src_f, dst_f)
+            _assert_no_symlink_components_under(out_root, dst_f)
+            exe_mode = 0o755 if fname in ("chaos-control", "upgrade-desktop.sh") else None
+            _copy_regular_nofollow(src_f, dst_f, mode=exe_mode)
             copied_rels.add(fname)
 
     for dname in BUNDLE_DIRS:
@@ -188,18 +299,15 @@ def build_desktop_bundle(repo_root: Path, output_dir: Path) -> dict[str, Any]:
                     raise ValueError(f"Refusing non-regular file in desktop bundle: {src_f}")
                 rel = src_f.relative_to(src_root).as_posix()
                 dst_f = out_root / rel
+                _assert_no_symlink_components_under(out_root, dst_f)
                 _copy_regular_nofollow(src_f, dst_f)
                 copied_rels.add(rel)
-
-    for exe_name in ("chaos-control", "upgrade-desktop.sh"):
-        exe_path = out_root / exe_name
-        if exe_path.is_file():
-            exe_path.chmod(exe_path.stat().st_mode | 0o755)
 
     sorted_rels = sorted(copied_rels)
     sum_lines = [f"{sha256_file(out_root / rel)}  {rel}" for rel in sorted_rels]
     manifest_path = out_root / "SHA256SUMS.txt"
-    manifest_path.write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+    _assert_no_symlink_components_under(out_root, manifest_path)
+    _atomic_write_regular(manifest_path, ("\n".join(sum_lines) + "\n").encode("utf-8"), 0o644)
 
     return {
         "ok": True,
@@ -419,13 +527,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.output_dir:
         ap.error("Specify --verify-temp or --output-dir")
 
-    out_dir = Path(args.output_dir).expanduser().resolve()
+    out_raw = Path(args.output_dir).expanduser()
     if args.verify_only:
+        out_dir = out_raw.resolve()
         info = verify_bundle_manifest(out_dir)
         print(f"[PASS] Verified desktop bundle ({info['verified_count']} files) at {out_dir}")
         return 0
 
-    build_desktop_bundle(repo_root, out_dir)
+    build_desktop_bundle(repo_root, out_raw)
+    out_dir = out_raw.resolve()
     info = verify_bundle_manifest(out_dir)
     print(f"[PASS] Built & verified desktop bundle ({info['verified_count']} files) at {out_dir}")
     return 0

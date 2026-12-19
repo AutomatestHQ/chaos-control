@@ -39,7 +39,7 @@ DEFAULT_SOURCE_DATE_EPOCH = 315532800
 MAX_SOURCE_DATE_EPOCH = 2**32 - 1
 _EPOCH_RE = re.compile(r"[0-9]+")
 _JAVA_TOKEN_RE = re.compile(
-    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\r\n]*|/\*[\s\S]*?\*/|/\*[\s\S]*'
+    r'"""[\s\S]*?"""|"""[\s\S]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|\'(?:\\[^\r\n]|[^\'\\\r\n])*\'|//[^\r\n]*|/\*[\s\S]*?\*/|/\*[\s\S]*'
 )
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -81,6 +81,12 @@ SEALED_DEFAULTS_FIELDS: tuple[str, ...] = (
     "DEFAULT_E2EE_KEY_HEX",
     "DEFAULT_DEVICE_NICKNAME",
     "DEFAULT_DEVICE_SPKI_SHA256",
+)
+
+SEALED_DEFAULTS_ALIASES: tuple[tuple[str, str], ...] = (
+    ("DEFAULT_RELAY_WS_URL", "DEFAULT_WS_URL"),
+    ("DEFAULT_RELAY_SECRET_HEX", "DEFAULT_SECRET_HEX"),
+    ("DEFAULT_E2EE_MASTER_KEY_HEX", "DEFAULT_E2EE_KEY_HEX"),
 )
 
 
@@ -310,7 +316,12 @@ def _verify_android_unsealed(android_dir: Path) -> None:
     )
 
     s_raw, _ = _read_regular_nofollow(sealed_cfg)
-    s_clean = _strip_java_comments(s_raw.decode("utf-8"))
+    s_text = s_raw.decode("utf-8")
+    if '"""' in s_text:
+        raise ValueError("Refusing Java text block delimiter in SealedConfig.java")
+    if "\\u" in s_text:
+        raise ValueError("Refusing Unicode escape sequence in SealedConfig.java")
+    s_clean = _strip_java_comments(s_text)
     if re.search(r"\bSEALED_MODE\s*=\s*true\b", s_clean):
         raise ValueError("Refusing to package Android source with SEALED_MODE = true")
     exact_sealed_false = re.findall(
@@ -334,7 +345,12 @@ def _verify_android_unsealed(android_dir: Path) -> None:
             )
 
     d_raw, _ = _read_regular_nofollow(defaults_cfg)
-    d_clean = _strip_java_comments(d_raw.decode("utf-8"))
+    d_text = d_raw.decode("utf-8")
+    if '"""' in d_text:
+        raise ValueError("Refusing Java text block delimiter in SealedPairingDefaults.java")
+    if "\\u" in d_text:
+        raise ValueError("Refusing Unicode escape sequence in SealedPairingDefaults.java")
+    d_clean = _strip_java_comments(d_text)
     for field_name in SEALED_DEFAULTS_FIELDS:
         exact_empty = re.findall(
             rf'\bstatic\s+final\s+String\s+{field_name}\s*=\s*""\s*;',
@@ -344,6 +360,16 @@ def _verify_android_unsealed(android_dir: Path) -> None:
         if len(exact_empty) != 1 or len(all_assigns) != 1:
             raise ValueError(
                 f"Refusing to package Android source unless {field_name} is declared once as empty string literal"
+            )
+    for alias_name, target_name in SEALED_DEFAULTS_ALIASES:
+        exact_alias = re.findall(
+            rf"\bstatic\s+final\s+String\s+{alias_name}\s*=\s*{target_name}\s*;",
+            d_clean,
+        )
+        all_alias_assigns = re.findall(rf"\b{alias_name}\s*=", d_clean)
+        if len(exact_alias) != 1 or len(all_alias_assigns) != 1:
+            raise ValueError(
+                f"Refusing to package Android source unless {alias_name} is declared once as alias to {target_name}"
             )
 
     for cur_root, dirnames, filenames in os.walk(android_dir, followlinks=False):

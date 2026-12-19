@@ -71,10 +71,11 @@ chmod 0700 ~/.chaos-control/bus ~/.chaos-control/bus/queue ~/.chaos-control/bus/
 ./chaos-control init-and-seal --owner-email "you@example.com" --relay-url "$CHAOS_RELAY_URL" --relay-ws-url "$CHAOS_RELAY_WS_URL" --relay-secret-env CHAOS_RELAY_SECRET --device-nickname phone --output dist/chaos-control-owner.apk && \
 ./chaos-control enroll-desktop --nickname desktop --platform "$CHAOS_PLATFORM" --relay-url "$CHAOS_RELAY_URL" --install-service && \
 (if [ "$CHAOS_PLATFORM" = linux ]; then systemctl --user daemon-reload && systemctl --user enable --now chaos-control-desktop.service; fi) && \
+mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control && \
 ./chaos-control doctor
 ```
 
-*Note: On headless Linux runners without a `systemd --user` session, omit the `systemctl` line and run `./chaos-control doctor --skip-systemd`. When installing from the verified desktop release tarball (`chaos-control-desktop-v4.0.0.tar.gz`) instead of a git clone, run `./upgrade-desktop.sh` to verify `SHA256SUMS.txt` and create the `~/.local/bin/chaos-control` wrapper; from a git clone directly, optionally symlink `mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control`.*
+*Note: On headless Linux runners without a `systemd --user` session, omit the `systemctl` line and run `./chaos-control doctor --skip-systemd`. When installing from the verified desktop release tarball (`chaos-control-desktop-v4.0.0.tar.gz`) instead of a git clone, run `./upgrade-desktop.sh` to verify `SHA256SUMS.txt` and create the `~/.local/bin/chaos-control` wrapper; from a git clone directly, symlink `mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control`.*
 
 ## Launch & Owner-Gate Checklists (`#44`, `#46`, `#31`)
 

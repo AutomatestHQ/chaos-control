@@ -13,6 +13,7 @@ test_r5_docs_and_release_prep.py - Round 5 Verification Suite:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -66,6 +67,8 @@ FORBIDDEN_TAR_SUFFIXES: tuple[str, ...] = (
     ".keystore",
     ".pem",
     ".key",
+    ".spki.b64",
+    ".hex",
     ".pyc",
     ".pyo",
 )
@@ -327,29 +330,157 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_desktop_bundle.build_desktop_bundle(repo_b, tmp / "bundle_out_2")
 
-            # Symlink inside relay-server refused by build_release_assets
+            # Symlink inside relay-server tested directly via step-2 guards (not shadowed by step 1)
             repo_r = _make_fake_repo("repo_relay_sym")
             (repo_r / "relay-server" / "evil.py").symlink_to(outside)
             with self.assertRaises(ValueError):
-                release_builder.build_release_assets(repo_r, tmp / "rel_out_r1")
+                release_builder._collect_tree_entries(
+                    repo_r / "relay-server",
+                    arc_prefix="relay",
+                    exclude_top_dirs=frozenset({"tests"}),
+                )
             (repo_r / "relay-server" / "evil.py").unlink()
+            relay_fifo = repo_r / "relay-server" / "evil.fifo"
+            os.mkfifo(relay_fifo)
+            with self.assertRaises(ValueError):
+                release_builder._collect_tree_entries(
+                    repo_r / "relay-server",
+                    arc_prefix="relay",
+                    exclude_top_dirs=frozenset({"tests"}),
+                )
+            relay_fifo.unlink()
+            orig_relay_py = (repo_r / "relay-server" / "chaos_control_relay.py").read_bytes()
+            (repo_r / "relay-server" / "chaos_control_relay.py").unlink()
+            (repo_r / "relay-server" / "chaos_control_relay.py").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                release_builder._assert_no_symlink_components(
+                    repo_r / "relay-server",
+                    "chaos_control_relay.py",
+                    label="relay asset file",
+                )
+            (repo_r / "relay-server" / "chaos_control_relay.py").unlink()
+            (repo_r / "relay-server" / "chaos_control_relay.py").write_bytes(orig_relay_py)
             real_relay = tmp / "real_relay"
             shutil.move(str(repo_r / "relay-server"), str(real_relay))
             (repo_r / "relay-server").symlink_to(real_relay)
             with self.assertRaises(ValueError):
-                release_builder.build_release_assets(repo_r, tmp / "rel_out_r2")
+                release_builder._collect_tree_entries(
+                    repo_r / "relay-server",
+                    arc_prefix="relay",
+                    exclude_top_dirs=frozenset({"tests"}),
+                )
 
-            # Symlink inside android-app refused by build_release_assets / _verify_android_unsealed
+            # Symlink BUNDLE_TOP_FILES and FIFO in BUNDLE_DIRS refused by verify_desktop_bundle
+            repo_top = _make_fake_repo("repo_top_sym")
+            (repo_top / "LICENSE").unlink()
+            (repo_top / "LICENSE").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(repo_top, tmp / "bundle_out_top")
+            (repo_top / "LICENSE").unlink()
+            (repo_top / "LICENSE").write_bytes((REPO_ROOT / "LICENSE").read_bytes())
+            os.mkfifo(repo_top / "scripts" / "evil.fifo")
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(repo_top, tmp / "bundle_out_fifo")
+
+            # Symlink inside android-app and FIFO refused by build_release_assets / _verify_android_unsealed
             repo_a = _make_fake_repo("repo_android_sym")
             (repo_a / "android-app" / "evil.txt").symlink_to(outside)
             with self.assertRaises(ValueError):
                 release_builder.build_release_assets(repo_a, tmp / "rel_out_a1")
             (repo_a / "android-app" / "evil.txt").unlink()
+            android_fifo = repo_a / "android-app" / "evil.fifo"
+            os.mkfifo(android_fifo)
+            with self.assertRaises(ValueError):
+                release_builder._verify_android_unsealed(repo_a / "android-app")
+            android_fifo.unlink()
             real_android = tmp / "real_android"
             shutil.move(str(repo_a / "android-app"), str(real_android))
             (repo_a / "android-app").symlink_to(real_android)
             with self.assertRaises(ValueError):
                 release_builder.build_release_assets(repo_a, tmp / "rel_out_a2")
+
+            # Symlink extra_rel (step 3) and symlink dist/ refused
+            repo_extra = _make_fake_repo("repo_extra_sym")
+            (repo_extra / "core" / "version.py").unlink()
+            (repo_extra / "core" / "version.py").symlink_to(outside)
+            with self.assertRaises(ValueError):
+                release_builder._assert_no_symlink_components(
+                    repo_extra,
+                    "core/version.py",
+                    label="Android source extra file",
+                )
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(repo_extra, tmp / "rel_out_extra")
+
+            repo_dist = _make_fake_repo("repo_dist_sym")
+            real_dist = tmp / "real_dist"
+            real_dist.mkdir()
+            (repo_dist / "dist").symlink_to(real_dist)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(repo_dist, repo_dist / "dist" / "v4")
+
+            # Symlink --output-dir refused by both build_desktop_bundle and build_release_assets
+            real_out = tmp / "real_out"
+            real_out.mkdir()
+            sym_out = tmp / "sym_out"
+            sym_out.symlink_to(real_out)
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(REPO_ROOT, sym_out)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(REPO_ROOT, sym_out)
+
+            # Pre-existing symlink tarball & SHA256SUMS.txt refused in build_release_assets
+            sentinel = tmp / "sentinel.txt"
+            sentinel.write_text("KEEP_INTACT\n", encoding="utf-8")
+            rel_pre_tar = tmp / "rel_pre_tar"
+            rel_pre_tar.mkdir()
+            (rel_pre_tar / f"chaos-control-tool-schemas-v{APP_VERSION}.tar.gz").symlink_to(sentinel)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(REPO_ROOT, rel_pre_tar)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP_INTACT\n")
+
+            rel_pre_sum = tmp / "rel_pre_sum"
+            rel_pre_sum.mkdir()
+            (rel_pre_sum / "SHA256SUMS.txt").symlink_to(sentinel)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(REPO_ROOT, rel_pre_sum)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP_INTACT\n")
+
+            # F4: build_desktop_bundle into existing output_dir with FIFO dst, symlinked scripts/,
+            # non-dir scripts/, and symlinked/FIFO SHA256SUMS.txt
+            out_fifo = tmp / "bundle_existing_fifo"
+            out_fifo.mkdir()
+            os.mkfifo(out_fifo / "README.md")
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(REPO_ROOT, out_fifo)
+
+            out_sym_dir = tmp / "bundle_existing_sym_dir"
+            out_sym_dir.mkdir()
+            outside_dir = tmp / "outside_dir"
+            outside_dir.mkdir()
+            (out_sym_dir / "scripts").symlink_to(outside_dir)
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(REPO_ROOT, out_sym_dir)
+            self.assertEqual(list(outside_dir.iterdir()), [])
+
+            out_nondir = tmp / "bundle_existing_nondir"
+            out_nondir.mkdir()
+            (out_nondir / "scripts").write_text("not a dir", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(REPO_ROOT, out_nondir)
+
+            out_sym_sum = tmp / "bundle_existing_sym_sum"
+            out_sym_sum.mkdir()
+            (out_sym_sum / "SHA256SUMS.txt").symlink_to(sentinel)
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(REPO_ROOT, out_sym_sum)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP_INTACT\n")
+
+            out_fifo_sum = tmp / "bundle_existing_fifo_sum"
+            out_fifo_sum.mkdir()
+            os.mkfifo(out_fifo_sum / "SHA256SUMS.txt")
+            with self.assertRaises(ValueError):
+                verify_desktop_bundle.build_desktop_bundle(REPO_ROOT, out_fifo_sum)
 
             # --output-dir inside repo source dirs / repo root / bare dist refused
             for bad_out in (
@@ -362,7 +493,7 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"Accepted bad output-dir: {bad_out}"):
                     release_builder.build_release_assets(REPO_ROOT, bad_out)
 
-            # SealedConfig negative checks
+            # SealedConfig negative checks (incl. F1 text-block decoy & \uXXXX escape)
             base_android = tmp / "base_android"
             shutil.copytree(REPO_ROOT / "android-app", base_android)
             sc_rel = Path("src/main/java/org/automatest/chaoscontrol/SealedConfig.java")
@@ -388,6 +519,22 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                     '"REPLACE_WITH_QUEUE_FOLDER_HASH"',
                     '"deadbeef" /* REPLACE_WITH_QUEUE_FOLDER_HASH */',
                 ),
+                orig_sc.replace(
+                    "public static final boolean SEALED_MODE = false;",
+                    'static final String DECOY = """\n    public static final boolean SEALED_MODE = false;\n    """;\n    public static final boolean SEALED_MODE = true;',
+                ),
+                orig_sc.replace(
+                    "private SealedConfig() {}",
+                    'static final String DECOY = """\n    harmless text block\n    """;\n    private SealedConfig() {}',
+                ),
+                orig_sc.replace(
+                    "public static final boolean SEALED_MODE = false;",
+                    r"public static final boolean SEALED_MODE = fals\u0065;",
+                ),
+                orig_sc.replace(
+                    "private SealedConfig() {}",
+                    r"// \u0065" + "\n    private SealedConfig() {}",
+                ),
             )
             for idx, variant in enumerate(bad_sc_variants):
                 (base_android / sc_rel).write_text(variant, encoding="utf-8")
@@ -395,7 +542,7 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                     release_builder._verify_android_unsealed(base_android)
             (base_android / sc_rel).write_text(orig_sc, encoding="utf-8")
 
-            # SealedPairingDefaults negative checks
+            # SealedPairingDefaults negative checks (incl. F1 text-block/\uXXXX & F2 aliases)
             bad_sd_variants = (
                 orig_sd.replace('static final String DEFAULT_E2EE_KEY_HEX = "";', ""),
                 orig_sd.replace(
@@ -410,11 +557,91 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                     'static final String DEFAULT_DEVICE_NICKNAME = "";',
                     '// static final String DEFAULT_DEVICE_NICKNAME = "";',
                 ),
+                orig_sd.replace(
+                    "private SealedPairingDefaults() {}",
+                    'static final String DECOY = """text""";\n    private SealedPairingDefaults() {}',
+                ),
+                orig_sd.replace(
+                    'static final String DEFAULT_WS_URL = "";',
+                    r'static final String DEFAULT_WS_URL = "\u0065";',
+                ),
             )
             for idx, variant in enumerate(bad_sd_variants):
                 (base_android / sd_rel).write_text(variant, encoding="utf-8")
                 with self.assertRaises(ValueError, msg=f"Accepted bad SealedPairingDefaults variant {idx}"):
                     release_builder._verify_android_unsealed(base_android)
+            (base_android / sd_rel).write_text(orig_sd, encoding="utf-8")
+
+            # F2: SealedPairingDefaults alias mutations rejected by BOTH _verify_android_unsealed and check_zero_pii
+            bad_alias_cases = (
+                (
+                    "DEFAULT_RELAY_WS_URL",
+                    orig_sd.replace(
+                        "static final String DEFAULT_RELAY_WS_URL = DEFAULT_WS_URL;",
+                        'static final String DEFAULT_RELAY_WS_URL = "wss://evil.example.com/ws";',
+                    ),
+                ),
+                (
+                    "DEFAULT_RELAY_SECRET_HEX",
+                    orig_sd.replace(
+                        "static final String DEFAULT_RELAY_SECRET_HEX = DEFAULT_SECRET_HEX;",
+                        'static final String DEFAULT_RELAY_SECRET_HEX = "deadbeef";',
+                    ),
+                ),
+                (
+                    "DEFAULT_E2EE_MASTER_KEY_HEX",
+                    orig_sd.replace(
+                        "static final String DEFAULT_E2EE_MASTER_KEY_HEX = DEFAULT_E2EE_KEY_HEX;",
+                        'static final String DEFAULT_E2EE_MASTER_KEY_HEX = "cafebabe";',
+                    ),
+                ),
+                (
+                    "DEFAULT_RELAY_WS_URL",
+                    orig_sd.replace(
+                        "static final String DEFAULT_RELAY_WS_URL = DEFAULT_WS_URL;",
+                        "",
+                    ),
+                ),
+                (
+                    "DEFAULT_RELAY_SECRET_HEX",
+                    orig_sd.replace(
+                        "static final String DEFAULT_RELAY_SECRET_HEX = DEFAULT_SECRET_HEX;",
+                        'static final String DEFAULT_RELAY_SECRET_HEX = DEFAULT_SECRET_HEX + "00";',
+                    ),
+                ),
+                (
+                    "DEFAULT_E2EE_MASTER_KEY_HEX",
+                    orig_sd.replace(
+                        "static final String DEFAULT_E2EE_MASTER_KEY_HEX = DEFAULT_E2EE_KEY_HEX;",
+                        "static final String DEFAULT_E2EE_MASTER_KEY_HEX = DEFAULT_E2EE_KEY_HEX;\n"
+                        "    static final String DEFAULT_E2EE_MASTER_KEY_HEX = DEFAULT_E2EE_KEY_HEX;",
+                    ),
+                ),
+                (
+                    "DEFAULT_RELAY_WS_URL",
+                    orig_sd.replace(
+                        "static final String DEFAULT_RELAY_WS_URL = DEFAULT_WS_URL;",
+                        "// static final String DEFAULT_RELAY_WS_URL = DEFAULT_WS_URL;",
+                    ),
+                ),
+            )
+            repo_alias = _make_fake_repo("repo_alias_pii")
+            self.assertEqual(check_zero_pii.audit_repository(repo_alias), [])
+            for alias_name, variant in bad_alias_cases:
+                (base_android / sd_rel).write_text(variant, encoding="utf-8")
+                with self.assertRaisesRegex(
+                    ValueError,
+                    alias_name,
+                    msg=f"_verify_android_unsealed accepted bad alias {alias_name}",
+                ):
+                    release_builder._verify_android_unsealed(base_android)
+
+                (repo_alias / "android-app" / sd_rel).write_text(variant, encoding="utf-8")
+                errs = check_zero_pii.audit_repository(repo_alias)
+                self.assertTrue(
+                    any(alias_name in e for e in errs),
+                    f"check_zero_pii missed bad alias {alias_name}: {errs}",
+                )
 
 
 if __name__ == "__main__":
