@@ -1,4 +1,4 @@
 """Single-source ChaosControl version constants."""
 
-APP_VERSION = "3.2.0"
-APP_VERSION_CODE = 34
+APP_VERSION = "4.0.0"
+APP_VERSION_CODE = 35

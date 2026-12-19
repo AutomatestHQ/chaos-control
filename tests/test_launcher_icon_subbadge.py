@@ -7,11 +7,17 @@ test_launcher_icon_subbadge.py - ChaosControl v3.1.1 Unified Chaos `CONTROL` Sub
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
+
 ANDROID_MAIN = REPO_ROOT / "android-app" / "src" / "main"
 RES_DIR = ANDROID_MAIN / "res"
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
@@ -30,9 +36,11 @@ class LauncherIconSubBadgeTests(unittest.TestCase):
         self.assertEqual(root.attrib.get("package"), "org.automatest.chaoscontrol")
         version_code = int(root.attrib.get(f"{ANDROID_NS}versionCode", "0"))
         version_name = root.attrib.get(f"{ANDROID_NS}versionName", "")
-        self.assertEqual(version_code, 34)
+        self.assertEqual(version_code, APP_VERSION_CODE)
+        self.assertEqual(version_code, 35)
         self.assertGreater(version_code, 20)
-        self.assertEqual(version_name, "3.2.0")
+        self.assertEqual(version_name, APP_VERSION)
+        self.assertEqual(version_name, "4.0.0")
 
         app_el = root.find("application")
         self.assertIsNotNone(app_el)

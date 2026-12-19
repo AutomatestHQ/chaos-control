@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""
+build_v4_release_assets.py - Deterministic, Secret-Free Release Asset & Checksum Builder.
+
+Generates 4 byte-reproducible release tarballs (zero network calls, zero git tags,
+zero GitHub Release uploads, zero secrets, zero pre-sealed APKs):
+  - chaos-control-desktop-v<APP_VERSION>.tar.gz
+  - chaos-control-relay-v<APP_VERSION>.tar.gz
+  - chaos-control-android-source-v<APP_VERSION>.tar.gz
+  - chaos-control-tool-schemas-v<APP_VERSION>.tar.gz
+plus sorted SHA256SUMS.txt covering all 4 tarballs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core import safe_fs, tool_registry  # noqa: E402
+from core.version import APP_VERSION  # noqa: E402
+from scripts.ci import check_zero_pii, verify_desktop_bundle  # noqa: E402
+
+DEFAULT_SOURCE_DATE_EPOCH = 315532800
+MAX_SOURCE_DATE_EPOCH = 2**32 - 1
+_EPOCH_RE = re.compile(r"[0-9]+")
+_JAVA_TOKEN_RE = re.compile(
+    r'"""[\s\S]*?"""|"""[\s\S]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|\'(?:\\[^\r\n]|[^\'\\\r\n])*\'|//[^\r\n]*|/\*[\s\S]*?\*/|/\*[\s\S]*'
+)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+FORBIDDEN_SUFFIXES: tuple[str, ...] = tuple(
+    dict.fromkeys((*check_zero_pii.FORBIDDEN_SUFFIXES, ".hex"))
+)
+FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
+    "pairing-vault",
+    "mobile_pairing_vault",
+    "release-signing",
+    "gemini-setup-card",
+    "owner_identity_lock",
+    "/playbooks/",
+)
+FORBIDDEN_NAMES: frozenset[str] = frozenset({
+    ".env",
+    "registry.json",
+    "routing_preferences.json",
+    "desktop_relay_config.json",
+    "relay_spki_pins.json",
+    "chaos-control-e2ee-vault-v3.json",
+})
+EXCLUDED_DIR_NAMES: frozenset[str] = verify_desktop_bundle.EXCLUDED_DIRS
+EXCLUDED_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
+
+SEALED_CONFIG_PLACEHOLDERS: tuple[str, ...] = (
+    "OWNER_SUB_PBKDF2_SHA256",
+    "OWNER_ECDSA_SPKI_B64",
+    "RELAY_SPKI_PIN_SHA256",
+    "RELAY_NEXT_SPKI_PIN_SHA256",
+    "QUEUE_FOLDER_HASH",
+)
+
+SEALED_DEFAULTS_FIELDS: tuple[str, ...] = (
+    "DEFAULT_WS_URL",
+    "DEFAULT_SECRET_HEX",
+    "DEFAULT_E2EE_KEY_HEX",
+    "DEFAULT_DEVICE_NICKNAME",
+    "DEFAULT_DEVICE_SPKI_SHA256",
+)
+
+SEALED_DEFAULTS_ALIASES: tuple[tuple[str, str], ...] = (
+    ("DEFAULT_RELAY_WS_URL", "DEFAULT_WS_URL"),
+    ("DEFAULT_RELAY_SECRET_HEX", "DEFAULT_SECRET_HEX"),
+    ("DEFAULT_E2EE_MASTER_KEY_HEX", "DEFAULT_E2EE_KEY_HEX"),
+)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _parse_epoch(raw: str | int | None) -> int:
+    if raw is None or raw == "":
+        env_val = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
+        if not env_val:
+            return DEFAULT_SOURCE_DATE_EPOCH
+        raw = env_val
+    if isinstance(raw, bool):
+        raise ValueError("SOURCE_DATE_EPOCH must be a non-negative integer, not bool")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not _EPOCH_RE.fullmatch(s):
+            raise ValueError(f"SOURCE_DATE_EPOCH must contain only ASCII digits [0-9]+, got {raw!r}")
+        stripped = s.lstrip("0") or "0"
+        if len(stripped) > 10:
+            raise ValueError(f"SOURCE_DATE_EPOCH must be in [0, {MAX_SOURCE_DATE_EPOCH}], got {raw!r}")
+        val = int(stripped, 10)
+    else:
+        raise ValueError(f"SOURCE_DATE_EPOCH must be an integer or ASCII digit string, got {type(raw).__name__}")
+    if val < 0 or val > MAX_SOURCE_DATE_EPOCH:
+        raise ValueError(f"SOURCE_DATE_EPOCH must be in [0, {MAX_SOURCE_DATE_EPOCH}], got {val}")
+    return val
+
+
+def _assert_not_forbidden(rel_posix: str) -> None:
+    low = rel_posix.lower()
+    name = Path(rel_posix).name.lower()
+    padded = f"/{low}"
+    if (
+        low.endswith(FORBIDDEN_SUFFIXES)
+        or any(tok in padded for tok in FORBIDDEN_SUBSTRINGS)
+        or name in FORBIDDEN_NAMES
+        or name.startswith(".env.")
+    ):
+        raise ValueError(f"Refusing forbidden secret/signing/artifact file in release tarball: {rel_posix}")
+
+
+def _read_regular_nofollow(path: Path) -> tuple[bytes, int]:
+    """Read a regular file without following symlinks or blocking on FIFOs; return (bytes, tar_mode)."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink file in release asset tree: {path}")
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file in release asset tree: {path}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        mode = 0o755 if (st.st_mode & stat.S_IXUSR) else 0o644
+        return b"".join(chunks), mode
+    finally:
+        os.close(fd)
+
+
+def _strip_java_comments(text: str) -> str:
+    """Strip Java // and /* */ comments while preserving string and char literals."""
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith("//") or tok.startswith("/*"):
+            return " "
+        return tok
+
+    return _JAVA_TOKEN_RE.sub(_repl, text)
+
+
+def _assert_no_symlink_components(root: Path, rel_path: str, *, label: str) -> Path:
+    """Verify no component under root along rel_path is a symlink and target is a regular file."""
+    cur = root
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing symlink {label} in release asset: {cur}")
+    try:
+        st = cur.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Missing regular {label} for release asset: {cur}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular {label} in release asset: {cur}")
+    return cur
+
+
+def _write_output_file(out_path: Path, data: bytes) -> Path:
+    """Safely write release output file via safe_fs atomic write, rejecting pre-existing symlinks."""
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {out_path}")
+    safe_fs.atomic_write_regular_file(out_path, data, mode=0o644)
+    return out_path
+
+
+def _collect_tree_entries(
+    base_dir: Path,
+    *,
+    arc_prefix: str = "",
+    exclude_top_dirs: frozenset[str] = frozenset(),
+) -> list[tuple[str, Path]]:
+    """Collect regular files under base_dir in sorted POSIX order; fail closed on symlinks."""
+    entries: list[tuple[str, Path]] = []
+    if base_dir.is_symlink():
+        raise ValueError(f"Refusing symlink directory in release asset tree: {base_dir}")
+    if not base_dir.is_dir():
+        raise FileNotFoundError(f"Required directory missing: {base_dir}")
+
+    for cur_root, dirnames, filenames in os.walk(base_dir, followlinks=False):
+        cur_p = Path(cur_root)
+        rel_dir = cur_p.relative_to(base_dir)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            cand = cur_p / d
+            if cand.is_symlink():
+                raise ValueError(f"Refusing symlink directory in release asset tree: {cand}")
+            if d in EXCLUDED_DIR_NAMES:
+                continue
+            if rel_dir == Path(".") and d in exclude_top_dirs:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in sorted(filenames):
+            src = cur_p / fn
+            if src.is_symlink():
+                raise ValueError(f"Refusing symlink file in release asset tree: {src}")
+            if fn.endswith(EXCLUDED_SUFFIXES):
+                continue
+            if not stat.S_ISREG(src.lstat().st_mode):
+                raise ValueError(f"Refusing non-regular file in release asset tree: {src}")
+            rel = src.relative_to(base_dir).as_posix()
+            _assert_not_forbidden(rel)
+            arc_name = f"{arc_prefix}/{rel}" if arc_prefix else rel
+            entries.append((arc_name, src))
+
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _write_deterministic_tar_gz(
+    out_path: Path,
+    *,
+    file_entries: list[tuple[str, Path]] | None = None,
+    memory_entries: list[tuple[str, bytes, int]] | None = None,
+    epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
+) -> Path:
+    """Write a byte-deterministic gzip-compressed tar archive."""
+    items: list[tuple[str, bytes, int]] = []
+    for arc_name, src_path in (file_entries or []):
+        data, mode = _read_regular_nofollow(src_path)
+        items.append((arc_name, data, mode))
+    for arc_name, data, mode in (memory_entries or []):
+        _assert_not_forbidden(arc_name)
+        items.append((arc_name, data, mode))
+
+    items.sort(key=lambda item: item[0])
+    seen_names: set[str] = set()
+    for arc_name, _, _ in items:
+        if arc_name in seen_names:
+            raise ValueError(f"Duplicate archive member path: {arc_name}")
+        seen_names.add(arc_name)
+
+    parent_dirs: set[str] = set()
+    for arc_name, _, _ in items:
+        parts = arc_name.split("/")[:-1]
+        for idx in range(1, len(parts) + 1):
+            parent_dirs.add("/".join(parts[:idx]))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_buf, mtime=0, compresslevel=9) as gz_fh:
+        with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            for dname in sorted(parent_dirs):
+                ti = tarfile.TarInfo(name=dname)
+                ti.type = tarfile.DIRTYPE
+                ti.size = 0
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                ti.mtime = epoch
+                ti.mode = 0o755
+                tf.addfile(ti)
+
+            for arc_name, data, mode in items:
+                ti = tarfile.TarInfo(name=arc_name)
+                ti.type = tarfile.REGTYPE
+                ti.size = len(data)
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                ti.mtime = epoch
+                ti.mode = mode
+                tf.addfile(ti, io.BytesIO(data))
+
+    return _write_output_file(out_path, raw_buf.getvalue())
+
+
+def _verify_android_unsealed(android_dir: Path) -> None:
+    """Fail closed if Android source tree is sealed or contains symlink/signing/secret artifacts."""
+    if android_dir.is_symlink():
+        raise ValueError(f"Refusing symlink directory for Android source tree: {android_dir}")
+    sealed_cfg = _assert_no_symlink_components(
+        android_dir,
+        "src/main/java/org/automatest/chaoscontrol/SealedConfig.java",
+        label="SealedConfig.java",
+    )
+    defaults_cfg = _assert_no_symlink_components(
+        android_dir,
+        "src/main/java/org/automatest/chaoscontrol/SealedPairingDefaults.java",
+        label="SealedPairingDefaults.java",
+    )
+
+    s_raw, _ = _read_regular_nofollow(sealed_cfg)
+    s_text = s_raw.decode("utf-8")
+    if '"""' in s_text:
+        raise ValueError("Refusing Java text block delimiter in SealedConfig.java")
+    if "\\u" in s_text:
+        raise ValueError("Refusing Unicode escape sequence in SealedConfig.java")
+    s_clean = _strip_java_comments(s_text)
+    if re.search(r"\bSEALED_MODE\s*=\s*true\b", s_clean):
+        raise ValueError("Refusing to package Android source with SEALED_MODE = true")
+    exact_sealed_false = re.findall(
+        r"\bpublic\s+static\s+final\s+boolean\s+SEALED_MODE\s*=\s*false\s*;",
+        s_clean,
+    )
+    all_sealed_assigns = re.findall(r"\bSEALED_MODE\s*=", s_clean)
+    if len(exact_sealed_false) != 1 or len(all_sealed_assigns) != 1:
+        raise ValueError("SealedConfig.java must contain exactly one `public static final boolean SEALED_MODE = false;` declaration")
+
+    for field_name in SEALED_CONFIG_PLACEHOLDERS:
+        placeholder = f"REPLACE_WITH_{field_name}"
+        exact_ph = re.findall(
+            rf'\bpublic\s+static\s+final\s+String\s+{field_name}\s*=\s*"{placeholder}"\s*;',
+            s_clean,
+        )
+        all_ph_assigns = re.findall(rf"\b{field_name}\s*=", s_clean)
+        if len(exact_ph) != 1 or len(all_ph_assigns) != 1:
+            raise ValueError(
+                f"SealedConfig.java must declare `{field_name} = \"{placeholder}\";` exactly once"
+            )
+
+    d_raw, _ = _read_regular_nofollow(defaults_cfg)
+    d_text = d_raw.decode("utf-8")
+    if '"""' in d_text:
+        raise ValueError("Refusing Java text block delimiter in SealedPairingDefaults.java")
+    if "\\u" in d_text:
+        raise ValueError("Refusing Unicode escape sequence in SealedPairingDefaults.java")
+    d_clean = _strip_java_comments(d_text)
+    for field_name in SEALED_DEFAULTS_FIELDS:
+        exact_empty = re.findall(
+            rf'\bstatic\s+final\s+String\s+{field_name}\s*=\s*""\s*;',
+            d_clean,
+        )
+        all_assigns = re.findall(rf"\b{field_name}\s*=", d_clean)
+        if len(exact_empty) != 1 or len(all_assigns) != 1:
+            raise ValueError(
+                f"Refusing to package Android source unless {field_name} is declared once as empty string literal"
+            )
+    for alias_name, target_name in SEALED_DEFAULTS_ALIASES:
+        exact_alias = re.findall(
+            rf"\bstatic\s+final\s+String\s+{alias_name}\s*=\s*{target_name}\s*;",
+            d_clean,
+        )
+        all_alias_assigns = re.findall(rf"\b{alias_name}\s*=", d_clean)
+        if len(exact_alias) != 1 or len(all_alias_assigns) != 1:
+            raise ValueError(
+                f"Refusing to package Android source unless {alias_name} is declared once as alias to {target_name}"
+            )
+
+    for cur_root, dirnames, filenames in os.walk(android_dir, followlinks=False):
+        cur_p = Path(cur_root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            cand = cur_p / d
+            if cand.is_symlink():
+                raise ValueError(f"Refusing symlink directory in Android source tree: {cand}")
+            if d in EXCLUDED_DIR_NAMES:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            src = cur_p / fn
+            if src.is_symlink():
+                raise ValueError(f"Refusing symlink file in Android source tree: {src}")
+            if fn.endswith(EXCLUDED_SUFFIXES):
+                continue
+            if not stat.S_ISREG(src.lstat().st_mode):
+                raise ValueError(f"Refusing non-regular file in Android source tree: {src}")
+            rel = src.relative_to(android_dir).as_posix()
+            _assert_not_forbidden(rel)
+
+
+def _canonical_json_bytes(obj: Any) -> bytes:
+    return (json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def build_release_assets(
+    repo_root: Path,
+    output_dir: Path,
+    *,
+    version: str = APP_VERSION,
+    epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
+) -> dict[str, Any]:
+    """Build all 4 deterministic release tarballs and sorted SHA256SUMS.txt."""
+    src_root = Path(repo_root).expanduser().resolve()
+    out_raw = Path(output_dir).expanduser()
+    if out_raw.is_symlink():
+        raise ValueError(f"Refusing symlink --output-dir: {out_raw}")
+    out_root = out_raw.resolve()
+    if (src_root / "dist").is_symlink():
+        raise ValueError(f"Refusing symlink dist/ directory in repo: {src_root / 'dist'}")
+    dist_root = (src_root / "dist").resolve()
+    if out_root == src_root:
+        raise ValueError(f"Refusing --output-dir equal to repo root: {out_root}")
+    if src_root in out_root.parents and dist_root not in out_root.parents:
+        raise ValueError(
+            f"Refusing --output-dir inside repo outside dist/: {out_root} "
+            f"(use a path outside {src_root} or strictly inside {dist_root})"
+        )
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
+        raise ValueError(f"Invalid release version string: {version!r}")
+
+    built_files: list[Path] = []
+
+    # 1. Desktop bundle tarball (reusing verify_desktop_bundle.py)
+    desktop_name = f"chaos-control-desktop-v{version}.tar.gz"
+    desktop_prefix = f"chaos-control-desktop-v{version}"
+    with tempfile.TemporaryDirectory(prefix="cc_rel_desktop_") as td:
+        bundle_dir = Path(td) / "bundle"
+        verify_desktop_bundle.build_desktop_bundle(src_root, bundle_dir)
+        verify_desktop_bundle.verify_bundle_manifest(bundle_dir)
+        desktop_entries = _collect_tree_entries(bundle_dir, arc_prefix=desktop_prefix)
+        built_files.append(
+            _write_deterministic_tar_gz(out_root / desktop_name, file_entries=desktop_entries, epoch=epoch)
+        )
+
+    # 2. Standalone blind relay runtime tarball
+    relay_dir = src_root / "relay-server"
+    if relay_dir.is_symlink():
+        raise ValueError(f"Refusing symlink relay-server directory: {relay_dir}")
+    for req in ("chaos_control_relay.py", "Dockerfile", "render.yaml"):
+        _assert_no_symlink_components(relay_dir, req, label="relay asset file")
+    relay_name = f"chaos-control-relay-v{version}.tar.gz"
+    relay_prefix = f"chaos-control-relay-v{version}"
+    relay_entries = _collect_tree_entries(
+        relay_dir,
+        arc_prefix=relay_prefix,
+        exclude_top_dirs=frozenset({"tests"}),
+    )
+    built_files.append(
+        _write_deterministic_tar_gz(out_root / relay_name, file_entries=relay_entries, epoch=epoch)
+    )
+
+    # 3. Unsealed Android template source tarball
+    android_dir = src_root / "android-app"
+    if android_dir.is_symlink():
+        raise ValueError(f"Refusing symlink android-app directory: {android_dir}")
+    _verify_android_unsealed(android_dir)
+    android_name = f"chaos-control-android-source-v{version}.tar.gz"
+    android_prefix = f"chaos-control-android-source-v{version}"
+    android_entries = _collect_tree_entries(android_dir, arc_prefix=f"{android_prefix}/android-app")
+    for extra_rel in ("core/version.py", "LICENSE"):
+        extra_path = _assert_no_symlink_components(src_root, extra_rel, label="Android source extra file")
+        android_entries.append((f"{android_prefix}/{extra_rel}", extra_path))
+    built_files.append(
+        _write_deterministic_tar_gz(out_root / android_name, file_entries=android_entries, epoch=epoch)
+    )
+
+    # 4. Deterministic tool schemas tarball (exported from core/tool_registry.py)
+    parity_errors = tool_registry.verify_registry_parity()
+    if parity_errors:
+        raise RuntimeError("Tool registry parity check failed: " + "; ".join(parity_errors))
+    schemas_name = f"chaos-control-tool-schemas-v{version}.tar.gz"
+    schemas_prefix = f"chaos-control-tool-schemas-v{version}"
+    schema_members: list[tuple[str, bytes, int]] = [
+        (f"{schemas_prefix}/gemini.json", _canonical_json_bytes(tool_registry.export_gemini_declarations()), 0o644),
+        (f"{schemas_prefix}/mcp.json", _canonical_json_bytes(tool_registry.export_mcp_tools()), 0o644),
+        (f"{schemas_prefix}/openai.json", _canonical_json_bytes(tool_registry.export_openai_tools()), 0o644),
+        (f"{schemas_prefix}/openapi-3.1.json", _canonical_json_bytes(tool_registry.export_openapi_31()), 0o644),
+    ]
+    built_files.append(
+        _write_deterministic_tar_gz(out_root / schemas_name, memory_entries=schema_members, epoch=epoch)
+    )
+
+    # Sorted SHA256SUMS.txt covering all 4 tarballs
+    built_sorted = sorted(built_files, key=lambda p: p.name)
+    checksum_lines = [f"{_sha256_file(p)}  {p.name}" for p in built_sorted]
+    sums_path = out_root / "SHA256SUMS.txt"
+    _write_output_file(sums_path, ("\n".join(checksum_lines) + "\n").encode("utf-8"))
+
+    return {
+        "ok": True,
+        "version": version,
+        "source_date_epoch": epoch,
+        "output_dir": str(out_root),
+        "archives": [p.name for p in built_sorted],
+        "sha256sums": str(sums_path),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Build deterministic, secret-free ChaosControl release tarballs and SHA256SUMS.txt"
+    )
+    ap.add_argument("--repo-root", default=str(REPO_ROOT), help="Repository root directory")
+    ap.add_argument("--output-dir", required=True, help="Output directory for release tarballs and SHA256SUMS.txt")
+    ap.add_argument("--version", default=APP_VERSION, help="Release version string (default: core/version.py)")
+    ap.add_argument(
+        "--source-date-epoch",
+        default=None,
+        help=f"Override SOURCE_DATE_EPOCH timestamp (default: {DEFAULT_SOURCE_DATE_EPOCH})",
+    )
+    args = ap.parse_args(argv)
+
+    epoch = _parse_epoch(args.source_date_epoch)
+    result = build_release_assets(
+        Path(args.repo_root),
+        Path(args.output_dir),
+        version=args.version,
+        epoch=epoch,
+    )
+    print(
+        f"[PASS] Built {len(result['archives'])} deterministic release tarballs for "
+        f"v{result['version']} (epoch={result['source_date_epoch']}) at {result['output_dir']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -130,6 +130,9 @@ final class ChaosConfigStore {
             return "";
         }
         try {
+            // FROZEN MIGRATION INVARIANT: Do NOT rename the "v3.1.1" hash domain prefix below.
+            // Existing upgraded devices compare this SHA-256 against stored sealed_defaults_sha256
+            // in SharedPreferences to detect newly compiled pairing defaults across in-place upgrades.
             String material = "ChaosControl-SealedDefaults-v3.1.1|"
                     + safeTrim(SealedConfig.OWNER_ECDSA_SPKI_B64) + "|"
                     + e2ee + "|"

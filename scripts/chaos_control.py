@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-chaos_control.py - ChaosControl v3.1.1 Multi-Device Zero-Popup Sealer, APK Builder & Task Router.
+chaos_control.py - ChaosControl v4.0.0 Multi-Device Zero-Popup Sealer, APK Builder & Task Router.
 
 Usage:
   ./chaos-control init-and-seal --owner-email <email> \
@@ -10,7 +10,7 @@ Usage:
       [--relay-spki-pin <sha256>] [--relay-next-spki-pin <sha256>] \
       [--relay-url <https_url>] [--device-nickname <nick>] \
       [--secrets-dir ~/.chaos-control/secrets] \
-      [--output dist/chaos-control-v3.1.1.apk] \
+      [--output dist/chaos-control-v4.0.0.apk] \
       [--bundle-sealed-source] [--verify-only]
 
   ./chaos-control pair-phone --request-file /tmp/phone-pair-req.json \

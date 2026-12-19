@@ -40,6 +40,7 @@ if str(REPO_ROOT / "relay-server") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "relay-server"))
 
 import chaos_control_relay as relay  # noqa: E402
+from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from scripts import chaos_control as sealer_cli  # noqa: E402
 from scripts.ci import check_zero_pii  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
@@ -817,8 +818,10 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
     def test_05_android_manifest_window_insets_chaosterminal_button_and_connected_devices_ui_contract(self) -> None:
         manifest_path = REPO_ROOT / "android-app" / "src" / "main" / "AndroidManifest.xml"
         root = ET.parse(manifest_path).getroot()
-        self.assertEqual(int(root.attrib.get(f"{ANDROID_NS}versionCode", "0")), 34)
-        self.assertEqual(root.attrib.get(f"{ANDROID_NS}versionName", ""), "3.2.0")
+        self.assertEqual(int(root.attrib.get(f"{ANDROID_NS}versionCode", "0")), APP_VERSION_CODE)
+        self.assertEqual(APP_VERSION_CODE, 35)
+        self.assertEqual(root.attrib.get(f"{ANDROID_NS}versionName", ""), APP_VERSION)
+        self.assertEqual(APP_VERSION, "4.0.0")
 
         queries_el = root.find("queries")
         self.assertIsNotNone(queries_el, "Missing top-level <queries> in AndroidManifest.xml")
@@ -1063,7 +1066,7 @@ public class ReconnectAndSwipeHarness {
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             secrets_dir = td_p / "secrets"
-            out_apk = td_p / "dist" / "chaos-control-v3.2.0.apk"
+            out_apk = td_p / "dist" / f"chaos-control-v{APP_VERSION}.apk"
 
             saved_env = dict(os.environ)
             try:
@@ -1106,8 +1109,8 @@ public class ReconnectAndSwipeHarness {
                 text=True,
             )
             self.assertIn("package: name='org.automatest.chaoscontrol'", badging)
-            self.assertIn("versionCode='34'", badging)
-            self.assertIn("versionName='3.2.0'", badging)
+            self.assertIn(f"versionCode='{APP_VERSION_CODE}'", badging)
+            self.assertIn(f"versionName='{APP_VERSION}'", badging)
             self.assertIn("targetSdkVersion:'35'", badging)
 
             xmltree = subprocess.check_output(

@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: MIT -->
-# ChaosControl v3.2 Multi-Device Protocol & Action Reference
+# ChaosControl v4.0.0 Multi-Device Protocol & Action Reference
 
-Reference for `ChaosControl v3.2.0` (`APP_VERSION="3.2.0"`, `APP_VERSION_CODE=34`, `MAX_APPROVALS=1`).
+Reference for `ChaosControl v4.0.0` (`APP_VERSION="4.0.0"`, `APP_VERSION_CODE=35`, `MAX_APPROVALS=1`).
 
 ## 1. Dual-Slot Multi-Device Registry (`1 Mobile + 1 Desktop`)
 
 - Local signed registry path: `registry.json` (`0600`, inside `0700` secrets dir), managed by `core/device_registry.py` via `core/safe_fs.py`.
 - Slots:
-  - `mobile`: Android (`versionCode=34`), outbound TLS WSS to `relay-server/chaos_control_relay.py` (`?role=phone&slot=mobile&nickname=...&platform=android`, optional `&reconnect=1` on explicit user start only).
+  - `mobile`: Android (`versionCode=35`), outbound TLS WSS to `relay-server/chaos_control_relay.py` (`?role=phone&slot=mobile&nickname=...&platform=android`, optional `&reconnect=1` on explicit user start only).
   - `desktop`: Linux (`AT-SPI2` + Wayland Portal `restore_token` / `libei`), Windows (user-token `.NET UIAutomation`), or macOS (`AXUIElement` / `osascript`).
 - Live desktop adapters run static scripts (`shell=False`, bounded timeout, `python3 -I` on Linux) receiving request JSON through `stdin` — never interpolated into script text or environment variables — and return `UNSUPPORTED_BACKEND` / `BACKEND_EXEC_FAILED` when unavailable instead of synthetic `ok: true` stubs.
 
@@ -25,7 +25,7 @@ Reference for `ChaosControl v3.2.0` (`APP_VERSION="3.2.0"`, `APP_VERSION_CODE=34
 
 Wayland Portal `restore_token` is stored in `0600` via `WaylandPortalTokenStore` (`core/safe_fs.py`) and never exposed raw in readiness snapshots.
 
-## 3. Android v3.2 Primitives (`versionCode=34`)
+## 3. Android v4.0.0 Primitives (`versionCode=35`)
 
 - **Warm Shizuku `IBinder` `UserService` lease:** Fast-path RPC dispatch with `generation_epoch` gating and `Stop Guide` cancellation (`ChaosGuideOverlayManager.setOnUserStopCallback`).
 - **Display-0 Guide HUD:** Two-window click-through overlay + **Stop Pill**; tapping Stop Guide bumps `generation_epoch`, cancels active scroll/batch loops (`USER_STOPPED_GUIDE`), clears overlay, and tears down background displays off the main thread.
@@ -52,4 +52,4 @@ Wayland Portal `restore_token` is stored in `0600` via `WaylandPortalTokenStore`
 
 - Active relay: `relay-server/chaos_control_relay.py` (`v1.3.0+`, `render.yaml` with `sync: false` secrets, `CHAOS_REQUIRE_E2EE_V2`).
 - Legacy `cloudflare-worker/` is deprecated (`HTTP 410 DEPRECATED_RELAY`, `deploy.sh` exits `1`).
-- Keep `APP_VERSION="3.2.0"`, `APP_VERSION_CODE=34`, zero-PII (`scripts/ci/check_zero_pii.py`), and `MAX_APPROVALS=1` (`scripts/ci/check_single_approval_law.py`).
+- Keep `APP_VERSION="4.0.0"`, `APP_VERSION_CODE=35`, zero-PII (`scripts/ci/check_zero_pii.py`), and `MAX_APPROVALS=1` (`scripts/ci/check_single_approval_law.py`).

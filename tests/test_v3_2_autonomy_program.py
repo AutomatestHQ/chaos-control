@@ -58,13 +58,13 @@ sealer_cli = _load_module("chaos_v32_cli", REPO_ROOT / "scripts/chaos_control.py
 
 
 class Wave2AndroidV32ContractTests(unittest.TestCase):
-    def test_01_version_3_2_0_and_code_34_alignment(self) -> None:
-        self.assertEqual(APP_VERSION, "3.2.0")
-        self.assertEqual(APP_VERSION_CODE, 34)
+    def test_01_version_4_0_0_and_code_35_alignment(self) -> None:
+        self.assertEqual(APP_VERSION, "4.0.0")
+        self.assertEqual(APP_VERSION_CODE, 35)
 
         manifest = ET.parse(REPO_ROOT / "android-app/src/main/AndroidManifest.xml").getroot()
-        self.assertEqual(int(manifest.attrib.get(f"{ANDROID_NS}versionCode", "0")), 34)
-        self.assertEqual(manifest.attrib.get(f"{ANDROID_NS}versionName", ""), "3.2.0")
+        self.assertEqual(int(manifest.attrib.get(f"{ANDROID_NS}versionCode", "0")), APP_VERSION_CODE)
+        self.assertEqual(manifest.attrib.get(f"{ANDROID_NS}versionName", ""), APP_VERSION)
 
         perms = {p.attrib.get(f"{ANDROID_NS}name", "") for p in manifest.findall("uses-permission")}
         self.assertIn("android.permission.SYSTEM_ALERT_WINDOW", perms)

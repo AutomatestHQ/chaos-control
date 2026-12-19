@@ -1,0 +1,84 @@
+# Changelog
+
+All notable changes to **ChaosControl** (`AutomatestHQ/chaos-control`) are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [4.0.0] - Unreleased (prepared)
+
+Prepared on `main` ahead of owner-gated tagging and GitHub Release publication (`#44`). **No git tag or GitHub Release has been published yet.** Android `versionCode` bumps from `34` to `35`.
+
+### Breaking Changes
+
+- **Zero hardcoded personal defaults (PR `#56`, closing `#41`):** Personal hosted relay URLs and personal device nicknames were removed from code defaults; `--relay-url` / `CHAOS_RELAY_URL` must now be supplied explicitly.
+- **Canonical unified monorepo (PR `#56`, closing `#14`, `#42`):** Android (`android-app/`), Desktop (`desktop-agent/`), Blind E2EE Relay (`relay-server/`), and shared Core/Security (`core/`, `security/`) converge under one repository; `relay-server/render.yaml` declares `rootDir: relay-server`.
+- **Two-Gate Approval UX & relay `/goal` gate (PR `#69`, closing `#29`, `#43`):** Adopts [ADR-005](docs/ADR-005-two-gate-approval-and-byok-providers.md) (`MAX_APPROVALS = 1` preserved on execution leases; `TOTAL_CAMPAIGN_APPROVALS_MAX = 2`, `0` mid-run/post-run prompts). Plaintext `/goal` and Drive `goal` tasks fail closed with `HTTP 403 LEGACY_GOAL_DISABLED` unless explicitly opted in with `CHAOS_ALLOW_LEGACY_GOAL=1` and `CHAOS_REQUIRE_E2EE_V2` unset.
+
+### Added
+
+- **Unified Tool Gateway & 6-Provider BYOK (PR `#69`, closing `#29`, `#43`):**
+  - `core/tool_registry.py`: pure-stdlib single source of truth exporting deterministic Gemini, OpenAPI 3.1, MCP, and OpenAI schemas with 1:1 `security/chaos_crypto.py` parity verification.
+  - `mcp_server.py`: fail-closed MCP gateway (`stdio` default, optional loopback `127.0.0.1` HTTP with constant-time bearer auth, device/revocation/replay bindings, `30s` skew alignment).
+  - `core/planner_adapter.py`: stdlib-only client-side BYOK layer supporting `gemini`, `openai`, `anthropic`, `openrouter`, `xai`, and `local_openai_compat` with header-only auth, redirect blocking, secret redaction, and `norm1000` coordinate validation.
+  - [ADR-005](docs/ADR-005-two-gate-approval-and-byok-providers.md) and runtime introspection (`device.capabilities`, `device.guide`).
+- **Desktop Control, Pairing Lock & Doctor Taxonomy (PR `#67`, closing `#28`, `#30`):**
+  - Closed AT-SPI2 / Windows UIA / macOS AX action and redaction gaps, `blocked_apps.json` enforcement, `focus_stolen` checks, `ui.drag`, and `shaft-cli` browser actions.
+  - Layered `doctor` diagnostics taxonomy, secret scrubbing, and `ZeroPcPairingManager` single-instance lock hardened against TOCTOU.
+- **Android Control Fallback, Policy & Display State (PR `#63`, closing `#27`, `#49`):**
+  - Hybrid `AccessibilityService` fallback, `ui.paste_text` with clipboard overwrite gating, pure-JDK control helpers, `OwnerPolicy.java` wiring (`blocked_packages`, pause state), deeplink filtering, and honest `display_state_known` reporting.
+- **Build, Relay Container & `safe_fs` Hardening (PR `#61`, closing `#58`, `#59`):**
+  - Added `relay-server/Dockerfile`, `.dockerignore`, Shizuku SHA-256 pinning (`android-app/shizuku-13.1.5.sha256`), `build-apk.sh --verify-only`, bundle parity alignment in `verify_desktop_bundle.py`, service manifest hardening, and `core/safe_fs.py` IO hardening across CLI/client paths.
+- **Public Governance, Strategy Matrix & Reproducible Release Prep (Round 5, `#60`, `#45`, `#44` prep):**
+  - Added `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`.
+  - Added [docs/COMPETITOR_MATRIX.md](docs/COMPETITOR_MATRIX.md) distilled from `#45` against live shipped state.
+  - Added [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) (draft release notes, Option A/B bootstrap, `#31`/`#46` owner checklists).
+  - Added `scripts/release/build_v4_release_assets.py` generating deterministic reproducible tarballs (desktop, relay, unsealed android source, tool schemas) and `SHA256SUMS.txt` without network calls, tags, or secrets.
+  - Added `tests/test_r5_docs_and_release_prep.py` verifying docs, relative links, frozen literal comment, version alignment, and byte-identical release tarballs.
+
+### Changed
+
+- Bumped `core/version.py` (`APP_VERSION = "4.0.0"`, `APP_VERSION_CODE = 35`) and `android-app/src/main/AndroidManifest.xml` (`versionName="4.0.0"`, `versionCode="35"`).
+- Refreshed stale `v3.1.0`/`v3.1.1` module docstrings in `core/device_registry.py`, `scripts/chaos_control.py`, `desktop-agent/chaos_desktop_daemon.py`, and `desktop-agent/install_service.py` (`#60`).
+- Documented the frozen `"ChaosControl-SealedDefaults-v3.1.1|"` migration-safety invariant in `android-app/src/main/java/org/automatest/chaoscontrol/ChaosConfigStore.java` (literal unchanged).
+- Updated `README.md` and `skills/chaos-control/SKILL.md` to `v4.0.0` (`versionCode=35`), cross-linking governance docs, `ADR-001`..`ADR-005`, `COMPETITOR_MATRIX.md`, and `RELEASE_NOTES_v4.0.0.md`.
+
+### Security
+
+- Closed Round 1–4 adversarial review findings across `PR #61`, `PR #63`, `PR #67`, and `PR #69`.
+- Follow-up non-blocking hardening remains tracked in `#62`, `#64`, `#68`, and `#70`.
+
+## [3.2.0] - 2026-12-19
+
+Full Desktop + Android autonomy program (`ADR-004`, Android `versionCode=34`) plus pre-public convergence (`PRs #35`–`#56`).
+
+### Added
+
+- **Pre-public monorepo convergence (PR `#56`, closing `#14`, `#41`, `#42`):** Full relay superset sync with `check_relay_parity.py --include-private`, hardened `check_zero_pii.py`, removed personal defaults/endpoints, and added `rootDir: relay-server` to `relay-server/render.yaml`.
+- **Safety wiring & real desktop errors (PR `#55`):** Removed fake-success `ok: True` desktop no-ops, added `core/task_file.py`, wired `core/risk_gate.py` + `core/audit_log.py` into `core/campaign_runner.py`, and taint-wrapped desktop `tree`/`browser.dom` reads.
+- **Cycle 1 fixes & relay parity (PR `#54`, closing `#50`–`#53`):** Fixed Python 3.11 `asyncTearDown` CI race, added Luhn PAN redaction, `desktop.readiness` lookup improvements, flat `steps[]` `on_fail=skip_and_record` + scrub-before-truncate, and landed core code for `#47` (`display_group: 0`) and `#48` (trampoline recovery) pending physical checks.
+- **Crypto strictness & Python 3.11 CI matrix (PR `#35`, PR `#40`, closing `#25`):** Strict DER/SPKI/OID checks, `campaign_lease` header bounds, TTL parity, and ECDH/Phase-0 parity hardening.
+- **Desktop outbound WS & browser engine (PR `#39`, closing `#34`):** Outbound `/ws?slot=desktop`, real Playwright/`shaft-cli` `BrowserSessionManager`, `export-vault-bundle`, and Drive slot parity.
+- **Safety primitives (PR `#38`):** Stdlib `core/risk_gate.py`, `0600` `core/audit_log.py`, taint envelope, and `OwnerPolicy.java`.
+- **Pure-JDK Android helpers (PR `#37`, closing `#26`, `#33`):** `SwipeValidator.java` and `RelayReconnectStateMachine.java`.
+- **Relay parity hardening (PR `#36`):** Converged `relay-server/` with standalone relay hardening and AST parity gate.
+- **Earlier v3.2.0 waves (PRs `#13`, `#18`, `#21`–`#24`, `#32`):** Warm Shizuku `UserService` lease (`90s` watchdog), trampoline recovery, `ChaosGuideOverlayManager` HUD, Wayland Portal `0600` `restore_token`, 6-clock `clocks_ms` + masked SoM observation, portable `skills/chaos-control/` package, `core/safe_fs.py`, `cloudflare-worker/` deprecation (`HTTP 410`).
+
+## [3.1.1] - 2026-12-18
+
+Android `versionCode=33`, Relay `v1.3.0` ops hardening (`PR #7`, `PR #8`).
+
+### Added
+
+- Hard Single-Upfront-Approval Law (`MAX_APPROVALS = 1`, `ADR-003`, PR `#8`).
+- In-place APK upgrade E2EE & device SPKI auto-sync (`ChaosConfigStore.java`, frozen `"ChaosControl-SealedDefaults-v3.1.1|"` prefix) preserving custom nickname, theme, and display preferences.
+- Pre-heartbeat disconnect race fix, `0o700` bus alignment, and v3.1.1 ops updates (PR `#7`).
+
+## [3.1.0] - 2026-12-18
+
+Multi-device presence, sealed desktop upgrader, and node diagnostics (`PR #2`).
+
+### Added
+
+- Signed 2-slot `DeviceRegistry` (`core/device_registry.py`), live multi-device presence (`GET /devices`, `POST /devices/heartbeat`, `POST /devices/rename`, `POST /devices/disconnect`).
+- Sealed desktop upgrader (`upgrade-desktop.sh`, `scripts/ci/verify_desktop_bundle.py`), legacy relay migration, and `doctor` diagnostics (PR `#2`).
+- Android 15/16 edge-to-edge `WindowInsets`, conditional `Open ChaosTerminal` launcher integration, and adaptive `CONTROL` sub-badge icons.

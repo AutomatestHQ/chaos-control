@@ -69,6 +69,14 @@ WINDOWS_HOME_RE = re.compile(
 HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
 USES_LINE_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+_JAVA_TOKEN_RE = re.compile(
+    r'"""[\s\S]*?"""|"""[\s\S]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|\'(?:\\[^\r\n]|[^\'\\\r\n])*\'|//[^\r\n]*|/\*[\s\S]*?\*/|/\*[\s\S]*'
+)
+SEALED_DEFAULTS_ALIASES = (
+    ("DEFAULT_RELAY_WS_URL", "DEFAULT_WS_URL"),
+    ("DEFAULT_RELAY_SECRET_HEX", "DEFAULT_SECRET_HEX"),
+    ("DEFAULT_E2EE_MASTER_KEY_HEX", "DEFAULT_E2EE_KEY_HEX"),
+)
 
 ALLOWED_EMAIL_DOMAINS = {"example.com", "example.org", "example.net"}
 
@@ -182,6 +190,20 @@ def audit_repository(repo_root: Path) -> list[str]:
                 errors.append(f"SealedPairingDefaults.java {field_name} must be empty string in git")
             elif field_name in ("DEFAULT_WS_URL", "DEFAULT_SECRET_HEX") and not m:
                 errors.append(f"SealedPairingDefaults.java missing {field_name}")
+        d_clean = _JAVA_TOKEN_RE.sub(
+            lambda tok: " " if tok.group(0).startswith(("//", "/*", '"""')) else tok.group(0),
+            d_txt,
+        )
+        for alias_name, target_name in SEALED_DEFAULTS_ALIASES:
+            exact_alias = re.findall(
+                rf"\bstatic\s+final\s+String\s+{alias_name}\s*=\s*{target_name}\s*;",
+                d_clean,
+            )
+            all_alias_assigns = re.findall(rf"\b{alias_name}\s*=", d_clean)
+            if len(exact_alias) != 1 or len(all_alias_assigns) != 1:
+                errors.append(
+                    f"SealedPairingDefaults.java must declare `{alias_name} = {target_name};` exactly once"
+                )
 
     # Check SealedConfig.java remains unsealed template (`SEALED_MODE = false` + `REPLACE_WITH_*`)
     sealed_cfg_path = (
