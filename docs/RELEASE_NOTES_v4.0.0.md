@@ -1,0 +1,92 @@
+# ChaosControl `v4.0.0` Release Notes (Draft — Prepared, Not Yet Published)
+
+- **Version:** `4.0.0` (Android `versionCode=35`)
+- **Status:** Draft preparation only — **no git tag or GitHub Release has been published yet.** Owner sign-off (`[owner-gate]`) is required before tagging `v4.0.0` and publishing assets.
+- **License:** [MIT License](../LICENSE)
+- **Full history:** [CHANGELOG.md](../CHANGELOG.md)
+
+## Highlights
+
+`v4.0.0` consolidates ChaosControl into one public, MIT-licensed monorepo (`AutomatestHQ/chaos-control`) with unified multi-assistant tool schemas, client-side 6-provider BYOK planning, `ADR-005` Two-Gate Approval UX, hardened Android and Desktop background control, and reproducible release packaging:
+
+- **PR `#61` (`#58`, `#59`):** `relay-server/Dockerfile`, Shizuku SHA-256 pin (`android-app/shizuku-13.1.5.sha256`), `build-apk.sh --verify-only`, desktop bundle parity, service manifest hardening, and `core/safe_fs.py` IO hardening.
+- **PR `#63` (`#27`, `#49`):** Hybrid Android `AccessibilityService` fallback, `ui.paste_text` with clipboard gating, pure-JDK control helpers, `OwnerPolicy.java` wiring, deeplink filtering, and honest `display_state_known` reporting.
+- **PR `#67` (`#28`, `#30`):** Live AT-SPI2 / Windows UIA / macOS AX gap closures, `blocked_apps.json`, `ui.drag`, `shaft-cli` browser ops, layered `doctor` diagnostics taxonomy, secret scrubbing, and `ZeroPcPairingManager` single-instance lock.
+- **PR `#69` (`#29`, `#43`):** `core/tool_registry.py` (Gemini, OpenAPI 3.1, MCP, OpenAI), fail-closed `mcp_server.py`, 6-provider stdlib `core/planner_adapter.py`, [ADR-005](ADR-005-two-gate-approval-and-byok-providers.md) Two-Gate UX, and relay `/goal` opt-in gate.
+- **Round 5 (`#60`, `#45`, `#44` prep):** `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`, [COMPETITOR_MATRIX.md](COMPETITOR_MATRIX.md), stale docstring refresh, version bump (`4.0.0` / `versionCode=35`), and deterministic `scripts/release/build_v4_release_assets.py`.
+
+## Breaking Changes & Migration from `v3.2.0`
+
+1. **Zero personal defaults (PR `#56`):** Hardcoded hosted relay URLs and personal nicknames were removed. Supply `--relay-url` / `CHAOS_RELAY_URL` and `--relay-ws-url` explicitly.
+2. **Unified monorepo relay source:** Deploy `relay-server/` from `AutomatestHQ/chaos-control` (`relay-server/render.yaml`, `rootDir: relay-server`, or `relay-server/Dockerfile`). Legacy `cloudflare-worker/` remains disabled (`HTTP 410 Gone`).
+3. **Relay `/goal` disabled by default:** Plaintext `/goal` and Drive `goal` tasks return `HTTP 403 LEGACY_GOAL_DISABLED` unless `CHAOS_ALLOW_LEGACY_GOAL=1` is set and `CHAOS_REQUIRE_E2EE_V2` is unset. Prefer client-side BYOK (`core/planner_adapter.py`).
+4. **In-place Android upgrade safety (`versionCode 34 -> 35`):** `ChaosConfigStore.java` keeps the frozen `"ChaosControl-SealedDefaults-v3.1.1|"` hash domain prefix intact so upgraded devices continue detecting newly compiled pairing defaults without clearing app data.
+5. **`ADR-005` Two-Gate UX:** Execution leases remain pinned to `MAX_APPROVALS = 1`. Gate 1 discovery approval is optional (`MAX_DISCOVERY_GATE_APPROVALS = 1`), `TOTAL_CAMPAIGN_APPROVALS_MAX = 2`, and mid-run/post-run prompts remain `0`.
+
+## Security Invariants
+
+- **Blind E2EE Relay:** Zero decryption keys and zero mandatory LLM API keys on `relay-server/`.
+- **Dual-pin TLS SPKI:** Sealed Android APKs enforce `RELAY_SPKI_PIN_SHA256` / `RELAY_NEXT_SPKI_PIN_SHA256`.
+- **Unsealed git templates:** Committed `SealedConfig.java` stays `SEALED_MODE = false` with `REPLACE_WITH_*` placeholders; `SealedPairingDefaults.java` fields remain empty strings.
+- **No pre-sealed APKs or secrets in releases:** Release tarballs exclude `.apk`, `.aab`, `.p12`, `.pfx`, `.jks`, `.keystore`, `.pem`, `.key`, `.env`, and `__pycache__`.
+- **Supply-chain gates:** `check_zero_pii.py` enforces 40-char SHA action pinning and zero personal data across every tracked file.
+
+## Reproducible Release Assets (Zero Secrets, Zero Pre-Sealed APKs)
+
+Generate deterministically with:
+
+```bash
+python3 scripts/release/build_v4_release_assets.py --output-dir dist/v4.0.0
+cd dist/v4.0.0 && sha256sum -c SHA256SUMS.txt
+```
+
+| Asset | Contents |
+| :--- | :--- |
+| `chaos-control-desktop-v4.0.0.tar.gz` | Verified desktop bundle (`chaos-control`, `upgrade-desktop.sh`, `core/`, `security/`, `desktop-agent/`, `relay-server/`, `gemini-client/`, `skills/`, `docs/`, `scripts/`, `SHA256SUMS.txt`). |
+| `chaos-control-relay-v4.0.0.tar.gz` | Clean standalone blind E2EE relay runtime (`chaos_control_relay.py`, `Dockerfile`, `.dockerignore`, `install-rog-relay.sh`, `render.yaml`, `requirements.txt`, `scripts/`). |
+| `chaos-control-android-source-v4.0.0.tar.gz` | Unsealed Android template (`android-app/`, `core/version.py`, `LICENSE`). Fails closed if `SEALED_MODE = true` or signing artifacts are present. |
+| `chaos-control-tool-schemas-v4.0.0.tar.gz` | Deterministic `gemini.json`, `openapi-3.1.json`, `mcp.json`, and `openai.json` exported from `core/tool_registry.py`. |
+| `SHA256SUMS.txt` | Sorted SHA-256 digests covering all 4 release tarballs. |
+
+## One-Line Zero-Default Bootstrap
+
+### Option A — Coding Agent Prompt
+
+```text
+Clone https://github.com/AutomatestHQ/chaos-control at tag v4.0.0, verify SHA256SUMS.txt and run python3 scripts/ci/check_zero_pii.py, then interactively ask me for MY own values only (owner email, relay HTTPS/WSS URL or deploy target such as Render/Docker/Fly, keystore path/alias, device nicknames, and optional BYOK provider env var name — never print or commit secrets), run ./chaos-control init-and-seal to build and sign my owner-locked Android APK, install/enroll my desktop daemon with ./chaos-control enroll-desktop --install-service, and finish with ./chaos-control doctor --json verifying zero errors.
+```
+
+### Option B — Deterministic Shell Bootstrap
+
+*(Test on a fresh Linux runner before publishing `v4.0.0`.)*
+
+```bash
+git clone --depth 1 --branch v4.0.0 https://github.com/AutomatestHQ/chaos-control.git && cd chaos-control && export CHAOS_RELAY_URL="https://your-relay.example.com" CHAOS_RELAY_WS_URL="wss://your-relay.example.com/ws" && read -rs -p "Keystore pass: " CHAOS_KS_PASS && echo && export CHAOS_KS_PASS && read -rs -p "Relay HMAC secret (64 hex): " CHAOS_RELAY_SECRET && echo && export CHAOS_RELAY_SECRET && ./chaos-control init-and-seal --owner-email "you@example.com" --relay-url "$CHAOS_RELAY_URL" --relay-ws-url "$CHAOS_RELAY_WS_URL" --relay-secret-env CHAOS_RELAY_SECRET --device-nickname phone --output dist/chaos-control-owner.apk && ./chaos-control enroll-desktop --nickname desktop --platform "$(uname -s | tr '[:upper:]' '[:lower:]')" --relay-url "$CHAOS_RELAY_URL" --install-service && ./chaos-control doctor
+```
+
+## Launch & Owner-Gate Checklists (`#44`, `#46`, `#31`)
+
+### Completed Code & Prep Gates
+
+- [x] `#58`, `#59` — build, `relay-server/Dockerfile`, Shizuku SHA-256 pin, bundle parity, `safe_fs` hardening (PR `#61`).
+- [x] `#27`, `#49` — Android hybrid `AccessibilityService` fallback, `ui.paste_text`, pure-JDK helpers, honest display state (PR `#63`).
+- [x] `#28`, `#30` — Desktop AT-SPI2/UIA/AX actions, `blocked_apps.json`, `OwnerPolicy` / `doctor` taxonomy, pairing lock (PR `#67`).
+- [x] `#29`, `#43` — `core/tool_registry.py`, `mcp_server.py`, 6-provider BYOK, `ADR-005` Two-Gate UX, `/goal` gate (PR `#69`).
+- [x] `#60`, `#45` — Governance docs, stale docstring refresh, frozen hash literal comment, competitor matrix (Round 5).
+- [x] `#44` prep — `core/version.py` & `AndroidManifest.xml` at `4.0.0` / `versionCode=35`, deterministic release builder, draft notes.
+
+### Remaining `[owner-gate]` Actions Before Publishing `v4.0.0`
+
+- [ ] **`#57` (`[owner-gate]`):** Switch Render service source to `AutomatestHQ/chaos-control` (`main`, Root Directory `relay-server`), verify live `/healthz` `HTTP 200`, and verify desktop/mobile slot connectivity without rotating existing secrets.
+- [ ] **`#47` (`[owner-gate]`):** Physical One UI / Android 16 check verifying `screenshot` before `tree`/`tap` succeeds on `display_group: 0` when awake and returns `DISPLAY_GROUP_0_ASLEEP` when Display 0 sleeps.
+- [ ] **`#48` (`[owner-gate]`):** Physical Android 12–16 check verifying `launch(package="com.android.chrome", force_move=true)` renders non-zero XML nodes on the background `VirtualDisplay` with accurate `trampoline_recovered` telemetry.
+- [ ] **`#31` (epic review):** Confirm all 4 code children (`#27`–`#30`) meet Do-Not-Adopt exclusions and close epic when ready.
+- [ ] **`#44` (release execution):** Run fresh-clone test of Option B, generate release tarballs + `SHA256SUMS.txt`, record owner sign-off, create tag `v4.0.0`, and publish GitHub Release with assets.
+- [ ] **`#46` (launch epic):** Confirm intended public repository visibility state and retention/retirement policy for archived legacy repositories (never delete autonomously).
+
+### Non-Blocking Post-`v4.0.0` Hardening Follow-Ups
+
+- `#62` — NFKC task keys, atomic parent dir creation, client lease expiry / JAR cap polish (from PR `#61` review).
+- `#64` — `item_groups` error code propagation, `rawItems` buffer, async stdout drain, sensitive hint/PGP polish (from PR `#63` review).
+- `#68` — Windows UIA filter, `ui.drag` `2^63` bound, cross-OS parity & hex scrub polish (from PR `#67` review).
+- `#70` — Planner NFKC/coord/proxy polish, MCP ledger cap & IPv6 `Host` check, cross-layer `coord_space` parity (from PR `#69` review).

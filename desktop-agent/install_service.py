@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-install_service.py - Least-Privilege User-Level Background Service Installer for ChaosControl v3.1.0.
+install_service.py - Least-Privilege User-Level Background Service Installer for ChaosControl v4.0.0.
 
 Generates zero-root / zero-UAC user service manifests across:
   - Linux   (`systemd --user`: `~/.config/systemd/user/chaos-control-desktop.service`)

@@ -1,12 +1,12 @@
 ---
 name: "chaos-control"
-description: "Canonical ChaosControl v3.2 multi-device execution contract enforcing ChaosEnvelope v3, BatchApprovalLease, and the Hard Single-Upfront-Approval Law (MAX_APPROVALS = 1)."
+description: "Canonical ChaosControl v4.0.0 multi-device execution contract enforcing ChaosEnvelope v3, BatchApprovalLease, and the Hard Single-Upfront-Approval Law (MAX_APPROVALS = 1)."
 license: "MIT"
 ---
 
-# ChaosControl v3.2 Execution Skill
+# ChaosControl v4.0.0 Execution Skill
 
-Canonical portable entry point for controlling paired **Android (`versionCode=34`) + Desktop (Linux/Windows/macOS)** nodes under the **Hard Single-Upfront-Approval Law** (`ADR-003` + `ADR-004`, amended by `ADR-005` Two-Gate UX).
+Canonical portable entry point for controlling paired **Android (`versionCode=35`) + Desktop (Linux/Windows/macOS)** nodes under the **Hard Single-Upfront-Approval Law** (`ADR-003` + `ADR-004`, amended by `ADR-005` Two-Gate UX).
 
 Detailed protocol schemas, slot actions, and runtime guarantees live in [references/chaos-control-multidevice-v3.md](references/chaos-control-multidevice-v3.md).
 
@@ -44,6 +44,6 @@ Every mutating campaign executes strictly across 4 phases (with optional Gate 1 
 
 - **Cloud Relay:** Use `relay-server/chaos_control_relay.py` (`v1.3.0+`, pure-stdlib ECDSA P-256 pre-admission, `CHAOS_REQUIRE_E2EE_V2`). The legacy `cloudflare-worker/` directory is deprecated and fails closed with HTTP `410`.
 - **Desktop Slot (`target_slot="desktop"`):** Allowed for `browser.*`, `desktop.*`, `cli.exec_scoped`, and shared UI commands. Never send desktop prefixes to `mobile`.
-- **Mobile Slot (`target_slot="mobile"`):** Android `v3.2.0` (`versionCode=34`) only. Use `exclude_packages` and `ui.observe_state` for secret-free observation.
+- **Mobile Slot (`target_slot="mobile"`):** Android `v4.0.0` (`versionCode=35`) only. Use `exclude_packages` and `ui.observe_state` for secret-free observation.
 - **Stop Guide / Takeover Safety:** If the user taps **Stop Guide**, `generation_epoch` advances and active batches halt with `USER_STOPPED_GUIDE`; resuming requires a fresh explicit epoch matching the new takeover epoch.
 - **Local File Safety:** Read/write daemon, registry, learning, and portal-token files strictly via `core/safe_fs.py` (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, byte caps, `0600` atomic write + parent-dir `fsync`).

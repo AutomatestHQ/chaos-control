@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-device_registry.py - Signed 2-Slot Multi-Device Vault Registry for ChaosControl v3.1.0.
+device_registry.py - Signed 2-Slot Multi-Device Vault Registry for ChaosControl v4.0.0.
 
 Enforces:
   - At most 1 active `mobile` (`android`) slot and 1 active `desktop` (`linux` | `windows` | `macos`)

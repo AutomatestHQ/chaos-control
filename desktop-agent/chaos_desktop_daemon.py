@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-chaos_desktop_daemon.py - Standalone Cross-Platform Desktop Queue Worker (`ChaosControl v3.1.0`).
+chaos_desktop_daemon.py - Standalone Cross-Platform Desktop Queue Worker (`ChaosControl v4.0.0`).
 
 Operates 100% independently of any paired Android phone, with optional live Relay v1.3.0 presence:
   - Sends periodic `POST /devices/heartbeat` (every 15s) when `--relay-url` + `CHAOS_RELAY_SECRET`
