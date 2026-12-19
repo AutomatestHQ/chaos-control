@@ -96,7 +96,10 @@ def discover_shaft_runtime(runtime_root: str | Path | None = None) -> dict[str, 
     )
     shaft_mcp = shutil.which("shaft-mcp") or str(base / "bin" / "shaft-mcp")
     playwright_bin = shutil.which("playwright")
-    playwright_py = importlib.util.find_spec("playwright") is not None
+    try:
+        playwright_py = importlib.util.find_spec("playwright") is not None
+    except (ImportError, ValueError):
+        playwright_py = False
     xvfb_bin = shutil.which("Xvfb")
 
     return {
@@ -1159,7 +1162,7 @@ class BrowserSessionManager:
                 init_args.extend(["--args", json.dumps({"attachUrl": clean_attach})])
             self._run_shaft_cli(init_args)
             try:
-                if self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
+                if not clean_attach and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
                     state_doc = _load_storage_state_dict(self.storage_state_path)
                     with tempfile.TemporaryDirectory() as td:
                         os.chmod(td, 0o700)
@@ -1231,6 +1234,14 @@ class BrowserSessionManager:
                 ["browser", "url", "--auto-session", f"--session={self.session_name}", "--json"]
             )
             live_url = str(url_res.get("url") or url_res.get("result") or "").strip()
+            if not live_url and isinstance(url_res.get("content"), list) and url_res["content"]:
+                first_txt = url_res["content"][0].get("text") if isinstance(url_res["content"][0], dict) else ""
+                if isinstance(first_txt, str):
+                    try:
+                        decoded = json.loads(first_txt)
+                        live_url = str(decoded).strip()
+                    except json.JSONDecodeError:
+                        live_url = first_txt.strip()
             live_scheme = urllib.parse.urlparse(live_url).scheme.lower() if live_url else ""
             self.current_url = live_url if live_scheme in ALLOWED_BROWSER_SCHEMES else clean
         else:
@@ -1449,6 +1460,7 @@ class BrowserSessionManager:
                         json.dumps({"filePath": str(tmp_in)}),
                     ]
                 )
+            self.storage_state_path = target
         else:
             if self._backend_kind == "playwright" and self._browser is not None:
                 # Create new context+page BEFORE closing the old ones so failure preserves active session.

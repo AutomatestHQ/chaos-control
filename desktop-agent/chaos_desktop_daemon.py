@@ -223,7 +223,9 @@ def resolve_desktop_spki_pins(secrets_dir: Path) -> tuple[str, ...]:
     desk_cfg = secrets_dir / "desktop_relay_config.json"
     if os.path.lexists(desk_cfg):
         doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
-        if isinstance(doc, dict) and "relay_spki_pins" in doc and doc["relay_spki_pins"] is not None:
+        if not isinstance(doc, dict):
+            raise cc.ChaosSecurityError("RELAY_PIN_INVALID", "desktop_relay_config.json must be a regular JSON object")
+        if "relay_spki_pins" in doc and doc["relay_spki_pins"] is not None:
             raw_pins = doc["relay_spki_pins"]
             if not isinstance(raw_pins, list) or not raw_pins:
                 raise cc.ChaosSecurityError("RELAY_PIN_INVALID", "desktop_relay_config.json relay_spki_pins must be a non-empty list")
@@ -339,6 +341,7 @@ class DesktopRelayWsClient:
         self._rpc_tasks: set[asyncio.Task[None]] = set()
         self._writer: asyncio.StreamWriter | None = None
         self._last_rx_mono: float = 0.0
+        self._handshake_done: bool = False
         self._revoked: bool = False
         self.connected = False
 
@@ -460,6 +463,9 @@ class DesktopRelayWsClient:
                     return None
                 if opcode == 0x9:
                     await self._send_frame(writer, 0xA, payload)
+                if timeout_s is None and opcode in (0x9, 0xA):
+                    # Refresh idle deadline on valid control keepalive only (never extend fixed auth deadline).
+                    deadline = time.monotonic() + eff_timeout
                 continue
             if opcode in (0x1, 0x2):
                 if frag_opcode != 0:
@@ -494,6 +500,7 @@ class DesktopRelayWsClient:
                 "error_code": "ENVELOPE_REQUIRED",
                 "error": "Desktop WS requires a signed ChaosEnvelope v3 payload",
             }
+        should_reap = False
         with self.daemon._state_lock:
             if self.daemon.disconnected_by_user or self.daemon._pending_reconnect:
                 return {
@@ -505,16 +512,20 @@ class DesktopRelayWsClient:
             active_dev = self.daemon.registry.get_active_device("desktop")
             if active_dev is None or self.daemon.registry.is_spki_revoked(str(self.daemon.device_entry["spki_sha256"])):
                 self._revoked = True
-                self.daemon.executor.reap_if_idle(idle_timeout_s=0.0)
-                return {
-                    "ok": False,
-                    "error_code": "DEVICE_SPKI_REVOKED",
-                    "error": f"Desktop device '{self.daemon.nickname}' has been revoked by owner",
-                }
-            if active_dev.get("nickname") and active_dev["nickname"] != self.daemon.nickname:
-                self.daemon.update_local_nickname(str(active_dev["nickname"]))
-            revoked_snap = set(self.daemon.registry.revoked_spkis)
-            cur_nick = self.daemon.nickname
+                should_reap = True
+                revoked_nick = self.daemon.nickname
+            else:
+                if active_dev.get("nickname") and active_dev["nickname"] != self.daemon.nickname:
+                    self.daemon.update_local_nickname(str(active_dev["nickname"]))
+                revoked_snap = set(self.daemon.registry.revoked_spkis)
+                cur_nick = self.daemon.nickname
+        if should_reap:
+            self.daemon.executor.reap_if_idle(idle_timeout_s=0.0)
+            return {
+                "ok": False,
+                "error_code": "DEVICE_SPKI_REVOKED",
+                "error": f"Desktop device '{revoked_nick}' has been revoked by owner",
+            }
 
         task_id = _sanitize_task_id(payload.get("task_id"), fallback="ws-rpc")
         try:
@@ -582,12 +593,14 @@ class DesktopRelayWsClient:
             timeout=10.0,
         )
         self._writer = writer
+        self._handshake_done = False
         self._last_rx_mono = time.monotonic()
         ping_task: asyncio.Task[None] | None = None
         try:
             if use_tls:
                 self._verify_peer_pin(writer)
             await self._handshake(reader, writer, host, port, target, use_tls)
+            self._handshake_done = True
 
             challenge = await self._read_message(reader, writer, timeout_s=self.auth_timeout_s)
             if not challenge or challenge.get("type") != "challenge" or not isinstance(challenge.get("nonce"), str):
@@ -617,7 +630,10 @@ class DesktopRelayWsClient:
             auth_resp = await self._read_message(reader, writer, timeout_s=self.auth_timeout_s)
             if not auth_resp:
                 raise ConnectionError("Relay closed socket before authed confirmation")
-            if auth_resp.get("event") in ("remote_disconnect", "device_disconnected"):
+            auth_evt = str(auth_resp.get("event") or "")
+            if auth_evt == "remote_disconnect" or (
+                auth_evt == "device_disconnected" and bool(auth_resp.get("disconnected_by_user", False))
+            ):
                 with self.daemon._state_lock:
                     self.daemon.disconnected_by_user = True
                     self.daemon._pending_reconnect = False
@@ -628,7 +644,7 @@ class DesktopRelayWsClient:
                 raise ConnectionError(f"Relay rejected WS auth: {scrub_sensitive_telemetry(str(auth_resp.get('error') or auth_resp))}")
             eff_nick = str(auth_resp.get("nickname") or "").strip()
             if eff_nick:
-                await asyncio.to_thread(self.daemon.update_local_nickname, eff_nick)
+                await self.daemon._run_on_exec_thread(self.daemon.update_local_nickname, eff_nick)
             with self.daemon._state_lock:
                 if self.daemon._disconnect_epoch != pre_disc_epoch:
                     raise ConnectionError("Disconnect state changed during WebSocket authentication")
@@ -640,7 +656,7 @@ class DesktopRelayWsClient:
 
             ping_task = asyncio.create_task(self._ping_loop(writer))
             while not self._revoked:
-                msg = await self._read_message(reader, writer, timeout_s=self.read_timeout_s)
+                msg = await self._read_message(reader, writer)
                 if msg is None:
                     break
                 evt = str(msg.get("event") or "")
@@ -648,7 +664,7 @@ class DesktopRelayWsClient:
                 if evt == "device_renamed" and str(msg.get("slot") or "") == "desktop":
                     new_nick = str(msg.get("nickname") or "").strip()
                     if new_nick:
-                        await asyncio.to_thread(self.daemon.update_local_nickname, new_nick)
+                        await self.daemon._run_on_exec_thread(self.daemon.update_local_nickname, new_nick)
                     continue
                 if evt in ("remote_disconnect", "device_disconnected") and (
                     str(msg.get("slot") or "desktop") == "desktop"
@@ -666,11 +682,22 @@ class DesktopRelayWsClient:
                 if mtype == "rpc":
                     req_id = str(msg.get("id") or "")
                     if req_id:
+                        if len(self._rpc_tasks) >= 16:
+                            await self._send_json(
+                                writer,
+                                {
+                                    "type": "rpc_result",
+                                    "id": req_id,
+                                    "result": {"ok": False, "error_code": "BUSY", "error": "Too many queued RPCs"},
+                                },
+                            )
+                            continue
                         task = asyncio.create_task(self._handle_rpc_task(writer, req_id, msg.get("payload")))
                         self._rpc_tasks.add(task)
                         task.add_done_callback(self._rpc_tasks.discard)
         finally:
             self.connected = False
+            self._handshake_done = False
             with self.daemon._state_lock:
                 self.daemon._ws_connected = False
             if ping_task is not None:
@@ -693,10 +720,11 @@ class DesktopRelayWsClient:
     async def close(self) -> None:
         w = self._writer
         if w is not None and not w.is_closing():
-            try:
-                await self._send_frame(w, 0x8, b"")
-            except Exception:
-                pass
+            if self._handshake_done:
+                try:
+                    await self._send_frame(w, 0x8, b"")
+                except Exception:
+                    pass
             try:
                 w.close()
             except Exception:
@@ -716,7 +744,9 @@ class DesktopRelayWsClient:
                 else:
                     await asyncio.sleep(wait_s)
                 if self.daemon.relay_url:
-                    await asyncio.to_thread(self.daemon._probe_relay_heartbeat)
+                    await asyncio.to_thread(self.daemon._probe_relay_heartbeat, reap_browser=False)
+                    if self.daemon.disconnected_by_user:
+                        await self.daemon._run_on_exec_thread(self.daemon.executor.reap_if_idle, 0.0)
                 continue
             t_start = time.monotonic()
             try:
@@ -982,7 +1012,7 @@ class StandaloneDesktopDaemon:
             self.results_dir = new_results_dir
             return clean_new
 
-    def send_heartbeat_once(self, *, reconnect: bool = False) -> dict[str, Any]:
+    def send_heartbeat_once(self, *, reconnect: bool = False, reap_browser: bool = True) -> dict[str, Any]:
         if not self.relay_url or len(self.relay_secret) < 16:
             return {"ok": False, "skipped": True}
 
@@ -1024,17 +1054,17 @@ class StandaloneDesktopDaemon:
                     except Exception:
                         pass
                 new_disc = bool(data.get("disconnected_by_user", False))
-                if new_disc and not self.disconnected_by_user:
+                if new_disc and (not self.disconnected_by_user or self._pending_reconnect):
                     self._disconnect_epoch += 1
                 self.disconnected_by_user = new_disc
-                if self.disconnected_by_user:
+                if new_disc:
                     self._pending_reconnect = False
                 else:
                     try:
                         self.registry.touch_heartbeat("desktop")
                     except Exception:
                         pass
-            if self.disconnected_by_user:
+            if new_disc and reap_browser:
                 self.executor.reap_if_idle(idle_timeout_s=0.0)
             return data
         return {"ok": False, "error": "Malformed heartbeat response"}
@@ -1042,16 +1072,20 @@ class StandaloneDesktopDaemon:
     def reconnect(self) -> dict[str, Any]:
         resp = self.send_heartbeat_once(reconnect=True)
         if isinstance(resp, dict) and resp.get("ok") is True and not bool(resp.get("disconnected_by_user", False)):
-            self._pending_reconnect = False
-            self._last_heartbeat_mono = time.monotonic()
+            with self._state_lock:
+                self._pending_reconnect = False
+                self._last_heartbeat_mono = time.monotonic()
         return resp
 
-    def _probe_relay_heartbeat(self) -> bool:
-        resp = self.send_heartbeat_once(reconnect=self._pending_reconnect)
+    def _probe_relay_heartbeat(self, *, reap_browser: bool = True) -> bool:
+        with self._state_lock:
+            want_reconn = self._pending_reconnect
+        resp = self.send_heartbeat_once(reconnect=want_reconn, reap_browser=reap_browser)
         if isinstance(resp, dict) and resp.get("ok") is True:
-            self._last_heartbeat_mono = time.monotonic()
-            if not bool(resp.get("disconnected_by_user", False)):
-                self._pending_reconnect = False
+            with self._state_lock:
+                self._last_heartbeat_mono = time.monotonic()
+                if not bool(resp.get("disconnected_by_user", False)):
+                    self._pending_reconnect = False
             return True
         return False
 
@@ -1079,10 +1113,12 @@ class StandaloneDesktopDaemon:
                 heartbeat_ok = self._probe_relay_heartbeat()
 
         with self._state_lock:
-            if self.disconnected_by_user or self._pending_reconnect:
-                self.executor.reap_if_idle(idle_timeout_s=0.0)
-                return []
+            disconnected = self.disconnected_by_user or self._pending_reconnect
+        if disconnected:
+            self.executor.reap_if_idle(idle_timeout_s=0.0)
+            return []
 
+        with self._state_lock:
             self.registry.reload()
             active_dev = self.registry.get_active_device("desktop")
             if active_dev is None or self.registry.is_spki_revoked(str(self.device_entry["spki_sha256"])):
@@ -1092,15 +1128,17 @@ class StandaloneDesktopDaemon:
                 )
             if active_dev.get("nickname") and active_dev["nickname"] != self.nickname:
                 self.update_local_nickname(str(active_dev["nickname"]))
+            pending_files = self._list_pending_task_files()
 
         processed_results: list[dict[str, Any]] = []
-        with self._state_lock:
-            pending_files = self._list_pending_task_files()
         if pending_files and has_relay and not self._ws_connected:
             if not probed_this_tick:
                 heartbeat_ok = self._probe_relay_heartbeat()
-                pending_files = self._list_pending_task_files()
-            if not heartbeat_ok or self.disconnected_by_user or self._pending_reconnect:
+                with self._state_lock:
+                    pending_files = self._list_pending_task_files()
+            with self._state_lock:
+                blocked = (not heartbeat_ok) or self.disconnected_by_user or self._pending_reconnect
+            if blocked:
                 self.executor.reap_if_idle(idle_timeout_s=0.0)
                 return []
 
@@ -1112,7 +1150,10 @@ class StandaloneDesktopDaemon:
             if task_file.is_symlink():
                 continue
             claimed_path = task_file.with_name(f"DONE_{task_file.name}")
-            task_file.rename(claimed_path)
+            try:
+                task_file.rename(claimed_path)
+            except FileNotFoundError:
+                continue
             fsync_parent_dir(claimed_path)
 
             try:
@@ -1224,19 +1265,21 @@ class StandaloneDesktopDaemon:
                 else:
                     await asyncio.sleep(interval)
         finally:
-            if ws_client is not None:
-                await ws_client.close()
-            if ws_task is not None:
-                ws_task.cancel()
-                try:
-                    await ws_task
-                except (asyncio.CancelledError, Exception):
-                    pass
             try:
-                await self._run_on_exec_thread(self.executor.reap_if_idle, 0.0)
-            except Exception:
-                pass
-            self._exec_pool.shutdown(wait=False, cancel_futures=True)
+                if ws_client is not None:
+                    await ws_client.close()
+                if ws_task is not None:
+                    ws_task.cancel()
+                    try:
+                        await ws_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                try:
+                    await self._run_on_exec_thread(self.executor.reap_if_idle, 0.0)
+                except Exception:
+                    pass
+            finally:
+                self._exec_pool.shutdown(wait=False, cancel_futures=True)
 
     def serve_forever(self, poll_interval_s: float = 2.0) -> None:
         if self.relay_ws_url and len(self.relay_secret) >= 16:

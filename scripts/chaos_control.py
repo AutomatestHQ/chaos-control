@@ -1395,9 +1395,20 @@ def export_vault_bundle(
 
     sec_dir = Path(secrets_dir).expanduser().resolve()
     if vault is None:
-        key_path = sec_dir / "owner_signing_key.pem"
-        if not os.path.lexists(key_path) or os.path.islink(key_path):
-            raise SystemExit(f"Vault not initialized in {sec_dir}; refusing to generate new keys during export.")
+        required_vault_files = (
+            "owner_signing_key.pem",
+            "owner_signing_pub.spki.b64",
+            "owner_e2ee_master.key",
+            "owner_device_ecdh_key.pem",
+            "owner_device_ecdh_pub.spki.b64",
+            "owner_identity_lock.json",
+        )
+        for fname in required_vault_files:
+            vf = sec_dir / fname
+            if os.path.islink(vf) or not os.path.lexists(vf):
+                raise SystemExit(
+                    f"Vault incomplete or contains symlink ({fname}) in {sec_dir}; refusing to generate/overwrite keys during export."
+                )
     reg_path = registry.path if registry is not None else (sec_dir / "registry.json")
     if os.path.islink(reg_path) or not os.path.lexists(reg_path):
         raise SystemExit(f"Missing or symlinked registry.json in {sec_dir}; refusing to export.")
