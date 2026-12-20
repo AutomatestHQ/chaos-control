@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import math
 import os
+import socket
 import ssl
 import sys
-import urllib.error
-import urllib.request
+import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +112,61 @@ def _load_config(vault_path: str | None) -> tuple[str, str]:
     return url.rstrip("/"), sec
 
 
+_INT32_MAX = 2_147_483_647
+MAX_SCREENSHOT_B64_CHARS = 24 * 1024 * 1024
+MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
+_MANDATORY_LEASE_FIELDS: tuple[str, ...] = (
+    "campaign_id",
+    "plan_digest_sha256",
+    "steps_sha256",
+    "issued_at_ms",
+    "expires_at_ms",
+    "wave_index",
+    "max_waves",
+    "max_approval_budget",
+    "approvals_consumed",
+    "mid_run_approval_policy",
+    "post_run_approval_policy",
+    "unexpected_policy",
+    "schema_version",
+)
+
+
+def _connect_ordered_socket(
+    hostname: str,
+    port: int,
+    timeout: float,
+) -> socket.socket:
+    prefer_ipv6 = os.environ.get("CHAOS_PREFER_IPV6", "").strip() == "1"
+    infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"No addresses resolved for {hostname}:{port}")
+    v4 = [ai for ai in infos if ai[0] == socket.AF_INET]
+    v6 = [ai for ai in infos if ai[0] == socket.AF_INET6]
+    other = [ai for ai in infos if ai[0] not in (socket.AF_INET, socket.AF_INET6)]
+    ordered = (v6 + v4 + other) if prefer_ipv6 else (v4 + v6 + other)
+    total_timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + total_timeout
+    per_addr_cap = min(total_timeout, 2.0) if len(ordered) > 1 else total_timeout
+    last_err: OSError | None = None
+    for af, socktype, proto, _canon, sa in ordered:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        attempt_timeout = min(remaining, per_addr_cap)
+        sock = socket.socket(af, socktype, proto)
+        try:
+            sock.settimeout(attempt_timeout)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            sock.close()
+    if last_err is not None:
+        raise last_err
+    raise TimeoutError(f"Timed out connecting to {hostname}:{port}")
+
+
 def _http_json(
     method: str,
     url: str,
@@ -118,6 +175,16 @@ def _http_json(
     ca_file: str | None = None,
     timeout: float = 25.0,
 ) -> dict[str, Any]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"Missing hostname in URL: {url!r}")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    target = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {
         "User-Agent": DEFAULT_USER_AGENT,
@@ -126,29 +193,77 @@ def _http_json(
     }
     if body is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
+
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    raw_sock = _connect_ordered_socket(hostname, port, timeout)
+    conn: http.client.HTTPConnection | None = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as he:
-        err_body = he.read().decode("utf-8", errors="replace")
+        remaining = max(0.05, deadline - time.monotonic())
+        raw_sock.settimeout(remaining)
+        if scheme == "https":
+            ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
+            raw_sock = tls_sock
+            conn = http.client.HTTPSConnection(hostname, port=port, timeout=remaining, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(hostname, port=port, timeout=remaining)
+        conn.sock = raw_sock
+        conn.request(method, target, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw_resp = resp.read()
+        status = resp.status
+    finally:
+        if conn is not None:
+            conn.close()
+        else:
+            raw_sock.close()
+
+    if status >= 400:
+        err_body = raw_resp.decode("utf-8", errors="replace")
         try:
             return json.loads(err_body)
         except Exception:
-            return {"ok": False, "status": he.code, "error": err_body}
+            return {"ok": False, "status": status, "error": err_body}
+    return json.loads(raw_resp.decode("utf-8"))
 
 
-def _coerce_cli_coord(val: float, coord_space: str, name: str) -> int | float:
-    if not math.isfinite(val):
+def _validate_client_campaign_lease(lease_raw: dict[str, Any]) -> None:
+    missing = [k for k in _MANDATORY_LEASE_FIELDS if k not in lease_raw or lease_raw[k] is None]
+    if missing:
+        raise ValueError(f"Missing mandatory campaign_lease field(s): {', '.join(missing)}")
+    steps_sha = lease_raw.get("steps_sha256")
+    if not isinstance(steps_sha, str) or len(steps_sha.strip()) != 64:
+        raise ValueError("campaign_lease steps_sha256 must be a 64-char hex string")
+    lease_obj = _cc.CampaignApprovalLease.from_dict(lease_raw)
+    now_ms = int(round(time.time() * 1000))
+    if lease_obj.expires_at_ms <= now_ms:
+        raise ValueError(
+            f"campaign_lease expired (expires_at_ms={lease_obj.expires_at_ms} <= now_ms={now_ms})"
+        )
+
+
+def _coerce_cli_coord(val: int | float, coord_space: str, name: str) -> int | float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"COORD_INVALID: {name}={val!r} must be a non-bool finite number")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"COORD_INVALID: {name}={val!r} out of finite range") from exc
+    if not math.isfinite(fval):
         raise ValueError(f"COORD_INVALID: {name}={val!r} must be finite")
     if coord_space == "norm1000":
-        return validate_norm1000_value(val, name)
+        return validate_norm1000_value(fval, name)
+    if coord_space not in ("px", "dp"):
+        raise ValueError(f"COORD_INVALID: unsupported coord_space={coord_space!r}")
+    if fval < 0 or fval > _INT32_MAX:
+        raise ValueError(
+            f"COORD_INVALID: {name}={val!r} out of [0, {_INT32_MAX}] for coord_space={coord_space}"
+        )
     if coord_space == "px":
-        if not val.is_integer():
+        if not fval.is_integer():
             raise ValueError(f"COORD_INVALID: {name}={val!r} must be an integer when coord_space=px")
-        return int(val)
-    return int(val) if val.is_integer() else val
+        return int(fval)
+    return int(fval) if fval.is_integer() else fval
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -277,15 +392,28 @@ def main(argv: list[str] | None = None) -> int:
                 "error": "security.chaos_crypto is required for CampaignApprovalLease verification",
             }))
             return 1
-        bundle = _read_json_safe(args.plan_bundle, limit=262_144, label="plan bundle")
+        bundle_path = Path(args.plan_bundle)
+        if bundle_path.suffix.lower() != ".json":
+            raise ValueError(
+                f"Unsupported plan bundle extension '{bundle_path.suffix}'; only .json is supported"
+            )
+        bundle = _read_json_safe(bundle_path, limit=262_144, label="plan bundle")
         if not isinstance(bundle, dict):
-            raise ValueError(f"Plan bundle must be a JSON object: {args.plan_bundle}")
+            raise ValueError(f"Plan bundle must be a JSON object: {bundle_path}")
         scan_bundle_payload(bundle, "plan_bundle")
         lease_raw = bundle.get("campaign_lease")
         if not isinstance(lease_raw, dict):
             print(json.dumps({"ok": False, "error_code": "UNLEASED_MUTATION_FORBIDDEN", "error": "campaign_lease required"}))
             return 1
-        _cc.CampaignApprovalLease.from_dict(lease_raw)
+        try:
+            _validate_client_campaign_lease(lease_raw)
+        except Exception as exc:
+            print(json.dumps({
+                "ok": False,
+                "error_code": "CAMPAIGN_LEASE_INVALID",
+                "error": str(exc),
+            }))
+            return 1
         res = _http_json("POST", f"{base_url}/batch", secret, payload=bundle, ca_file=args.ca_cert)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -340,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
         scan_bundle_payload(raw_l, "campaign_lease")
         lease_doc = raw_l.get("campaign_lease") if isinstance(raw_l.get("campaign_lease"), dict) else raw_l
         try:
-            _cc.CampaignApprovalLease.from_dict(lease_doc)
+            _validate_client_campaign_lease(lease_doc)
         except Exception as exc:
             print(json.dumps({
                 "ok": False,
@@ -362,13 +490,17 @@ def main(argv: list[str] | None = None) -> int:
     res = _http_json("POST", f"{base_url}/rpc", secret, payload=payload, ca_file=args.ca_cert)
     if args.cmd == "screenshot" and res.get("ok") and "jpeg_base64" in res:
         out_p = Path(args.output)
-        parent_existed = os.path.lexists(out_p.parent)
-        raw_jpeg = base64.b64decode(res.pop("jpeg_base64"))
+        b64_jpeg = res.pop("jpeg_base64")
+        if not isinstance(b64_jpeg, str) or not b64_jpeg or len(b64_jpeg) > MAX_SCREENSHOT_B64_CHARS:
+            raise ValueError("Invalid or oversized screenshot jpeg_base64 payload")
+        raw_jpeg = base64.b64decode(b64_jpeg, validate=True)
+        if not raw_jpeg or len(raw_jpeg) > MAX_SCREENSHOT_BYTES:
+            raise ValueError("Decoded screenshot exceeds maximum allowed size")
         atomic_write_regular_file(
             out_p,
             raw_jpeg,
             mode=0o600,
-            parent_mode=None if parent_existed else 0o700,
+            parent_mode=0o700,
         )
         res["saved_path"] = str(out_p)
         res["bytes"] = len(raw_jpeg)

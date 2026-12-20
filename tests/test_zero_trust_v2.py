@@ -1483,6 +1483,69 @@ class CryptoStrictnessParityTests(unittest.TestCase):
             cc.verify_envelope_v3_signature_only(env_back, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms + 5_000)
         self.assertEqual(ctx.exception.code, "TTL_WINDOW_INVALID")
 
+    def test_issue66_backend_default_cryptography_pure_python_and_one_time_diagnostic(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        task = {"steps": [{"cmd": "ui.tree"}]}
+        dev_spki = cc.spki_sha256_hex(self.vault["device_ecdh_pub_spki_b64"])
+        if cc._HAS_CRYPTOGRAPHY:
+            self.assertEqual(cc._resolve_backend(None), "cryptography")
+            with mock.patch.object(cc, "ecdsa_p256_sign", wraps=cc.ecdsa_p256_sign) as sign_spy:
+                env_auto = cc.seal_task_envelope_v3(
+                    task,
+                    self.vault,
+                    target_nickname="s25",
+                    target_slot="mobile",
+                    target_device_spki_sha256=dev_spki,
+                    now_ms=self.now_ms,
+                )
+            self.assertIsNone(sign_spy.call_args.kwargs["backend"])
+            self.assertTrue(
+                cc.verify_envelope_v3_signature_only(
+                    env_auto, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms
+                )["verified"]
+            )
+
+        self.assertEqual(cc._resolve_backend("pure_python"), "stdlib")
+        env_pp = cc.seal_task_envelope_v3(
+            task,
+            self.vault,
+            target_nickname="s25",
+            target_slot="mobile",
+            target_device_spki_sha256=dev_spki,
+            now_ms=self.now_ms,
+            backend="pure_python",
+        )
+        self.assertTrue(
+            cc.verify_envelope_v3_signature_only(
+                env_pp, self.vault["owner_pub_spki_b64"], now_ms=self.now_ms, backend="pure_python"
+            )["verified"]
+        )
+
+        saved_warned = cc._PURE_PYTHON_FALLBACK_WARNED
+        cc._PURE_PYTHON_FALLBACK_WARNED = False
+        err_buf = io.StringIO()
+        out_buf = io.StringIO()
+        try:
+            with (
+                mock.patch.object(cc, "_HAS_CRYPTOGRAPHY", False),
+                mock.patch.object(cc.shutil, "which", return_value=None),
+                redirect_stderr(err_buf),
+                redirect_stdout(out_buf),
+            ):
+                self.assertEqual(cc._resolve_backend(None), "stdlib")
+                self.assertEqual(cc._resolve_backend(None), "stdlib")
+        finally:
+            cc._PURE_PYTHON_FALLBACK_WARNED = saved_warned
+        self.assertEqual(out_buf.getvalue(), "")
+        lines = [ln for ln in err_buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1)
+        diag = json.loads(lines[0])
+        self.assertEqual(diag["event"], "crypto_backend_fallback")
+        self.assertEqual(diag["backend"], "stdlib")
+
 
 if __name__ == "__main__":
     unittest.main()

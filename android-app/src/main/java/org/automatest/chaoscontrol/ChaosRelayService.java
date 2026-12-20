@@ -574,6 +574,13 @@ public final class ChaosRelayService extends Service {
                     }
                     ensureStopBgSafe(mgr);
                     throw se;
+                } catch (IllegalArgumentException iae) {
+                    if (iae.getMessage() != null && iae.getMessage().startsWith("EXCLUDE_PACKAGES_INVALID")) {
+                        if (!stopBgVerifiedRef.get()) {
+                            ensureStopBgSafe(mgr);
+                        }
+                    }
+                    throw iae;
                 }
             }
 

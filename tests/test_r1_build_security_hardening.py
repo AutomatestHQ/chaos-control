@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
@@ -717,12 +718,13 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                     gemini_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(bf)])
 
             # envelope_v3 containing session_id must NOT trigger secret key scan
+            now_ms = int(time.time() * 1000)
             ok_lease = cc.CampaignApprovalLease(
                 campaign_id="c1",
                 plan_digest_sha256="a" * 64,
                 steps_sha256="b" * 64,
-                issued_at_ms=1000,
-                expires_at_ms=2000,
+                issued_at_ms=now_ms,
+                expires_at_ms=now_ms + 60_000,
             ).to_wire_dict()
             ok_bundle = tmp / "bundle_ok_env.json"
             ok_bundle.write_text(
@@ -829,12 +831,13 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
             )
             plan = {"steps": [{"cmd": "ping"}]}
             steps_sha = cc.compute_steps_sha256(plan)
+            now_ms = int(time.time() * 1000)
             ok_lease = cc.CampaignApprovalLease(
                 campaign_id="c1",
                 plan_digest_sha256="a" * 64,
                 steps_sha256=steps_sha,
-                issued_at_ms=1_000,
-                expires_at_ms=60_000,
+                issued_at_ms=now_ms,
+                expires_at_ms=now_ms + 60_000,
             ).to_wire_dict()
 
             bad_bundles = (
@@ -922,7 +925,7 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                 session_id="sess-legit-01",
                 campaign_lease=ok_lease,
                 ttl_ms=30_000,
-                now_ms=1_000,
+                now_ms=now_ms,
             )
             good_bundle = tmp / "f1_good_env.json"
             good_bundle.write_text(
@@ -1084,6 +1087,216 @@ class UserAgentHonestyTests(unittest.TestCase):
                         mod._resolve_user_agent("Default/1.0")
             with mock.patch.dict(os.environ, {"CHAOS_CONTROL_USER_AGENT": "CustomAgent/2.0"}):
                 self.assertEqual(mod._resolve_user_agent("Default/1.0"), "CustomAgent/2.0")
+
+
+class GeminiClientHardeningTests(unittest.TestCase):
+    def test_cli_coord_parity_rejects_invalid_values(self) -> None:
+        for bad_val, space in (
+            (True, "px"),
+            (False, "dp"),
+            (True, "norm1000"),
+            (float("nan"), "px"),
+            (float("inf"), "dp"),
+            (float("-inf"), "norm1000"),
+            (-1, "px"),
+            (-0.01, "dp"),
+            (2_147_483_648, "px"),
+            (2_147_483_647.5, "dp"),
+            (10**400, "px"),
+            (12.5, "px"),
+            (-0.1, "norm1000"),
+            (1000.1, "norm1000"),
+            (10, "bogus"),
+        ):
+            with self.subTest(val=bad_val, space=space), self.assertRaises(ValueError):
+                gemini_client._coerce_cli_coord(bad_val, space, "x")
+        self.assertEqual(gemini_client._coerce_cli_coord(0, "px", "x"), 0)
+        self.assertEqual(gemini_client._coerce_cli_coord(2_147_483_647, "px", "x"), 2_147_483_647)
+        self.assertEqual(gemini_client._coerce_cli_coord(12.5, "dp", "x"), 12.5)
+        self.assertEqual(gemini_client._coerce_cli_coord(12.0, "dp", "x"), 12)
+        self.assertEqual(gemini_client._coerce_cli_coord(500.5, "norm1000", "x"), 500.5)
+
+    def test_execute_campaign_lease_checks_suffix_expiry_and_screenshot_caps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault_p = tmp / "vault.json"
+            vault_p.write_text(
+                json.dumps({"relay_http_url": "https://relay.example.com", "relay_secret_hex": "a" * 64}),
+                encoding="utf-8",
+            )
+            bad_ext = tmp / "bundle.txt"
+            bad_ext.write_text("{}", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                gemini_client.main(["--vault", str(vault_p), "execute-approved-campaign", "--plan-bundle", str(bad_ext)])
+
+            now_ms = int(time.time() * 1000)
+            valid_lease = cc.CampaignApprovalLease(
+                campaign_id="c-exp",
+                plan_digest_sha256="a" * 64,
+                steps_sha256="b" * 64,
+                issued_at_ms=now_ms - 10_000,
+                expires_at_ms=now_ms - 1,
+            ).to_wire_dict()
+            no_steps_sha = {k: v for k, v in valid_lease.items() if k != "steps_sha256"}
+            no_steps_sha["expires_at_ms"] = now_ms + 60_000
+            for label, lease_doc in (
+                ("malformed", {"issued_at_ms": "nope"}),
+                ("missing_steps_sha", no_steps_sha),
+                ("expired", valid_lease),
+            ):
+                bf = tmp / f"{label}.json"
+                bf.write_text(json.dumps({"campaign_lease": lease_doc, "steps": [{"cmd": "ping"}]}), encoding="utf-8")
+                buf = io.StringIO()
+                with (
+                    self.subTest(case=label),
+                    mock.patch.object(gemini_client, "_http_json", side_effect=AssertionError("must not send")),
+                    redirect_stdout(buf),
+                ):
+                    rc = gemini_client.main(["--vault", str(vault_p), "execute-approved-campaign", "--plan-bundle", str(bf)])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(buf.getvalue())["error_code"], "CAMPAIGN_LEASE_INVALID")
+
+            # Screenshot passes parent_mode=0o700 even when parent exists and rejects bad/oversized base64
+            existing_dir = tmp / "existing_shots"
+            existing_dir.mkdir(mode=0o755)
+            out_file = existing_dir / "shot.jpg"
+            jpeg = b"\xff\xd8\xff\xe0ok"
+            with (
+                mock.patch.object(
+                    gemini_client,
+                    "_http_json",
+                    return_value={"ok": True, "jpeg_base64": base64.b64encode(jpeg).decode("ascii")},
+                ),
+                mock.patch.object(gemini_client, "atomic_write_regular_file") as mock_write,
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = gemini_client.main(["--vault", str(vault_p), "screenshot", "--output", str(out_file)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_write.call_args.kwargs["parent_mode"], 0o700)
+
+            for bad_b64 in ("!!!not-base64!!!", "A" * (gemini_client.MAX_SCREENSHOT_B64_CHARS + 4)):
+                with (
+                    self.subTest(bad_b64_len=len(bad_b64)),
+                    mock.patch.object(gemini_client, "_http_json", return_value={"ok": True, "jpeg_base64": bad_b64}),
+                    self.assertRaises(ValueError),
+                ):
+                    gemini_client.main(["--vault", str(vault_p), "screenshot", "--output", str(out_file)])
+
+    def test_http_json_ipv4_first_prefer_ipv6_and_sni(self) -> None:
+        import http.server
+        import socket
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                body = json.dumps({"ok": False, "error": "denied"}).encode("utf-8")
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        import threading
+
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            res_ok = gemini_client._http_json("GET", f"http://127.0.0.1:{port}/health?x=1", "sec")
+            self.assertEqual(res_ok, {"ok": True, "path": "/health?x=1"})
+            res_err = gemini_client._http_json("POST", f"http://127.0.0.1:{port}/rpc", "sec", payload={"cmd": "ping"})
+            self.assertEqual(res_err, {"ok": False, "error": "denied"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+        attempts: list[int] = []
+        sni_seen: list[str | None] = []
+        fake_infos = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443)),
+        ]
+
+        class _FakeSock:
+            def __init__(self, af: int, *_a: object) -> None:
+                self.af = af
+
+            def settimeout(self, _t: float) -> None:
+                return
+
+            def connect(self, _sa: object) -> None:
+                attempts.append(self.af)
+                if self.af == socket.AF_INET6:
+                    time.sleep(0.05)
+                    raise OSError("IPv6 blackholed")
+
+            def close(self) -> None:
+                return
+
+        class _FakeResp:
+            status = 200
+
+            def read(self) -> bytes:
+                return b'{"ok":true}'
+
+        class _FakeCtx:
+            def wrap_socket(self, sock: _FakeSock, *, server_hostname: str | None = None) -> _FakeSock:
+                sni_seen.append(server_hostname)
+                return sock
+
+        class _FakeHTTPSConn:
+            def __init__(self, *_a: object, **_kw: object) -> None:
+                self.sock: object = None
+
+            def request(self, *_a: object, **_kw: object) -> None:
+                return
+
+            def getresponse(self) -> _FakeResp:
+                return _FakeResp()
+
+            def close(self) -> None:
+                return
+
+        with (
+            mock.patch.object(socket, "getaddrinfo", return_value=fake_infos),
+            mock.patch.object(socket, "socket", side_effect=_FakeSock),
+            mock.patch.object(gemini_client.ssl, "create_default_context", return_value=_FakeCtx()),
+            mock.patch.object(gemini_client.http.client, "HTTPSConnection", _FakeHTTPSConn),
+            mock.patch.dict(os.environ, {"CHAOS_PREFER_IPV6": ""}),
+        ):
+            t0 = time.monotonic()
+            out = gemini_client._http_json("GET", "https://relay.example.com/health", "sec")
+            elapsed = time.monotonic() - t0
+        self.assertEqual(out, {"ok": True})
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(attempts, [socket.AF_INET])
+        self.assertEqual(sni_seen, ["relay.example.com"])
+
+        attempts.clear()
+        sni_seen.clear()
+        with (
+            mock.patch.object(socket, "getaddrinfo", return_value=fake_infos),
+            mock.patch.object(socket, "socket", side_effect=_FakeSock),
+            mock.patch.object(gemini_client.ssl, "create_default_context", return_value=_FakeCtx()),
+            mock.patch.object(gemini_client.http.client, "HTTPSConnection", _FakeHTTPSConn),
+            mock.patch.dict(os.environ, {"CHAOS_PREFER_IPV6": "1"}),
+        ):
+            out6 = gemini_client._http_json("GET", "https://relay.example.com/health", "sec")
+        self.assertEqual(out6, {"ok": True})
+        self.assertEqual(attempts, [socket.AF_INET6, socket.AF_INET])
+        self.assertEqual(sni_seen, ["relay.example.com"])
 
 
 if __name__ == "__main__":

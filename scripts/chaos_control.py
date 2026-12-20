@@ -73,12 +73,13 @@ from core.device_registry import (  # noqa: E402
 )
 from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
-from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
+from core.safe_fs import _read_fd_bounded, atomic_write_regular_file, read_regular_file  # noqa: E402
 from core.task_file import (  # noqa: E402
     load_task_file,
     parse_json_strict_bytes,
     reject_bypass_flags,
     scan_bundle_payload,
+    scan_task_payload,
 )
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
@@ -121,6 +122,48 @@ def _read_strict_json_safe(path: Path, *, limit: int = 262_144, label: str = "fi
         raise ValueError(f"Refusing non-regular or oversized {label}: {path}")
     doc = parse_json_strict_bytes(raw)
     reject_bypass_flags(doc, label)
+    return doc
+
+
+def _read_text_and_chmod_0600(path: Path, *, limit: int = 262_144, label: str = "file") -> str:
+    """Read a regular file and tighten its mode to 0600 on the same fd (no TOCTOU window)."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"{label} not found: {path}")
+    except OSError as exc:
+        if exc.errno in (
+            getattr(errno, "ELOOP", None),
+            getattr(errno, "ENXIO", None),
+            getattr(errno, "ENOTDIR", None),
+            getattr(errno, "EISDIR", None),
+            getattr(errno, "EMLINK", None),
+        ):
+            raise ValueError(f"Refusing non-regular or oversized {label}: {path}") from exc
+        raise
+    try:
+        raw = _read_fd_bounded(fd, limit)
+        if raw is None:
+            raise ValueError(f"Refusing non-regular or oversized {label}: {path}")
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in {label}: {path}") from exc
+
+
+def _parse_task_json_inline(raw_json: str) -> dict[str, Any]:
+    doc = parse_json_strict_bytes(raw_json.encode("utf-8"))
+    scan_task_payload(doc, "task")
     return doc
 
 
@@ -226,8 +269,7 @@ def _ensure_rsa4096_keystore(secrets_dir: Path, alias: str = KEYSTORE_ALIAS) -> 
 
     env_override = os.environ.get("CHAOS_KS_PASS", "").strip()
     if os.path.lexists(pw_path):
-        ks_pass = _read_text_safe(pw_path, limit=4_096, label="keystore password file").strip()
-        _chmod_regular_0600(pw_path, label="keystore password file")
+        ks_pass = _read_text_and_chmod_0600(pw_path, limit=4_096, label="keystore password file").strip()
     elif env_override:
         ks_pass = env_override
         _write_0600(pw_path, ks_pass + "\n")
@@ -334,8 +376,7 @@ def _resolve_relay_spki_pins(
     pins_file = secrets_dir / "relay_spki_pins.json"
     saved: dict[str, str] = {}
     if os.path.lexists(pins_file):
-        raw_pins = _read_text_safe(pins_file, limit=65_536, label="relay SPKI pins")
-        _chmod_regular_0600(pins_file, label="relay SPKI pins")
+        raw_pins = _read_text_and_chmod_0600(pins_file, limit=65_536, label="relay SPKI pins")
         try:
             parsed = parse_json_strict_bytes(raw_pins.encode("utf-8"), allow_list_root=True)
             saved = parsed if isinstance(parsed, dict) else {}
@@ -777,16 +818,27 @@ def _discover_android_toolchain() -> dict[str, str] | None:
     sdk_chosen: Path | None = None
 
     for sdk in cand_sdks:
-        bt_candidates = sorted(sdk.glob("build-tools/*"))
-        for bt in reversed(bt_candidates):
-            if (bt / "aapt2").is_file() and (bt / "d8").is_file() and (bt / "aidl").is_file():
-                bt_dir = bt
-                break
-        plat_candidates = sorted(sdk.glob("platforms/android-*/android.jar"))
-        if plat_candidates:
-            plat_jar = plat_candidates[-1]
-        if bt_dir is not None and plat_jar is not None:
+        cand_bt: Path | None = None
+        pinned_bt = sdk / "build-tools" / "35.0.0"
+        if (pinned_bt / "aapt2").is_file() and (pinned_bt / "d8").is_file() and (pinned_bt / "aidl").is_file():
+            cand_bt = pinned_bt
+        else:
+            for bt in reversed(sorted(sdk.glob("build-tools/*"))):
+                if (bt / "aapt2").is_file() and (bt / "d8").is_file() and (bt / "aidl").is_file():
+                    cand_bt = bt
+                    break
+        pinned_plat = sdk / "platforms" / "android-35" / "android.jar"
+        cand_plat: Path | None = None
+        if pinned_plat.is_file():
+            cand_plat = pinned_plat
+        else:
+            plat_candidates = sorted(sdk.glob("platforms/android-*/android.jar"))
+            if plat_candidates:
+                cand_plat = plat_candidates[-1]
+        if cand_bt is not None and cand_plat is not None:
             sdk_chosen = sdk
+            bt_dir = cand_bt
+            plat_jar = cand_plat
             break
 
     if sdk_chosen is None or bt_dir is None or plat_jar is None:
@@ -859,8 +911,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         relay_secret_hex = env_secret_val
         _write_0600(relay_sec_file, relay_secret_hex + "\n")
     elif os.path.lexists(relay_sec_file):
-        relay_secret_hex = _read_text_safe(relay_sec_file, limit=4_096, label="relay HMAC secret").strip()
-        _chmod_regular_0600(relay_sec_file, label="relay HMAC secret")
+        relay_secret_hex = _read_text_and_chmod_0600(relay_sec_file, limit=4_096, label="relay HMAC secret").strip()
     else:
         relay_secret_hex = secrets.token_hex(32)
         _write_0600(relay_sec_file, relay_secret_hex + "\n")
@@ -1100,7 +1151,7 @@ def cmd_seal_task(args: argparse.Namespace) -> int:
     task_dict = (
         load_task_file(args.task_file)
         if args.task_file
-        else json.loads(args.task_json)
+        else _parse_task_json_inline(args.task_json)
     )
     envelope = cc.seal_task_envelope(
         task_dict,
@@ -1636,7 +1687,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     task_dict = (
         load_task_file(args.task_file)
         if args.task_file
-        else json.loads(args.task_json)
+        else _parse_task_json_inline(args.task_json)
     )
     resolved_dev = resolve_target_device(
         registry,
@@ -1843,7 +1894,16 @@ _DOCTOR_SENSITIVE_GLOBS: tuple[str, ...] = ("*.pem", "*.key", "*.hex", "*.p12")
 
 def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
     q_sec = shlex.quote(str(sec_dir))
-    if sec_dir.is_symlink():
+    try:
+        sec_st = sec_dir.lstat()
+    except FileNotFoundError:
+        return {
+            "name": "secrets_permissions",
+            "status": "fail",
+            "detail": f"Secrets directory missing: {sec_dir}",
+            "fix": f"./chaos-control enroll-desktop --nickname <nick> --platform linux --secrets-dir {q_sec}",
+        }
+    if stat.S_ISLNK(sec_st.st_mode):
         return {
             "name": "secrets_permissions",
             "status": "fail",
@@ -1851,7 +1911,7 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
             "detail": f"Refusing symlink secrets directory: {sec_dir}",
             "fix": f"Replace symlink with a real 0700 directory at {q_sec}",
         }
-    if not sec_dir.is_dir():
+    if not stat.S_ISDIR(sec_st.st_mode):
         return {
             "name": "secrets_permissions",
             "status": "fail",
@@ -1868,28 +1928,36 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
 
     bad_modes: list[str] = []
     symlink_files: list[str] = []
-    dir_mode = sec_dir.stat().st_mode & 0o777
+    dir_mode = sec_st.st_mode & 0o777
     if (dir_mode & 0o077) != 0:
         bad_modes.append(f"{sec_dir} (mode {oct(dir_mode)}, expected 0o700)")
 
     checked_paths: list[Path] = [sec_dir / name for name in _DOCTOR_SENSITIVE_FILES]
     for pattern in _DOCTOR_SENSITIVE_GLOBS:
         checked_paths.extend(sorted(sec_dir.glob(pattern)))
+    with os.scandir(sec_dir) as it:
+        for entry in sorted(it, key=lambda e: e.name):
+            if entry.is_symlink():
+                checked_paths.append(sec_dir / entry.name)
 
     seen: set[Path] = set()
     checked_count = 0
     for fpath in checked_paths:
         if fpath in seen:
             continue
-        if fpath.is_symlink():
+        try:
+            fst = fpath.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(fst.st_mode):
             seen.add(fpath)
             symlink_files.append(fpath.name)
             continue
-        if not fpath.is_file():
+        if not stat.S_ISREG(fst.st_mode):
             continue
         seen.add(fpath)
         checked_count += 1
-        fmode = fpath.stat().st_mode & 0o777
+        fmode = fst.st_mode & 0o777
         if (fmode & 0o077) != 0:
             bad_modes.append(f"{fpath.name} (mode {oct(fmode)}, expected 0o600)")
 
@@ -1917,7 +1985,7 @@ def _doctor_check_secrets_permissions(sec_dir: Path) -> dict[str, Any]:
     }
 
 
-_RAW_HEX_SECRET_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+_RAW_HEX_SECRET_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])")
 
 
 def _scrub_doctor_text(val: str) -> str:
@@ -1942,11 +2010,16 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
     id_lock_path = sec_dir / "owner_identity_lock.json"
     reg_path = sec_dir / "registry.json"
 
-    missing = [
-        p.name
-        for p in (priv_path, pub_path, id_lock_path, reg_path)
-        if not os.path.lexists(p)
-    ]
+    missing: list[str] = []
+    non_regular: list[str] = []
+    for p in (priv_path, pub_path, id_lock_path, reg_path):
+        try:
+            st = p.lstat()
+        except FileNotFoundError:
+            missing.append(p.name)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            non_regular.append(p.name)
     if missing:
         return (
             {
@@ -1957,12 +2030,6 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
             },
             None,
         )
-
-    non_regular = [
-        p.name
-        for p in (priv_path, pub_path, id_lock_path, reg_path)
-        if not stat.S_ISREG(p.lstat().st_mode)
-    ]
     if non_regular:
         return (
             {
@@ -2078,17 +2145,23 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
 
     pins_file = sec_dir / "relay_spki_pins.json"
     if os.path.lexists(pins_file):
-        is_non_reg_pin = not stat.S_ISREG(pins_file.lstat().st_mode)
+        is_non_reg_pin = False
         try:
-            if is_non_reg_pin:
-                raise ValueError("refusing symlink or non-regular relay_spki_pins.json")
-            pins_doc = _read_strict_json_safe(pins_file, limit=65_536, label="relay SPKI pins")
-            if not isinstance(pins_doc, dict):
-                raise ValueError("relay_spki_pins.json must be a JSON object")
-            for key in ("relay_spki_pin_sha256", "relay_next_spki_pin_sha256"):
-                val = str(pins_doc.get(key, "")).strip()
-                if not HEX64_RE.fullmatch(val):
-                    raise ValueError(f"Pin '{key}' must match ^[0-9a-f]{{64}}$")
+            try:
+                pin_st = pins_file.lstat()
+            except FileNotFoundError:
+                pin_st = None
+            if pin_st is not None:
+                is_non_reg_pin = not stat.S_ISREG(pin_st.st_mode)
+                if is_non_reg_pin:
+                    raise ValueError("refusing symlink or non-regular relay_spki_pins.json")
+                pins_doc = _read_strict_json_safe(pins_file, limit=65_536, label="relay SPKI pins")
+                if not isinstance(pins_doc, dict):
+                    raise ValueError("relay_spki_pins.json must be a JSON object")
+                for key in ("relay_spki_pin_sha256", "relay_next_spki_pin_sha256"):
+                    val = str(pins_doc.get(key, "")).strip()
+                    if not HEX64_RE.fullmatch(val):
+                        raise ValueError(f"Pin '{key}' must match ^[0-9a-f]{{64}}$")
         except Exception as exc:
             err_chk: dict[str, Any] = {
                 "name": "spki_and_vault",

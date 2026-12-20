@@ -1486,7 +1486,7 @@ class _WsProtocolError(ValueError):
 
 
 def _snapshot_lease_rec(rec: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy({k: v for k, v in rec.items() if k != "executed_waves"})
+    return copy.deepcopy({k: v for k, v in rec.items() if k not in ("executed_waves", "completed")})
 
 
 class CampaignLeaseLedger:
@@ -1679,6 +1679,10 @@ class CampaignLeaseLedger:
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: max_waves mismatch on wave {wave_idx} for '{cid}'"
             )
+        if existing.get("completed"):
+            raise CampaignBudgetConflictError(
+                f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' already completed"
+            )
         if (
             allow_pre_registered_once
             and wave_idx == 0
@@ -1786,11 +1790,91 @@ class CampaignLeaseLedger:
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: steps_sha256 drift or unbound lease")
         if max_waves != int(existing["max_waves"]) or wave_idx < int(existing["last_wave_index"]) or wave_idx >= max_waves:
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: invalid wave progression")
+        if existing.get("completed"):
+            raise CampaignBudgetConflictError(f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' already completed")
         if bind_session:
             existing["session_key"] = sess_key
             self._active_session_campaign[sess_key] = cid
         existing["last_wave_index"] = wave_idx
         return _snapshot_lease_rec(existing)
+
+    def _release_session_lock(
+        self,
+        campaign_id: str,
+        *,
+        device_id: str,
+        session_id: str,
+        mark_completed: bool,
+        wave_index: int | None = None,
+        max_waves: int | None = None,
+        campaign_complete: bool = False,
+    ) -> bool:
+        cid = str(campaign_id or "").strip()
+        if not cid or not isinstance(session_id, str):
+            return False
+        dev_key = (device_id or "mobile").strip().lower()
+        clean_sid = session_id.strip()
+        expected_sess_key = f"{dev_key}:{clean_sid}" if clean_sid else ""
+        rec = self._entries.get((dev_key, cid))
+        if rec is not None:
+            rec_sess = str(rec.get("session_key") or "")
+            if expected_sess_key and rec_sess and expected_sess_key != rec_sess:
+                return False
+            if mark_completed and wave_index is not None and max_waves is not None:
+                rec_max_waves = int(rec.get("max_waves", max_waves))
+                rec_last_wave = int(rec.get("last_wave_index", wave_index))
+                if not campaign_complete and (rec_max_waves != max_waves or rec_last_wave < rec_max_waves - 1):
+                    return False
+                rec["completed"] = True
+            sess_key = rec_sess or expected_sess_key
+        else:
+            sess_key = expected_sess_key
+        if sess_key and self._active_session_campaign.get(sess_key) == cid:
+            self._active_session_campaign.pop(sess_key, None)
+            return True
+        return False
+
+    def release_session_if_terminal(
+        self,
+        campaign_id: str,
+        *,
+        device_id: str = "mobile",
+        session_id: str = "",
+        wave_index: int,
+        max_waves: int,
+        campaign_complete: bool = False,
+    ) -> bool:
+        """Release active session lock on terminal wave or completion while keeping replay record until expiry."""
+        if isinstance(wave_index, bool) or not isinstance(wave_index, int) or wave_index < 0:
+            return False
+        if isinstance(max_waves, bool) or not isinstance(max_waves, int) or max_waves < 1:
+            return False
+        if not (bool(campaign_complete) or wave_index >= max_waves - 1):
+            return False
+        return self._release_session_lock(
+            campaign_id,
+            device_id=device_id,
+            session_id=session_id,
+            mark_completed=True,
+            wave_index=wave_index,
+            max_waves=max_waves,
+            campaign_complete=bool(campaign_complete),
+        )
+
+    def release_session_on_pre_dispatch_failure(
+        self,
+        campaign_id: str,
+        *,
+        device_id: str = "mobile",
+        session_id: str = "",
+    ) -> bool:
+        """Release active session lock if dispatch failed before execution while keeping replay record until expiry."""
+        return self._release_session_lock(
+            campaign_id,
+            device_id=device_id,
+            session_id=session_id,
+            mark_completed=False,
+        )
 
     def get_active_entry(
         self,
@@ -2190,6 +2274,31 @@ def _lease_err_code(msg: str) -> str:
     if "PLAN_DIGEST_MISMATCH" in msg:
         return "PLAN_DIGEST_MISMATCH"
     return "UNLEASED_MUTATION_FORBIDDEN"
+
+
+def _release_registered_lease(
+    reg: tuple[CampaignLeaseLedger, str, str, str, int, int] | None,
+    result: Any = None,
+) -> None:
+    if reg is None:
+        return
+    ledger, cid, dev_id, sid, wave_idx, max_waves = reg
+    complete = isinstance(result, dict) and result.get("campaign_complete") is True
+    released = ledger.release_session_if_terminal(
+        cid,
+        device_id=dev_id,
+        session_id=sid,
+        wave_index=wave_idx,
+        max_waves=max_waves,
+        campaign_complete=complete,
+    )
+    if (
+        not released
+        and isinstance(result, dict)
+        and not result.get("ok", True)
+        and result.get("error") in (PHONE_DISCONNECTED_MSG, DESKTOP_DISCONNECTED_MSG)
+    ):
+        ledger.release_session_on_pre_dispatch_failure(cid, device_id=dev_id, session_id=sid)
 
 
 def _campaign_error_response(
@@ -4196,6 +4305,7 @@ async def _execute_drive_task_payload(
             return _drive_error_result(task_id, DESKTOP_DISCONNECTED_MSG, include_approvals=True)
         if not is_desktop and not state.is_mobile_online():
             return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
+        drive_registered_lease: tuple[CampaignLeaseLedger, str, str, str, int, int] | None = None
         if isinstance(env_v2.get("campaign_lease"), dict):
             try:
                 env_sid = _resolve_envelope_session_id(task_doc, env_v2)
@@ -4204,13 +4314,21 @@ async def _execute_drive_task_payload(
                     if edge_info.get("passthrough")
                     else state.campaign_ledger
                 )
-                drive_ledger.register_or_verify_wave(
+                lease_rec = drive_ledger.register_or_verify_wave(
                     env_v2["campaign_lease"],
                     device_id=target_slot,
                     session_id=env_sid,
                     now_ms=state.now_ms(),
                     source="drive",
                     allow_pre_registered_once=True,
+                )
+                drive_registered_lease = (
+                    drive_ledger,
+                    str(lease_rec["campaign_id"]),
+                    target_slot,
+                    env_sid,
+                    int(lease_rec["last_wave_index"]),
+                    int(lease_rec["max_waves"]),
                 )
             except Exception as exc:
                 return _drive_error_result(
@@ -4219,25 +4337,29 @@ async def _execute_drive_task_payload(
                     error_code=getattr(exc, "code", _lease_err_code(str(exc))),
                     include_approvals=True,
                 )
-        if is_desktop:
-            async with state.desktop_task_lock:
-                slot_res = await send_slot_action(
-                    state,
-                    "desktop",
-                    env_v2,
-                    timeout_s=blind_timeout_s,
-                    max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
-                )
-        else:
-            async with _active_run(state):
-                async with state.task_lock:
+        slot_res: Any = None
+        try:
+            if is_desktop:
+                async with state.desktop_task_lock:
                     slot_res = await send_slot_action(
                         state,
-                        "mobile",
+                        "desktop",
                         env_v2,
                         timeout_s=blind_timeout_s,
                         max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
                     )
+            else:
+                async with _active_run(state):
+                    async with state.task_lock:
+                        slot_res = await send_slot_action(
+                            state,
+                            "mobile",
+                            env_v2,
+                            timeout_s=blind_timeout_s,
+                            max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
+                        )
+        finally:
+            _release_registered_lease(drive_registered_lease, slot_res)
         ok = bool(slot_res.get("ok", False))
         env_label = "v3" if is_chaos_envelope_v3(env_v2) else "v2"
         target_name = "desktop" if is_desktop else "phone"
@@ -4371,13 +4493,22 @@ async def _execute_drive_task_payload(
             _verify_plaintext_lease_digests(task_doc, lease_doc)
             _prevalidate_item_groups(task_doc["item_groups"])
             approvals_before = _require_strict_int(lease_doc.get("approvals_consumed", 1), "approvals_consumed")
-            state.campaign_ledger.register_or_verify_wave(
+            ig_sid = str(task_doc.get("session_id") or "")
+            ig_rec = state.campaign_ledger.register_or_verify_wave(
                 lease_doc,
                 device_id="mobile",
-                session_id=str(task_doc.get("session_id") or ""),
+                session_id=ig_sid,
                 now_ms=state.now_ms(),
                 source="drive",
                 allow_pre_registered_once=True,
+            )
+            ig_reg = (
+                state.campaign_ledger,
+                str(ig_rec["campaign_id"]),
+                "mobile",
+                ig_sid,
+                int(ig_rec["last_wave_index"]),
+                int(ig_rec["max_waves"]),
             )
         except Phase0MutationForbiddenError as exc:
             return _drive_error_result(task_id, str(exc), error_code="PHASE0_MUTATION_FORBIDDEN", include_approvals=True)
@@ -4388,14 +4519,18 @@ async def _execute_drive_task_payload(
                 error_code=getattr(exc, "code", _lease_err_code(str(exc))),
                 include_approvals=True,
             )
-        async with state.task_lock:
-            camp_res = await _execute_campaign_item_groups_async(
-                state,
-                task_doc["item_groups"],
-                campaign_id=str(lease_doc.get("campaign_id") or task_id),
-                approvals_before=approvals_before,
-                stop_bg_on_complete=stop_bg_opt,
-            )
+        camp_res: Any = None
+        try:
+            async with state.task_lock:
+                camp_res = await _execute_campaign_item_groups_async(
+                    state,
+                    task_doc["item_groups"],
+                    campaign_id=str(lease_doc.get("campaign_id") or task_id),
+                    approvals_before=approvals_before,
+                    stop_bg_on_complete=stop_bg_opt,
+                )
+        finally:
+            _release_registered_lease(ig_reg, camp_res)
         return {
             "task_id": task_id,
             **camp_res,
@@ -4477,6 +4612,7 @@ async def _execute_drive_task_payload(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
     goal_preauth = False
+    drv_reg: tuple[CampaignLeaseLedger, str, str, str, int, int] | None = None
     if isinstance(lease_doc, dict):
         try:
             _verify_plaintext_lease_digests(task_doc, lease_doc)
@@ -4485,13 +4621,22 @@ async def _execute_drive_task_payload(
                 goal_preauth = task_phase in ("", "EXECUTE_SILENTLY")
             elif goal and task_phase != "INVESTIGATE":
                 goal_preauth = False
-            state.campaign_ledger.register_or_verify_wave(
+            drv_sid = str(task_doc.get("session_id") or "")
+            drv_rec = state.campaign_ledger.register_or_verify_wave(
                 lease_doc,
                 device_id="mobile",
-                session_id=str(task_doc.get("session_id") or ""),
+                session_id=drv_sid,
                 now_ms=state.now_ms(),
                 source="drive",
                 allow_pre_registered_once=True,
+            )
+            drv_reg = (
+                state.campaign_ledger,
+                str(drv_rec["campaign_id"]),
+                "mobile",
+                drv_sid,
+                int(drv_rec["last_wave_index"]),
+                int(drv_rec["max_waves"]),
             )
         except Exception as exc:
             return _drive_error_result(
@@ -4555,6 +4700,7 @@ async def _execute_drive_task_payload(
         finally:
             if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
                 await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+            _release_registered_lease(drv_reg)
 
     final_output: Any = output_obj
     if set(output_obj.keys()) == {"goal"} and isinstance(output_obj["goal"], dict):
@@ -6385,6 +6531,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 elif not state.is_mobile_online():
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
+                registered_lease: tuple[CampaignLeaseLedger, str, str, str, int, int] | None = None
                 if isinstance(env_v2.get("campaign_lease"), dict):
                     try:
                         env_sid = _resolve_envelope_session_id(body, env_v2)
@@ -6393,13 +6540,21 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             if edge_meta.get("passthrough")
                             else state.campaign_ledger
                         )
-                        target_ledger.register_or_verify_wave(
+                        lease_rec = target_ledger.register_or_verify_wave(
                             env_v2["campaign_lease"],
                             device_id=target_slot,
                             session_id=env_sid,
                             now_ms=state.now_ms(),
                             source="batch",
                             allow_pre_registered_once=True,
+                        )
+                        registered_lease = (
+                            target_ledger,
+                            str(lease_rec["campaign_id"]),
+                            target_slot,
+                            env_sid,
+                            int(lease_rec["last_wave_index"]),
+                            int(lease_rec["max_waves"]),
                         )
                     except Exception as exc:
                         await _send_http_json(
@@ -6411,25 +6566,29 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             ),
                         )
                         return
-                if target_slot == "desktop":
-                    async with state.desktop_task_lock:
-                        result = await send_slot_action(
-                            state,
-                            "desktop",
-                            env_v2,
-                            timeout_s=blind_timeout_s,
-                            max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
-                        )
-                else:
-                    async with _active_run(state):
-                        async with state.task_lock:
+                result: Any = None
+                try:
+                    if target_slot == "desktop":
+                        async with state.desktop_task_lock:
                             result = await send_slot_action(
                                 state,
-                                "mobile",
+                                "desktop",
                                 env_v2,
                                 timeout_s=blind_timeout_s,
                                 max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
                             )
+                    else:
+                        async with _active_run(state):
+                            async with state.task_lock:
+                                result = await send_slot_action(
+                                    state,
+                                    "mobile",
+                                    env_v2,
+                                    timeout_s=blind_timeout_s,
+                                    max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
+                                )
+                finally:
+                    _release_registered_lease(registered_lease, result)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -6535,17 +6694,27 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
                 try:
-                    state.campaign_ledger.register_or_verify_wave(
+                    ig_sid = str(body.get("session_id") or "")
+                    ig_rec = state.campaign_ledger.register_or_verify_wave(
                         lease_obj,
                         device_id="mobile",
-                        session_id=str(body.get("session_id") or ""),
+                        session_id=ig_sid,
                         now_ms=state.now_ms(),
                         source="batch",
                         allow_pre_registered_once=True,
                     )
+                    ig_reg = (
+                        state.campaign_ledger,
+                        str(ig_rec["campaign_id"]),
+                        "mobile",
+                        ig_sid,
+                        int(ig_rec["last_wave_index"]),
+                        int(ig_rec["max_waves"]),
+                    )
                 except Exception as exc:
                     await _send_http_json(writer, *_campaign_error_response(exc))
                     return
+                result = None
                 try:
                     async with state.task_lock:
                         result = await _execute_campaign_item_groups_async(
@@ -6563,6 +6732,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                     )
                     return
+                finally:
+                    _release_registered_lease(ig_reg, result)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -6639,26 +6810,40 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             if not state.is_mobile_online():
                 await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                 return
+            steps_reg: tuple[CampaignLeaseLedger, str, str, str, int, int] | None = None
             if isinstance(lease_obj, dict):
                 try:
-                    state.campaign_ledger.register_or_verify_wave(
+                    steps_sid = str(body.get("session_id") or "")
+                    steps_rec = state.campaign_ledger.register_or_verify_wave(
                         lease_obj,
                         device_id="mobile",
-                        session_id=str(body.get("session_id") or ""),
+                        session_id=steps_sid,
                         now_ms=state.now_ms(),
                         source="batch",
                         allow_pre_registered_once=True,
                     )
+                    steps_reg = (
+                        state.campaign_ledger,
+                        str(steps_rec["campaign_id"]),
+                        "mobile",
+                        steps_sid,
+                        int(steps_rec["last_wave_index"]),
+                        int(steps_rec["max_waves"]),
+                    )
                 except Exception as exc:
                     await _send_http_json(writer, *_campaign_error_response(exc))
                     return
-            async with state.task_lock:
-                result = await run_batch_steps(
-                    state,
-                    steps,
-                    stop_bg_on_complete=stop_bg,
-                    continue_on_error=cont_err,
-                )
+            result = None
+            try:
+                async with state.task_lock:
+                    result = await run_batch_steps(
+                        state,
+                        steps,
+                        stop_bg_on_complete=stop_bg,
+                        continue_on_error=cont_err,
+                    )
+            finally:
+                _release_registered_lease(steps_reg, result)
             await _send_http_json(writer, 200, "OK", result)
             return
 
@@ -6786,22 +6971,33 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 )
                 return
             goal_preauth = False
+            goal_reg: tuple[CampaignLeaseLedger, str, str, str, int, int] | None = None
             if isinstance(body.get("campaign_lease"), dict):
                 try:
                     _verify_goal_lease_binding(goal, body["campaign_lease"])
-                    state.campaign_ledger.register_or_verify_wave(
+                    goal_sid = str(body.get("session_id") or "")
+                    goal_rec = state.campaign_ledger.register_or_verify_wave(
                         body["campaign_lease"],
                         device_id="mobile",
-                        session_id=str(body.get("session_id") or ""),
+                        session_id=goal_sid,
                         now_ms=state.now_ms(),
                         source="goal",
                         allow_pre_registered_once=True,
+                    )
+                    goal_reg = (
+                        state.campaign_ledger,
+                        str(goal_rec["campaign_id"]),
+                        "mobile",
+                        goal_sid,
+                        int(goal_rec["last_wave_index"]),
+                        int(goal_rec["max_waves"]),
                     )
                     goal_preauth = req_phase in ("", "EXECUTE_SILENTLY")
                 except Exception as exc:
                     await _send_http_json(writer, *_campaign_error_response(exc))
                     return
 
+            result = None
             try:
                 async with state.task_lock:
                     result = await run_goal_loop(
@@ -6821,6 +7017,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "status": "error", "error": f"Goal execution failed: {exc}"},
                 )
                 return
+            finally:
+                _release_registered_lease(goal_reg, result)
             if result.get("error_code") in ("UNLEASED_MUTATION_FORBIDDEN", "PHASE0_MUTATION_FORBIDDEN"):
                 await _send_http_json(writer, 403, "Forbidden", result)
             else:

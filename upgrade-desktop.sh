@@ -113,7 +113,16 @@ PAYLOAD_DIRS = (
     "gemini-client",
     "skills",
 )
-EXCLUDED_DIRS = {"__pycache__", ".secrets", "secrets", ".pytest_cache"}
+EXCLUDED_DIRS = {
+    "__pycache__",
+    ".pytest_cache",
+    ".secrets",
+    "secrets",
+    ".git",
+    "build",
+    "dist",
+    "node_modules",
+}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 
 LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
@@ -262,10 +271,14 @@ for node in tree.body:
                 print("[ERROR] APP_VERSION in core/version.py must be a string literal", file=sys.stderr)
                 sys.exit(1)
             found_versions.append(node.value.value)
-if len(found_versions) != 1 or not found_versions[0].strip():
+    elif isinstance(node, ast.AugAssign):
+        if isinstance(node.target, ast.Name) and node.target.id == "APP_VERSION":
+            print("[ERROR] APP_VERSION in core/version.py must not use augmented assignment", file=sys.stderr)
+            sys.exit(1)
+if len(found_versions) != 1 or not found_versions[0]:
     print("[ERROR] Expected exactly one non-empty APP_VERSION literal in core/version.py", file=sys.stderr)
     sys.exit(1)
-app_version = found_versions[0].strip()
+app_version = found_versions[0]
 if not re.fullmatch(r"[0-9A-Za-z._-]+", app_version) or app_version in (".", "..") or ".." in app_version:
     print(f"[ERROR] Invalid APP_VERSION value in core/version.py: {app_version!r}", file=sys.stderr)
     sys.exit(1)
@@ -311,7 +324,16 @@ PAYLOAD_DIRS = (
     "gemini-client",
     "skills",
 )
-EXCLUDED_DIRS = {"__pycache__", ".secrets", "secrets", ".pytest_cache"}
+EXCLUDED_DIRS = {
+    "__pycache__",
+    ".pytest_cache",
+    ".secrets",
+    "secrets",
+    ".git",
+    "build",
+    "dist",
+    "node_modules",
+}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
 

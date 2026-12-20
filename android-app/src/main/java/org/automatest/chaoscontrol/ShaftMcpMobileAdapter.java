@@ -202,23 +202,53 @@ public final class ShaftMcpMobileAdapter {
                 if (!hasPair) {
                     throw new SecurityException("PAYLOAD_INVALID: ui.drag requires x1, y1, x2, y2");
                 }
-                for (String k : new String[]{"x1", "y1", "x2", "y2"}) {
+                String coordSpace = "px";
+                if (out.containsKey("coord_space") && out.get("coord_space") != null) {
+                    Object rawCs = out.get("coord_space");
+                    if (!(rawCs instanceof String)) {
+                        throw new SecurityException("PAYLOAD_INVALID: ui.drag coord_space must be a string");
+                    }
+                    String csNorm = ((String) rawCs).trim().toLowerCase(Locale.ROOT);
+                    if (!csNorm.isEmpty()) {
+                        if (!"px".equals(csNorm) && !"dp".equals(csNorm) && !"norm1000".equals(csNorm)) {
+                            throw new SecurityException("PAYLOAD_INVALID: unsupported coord_space '" + rawCs + "'");
+                        }
+                        coordSpace = csNorm;
+                    }
+                    out.put("coord_space", coordSpace);
+                }
+                double[] coords = new double[4];
+                String[] keys = new String[]{"x1", "y1", "x2", "y2"};
+                for (int i = 0; i < keys.length; i++) {
+                    String k = keys[i];
                     Double v = SwipeValidator.parseFiniteDoubleOrNull(out.get(k));
-                    if (v == null || v < 0.0) {
+                    if (v == null || v < 0.0 || v >= 0x1.0p63) {
                         throw new SecurityException("PAYLOAD_INVALID: ui.drag '" + k + "' must be a non-negative finite number");
                     }
-                    out.put(k, Math.round(v));
+                    if ("norm1000".equals(coordSpace) && v > 1000.0) {
+                        throw new SecurityException("PAYLOAD_INVALID: ui.drag '" + k + "' out of norm1000 range [0, 1000]");
+                    }
+                    coords[i] = v;
+                    if ("px".equals(coordSpace)) {
+                        out.put(k, Math.round(v));
+                    } else {
+                        out.put(k, v);
+                    }
                 }
                 if (!out.containsKey("duration_ms")) {
                     out.put("duration_ms", 300L);
                 }
-                String dragErr = SwipeValidator.validateReadOnlySwipe(out, "ui.drag");
-                if (dragErr != null) {
-                    throw new SecurityException("PAYLOAD_INVALID: " + dragErr);
-                }
                 Long dragDur = SwipeValidator.parseStrictIntegralLongOrNull(out.get("duration_ms"), false);
-                if (dragDur == null || dragDur > 5000L) {
+                if (dragDur == null || dragDur < SwipeValidator.MIN_SCROLL_SWIPE_DURATION_MS || dragDur > 5000L) {
                     throw new SecurityException("PAYLOAD_INVALID: ui.drag duration_ms must be an integer in [180, 5000]");
+                }
+                if ("px".equals(coordSpace)) {
+                    String dragErr = SwipeValidator.validateReadOnlySwipe(out, "ui.drag");
+                    if (dragErr != null) {
+                        throw new SecurityException("PAYLOAD_INVALID: " + dragErr);
+                    }
+                } else if (Double.compare(coords[0], coords[2]) == 0 && Double.compare(coords[1], coords[3]) == 0) {
+                    throw new SecurityException("PAYLOAD_INVALID: short/zero-delta swipe rejected in ui.drag");
                 }
                 out.put("cmd", "swipe");
                 out.put("duration_ms", dragDur);
@@ -763,6 +793,11 @@ public final class ShaftMcpMobileAdapter {
         } catch (SecurityException se) {
             throw se;
         } catch (Exception exc) {
+            if (exc instanceof IllegalArgumentException
+                    && exc.getMessage() != null
+                    && exc.getMessage().startsWith("EXCLUDE_PACKAGES_INVALID")) {
+                throw (IllegalArgumentException) exc;
+            }
             transportAborted = true;
             unexpectedFindings.add(new UnexpectedFinding(
                     "wave_transport",

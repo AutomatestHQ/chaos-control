@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 import tarfile
@@ -43,7 +44,9 @@ _JAVA_TOKEN_RE = re.compile(
 )
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+MAX_RELEASE_ARCHIVE_BYTES = 256 * 1024 * 1024
 
 FORBIDDEN_SUFFIXES: tuple[str, ...] = tuple(
     dict.fromkeys((*check_zero_pii.FORBIDDEN_SUFFIXES, ".hex"))
@@ -240,40 +243,41 @@ def _collect_tree_entries(
     return entries
 
 
-def _write_deterministic_tar_gz(
-    out_path: Path,
+class _BoundedFileWriter:
+    """File-like wrapper capping total compressed bytes streamed to disk."""
+
+    def __init__(self, fh: Any, *, max_bytes: int, label: str) -> None:
+        self._fh = fh
+        self._max_bytes = max_bytes
+        self._label = label
+        self.written = 0
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        view = memoryview(data)
+        self.written += len(view)
+        if self.written > self._max_bytes:
+            raise ValueError(
+                f"Release archive exceeds maximum size ({self._max_bytes} bytes): {self._label}"
+            )
+        return self._fh.write(view)
+
+    def flush(self) -> None:
+        self._fh.flush()
+
+
+def _stream_tar_gz_into(
+    raw_fh: Any,
     *,
-    file_entries: list[tuple[str, Path]] | None = None,
-    memory_entries: list[tuple[str, bytes, int]] | None = None,
-    epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
-) -> Path:
-    """Write a byte-deterministic gzip-compressed tar archive."""
-    items: list[tuple[str, bytes, int]] = []
-    for arc_name, src_path in (file_entries or []):
-        data, mode = _read_regular_nofollow(src_path)
-        items.append((arc_name, data, mode))
-    for arc_name, data, mode in (memory_entries or []):
-        _assert_not_forbidden(arc_name)
-        items.append((arc_name, data, mode))
-
-    items.sort(key=lambda item: item[0])
-    seen_names: set[str] = set()
-    for arc_name, _, _ in items:
-        if arc_name in seen_names:
-            raise ValueError(f"Duplicate archive member path: {arc_name}")
-        seen_names.add(arc_name)
-
-    parent_dirs: set[str] = set()
-    for arc_name, _, _ in items:
-        parts = arc_name.split("/")[:-1]
-        for idx in range(1, len(parts) + 1):
-            parent_dirs.add("/".join(parts[:idx]))
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    raw_buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_buf, mtime=0, compresslevel=9) as gz_fh:
+    parent_dirs: list[str],
+    members: list[tuple[str, Path | None, bytes | None, int]],
+    epoch: int,
+    max_bytes: int,
+    label: str,
+) -> None:
+    writer = _BoundedFileWriter(raw_fh, max_bytes=max_bytes, label=label)
+    with gzip.GzipFile(filename="", mode="wb", fileobj=writer, mtime=0, compresslevel=9) as gz_fh:
         with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:
-            for dname in sorted(parent_dirs):
+            for dname in parent_dirs:
                 ti = tarfile.TarInfo(name=dname)
                 ti.type = tarfile.DIRTYPE
                 ti.size = 0
@@ -285,19 +289,169 @@ def _write_deterministic_tar_gz(
                 ti.mode = 0o755
                 tf.addfile(ti)
 
-            for arc_name, data, mode in items:
-                ti = tarfile.TarInfo(name=arc_name)
-                ti.type = tarfile.REGTYPE
-                ti.size = len(data)
-                ti.uid = 0
-                ti.gid = 0
-                ti.uname = ""
-                ti.gname = ""
-                ti.mtime = epoch
-                ti.mode = mode
-                tf.addfile(ti, io.BytesIO(data))
+            for arc_name, src_path, mem_data, mem_mode in members:
+                if src_path is not None:
+                    if src_path.is_symlink():
+                        raise ValueError(f"Refusing symlink file in release asset tree: {src_path}")
+                    src_fd = os.open(src_path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+                    try:
+                        st = os.fstat(src_fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            raise ValueError(f"Refusing non-regular file in release asset tree: {src_path}")
+                        ti = tarfile.TarInfo(name=arc_name)
+                        ti.type = tarfile.REGTYPE
+                        ti.size = st.st_size
+                        ti.uid = 0
+                        ti.gid = 0
+                        ti.uname = ""
+                        ti.gname = ""
+                        ti.mtime = epoch
+                        ti.mode = 0o755 if (st.st_mode & stat.S_IXUSR) else 0o644
+                        with os.fdopen(src_fd, "rb", closefd=False) as src_fh:
+                            tf.addfile(ti, src_fh)
+                    finally:
+                        os.close(src_fd)
+                else:
+                    assert mem_data is not None
+                    ti = tarfile.TarInfo(name=arc_name)
+                    ti.type = tarfile.REGTYPE
+                    ti.size = len(mem_data)
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ""
+                    ti.gname = ""
+                    ti.mtime = epoch
+                    ti.mode = mem_mode
+                    tf.addfile(ti, io.BytesIO(mem_data))
+    raw_fh.flush()
 
-    return _write_output_file(out_path, raw_buf.getvalue())
+
+def _write_deterministic_tar_gz(
+    out_path: Path,
+    *,
+    file_entries: list[tuple[str, Path]] | None = None,
+    memory_entries: list[tuple[str, bytes, int]] | None = None,
+    epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
+    max_bytes: int = MAX_RELEASE_ARCHIVE_BYTES,
+) -> Path:
+    """Stream a byte-deterministic gzip-compressed tar archive directly into an atomic temp file."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {out_path}")
+
+    members: list[tuple[str, Path | None, bytes | None, int]] = []
+    for arc_name, src_path in (file_entries or []):
+        members.append((arc_name, src_path, None, 0))
+    for arc_name, data, mode in (memory_entries or []):
+        _assert_not_forbidden(arc_name)
+        members.append((arc_name, None, data, mode))
+
+    members.sort(key=lambda item: item[0])
+    seen_names: set[str] = set()
+    for arc_name, _, _, _ in members:
+        if arc_name in seen_names:
+            raise ValueError(f"Duplicate archive member path: {arc_name}")
+        seen_names.add(arc_name)
+
+    parent_dirs_set: set[str] = set()
+    for arc_name, _, _, _ in members:
+        parts = arc_name.split("/")[:-1]
+        for idx in range(1, len(parts) + 1):
+            parent_dirs_set.add("/".join(parts[:idx]))
+    parent_dirs = sorted(parent_dirs_set)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if safe_fs._supports_posix_dirfd():
+        dfd = os.open(out_path.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        tmp_name: str | None = None
+        try:
+            try:
+                existing_st = os.stat(out_path.name, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                existing_st = None
+            if existing_st is not None and not stat.S_ISREG(existing_st.st_mode):
+                raise ValueError(f"Refusing to overwrite non-regular output path: {out_path}")
+
+            fd = -1
+            for _ in range(16):
+                cand = f".tmp-chaos-{secrets.token_hex(12)}"
+                try:
+                    fd = os.open(
+                        cand,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
+                        0o644,
+                        dir_fd=dfd,
+                    )
+                    tmp_name = cand
+                    break
+                except FileExistsError:
+                    continue
+            if fd < 0 or tmp_name is None:
+                raise OSError("Failed to allocate unique temporary archive file")
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as raw_fh:
+                    _stream_tar_gz_into(
+                        raw_fh,
+                        parent_dirs=parent_dirs,
+                        members=members,
+                        epoch=epoch,
+                        max_bytes=max_bytes,
+                        label=out_path.name,
+                    )
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, out_path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            tmp_name = None
+            safe_fs._fsync_dir_fd(dfd)
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dfd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.close(dfd)
+        return out_path
+
+    if os.name == "posix":
+        safe_fs._assert_real_dir_lstat(out_path.parent)
+        try:
+            existing_st = os.lstat(out_path)
+        except FileNotFoundError:
+            existing_st = None
+        if existing_st is not None and not stat.S_ISREG(existing_st.st_mode):
+            raise ValueError(f"Refusing to overwrite non-regular output path: {out_path}")
+    fd, tmp_str = tempfile.mkstemp(dir=out_path.parent, prefix=".tmp-chaos-")
+    tmp_path = Path(tmp_str)
+    try:
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as raw_fh:
+                _stream_tar_gz_into(
+                    raw_fh,
+                    parent_dirs=parent_dirs,
+                    members=members,
+                    epoch=epoch,
+                    max_bytes=max_bytes,
+                    label=out_path.name,
+                )
+            if os.name == "posix":
+                os.fchmod(fd, 0o644)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, out_path)
+        safe_fs.fsync_parent_dir(out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return out_path
 
 
 def _verify_android_unsealed(android_dir: Path) -> None:
@@ -399,21 +553,42 @@ def _canonical_json_bytes(obj: Any) -> bytes:
     return (json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def build_release_assets(
-    repo_root: Path,
-    output_dir: Path,
-    *,
-    version: str = APP_VERSION,
-    epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
-) -> dict[str, Any]:
-    """Build all 4 deterministic release tarballs and sorted SHA256SUMS.txt."""
-    src_root = Path(repo_root).expanduser().resolve()
+def _is_under_repo(path: Path, src_root: Path) -> bool:
+    try:
+        parent_res = path.parent.resolve()
+    except OSError:
+        parent_res = path.parent
+    return (
+        path == src_root
+        or src_root in path.parents
+        or parent_res == src_root
+        or src_root in parent_res.parents
+    )
+
+
+def _validate_output_dir(src_root: Path, output_dir: Path) -> Path:
+    """Reject symlink output dirs, symlink intermediates under repo/dist, and unsafe output locations."""
     out_raw = Path(output_dir).expanduser()
     if out_raw.is_symlink():
         raise ValueError(f"Refusing symlink --output-dir: {out_raw}")
-    out_root = out_raw.resolve()
     if (src_root / "dist").is_symlink():
         raise ValueError(f"Refusing symlink dist/ directory in repo: {src_root / 'dist'}")
+
+    cur = Path(out_raw.anchor) if out_raw.is_absolute() else Path.cwd()
+    parts = out_raw.parts[1:] if out_raw.is_absolute() else out_raw.parts
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur.is_symlink() and _is_under_repo(cur, src_root):
+                raise ValueError(f"Refusing symlink component in --output-dir under repo: {cur}")
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if cur.is_symlink() and _is_under_repo(cur, src_root):
+            raise ValueError(f"Refusing symlink component in --output-dir under repo: {cur}")
+
+    out_root = out_raw.resolve()
     dist_root = (src_root / "dist").resolve()
     if out_root == src_root:
         raise ValueError(f"Refusing --output-dir equal to repo root: {out_root}")
@@ -423,6 +598,19 @@ def build_release_assets(
             f"(use a path outside {src_root} or strictly inside {dist_root})"
         )
     out_root.mkdir(parents=True, exist_ok=True)
+    return out_root
+
+
+def build_release_assets(
+    repo_root: Path,
+    output_dir: Path,
+    *,
+    version: str = APP_VERSION,
+    epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
+) -> dict[str, Any]:
+    """Build all 4 deterministic release tarballs and sorted SHA256SUMS.txt."""
+    src_root = Path(repo_root).expanduser().resolve()
+    out_root = _validate_output_dir(src_root, output_dir)
 
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
         raise ValueError(f"Invalid release version string: {version!r}")

@@ -1946,6 +1946,133 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(rep["ok"])
             self.assertTrue(any("MAX_BLIND_BATCH_TIMEOUT_S" in d for d in rep["drift"]))
 
+    async def test_issue65_terminal_wave_releases_session_and_preserves_replay(self) -> None:
+        r_desk, w_desk = await _open_authed_ws(
+            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="rog", key_bytes=b"issue65-desk-key"
+        )
+        desk_cmds: list[dict[str, Any]] = []
+
+        async def _desk_echo() -> None:
+            try:
+                while True:
+                    _, op, data = await relay._ws_read_frame(r_desk)
+                    if op == 0x8:
+                        break
+                    if op != 0x1:
+                        continue
+                    msg = json.loads(data.decode("utf-8"))
+                    if msg.get("type") == "rpc":
+                        desk_cmds.append(msg["payload"])
+                        reply = {"type": "rpc_result", "id": msg["id"], "result": {"ok": True}}
+                        w_desk.write(_ws_client_frame(0x1, json.dumps(reply).encode("utf-8")))
+                        await w_desk.drain()
+            except Exception:
+                pass
+
+        self._tasks.append(asyncio.create_task(_desk_echo()))
+        await _wait_until(self.state.is_desktop_ws_online)
+        step = [{"cmd": "desktop.window_list"}]
+
+        def _desk_env(cid: str, wave_index: int, max_waves: int, lease_override: dict[str, Any] | None = None) -> dict[str, Any]:
+            lease = lease_override or _make_test_campaign_lease(
+                cid, step, wave_index=wave_index, max_waves=max_waves, now_ms=self.fake_now_ms
+            )
+            return {
+                "v": 3,
+                "version": "3.0",
+                "alg": "ECDSA-P256+AES-256-GCM",
+                "target_nickname": "rog",
+                "target_slot": "desktop",
+                "session_id": "default",
+                "steps_sha256": lease["steps_sha256"],
+                "ciphertext_b64": "AAAA",
+                "sig_b64": "BBBB",
+                "campaign_lease": lease,
+            }
+
+        try:
+            # 1. max_waves=1 releases desktop:default immediately; follow-up new campaign gets 200 OK
+            env_one = _desk_env("i65-one-1", 0, 1)
+            c1, b1 = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", env_one)
+            self.assertEqual(c1, 200, b1)
+            self.assertNotIn("desktop:default", self.state.passthrough_campaign_ledger._active_session_campaign)
+
+            env_two = _desk_env("i65-one-2", 0, 1)
+            c2, b2 = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", env_two)
+            self.assertEqual(c2, 200, b2)
+
+            # 3. Replaying completed max_waves=1 campaign is still rejected
+            c_rep, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", env_one)
+            self.assertEqual(c_rep, 409)
+
+            # 2. Multi-wave campaign keeps desktop:default locked until wave_index == max_waves - 1 completes
+            multi_base = _make_test_campaign_lease("i65-multi", step, wave_index=0, max_waves=3, now_ms=self.fake_now_ms)
+            cm0, bm0 = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", _desk_env("i65-multi", 0, 3, multi_base)
+            )
+            self.assertEqual(cm0, 200, bm0)
+            self.assertEqual(
+                self.state.passthrough_campaign_ledger._active_session_campaign.get("desktop:default"),
+                "i65-multi",
+            )
+
+            competing = _desk_env("i65-competing", 0, 1)
+            cc_blk, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", competing)
+            self.assertEqual(cc_blk, 409)
+
+            cm1, bm1 = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", _desk_env("i65-multi", 1, 3, {**multi_base, "wave_index": 1})
+            )
+            self.assertEqual(cm1, 200, bm1)
+            cc_blk2, _ = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", competing)
+            self.assertEqual(cc_blk2, 409)
+
+            cm2, bm2 = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", _desk_env("i65-multi", 2, 3, {**multi_base, "wave_index": 2})
+            )
+            self.assertEqual(cm2, 200, bm2)
+            self.assertNotIn("desktop:default", self.state.passthrough_campaign_ledger._active_session_campaign)
+
+            # Competing campaign now succeeds
+            cc_ok, bc_ok = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", competing)
+            self.assertEqual(cc_ok, 200, bc_ok)
+
+            # Replaying completed multi-wave campaign is still rejected on both /batch and verify_active_step_lease
+            cm_rep, _ = await asyncio.to_thread(
+                _http_call, "POST", f"{self.base_url}/batch", _desk_env("i65-multi", 2, 3, {**multi_base, "wave_index": 2})
+            )
+            self.assertEqual(cm_rep, 409)
+            with self.assertRaises(relay.CampaignBudgetConflictError):
+                self.state.passthrough_campaign_ledger.verify_active_step_lease(
+                    {**multi_base, "wave_index": 2},
+                    device_id="desktop",
+                    session_id="default",
+                    now_ms=self.fake_now_ms,
+                )
+
+            # Unit checks: early campaign_complete release, wrong session guard, pre-dispatch failure release
+            ledger = relay.CampaignLeaseLedger()
+            l_early = _make_test_campaign_lease("i65-early", step, wave_index=0, max_waves=3, now_ms=self.fake_now_ms)
+            ledger.register_or_verify_wave(l_early, device_id="desktop", session_id="sA", now_ms=self.fake_now_ms, source="batch")
+            self.assertFalse(ledger.release_session_if_terminal("i65-early", device_id="desktop", session_id="sA", wave_index=0, max_waves=3))
+            self.assertFalse(ledger.release_session_if_terminal("i65-early", device_id="desktop", session_id="sB", wave_index=0, max_waves=3, campaign_complete=True))
+            self.assertFalse(ledger.release_session_if_terminal("i65-early", device_id="desktop", session_id="sA", wave_index=True, max_waves=3))  # type: ignore[arg-type]
+            self.assertTrue(ledger.release_session_if_terminal("i65-early", device_id="desktop", session_id="sA", wave_index=0, max_waves=3, campaign_complete=True))
+            self.assertNotIn("desktop:sA", ledger._active_session_campaign)
+            with self.assertRaises(relay.CampaignBudgetConflictError):
+                ledger.verify_active_step_lease(l_early, device_id="desktop", session_id="sA", now_ms=self.fake_now_ms)
+
+            l_fail = _make_test_campaign_lease("i65-fail", step, wave_index=0, max_waves=3, now_ms=self.fake_now_ms)
+            ledger.register_or_verify_wave(l_fail, device_id="desktop", session_id="sF", now_ms=self.fake_now_ms, source="batch")
+            self.assertFalse(ledger.release_session_on_pre_dispatch_failure("i65-fail", device_id="desktop", session_id="wrong"))
+            self.assertTrue(ledger.release_session_on_pre_dispatch_failure("i65-fail", device_id="desktop", session_id="sF"))
+            self.assertNotIn("desktop:sF", ledger._active_session_campaign)
+            # Replay of wave 0 remains blocked after pre-dispatch failure release
+            with self.assertRaises(relay.CampaignBudgetConflictError):
+                ledger.register_or_verify_wave(l_fail, device_id="desktop", session_id="sF", now_ms=self.fake_now_ms, source="batch")
+        finally:
+            w_desk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

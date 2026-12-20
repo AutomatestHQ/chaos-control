@@ -749,7 +749,7 @@ def is_blocked_desktop_app(target: str | dict[str, Any] | None, blocked_apps: It
     if isinstance(target, str):
         candidates.append(target)
     elif isinstance(target, dict):
-        for k in ("window_title", "title", "app", "app_id", "package", "class", "executable", "selector"):
+        for k in ("window_title", "title", "app", "app_id", "package", "class", "executable", "selector", "uri", "url"):
             v = target.get(k)
             if isinstance(v, str) and v:
                 candidates.append(v)
@@ -801,6 +801,18 @@ _LINUX_ATSPI_SCRIPT = (
     "            app = desk_obj.get_child_at_index(i)\n"
     "            if app is None:\n"
     "                continue\n"
+    "            app_name = ''\n"
+    "            try:\n"
+    "                app_name = app.get_name() or ''\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "            app_pid = ''\n"
+    "            gp = getattr(app, 'get_process_id', None)\n"
+    "            if callable(gp):\n"
+    "                try:\n"
+    "                    app_pid = str(int(gp()))\n"
+    "                except Exception:\n"
+    "                    app_pid = ''\n"
     "            wc = app.get_child_count()\n"
     "        except Exception:\n"
     "            continue\n"
@@ -809,7 +821,16 @@ _LINUX_ATSPI_SCRIPT = (
     "                w = app.get_child_at_index(j)\n"
     "                ss = w.get_state_set() if w is not None else None\n"
     "                if ss is not None and ss.contains(act_st):\n"
-    "                    return w.get_name() or ''\n"
+    "                    w_id = f'{i}:{j}'\n"
+    "                    gpath = getattr(w, 'get_path', None)\n"
+    "                    if callable(gpath):\n"
+    "                        try:\n"
+    "                            p = gpath()\n"
+    "                            if p:\n"
+    "                                w_id = str(p)\n"
+    "                        except Exception:\n"
+    "                            pass\n"
+    "                    return f'{app_name}|{app_pid}|{w_id}|{w.get_name() or \"\"}'\n"
     "            except Exception:\n"
     "                continue\n"
     "    return None\n"
@@ -1116,9 +1137,9 @@ _LINUX_ATSPI_SCRIPT = (
     "                err_msg = err_msg or str(exc)\n"
     "    after = _active_window_title(desk)\n"
     "    resp = {'ok': ok_d, 'focus_stolen': bool(before is None or after is None or before != after)}\n"
-    "    if err_msg:\n"
+    "    if not ok_d:\n"
     "        resp['error_code'] = 'BACKEND_EXEC_FAILED'\n"
-    "        resp['error'] = err_msg\n"
+    "        resp['error'] = err_msg or 'AT-SPI2 mouse drag synthesis returned False'\n"
     "    print(json.dumps(resp))\n"
     "else:\n"
     "    print(json.dumps({'ok': False, 'error_code': 'UNSUPPORTED_BACKEND', 'error': f'AT-SPI2 op {op!r} requires interactive session'}))\n"
@@ -1194,6 +1215,27 @@ _WINDOWS_UIA_SCRIPT = (
     "    $child = try { $walker.GetNextSibling($child) } catch { $null }\n"
     "  }\n"
     "}\n"
+    "function Find-UiaWindow([string]$needle) {\n"
+    "  if ([string]::IsNullOrWhiteSpace($needle)) { return $null }\n"
+    "  $nl = $needle.ToLowerInvariant()\n"
+    "  $cond = New-Object System.Windows.Automation.PropertyCondition("
+    "[System.Windows.Automation.AutomationElement]::ControlTypeProperty,"
+    "[System.Windows.Automation.ControlType]::Window)\n"
+    "  $allWins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)\n"
+    "  $wLimit = [Math]::Min($allWins.Count, 64)\n"
+    "  for ($wi = 0; $wi -lt $wLimit; $wi++) {\n"
+    "    try {\n"
+    "      $w = $allWins[$wi]\n"
+    "      if ($w -eq $null) { continue }\n"
+    "      $nm = try { [string]$w.Current.Name } catch { '' }\n"
+    "      $aid = try { [string]$w.Current.AutomationId } catch { '' }\n"
+    "      if (($nm.ToLowerInvariant().Contains($nl)) -or ($aid.ToLowerInvariant().Contains($nl))) { return $w }\n"
+    "    } catch {\n"
+    "      continue\n"
+    "    }\n"
+    "  }\n"
+    "  return $null\n"
+    "}\n"
     "function Find-UiaEl($start, [string]$needle, [int]$maxDepth, [int]$maxNodes, [bool]$SkipPassword = $true) {\n"
     "  if ([string]::IsNullOrWhiteSpace($needle)) { return $null }\n"
     "  $nl = $needle.ToLowerInvariant()\n"
@@ -1209,9 +1251,9 @@ _WINDOWS_UIA_SCRIPT = (
     "    $curPw = $true\n"
     "    try { $curPw = [bool]$cur.Current.IsPassword } catch { $curPw = $true }\n"
     "    if (-not ($SkipPassword -and $curPw)) {\n"
-    "      $nm = try { [string]$cur.Current.Name } catch { '' }\n"
+    "      $nm = if ($curPw) { '' } else { try { [string]$cur.Current.Name } catch { '' } }\n"
     "      $aid = try { [string]$cur.Current.AutomationId } catch { '' }\n"
-    "      if (($nm.ToLowerInvariant().Contains($nl)) -or ($aid.ToLowerInvariant().Contains($nl))) { return $cur }\n"
+    "      if ((-not $curPw -and $nm.ToLowerInvariant().Contains($nl)) -or ($aid.ToLowerInvariant().Contains($nl))) { return $cur }\n"
     "    }\n"
     "    if ($d -lt $maxDepth) {\n"
     "      $ch = try { $walker.GetFirstChild($cur) } catch { $null }\n"
@@ -1267,7 +1309,7 @@ _WINDOWS_UIA_SCRIPT = (
     "  Walk-UiaNode $root 0 $maxDepth $max $nodes\n"
     "  @{ ok = $true; nodes = @($nodes) } | ConvertTo-Json -Compress -Depth 5\n"
     "} elseif ($req.op -eq 'focus_window') {\n"
-    "  $el = Find-UiaEl $root ([string]$req.target) 3 128 $false\n"
+    "  $el = Find-UiaWindow ([string]$req.target)\n"
     "  if ($el -eq $null) { @{ ok = $false; error_code = 'ELEMENT_NOT_FOUND'; error = 'window not found' } | ConvertTo-Json -Compress; exit 0 }\n"
     "  $before = Get-ActiveWinTitle\n"
     "  $el.SetFocus()\n"
@@ -1278,7 +1320,7 @@ _WINDOWS_UIA_SCRIPT = (
     "  $act = if ($req.op -eq 'ui_replace_text') { 'replace_text' } elseif ($req.op -eq 'scroll') { 'scroll' } else { ([string]$req.action).ToLowerInvariant() }\n"
     "  $scope = $root\n"
     "  if ($req.window_title) {\n"
-    "    $winEl = Find-UiaEl $root ([string]$req.window_title) 3 128 $false\n"
+    "    $winEl = Find-UiaWindow ([string]$req.window_title)\n"
     "    if ($winEl -eq $null) { @{ ok = $false; error_code = 'ELEMENT_NOT_FOUND'; error = 'window not found' } | ConvertTo-Json -Compress; exit 0 }\n"
     "    $scope = $winEl\n"
     "  }\n"
@@ -1317,11 +1359,13 @@ _WINDOWS_UIA_SCRIPT = (
     "    if (-not $hasPat) {\n"
     "      @{ ok = $false; error_code = 'UNSUPPORTED_BACKEND'; error = 'ScrollPattern unavailable' } | ConvertTo-Json -Compress; exit 0\n"
     "    }\n"
-    "    $dir = ([string]$req.value).ToLowerInvariant()\n"
+    "    $rawDir = if ($null -ne $req.value -and -not [string]::IsNullOrWhiteSpace([string]$req.value)) { [string]$req.value } else { [string]$req.direction }\n"
+    "    $dir = $rawDir.Trim().ToLowerInvariant()\n"
     "    if ($dir -eq 'up') { $pat.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::SmallDecrement) }\n"
+    "    elseif ($dir -eq 'down') { $pat.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::SmallIncrement) }\n"
     "    elseif ($dir -eq 'left') { $pat.Scroll([System.Windows.Automation.ScrollAmount]::SmallDecrement, [System.Windows.Automation.ScrollAmount]::NoAmount) }\n"
     "    elseif ($dir -eq 'right') { $pat.Scroll([System.Windows.Automation.ScrollAmount]::SmallIncrement, [System.Windows.Automation.ScrollAmount]::NoAmount) }\n"
-    "    else { $pat.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::SmallIncrement) }\n"
+    "    else { @{ ok = $false; error_code = 'PAYLOAD_INVALID'; error = ('UIA scroll direction unsupported: ' + $dir) } | ConvertTo-Json -Compress; exit 0 }\n"
     "    $after = Get-ActiveWinTitle\n"
     "    $stolen = ($null -eq $before -or $null -eq $after -or $before -ne $after)\n"
     "    @{ ok = $true; focus_stolen = $stolen } | ConvertTo-Json -Compress\n"
@@ -1426,8 +1470,12 @@ _MACOS_AX_SCRIPT = (
     "  return null;\n"
     "}\n"
     "function findTargetWindows(se, windowTitle) {\n"
-    "  var wt = String(windowTitle || '').trim().toLowerCase();\n"
+    "  var rawWt = (windowTitle === undefined || windowTitle === null) ? '' : String(windowTitle);\n"
+    "  var wt = rawWt.trim().toLowerCase();\n"
     "  var out = [];\n"
+    "  if (rawWt.length > 0 && !wt) {\n"
+    "    return out;\n"
+    "  }\n"
     "  if (wt) {\n"
     "    var procs = se.applicationProcesses.whose({backgroundOnly: false});\n"
     "    for (var i = 0; i < Math.min(procs.length, 64); i++) {\n"
@@ -1536,7 +1584,8 @@ _MACOS_AX_SCRIPT = (
     "    var needle = String(req.selector || '').trim().toLowerCase();\n"
     "    var before = activeWinTitle(se);\n"
     "    var targetWins = findTargetWindows(se, req.window_title);\n"
-    "    if (String(req.window_title || '').trim() && targetWins.length === 0) {\n"
+    "    var hasWinTitle = (req.window_title !== undefined && req.window_title !== null && String(req.window_title).length > 0);\n"
+    "    if (hasWinTitle && targetWins.length === 0) {\n"
     "      JSON.stringify({ ok: false, error_code: 'ELEMENT_NOT_FOUND', error: 'window not found' });\n"
     "    } else {\n"
     "      var hit = null;\n"
@@ -1879,14 +1928,20 @@ class BaseDesktopUiAdapter:
             "nodes": nodes[:bounded],
         }
 
-    def ui_replace_text(self, text: str, selector: str = "") -> dict[str, Any]:
+    def ui_replace_text(self, text: str, selector: str = "", window_title: str = "") -> dict[str, Any]:
         argv = self._build_op_argv("ui_replace_text")
         if argv is None:
             return self._unsupported("ui.replace_text", f"No backend configured for {self.platform_name}")
         res = self._invoke_backend(
             "ui.replace_text",
             argv,
-            {"op": "ui_replace_text", "selector": selector, "text": text, "atomic_replace": True},
+            {
+                "op": "ui_replace_text",
+                "selector": selector,
+                "text": text,
+                "atomic_replace": True,
+                "window_title": window_title,
+            },
         )
         if res.get("ok") is not True:
             return res
@@ -3611,12 +3666,14 @@ class DesktopBatchExecutor:
             )
             return scrub_sensitive_telemetry(wrapped)
         if cmd == "ui.replace_text":
-            blk = self._blocked_app_response(cmd, step, target_hint=str(step.get("window_title") or ""))
+            win_title = str(step.get("window_title") or "")
+            blk = self._blocked_app_response(cmd, step, target_hint=win_title)
             if blk is not None:
                 return blk
             return self.ui_adapter.ui_replace_text(
                 str(step.get("text", "")),
                 selector=str(step.get("selector", "")),
+                window_title=win_title,
             )
         if cmd == "ui.drag":
             blk = self._blocked_app_response(cmd, step)
@@ -3750,7 +3807,7 @@ class DesktopBatchExecutor:
                 value=str(step.get("value", step.get("text", ""))),
             )
         if cmd == "browser.close":
-            blk = self._blocked_app_response(cmd, step)
+            blk = self._blocked_app_response(cmd, step, check_live=False)
             if blk is not None:
                 return blk
             return self.browser.close_session()
