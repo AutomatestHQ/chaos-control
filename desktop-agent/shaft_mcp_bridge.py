@@ -3155,6 +3155,7 @@ class DesktopBatchExecutor:
         shaft_client: Any | None = None,
         guide_hud: Any | None = None,
         epoch_guard: Any | None = None,
+        ios_companion: Any | None = None,
     ) -> None:
         self.nickname = nickname.strip().lower()
         self.device_spki_sha256 = device_spki_sha256.strip().lower()
@@ -3182,6 +3183,7 @@ class DesktopBatchExecutor:
         self.portal_store = WaylandPortalTokenStore()
         self.shaft_client = shaft_client
         self.guide_hud = guide_hud
+        self.ios_companion = ios_companion
         self._batch_preauthorized: bool = False
         self._batch_start_epoch: int | None = None
         self._secrets_dir: Path | None = Path(secrets_dir).expanduser() if secrets_dir is not None else None
@@ -3373,13 +3375,16 @@ class DesktopBatchExecutor:
             snap = self.shaft_client.readiness_snapshot()
             if isinstance(snap, dict):
                 res.update(scrub_sensitive_telemetry(snap))
-                return res
         res.setdefault("shaft_mcp_connected", False)
         res.setdefault("shaft_mcp_version", "")
         res.setdefault("shaft_tool_count", 0)
         res.setdefault("oculix_visual_ready", False)
         res.setdefault("live_browser_attach_ready", False)
         res.setdefault("wayland_portal_ready", bool(wayland_info.get("restore_token_present", False)))
+        if self.ios_companion is not None and callable(getattr(self.ios_companion, "readiness_snapshot", None)):
+            ios_snap = self.ios_companion.readiness_snapshot()
+            if isinstance(ios_snap, dict):
+                res.update(scrub_sensitive_telemetry(ios_snap))
         return res
 
     def execute_rpc_checked(

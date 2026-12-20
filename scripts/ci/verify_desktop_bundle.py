@@ -36,6 +36,8 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/install_service.py",
     "desktop-agent/shaft_mcp_client.py",
     "desktop-agent/guide_hud.py",
+    "desktop-agent/ios_companion.py",
+    "gemini-client/offline_drive_sealer.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
@@ -257,6 +259,11 @@ def build_desktop_bundle(repo_root: Path, output_dir: Path) -> dict[str, Any]:
     if out_raw.is_symlink():
         raise ValueError(f"Refusing symlink output directory: {out_raw}")
     out_root = out_raw.resolve()
+
+    for dname in BUNDLE_DIRS:
+        src_d = src_root / dname
+        if src_d.is_symlink():
+            raise ValueError(f"Refusing symlink bundle directory: {src_d}")
 
     for req in REQUIRED_CORE_FILES:
         _assert_regular_nofollow(src_root / req, label="core file", required=True)

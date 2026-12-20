@@ -39,7 +39,9 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/shaft_mcp_bridge.py",
     "desktop-agent/shaft_mcp_client.py",
     "desktop-agent/guide_hud.py",
+    "desktop-agent/ios_companion.py",
     "gemini-client/chaos_control_client.py",
+    "gemini-client/offline_drive_sealer.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

@@ -20,7 +20,7 @@ from typing import Any
 
 from security import chaos_crypto as cc
 
-from .device_registry import DeviceRegistry
+from .device_registry import DeviceRegistry, VALID_DEVICE_PROFILES, resolve_device_profile
 
 DEFAULT_HEARTBEAT_TTL_MS = 300_000
 
@@ -32,6 +32,26 @@ _MOBILE_EXCLUSIVE_COMMANDS: frozenset[str] = frozenset({
     "start_bg",
     "stop_bg",
 })
+_IOS_CAPABILITIES: frozenset[str] = frozenset({"ios", "ios-ui", "wda", "xcuitest", "mobile-ios"})
+_ANDROID_CAPABILITIES: frozenset[str] = frozenset({
+    "android",
+    "android-ui",
+    "virtual-display",
+    "shaft-mcp-mobile",
+    "mobile-android",
+})
+_DESKTOP_PROFILE_CAPABILITIES: frozenset[str] = frozenset({
+    "desktop-linux",
+    "desktop-windows",
+    "desktop-macos",
+})
+_DESKTOP_CAPABILITIES: frozenset[str] = frozenset({
+    "desktop-ui",
+    "browser",
+    "cli-scoped",
+    "shaft-cli",
+    "shaft-mcp",
+}) | _DESKTOP_PROFILE_CAPABILITIES
 
 
 class DeviceRoutingError(cc.ChaosSecurityError):
@@ -65,6 +85,27 @@ class AmbiguousDeviceTargetError(DeviceRoutingError):
         )
 
 
+def _device_profile(device: dict[str, Any]) -> str:
+    prof = device.get("device_profile")
+    if isinstance(prof, str) and prof in VALID_DEVICE_PROFILES:
+        return prof
+    try:
+        return resolve_device_profile(str(device.get("slot") or ""), str(device.get("platform") or ""))
+    except cc.ChaosSecurityError:
+        return ""
+
+
+def _attach_routing_metadata(device: dict[str, Any]) -> dict[str, Any]:
+    out = dict(device)
+    prof = _device_profile(out)
+    if prof:
+        out["device_profile"] = prof
+    sub_id = out.get("subslot_device_id")
+    if isinstance(sub_id, str) and sub_id.strip():
+        out["subslot_device_id"] = sub_id.strip()
+    return out
+
+
 def _check_heartbeat(
     device: dict[str, Any],
     *,
@@ -77,7 +118,7 @@ def _check_heartbeat(
         age_ms = max(0, now_ms - hb_ms)
         if age_ms > heartbeat_ttl_ms:
             raise DeviceOfflineError(str(device["nickname"]), age_ms, heartbeat_ttl_ms)
-    return device
+    return _attach_routing_metadata(device)
 
 
 def _extract_commands(task: dict[str, Any] | None) -> list[str]:
@@ -137,39 +178,60 @@ def _normalize_app_key(task: dict[str, Any] | None, app_or_domain: str | None) -
     return raw.lower()
 
 
-def _infer_required_slot(
+def _infer_required_slot_and_profile(
     task: dict[str, Any] | None,
     app_or_domain: str | None,
     capability: str | None,
-) -> str | None:
+) -> tuple[str | None, str | None]:
     cap = (capability or "").strip().lower()
-    if cap in ("android-ui", "virtual-display", "shaft-mcp-mobile"):
-        return "mobile"
-    if cap in ("desktop-ui", "browser", "cli-scoped", "shaft-cli"):
-        return "desktop"
+    if cap in _IOS_CAPABILITIES:
+        return ("mobile", "mobile-ios")
+    if cap in _ANDROID_CAPABILITIES:
+        return ("mobile", "mobile-android")
+    if cap in _DESKTOP_PROFILE_CAPABILITIES:
+        return ("desktop", cap)
+    if cap in _DESKTOP_CAPABILITIES:
+        return ("desktop", None)
 
     pkg_hint = _extract_package_hint(task, app_or_domain)
-    if pkg_hint and _ANDROID_REVERSE_DNS_RE.fullmatch(pkg_hint):
-        return "mobile"
-
     cmds = _extract_commands(task)
     needs_desktop = any(
         c in cc.DESKTOP_ONLY_V3_COMMANDS
         or c.startswith(("browser.", "desktop.", "cli.", "shaft."))
         for c in cmds
     )
-    needs_mobile = any(c in _MOBILE_EXCLUSIVE_COMMANDS for c in cmds) or bool(pkg_hint)
+    needs_ios = any(c.startswith(("wda.", "xcuitest.", "ios.")) for c in cmds)
+    needs_android_exclusive = any(c in _MOBILE_EXCLUSIVE_COMMANDS for c in cmds)
+    needs_mobile = needs_ios or needs_android_exclusive or bool(pkg_hint)
 
     if needs_desktop and needs_mobile:
         raise DeviceRoutingError(
             "CONFLICTING_SLOT_CAPABILITIES",
-            "Task mixes mobile-exclusive VirtualDisplay/package actions with desktop-only commands",
+            "Task mixes mobile-exclusive VirtualDisplay/iOS/package actions with desktop-only commands",
         )
+    if needs_ios and needs_android_exclusive:
+        raise DeviceRoutingError(
+            "CONFLICTING_SLOT_CAPABILITIES",
+            "Task mixes iOS WDA/XCUITest actions with Android VirtualDisplay commands",
+        )
+    if needs_ios:
+        return ("mobile", "mobile-ios")
+    if pkg_hint and _ANDROID_REVERSE_DNS_RE.fullmatch(pkg_hint):
+        return ("mobile", "mobile-android")
     if needs_desktop:
-        return "desktop"
+        return ("desktop", None)
     if needs_mobile:
-        return "mobile"
-    return None
+        return ("mobile", "mobile-android")
+    return (None, None)
+
+
+def _infer_required_slot(
+    task: dict[str, Any] | None,
+    app_or_domain: str | None,
+    capability: str | None,
+) -> str | None:
+    slot, _ = _infer_required_slot_and_profile(task, app_or_domain, capability)
+    return slot
 
 
 def resolve_target_device(
@@ -189,8 +251,8 @@ def resolve_target_device(
       Tier 1: Explicit nickname / alias / slot match (+ heartbeat TTL check).
       Tier 2: Capability, command, or Android reverse-DNS package inference.
       Tier 3: Learned `preferred_device_by_app` lookup (or sole enrolled compatible device),
-              raising `AmbiguousDeviceTargetError([mobile.nickname, desktop.nickname])` when
-              both slots qualify and no preference is learned.
+              raising `AmbiguousDeviceTargetError` when multiple candidates qualify and no
+              preference is learned.
     """
     curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
     active = registry.list_active_devices()
@@ -207,11 +269,17 @@ def resolve_target_device(
         matched = registry.get_active_device(explicit_target)
         if matched is None:
             raise DeviceNotEnrolledError(explicit_target)
-        req_slot = _infer_required_slot(task, app_or_domain, capability)
+        req_slot, req_profile = _infer_required_slot_and_profile(task, app_or_domain, capability)
         if req_slot is not None and matched["slot"] != req_slot:
             raise cc.ChaosSecurityError(
                 "SLOT_CMD_FORBIDDEN",
                 f"Task requires '{req_slot}' capabilities, but explicit target '{matched['nickname']}' is '{matched['slot']}'",
+            )
+        matched_profile = _device_profile(matched)
+        if req_profile is not None and matched_profile and matched_profile != req_profile:
+            raise cc.ChaosSecurityError(
+                "SLOT_CMD_FORBIDDEN",
+                f"Task requires '{req_profile}' profile, but explicit target '{matched['nickname']}' is '{matched_profile}'",
             )
         return _check_heartbeat(
             matched,
@@ -220,22 +288,40 @@ def resolve_target_device(
             enforce_heartbeat=enforce_heartbeat,
         )
 
-    # Tier 2: Capability / command / reverse-DNS package inference
-    inferred_slot = _infer_required_slot(task, app_or_domain, capability)
-    if inferred_slot is not None:
-        slot_dev = registry.get_active_device(inferred_slot)
-        if slot_dev is None:
-            raise DeviceNotEnrolledError(f"slot:{inferred_slot}")
-        return _check_heartbeat(
-            slot_dev,
-            now_ms=curr_ms,
-            heartbeat_ttl_ms=heartbeat_ttl_ms,
-            enforce_heartbeat=enforce_heartbeat,
-        )
-
-    # Tier 3: Learned `preferred_device_by_app` lookup
     app_key = _normalize_app_key(task, app_or_domain)
     prefs = {str(k).strip().lower(): str(v).strip().lower() for k, v in (learned_preferences or {}).items()}
+
+    # Tier 2: Capability / profile / command / reverse-DNS package inference
+    inferred_slot, inferred_profile = _infer_required_slot_and_profile(task, app_or_domain, capability)
+    if inferred_slot is not None:
+        matches = [
+            d
+            for d in active
+            if d["slot"] == inferred_slot
+            and (inferred_profile is None or _device_profile(d) == inferred_profile)
+        ]
+        if not matches:
+            desc = f"profile:{inferred_profile}" if inferred_profile else f"slot:{inferred_slot}"
+            raise DeviceNotEnrolledError(desc)
+        if len(matches) == 1:
+            return _check_heartbeat(
+                matches[0],
+                now_ms=curr_ms,
+                heartbeat_ttl_ms=heartbeat_ttl_ms,
+                enforce_heartbeat=enforce_heartbeat,
+            )
+        if app_key and app_key in prefs:
+            pref_dev = registry.get_active_device(prefs[app_key])
+            if pref_dev is not None and any(d["nickname"] == pref_dev["nickname"] for d in matches):
+                return _check_heartbeat(
+                    pref_dev,
+                    now_ms=curr_ms,
+                    heartbeat_ttl_ms=heartbeat_ttl_ms,
+                    enforce_heartbeat=enforce_heartbeat,
+                )
+        raise AmbiguousDeviceTargetError([str(d["nickname"]) for d in matches], app_or_domain=app_key)
+
+    # Tier 3: Learned `preferred_device_by_app` lookup
     if app_key and app_key in prefs:
         pref_dev = registry.get_active_device(prefs[app_key])
         if pref_dev is not None:
@@ -255,6 +341,6 @@ def resolve_target_device(
             enforce_heartbeat=enforce_heartbeat,
         )
 
-    # Both mobile and desktop are active and neither Tier 1, Tier 2, nor Tier 3 disambiguated
+    # Multiple active devices and neither Tier 1, Tier 2, nor Tier 3 disambiguated
     candidates = [str(d["nickname"]) for d in active]
     raise AmbiguousDeviceTargetError(candidates, app_or_domain=app_key)

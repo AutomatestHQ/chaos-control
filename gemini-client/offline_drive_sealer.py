@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""
+offline_drive_sealer.py - Pure-Offline ChaosEnvelope v3 Sealer for Drive Queue Bus.
+
+Zero network imports by invariant; produces sealed `task-<task_id>.json` envelopes
+suitable for upload through native host Drive tools in sandboxed cloud runtimes.
+"""
+
+from __future__ import annotations
+
+import re
+import secrets
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from security.chaos_crypto import (  # noqa: E402
+    VALID_V3_SLOTS,
+    seal_task_envelope_v3,
+    validate_task_commands_v3,
+)
+
+MIN_BATCH_TIMEOUT_MS = 1_000
+MAX_BATCH_TIMEOUT_MS = 300_000
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _validate_batch_timeout_ms(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError("batch_timeout_ms must be a non-bool int")
+    if not (MIN_BATCH_TIMEOUT_MS <= val <= MAX_BATCH_TIMEOUT_MS):
+        raise ValueError(
+            f"batch_timeout_ms ({val}) must be between {MIN_BATCH_TIMEOUT_MS} and {MAX_BATCH_TIMEOUT_MS}"
+        )
+    return val
+
+
+def _validate_slot(target_slot: str) -> str:
+    clean_slot = (target_slot or "").strip().lower()
+    if clean_slot not in VALID_V3_SLOTS:
+        raise ValueError(f"Invalid target_slot: {target_slot!r} (expected one of {sorted(VALID_V3_SLOTS)})")
+    return clean_slot
+
+
+def build_live_shaft_batch(
+    steps: list[dict[str, Any]],
+    *,
+    target_slot: str = "desktop",
+    target_nickname: str = "",
+    campaign_id: str = "",
+    stop_bg_on_complete: bool = True,
+    batch_timeout_ms: int | None = None,
+) -> dict[str, Any]:
+    """Build and validate a single-wave batch payload without mixing `cmd` or `campaign_lease`."""
+    clean_slot = _validate_slot(target_slot)
+    if isinstance(steps, dict) and "waves" in steps:
+        if clean_slot == "mobile":
+            raise ValueError("waves[] is forbidden directly on mobile slot")
+        raise ValueError("steps must be a non-empty list of step dicts")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("steps must be a non-empty list of step dicts")
+    if not isinstance(stop_bg_on_complete, bool):
+        raise ValueError("stop_bg_on_complete must be a bool")
+
+    copied_steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise ValueError(f"steps[{idx}] must be a dict")
+        if clean_slot == "mobile" and "waves" in step:
+            raise ValueError("waves[] is forbidden directly on mobile slot")
+        copied_steps.append(dict(step))
+
+    batch: dict[str, Any] = {
+        "steps": copied_steps,
+        "stop_bg_on_complete": stop_bg_on_complete,
+    }
+    clean_nick = str(target_nickname or "").strip()
+    if clean_nick:
+        batch["target_nickname"] = clean_nick
+    clean_campaign_id = str(campaign_id or "").strip()
+    if clean_campaign_id:
+        batch["campaign_id"] = clean_campaign_id
+    if batch_timeout_ms is not None:
+        batch["batch_timeout_ms"] = _validate_batch_timeout_ms(batch_timeout_ms)
+
+    validate_task_commands_v3(batch, clean_slot)
+    return batch
+
+
+def seal_drive_queue_task(
+    inner_task: dict[str, Any],
+    vault_dict: dict[str, Any],
+    *,
+    target_nickname: str,
+    target_slot: str,
+    target_device_spki_sha256: str,
+    task_id: str | None = None,
+    seq_ms: int | None = None,
+    ttl_ms: int = 300_000,
+    campaign_lease: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Seal an inner task offline into `{"file_name": "task-<id>.json", "envelope": env}`."""
+    if not isinstance(inner_task, dict):
+        raise ValueError("inner_task must be a dict")
+    if not isinstance(vault_dict, dict):
+        raise ValueError("vault_dict must be a dict")
+    clean_slot = _validate_slot(target_slot)
+    if clean_slot == "mobile" and "waves" in inner_task:
+        raise ValueError("waves[] is forbidden directly on mobile slot")
+    if "batch_timeout_ms" in inner_task and inner_task["batch_timeout_ms"] is not None:
+        _validate_batch_timeout_ms(inner_task["batch_timeout_ms"])
+
+    if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int):
+        raise ValueError("ttl_ms must be a non-bool int")
+    if seq_ms is None:
+        resolved_seq = int(round(time.time() * 1000))
+    else:
+        if isinstance(seq_ms, bool) or not isinstance(seq_ms, int) or seq_ms < 0:
+            raise ValueError("seq_ms must be a non-negative non-bool int")
+        resolved_seq = seq_ms
+
+    raw_tid = task_id if task_id is not None else (inner_task.get("task_id") or f"drive-{secrets.token_hex(8)}")
+    tid = str(raw_tid).strip()
+    if not _SAFE_TASK_ID_RE.fullmatch(tid) or ".." in tid:
+        raise ValueError(f"Unsafe task_id for Drive queue filename: {tid!r}")
+
+    env = seal_task_envelope_v3(
+        inner_task,
+        vault_dict,
+        target_nickname=target_nickname,
+        target_slot=clean_slot,
+        target_device_spki_sha256=target_device_spki_sha256,
+        batch_preauthorized=True,
+        task_id=tid,
+        seq=resolved_seq,
+        ttl_ms=ttl_ms,
+        strict_cmd_check=True,
+        campaign_lease=campaign_lease,
+    )
+    if campaign_lease is None:
+        env.pop("campaign_lease", None)
+    return {"file_name": f"task-{tid}.json", "envelope": env}

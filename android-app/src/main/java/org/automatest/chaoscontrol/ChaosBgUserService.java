@@ -196,15 +196,49 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
+    private JSONObject attachForegroundWakeDiagnostics(JSONObject resp) {
+        try {
+            int mainState = queryDisplayState(0);
+            boolean stateKnown = mainState != DISPLAY_STATE_UNKNOWN;
+            if (!resp.has("display_id") || resp.optInt("display_id", 0) == 0) {
+                resp.put("display_id", 0);
+            }
+            resp.put("main_display_state", mainState)
+                    .put("display_state_known", stateKnown)
+                    .put("execution_surface", "foreground");
+        } catch (Exception ignored) {
+        }
+        return resp;
+    }
+
     private JSONObject dispatch(String cmd, JSONObject req) throws Exception {
+        JSONObject resp = dispatchCommand(cmd, req);
+        String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+        if ("foreground".equals(surface) && resp != null) {
+            attachForegroundWakeDiagnostics(resp);
+        }
+        return resp;
+    }
+
+    private JSONObject dispatchCommand(String cmd, JSONObject req) throws Exception {
         OwnerPolicy ownerPolicy = extractOwnerPolicy(req);
         boolean ownerPaused = req.optBoolean("owner_paused", false);
         if (!"ping".equals(cmd) && !"stop_bg".equals(cmd) && !"release".equals(cmd) && !"session.close".equals(cmd)
                 && !"device.capabilities".equals(cmd) && !"device.guide".equals(cmd)) {
+            String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+            boolean isForegroundSurface = "foreground".equals(surface);
+            boolean allowMainDisplay = ownerPolicy.effectiveAllowMainDisplay(true);
             boolean wantsMainCheck = "main".equalsIgnoreCase(req.optString("screen", "background").trim())
-                    || "foreground".equalsIgnoreCase(req.optString("execution_surface", "").trim())
+                    || isForegroundSurface
                     || req.optInt("display_id", -1) == 0;
-            if (wantsMainCheck && !ownerPolicy.effectiveAllowMainDisplay(true)) {
+            if (isForegroundSurface) {
+                String fgErr = ShaftMcpMobileAdapter.evaluateForegroundAttachPolicy(
+                        "foreground", allowMainDisplay, false);
+                if (fgErr != null) {
+                    return errWithCode(cmd, fgErr,
+                            "Main screen (Display 0) foreground attach denied by owner policy.");
+                }
+            } else if (wantsMainCheck && !allowMainDisplay) {
                 return errWithCode(cmd, "MAIN_DISPLAY_LOCKED",
                         "Main screen (Display 0) access denied by owner policy.");
             }
@@ -222,6 +256,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         && targetPkg.isEmpty();
                 int policyDisplayId = resolveExistingOrDefaultDisplayId(req);
                 Set<String> visiblePkgs = queryVisiblePackagesOnDisplay(policyDisplayId);
+                if (isForegroundSurface && !"home".equals(effCmd) && !"back".equals(effCmd)) {
+                    String fgErr = ShaftMcpMobileAdapter.evaluateForegroundAttachPolicy(
+                            "foreground", allowMainDisplay, ownerPolicy.blocksAny(visiblePkgs));
+                    if (fgErr != null) {
+                        return errWithCode(cmd, fgErr,
+                                "Foreground Display-0 attach denied: owner-blocked package visible.");
+                    }
+                }
                 OwnerPolicy.Decision dec = ownerPolicy.evaluateStep(
                         effCmd, targetPkg, visiblePkgs, false);
                 if (!dec.allowed && !(isDeeplinkWithoutExplicitPkg && "BLOCKED_APP_TARGET".equals(dec.errorCode))) {
