@@ -36,7 +36,8 @@ from core.safe_fs import (
 
 _EVENT_SLUG_RE = re.compile(r"^[a-z0-9._-]{1,64}$")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
-_ACRONYM_BOUNDARY_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+# Zero-width split keeps acronym boundaries linear on long uppercase runs.
+_ACRONYM_BOUNDARY_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 _KEY_SEP_RE = re.compile(r"[-./:\s]+")
 
 # Matches secret-bearing field names (after hyphen->underscore & camelCase splitting)
@@ -116,7 +117,7 @@ def _decode_key_str(raw: Any) -> str:
 
 
 def _norm_key_snake(raw: str) -> str:
-    split = _ACRONYM_BOUNDARY_RE.sub(r"\1_\2", raw.strip())
+    split = _ACRONYM_BOUNDARY_RE.sub("_", raw.strip())
     split = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", split)
     return _KEY_SEP_RE.sub("_", split).lower().strip("_")
 

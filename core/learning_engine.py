@@ -79,8 +79,9 @@ _CARD_DIGITS_RE = re.compile(r"(?<!\d)\d(?:[ -]{0,2}\d){12,18}(?!\d)")
 _TIMESTAMP_KEY_NAME_RE = re.compile(
     r"(?i)^(?:added_?on|updated_?on|created_?at|modified_?at|deleted_?at|timestamp|epoch|[a-z0-9_]+_(?:ms|us|ns|ts|time))$"
 )
+# Identifier length is capped because scrub only inspects a 64-char prefix window.
 _TIMESTAMP_KEY_PREFIX_RE = re.compile(
-    r"""(?i)(?:added_?on|updated_?on|created_?at|modified_?at|deleted_?at|timestamp|epoch|[a-z0-9_]+_(?:ms|us|ns|ts|time))["']?\s*[:=]\s*["']?$"""
+    r"""(?i)(?:added_?on|updated_?on|created_?at|modified_?at|deleted_?at|timestamp|epoch|[a-z0-9_]{1,64}_(?:ms|us|ns|ts|time))["']?\s*[:=]\s*["']?$"""
 )
 _FILENAME_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
 _FILENAME_SUFFIX_RE = re.compile(r"^(?:\.(?:txt|json|log|tmp|bin|xml|png|jpg|jpeg|csv|bak)\b|-[A-Za-z0-9_])")
@@ -109,6 +110,8 @@ _RAW_UDID_RE = re.compile(
     r"(?i)\b(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
 )
 _MAX_ANTIPATTERNS = 50
+_MAX_SCRUB_DEPTH = 64
+_MAX_SCRUB_CHARS = 65_536
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -157,17 +160,21 @@ def _scrub_string(val: str, *, parent_key: str = "") -> str:
     return out
 
 
-def scrub_sensitive_telemetry(payload: Any, *, _parent_key: str = "") -> Any:
+def scrub_sensitive_telemetry(payload: Any, *, _parent_key: str = "", _depth: int = 0) -> Any:
     """
     Recursively scrub passwords, `password=True` UI nodes, tokens, Bearer headers, emails,
     OTPs, and PANs from execution traces before saving any self-learning artifact.
     """
+    if _depth > _MAX_SCRUB_DEPTH:
+        return "[REDACTED]"
     if payload is None or isinstance(payload, (bool, int, float)):
         return payload
     if isinstance(payload, str):
+        if len(payload) > _MAX_SCRUB_CHARS:
+            return "[REDACTED]"
         return _scrub_string(payload, parent_key=_parent_key)
     if isinstance(payload, (list, tuple)):
-        return [scrub_sensitive_telemetry(item) for item in payload]
+        return [scrub_sensitive_telemetry(item, _depth=_depth + 1) for item in payload]
     if isinstance(payload, dict):
         role_low = str(payload.get("role", "")).strip().lower()
         subrole_low = str(payload.get("subrole", "")).strip().lower()
@@ -203,7 +210,7 @@ def scrub_sensitive_telemetry(payload: Any, *, _parent_key: str = "") -> Any:
             ):
                 cleaned[key_str] = "[REDACTED_PASSWORD]"
                 continue
-            cleaned[key_str] = scrub_sensitive_telemetry(raw_v, _parent_key=key_str)
+            cleaned[key_str] = scrub_sensitive_telemetry(raw_v, _parent_key=key_str, _depth=_depth + 1)
         return cleaned
     return _scrub_string(str(payload))
 

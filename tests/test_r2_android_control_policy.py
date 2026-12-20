@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from security import chaos_crypto as cc
+from tests._jdk_cache import compile_cached_java
 import chaos_control_relay as relay
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -963,13 +964,8 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
                 str(JAVA_DIR / "ShaftMcpMobileAdapter.java"),
                 str(harness_file),
             ]
-            c = subprocess.run(
-                ["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir), *sources],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(c.returncode, 0, f"javac failed:\n{c.stderr}\n{c.stdout}")
+            cls_dir = compile_cached_java(sources, extra_args=("-encoding", "UTF-8"))
+            self.assertTrue((cls_dir / "org/automatest/chaoscontrol/R2HelpersHarness.class").is_file())
             r = subprocess.run(
                 ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.R2HelpersHarness"],
                 capture_output=True,
@@ -1123,18 +1119,15 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             cls_dir.mkdir(parents=True)
             hf = src_dir / "ExtractedPolicyHarness.java"
             hf.write_text(harness, encoding="utf-8")
-            c = subprocess.run(
+            cls_dir = compile_cached_java(
                 [
-                    "javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir),
-                    str(JAVA_DIR / "AndroidTreeCompact.java"),
-                    str(JAVA_DIR / "SwipeValidator.java"),
-                    str(hf),
+                    JAVA_DIR / "AndroidTreeCompact.java",
+                    JAVA_DIR / "SwipeValidator.java",
+                    hf,
                 ],
-                capture_output=True,
-                text=True,
-                timeout=30,
+                extra_args=("-encoding", "UTF-8"),
             )
-            self.assertEqual(c.returncode, 0, f"javac failed:\n{c.stderr}\n{c.stdout}")
+            self.assertTrue((cls_dir / "org/automatest/chaoscontrol/ExtractedPolicyHarness.class").is_file())
             r = subprocess.run(
                 ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.ExtractedPolicyHarness"],
                 capture_output=True,

@@ -43,7 +43,8 @@ import chaos_control_relay as relay  # noqa: E402
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from scripts import chaos_control as sealer_cli  # noqa: E402
 from scripts.ci import check_zero_pii  # noqa: E402
-from security import chaos_crypto as cc  # noqa: E402
+from security import chaos_crypto as cc
+from tests._jdk_cache import compile_cached_java  # noqa: E402
 
 TEST_SECRET = "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2"
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
@@ -1040,16 +1041,15 @@ public class ReconnectAndSwipeHarness {
             cls_dir.mkdir(parents=True)
             h_file = src_dir / "ReconnectAndSwipeHarness.java"
             h_file.write_text(harness_src, encoding="utf-8")
-            cp = subprocess.run(
+            cls_dir = compile_cached_java(
                 [
-                    "javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir),
-                    str(pkg_dir / "RelayReconnectStateMachine.java"),
-                    str(pkg_dir / "SwipeValidator.java"),
-                    str(h_file),
+                    pkg_dir / "RelayReconnectStateMachine.java",
+                    pkg_dir / "SwipeValidator.java",
+                    h_file,
                 ],
-                capture_output=True, text=True,
+                extra_args=("-encoding", "UTF-8"),
             )
-            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertTrue((cls_dir / "org/automatest/chaoscontrol/ReconnectAndSwipeHarness.class").is_file())
             rp = subprocess.run(
                 ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.ReconnectAndSwipeHarness"],
                 capture_output=True, text=True,
@@ -1058,6 +1058,8 @@ public class ReconnectAndSwipeHarness {
             self.assertIn("PURE_JDK_HELPERS_OK", rp.stdout)
 
     def test_06_full_api35_binary_apk_compilation_dex_zipalign_and_apksigner_v2_v3(self) -> None:
+        if os.environ.get("CI") and sys.version_info[:2] < (3, 12):
+            self.skipTest("Full API-35 APK build runs once per commit on Python 3.12")
         _ensure_shizuku_jars_if_sdk_present()
         toolchain = sealer_cli._discover_android_toolchain()
         if toolchain is None:
@@ -1427,12 +1429,11 @@ public final class UpgradeSyncHarness {
                     str(pkg_orig / "ChaosEnvelopeVerifier.java"),
                     str(harness_src),
                 ]
-                c_proc = subprocess.run(
-                    ["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(classes_dir), *java_sources],
-                    capture_output=True,
-                    text=True,
+                classes_dir = compile_cached_java(
+                    java_sources,
+                    extra_args=("-encoding", "UTF-8"),
                 )
-                self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+                self.assertTrue((classes_dir / "org/automatest/chaoscontrol/UpgradeSyncHarness.class").is_file())
 
                 env_file = bdir / "envelope.json"
                 env_file.write_text(json.dumps(env_doc), encoding="utf-8")

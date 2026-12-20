@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 from core.audit_log import CampaignAuditLog
 from core.risk_gate import build_dry_run_preview, classify_step_risk, wrap_untrusted_screen_content
 from security import chaos_crypto as cc
+from tests._jdk_cache import compile_cached_java
 
 
 class RiskGateAndTaintTests(unittest.TestCase):
@@ -551,11 +552,11 @@ public class OwnerPolicyHarness {
             cls_dir.mkdir(parents=True)
             hf = src_dir / "OwnerPolicyHarness.java"
             hf.write_text(harness, encoding="utf-8")
-            cp = subprocess.run(
-                ["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir), str(pkg_dir / "OwnerPolicy.java"), str(hf)],
-                capture_output=True, text=True,
+            cls_dir = compile_cached_java(
+                [pkg_dir / "OwnerPolicy.java", hf],
+                extra_args=("-encoding", "UTF-8"),
             )
-            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertTrue((cls_dir / "org/automatest/chaoscontrol/OwnerPolicyHarness.class").is_file())
             rp = subprocess.run(
                 ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.OwnerPolicyHarness"],
                 capture_output=True, text=True,

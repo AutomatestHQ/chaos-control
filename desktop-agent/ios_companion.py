@@ -34,7 +34,10 @@ DEFAULT_DISCOVERY_TIMEOUT_S = 5.0
 MAX_STATUS_RESPONSE_BYTES = 65_536
 
 _UDID_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,127}$")
-_XCTRACE_DEVICE_RE = re.compile(r"^.+?\s+\([0-9][0-9A-Za-z. -]*\)\s+\(([A-Za-z0-9-]{8,128})\)\s*$")
+_MAX_XCTRACE_LINE = 512
+_XCTRACE_DEVICE_RE = re.compile(
+    r"^\S(?:.*\S)?\s+\([0-9][0-9A-Za-z. -]*\)\s+\(([A-Za-z0-9-]{8,128})\)$"
+)
 _XCTRACE_MAC_HOST_RE = re.compile(
     r"(?i)(?<![a-z])(?:macbook(?:pro|air)?|imac(?:\s*pro)?|mac\s*(?:mini|studio|pro))(?![a-z])"
 )
@@ -116,6 +119,8 @@ def _parse_xctrace_devices(stdout: str) -> list[dict[str, str]]:
     in_devices = False
     for raw_line in (stdout or "").splitlines():
         line = raw_line.strip()
+        if len(line) > _MAX_XCTRACE_LINE:
+            continue
         if line.startswith("==") and line.endswith("=="):
             in_devices = line == "== Devices =="
             continue

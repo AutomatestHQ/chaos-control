@@ -915,6 +915,114 @@ class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
             self.assertEqual(Path(tc["ANDROID_BUILD_TOOLS_DIR"]).name, "35.0.0")
             self.assertEqual(Path(tc["ANDROID_PLATFORM_JAR"]).parent.name, "android-35")
 
+    def test_08_upgrader_rejects_symlink_intermediates_and_non_regular_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bundle_dir = tmp / "bundle"
+            verify_bundle.build_desktop_bundle(REPO_ROOT, bundle_dir)
+            upgrader = bundle_dir / "upgrade-desktop.sh"
+            fake_home = tmp / "home"
+            fake_home.mkdir()
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+
+            # 1. Symlink intermediate directory is refused without writing outside $DEST
+            dest_sym_dir = tmp / "dest_sym_dir"
+            outside_dir = tmp / "outside_dir"
+            dest_sym_dir.mkdir()
+            outside_dir.mkdir()
+            (dest_sym_dir / "scripts").symlink_to(outside_dir)
+            p_sym_dir = subprocess.run(
+                [
+                    "bash",
+                    str(upgrader),
+                    "--source-dir",
+                    str(bundle_dir),
+                    "--dest",
+                    str(dest_sym_dir),
+                    "--bin-dir",
+                    str(tmp / "bin_sym_dir"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_sym_dir.returncode, 0)
+            self.assertIn("Refusing symlink or non-directory intermediate", p_sym_dir.stderr)
+            self.assertEqual(list(outside_dir.iterdir()), [])
+
+            # 2. Non-regular destination (directory / FIFO) is refused and left untouched
+            dest_dir_leaf = tmp / "dest_dir_leaf"
+            (dest_dir_leaf / "scripts" / "chaos_control.py").mkdir(parents=True)
+            p_dir_leaf = subprocess.run(
+                [
+                    "bash",
+                    str(upgrader),
+                    "--source-dir",
+                    str(bundle_dir),
+                    "--dest",
+                    str(dest_dir_leaf),
+                    "--bin-dir",
+                    str(tmp / "bin_dir_leaf"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_dir_leaf.returncode, 0)
+            self.assertIn("Refusing to overwrite non-regular destination", p_dir_leaf.stderr)
+            self.assertTrue((dest_dir_leaf / "scripts" / "chaos_control.py").is_dir())
+
+            if hasattr(os, "mkfifo"):
+                dest_fifo = tmp / "dest_fifo"
+                (dest_fifo / "scripts").mkdir(parents=True)
+                fifo_path = dest_fifo / "scripts" / "chaos_control.py"
+                os.mkfifo(fifo_path)
+                p_fifo = subprocess.run(
+                    [
+                        "bash",
+                        str(upgrader),
+                        "--source-dir",
+                        str(bundle_dir),
+                        "--dest",
+                        str(dest_fifo),
+                        "--bin-dir",
+                        str(tmp / "bin_fifo"),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(p_fifo.returncode, 0)
+                self.assertIn("Refusing to overwrite non-regular destination", p_fifo.stderr)
+                self.assertTrue(fifo_path.is_fifo())
+
+            # 3. Leaf symlink is atomically replaced by a regular file without modifying its target
+            dest_leaf_sym = tmp / "dest_leaf_sym"
+            dest_leaf_sym.mkdir()
+            outside_file = tmp / "outside_readme.txt"
+            outside_file.write_text("KEEP_OUTSIDE", encoding="utf-8")
+            (dest_leaf_sym / "README.md").symlink_to(outside_file)
+            p_leaf_sym = subprocess.run(
+                [
+                    "bash",
+                    str(upgrader),
+                    "--source-dir",
+                    str(bundle_dir),
+                    "--dest",
+                    str(dest_leaf_sym),
+                    "--bin-dir",
+                    str(tmp / "bin_leaf_sym"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_leaf_sym.returncode, 0, msg=p_leaf_sym.stderr)
+            self.assertFalse((dest_leaf_sym / "README.md").is_symlink())
+            self.assertTrue((dest_leaf_sym / "README.md").is_file())
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "KEEP_OUTSIDE")
+
 
 if __name__ == "__main__":
     unittest.main()

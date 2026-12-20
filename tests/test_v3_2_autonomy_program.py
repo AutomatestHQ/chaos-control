@@ -41,6 +41,7 @@ from core import campaign_runner  # noqa: E402
 from core.device_registry import DeviceRegistry  # noqa: E402
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
+from tests._jdk_cache import compile_cached_java  # noqa: E402
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
@@ -504,24 +505,19 @@ public final class V32ParityHarness {
             classes_dir = td_p / "classes"
             classes_dir.mkdir()
 
-            cmd_compile = [
-                "javac",
-                "--release",
-                "17",
-                "-encoding",
-                "UTF-8",
-                "-d",
-                str(classes_dir),
-                str(org_json / "JSONObject.java"),
-                str(org_json / "JSONArray.java"),
-                str(java_dir / "SealedConfig.java"),
-                str(java_dir / "SwipeValidator.java"),
-                str(java_dir / "ChaosEnvelopeVerifier.java"),
-                str(java_dir / "ShaftMcpMobileAdapter.java"),
-                str(harness_file),
-            ]
-            c = subprocess.run(cmd_compile, capture_output=True, text=True)
-            self.assertEqual(c.returncode, 0, f"javac failed:\n{c.stderr}")
+            classes_dir = compile_cached_java(
+                [
+                    org_json / "JSONObject.java",
+                    org_json / "JSONArray.java",
+                    java_dir / "SealedConfig.java",
+                    java_dir / "SwipeValidator.java",
+                    java_dir / "ChaosEnvelopeVerifier.java",
+                    java_dir / "ShaftMcpMobileAdapter.java",
+                    harness_file,
+                ],
+                extra_args=("-encoding", "UTF-8"),
+            )
+            self.assertTrue((classes_dir / "org/automatest/chaoscontrol/V32ParityHarness.class").is_file())
 
             r = subprocess.run(
                 ["java", "-cp", str(classes_dir), "org.automatest.chaoscontrol.V32ParityHarness"],
@@ -1686,21 +1682,19 @@ public final class R2RegressionHarness {{
                 harness_file.write_text(harness_src, encoding="utf-8")
                 classes_dir = td_p / "classes"
                 classes_dir.mkdir()
-                c = subprocess.run(
+                classes_dir = compile_cached_java(
                     [
-                        "javac", "--release", "17", "-encoding", "UTF-8", "-d", str(classes_dir),
-                        str(org_json / "JSONObject.java"),
-                        str(org_json / "JSONArray.java"),
-                        str(java_dir / "SealedConfig.java"),
-                        str(java_dir / "SwipeValidator.java"),
-                        str(java_dir / "ChaosEnvelopeVerifier.java"),
-                        str(java_dir / "ShaftMcpMobileAdapter.java"),
-                        str(harness_file),
+                        org_json / "JSONObject.java",
+                        org_json / "JSONArray.java",
+                        java_dir / "SealedConfig.java",
+                        java_dir / "SwipeValidator.java",
+                        java_dir / "ChaosEnvelopeVerifier.java",
+                        java_dir / "ShaftMcpMobileAdapter.java",
+                        harness_file,
                     ],
-                    capture_output=True,
-                    text=True,
+                    extra_args=("-encoding", "UTF-8"),
                 )
-                self.assertEqual(c.returncode, 0, f"javac failed:\n{c.stderr}")
+                self.assertTrue((classes_dir / "org/automatest/chaoscontrol/R2RegressionHarness.class").is_file())
                 e2ee_b64 = base64.b64encode(cc._coerce_e2ee_key(vault["e2ee_master_key"])).decode("ascii")
                 r = subprocess.run(
                     [
@@ -2878,21 +2872,19 @@ public final class V32Issue16Harness {
                 harness_file.write_text(harness_src, encoding="utf-8")
                 classes_dir = td_p / "classes"
                 classes_dir.mkdir()
-                c = subprocess.run(
+                classes_dir = compile_cached_java(
                     [
-                        "javac", "--release", "17", "-encoding", "UTF-8", "-d", str(classes_dir),
-                        str(org_json / "JSONObject.java"),
-                        str(org_json / "JSONArray.java"),
-                        str(java_dir / "SealedConfig.java"),
-                        str(java_dir / "SwipeValidator.java"),
-                        str(java_dir / "ChaosEnvelopeVerifier.java"),
-                        str(java_dir / "ShaftMcpMobileAdapter.java"),
-                        str(harness_file),
+                        org_json / "JSONObject.java",
+                        org_json / "JSONArray.java",
+                        java_dir / "SealedConfig.java",
+                        java_dir / "SwipeValidator.java",
+                        java_dir / "ChaosEnvelopeVerifier.java",
+                        java_dir / "ShaftMcpMobileAdapter.java",
+                        harness_file,
                     ],
-                    capture_output=True,
-                    text=True,
+                    extra_args=("-encoding", "UTF-8"),
                 )
-                self.assertEqual(c.returncode, 0, f"javac failed:\n{c.stderr}")
+                self.assertTrue((classes_dir / "org/automatest/chaoscontrol/V32Issue16Harness.class").is_file())
                 r = subprocess.run(
                     ["java", "-cp", str(classes_dir), "org.automatest.chaoscontrol.V32Issue16Harness"],
                     capture_output=True,
@@ -3100,9 +3092,9 @@ class Cycle1BugfixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             hf = Path(td) / "BgHelperHarness.java"
             hf.write_text(harness, encoding="utf-8")
-            c = subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", str(hf)], capture_output=True, text=True)
-            self.assertEqual(c.returncode, 0, c.stderr)
-            r = subprocess.run(["java", "-cp", td, "BgHelperHarness"], capture_output=True, text=True)
+            classes_dir = compile_cached_java([hf], extra_args=("-encoding", "UTF-8"))
+            self.assertTrue((classes_dir / "BgHelperHarness.class").is_file())
+            r = subprocess.run(["java", "-cp", str(classes_dir), "BgHelperHarness"], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             self.assertIn("BG_HELPER_HARNESS_OK", r.stdout)
 

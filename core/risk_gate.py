@@ -482,6 +482,10 @@ _AR_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
     for cat, terms in _AR_CATEGORY_TERMS.items()
     for term in terms
 )
+_CJK_NORMALIZED_TERMS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = tuple(
+    (cat, tuple((term, _normalize_text(term)) for term in terms))
+    for cat, terms in _CJK_CATEGORY_TERMS.items()
+)
 
 
 def _max_tier(current: str, candidate: str) -> str:
@@ -799,11 +803,10 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
                 if cat not in seen_cats and pat.search(norm):
                     seen_cats.add(cat)
                     add_hit(cat, f"ar_keyword:{term}")
-            for cat, terms in _CJK_CATEGORY_TERMS.items():
+            for cat, terms in _CJK_NORMALIZED_TERMS:
                 if cat in seen_cats:
                     continue
-                for term in terms:
-                    norm_term = _normalize_text(term)
+                for term, norm_term in terms:
                     if norm_term and norm_term in norm:
                         seen_cats.add(cat)
                         add_hit(cat, f"cjk_keyword:{term}")

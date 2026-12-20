@@ -109,113 +109,198 @@ def _extract_python_frozenset(py_src: str, const_name: str) -> set[str]:
     return _eval(bindings[const_name], frozenset({const_name}))
 
 
-def audit_single_approval_law(repo_root: Path) -> list[str]:
+def audit_single_approval_law(repo_root: Path, desktop_only: bool = False) -> list[str]:
     errors: list[str] = []
 
-    # 1. AST scan for interactive input() calls in runtime modules
+    # 1. AST scan for interactive input() calls and single-source *EpochGuard in runtime modules
+    epoch_guard_defs: list[tuple[str, str, int]] = []
+    crypto_parsed = False
     for rel in RUNTIME_PYTHON_FILES:
         fpath = repo_root / rel
         if not fpath.is_file():
             errors.append(f"Missing runtime file: {rel}")
             continue
         tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=rel)
+        if rel == "security/chaos_crypto.py":
+            crypto_parsed = True
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
                 errors.append(f"Interactive input() forbidden in runtime path: {rel}:{node.lineno}")
+            elif isinstance(node, ast.ClassDef) and node.name.endswith("EpochGuard"):
+                epoch_guard_defs.append((rel, node.name, node.lineno))
+                if rel != "security/chaos_crypto.py" or node.name != "GenerationEpochGuard":
+                    errors.append(
+                        f"EpochGuard class must only be defined as GenerationEpochGuard in "
+                        f"security/chaos_crypto.py: {rel}:{node.lineno} defines {node.name}"
+                    )
+    if crypto_parsed:
+        canonical_guards = [
+            d for d in epoch_guard_defs if d[0] == "security/chaos_crypto.py" and d[1] == "GenerationEpochGuard"
+        ]
+        if len(canonical_guards) != 1:
+            errors.append(
+                f"security/chaos_crypto.py must define class GenerationEpochGuard exactly once "
+                f"(found {len(canonical_guards)})"
+            )
 
-    # 2. MAX_APPROVALS == 1 & policy checks in Python + Java
-    crypto_src = (repo_root / "security/chaos_crypto.py").read_text(encoding="utf-8")
-    java_verifier_src = (repo_root / JAVA_VERIFIER_REL).read_text(encoding="utf-8")
+    def _read_optional(rel_path: str) -> str | None:
+        p = repo_root / rel_path
+        return p.read_text(encoding="utf-8") if p.is_file() else None
 
-    if not re.search(r"^\s*MAX_APPROVALS(?:\s*:\s*int)?\s*=\s*1\b", crypto_src, flags=re.MULTILINE):
-        errors.append("security/chaos_crypto.py must define MAX_APPROVALS = 1")
-    if not re.search(r"public static final int MAX_APPROVALS\s*=\s*1\s*;", java_verifier_src):
-        errors.append(f"{JAVA_VERIFIER_REL} must define MAX_APPROVALS = 1")
+    crypto_src = _read_optional("security/chaos_crypto.py")
+    relay_src = _read_optional("relay-server/chaos_control_relay.py")
+
+    java_verifier_src: str | None = None
+    java_adapter_src: str | None = None
+    java_svc_src: str | None = None
+    if not desktop_only:
+        java_sources: dict[str, str | None] = {}
+        for java_rel in (JAVA_VERIFIER_REL, JAVA_ADAPTER_REL, JAVA_SERVICE_REL):
+            jpath = repo_root / java_rel
+            if not jpath.is_file():
+                errors.append(f"Missing Java target file: {java_rel}")
+                java_sources[java_rel] = None
+            else:
+                java_sources[java_rel] = jpath.read_text(encoding="utf-8")
+        java_verifier_src = java_sources[JAVA_VERIFIER_REL]
+        java_adapter_src = java_sources[JAVA_ADAPTER_REL]
+        java_svc_src = java_sources[JAVA_SERVICE_REL]
+
+    # 2. MAX_APPROVALS == 1 & policy checks in Python (+ Java when not desktop_only)
     skill_md_path = repo_root / SKILL_MD_REL
     skill_md_src = skill_md_path.read_text(encoding="utf-8") if skill_md_path.is_file() else ""
     if not skill_md_src:
         errors.append(f"Missing {SKILL_MD_REL}")
+
+    if crypto_src is not None:
+        if not re.search(r"^\s*MAX_APPROVALS(?:\s*:\s*int)?\s*=\s*1\b", crypto_src, flags=re.MULTILINE):
+            errors.append("security/chaos_crypto.py must define MAX_APPROVALS = 1")
+        if 'mid_run_approval_policy != "FORBIDDEN"' not in crypto_src:
+            errors.append("CampaignApprovalLease must enforce mid_run_approval_policy == 'FORBIDDEN'")
+        if 'post_run_approval_policy != "FORBIDDEN"' not in crypto_src:
+            errors.append("CampaignApprovalLease must enforce post_run_approval_policy == 'FORBIDDEN'")
+
+    if not desktop_only and java_verifier_src is not None:
+        if not re.search(r"public static final int MAX_APPROVALS\s*=\s*1\s*;", java_verifier_src):
+            errors.append(f"{JAVA_VERIFIER_REL} must define MAX_APPROVALS = 1")
+
     for const_name, expected_val in ADR005_INT_CONSTANTS:
-        if not re.search(rf"^\s*{const_name}(?:\s*:\s*int)?\s*=\s*{expected_val}\b", crypto_src, flags=re.MULTILINE):
+        if crypto_src is not None and not re.search(
+            rf"^\s*{const_name}(?:\s*:\s*int)?\s*=\s*{expected_val}\b", crypto_src, flags=re.MULTILINE
+        ):
             errors.append(f"security/chaos_crypto.py must define {const_name} = {expected_val}")
-        if not re.search(rf"public static final int {const_name}\s*=\s*{expected_val}\s*;", java_verifier_src):
+        if not desktop_only and java_verifier_src is not None and not re.search(
+            rf"public static final int {const_name}\s*=\s*{expected_val}\s*;", java_verifier_src
+        ):
             errors.append(f"{JAVA_VERIFIER_REL} must define {const_name} = {expected_val}")
         if skill_md_src and not re.search(rf"\b{const_name}\s*=\s*{expected_val}\b", skill_md_src):
             errors.append(f"{SKILL_MD_REL} must document {const_name} = {expected_val}")
-    if 'mid_run_approval_policy != "FORBIDDEN"' not in crypto_src:
-        errors.append("CampaignApprovalLease must enforce mid_run_approval_policy == 'FORBIDDEN'")
-    if 'post_run_approval_policy != "FORBIDDEN"' not in crypto_src:
-        errors.append("CampaignApprovalLease must enforce post_run_approval_policy == 'FORBIDDEN'")
 
-    # 3. Phase 0 read-only vs mutating disjointness + Python/Java parity
-    try:
-        py_mobile_ro = _extract_python_frozenset(crypto_src, "MOBILE_PHASE0_READONLY_OPS")
-        py_desktop_extra = _extract_python_frozenset(crypto_src, "DESKTOP_READONLY_EXTRA_OPS")
-        py_mutating = _extract_python_frozenset(crypto_src, "MUTATING_OPS")
-        relay_src_for_ops = (repo_root / "relay-server/chaos_control_relay.py").read_text(encoding="utf-8")
-        relay_fallback_ro = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_READONLY_OPS")
-        relay_fallback_mut = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_MUTATING_OPS")
-        relay_fallback_mobile_v3 = _extract_python_frozenset(relay_src_for_ops, "_FALLBACK_ALLOWED_MOBILE_V3")
-        java_ro = _extract_java_string_set(java_verifier_src, "PHASE0_READONLY_OPS")
-        java_mut = _extract_java_string_set(java_verifier_src, "MUTATING_OPS")
-        java_adapter_for_ops = (repo_root / JAVA_ADAPTER_REL).read_text(encoding="utf-8")
-        java_recovery_ro = _extract_java_string_set(java_adapter_for_ops, "READONLY_RECOVERY_OPS")
-        py_mobile_v3 = _extract_python_frozenset(crypto_src, "SHARED_V3_COMMANDS")
-        py_desktop_v3 = _extract_python_frozenset(crypto_src, "DESKTOP_ONLY_V3_COMMANDS")
-        java_mobile_v3 = _extract_java_string_set(java_verifier_src, "ALLOWED_V3_MOBILE_COMMANDS")
-        java_desktop_v3 = _extract_java_string_set(java_verifier_src, "DESKTOP_ONLY_V3_COMMANDS")
-        java_adapter_mobile_v3 = _extract_java_string_set(java_adapter_for_ops, "MOBILE_ALLOWED_V3_COMMANDS")
-        java_adapter_desktop_v3 = _extract_java_string_set(java_adapter_for_ops, "DESKTOP_ONLY_COMMANDS")
-    except Exception as exc:
-        errors.append(f"Opcode set extraction failed: {exc}")
-        return errors
+    # 3. Phase 0 read-only vs mutating disjointness + Python/relay (/Java) parity
+    py_sets_ok = False
+    py_mobile_ro: set[str] = set()
+    py_desktop_extra: set[str] = set()
+    py_mutating: set[str] = set()
+    py_mobile_v3: set[str] = set()
+    py_desktop_v3: set[str] = set()
+    if crypto_src is not None:
+        try:
+            py_mobile_ro = _extract_python_frozenset(crypto_src, "MOBILE_PHASE0_READONLY_OPS")
+            py_desktop_extra = _extract_python_frozenset(crypto_src, "DESKTOP_READONLY_EXTRA_OPS")
+            py_mutating = _extract_python_frozenset(crypto_src, "MUTATING_OPS")
+            py_mobile_v3 = _extract_python_frozenset(crypto_src, "SHARED_V3_COMMANDS")
+            py_desktop_v3 = _extract_python_frozenset(crypto_src, "DESKTOP_ONLY_V3_COMMANDS")
+            py_sets_ok = True
+        except Exception as exc:
+            errors.append(f"Opcode set extraction failed: {exc}")
 
-    py_all_ro = py_mobile_ro | py_desktop_extra
-    if py_all_ro & py_mutating:
-        errors.append(f"Python PHASE0_READONLY_OPS overlaps MUTATING_OPS: {sorted(py_all_ro & py_mutating)}")
-    if java_ro & java_mut:
-        errors.append(f"Java PHASE0_READONLY_OPS overlaps MUTATING_OPS: {sorted(java_ro & java_mut)}")
-    if py_mobile_ro != java_ro:
-        errors.append(
-            f"Python/Java PHASE0_READONLY_OPS parity drift: "
-            f"py_only={sorted(py_mobile_ro - java_ro)}, java_only={sorted(java_ro - py_mobile_ro)}"
-        )
-    if py_mobile_ro != relay_fallback_ro:
-        errors.append(
-            f"Relay _FALLBACK_READONLY_OPS parity drift: "
-            f"py_only={sorted(py_mobile_ro - relay_fallback_ro)}, relay_only={sorted(relay_fallback_ro - py_mobile_ro)}"
-        )
-    if py_mobile_v3 != relay_fallback_mobile_v3:
-        errors.append(
-            f"Relay _FALLBACK_ALLOWED_MOBILE_V3 parity drift: "
-            f"py_only={sorted(py_mobile_v3 - relay_fallback_mobile_v3)}, "
-            f"relay_only={sorted(relay_fallback_mobile_v3 - py_mobile_v3)}"
-        )
-    if java_ro != java_recovery_ro:
-        errors.append(
-            f"Java READONLY_RECOVERY_OPS parity drift: "
-            f"verifier_only={sorted(java_ro - java_recovery_ro)}, adapter_only={sorted(java_recovery_ro - java_ro)}"
-        )
-    if py_mobile_v3 != java_mobile_v3 or py_mobile_v3 != java_adapter_mobile_v3:
-        errors.append(
-            f"v3 mobile allowlist parity drift: py={sorted(py_mobile_v3)}, "
-            f"verifier={sorted(java_mobile_v3)}, adapter={sorted(java_adapter_mobile_v3)}"
-        )
-    if py_desktop_v3 != java_desktop_v3 or py_desktop_v3 != java_adapter_desktop_v3:
-        errors.append(
-            f"v3 desktop-only allowlist parity drift: py={sorted(py_desktop_v3)}, "
-            f"verifier={sorted(java_desktop_v3)}, adapter={sorted(java_adapter_desktop_v3)}"
-        )
-    if py_mutating != java_mut:
-        errors.append(
-            f"Python/Java MUTATING_OPS parity drift: "
-            f"py_only={sorted(py_mutating - java_mut)}, java_only={sorted(java_mut - py_mutating)}"
-        )
-    if py_mutating != relay_fallback_mut:
-        errors.append(
-            f"Relay _FALLBACK_MUTATING_OPS parity drift: "
-            f"py_only={sorted(py_mutating - relay_fallback_mut)}, relay_only={sorted(relay_fallback_mut - py_mutating)}"
-        )
+    if py_sets_ok:
+        py_all_ro = py_mobile_ro | py_desktop_extra
+        if py_all_ro & py_mutating:
+            errors.append(f"Python PHASE0_READONLY_OPS overlaps MUTATING_OPS: {sorted(py_all_ro & py_mutating)}")
+
+        if relay_src is not None:
+            try:
+                relay_fallback_ro = _extract_python_frozenset(relay_src, "_FALLBACK_READONLY_OPS")
+                relay_fallback_mut = _extract_python_frozenset(relay_src, "_FALLBACK_MUTATING_OPS")
+                relay_fallback_mobile_v3 = _extract_python_frozenset(relay_src, "_FALLBACK_ALLOWED_MOBILE_V3")
+                if py_mobile_ro != relay_fallback_ro:
+                    errors.append(
+                        f"Relay _FALLBACK_READONLY_OPS parity drift: "
+                        f"py_only={sorted(py_mobile_ro - relay_fallback_ro)}, relay_only={sorted(relay_fallback_ro - py_mobile_ro)}"
+                    )
+                if py_mobile_v3 != relay_fallback_mobile_v3:
+                    errors.append(
+                        f"Relay _FALLBACK_ALLOWED_MOBILE_V3 parity drift: "
+                        f"py_only={sorted(py_mobile_v3 - relay_fallback_mobile_v3)}, "
+                        f"relay_only={sorted(relay_fallback_mobile_v3 - py_mobile_v3)}"
+                    )
+                if py_mutating != relay_fallback_mut:
+                    errors.append(
+                        f"Relay _FALLBACK_MUTATING_OPS parity drift: "
+                        f"py_only={sorted(py_mutating - relay_fallback_mut)}, relay_only={sorted(relay_fallback_mut - py_mutating)}"
+                    )
+            except Exception as exc:
+                errors.append(f"Opcode set extraction failed: {exc}")
+
+        if not desktop_only:
+            java_ro: set[str] | None = None
+            java_mut: set[str] | None = None
+            java_mobile_v3: set[str] | None = None
+            java_desktop_v3: set[str] | None = None
+            if java_verifier_src is not None:
+                try:
+                    java_ro = _extract_java_string_set(java_verifier_src, "PHASE0_READONLY_OPS")
+                    java_mut = _extract_java_string_set(java_verifier_src, "MUTATING_OPS")
+                    java_mobile_v3 = _extract_java_string_set(java_verifier_src, "ALLOWED_V3_MOBILE_COMMANDS")
+                    java_desktop_v3 = _extract_java_string_set(java_verifier_src, "DESKTOP_ONLY_V3_COMMANDS")
+                except Exception as exc:
+                    errors.append(f"Opcode set extraction failed: {exc}")
+
+            java_recovery_ro: set[str] | None = None
+            java_adapter_mobile_v3: set[str] | None = None
+            java_adapter_desktop_v3: set[str] | None = None
+            if java_adapter_src is not None:
+                try:
+                    java_recovery_ro = _extract_java_string_set(java_adapter_src, "READONLY_RECOVERY_OPS")
+                    java_adapter_mobile_v3 = _extract_java_string_set(java_adapter_src, "MOBILE_ALLOWED_V3_COMMANDS")
+                    java_adapter_desktop_v3 = _extract_java_string_set(java_adapter_src, "DESKTOP_ONLY_COMMANDS")
+                except Exception as exc:
+                    errors.append(f"Opcode set extraction failed: {exc}")
+
+            if java_ro is not None and java_mut is not None and (java_ro & java_mut):
+                errors.append(f"Java PHASE0_READONLY_OPS overlaps MUTATING_OPS: {sorted(java_ro & java_mut)}")
+            if java_ro is not None and py_mobile_ro != java_ro:
+                errors.append(
+                    f"Python/Java PHASE0_READONLY_OPS parity drift: "
+                    f"py_only={sorted(py_mobile_ro - java_ro)}, java_only={sorted(java_ro - py_mobile_ro)}"
+                )
+            if java_ro is not None and java_recovery_ro is not None and java_ro != java_recovery_ro:
+                errors.append(
+                    f"Java READONLY_RECOVERY_OPS parity drift: "
+                    f"verifier_only={sorted(java_ro - java_recovery_ro)}, adapter_only={sorted(java_recovery_ro - java_ro)}"
+                )
+            if (java_mobile_v3 is not None and py_mobile_v3 != java_mobile_v3) or (
+                java_adapter_mobile_v3 is not None and py_mobile_v3 != java_adapter_mobile_v3
+            ):
+                errors.append(
+                    f"v3 mobile allowlist parity drift: py={sorted(py_mobile_v3)}, "
+                    f"verifier={sorted(java_mobile_v3) if java_mobile_v3 is not None else None}, "
+                    f"adapter={sorted(java_adapter_mobile_v3) if java_adapter_mobile_v3 is not None else None}"
+                )
+            if (java_desktop_v3 is not None and py_desktop_v3 != java_desktop_v3) or (
+                java_adapter_desktop_v3 is not None and py_desktop_v3 != java_adapter_desktop_v3
+            ):
+                errors.append(
+                    f"v3 desktop-only allowlist parity drift: py={sorted(py_desktop_v3)}, "
+                    f"verifier={sorted(java_desktop_v3) if java_desktop_v3 is not None else None}, "
+                    f"adapter={sorted(java_adapter_desktop_v3) if java_adapter_desktop_v3 is not None else None}"
+                )
+            if java_mut is not None and py_mutating != java_mut:
+                errors.append(
+                    f"Python/Java MUTATING_OPS parity drift: "
+                    f"py_only={sorted(py_mutating - java_mut)}, java_only={sorted(java_mut - py_mutating)}"
+                )
 
     # 3b. Unified tool_registry.py 1:1 parity against security/chaos_crypto.py
     if str(repo_root) not in sys.path:
@@ -260,19 +345,22 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
             errors.append(f"Protocol manifest / risk_gate check failed: {exc}")
 
     # 4. Guaranteed finally stop_bg teardown & unexpected_findings reporting
-    runner_src = (repo_root / "core/campaign_runner.py").read_text(encoding="utf-8")
-    bridge_src = (repo_root / "desktop-agent/shaft_mcp_bridge.py").read_text(encoding="utf-8")
-    relay_src = (repo_root / "relay-server/chaos_control_relay.py").read_text(encoding="utf-8")
-    java_adapter_src = (repo_root / JAVA_ADAPTER_REL).read_text(encoding="utf-8")
-    java_svc_src = (repo_root / JAVA_SERVICE_REL).read_text(encoding="utf-8")
+    runner_src = _read_optional("core/campaign_runner.py")
+    bridge_src = _read_optional("desktop-agent/shaft_mcp_bridge.py")
 
-    for label, src, tokens in (
+    checks: list[tuple[str, str | None, tuple[str, ...]]] = [
         ("core/campaign_runner.py", runner_src, ("finally:", "stop_bg_fn", "unexpected_findings")),
         ("desktop-agent/shaft_mcp_bridge.py", bridge_src, ("finally:", "stop_bg", "unexpected_findings")),
         ("relay-server/chaos_control_relay.py", relay_src, ("finally:", "stop_bg", "unexpected_findings")),
-        (JAVA_ADAPTER_REL, java_adapter_src, ("finally {", "stopBgFn", "unexpected_findings")),
-        (JAVA_SERVICE_REL, java_svc_src, ("finally {", "ensureStopBgSafe", "unexpected_findings")),
-    ):
+    ]
+    if not desktop_only:
+        checks.extend([
+            (JAVA_ADAPTER_REL, java_adapter_src, ("finally {", "stopBgFn", "unexpected_findings")),
+            (JAVA_SERVICE_REL, java_svc_src, ("finally {", "ensureStopBgSafe", "unexpected_findings")),
+        ])
+    for label, src, tokens in checks:
+        if src is None:
+            continue
         for tok in tokens:
             if tok not in src:
                 errors.append(f"Missing mandatory teardown/report invariant '{tok}' in {label}")
@@ -287,15 +375,24 @@ def main(argv: list[str] | None = None) -> int:
         default=str(Path(__file__).resolve().parents[2]),
         help="Repository root path",
     )
+    ap.add_argument(
+        "--desktop-only",
+        action="store_true",
+        help="Skip Android Java checks while still enforcing all Python invariants",
+    )
     args = ap.parse_args(argv)
     root = Path(args.repo_root).resolve()
 
-    errs = audit_single_approval_law(root)
+    errs = audit_single_approval_law(root, desktop_only=bool(args.desktop_only))
     if errs:
         for e in errs:
             print(f"[FAIL] {e}", file=sys.stderr)
         return 1
-    print("[PASS] Single-Upfront-Approval Law (MAX_APPROVALS=1, Phase 0 parity, finally stop_bg, unexpected_findings) verified.")
+    scope = "desktop-only (Java skipped)" if args.desktop_only else "full Python+Java"
+    print(
+        f"[PASS] Single-Upfront-Approval Law ({scope}; MAX_APPROVALS=1, Phase 0 parity, "
+        "GenerationEpochGuard single-source, finally stop_bg, unexpected_findings) verified."
+    )
     return 0
 
 

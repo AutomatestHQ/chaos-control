@@ -18,6 +18,7 @@ Options:
   --bin-dir DIR      Symlink bin dir (default: $CHAOS_CONTROL_BIN_DIR or ~/.local/bin)
   --source-dir DIR   Bundle source directory containing SHA256SUMS.txt (default: script directory)
   --verify-only      Verify SHA256SUMS.txt and required core files without copying
+                     (stale $DEST/android-app warnings run only during install/upgrade)
   -h, --help         Show this help message
 EOF
 }
@@ -100,6 +101,7 @@ REQUIRED_CORE_FILES = (
 PAYLOAD_FILES = (
     "chaos-control",
     "upgrade-desktop.sh",
+    "mcp_server.py",
     "LICENSE",
     "README.md",
 )
@@ -297,11 +299,12 @@ BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
 # excluding __pycache__, *.pyc, .secrets, secrets.
 # Preserves ~/.chaos-control/secrets, ~/.config/chaos-control/.secrets/, chaos-terminal.service, and tmux unconditionally.
 python3 - "$SOURCE_DIR" "$DEST" "$MANIFEST" <<'PY'
+import errno
 import os
 import re
-import shutil
+import secrets
+import stat
 import sys
-import tempfile
 from pathlib import Path
 
 source_dir = Path(sys.argv[1]).resolve()
@@ -311,6 +314,7 @@ manifest_path = Path(sys.argv[3]).resolve()
 PAYLOAD_FILES = {
     "chaos-control",
     "upgrade-desktop.sh",
+    "mcp_server.py",
     "LICENSE",
     "README.md",
 }
@@ -351,21 +355,136 @@ def _is_allowed_payload_rel(rel: str) -> bool:
     return parts[0] in PAYLOAD_DIRS
 
 
-def _copy_file_atomic(src: Path, dst: Path) -> None:
-    if dst.exists() and src.resolve() == dst.resolve():
-        return
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.is_symlink():
-        dst.unlink()
-    fd, tmp_name = tempfile.mkstemp(prefix=".cc_upg_", dir=str(dst.parent))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def _supports_posix_dirfd() -> bool:
+    return (
+        os.name == "posix"
+        and os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and os.lstat in os.supports_dir_fd
+        and os.rename in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+
+
+def _open_parent_dir_nofollow(root_dir: Path, dst: Path) -> int:
+    rel = dst.relative_to(root_dir)
+    if not rel.parts:
+        raise ValueError(f"Invalid destination equal to install root: {dst}")
     try:
-        shutil.copy2(src, tmp_path)
-        os.replace(tmp_path, dst)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
+        cur_fd = os.open(root_dir, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"Refusing symlink or non-directory install root: {root_dir}") from exc
         raise
+    try:
+        for part in rel.parts[:-1]:
+            if part in ("", ".", ".."):
+                raise ValueError(f"Refusing unsafe destination path segment: {dst}")
+            try:
+                os.mkdir(part, 0o755, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            try:
+                next_fd = os.open(
+                    part,
+                    os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                    dir_fd=cur_fd,
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(
+                        f"Refusing symlink or non-directory intermediate in destination: {dst}"
+                    ) from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _copy_file_atomic(root_dir: Path, src: Path, dst: Path) -> None:
+    if not _supports_posix_dirfd():
+        raise RuntimeError("POSIX dir_fd support is required for safe desktop upgrade")
+    rfd = os.open(src, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+    try:
+        src_st = os.fstat(rfd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise ValueError(f"Refusing non-regular source file: {src}")
+        dst_mode = 0o755 if (src_st.st_mode & stat.S_IXUSR) else 0o644
+        dfd = _open_parent_dir_nofollow(root_dir, dst)
+        tmp_name: str | None = None
+        try:
+            leaf = dst.name
+            try:
+                dst_st = os.lstat(leaf, dir_fd=dfd)
+            except FileNotFoundError:
+                dst_st = None
+            if dst_st is not None and not stat.S_ISLNK(dst_st.st_mode):
+                if not stat.S_ISREG(dst_st.st_mode):
+                    raise ValueError(f"Refusing to overwrite non-regular destination: {dst}")
+                if os.path.samestat(src_st, dst_st):
+                    return
+
+            wfd = -1
+            for _ in range(16):
+                cand = f".cc_upg_{secrets.token_hex(12)}"
+                try:
+                    wfd = os.open(
+                        cand,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                        dst_mode,
+                        dir_fd=dfd,
+                    )
+                    tmp_name = cand
+                    break
+                except FileExistsError:
+                    continue
+            if wfd < 0 or tmp_name is None:
+                raise OSError(errno.EEXIST, "Failed to allocate unique temporary upgrade file")
+            try:
+                if not stat.S_ISREG(os.fstat(wfd).st_mode):
+                    raise ValueError(f"Refusing non-regular temporary upgrade file: {dst}")
+                while True:
+                    chunk = os.read(rfd, 65536)
+                    if not chunk:
+                        break
+                    view = memoryview(chunk)
+                    written = 0
+                    while written < len(view):
+                        n = os.write(wfd, view[written:])
+                        if n <= 0:
+                            raise OSError(errno.EIO, "short write copying upgrade file")
+                        written += n
+                os.fchmod(wfd, dst_mode)
+                os.fsync(wfd)
+            finally:
+                os.close(wfd)
+            os.replace(tmp_name, leaf, src_dir_fd=dfd, dst_dir_fd=dfd)
+            tmp_name = None
+            try:
+                os.fsync(dfd)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+                    raise
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dfd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(rfd)
 
 
 verified_rels: list[str] = []
@@ -384,11 +503,11 @@ copied = 0
 for rel in sorted(set(verified_rels)):
     src_file = source_dir / rel
     if src_file.is_file():
-        _copy_file_atomic(src_file, dest_dir / rel)
+        _copy_file_atomic(dest_dir, src_file, dest_dir / rel)
         copied += 1
 
 if manifest_path.is_file():
-    _copy_file_atomic(manifest_path, dest_dir / "SHA256SUMS.txt")
+    _copy_file_atomic(dest_dir, manifest_path, dest_dir / "SHA256SUMS.txt")
     copied += 1
 
 print(f"[OK] Synced {copied} verified payload file(s) into {dest_dir}")
@@ -406,6 +525,21 @@ for legacy_unit in chaos-control.service chaos-control-relay.service chaos-contr
   fi
 done
 
-if [[ -d "$DEST/android-app" && ! -d "$SOURCE_DIR/android-app" ]]; then
-  echo "[WARN] Stale android-app/ directory detected in $DEST (not shipped in desktop-only bundles; left untouched). Use 'sync_protocol_manifest.py --check --desktop-only' or remove $DEST/android-app manually if unused." >&2
+# Install/upgrade only (skipped under --verify-only): warn on stale android-app/ dir or symlink.
+if [[ ( -d "$DEST/android-app" || -L "$DEST/android-app" ) && ! -d "$SOURCE_DIR/android-app" ]]; then
+  ESCAPED_DEST="${DEST//\\/\\\\}"
+  ESCAPED_DEST="${ESCAPED_DEST//\"/\\\"}"
+  ESCAPED_DEST="${ESCAPED_DEST//\$/\\\$}"
+  ESCAPED_DEST="${ESCAPED_DEST//\`/\\\`}"
+  SYNC_CMD="python3 \"${ESCAPED_DEST}/scripts/codegen/sync_protocol_manifest.py\" --check --desktop-only"
+  if [[ -L "$DEST/android-app" ]]; then
+    if [[ -e "$DEST/android-app" ]]; then
+      ANDROID_APP_DESC="symlink"
+    else
+      ANDROID_APP_DESC="dangling symlink"
+    fi
+  else
+    ANDROID_APP_DESC="directory"
+  fi
+  echo "[WARN] Stale android-app ${ANDROID_APP_DESC} detected at \"${ESCAPED_DEST}/android-app\" (not shipped in desktop-only bundles; left untouched). Run: ${SYNC_CMD} (or remove \"${ESCAPED_DEST}/android-app\" manually if unused)." >&2
 fi

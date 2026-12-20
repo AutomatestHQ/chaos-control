@@ -29,6 +29,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from tests._jdk_cache import compile_cached_java
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -301,12 +303,8 @@ public class R3JavaHarness {
                 str(JAVA_DIR / "ZeroPcPairingManager.java"),
                 str(src_file),
             ]
-            c_proc = subprocess.run(
-                ["javac", "--release", "17", "-d", str(out_dir), *java_files],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(c_proc.returncode, 0, msg=c_proc.stderr)
+            out_dir = compile_cached_java(java_files)
+            self.assertTrue((out_dir / "R3JavaHarness.class").is_file())
             r_proc = subprocess.run(
                 ["java", "-cp", str(out_dir), "R3JavaHarness"],
                 capture_output=True,
