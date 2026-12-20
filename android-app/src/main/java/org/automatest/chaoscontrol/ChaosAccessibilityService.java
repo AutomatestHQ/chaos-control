@@ -323,7 +323,9 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                     appWindowBounds.add(new int[]{wb.left, wb.top, wb.right, wb.bottom, zOrder});
                 }
             }
-            collectNodeSnapshots(root, rootPkg, 0, maxNodes, collected, visited, zOrder);
+            List<AndroidTreeCompact.NodeSnapshot> rawItems = new ArrayList<>();
+            collectNodeSnapshots(root, rootPkg, 0, maxNodes, rawItems, visited, zOrder);
+            collected.addAll(rawItems);
         }
         collected.sort((a, b) -> Integer.compare(b.zOrder, a.zOrder));
         List<AndroidTreeCompact.NodeSnapshot> culled = AndroidTreeCompact.cullOccluded(collected);
@@ -554,23 +556,8 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                 }
                 attemptedWrite = true;
                 cm.setPrimaryClip(clip);
-                String prePaste = null;
-                if (!suppressVerify && clearFirst) {
-                    prePaste = "";
-                } else if (!suppressVerify) {
-                    CharSequence cur = target.getText();
-                    prePaste = cur == null ? "" : cur.toString();
-                }
-                if (clearFirst) {
-                    Bundle clear = new Bundle();
-                    clear.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "");
-                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clear);
-                }
-                boolean pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE);
-                if (pasted) {
-                    waitForPasteConsumption(target, text, prePaste, suppressVerify);
-                }
-                return pasted ? new PasteResult(true, "") : new PasteResult(false, "ACTION_PASTE rejected");
+                String failReason = ChaosBgUserService.performSelectAllPaste(target, text, suppressVerify, clearFirst);
+                return failReason.isEmpty() ? new PasteResult(true, "") : new PasteResult(false, failReason);
             } catch (Throwable t) {
                 return new PasteResult(false, "Clipboard paste failed: " + t.getClass().getSimpleName());
             } finally {
@@ -591,36 +578,6 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    private static void waitForPasteConsumption(
-            AccessibilityNodeInfo target,
-            String text,
-            String prePaste,
-            boolean suppressVerify
-    ) {
-        long start = System.currentTimeMillis();
-        long minSettleMs = start + 180L;
-        long deadlineMs = start + 500L;
-        boolean alreadyContained = prePaste != null && prePaste.contains(text);
-        while (true) {
-            try {
-                Thread.sleep(60L);
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            long now = System.currentTimeMillis();
-            if (!suppressVerify && (!alreadyContained || now >= minSettleMs) && target.refresh()) {
-                CharSequence cur = target.getText();
-                if (cur != null && cur.toString().contains(text)) {
-                    break;
-                }
-            }
-            if (now >= deadlineMs || (suppressVerify && now >= minSettleMs)) {
-                break;
             }
         }
     }

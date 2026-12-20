@@ -41,9 +41,8 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
-import java.io.InputStreamReader;
+import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -443,7 +442,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
                 String coordSpace;
                 try {
-                    coordSpace = AndroidTreeCompact.normalizeCoordSpace(req.optString("coord_space", "px"));
+                    coordSpace = parseCoordSpaceOrThrow(req);
                 } catch (IllegalArgumentException iae) {
                     return errWithCode(cmd, "INVALID_COORD_SPACE", iae.getMessage());
                 }
@@ -530,7 +529,23 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 } catch (IllegalArgumentException iae) {
                     return errWithCode(cmd, "COORD_INVALID", iae.getMessage());
                 }
-                int dur = Math.max(50, Math.min(5000, req.optInt("duration_ms", 300)));
+                boolean isDrag = "drag".equalsIgnoreCase(req.optString("gesture", ""));
+                int dur;
+                if (isDrag) {
+                    Long dragDur = req.has("duration_ms")
+                            ? SwipeValidator.parseStrictIntegralLongOrNull(req.opt("duration_ms"), false)
+                            : Long.valueOf(300L);
+                    if (dragDur == null || dragDur < SwipeValidator.MIN_SCROLL_SWIPE_DURATION_MS || dragDur > 5000L) {
+                        return errWithCode(cmd, "PAYLOAD_INVALID", "ui.drag duration_ms must be an integer in [180, 5000]");
+                    }
+                    String dragErr = validateDragDistancePx(x1, y1, x2, y2, dragDur);
+                    if (dragErr != null) {
+                        return errWithCode(cmd, "PAYLOAD_INVALID", dragErr);
+                    }
+                    dur = dragDur.intValue();
+                } else {
+                    dur = Math.max(50, Math.min(5000, req.optInt("duration_ms", 300)));
+                }
                 execSwipe(displayId, x1, y1, x2, y2, dur);
                 return attachPostStateIfRequested(
                         new JSONObject().put("ok", true).put("display_id", displayId), req, displayId, ownerPolicy);
@@ -1391,23 +1406,96 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return "";
     }
 
+    static final int MAX_PROCESS_OUTPUT_BYTES = 262_144;
+
     private static ProcResult execProcessResult(List<String> argv, long timeoutMs) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(argv);
         pb.redirectErrorStream(true);
         Process p = pb.start();
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                sb.append(line).append('\n');
+        InputStream stdout = p.getInputStream();
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        Thread reader = new Thread(() -> {
+            byte[] buf = new byte[4096];
+            try {
+                int n;
+                while ((n = stdout.read(buf)) != -1) {
+                    synchronized (baos) {
+                        int remaining = MAX_PROCESS_OUTPUT_BYTES - baos.size();
+                        if (remaining > 0) {
+                            baos.write(buf, 0, Math.min(n, remaining));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try {
+                    stdout.close();
+                } catch (Exception ignored) {
+                }
             }
+        }, "chaos-proc-drain");
+        reader.setDaemon(true);
+        reader.start();
+        boolean finished;
+        try {
+            finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            p.destroyForcibly();
+            try {
+                stdout.close();
+            } catch (Exception ignored) {
+            }
+            reader.interrupt();
+            try {
+                reader.join(500L);
+            } catch (InterruptedException ignored) {
+            }
+            try {
+                p.waitFor(500L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            Thread.currentThread().interrupt();
+            throw ie;
         }
-        boolean finished = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
         if (!finished) {
             p.destroyForcibly();
-            return new ProcResult(-1, true, sb.toString());
+            try {
+                stdout.close();
+            } catch (Exception ignored) {
+            }
+            reader.interrupt();
+            try {
+                reader.join(500L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                p.waitFor(500L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            final String captured;
+            synchronized (baos) {
+                captured = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            }
+            return new ProcResult(-1, true, captured);
         }
-        return new ProcResult(p.exitValue(), false, sb.toString());
+        try {
+            reader.join(1_000L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } finally {
+            try {
+                stdout.close();
+            } catch (Exception ignored) {
+            }
+        }
+        final String captured;
+        synchronized (baos) {
+            captured = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        }
+        return new ProcResult(p.exitValue(), false, captured);
     }
 
     private static String execProcess(List<String> argv, long timeoutMs) throws Exception {
@@ -2140,23 +2228,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 attemptedWrite = true;
                 cm.setPrimaryClip(clip);
-                String prePaste = null;
-                if (!suppressVerify && clearFirst) {
-                    prePaste = "";
-                } else if (!suppressVerify) {
-                    CharSequence cur = target.getText();
-                    prePaste = cur == null ? "" : cur.toString();
-                }
-                if (clearFirst) {
-                    Bundle clear = new Bundle();
-                    clear.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "");
-                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clear);
-                }
-                boolean pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE);
-                if (pasted) {
-                    waitForPasteConsumption(target, text, prePaste, suppressVerify);
-                }
-                return pasted ? new PasteResult(true, "") : new PasteResult(false, "ACTION_PASTE rejected");
+                String failReason = performSelectAllPaste(target, text, suppressVerify, clearFirst);
+                return failReason.isEmpty() ? new PasteResult(true, "") : new PasteResult(false, failReason);
             } catch (Throwable t) {
                 return new PasteResult(false, "Clipboard paste failed: " + t.getClass().getSimpleName());
             } finally {
@@ -2179,6 +2252,44 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
             }
         }
+    }
+
+    static String performSelectAllPaste(
+            AccessibilityNodeInfo target,
+            String text,
+            boolean suppressVerify,
+            boolean clearFirst
+    ) {
+        CharSequence cur = target.getText();
+        boolean showingHint = target.isShowingHintText();
+        String curStr = (cur == null || showingHint) ? "" : cur.toString();
+        int curLen = curStr.length();
+        int origSelStart = target.getTextSelectionStart();
+        int origSelEnd = target.getTextSelectionEnd();
+        boolean selectedAll = false;
+        if (clearFirst && curLen > 0) {
+            Bundle selAll = new Bundle();
+            selAll.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0);
+            selAll.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, curLen);
+            selectedAll = target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selAll);
+            if (!selectedAll) {
+                return "ACTION_SET_SELECTION rejected; refusing destructive clear before paste";
+            }
+        }
+        String prePaste = suppressVerify ? null : curStr;
+        boolean pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE);
+        if (!pasted) {
+            if (selectedAll && origSelStart >= 0 && origSelEnd >= 0
+                    && origSelStart <= curLen && origSelEnd <= curLen) {
+                Bundle restoreSel = new Bundle();
+                restoreSel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, origSelStart);
+                restoreSel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, origSelEnd);
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, restoreSel);
+            }
+            return "ACTION_PASTE rejected";
+        }
+        waitForPasteConsumption(target, text, prePaste, suppressVerify);
+        return "";
     }
 
     private static void waitForPasteConsumption(
@@ -2263,7 +2374,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return resp;
                 }
             }
-            String coordSpace = AndroidTreeCompact.normalizeCoordSpace(req.optString("coord_space", "px"));
+            String coordSpace = parseCoordSpaceOrThrow(req);
             JSONObject rawPost = buildCompactTree(displayId, Math.max(10, Math.min(120, req.optInt("max_nodes", 60))), null, coordSpace);
             JSONObject postTree = new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawPost.toString()));
             List<Map<String, Object>> nodes = jsonArrayToNodeMaps(postTree.optJSONArray("nodes"));
@@ -2733,6 +2844,16 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             throw new IllegalArgumentException("coord_space must be a string");
         }
         return AndroidTreeCompact.normalizeCoordSpace((String) raw);
+    }
+
+    static String validateDragDistancePx(int x1, int y1, int x2, int y2, long durationMs) {
+        Map<String, Object> pxStep = new LinkedHashMap<>();
+        pxStep.put("x1", x1);
+        pxStep.put("y1", y1);
+        pxStep.put("x2", x2);
+        pxStep.put("y2", y2);
+        pxStep.put("duration_ms", durationMs);
+        return SwipeValidator.validateReadOnlySwipe(pxStep, "ui.drag");
     }
 
     static int resolveCoordPx(Object rawVal, String coordSpace, int dim, int dpi, String fieldName) {

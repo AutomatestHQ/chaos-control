@@ -20,6 +20,7 @@ ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 _R2_JDK17_HARNESS = r"""
 package org.automatest.chaoscontrol;
 
+import java.math.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
@@ -470,6 +471,223 @@ public final class R2HelpersHarness {
                 && "Hello".equals(maskedBoxes.get(3).get("text")),
                 "safe package box must remain unmasked");
 
+        // 8. Issue #64: TextInsertPolicy alphanumeric suffixes, non-English hints, PGP block redaction
+        for (String h : new String[]{
+                "CVV2", "CVC2", "PIN1", "OTP2", "password1", "cvv2_code",
+                "\u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631",
+                "\u0631\u0645\u0632 \u0627\u0644\u062a\u062d\u0642\u0642",
+                "\u0627\u0644\u0631\u0642\u0645 \u0627\u0644\u0633\u0631\u064a",
+                "\u0631\u0642\u0645 \u0627\u0644\u0628\u0637\u0627\u0642\u0629",
+                "contrase\u00f1a", "c\u00f3digo de verificaci\u00f3n",
+                "mot de passe", "code de v\u00e9rification",
+                "Passwort", "Sicherheitscode", "senha", "\u015fifre",
+                "\u043f\u0430\u0440\u043e\u043b\u044c", "\u30d1\u30b9\u30ef\u30fc\u30c9",
+                "\u8bf7\u8f93\u5165\u5bc6\u7801", "\ube44\ubc00\ubc88\ud638"
+        }) {
+            check(TextInsertPolicy.hintLooksSensitive(h), "expected sensitive hint: " + h);
+        }
+        for (String nh : new String[]{"Opinion", "Company name", "Search", "\u0627\u0644\u0628\u062d\u062b", "Adresse"}) {
+            check(!TextInsertPolicy.hintLooksSensitive(nh), "unexpected sensitive hint: " + nh);
+        }
+        String pgpHdr = pemStart + "PGP " + "PRIVATE KEY " + "BLOCK-----";
+        String pgpFtr = pemEnd + "PGP " + "PRIVATE KEY " + "BLOCK-----";
+        String pgpBlock = "head\n" + pgpHdr + "\nPGPBODYSECRET\n" + pgpFtr + "\ntail";
+        String redPgp = TextInsertPolicy.redactEcho(pgpBlock, false);
+        check(!redPgp.contains("PGPBODYSECRET") && redPgp.contains("head") && redPgp.contains("tail"),
+                "PGP private key block must be fully redacted");
+        check(TextInsertPolicy.containsSensitive(pgpBlock), "PGP block sensitive");
+        String pgpUnterm = "pre " + pgpHdr + "\nPGPUNTERMSECRET";
+        String redPgpUnterm = TextInsertPolicy.redactEcho(pgpUnterm, false);
+        check(redPgpUnterm.contains("pre") && !redPgpUnterm.contains("PGPUNTERMSECRET"),
+                "unterminated PGP block redacted to EOF");
+        String pgpRedos = "-----BEG" + "IN PGP " + "PRIVATE KEY " + " ".repeat(32768);
+        long tPgp0 = System.nanoTime();
+        TextInsertPolicy.redactEcho(pgpRedos, false);
+        check(((System.nanoTime() - tPgp0) / 1_000_000L) < 200L, "PGP ReDoS guard");
+
+        // 9. Issue #64: executeItemGroups propagates EXCLUDE_PACKAGES_INVALID directly while still calling stopBgFn
+        Map<String, Object> badPkgGrp = new LinkedHashMap<>();
+        badPkgGrp.put("item_id", "g1");
+        Map<String, Object> badPkgStep = new LinkedHashMap<>();
+        badPkgStep.put("cmd", "ping");
+        badPkgGrp.put("steps", Collections.singletonList(badPkgStep));
+        AtomicBoolean stopCalledOnBadPkg = new AtomicBoolean(false);
+        expectIllegalArg("item_groups EXCLUDE_PACKAGES_INVALID", "EXCLUDE_PACKAGES_INVALID", () ->
+                ShaftMcpMobileAdapter.executeItemGroups(
+                        Collections.singletonList(badPkgGrp),
+                        s -> { throw new IllegalArgumentException("EXCLUDE_PACKAGES_INVALID: bad pkg"); },
+                        (g, w) -> Collections.emptyMap(),
+                        () -> stopCalledOnBadPkg.set(true),
+                        0,
+                        1000L));
+        check(stopCalledOnBadPkg.get(), "stopBgFn must run when EXCLUDE_PACKAGES_INVALID propagates");
+
+        AtomicBoolean stopCalledOnOther = new AtomicBoolean(false);
+        Map<String, Object> otherRep = ShaftMcpMobileAdapter.executeItemGroups(
+                Collections.singletonList(badPkgGrp),
+                s -> { throw new IllegalArgumentException("OTHER_ERR: boom"); },
+                (g, w) -> Collections.emptyMap(),
+                () -> stopCalledOnOther.set(true),
+                0,
+                1000L);
+        check(stopCalledOnOther.get(), "stopBgFn must run on non-EXCLUDE IllegalArgumentException");
+        check(otherRep.get("unexpected_findings").toString().contains("EXECUTION_EXCEPTION:OTHER_ERR: boom"),
+                "other IllegalArgumentException remains wrapped as EXECUTION_EXCEPTION");
+
+        // 10. Issue #68 & #70: ShaftMcpMobileAdapter ui.drag saturation guard & coord_space handling
+        for (Object badCoord : new Object[]{0x1.0p63, 1e20, Double.MAX_VALUE, -1.0, Double.NaN, Double.POSITIVE_INFINITY}) {
+            Map<String, Object> badDrag = new LinkedHashMap<>();
+            badDrag.put("cmd", "ui.drag");
+            badDrag.put("x1", badCoord); badDrag.put("y1", 0);
+            badDrag.put("x2", 200); badDrag.put("y2", 0);
+            expectSecurity("ui.drag bad " + badCoord, "PAYLOAD_INVALID",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(badDrag));
+        }
+        Map<String, Object> edgeDrag = new LinkedHashMap<>();
+        edgeDrag.put("cmd", "ui.drag");
+        edgeDrag.put("x1", 0); edgeDrag.put("y1", 0);
+        edgeDrag.put("x2", Math.nextDown(0x1.0p63)); edgeDrag.put("y2", 0);
+        Map<String, Object> edgeOut = ShaftMcpMobileAdapter.normalizeStepMap(edgeDrag);
+        check(Long.valueOf(Math.round(Math.nextDown(0x1.0p63))).equals(edgeOut.get("x2")),
+                "ui.drag below 2^63 must not saturate to Long.MAX_VALUE");
+        check(!Long.valueOf(Long.MAX_VALUE).equals(edgeOut.get("x2")), "ui.drag must not saturate");
+
+        Map<String, Object> normDrag = new LinkedHashMap<>();
+        normDrag.put("cmd", "ui.drag");
+        normDrag.put("coord_space", "norm1000");
+        normDrag.put("x1", 0); normDrag.put("y1", 500.0);
+        normDrag.put("x2", 0); normDrag.put("y2", 560.5);
+        Map<String, Object> normDragOut = ShaftMcpMobileAdapter.normalizeStepMap(normDrag);
+        check("norm1000".equals(normDragOut.get("coord_space"))
+                && Double.valueOf(560.5).equals(normDragOut.get("y2"))
+                && "swipe".equals(normDragOut.get("cmd"))
+                && "drag".equals(normDragOut.get("gesture")),
+                "norm1000 drag preserves fractional coord and defers px distance check");
+
+        Map<String, Object> dpDrag = new LinkedHashMap<>();
+        dpDrag.put("cmd", "ui.drag");
+        dpDrag.put("coord_space", "dp");
+        dpDrag.put("x1", 0); dpDrag.put("y1", 100);
+        dpDrag.put("x2", 0); dpDrag.put("y2", 160);
+        Map<String, Object> dpDragOut = ShaftMcpMobileAdapter.normalizeStepMap(dpDrag);
+        check("dp".equals(dpDragOut.get("coord_space")) && Double.valueOf(160.0).equals(dpDragOut.get("y2")),
+                "dp drag defers px distance check");
+
+        Map<String, Object> normDragOver = new LinkedHashMap<>(normDrag);
+        normDragOver.put("y2", 1000.1);
+        expectSecurity("norm1000 drag > 1000", "PAYLOAD_INVALID",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(normDragOver));
+
+        Map<String, Object> normDragZero = new LinkedHashMap<>(normDrag);
+        normDragZero.put("y2", 500.0);
+        expectSecurity("norm1000 zero delta", "PAYLOAD_INVALID",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(normDragZero));
+
+        Map<String, Object> badCsDrag = new LinkedHashMap<>(normDrag);
+        badCsDrag.put("coord_space", "em");
+        expectSecurity("drag bad coord_space", "PAYLOAD_INVALID",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(badCsDrag));
+
+        Map<String, Object> nonStrCsDrag = new LinkedHashMap<>(normDrag);
+        nonStrCsDrag.put("coord_space", 123);
+        expectSecurity("drag non-string coord_space", "PAYLOAD_INVALID",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(nonStrCsDrag));
+
+        Map<String, Object> shortPxDrag = new LinkedHashMap<>();
+        shortPxDrag.put("cmd", "ui.drag");
+        shortPxDrag.put("coord_space", "px");
+        shortPxDrag.put("x1", 0); shortPxDrag.put("y1", 0);
+        shortPxDrag.put("x2", 50); shortPxDrag.put("y2", 0);
+        expectSecurity("short px drag still rejected", "PAYLOAD_INVALID",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(shortPxDrag));
+
+        // B2: fractional px ui.drag rejected across Double/Float/BigDecimal/String and coord_space defaults
+        for (Object fracPx : new Object[]{
+                100.4, 200.6, 100.4f,
+                new BigDecimal("100.0000000000000001"),
+                "100.5", "100.0000000000000001"
+        }) {
+            Map<String, Object> fracDrag = new LinkedHashMap<>();
+            fracDrag.put("cmd", "ui.drag");
+            fracDrag.put("x1", fracPx); fracDrag.put("y1", 0);
+            fracDrag.put("x2", 400); fracDrag.put("y2", 0);
+            expectSecurity("fractional default-px drag " + fracPx, "must be an integer for coord_space 'px'",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(fracDrag));
+        }
+        for (Object pxAlias : new Object[]{null, "   ", " PX ", "px"}) {
+            Map<String, Object> aliasDrag = new LinkedHashMap<>();
+            aliasDrag.put("cmd", "ui.drag");
+            aliasDrag.put("coord_space", pxAlias);
+            aliasDrag.put("x1", 100.4); aliasDrag.put("y1", 0);
+            aliasDrag.put("x2", 400); aliasDrag.put("y2", 0);
+            expectSecurity("fractional px alias " + pxAlias, "PAYLOAD_INVALID",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(aliasDrag));
+        }
+        for (Object badStr : new Object[]{"NaN", "Infinity", "abc"}) {
+            Map<String, Object> badStrDrag = new LinkedHashMap<>();
+            badStrDrag.put("cmd", "ui.drag");
+            badStrDrag.put("x1", badStr); badStrDrag.put("y1", 0);
+            badStrDrag.put("x2", 400); badStrDrag.put("y2", 0);
+            expectSecurity("bad str px drag " + badStr, "PAYLOAD_INVALID",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(badStrDrag));
+        }
+        for (Object exactPx : new Object[]{
+                100, 100.0, 100.0f, new BigDecimal("100.0"), BigInteger.valueOf(100), "100", "100.0"
+        }) {
+            Map<String, Object> okPxDrag = new LinkedHashMap<>();
+            okPxDrag.put("cmd", "ui.drag");
+            okPxDrag.put("coord_space", "px");
+            okPxDrag.put("x1", exactPx); okPxDrag.put("y1", 0);
+            okPxDrag.put("x2", 400); okPxDrag.put("y2", 0);
+            Map<String, Object> okOut = ShaftMcpMobileAdapter.normalizeStepMap(okPxDrag);
+            check(Long.valueOf(100L).equals(okOut.get("x1")),
+                    "exact integral px drag must store Long 100 for " + exactPx.getClass().getSimpleName() + ": " + okOut.get("x1"));
+        }
+        Map<String, Object> exactLongDrag = new LinkedHashMap<>();
+        exactLongDrag.put("cmd", "ui.drag");
+        exactLongDrag.put("x1", 9223372036854774785L); exactLongDrag.put("y1", 0);
+        exactLongDrag.put("x2", 9223372036854772737L); exactLongDrag.put("y2", 0);
+        Map<String, Object> exactLongOut = ShaftMcpMobileAdapter.normalizeStepMap(exactLongDrag);
+        check(Long.valueOf(9223372036854774785L).equals(exactLongOut.get("x1")),
+                "exact Long px coord must not lose precision via double round-trip");
+        Map<String, Object> fracDpDrag = new LinkedHashMap<>();
+        fracDpDrag.put("cmd", "ui.drag");
+        fracDpDrag.put("coord_space", "dp");
+        fracDpDrag.put("x1", 0); fracDpDrag.put("y1", 100.5);
+        fracDpDrag.put("x2", 0); fracDpDrag.put("y2", 160.25);
+        Map<String, Object> fracDpOut = ShaftMcpMobileAdapter.normalizeStepMap(fracDpDrag);
+        check(Double.valueOf(100.5).equals(fracDpOut.get("y1")) && Double.valueOf(160.25).equals(fracDpOut.get("y2")),
+                "dp drag preserves fractional coords");
+
+        // 11. Issue #70: AndroidTreeCompact.resolveCoordPx parity rules
+        check(AndroidTreeCompact.resolveCoordPx(100.0, "px", 1080, 450, "x") == 100, "integral double px ok");
+        check(AndroidTreeCompact.resolveCoordPx(new BigDecimal("10.0"), "px", 1080, 450, "x") == 10, "integral BigDecimal px ok");
+        check(AndroidTreeCompact.resolveCoordPx(Integer.MAX_VALUE, "px", 1080, 450, "x") == Integer.MAX_VALUE, "INT_MAX px ok");
+        check(AndroidTreeCompact.resolveCoordPx(Integer.MAX_VALUE, "dp", 1080, 160, "x") == Integer.MAX_VALUE, "INT_MAX dp@160 ok");
+        check(AndroidTreeCompact.resolveCoordPx(100.5, "dp", 1080, 320, "x") == 201, "fractional dp ok");
+        expectIllegalArg("fractional px double", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(100.5, "px", 1080, 450, "x"));
+        expectIllegalArg("fractional px BigDecimal", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(new BigDecimal("10.1"), "px", 1080, 450, "x"));
+        expectIllegalArg("negative px", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(-1, "px", 1080, 450, "x"));
+        expectIllegalArg("negative dp", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(-0.5, "dp", 1080, 320, "x"));
+        expectIllegalArg("px > INT_MAX", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(2147483648L, "px", 1080, 450, "x"));
+        expectIllegalArg("px BigInteger > INT_MAX", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(new BigInteger("99999999999999"), "px", 1080, 450, "x"));
+        expectIllegalArg("dp input > INT_MAX", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(2147483648L, "dp", 1080, 160, "x"));
+        expectIllegalArg("dp scaled > INT_MAX", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(1_500_000_000, "dp", 1080, 320, "x"));
+        expectIllegalArg("px NaN", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(Double.NaN, "px", 1080, 450, "x"));
+        expectIllegalArg("dp Inf", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(Double.POSITIVE_INFINITY, "dp", 1080, 320, "x"));
+        expectIllegalArg("px bool", "COORD_INVALID",
+                () -> AndroidTreeCompact.resolveCoordPx(Boolean.TRUE, "px", 1080, 450, "x"));
+
         System.out.println("R2_PURE_JDK17_OK");
     }
 }
@@ -599,6 +817,9 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
         self.assertIn("isOverlappedByHigherZWindow", a11y_java)
         self.assertIn("possibly_occluded", a11y_java)
         self.assertNotIn("commandTrace().record", a11y_java)
+        self.assertIn("List<AndroidTreeCompact.NodeSnapshot> rawItems = new ArrayList<>();", a11y_java)
+        self.assertIn("ChaosBgUserService.performSelectAllPaste(", a11y_java)
+        self.assertNotIn('ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, ""', a11y_java)
 
     def test_config_store_frozen_literal_and_owner_policy_persistence(self) -> None:
         cfg_src = (JAVA_DIR / "ChaosConfigStore.java").read_text(encoding="utf-8")
@@ -651,6 +872,11 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
         self.assertNotIn("WINDOW_OCCLUDER_CLASS", bg_src)
         self.assertIn("isOverlappedByHigherZWindow", bg_src)
         self.assertIn("possibly_occluded", bg_src)
+        self.assertNotIn('optString("coord_space"', bg_src)
+        self.assertIn("performSelectAllPaste(", bg_src)
+        self.assertNotIn('ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, ""', bg_src)
+        self.assertIn("MAX_PROCESS_OUTPUT_BYTES", bg_src)
+        self.assertIn("validateDragDistancePx(", bg_src)
 
         m_post = re.search(r"private JSONObject attachPostStateIfRequested\(.*?\n    \}", bg_src, re.S)
         self.assertIsNotNone(m_post)
@@ -663,6 +889,18 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
         self.assertIn("applyOwnerPolicyToStep", relay_src)
         self.assertIn("OwnerPolicy.mergeExcludePackages(remoteExclude, policy.blockedPackages())", relay_src)
         self.assertIn("policy.effectiveAllowMainDisplay", relay_src)
+        self.assertIn("catch (IllegalArgumentException iae)", relay_src)
+        self.assertIn('iae.getMessage().startsWith("EXCLUDE_PACKAGES_INVALID")', relay_src)
+
+        pair_src = (JAVA_DIR / "ZeroPcPairingManager.java").read_text(encoding="utf-8")
+        m_build_desc = re.search(r"public String buildSignedPairingDescriptor\(.*?\n    \}", pair_src, re.S)
+        m_complete = re.search(r"public String completeZeroPcHandshake\(.*?\n    \}", pair_src, re.S)
+        self.assertIsNotNone(m_build_desc)
+        self.assertIsNotNone(m_complete)
+        self.assertIn("synchronized (pairingLock)", m_build_desc.group(0))
+        self.assertIn("synchronized (pairingLock)", m_complete.group(0))
+        self.assertNotIn("pendingNickname.isEmpty()", m_complete.group(0))
+        self.assertNotIn("pendingChallengeNonce.isEmpty()", m_complete.group(0))
 
         shizuku_src = (JAVA_DIR / "ShizukuBridgeManager.java").read_text(encoding="utf-8")
         self.assertIn("OwnerPolicy.resolvePolicyCommand", shizuku_src)
@@ -750,10 +988,18 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
         m_keep = re.search(r"static boolean shouldPulseKeepalive\(.*?\n    \}", bg_src, re.S)
         m_clip = re.search(r"static boolean canSafelyOverwriteClipboard\(.*?\n    \}", bg_src, re.S)
         m_scheme = re.search(r"static boolean isForbiddenDeeplinkScheme\(.*?\n    \}", bg_src, re.S)
+        m_drag = re.search(r"static String validateDragDistancePx\(.*?\n    \}", bg_src, re.S)
+        m_proc_cls = re.search(r"private static final class ProcResult \{.*?\n    \}", bg_src, re.S)
+        m_proc_cap = re.search(r"static final int MAX_PROCESS_OUTPUT_BYTES =.*?;", bg_src)
+        m_exec = re.search(r"private static ProcResult execProcessResult\(.*?\n    \}", bg_src, re.S)
         self.assertIsNotNone(m_grp)
         self.assertIsNotNone(m_keep)
         self.assertIsNotNone(m_clip)
         self.assertIsNotNone(m_scheme)
+        self.assertIsNotNone(m_drag)
+        self.assertIsNotNone(m_proc_cls)
+        self.assertIsNotNone(m_proc_cap)
+        self.assertIsNotNone(m_exec)
 
         cfg_src = (JAVA_DIR / "ChaosConfigStore.java").read_text(encoding="utf-8")
         m_re = re.search(r"private static final Pattern STRICT_ANDROID_PACKAGE_RE =.*?;", cfg_src, re.S)
@@ -772,10 +1018,19 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
 
         harness = (
             "package org.automatest.chaoscontrol;\n"
+            "import java.io.ByteArrayOutputStream;\n"
+            "import java.io.InputStream;\n"
+            "import java.nio.charset.StandardCharsets;\n"
             "import java.util.*;\n"
+            "import java.util.concurrent.TimeUnit;\n"
+            "import java.util.concurrent.atomic.AtomicBoolean;\n"
             "import java.util.regex.Pattern;\n"
             "public final class ExtractedPolicyHarness {\n"
             "    private static final int DISPLAY_STATE_ON = 2;\n"
+            f"    {m_proc_cls.group(0)}\n"
+            f"    {m_proc_cap.group(0)}\n"
+            f"    {m_exec.group(0)}\n"
+            f"    {m_drag.group(0)}\n"
             f"    {m_grp.group(0)}\n"
             f"    {m_keep.group(0)}\n"
             f"    {m_clip.group(0)}\n"
@@ -786,7 +1041,7 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             f"    {m_iv.group(0)}\n"
             f"    {m_nb.group(0)}\n"
             "    private static void check(boolean cond, String msg) { if (!cond) throw new AssertionError(msg); }\n"
-            "    public static void main(String[] args) {\n"
+            "    public static void main(String[] args) throws Exception {\n"
             "        check(!shouldPulseKeepalive(-1), \"unknown group -1 must not pulse\");\n"
             "        check(!shouldPulseKeepalive(0), \"group 0 must not pulse\");\n"
             "        check(shouldPulseKeepalive(1), \"group 1 must pulse\");\n"
@@ -818,6 +1073,44 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             "        check(!isValidBlockedPackage(\"com..app\"), \"empty segment rejected\");\n"
             "        Set<String> norm = normalizeBlockedPackages(Arrays.asList(\"Com.Bank.App\\u200b\", \"bad pkg\", \"org.demo.app/.Act\", \"\\n\"));\n"
             "        check(norm.equals(new LinkedHashSet<>(Arrays.asList(\"com.bank.app\", \"org.demo.app\"))), \"normalized set mismatch: \" + norm);\n"
+            "        // Issue #70: validateDragDistancePx after coord_space resolution\n"
+            "        int nY1 = AndroidTreeCompact.resolveCoordPx(500.0, \"norm1000\", 2340, 450, \"y1\");\n"
+            "        int nY2 = AndroidTreeCompact.resolveCoordPx(560.0, \"norm1000\", 2340, 450, \"y2\");\n"
+            "        check(validateDragDistancePx(0, nY1, 0, nY2, 300L) == null, \"norm1000 140px drag allowed\");\n"
+            "        int nX1 = AndroidTreeCompact.resolveCoordPx(100.0, \"norm1000\", 1080, 450, \"x1\");\n"
+            "        int nX2 = AndroidTreeCompact.resolveCoordPx(150.0, \"norm1000\", 1080, 450, \"x2\");\n"
+            "        check(validateDragDistancePx(nX1, 500, nX2, 500, 300L) != null, \"norm1000 54px drag rejected\");\n"
+            "        int d480a = AndroidTreeCompact.resolveCoordPx(100, \"dp\", 2340, 480, \"y1\");\n"
+            "        int d480b = AndroidTreeCompact.resolveCoordPx(150, \"dp\", 2340, 480, \"y2\");\n"
+            "        check(validateDragDistancePx(0, d480a, 0, d480b, 300L) == null, \"dp@480 150px drag allowed\");\n"
+            "        int d160a = AndroidTreeCompact.resolveCoordPx(100, \"dp\", 2340, 160, \"y1\");\n"
+            "        int d160b = AndroidTreeCompact.resolveCoordPx(150, \"dp\", 2340, 160, \"y2\");\n"
+            "        check(validateDragDistancePx(0, d160a, 0, d160b, 300L) != null, \"dp@160 50px drag rejected\");\n"
+            "        // Issue #64: execProcessResult timeout + bounded stdout/stderr cap\n"
+            "        long tHang0 = System.nanoTime();\n"
+            "        ProcResult hung = execProcessResult(Arrays.asList(\"sh\", \"-c\", \"echo hi; sleep 10\"), 250L);\n"
+            "        long hangMs = (System.nanoTime() - tHang0) / 1_000_000L;\n"
+            "        check(hung.timedOut && hung.exitCode == -1 && hangMs < 2500L, \"hung child must time out promptly: \" + hangMs + \"ms\");\n"
+            "        ProcResult noisy = execProcessResult(Arrays.asList(\"sh\", \"-c\", \"dd if=/dev/zero bs=1024 count=512 2>&1 | tr '\\\\0' 'A'; dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\\\0' 'B' >&2\"), 5000L);\n"
+            "        check(!noisy.timedOut && noisy.exitCode == 0 && noisy.output.length() == MAX_PROCESS_OUTPUT_BYTES, \"noisy stdout+stderr must stay capped at MAX_PROCESS_OUTPUT_BYTES, got \" + noisy.output.length());\n"
+            "        AtomicBoolean sawIe = new AtomicBoolean(false);\n"
+            "        AtomicBoolean keptFlag = new AtomicBoolean(false);\n"
+            "        Thread intWorker = new Thread(() -> {\n"
+            "            try {\n"
+            "                execProcessResult(Arrays.asList(\"sh\", \"-c\", \"sleep 10\"), 10_000L);\n"
+            "            } catch (InterruptedException ie) {\n"
+            "                sawIe.set(true);\n"
+            "                keptFlag.set(Thread.currentThread().isInterrupted());\n"
+            "            } catch (Exception ignored) {\n"
+            "            }\n"
+            "        });\n"
+            "        intWorker.start();\n"
+            "        Thread.sleep(150L);\n"
+            "        long tInt0 = System.nanoTime();\n"
+            "        intWorker.interrupt();\n"
+            "        intWorker.join(2500L);\n"
+            "        long intMs = (System.nanoTime() - tInt0) / 1_000_000L;\n"
+            "        check(!intWorker.isAlive() && sawIe.get() && keptFlag.get() && intMs < 2000L, \"interrupted execProcessResult must rethrow with flag preserved promptly: \" + intMs + \"ms\");\n"
             "        System.out.println(\"EXTRACTED_HELPERS_OK\");\n"
             "    }\n"
             "}\n"
@@ -831,7 +1124,12 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             hf = src_dir / "ExtractedPolicyHarness.java"
             hf.write_text(harness, encoding="utf-8")
             c = subprocess.run(
-                ["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir), str(hf)],
+                [
+                    "javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir),
+                    str(JAVA_DIR / "AndroidTreeCompact.java"),
+                    str(JAVA_DIR / "SwipeValidator.java"),
+                    str(hf),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=30,

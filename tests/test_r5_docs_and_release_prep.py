@@ -419,6 +419,31 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release_builder.build_release_assets(repo_dist, repo_dist / "dist" / "v4")
 
+            # Intermediate symlink inside dist/ refused before .resolve()
+            repo_dist_mid = _make_fake_repo("repo_dist_mid_sym")
+            (repo_dist_mid / "dist").mkdir()
+            escaped_dir = tmp / "escaped_dist_target"
+            escaped_dir.mkdir()
+            (repo_dist_mid / "dist" / "sym_out").symlink_to(escaped_dir)
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(repo_dist_mid, repo_dist_mid / "dist" / "sym_out" / "nested")
+            with self.assertRaises(ValueError):
+                release_builder.build_release_assets(repo_dist_mid, repo_dist_mid / "dist" / "sym_out" / ".." / "other")
+            self.assertEqual(list(escaped_dir.iterdir()), [])
+
+            # Streaming tarball byte cap cleans up temp files on overflow
+            cap_dir = tmp / "tar_cap_out"
+            cap_dir.mkdir()
+            big_src = tmp / "incompressible.bin"
+            big_src.write_bytes(os.urandom(8192))
+            with self.assertRaisesRegex(ValueError, "exceeds maximum size"):
+                release_builder._write_deterministic_tar_gz(
+                    cap_dir / "tiny.tar.gz",
+                    file_entries=[("pkg/incompressible.bin", big_src)],
+                    max_bytes=1024,
+                )
+            self.assertEqual(list(cap_dir.iterdir()), [])
+
             # Symlink --output-dir refused by both build_desktop_bundle and build_release_assets
             real_out = tmp / "real_out"
             real_out.mkdir()

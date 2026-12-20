@@ -34,7 +34,9 @@ import secrets
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -619,13 +621,38 @@ def _stdlib_aes256_gcm_decrypt(
 # ---------------------------------------------------------------------------
 
 
+_PURE_PYTHON_FALLBACK_LOCK = threading.Lock()
+_PURE_PYTHON_FALLBACK_WARNED = False
+
+
+def _emit_pure_python_fallback_warning(reason: str) -> None:
+    global _PURE_PYTHON_FALLBACK_WARNED
+    with _PURE_PYTHON_FALLBACK_LOCK:
+        if _PURE_PYTHON_FALLBACK_WARNED:
+            return
+        _PURE_PYTHON_FALLBACK_WARNED = True
+    sys.stderr.write(
+        json.dumps({
+            "event": "crypto_backend_fallback",
+            "backend": "stdlib",
+            "reason": reason,
+        })
+        + "\n"
+    )
+
+
 def _resolve_backend(backend: str | None = None) -> str:
+    if backend == "pure_python":
+        return "stdlib"
     if backend in ("cryptography", "openssl", "stdlib"):
         return backend
     if _HAS_CRYPTOGRAPHY:
         return "cryptography"
     if shutil.which("openssl"):
         return "openssl"
+    _emit_pure_python_fallback_warning(
+        "cryptography package and openssl CLI unavailable; using pure-Python stdlib backend"
+    )
     return "stdlib"
 
 
@@ -784,6 +811,10 @@ def derive_ecdh_shared_key(
         except Exception as exc:
             raise ChaosSecurityError("ECDH_INVALID", f"Invalid ECDH P-256 key material: {exc}") from exc
     else:
+        if backend is None:
+            _emit_pure_python_fallback_warning(
+                "cryptography package unavailable; using pure-Python ECDH P-256 fallback"
+            )
         try:
             d = _stdlib_decode_priv_pem(priv_pem)
         except ChaosSecurityError as exc:
@@ -807,6 +838,10 @@ def aes256_gcm_encrypt(
     if mode == "cryptography":
         ct_and_tag = _CryptoAESGCM(key).encrypt(iv, plaintext, aad)
         return ct_and_tag[:-16], ct_and_tag[-16:]
+    if backend is None:
+        _emit_pure_python_fallback_warning(
+            "cryptography package unavailable; using pure-Python AES-256-GCM fallback"
+        )
     return _stdlib_aes256_gcm_encrypt(key, iv, plaintext, aad)
 
 
@@ -824,6 +859,10 @@ def aes256_gcm_decrypt(
             return _CryptoAESGCM(key).decrypt(iv, ciphertext + tag, aad)
         except _CryptoInvalidTag as exc:
             raise ChaosSecurityError("GCM_AUTH_FAILED", "AES-256-GCM authentication tag mismatch") from exc
+    if backend is None:
+        _emit_pure_python_fallback_warning(
+            "cryptography package unavailable; using pure-Python AES-256-GCM fallback"
+        )
     return _stdlib_aes256_gcm_decrypt(key, iv, ciphertext, tag, aad)
 
 

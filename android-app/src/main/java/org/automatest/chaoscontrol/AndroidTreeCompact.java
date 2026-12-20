@@ -1,5 +1,7 @@
 package org.automatest.chaoscontrol;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -480,18 +482,48 @@ final class AndroidTreeCompact {
         } catch (IllegalArgumentException iae) {
             throw new IllegalArgumentException("INVALID_COORD_SPACE: " + iae.getMessage(), iae);
         }
+        if (val < 0.0) {
+            throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " must be non-negative");
+        }
         if ("px".equals(cs)) {
-            long px = Math.round(val);
-            if (px < Integer.MIN_VALUE || px > Integer.MAX_VALUE) {
-                throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int range");
+            if (rawVal instanceof BigDecimal) {
+                try {
+                    long exact = ((BigDecimal) rawVal).longValueExact();
+                    if (exact < 0L || exact > Integer.MAX_VALUE) {
+                        throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int32 range [0, " + Integer.MAX_VALUE + "]");
+                    }
+                    return (int) exact;
+                } catch (ArithmeticException ae) {
+                    throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " must be an integer for coord_space 'px'", ae);
+                }
             }
-            return (int) px;
+            if (rawVal instanceof BigInteger) {
+                try {
+                    long exact = ((BigInteger) rawVal).longValueExact();
+                    if (exact < 0L || exact > Integer.MAX_VALUE) {
+                        throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int32 range [0, " + Integer.MAX_VALUE + "]");
+                    }
+                    return (int) exact;
+                } catch (ArithmeticException ae) {
+                    throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int32 range [0, " + Integer.MAX_VALUE + "]", ae);
+                }
+            }
+            if (Math.rint(val) != val) {
+                throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " must be an integer for coord_space 'px'");
+            }
+            if (val > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int32 range [0, " + Integer.MAX_VALUE + "]");
+            }
+            return (int) val;
         }
         if ("dp".equals(cs)) {
+            if (val > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int32 range [0, " + Integer.MAX_VALUE + "]");
+            }
             double scale = (dpi > 0 ? dpi : 160) / 160.0;
             long px = Math.round(val * scale);
-            if (px < Integer.MIN_VALUE || px > Integer.MAX_VALUE) {
-                throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int range");
+            if (px < 0L || px > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("COORD_INVALID: " + fieldName + " out of int32 range [0, " + Integer.MAX_VALUE + "]");
             }
             return (int) px;
         }

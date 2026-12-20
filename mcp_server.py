@@ -57,16 +57,37 @@ class _JsonRpcInvalidParams(ValueError):
         super().__init__(f"{code}: {message}")
 
 
+def _is_strict_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return False
+    return ip.is_loopback
+
+
 def validate_loopback_host(host: str) -> str:
     clean = (host or "").strip()
-    unbracketed = clean.strip("[]").lower()
-    if unbracketed in _LOOPBACK_HOSTS:
-        return unbracketed
+    if not clean or "%" in clean:
+        raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected")
+    if clean.startswith("[") or clean.endswith("]"):
+        if not (clean.startswith("[") and clean.endswith("]")):
+            raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected")
+        inner = clean[1:-1]
+        if "[" in inner or "]" in inner:
+            raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected")
+        try:
+            ip = ipaddress.IPv6Address(inner)
+        except ValueError as exc:
+            raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected") from exc
+        if not _is_strict_loopback_ip(ip):
+            raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected")
+        return str(ip)
+    low = clean.lower()
+    if low in _LOOPBACK_HOSTS:
+        return low
     try:
-        ip = ipaddress.ip_address(unbracketed)
+        ip = ipaddress.ip_address(low)
     except ValueError as exc:
         raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected") from exc
-    if not ip.is_loopback:
+    if not _is_strict_loopback_ip(ip):
         raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected")
     return str(ip)
 
@@ -109,7 +130,14 @@ def _jsonrpc_error(req_id: Any, code: int, message: str, data: dict[str, Any] | 
 
 
 def _is_valid_loopback_host_header(raw_host: str, expected_port: int) -> bool:
-    if not raw_host or any(ch.isspace() for ch in raw_host) or "@" in raw_host or "/" in raw_host or "\\" in raw_host:
+    if (
+        not raw_host
+        or any(ch.isspace() for ch in raw_host)
+        or "@" in raw_host
+        or "/" in raw_host
+        or "\\" in raw_host
+        or "%" in raw_host
+    ):
         return False
     host = raw_host
     port_str: str | None = None
@@ -117,7 +145,15 @@ def _is_valid_loopback_host_header(raw_host: str, expected_port: int) -> bool:
         end = raw_host.find("]")
         if end < 0:
             return False
-        host = raw_host[1:end]
+        inner = raw_host[1:end]
+        if "[" in inner or "]" in inner:
+            return False
+        try:
+            ip = ipaddress.IPv6Address(inner)
+        except ValueError:
+            return False
+        if not _is_strict_loopback_ip(ip):
+            return False
         rest = raw_host[end + 1 :]
         if rest:
             if not rest.startswith(":"):
@@ -125,7 +161,13 @@ def _is_valid_loopback_host_header(raw_host: str, expected_port: int) -> bool:
             port_str = rest[1:]
             if not port_str:
                 return False
-    elif ":" in raw_host:
+        if port_str is not None:
+            if not (port_str.isascii() and port_str.isdigit()) or int(port_str) != int(expected_port):
+                return False
+        return True
+    if "]" in raw_host:
+        return False
+    if ":" in raw_host:
         if raw_host.count(":") != 1:
             return False
         host, port_str = raw_host.split(":", 1)
@@ -589,6 +631,17 @@ class ChaosMcpDispatcher:
                             raise cc.ApprovalBudgetExceededError(
                                 f"Campaign '{lease.campaign_id}' approval budget exhausted"
                             )
+                    if existing is None and len(self._campaign_ledger) >= _MAX_LEDGER_ENTRIES:
+                        expired_ids = [
+                            cid for cid, meta in self._campaign_ledger.items() if now_ms > meta["max_expires_at_ms"]
+                        ]
+                        for cid in expired_ids:
+                            del self._campaign_ledger[cid]
+                        if len(self._campaign_ledger) >= _MAX_LEDGER_ENTRIES:
+                            raise cc.ChaosSecurityError(
+                                "CAMPAIGN_LEDGER_FULL",
+                                f"CAMPAIGN_LEDGER_FULL: active campaign capacity ({_MAX_LEDGER_ENTRIES}) reached",
+                            )
                     if env_replay_tuple is not None:
                         self._replay_cache.check(*env_replay_tuple)
                         self._replay_cache.commit(*env_replay_tuple)
@@ -605,12 +658,6 @@ class ChaosMcpDispatcher:
                     entry["waves_executed"].add(lease.wave_index)
                     entry["used_leases"].add(lease_fp)
                     entry["max_expires_at_ms"] = max(entry["max_expires_at_ms"], lease.expires_at_ms)
-                    if len(self._campaign_ledger) > _MAX_LEDGER_ENTRIES:
-                        expired_ids = [
-                            cid for cid, meta in self._campaign_ledger.items() if now_ms > meta["max_expires_at_ms"]
-                        ]
-                        for cid in expired_ids:
-                            del self._campaign_ledger[cid]
             except Exception as exc:
                 return _tool_result(
                     {"ok": False, "error_code": getattr(exc, "code", "CAMPAIGN_LEASE_INVALID"), "error": str(exc)},
@@ -784,7 +831,12 @@ def create_http_server(
                 if resp is None:
                     self._send_json(202, None)
                 else:
-                    self._send_json(200, resp)
+                    status = 200
+                    res_obj = resp.get("result") if isinstance(resp, dict) else None
+                    sc = res_obj.get("structuredContent") if isinstance(res_obj, dict) else None
+                    if isinstance(sc, dict) and sc.get("error_code") == "CAMPAIGN_LEDGER_FULL":
+                        status = 503
+                    self._send_json(status, resp)
             finally:
                 req_sem.release()
 

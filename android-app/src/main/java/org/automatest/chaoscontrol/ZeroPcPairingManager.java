@@ -408,8 +408,10 @@ public final class ZeroPcPairingManager {
         sig.update(canonicalBytes);
         String sigB64 = Base64.getEncoder().encodeToString(sig.sign());
 
-        this.pendingNickname = cleanNick;
-        this.pendingChallengeNonce = nonce;
+        synchronized (pairingLock) {
+            this.pendingNickname = cleanNick;
+            this.pendingChallengeNonce = nonce;
+        }
 
         Map<String, Object> full = new LinkedHashMap<>(core);
         full.put("device_sig_b64", sigB64);
@@ -465,13 +467,19 @@ public final class ZeroPcPairingManager {
         if (!"mobile".equals(ackSlot)) {
             throw new SecurityException("HANDSHAKE_REJECTED: ack slot must be 'mobile'");
         }
-        if (pendingNickname.isEmpty() || !constantTimeEquals(pendingNickname, ackNick)) {
+        final String expectedNick;
+        final String expectedNonce;
+        synchronized (pairingLock) {
+            expectedNick = this.pendingNickname;
+            expectedNonce = this.pendingChallengeNonce;
+        }
+        if (expectedNick.isEmpty() || !constantTimeEquals(expectedNick, ackNick)) {
             throw new SecurityException("HANDSHAKE_REJECTED: nickname mismatch against pending request");
         }
         if (!constantTimeEquals(identity.spkiSha256, ackDevSpki)) {
             throw new SecurityException("HANDSHAKE_REJECTED: device_spki_sha256 mismatch");
         }
-        if (pendingChallengeNonce.isEmpty() || !constantTimeEquals(pendingChallengeNonce, ackNonce)) {
+        if (expectedNonce.isEmpty() || !constantTimeEquals(expectedNonce, ackNonce)) {
             throw new SecurityException("HANDSHAKE_REJECTED: challenge_nonce mismatch");
         }
         if (nowMs > expiresAtMs || issuedAtMs > nowMs + 30_000L || expiresAtMs <= issuedAtMs) {

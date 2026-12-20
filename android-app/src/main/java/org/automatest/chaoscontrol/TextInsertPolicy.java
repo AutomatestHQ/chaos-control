@@ -39,7 +39,7 @@ final class TextInsertPolicy {
                     + "|\\bgithub_pat_[A-Za-z0-9_]{16,}"
                     + "|\\bAIza[0-9A-Za-z_-]{20,}"
                     + "|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]*"
-                    + "|-----BEGIN[ \\t]++(?:[A-Z0-9-]{1,32}[ \\t]++){0,4}PRIVATE[ \\t]++KEY-----[\\s\\S]*?(?:-----END[ \\t]++(?:[A-Z0-9-]{1,32}[ \\t]++){0,4}PRIVATE[ \\t]++KEY-----|$)"
+                    + "|-----BEGIN[ \\t]++(?:[A-Z0-9-]{1,32}[ \\t]++){0,4}PRIVATE[ \\t]++KEY(?:[ \\t]++BLOCK)?-----[\\s\\S]*?(?:-----END[ \\t]++(?:[A-Z0-9-]{1,32}[ \\t]++){0,4}PRIVATE[ \\t]++KEY(?:[ \\t]++BLOCK)?-----|$)"
                     + "|\\b[a-fA-F0-9]{64}\\b"
                     + ")"
     );
@@ -47,13 +47,25 @@ final class TextInsertPolicy {
     private static final Pattern OTP_TOKEN_RE = Pattern.compile("(?<!\\d)\\d{4,8}(?!\\d)");
     private static final Pattern CAMEL_SPLIT_RE = Pattern.compile("([a-z0-9])([A-Z])");
     private static final Pattern HINT_SENSITIVE_RE = Pattern.compile(
-            "(?i)(?:^|[^a-z0-9])(?:"
+            "(?iu)(?:(?:^|[^\\p{L}\\p{N}])(?:"
                     + "pass(?:word|wd|code|phrase)?"
                     + "|pwd|pin|otp|cvv|cvc|ssn|secret|token|mnemonic|iban|pan|2fa|mfa|totp"
                     + "|api[\\s_-]?key|auth(?:orization)?|private[\\s_-]?key"
                     + "|seed(?:[\\s_-]+phrase)?|card(?:[\\s_-]+number)?|account[\\s_-]+number"
                     + "|verification[\\s_-]+code|one[\\s_-]+time[\\s_-]+code"
-                    + ")(?:$|[^a-z0-9])"
+                    + "|كلمة[\\s_-]+(?:المرور|السر)"
+                    + "|(?:رمز|كود)[\\s_-]+(?:التحقق|المرور|الأمان|الامان|أمان)"
+                    + "|(?:الرقم|الرمز)[\\s_-]+السري|رقم[\\s_-]+(?:سري|البطاقة)"
+                    + "|contrase[ñn]a|clave(?:[\\s_-]+de[\\s_-]+acceso)?"
+                    + "|c[oó]digo[\\s_-]+de[\\s_-]+(?:verificaci[oó]n|seguridad)"
+                    + "|mot[\\s_-]+de[\\s_-]+passe|code[\\s_-]+(?:de[\\s_-]+v[eé]rification|secret)"
+                    + "|num[eé]ro[\\s_-]+de[\\s_-]+carte"
+                    + "|passwort|kennwort|geheimzahl|sicherheitscode"
+                    + "|best(?:ä|ae)tigungscode|kartennummer"
+                    + "|senha|[şs]ifre|parola"
+                    + "|пароль|код[\\s_-]+подтверждения|пин[\\s_-]*код"
+                    + ")[0-9]*(?:$|[^\\p{L}\\p{N}])"
+                    + "|パスワード|暗証番号|認証コード|密码|密碼|验证码|驗證碼|비밀번호|인증번호)"
     );
 
     private TextInsertPolicy() {

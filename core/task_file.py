@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import stat
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -42,13 +43,17 @@ def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _normalize_key(raw_k: Any) -> str:
+    clean_k = _strip_invisible(unicodedata.normalize("NFKC", str(raw_k))).strip()
+    return _norm_key_snake(clean_k)
+
+
 def _scan_task_obj(obj: Any, where: str, *, _depth: int = 0) -> None:
     if _depth > 24:
         raise ValueError(f"Task file exceeds maximum nesting depth at {where}")
     if isinstance(obj, dict):
         for raw_k, raw_v in obj.items():
-            clean_k = _strip_invisible(str(raw_k)).strip()
-            snake_k = _norm_key_snake(clean_k)
+            snake_k = _normalize_key(raw_k)
             if snake_k in _EXTRA_FORBIDDEN_SNAKE_KEYS or _AUDIT_SECRET_KEY_RE.search(snake_k):
                 raise ValueError(f"Forbidden key '{snake_k}' rejected in task file at {where}")
             if snake_k == "max_steps":
@@ -84,8 +89,7 @@ def reject_bypass_flags(obj: Any, where: str = "payload", *, _depth: int = 0) ->
         raise ValueError(f"Payload exceeds maximum nesting depth at {where}")
     if isinstance(obj, dict):
         for raw_k, raw_v in obj.items():
-            clean_k = _strip_invisible(str(raw_k)).strip()
-            snake_k = _norm_key_snake(clean_k)
+            snake_k = _normalize_key(raw_k)
             if snake_k in _BYPASS_FLAGS:
                 raise ValueError(f"Forbidden bypass flag '{snake_k}' rejected at {where}")
             reject_bypass_flags(raw_v, f"{where}.{snake_k}", _depth=_depth + 1)

@@ -106,21 +106,66 @@ class SafeFsHardeningTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE((existing / "a.txt").stat().st_mode), 0o600)
 
-            # Opt-in parent_mode=0o700 chmods the opened dirfd
+            # parent_mode=0o700 MUST NOT chmod pre-existing parent directory either
             safe_fs.atomic_write_regular_file(existing / "b.txt", b"secret", mode=0o600, parent_mode=0o700)
-            self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
 
-            # Symlinked parent directory fails closed with ELOOP without chmod or file creation
+            # Newly created nested parent dirs receive parent_mode regardless of umask
+            old_umask = os.umask(0o022)
+            try:
+                nested_new = root / "fresh_a" / "fresh_b" / "c.txt"
+                safe_fs.atomic_write_regular_file(nested_new, b"new", mode=0o600, parent_mode=0o700)
+                self.assertEqual(stat.S_IMODE((root / "fresh_a").stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((root / "fresh_a" / "fresh_b").stat().st_mode), 0o700)
+
+                # Non-dirfd fallback also creates missing parents with parent_mode without chmodding existing dirs
+                with mock.patch("core.safe_fs._supports_posix_dirfd", return_value=False):
+                    safe_fs.atomic_write_regular_file(existing / "fb.txt", b"fb", mode=0o600, parent_mode=0o700)
+                    self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o755)
+                    fb_new = root / "fb_new" / "sub" / "d.txt"
+                    safe_fs.atomic_write_regular_file(fb_new, b"fb2", mode=0o600, parent_mode=0o700)
+                    self.assertEqual(stat.S_IMODE((root / "fb_new").stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE((root / "fb_new" / "sub").stat().st_mode), 0o700)
+            finally:
+                os.umask(old_umask)
+
+            # Symlinked parent directory fails closed with ELOOP/ENOTDIR without chmod or file creation
             target_dir = root / "target_dir"
             target_dir.mkdir(mode=0o755)
             os.chmod(target_dir, 0o755)
             sym_parent = root / "sym_parent"
             sym_parent.symlink_to(target_dir)
-            with self.assertRaises(OSError) as ctx:
-                safe_fs.atomic_write_regular_file(sym_parent / "pwn.txt", b"x", mode=0o600, parent_mode=0o700)
-            self.assertIn(ctx.exception.errno, (errno.ELOOP, errno.ENOTDIR))
+            for use_dirfd in (True, False):
+                with mock.patch("core.safe_fs._supports_posix_dirfd", return_value=use_dirfd):
+                    with self.assertRaises(OSError) as ctx:
+                        safe_fs.atomic_write_regular_file(sym_parent / "pwn.txt", b"x", mode=0o600, parent_mode=0o700)
+                    self.assertIn(ctx.exception.errno, (errno.ELOOP, errno.ENOTDIR))
+                    with self.assertRaises(OSError) as ctx2:
+                        safe_fs.atomic_write_regular_file(
+                            sym_parent / "new_sub" / "pwn.txt", b"x", mode=0o600, parent_mode=0o700
+                        )
+                    self.assertIn(ctx2.exception.errno, (errno.ELOOP, errno.ENOTDIR))
             self.assertEqual(stat.S_IMODE(target_dir.stat().st_mode), 0o755)
             self.assertFalse((target_dir / "pwn.txt").exists())
+            self.assertFalse((target_dir / "new_sub").exists())
+
+    def test_task_file_nfkc_normalizes_fullwidth_keys(self) -> None:
+        from core.task_file import reject_bypass_flags, scan_task_payload
+
+        for key in (
+            "\uff41\uff50\uff49\uff3f\uff4b\uff45\uff59",  # fullwidth api_key
+            "\uff41\u200b\uff50\uff49_\uff4b\uff45\uff59",  # fullwidth + ZWSP api_key
+            "\uff54\uff4f\uff4b\uff45\uff4e",  # fullwidth token
+            "\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44",  # fullwidth password
+            "\uff43\uff4f\uff4e\uff46\uff49\uff52\uff4d\uff3f\uff52\uff49\uff53\uff4b\uff59",  # confirm_risky
+        ):
+            with self.assertRaises(ValueError, msg=f"Allowed fullwidth key: {key!r}"):
+                scan_task_payload({key: "x"}, "task")
+
+        with self.assertRaises(ValueError):
+            reject_bypass_flags({"\uff43\uff4f\uff4e\uff46\uff49\uff52\uff4d_\uff52\uff49\uff53\uff4b\uff59": True})
+        with self.assertRaises(ValueError):
+            scan_task_payload({"\uff4d\uff41\uff58\uff3f\uff53\uff54\uff45\uff50\uff53": 999}, "task")
 
     def test_consume_control_marker_valid_stale_symlink_fifo_and_dir(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -164,15 +164,21 @@ public class R3JavaHarness {
         deltaDrag.put("dx", 200); deltaDrag.put("dy", 0);
         expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(deltaDrag), SecurityException.class, "x1, y1, x2, y2", "dx/dy-only drag");
 
-        Map<String, Object> floatDrag = new LinkedHashMap<>();
-        floatDrag.put("cmd", "ui.drag");
-        floatDrag.put("x1", 100.4); floatDrag.put("y1", 200.6);
-        floatDrag.put("x2", 450.4); floatDrag.put("y2", 200.4);
-        Map<String, Object> fdOut = ShaftMcpMobileAdapter.normalizeStepMap(floatDrag);
-        check(Long.valueOf(100L).equals(fdOut.get("x1")), "float drag x1 rounded");
-        check(Long.valueOf(201L).equals(fdOut.get("y1")), "float drag y1 rounded");
-        check(Long.valueOf(450L).equals(fdOut.get("x2")), "float drag x2 rounded");
-        check(Long.valueOf(200L).equals(fdOut.get("y2")), "float drag y2 rounded");
+        // ui.drag rejects fractional coords in default px space and preserves finite Double in explicit dp space
+        Map<String, Object> floatDragPx = new LinkedHashMap<>();
+        floatDragPx.put("cmd", "ui.drag");
+        floatDragPx.put("x1", 100.4); floatDragPx.put("y1", 200.6);
+        floatDragPx.put("x2", 450.4); floatDragPx.put("y2", 200.4);
+        expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(floatDragPx), SecurityException.class, "PAYLOAD_INVALID", "fractional px drag");
+
+        Map<String, Object> floatDragDp = new LinkedHashMap<>(floatDragPx);
+        floatDragDp.put("coord_space", "dp");
+        Map<String, Object> fdOut = ShaftMcpMobileAdapter.normalizeStepMap(floatDragDp);
+        check("dp".equals(fdOut.get("coord_space")), "dp drag coord_space");
+        check(Double.valueOf(100.4).equals(fdOut.get("x1")), "dp drag x1 Double");
+        check(Double.valueOf(200.6).equals(fdOut.get("y1")), "dp drag y1 Double");
+        check(Double.valueOf(450.4).equals(fdOut.get("x2")), "dp drag x2 Double");
+        check(Double.valueOf(200.4).equals(fdOut.get("y2")), "dp drag y2 Double");
 
         // 2. ui.double_tap
         Map<String, Object> dt = new LinkedHashMap<>();
@@ -344,6 +350,16 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
             "$isPw = $true",
             "$wLimit = [Math]::Min($allWins.Count, 64)",
             "$null -eq $before -or $null -eq $after -or $before -ne $after",
+            "Find-UiaWindow",
+            "TreeScope]::Children",
+            "Find-UiaWindow ([string]$req.target)",
+            "Find-UiaWindow ([string]$req.window_title)",
+            "if ($curPw) { '' }",
+            "-not $curPw -and $nm",
+            "elseif ($dir -eq 'down')",
+            "UIA scroll direction unsupported",
+            "PAYLOAD_INVALID",
+            "[System.Windows.Automation.AutomationElement]::FocusedElement",
         ):
             self.assertIn(tok, s)
         self.assertNotIn("HasKeyboardFocus", s)
@@ -442,6 +458,26 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
             self.assertNotIn("FrontFail", rt.stdout)
             self.assertNotIn("Secret1", rt.stdout)
             self.assertNotIn("WinFail", rt.stdout)
+            ws_runner = (
+                "const reqStr = JSON.stringify({ op: 'act_background', action: 'invoke', window_title: '   ', selector: 'Doc' });\n"
+                "const ObjC = { import: () => {} };\n"
+                "const $ = {\n"
+                "  NSFileHandle: { fileHandleWithStandardInput: { readDataToEndOfFile: reqStr } },\n"
+                "  NSString: { alloc: { initWithDataEncoding: (d) => ({ js: d }) } },\n"
+                "  NSUTF8StringEncoding: 4,\n"
+                "};\n"
+                "let touchedFront = false;\n"
+                "const frontWin = { name: () => 'Doc', role: () => 'AXButton', subrole: () => '', roleDescription: () => 'button', title: () => 'Doc', description: () => '', enabled: () => true, uiElements: () => [], actions: { byName: () => ({ perform: () => { touchedFront = true; } }) } };\n"
+                "const Application = () => ({ applicationProcesses: { whose: (q) => q && q.frontmost ? [{ name: () => 'App', windows: () => [frontWin] }] : [] } });\n"
+                f"const out = (() => eval({json.dumps(s)}))();\n"
+                "process.stdout.write(JSON.stringify({ res: JSON.parse(out), touchedFront }));\n"
+            )
+            rt_ws = subprocess.run([node_bin, "-e", ws_runner], text=True, capture_output=True, timeout=10)
+            self.assertEqual(rt_ws.returncode, 0, msg=rt_ws.stderr)
+            ws_out = json.loads(rt_ws.stdout)
+            self.assertFalse(ws_out["res"]["ok"])
+            self.assertEqual(ws_out["res"]["error_code"], "ELEMENT_NOT_FOUND")
+            self.assertFalse(ws_out["touchedFront"])
         self.assertIn("ui_tree", mac._supported_ops)
         self.assertIn("act_background", mac._supported_ops)
 
@@ -711,6 +747,43 @@ class DesktopAdaptersAndScriptsTests(unittest.TestCase):
         bg_unk = _run_atspi_script(harness + no_act, {"op": "act_background", "action": "invoke", "selector": "RunBg"})
         self.assertTrue(bg_unk["ok"])
         self.assertTrue(bg_unk["focus_stolen"])
+
+        # 10. Same-title active window switch across different app/window ids sets focus_stolen=True
+        same_title_harness = harness + (
+            "ACTIVE_ID = {'id': 'w1'}\n"
+            "def _make_same_win(wid, steal_to=None):\n"
+            "    class _SAct:\n"
+            "        def get_n_actions(self): return 1\n"
+            "        def get_action_name(self, i): return 'click'\n"
+            "        def do_action(self, _i):\n"
+            "            if steal_to: ACTIVE_ID['id'] = steal_to\n"
+            "            return True\n"
+            "    b = _Node('SwitchBtn', 'push button', action=_SAct())\n"
+            "    w = _Node('SameTitle', 'frame', [b])\n"
+            "    orig_ss = w.get_state_set\n"
+            "    def _ss(_wid=wid):\n"
+            "        def _c(st):\n"
+            "            if st == 1: return True\n"
+            "            if st == 3: return ACTIVE_ID['id'] == _wid\n"
+            "            return False\n"
+            "        return types.SimpleNamespace(contains=_c)\n"
+            "    w.get_state_set = _ss\n"
+            "    return w\n"
+            "sw1 = _make_same_win('w1', steal_to='w2')\n"
+            "sw2 = _make_same_win('w2')\n"
+            "app2 = _Node('OtherApp', 'application', [sw2])\n"
+            "app1._children[:] = [sw1]\n"
+            "desk._children.append(app2)\n"
+        )
+        same_res = _run_atspi_script(same_title_harness, {"op": "act_background", "action": "invoke", "selector": "SwitchBtn"})
+        self.assertTrue(same_res["ok"])
+        self.assertTrue(same_res["focus_stolen"])
+
+        # 11. Drag returning False (without raising) reports error_code=BACKEND_EXEC_FAILED
+        drag_false_harness = harness + "atspi.generate_mouse_event = lambda x, y, ev: False\n"
+        drag_false = _run_atspi_script(drag_false_harness, {"op": "drag", "x1": 10, "y1": 10, "x2": 200, "y2": 200})
+        self.assertFalse(drag_false["ok"])
+        self.assertEqual(drag_false["error_code"], "BACKEND_EXEC_FAILED")
 
 
 class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
@@ -1020,6 +1093,21 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
             ):
                 self.assertEqual(exe_blk.execute_step(step)["error_code"], "BLOCKED_APP_VISIBLE", msg=step)
 
+            # Explicit browser.close succeeds for session teardown even when blocked app is focused,
+            # while still rejecting explicit blocked fields on the step itself.
+            close_res = exe_blk.execute_step({"cmd": "browser.close"})
+            self.assertTrue(close_res["ok"])
+            self.assertEqual(
+                exe_blk.execute_step({"cmd": "browser.close", "window_title": "1password"})["error_code"],
+                "BLOCKED_APP_VISIBLE",
+            )
+
+            # app.deeplink checks uri/url against blocked_apps even without live window_list check
+            self.assertEqual(
+                exe_blk.execute_step({"cmd": "app.deeplink", "uri": "https://1password.com/vault"})["error_code"],
+                "BLOCKED_APP_VISIBLE",
+            )
+
             # Failed window_list or masked/missing active fails closed when blocked_apps is non-empty
             for bad_wl in (
                 {"ok": False, "error_code": "UNSUPPORTED_BACKEND"},
@@ -1071,6 +1159,11 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
             )
             self.assertTrue(exe_wire.execute_step({"cmd": "ui.key", "keycode": "ENTER", "keyval": 65293})["ok"])
             self.assertEqual(key_calls[-1]["op"], "key")
+            self.assertTrue(exe_wire.execute_step({"cmd": "ui.replace_text", "selector": "QueryBox", "text": "hi", "window_title": "Editor"})["ok"])
+            self.assertEqual(key_calls[-1]["op"], "ui_replace_text")
+            self.assertEqual(key_calls[-1]["window_title"], "Editor")
+            self.assertEqual(exe.execute_step({"cmd": "app.deeplink", "uri": "https://1password.com/vault"})["error_code"], "BLOCKED_APP_VISIBLE")
+            self.assertEqual(exe.execute_step({"cmd": "app.deeplink", "url": "https://bitwarden.com/vault"})["error_code"], "BLOCKED_APP_VISIBLE")
             self.assertEqual(exe_wire.execute_step({"cmd": "app.launch", "app_id": "org.example.App"})["error_code"], "UNSUPPORTED_BACKEND")
             self.assertEqual(exe_wire.execute_step({"cmd": "app.deeplink", "uri": "https://example.com"})["error_code"], "UNSUPPORTED_BACKEND")
             with self.assertRaises(cc.ChaosSecurityError):

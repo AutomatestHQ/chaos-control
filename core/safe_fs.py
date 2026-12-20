@@ -153,6 +153,89 @@ def _supports_posix_dirfd() -> bool:
     )
 
 
+def _ensure_parent_dirfd(parent: Path, dir_mode: int) -> int:
+    """Open `parent` as an O_DIRECTORY|O_NOFOLLOW fd, creating missing segments atomically.
+
+    Leaf-only symlink check on the deepest existing ancestor preserves OS system symlinks
+    (e.g., macOS `/var -> /private/var`) above that ancestor. `fchmod(dir_mode)` runs only
+    on segments newly created by `os.mkdir`, never on pre-existing directories.
+    """
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    missing: list[str] = []
+    cur = parent
+    while not os.path.lexists(cur):
+        if cur.parent == cur:
+            break
+        missing.append(cur.name)
+        cur = cur.parent
+
+    cur_fd = os.open(cur, dir_flags)
+    if not missing:
+        return cur_fd
+    try:
+        for seg in reversed(missing):
+            created = False
+            try:
+                os.mkdir(seg, dir_mode, dir_fd=cur_fd)
+                created = True
+            except FileExistsError:
+                pass
+            next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            try:
+                if created:
+                    os.fchmod(next_fd, dir_mode)
+            except BaseException:
+                os.close(next_fd)
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _assert_real_dir_lstat(path: Path) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing symlinked parent directory: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, f"Parent path is not a directory: {path}")
+
+
+def _ensure_parent_no_dirfd(parent: Path, dir_mode: int) -> None:
+    """Non-dirfd fallback: reject symlinked leaf-most parent and chmod only newly created dirs."""
+    missing: list[Path] = []
+    cur = parent
+    while not os.path.lexists(cur):
+        if cur.parent == cur:
+            break
+        missing.append(cur)
+        cur = cur.parent
+
+    if os.name == "posix" and os.path.lexists(cur):
+        _assert_real_dir_lstat(cur)
+
+    for seg in reversed(missing):
+        created = False
+        try:
+            seg.mkdir(mode=dir_mode, exist_ok=False)
+            created = True
+        except FileExistsError:
+            pass
+        if os.name == "posix":
+            _assert_real_dir_lstat(seg)
+            if created:
+                if _O_DIRECTORY and _O_NOFOLLOW:
+                    sfd = os.open(seg, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+                    try:
+                        os.fchmod(sfd, dir_mode)
+                    finally:
+                        os.close(sfd)
+                else:
+                    os.chmod(seg, dir_mode)
+
+
 def atomic_write_regular_file(
     path: str | Path,
     data: bytes,
@@ -160,20 +243,22 @@ def atomic_write_regular_file(
     *,
     parent_mode: int | None = None,
 ) -> None:
-    """Atomically write `data` to `path` (`dirfd` -> optional `fchmod` -> temp write -> `fchmod` -> `fsync` -> `os.replace` -> dir `fsync`)."""
+    """Atomically write `data` to `path` via temp `O_CREAT|O_EXCL|O_NOFOLLOW` -> `fchmod` -> `fsync` -> `os.replace` -> dir `fsync`.
+
+    Symlink checks on existing parents are leaf-only (preserving OS symlinks such as `/var` above
+    the deepest existing ancestor). When creating missing parents, newly created directories get
+    `parent_mode` (or `0o700` when `parent_mode is None`); pre-existing directories are never chmodded.
+    """
     target = Path(path)
     if not target.name or target.name in (".", ".."):
         raise ValueError(f"Invalid target filename: {target.name!r}")
     parent = target.parent
-    if not (parent.exists() or parent.is_symlink()):
-        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dir_mode = 0o700 if parent_mode is None else parent_mode
 
     if _supports_posix_dirfd():
-        dfd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        dfd = _ensure_parent_dirfd(parent, dir_mode)
         tmp_name: str | None = None
         try:
-            if parent_mode is not None:
-                os.fchmod(dfd, parent_mode)
             fd = -1
             for _ in range(16):
                 cand = f".tmp-chaos-{secrets.token_hex(12)}"
@@ -208,11 +293,12 @@ def atomic_write_regular_file(
             os.close(dfd)
         return
 
+    _ensure_parent_no_dirfd(parent, dir_mode)
+    if os.name == "posix":
+        _assert_real_dir_lstat(parent)
     fd, tmp_str = tempfile.mkstemp(dir=parent, prefix=".tmp-chaos-")
     tmp_path = Path(tmp_str)
     try:
-        if os.name == "posix" and parent_mode is not None:
-            os.chmod(parent, parent_mode)
         try:
             _write_all_and_sync(fd, data, mode)
         finally:

@@ -96,16 +96,20 @@ fi
 
 if [[ -n "${ZIPALIGN_BIN:-}" ]]; then
   echo "[WARN] Using overridden ZIPALIGN_BIN=$ZIPALIGN_BIN (pinned default: $BT_DIR/zipalign)" >&2
+  if [[ ! -f "$ZIPALIGN_BIN" || ! -x "$ZIPALIGN_BIN" ]]; then
+    echo "[ERROR] Overridden ZIPALIGN_BIN not found or not executable: $ZIPALIGN_BIN" >&2
+    exit 1
+  fi
 else
   ZIPALIGN_BIN="$BT_DIR/zipalign"
-fi
-if [[ ! -x "$ZIPALIGN_BIN" ]] && command -v zipalign >/dev/null 2>&1; then
-  ZIPALIGN_BIN="$(command -v zipalign)"
-  echo "[WARN] Falling back to zipalign on PATH: $ZIPALIGN_BIN (pinned default: $BT_DIR/zipalign)" >&2
-fi
-if [[ ! -x "$ZIPALIGN_BIN" ]]; then
-  echo "[ERROR] Required zipalign binary not found: $ZIPALIGN_BIN" >&2
-  exit 1
+  if [[ ! -x "$ZIPALIGN_BIN" ]] && command -v zipalign >/dev/null 2>&1; then
+    ZIPALIGN_BIN="$(command -v zipalign)"
+    echo "[WARN] Falling back to zipalign on PATH: $ZIPALIGN_BIN (pinned default: $BT_DIR/zipalign)" >&2
+  fi
+  if [[ ! -f "$ZIPALIGN_BIN" || ! -x "$ZIPALIGN_BIN" ]]; then
+    echo "[ERROR] Required zipalign binary not found: $ZIPALIGN_BIN" >&2
+    exit 1
+  fi
 fi
 
 BUILD_DIR="$SCRIPT_DIR/build"
@@ -145,6 +149,7 @@ libs_dir = Path(sys.argv[1])
 manifest_path = Path(sys.argv[2])
 verified_dir = Path(sys.argv[3])
 expected_jars = {"shizuku-aidl.jar", "shizuku-api.jar", "shizuku-provider.jar", "shizuku-shared.jar"}
+MAX_JAR_BYTES = 16 * 1024 * 1024
 line_re = re.compile(r"^([0-9a-fA-F]{64})\s+([A-Za-z0-9._-]+)$")
 o_nofollow = getattr(os, "O_NOFOLLOW", 0)
 o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -221,6 +226,8 @@ try:
             st = os.fstat(src_fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"Not a regular file: {jar_path}")
+            if st.st_size > MAX_JAR_BYTES:
+                raise ValueError(f"Shizuku JAR exceeds {MAX_JAR_BYTES} bytes: {jar_path}")
             dst_fd = os.open(
                 jar_name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec,
@@ -229,10 +236,14 @@ try:
             )
             created = True
             h = hashlib.sha256()
+            total = 0
             while True:
-                chunk = os.read(src_fd, 65536)
+                chunk = os.read(src_fd, min(65536, MAX_JAR_BYTES + 1 - total))
                 if not chunk:
                     break
+                total += len(chunk)
+                if total > MAX_JAR_BYTES:
+                    raise ValueError(f"Shizuku JAR exceeds {MAX_JAR_BYTES} bytes: {jar_path}")
                 h.update(chunk)
                 _write_all(dst_fd, chunk)
             if os.name == "posix":
@@ -427,16 +438,20 @@ fi
 
 if [[ -n "${APKSIGNER_BIN:-}" ]]; then
   echo "[WARN] Using overridden APKSIGNER_BIN=$APKSIGNER_BIN (pinned default: $BT_DIR/apksigner)" >&2
+  if [[ ! -f "$APKSIGNER_BIN" || ! -x "$APKSIGNER_BIN" ]]; then
+    echo "[ERROR] Overridden APKSIGNER_BIN not found or not executable: $APKSIGNER_BIN" >&2
+    exit 1
+  fi
 else
   APKSIGNER_BIN="$BT_DIR/apksigner"
-fi
-if [[ ! -x "$APKSIGNER_BIN" ]] && command -v apksigner >/dev/null 2>&1; then
-  APKSIGNER_BIN="$(command -v apksigner)"
-  echo "[WARN] Falling back to apksigner on PATH: $APKSIGNER_BIN (pinned default: $BT_DIR/apksigner)" >&2
-fi
-if [[ ! -x "$APKSIGNER_BIN" ]]; then
-  echo "[ERROR] Required apksigner binary not found: $APKSIGNER_BIN" >&2
-  exit 1
+  if [[ ! -x "$APKSIGNER_BIN" ]] && command -v apksigner >/dev/null 2>&1; then
+    APKSIGNER_BIN="$(command -v apksigner)"
+    echo "[WARN] Falling back to apksigner on PATH: $APKSIGNER_BIN (pinned default: $BT_DIR/apksigner)" >&2
+  fi
+  if [[ ! -f "$APKSIGNER_BIN" || ! -x "$APKSIGNER_BIN" ]]; then
+    echo "[ERROR] Required apksigner binary not found: $APKSIGNER_BIN" >&2
+    exit 1
+  fi
 fi
 
 echo "[6/6] Signing with RSA-4096 PKCS#12 release certificate (APK Signature Scheme v2 + v3)..."

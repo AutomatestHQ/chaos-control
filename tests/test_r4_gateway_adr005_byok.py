@@ -933,7 +933,44 @@ class Round4McpServerTests(unittest.TestCase):
             self.assertEqual(c_ok, 200)
             self.assertEqual(r_ok["result"], {})
 
-            # F9 HTTP header hardening
+            # F9 HTTP header hardening + RFC 3986 IPv6-only brackets & zone ID rejection
+            c_ipv6_ok, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": f"[::1]:{port}", "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
+            self.assertEqual(c_ipv6_ok, 200)
+            c_ipv6_noport, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": "[::1]", "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
+            self.assertEqual(c_ipv6_noport, 200)
+            for bad_hdr in (
+                "[127.0.0.1]",
+                f"[127.0.0.1]:{port}",
+                "[localhost]",
+                "[::1%25eth0]",
+                f"[::1%25eth0]:{port}",
+                "[::1%eth0]",
+                "[::1",
+                "::1]",
+                f"[::1]]:{port}",
+                f"[[::1]]:{port}",
+                f"[::ffff:127.0.0.1]:{port}",
+                f"[::ffff:7f00:1]:{port}",
+                "::1",
+            ):
+                self.assertFalse(mcp_server._is_valid_loopback_host_header(bad_hdr, port), msg=bad_hdr)
+                c_bh, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": bad_hdr, "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
+                self.assertEqual(c_bh, 400, msg=bad_hdr)
+            for bad_val_host in (
+                "[127.0.0.1]",
+                "[::1%25eth0]",
+                "[::1%eth0]",
+                "[::1",
+                "::1]",
+                "::ffff:127.0.0.1",
+                "[::ffff:127.0.0.1]",
+                "::ffff:7f00:1",
+                "[::ffff:7f00:1]",
+            ):
+                with self.assertRaisesRegex(ValueError, "MCP_NON_LOOPBACK_FORBIDDEN"):
+                    mcp_server.validate_loopback_host(bad_val_host)
+            self.assertEqual(mcp_server.validate_loopback_host("[::1]"), "::1")
+
             c_host, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": "evil.example.com", "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
             self.assertEqual(c_host, 400)
             c_port, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": "127.0.0.1:1", "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
@@ -981,6 +1018,110 @@ class Round4McpServerTests(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2.0)
 
+        # HTTP 503 concurrency cap enforcement
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_ro(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
+            entered.set()
+            release.wait(timeout=3.0)
+            return {"ok": True}
+
+        d_conc = mcp_server.ChaosMcpDispatcher(slot="mobile", execute_readonly_fn=_slow_ro)
+        with mock.patch.object(mcp_server, "MAX_HTTP_CONCURRENCY", 1):
+            srv_c = mcp_server.create_http_server(d_conc, host="127.0.0.1", port=0, bearer_token=token)
+            t_c = threading.Thread(target=srv_c.serve_forever, daemon=True)
+            t_c.start()
+            try:
+                cport = srv_c.server_address[1]
+                curl = f"http://127.0.0.1:{cport}/mcp"
+                ro_body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ping", "arguments": {}}}
+                holder: list[int] = []
+                w = threading.Thread(target=lambda: holder.append(_http_post_raw(curl, ro_body, {"Authorization": f"Bearer {token}"})[0]))
+                w.start()
+                self.assertTrue(entered.wait(timeout=2.0))
+                c_503, r_503 = _http_post_raw(curl, {"jsonrpc": "2.0", "id": 2, "method": "ping"}, {"Authorization": f"Bearer {token}"})
+                self.assertEqual(c_503, 503)
+                self.assertFalse(r_503["ok"])
+                release.set()
+                w.join(timeout=3.0)
+                self.assertEqual(holder, [200])
+            finally:
+                release.set()
+                srv_c.shutdown()
+                srv_c.server_close()
+                t_c.join(timeout=2.0)
+
+    def test_campaign_ledger_unexpired_cap_returns_http_503(self) -> None:
+        clock = {"ms": int(round(time.time() * 1000))}
+        groups = [{"item_id": "g1", "steps": [{"cmd": "ui.tree"}]}]
+        exec_calls: list[str] = []
+
+        def _make_req(cid: str, wave_idx: int, max_waves: int, ttl_ms: int, seq: int) -> dict[str, Any]:
+            lease_wire, env = self._make_signed_campaign(
+                groups,
+                campaign_id=cid,
+                session_id=cid,
+                now_ms=clock["ms"],
+                ttl_ms=ttl_ms,
+                wave_index=wave_idx,
+                max_waves=max_waves,
+                seq=seq,
+            )
+            return {
+                "jsonrpc": "2.0",
+                "id": seq,
+                "method": "tools/call",
+                "params": {
+                    "name": "campaign.execute_approved",
+                    "arguments": {
+                        "campaign_lease": lease_wire,
+                        "envelope_v3": env,
+                        "item_groups": groups,
+                    },
+                },
+            }
+
+        disp = mcp_server.ChaosMcpDispatcher(
+            slot="desktop",
+            owner_spki_der=self.owner_spki_der,
+            expected_owner_hash=self.vault["owner_hash"],
+            expected_target_nickname="desk",
+            expected_device_spki_sha256="a" * 64,
+            execute_campaign_fn=lambda a: (exec_calls.append(a["campaign_lease"]["campaign_id"]), {"ok": True})[1],
+            now_ms_fn=lambda: clock["ms"],
+        )
+        token = "mcp-ledger-token-0123456789"
+        with mock.patch.object(mcp_server, "_MAX_LEDGER_ENTRIES", 2):
+            srv = mcp_server.create_http_server(disp, host="127.0.0.1", port=0, bearer_token=token)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+                hdrs = {"Authorization": f"Bearer {token}"}
+                c1, r1 = _http_post_raw(url, _make_req("cap-c1", 0, 2, 1000, 1), hdrs)
+                c2, r2 = _http_post_raw(url, _make_req("cap-c2", 0, 1, 5000, 2), hdrs)
+                self.assertEqual((c1, r1["result"]["isError"]), (200, False))
+                self.assertEqual((c2, r2["result"]["isError"]), (200, False))
+                # Full of unexpired entries -> HTTP 503 CAMPAIGN_LEDGER_FULL without replay commit
+                req_c3 = _make_req("cap-c3", 0, 1, 5000, 3)
+                c3, r3 = _http_post_raw(url, req_c3, hdrs)
+                self.assertEqual(c3, 503)
+                self.assertEqual(r3["result"]["structuredContent"]["error_code"], "CAMPAIGN_LEDGER_FULL")
+                self.assertEqual(len(disp._campaign_ledger), 2)
+                # Existing campaign wave 2 still succeeds at capacity
+                c1_w2, r1_w2 = _http_post_raw(url, _make_req("cap-c1", 1, 2, 1000, 4), hdrs)
+                self.assertEqual((c1_w2, r1_w2["result"]["isError"]), (200, False))
+                # After cap-c1 expires, eviction frees space and req_c3 succeeds (replay cache was NOT poisoned)
+                clock["ms"] += 1500
+                c3_ok, r3_ok = _http_post_raw(url, req_c3, hdrs)
+                self.assertEqual((c3_ok, r3_ok["result"]["isError"]), (200, False))
+                self.assertEqual(exec_calls, ["cap-c1", "cap-c2", "cap-c1", "cap-c3"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
 
 class Round4BYOKPlannerTests(unittest.TestCase):
     def test_all_six_profiles_via_fake_adapter_and_norm1000(self) -> None:
@@ -1026,7 +1167,7 @@ class Round4BYOKPlannerTests(unittest.TestCase):
 
         # norm1000 bounds enforcement
         self.assertEqual(pa.validate_norm1000_point(0, 1000), (0.0, 1000.0))
-        for bad in (-1, 1001, True, False, float("nan"), float("inf"), "500"):
+        for bad in (-1, 1001, True, False, float("nan"), float("inf"), "500", 10**400):
             with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
                 pa.validate_norm1000_value(bad)
 
@@ -1089,7 +1230,7 @@ class Round4BYOKPlannerTests(unittest.TestCase):
         target = _LoopbackMockProvider()
         target.start()
         try:
-            for status in (302, 307):
+            for status in (301, 302, 303, 307, 308):
                 redir = _RedirectMockProvider(f"{target.base_url}/chat/completions", status=status)
                 redir.start()
                 try:
@@ -1106,41 +1247,156 @@ class Round4BYOKPlannerTests(unittest.TestCase):
         finally:
             target.stop()
 
+        closed = {"flag": False}
+
+        class _FakeFp:
+            def close(self) -> None:
+                closed["flag"] = True
+
+        with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_REDIRECT_FORBIDDEN"):
+            pa._NoRedirectHandler().redirect_request(None, _FakeFp(), 308, "Permanent Redirect", {}, "http://127.0.0.1/x")
+        self.assertTrue(closed["flag"])
+
     def test_f5_f7_f8_hardening(self) -> None:
-        # F5: obfuscated bypass and lease keys rejected recursively
-        for bad_key in ("confirmRisky", "confirm-risky", "confirm\u200brisky", "campaignLease", "batch-preauthorized"):
+        # F5: obfuscated bypass and lease keys rejected recursively (incl. NFKC fullwidth)
+        for bad_key in (
+            "confirmRisky",
+            "confirm-risky",
+            "confirm\u200brisky",
+            "campaignLease",
+            "batch-preauthorized",
+            "\uff43\uff4f\uff4e\uff46\uff49\uff52\uff4d\uff32\uff49\uff53\uff4b\uff59",
+            "\uff43\uff41\uff4d\uff50\uff41\uff49\uff47\uff4e\u200b\uff2c\uff45\uff41\uff53\uff45",
+        ):
             with self.assertRaisesRegex(pa.PlannerError, "AUTO_APPROVAL_FORBIDDEN"):
                 pa.FakePlanner({bad_key: True}).plan(goal="x", observation={}, tools=[])
             with self.assertRaisesRegex(pa.PlannerError, "AUTO_APPROVAL_FORBIDDEN"):
                 pa.FakePlanner({"steps": [{"cmd": "ui.tree", bad_key: True}]}).plan(goal="x", observation={}, tools=[])
 
-        # F7: JSON-quoted api_key and URL-encoded extra secret redacted
+        # F7: JSON-quoted api_key, JSON-escaped quotes, non-Bearer authorization, and lower/mixed percent-encoding
         red_json = pa.redact_secrets('{"api_key": "plainNonSkSecret99", "x-api-key":"anotherPlainKey88"}')
         self.assertNotIn("plainNonSkSecret99", red_json)
         self.assertNotIn("anotherPlainKey88", red_json)
+        red_esc = pa.redact_secrets(r'{\"api_key\": \"escPlainSecret77\", \"authorization\": \"Basic dXNlcjpwYXNz\"}')
+        self.assertNotIn("escPlainSecret77", red_esc)
+        self.assertNotIn("dXNlcjpwYXNz", red_esc)
+        red_dbl_esc = pa.redact_secrets(
+            r'{\\\"authorization\\\": \\\"Negotiate dblEscNegTok99\\\", \\\"status\\\": 401}'
+        )
+        self.assertNotIn("dblEscNegTok99", red_dbl_esc)
+        self.assertIn(r'\\\"status\\\": 401', red_dbl_esc)
+        self.assertEqual(
+            red_dbl_esc,
+            r'{\\\"authorization\\\": \\\"[REDACTED]\\\", \\\"status\\\": 401}',
+        )
+        red_dbl_bs = pa.redact_secrets(
+            r'{\\"authorization\\": \\"AWS4-HMAC-SHA256 Credential=AKIA99/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig99deadbeef\\", \\"status\\": 403}'
+        )
+        self.assertNotIn("AKIA99", red_dbl_bs)
+        self.assertNotIn("sig99deadbeef", red_dbl_bs)
+        self.assertIn(r'\\"status\\": 403', red_dbl_bs)
+        self.assertEqual(
+            red_dbl_bs,
+            r'{\\"authorization\\": \\"[REDACTED]\\", \\"status\\": 403}',
+        )
+        red_json_aws = pa.redact_secrets(
+            '{"authorization": "AWS4-HMAC-SHA256 Credential=AKIA77/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=sig77cafe", "status": 403}'
+        )
+        self.assertNotIn("AKIA77", red_json_aws)
+        self.assertNotIn("sig77cafe", red_json_aws)
+        self.assertIn('"status": 403', red_json_aws)
+        self.assertEqual(
+            red_json_aws,
+            '{"authorization": "[REDACTED]", "status": 403}',
+        )
+        self.assertEqual(pa.redact_secrets('{"authorization": ""}'), '{"authorization": ""}')
+        self.assertEqual(
+            pa.redact_secrets("Authorization:\nX-Request-Id: req-ok-22"),
+            "Authorization:\nX-Request-Id: req-ok-22",
+        )
+        for raw_auth, sec_tok in (
+            ("Authorization: Basic dXNlcjpwYXNzMTI=", "dXNlcjpwYXNzMTI="),
+            ("Authorization: Token rawTokValue88", "rawTokValue88"),
+            ("Authorization: directHeaderSecret99", "directHeaderSecret99"),
+            ("Authorization: Negotiate YIIGnegTokenValue42", "YIIGnegTokenValue42"),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA55/20261220/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig55beef",
+                "AKIA55",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA55/20261220/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig55beef",
+                "sig55beef",
+            ),
+        ):
+            red_a = pa.redact_secrets(raw_auth)
+            self.assertNotIn(sec_tok, red_a)
+            self.assertIn("[REDACTED]", red_a)
+        red_multiline = pa.redact_secrets(
+            "Authorization: Negotiate multiLineNegTok11\nX-Request-Id: req-ok-11"
+        )
+        self.assertNotIn("multiLineNegTok11", red_multiline)
+        self.assertIn("X-Request-Id: req-ok-11", red_multiline)
         raw_sec = "tok/a+b=c?d"
         encoded_sec = urllib.parse.quote(raw_sec, safe="")
-        red_enc = pa.redact_secrets(f"failed with {encoded_sec}", extra_secrets=(raw_sec,))
-        self.assertNotIn(encoded_sec, red_enc)
-        self.assertIn("[REDACTED]", red_enc)
+        encoded_low = re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), encoded_sec)
+        for enc_variant in (encoded_sec, encoded_low):
+            red_enc = pa.redact_secrets(f"failed with {enc_variant}", extra_secrets=(raw_sec,))
+            self.assertNotIn(enc_variant, red_enc)
+            self.assertIn("[REDACTED]", red_enc)
 
-        # F8: empty userinfo '@', fragment, inherited coord_space, bounds, timeout_s, max_response_bytes
+        # F8: empty userinfo '@', bare '?' / '#', fragment, coord_space, inverted bounds, timeout_s overflow, max_response_bytes
         with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_URL_INVALID"):
             pa.validate_provider_base_url("local_openai_compat", "http://:@127.0.0.1:11434/v1")
-        with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_URL_INVALID"):
-            pa.validate_provider_base_url("openai", "https://api.openai.com/v1#frag")
+        for bad_url in (
+            "https://api.openai.com/v1#frag",
+            "https://api.openai.com/v1#",
+            "https://api.openai.com/v1/#",
+            "https://api.openai.com/v1?",
+            "https://api.openai.com/v1/?",
+        ):
+            with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_URL_INVALID"):
+                pa.validate_provider_base_url("openai", bad_url)
+        with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
+            pa.FakePlanner({"coord_space": "inches", "steps": [{"cmd": "ui.tap"}]}).plan(goal="x", observation={}, tools=[])
         with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
             pa.FakePlanner({"coord_space": "norm1000", "steps": [{"cmd": "ui.tap", "x": 1500, "y": 50}]}).plan(goal="x", observation={}, tools=[])
         with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
             pa.FakePlanner({"coord_space": "norm1000", "item_groups": [{"steps": [{"cmd": "ui.tap", "bounds": [0, 0, 1200, 100]}]}]}).plan(goal="x", observation={}, tools=[])
         with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
             pa.FakePlanner({"coord_space": "norm1000", "waves": [{"steps": [{"cmd": "ui.tap", "bounds": [0, 0, 100]}]}]}).plan(goal="x", observation={}, tools=[])
-        for bad_to in (0, -1, float("nan"), float("inf"), True):
+        for bad_bounds in ([100, 10, 50, 200], [10, 200, 50, 100], [0, 0, True, 10], [0, 0, float("inf"), 10], [0, 0, 10**400, 10]):
+            with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
+                pa.FakePlanner({"coord_space": "px", "steps": [{"cmd": "ui.tap", "bounds": bad_bounds}]}).plan(goal="x", observation={}, tools=[])
+        with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
+            pa.FakePlanner({"coord_space": "norm1000", "steps": [{"cmd": "ui.tap", "bounds": [0, 0, 10**400, 10]}]}).plan(goal="x", observation={}, tools=[])
+        for bad_to in (0, -1, float("nan"), float("inf"), True, 10**400):
             with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_CONFIG_INVALID"):
                 pa.HttpBYOKPlanner("local_openai_compat", base_url="http://127.0.0.1:11434/v1", timeout_s=bad_to)
         for bad_max in (0, -10, True, 1.5):
             with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_CONFIG_INVALID"):
                 pa.HttpBYOKPlanner("local_openai_compat", base_url="http://127.0.0.1:11434/v1", max_response_bytes=bad_max)
+
+        # Loopback local_openai_compat disables proxy routing via ProxyHandler({})
+        seen_handlers: list[Any] = []
+        orig_build_opener = urllib.request.build_opener
+
+        def _spy_build_opener(*handlers: Any) -> Any:
+            seen_handlers.extend(handlers)
+            return orig_build_opener(*handlers)
+
+        mock_srv = _LoopbackMockProvider()
+        mock_srv.start()
+        try:
+            local = pa.HttpBYOKPlanner("local_openai_compat", base_url=mock_srv.base_url)
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
+                with mock.patch.object(urllib.request, "build_opener", side_effect=_spy_build_opener):
+                    res = local.plan(goal="ok", observation={}, tools=[])
+            self.assertIn("steps", res)
+            proxy_handlers = [h for h in seen_handlers if isinstance(h, urllib.request.ProxyHandler)]
+            self.assertEqual(len(proxy_handlers), 1)
+            self.assertEqual(proxy_handlers[0].proxies, {})
+        finally:
+            mock_srv.stop()
 
 
 class Round4AndroidCoordSpaceTests(unittest.TestCase):

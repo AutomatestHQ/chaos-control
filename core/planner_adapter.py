@@ -24,6 +24,7 @@ import math
 import os
 import re
 import ssl
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +39,7 @@ from core.version import APP_VERSION
 MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024
 DEFAULT_TIMEOUT_S = 30.0
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_VALID_COORD_SPACES = frozenset({"", "px", "dp", "norm1000"})
 _SECRET_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "token", "access_token", "authorization", "secret"})
 _FORBIDDEN_PLAN_KEYS: frozenset[str] = frozenset({
     "campaign_lease",
@@ -45,9 +47,19 @@ _FORBIDDEN_PLAN_KEYS: frozenset[str] = frozenset({
 }) | _BYPASS_FLAGS
 _FORBIDDEN_PLAN_KEYS_COMPACT: frozenset[str] = frozenset(k.replace("_", "") for k in _FORBIDDEN_PLAN_KEYS)
 _REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s,;\"']+"),
+    re.compile(
+        r"(?i)(authorization[\"']?[ \t]*+[:=][ \t]*+(?P<q>[\"']))(?:[^\r\n\"'\\]++|\\[^\r\n]|(?!(?P=q))[\"'])+"
+    ),
+    re.compile(
+        r"(?i)(authorization(?:\\*+[\"'])?[ \t]*+[:=][ \t]*+(?P<vq>\\++[\"']))(?:[^\r\n\"'\\]++|(?!(?P=vq))(?:\\*+[\"']|\\++))+"
+    ),
+    re.compile(
+        r"(?i)(authorization(?:\\*+[\"'])?[ \t]*+[:=][ \t]*+)(?!\\*+[\"'])(?:[^\r\n\"'&\\]++|\\++(?![\"']))+"
+    ),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"(?i)((?:x-goog-api-key|x-api-key|api[_-]?key)[\"']?\s*[:=]\s*[\"']?)[^\s,;\"'&]+"),
+    re.compile(
+        r"(?i)((?:x-goog-api-key|x-api-key|api[_-]?key)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?)[^\s,;\"'&\\]+"
+    ),
     re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bxai-[A-Za-z0-9_-]{12,}\b"),
@@ -152,7 +164,11 @@ def redact_secrets(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
             out = out.replace(sec, "[REDACTED]")
             quoted = urllib.parse.quote(sec, safe="")
             if quoted and quoted != sec:
-                out = out.replace(quoted, "[REDACTED]")
+                pct_pat = "".join(
+                    f"(?i:{re.escape(tok)})" if tok.startswith("%") else re.escape(tok)
+                    for tok in re.findall(r"%[0-9A-F]{2}|.", quoted)
+                )
+                out = re.sub(pct_pat, "[REDACTED]", out)
     for pat in _REDACT_PATTERNS:
         if pat.groups >= 1:
             out = pat.sub(r"\1[REDACTED]", out)
@@ -164,7 +180,10 @@ def redact_secrets(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
 def validate_norm1000_value(val: Any, name: str = "coord") -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"COORD_INVALID: {name} must be a non-bool finite number in [0, 1000]")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError:
+        raise ValueError(f"COORD_INVALID: {name} out of norm1000 range [0, 1000] (overflow)") from None
     if not math.isfinite(fval) or not (0.0 <= fval <= 1000.0):
         raise ValueError(f"COORD_INVALID: {name}={val!r} out of norm1000 range [0, 1000]")
     return fval
@@ -184,7 +203,7 @@ def validate_provider_base_url(provider_id: str, raw_url: str) -> str:
         raise PlannerError("PROVIDER_URL_INVALID", f"Unsupported URL scheme '{scheme}' for '{provider_id}'")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise PlannerError("PROVIDER_URL_INVALID", "Embedded credentials in provider URL are forbidden")
-    if parsed.fragment:
+    if parsed.fragment or "#" in url:
         raise PlannerError("PROVIDER_URL_INVALID", "URL fragments are forbidden in provider base URL")
     if not parsed.hostname:
         raise PlannerError("PROVIDER_URL_INVALID", f"Missing hostname in provider URL for '{provider_id}'")
@@ -195,7 +214,7 @@ def validate_provider_base_url(provider_id: str, raw_url: str) -> str:
             "SECRET_IN_URL_FORBIDDEN",
             f"Refusing secret query parameter(s) {bad_qs} in provider URL",
         )
-    if parsed.query:
+    if parsed.query or "?" in url:
         raise PlannerError("PROVIDER_URL_INVALID", "Query strings are forbidden in provider base URL")
     if scheme == "http":
         if provider_id != "local_openai_compat" or not is_loopback_host(parsed.hostname):
@@ -217,7 +236,7 @@ def _reject_lease_or_bypass(obj: Any, where: str = "plan", _depth: int = 0) -> N
             raise PlannerError("PLAN_INVALID", f"Plan exceeds max nesting depth at {path}")
         if isinstance(node, dict):
             for k, v in node.items():
-                clean_k = _strip_invisible(str(k)).strip()
+                clean_k = _strip_invisible(unicodedata.normalize("NFKC", str(k))).strip()
                 snake_k = _norm_key_snake(clean_k)
                 compact_k = snake_k.replace("_", "")
                 if snake_k in _FORBIDDEN_PLAN_KEYS or compact_k in _FORBIDDEN_PLAN_KEYS_COMPACT:
@@ -246,20 +265,36 @@ def _validate_plan_coords(plan: dict[str, Any]) -> None:
                 if isinstance(raw_space, str) and raw_space.strip()
                 else inherited_space
             )
+            if cur_space not in _VALID_COORD_SPACES:
+                raise ValueError(f"COORD_INVALID: unsupported coord_space {cur_space!r}")
             if cur_space == "norm1000":
                 for k in ("x", "y", "x1", "y1", "x2", "y2"):
                     if k in node and node[k] is not None:
                         validate_norm1000_value(node[k], k)
-                if "bounds" in node and node["bounds"] is not None:
-                    b = node["bounds"]
-                    if not isinstance(b, list) or len(b) != 4:
-                        raise ValueError("COORD_INVALID: bounds must be a 4-element array in norm1000")
-                    for idx, bv in enumerate(b):
-                        validate_norm1000_value(bv, f"bounds[{idx}]")
-            elif "bounds" in node and node["bounds"] is not None:
+            if "bounds" in node and node["bounds"] is not None:
                 b = node["bounds"]
                 if not isinstance(b, list) or len(b) != 4:
-                    raise ValueError("COORD_INVALID: bounds must be a 4-element array")
+                    raise ValueError(
+                        "COORD_INVALID: bounds must be a 4-element array in norm1000"
+                        if cur_space == "norm1000"
+                        else "COORD_INVALID: bounds must be a 4-element array"
+                    )
+                vals: list[float] = []
+                for idx, bv in enumerate(b):
+                    if cur_space == "norm1000":
+                        vals.append(validate_norm1000_value(bv, f"bounds[{idx}]"))
+                    else:
+                        if isinstance(bv, bool) or not isinstance(bv, (int, float)):
+                            raise ValueError(f"COORD_INVALID: bounds[{idx}] must be a non-bool finite number")
+                        try:
+                            fbv = float(bv)
+                        except OverflowError:
+                            raise ValueError(f"COORD_INVALID: bounds[{idx}] must be a non-bool finite number") from None
+                        if not math.isfinite(fbv):
+                            raise ValueError(f"COORD_INVALID: bounds[{idx}] must be a non-bool finite number")
+                        vals.append(fbv)
+                if vals[2] < vals[0] or vals[3] < vals[1]:
+                    raise ValueError("COORD_INVALID: bounds must satisfy x2 >= x1 and y2 >= y1")
             for v in node.values():
                 _walk(v, cur_space, depth + 1)
         elif isinstance(node, list):
@@ -271,6 +306,11 @@ def _validate_plan_coords(plan: dict[str, Any]) -> None:
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
         raise PlannerError(
             "PROVIDER_REDIRECT_FORBIDDEN",
             "Provider HTTP redirect refused to prevent credential forwarding or downgrade",
@@ -409,18 +449,19 @@ class HttpBYOKPlanner:
                 else self.profile.default_base_url
             )
         )
-        if (
-            isinstance(timeout_s, bool)
-            or not isinstance(timeout_s, (int, float))
-            or not math.isfinite(float(timeout_s))
-            or float(timeout_s) <= 0.0
-        ):
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+            raise PlannerError("PROVIDER_CONFIG_INVALID", "timeout_s must be a finite positive number")
+        try:
+            timeout_f = float(timeout_s)
+        except OverflowError:
+            raise PlannerError("PROVIDER_CONFIG_INVALID", "timeout_s must be a finite positive number") from None
+        if not math.isfinite(timeout_f) or timeout_f <= 0.0:
             raise PlannerError("PROVIDER_CONFIG_INVALID", "timeout_s must be a finite positive number")
         if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes <= 0:
             raise PlannerError("PROVIDER_CONFIG_INVALID", "max_response_bytes must be a positive integer")
         self.base_url = validate_provider_base_url(provider_id, raw_base)
         self._api_key = resolved_key
-        self.timeout_s = float(timeout_s)
+        self.timeout_s = timeout_f
         self.max_response_bytes = max_response_bytes
         self.ca_file = ca_file
 
@@ -516,10 +557,14 @@ class HttpBYOKPlanner:
         req = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
         ctx = ssl.create_default_context(cafile=self.ca_file) if self.ca_file else ssl.create_default_context()
         extra_sec = (self._api_key,) if self._api_key else ()
-        opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ctx),
-            _NoRedirectHandler(),
-        )
+        handlers: list[Any] = []
+        if self.profile.provider_id == "local_openai_compat":
+            parsed_ep = urllib.parse.urlsplit(endpoint)
+            if parsed_ep.hostname and is_loopback_host(parsed_ep.hostname):
+                handlers.append(urllib.request.ProxyHandler({}))
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        handlers.append(_NoRedirectHandler())
+        opener = urllib.request.build_opener(*handlers)
         try:
             with opener.open(req, timeout=self.timeout_s) as resp:
                 raw = _read_bounded_bytes(resp, self.max_response_bytes)

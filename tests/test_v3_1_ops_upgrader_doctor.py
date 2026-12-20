@@ -720,6 +720,201 @@ class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
             self.assertTrue(any("chaos-control.service" in " ".join(c) for c in recorded))
             self.assertFalse(any("chaos-terminal" in " ".join(c) for c in recorded))
 
+    def test_07_upgrader_build_apk_and_doctor_security_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+
+            # 1. upgrade-desktop.sh EXCLUDED_DIRS matches verify_desktop_bundle byte-for-byte
+            upgrader_txt = (REPO_ROOT / "upgrade-desktop.sh").read_text(encoding="utf-8")
+            import re as _re
+            blocks = _re.findall(r"EXCLUDED_DIRS = \{[^}]+\}", upgrader_txt)
+            self.assertEqual(len(blocks), 2)
+            for blk in blocks:
+                ns: dict[str, object] = {}
+                exec(blk, ns)
+                self.assertEqual(ns["EXCLUDED_DIRS"], verify_bundle.EXCLUDED_DIRS)
+
+            # 2. upgrade-desktop.sh rejects APP_VERSION AugAssign and whitespace-padded APP_VERSION
+            for bad_ver_src in (
+                'APP_VERSION = "4.0.0"\nAPP_VERSION += "-dirty"\n',
+                'APP_VERSION = " 4.0.0 "\n',
+            ):
+                bad_bundle = tmp / f"bad_ver_{hash(bad_ver_src) & 0xffff}"
+                verify_bundle.build_desktop_bundle(REPO_ROOT, bad_bundle)
+                ver_file = bad_bundle / "core" / "version.py"
+                ver_file.write_text(bad_ver_src, encoding="utf-8")
+                # Update SHA256SUMS.txt so version parser is what rejects it
+                lines = []
+                sums_p = bad_bundle / "SHA256SUMS.txt"
+                for ln in sums_p.read_text(encoding="utf-8").splitlines():
+                    if ln.endswith("core/version.py"):
+                        digest = hashlib.sha256(ver_file.read_bytes()).hexdigest()
+                        lines.append(f"{digest}  core/version.py")
+                    else:
+                        lines.append(ln)
+                sums_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", str(bad_bundle / "upgrade-desktop.sh"), "--source-dir", str(bad_bundle), "--verify-only"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=f"Accepted bad version src: {bad_ver_src!r}")
+
+            # 3. build-apk.sh fails closed on non-executable explicit ZIPALIGN_BIN / APKSIGNER_BIN and >16 MiB Shizuku JAR
+            fake_sdk = tmp / "sdk"
+            bt = fake_sdk / "build-tools" / "35.0.0"
+            plat = fake_sdk / "platforms" / "android-35"
+            bt.mkdir(parents=True)
+            plat.mkdir(parents=True)
+            for tool in ("aidl", "aapt2", "d8", "zipalign", "apksigner"):
+                tp = bt / tool
+                tp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(tp, 0o755)
+            (plat / "android.jar").write_bytes(b"")
+
+            fake_path_bin = tmp / "pathbin"
+            fake_path_bin.mkdir()
+            for tool in ("zipalign", "apksigner"):
+                fp = fake_path_bin / tool
+                fp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(fp, 0o755)
+
+            shizuku_dir = tmp / "shizuku"
+            shizuku_dir.mkdir()
+            for j in ("shizuku-aidl.jar", "shizuku-api.jar", "shizuku-provider.jar", "shizuku-shared.jar"):
+                (shizuku_dir / j).write_bytes(b"small")
+
+            bad_zipalign = tmp / "nonexec_zipalign"
+            bad_zipalign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(bad_zipalign, 0o644)
+            env_za = dict(os.environ)
+            env_za.update({
+                "ANDROID_SDK_ROOT": str(fake_sdk),
+                "SHIZUKU_LIBS_DIR": str(shizuku_dir),
+                "ZIPALIGN_BIN": str(bad_zipalign),
+                "PATH": f"{fake_path_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            })
+            p_za = subprocess.run(
+                ["bash", str(REPO_ROOT / "android-app" / "build-apk.sh"), "--verify-only"],
+                env=env_za,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_za.returncode, 0)
+            self.assertIn("Overridden ZIPALIGN_BIN not found or not executable", p_za.stderr)
+
+            # APKSIGNER_BIN check block fails closed without falling back to PATH
+            apk_sh = (REPO_ROOT / "android-app" / "build-apk.sh").read_text(encoding="utf-8")
+            self.assertIn("Overridden APKSIGNER_BIN not found or not executable", apk_sh)
+            m_as = _re.search(r'if \[\[ -n "\$\{APKSIGNER_BIN:-\}" \]\]; then.*?^fi', apk_sh, _re.S | _re.M)
+            self.assertIsNotNone(m_as)
+            assert m_as is not None
+            bad_apksigner = tmp / "nonexec_apksigner"
+            bad_apksigner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(bad_apksigner, 0o644)
+            env_as = dict(os.environ)
+            env_as.update({
+                "APKSIGNER_BIN": str(bad_apksigner),
+                "PATH": f"{fake_path_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            })
+            p_as = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'BT_DIR="{bt}"\n{m_as.group(0)}'],
+                env=env_as,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_as.returncode, 0)
+            self.assertIn("Overridden APKSIGNER_BIN not found or not executable", p_as.stderr)
+
+            # Oversized (>16 MiB) Shizuku JAR rejected before staging copy
+            with (shizuku_dir / "shizuku-aidl.jar").open("wb") as fh:
+                fh.truncate(16 * 1024 * 1024 + 1)
+            env_sz = dict(os.environ)
+            env_sz.update({
+                "ANDROID_SDK_ROOT": str(fake_sdk),
+                "SHIZUKU_LIBS_DIR": str(shizuku_dir),
+            })
+            p_sz = subprocess.run(
+                ["bash", str(REPO_ROOT / "android-app" / "build-apk.sh"), "--verify-only"],
+                env=env_sz,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_sz.returncode, 0)
+            self.assertIn("exceeds 16777216 bytes", p_sz.stderr)
+
+            # 4. _scrub_doctor_text redacts underscore-joined hex secrets (key_<64hex>, token_<64hex>)
+            hex64 = "a1b2c3d4" * 8
+            self.assertEqual(sealer_cli._scrub_doctor_text(f"key_{hex64}"), "key_[REDACTED_HEX]")
+            self.assertEqual(sealer_cli._scrub_doctor_text(f"token_{hex64}"), "token_[REDACTED_HEX]")
+            self.assertEqual(sealer_cli._scrub_doctor_text("kid=a1b2c3d4e5f67890"), "kid=a1b2c3d4e5f67890")
+
+            # 5. _doctor_check_secrets_permissions flags arbitrary symlinks inside sec_dir
+            sec_sym = tmp / "sec_sym"
+            sec_sym.mkdir(mode=0o700)
+            os.chmod(sec_sym, 0o700)
+            outside = tmp / "outside_target.txt"
+            outside.write_text("x", encoding="utf-8")
+            (sec_sym / "rogue_link.json").symlink_to(outside)
+            sym_chk = sealer_cli._doctor_check_secrets_permissions(sec_sym)
+            self.assertEqual(sym_chk["status"], "fail")
+            self.assertIn("rogue_link.json", sym_chk["detail"])
+
+            # 6. _doctor_check_spki_and_vault handles FileNotFoundError raised by lstat()
+            orig_lstat = Path.lstat
+            def _vanish_reg(self: Path, *args, **kwargs):
+                if self.name == "registry.json":
+                    raise FileNotFoundError(str(self))
+                return orig_lstat(self, *args, **kwargs)
+            with mock.patch.object(Path, "lstat", _vanish_reg):
+                chk_v, _ = sealer_cli._doctor_check_spki_and_vault(sec_sym)
+            self.assertEqual(chk_v["status"], "fail")
+            self.assertIn("Missing owner vault/registry file", chk_v["detail"])
+
+            # 7. _read_text_and_chmod_0600 reads + tightens 0644 -> 0600 and rejects symlinks
+            f_tok = tmp / "tok.txt"
+            f_tok.write_text("secret-value\n", encoding="utf-8")
+            os.chmod(f_tok, 0o644)
+            self.assertEqual(sealer_cli._read_text_and_chmod_0600(f_tok, label="tok"), "secret-value\n")
+            self.assertEqual(os.stat(f_tok).st_mode & 0o777, 0o600)
+            f_sym = tmp / "tok_sym.txt"
+            f_sym.symlink_to(f_tok)
+            with self.assertRaises(ValueError):
+                sealer_cli._read_text_and_chmod_0600(f_sym, label="tok")
+
+            # 8. _parse_task_json_inline rejects NaN, Infinity, duplicate keys, and NFKC secret/bypass keys
+            for bad_json in (
+                '{"steps": [{"x": NaN}]}',
+                '{"steps": [{"x": Infinity}]}',
+                '{"steps": [], "steps": []}',
+                '{"\uff41\uff50\uff49\uff3f\uff4b\uff45\uff59": "s"}',
+                '{"\uff43\uff4f\uff4e\uff46\uff49\uff52\uff4d\uff3f\uff52\uff49\uff53\uff4b\uff59": true}',
+            ):
+                with self.assertRaises(ValueError, msg=f"Accepted bad inline task JSON: {bad_json}"):
+                    sealer_cli._parse_task_json_inline(bad_json)
+
+            # 9. _discover_android_toolchain prefers pinned 35.0.0/android-35 over newer versions
+            sdk_pref = tmp / "sdk_pref"
+            for bt_ver in ("35.0.0", "36.0.0"):
+                d = sdk_pref / "build-tools" / bt_ver
+                d.mkdir(parents=True)
+                for tool in ("aapt2", "d8", "aidl"):
+                    (d / tool).write_text("", encoding="utf-8")
+            for plat_ver in ("android-35", "android-36"):
+                d = sdk_pref / "platforms" / plat_ver
+                d.mkdir(parents=True)
+                (d / "android.jar").write_bytes(b"")
+            with mock.patch.dict(
+                os.environ,
+                {"ANDROID_SDK_ROOT": str(sdk_pref), "SHIZUKU_LIBS_DIR": str(shizuku_dir)},
+                clear=True,
+            ):
+                tc = sealer_cli._discover_android_toolchain()
+            self.assertIsNotNone(tc)
+            assert tc is not None
+            self.assertEqual(Path(tc["ANDROID_BUILD_TOOLS_DIR"]).name, "35.0.0")
+            self.assertEqual(Path(tc["ANDROID_PLATFORM_JAR"]).parent.name, "android-35")
+
 
 if __name__ == "__main__":
     unittest.main()
