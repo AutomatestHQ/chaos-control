@@ -344,15 +344,23 @@ class DeviceRegistry:
             if not isinstance(named, dict):
                 raise cc.ChaosSecurityError("REGISTRY_MALFORMED", "Invalid named_devices map in registry.json")
             for nkey, nval in named.items():
-                if not isinstance(nkey, str) or not NICKNAME_RE.fullmatch(nkey) or not isinstance(nval, dict):
+                if not isinstance(nkey, str) or nkey in VALID_SLOTS or not NICKNAME_RE.fullmatch(nkey) or not isinstance(nval, dict):
                     raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"Invalid named_devices entry {nkey!r}")
-                if nval.get("slot") not in VALID_SLOTS:
+                nslot = nval.get("slot")
+                if nslot not in VALID_SLOTS:
                     raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"Invalid slot in named_devices[{nkey!r}]")
+                nplat = nval.get("platform")
+                valid_plats = MOBILE_PLATFORMS if nslot == "mobile" else DESKTOP_PLATFORMS
+                if not isinstance(nplat, str) or nplat not in valid_plats:
+                    raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"Invalid platform in named_devices[{nkey!r}]")
                 prof = nval.get("device_profile")
-                if prof is not None and prof not in VALID_DEVICE_PROFILES:
+                expected_prof = f"{nslot}-{nplat}"
+                if prof is not None and prof != expected_prof:
                     raise cc.ChaosSecurityError(
                         "REGISTRY_MALFORMED", f"Invalid device_profile in named_devices[{nkey!r}]"
                     )
+                if nval.get("status") not in ("active", "revoked"):
+                    raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"Invalid status in named_devices[{nkey!r}]")
                 sub_id = nval.get("subslot_device_id")
                 if sub_id is not None and (
                     not isinstance(sub_id, str)
@@ -362,8 +370,26 @@ class DeviceRegistry:
                     raise cc.ChaosSecurityError(
                         "REGISTRY_MALFORMED", f"Invalid subslot_device_id in named_devices[{nkey!r}]"
                     )
-                if nval.get("nickname") != nkey or not isinstance(nval.get("spki_sha256"), str):
+                spki_hex = nval.get("spki_sha256")
+                spki_b64 = nval.get("device_spki_b64")
+                if (
+                    nval.get("nickname") != nkey
+                    or not isinstance(spki_hex, str)
+                    or not re.fullmatch(r"^[0-9a-f]{64}$", spki_hex)
+                    or not isinstance(spki_b64, str)
+                ):
                     raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"Malformed named_devices[{nkey!r}] fields")
+                try:
+                    raw_spki = base64.b64decode(spki_b64.encode("ascii"), validate=True)
+                except Exception as exc:
+                    raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"Bad SPKI in named_devices[{nkey!r}]") from exc
+                if hashlib.sha256(raw_spki).hexdigest() != spki_hex:
+                    raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"SPKI digest mismatch in named_devices[{nkey!r}]")
+                aliases_val = nval.get("aliases")
+                if aliases_val is not None and (
+                    not isinstance(aliases_val, list) or not all(isinstance(a, str) for a in aliases_val)
+                ):
+                    raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"Invalid aliases in named_devices[{nkey!r}]")
 
     def _load_or_init(self) -> dict[str, Any]:
         if os.path.lexists(self.path):
@@ -516,7 +542,7 @@ class DeviceRegistry:
         clean_subslot = validate_subslot_device_id(subslot_device_id or "")
 
         for other_entry in self._iter_other_active_entries(exclude_bucket="slots", exclude_key=clean_slot):
-            if other_entry.get("nickname") == clean_nick:
+            if other_entry.get("nickname") == clean_nick or other_entry.get("subslot_device_id") == clean_nick:
                 raise cc.ChaosSecurityError(
                     "NICKNAME_CONFLICT",
                     f"Nickname '{clean_nick}' is already bound to active '{other_entry.get('slot')}' device",
@@ -526,7 +552,11 @@ class DeviceRegistry:
                     "SPKI_CONFLICT",
                     "Enrolled devices cannot share the same hardware SPKI",
                 )
-            if clean_subslot and other_entry.get("subslot_device_id") == clean_subslot:
+            if clean_subslot and (
+                other_entry.get("subslot_device_id") == clean_subslot
+                or other_entry.get("nickname") == clean_subslot
+                or clean_subslot in (other_entry.get("aliases") or [])
+            ):
                 raise cc.ChaosSecurityError(
                     "SUBSLOT_ID_CONFLICT",
                     f"subslot_device_id '{clean_subslot}' is already bound to '{other_entry.get('nickname')}'",
@@ -538,13 +568,13 @@ class DeviceRegistry:
             if not rotate:
                 raise SlotOccupiedError(clean_slot, str(existing.get("nickname", clean_slot)))
             old_spki = str(existing.get("spki_sha256", "")).strip().lower()
-            if old_spki and old_spki not in self._data["revoked_spkis"]:
-                self._data["revoked_spkis"].append(old_spki)
             if old_spki == spki_sha:
                 raise cc.ChaosSecurityError(
                     "DEVICE_SPKI_REVOKED",
                     "Slot rotation requires a fresh device SPKI keypair distinct from the rotated key",
                 )
+            if old_spki and old_spki not in self._data["revoked_spkis"]:
+                self._data["revoked_spkis"].append(old_spki)
             self._data.setdefault("history", []).append({
                 "event": "rotated_out",
                 "slot": clean_slot,
@@ -553,17 +583,16 @@ class DeviceRegistry:
                 "at_ms": ts_ms,
             })
 
-        other_slot = "desktop" if clean_slot == "mobile" else "mobile"
-        other_slot_entry = self._data["slots"].get(other_slot)
         merged_aliases: list[str] = []
         seen_aliases: set[str] = {clean_nick}
         raw_aliases = list(aliases or []) + list(DEFAULT_SLOT_ALIASES[clean_slot])
-        other_aliases = (
-            {_normalize_alias(a) for a in other_slot_entry.get("aliases", [])}
-            | {str(other_slot_entry.get("nickname", ""))}
-            if isinstance(other_slot_entry, dict) and other_slot_entry.get("status") == "active"
-            else set()
-        )
+        other_aliases: set[str] = set()
+        for other_entry in self._iter_other_active_entries(exclude_bucket="slots", exclude_key=clean_slot):
+            other_aliases.update(_normalize_alias(a) for a in (other_entry.get("aliases") or []))
+            if other_entry.get("nickname"):
+                other_aliases.add(str(other_entry["nickname"]))
+            if other_entry.get("subslot_device_id"):
+                other_aliases.add(str(other_entry["subslot_device_id"]))
         for raw_a in raw_aliases:
             norm_a = _normalize_alias(raw_a)
             if norm_a and norm_a not in seen_aliases and norm_a not in other_aliases:
@@ -618,11 +647,16 @@ class DeviceRegistry:
         clean_platform = (platform or "").strip().lower()
         resolved_profile = self._validate_profile_arg(clean_slot, clean_platform, device_profile)
         clean_nick = validate_nickname(nickname)
+        if clean_nick in VALID_SLOTS:
+            raise cc.ChaosSecurityError(
+                "NICKNAME_RESERVED",
+                f"Nickname '{clean_nick}' is reserved for canonical slot names {VALID_SLOTS}",
+            )
         clean_spki_b64, spki_sha = self._validate_spki_and_sha(device_spki_b64)
         clean_subslot = validate_subslot_device_id(subslot_device_id or clean_nick)
 
         for other_entry in self._iter_other_active_entries(exclude_bucket="named_devices", exclude_key=clean_nick):
-            if other_entry.get("nickname") == clean_nick:
+            if other_entry.get("nickname") == clean_nick or other_entry.get("subslot_device_id") == clean_nick:
                 raise cc.ChaosSecurityError(
                     "NICKNAME_CONFLICT",
                     f"Nickname '{clean_nick}' is already bound to active '{other_entry.get('slot')}' device",
@@ -632,7 +666,11 @@ class DeviceRegistry:
                     "SPKI_CONFLICT",
                     "Enrolled devices cannot share the same hardware SPKI",
                 )
-            if clean_subslot and other_entry.get("subslot_device_id") == clean_subslot:
+            if clean_subslot and (
+                other_entry.get("subslot_device_id") == clean_subslot
+                or other_entry.get("nickname") == clean_subslot
+                or clean_subslot in (other_entry.get("aliases") or [])
+            ):
                 raise cc.ChaosSecurityError(
                     "SUBSLOT_ID_CONFLICT",
                     f"subslot_device_id '{clean_subslot}' is already bound to '{other_entry.get('nickname')}'",
@@ -645,13 +683,13 @@ class DeviceRegistry:
             if not rotate:
                 raise SlotOccupiedError(clean_slot, clean_nick)
             old_spki = str(existing.get("spki_sha256", "")).strip().lower()
-            if old_spki and old_spki not in self._data["revoked_spkis"]:
-                self._data["revoked_spkis"].append(old_spki)
             if old_spki == spki_sha:
                 raise cc.ChaosSecurityError(
                     "DEVICE_SPKI_REVOKED",
                     "Device rotation requires a fresh device SPKI keypair distinct from the rotated key",
                 )
+            if old_spki and old_spki not in self._data["revoked_spkis"]:
+                self._data["revoked_spkis"].append(old_spki)
             self._data.setdefault("history", []).append({
                 "event": "rotated_out",
                 "slot": clean_slot,
@@ -741,9 +779,18 @@ class DeviceRegistry:
                 f"No active enrolled device matched {nickname_or_slot!r}",
             )
         bucket, key, entry = located
+        if bucket == "named_devices" and clean_new in VALID_SLOTS:
+            raise cc.ChaosSecurityError(
+                "NICKNAME_RESERVED",
+                f"Nickname '{clean_new}' is reserved for canonical slot names {VALID_SLOTS}",
+            )
         slot_name = str(entry["slot"])
         for other_entry in self._iter_other_active_entries(exclude_bucket=bucket, exclude_key=key):
-            if other_entry.get("nickname") == clean_new:
+            if (
+                other_entry.get("nickname") == clean_new
+                or other_entry.get("subslot_device_id") == clean_new
+                or clean_new in (other_entry.get("aliases") or [])
+            ):
                 raise cc.ChaosSecurityError(
                     "NICKNAME_CONFLICT",
                     f"Nickname '{clean_new}' is already bound to active '{other_entry.get('slot')}' device",

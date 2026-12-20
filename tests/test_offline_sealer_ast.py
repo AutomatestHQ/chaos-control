@@ -52,7 +52,7 @@ class OfflineDriveSealerAstTests(unittest.TestCase):
 
     def test_build_and_seal_single_wave_desktop_and_mobile(self) -> None:
         sealer = _load_sealer()
-        priv_pem, spki_der = cc.generate_p256_keypair(backend="cryptography")
+        priv_pem, spki_der = cc.generate_p256_keypair()
         owner_hash = hashlib.sha256(spki_der).hexdigest()
         vault = {
             "kid": owner_hash[:16],

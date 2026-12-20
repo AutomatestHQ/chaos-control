@@ -99,8 +99,13 @@ _PHONE_RE = re.compile(
     r"|(?<![A-Za-z0-9])\+\d{7,15}(?![A-Za-z0-9])"
 )
 _INLINE_KV_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|passcode|otp|totp|token|api[_-]?key|secret)\s*[:=]\s*([^\s,;\"']+)"
+    r"""(?i)\b(password|passwd|passcode|otp|totp|pin|cvv|cvc|cookie|ssn|token|api[_-]?key|secret)\s*[:=]\s*(?:(["'])([^"']+)\2|([^\s,;\"']+))"""
 )
+_BASIC_AUTH_RE = re.compile(r"(?i)\b(basic)\s+[A-Za-z0-9+/=]{8,}")
+_RAW_UDID_RE = re.compile(
+    r"(?i)\b(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
+)
+_MAX_ANTIPATTERNS = 50
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -216,6 +221,8 @@ def _strategy_fingerprint(strategy: dict[str, Any]) -> str:
 def _scrub_locator_text(val: str) -> str:
     out = _scrub_string(val)
     out = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
+    out = _BASIC_AUTH_RE.sub(r"\1 [REDACTED]", out)
+    out = _RAW_UDID_RE.sub("[REDACTED_UDID]", out)
     out = _PHONE_RE.sub("[REDACTED_PHONE]", out)
     return out
 
@@ -492,6 +499,8 @@ class LearningEngine:
                             "demoted_at_ms": ts_ms,
                             "last_failed_at_ms": ts_ms,
                         })
+                        if len(existing_anti) > _MAX_ANTIPATTERNS:
+                            del existing_anti[:-_MAX_ANTIPATTERNS]
             prev_hits = (
                 int(prev_primary.get("success_count", 0))
                 if isinstance(prev_primary, dict) and prev_primary.get("fingerprint") == fp
@@ -638,10 +647,10 @@ class LearningEngine:
 
         locators[loc_key] = entry
         if len(locators) > _MAX_THREE_TIER_LOCATORS:
-            oldest_keys = sorted(
-                locators.keys(),
-                key=lambda k: int((locators[k] or {}).get("updated_at_ms", 0)),
-            )[: len(locators) - _MAX_THREE_TIER_LOCATORS]
+            def _safe_ts(key: str) -> int:
+                raw_ts = (locators[key] or {}).get("updated_at_ms", 0) if isinstance(locators[key], dict) else 0
+                return raw_ts if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) else 0
+            oldest_keys = sorted(locators.keys(), key=_safe_ts)[: len(locators) - _MAX_THREE_TIER_LOCATORS]
             for old_k in oldest_keys:
                 locators.pop(old_k, None)
 

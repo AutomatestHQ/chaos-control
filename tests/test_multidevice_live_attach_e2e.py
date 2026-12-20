@@ -65,7 +65,7 @@ class Wave2MultiDeviceAndIosTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_multi_device_registry_ios_android_desktop_routing(self) -> None:
-        priv_pem, spki_der = cc.generate_p256_keypair(backend="cryptography")
+        priv_pem, spki_der = cc.generate_p256_keypair()
         owner_hash = hashlib.sha256(spki_der).hexdigest()
         vault = {
             "kid": owner_hash[:16],
@@ -78,9 +78,9 @@ class Wave2MultiDeviceAndIosTests(unittest.TestCase):
         }
         reg_path = self.tmp_dir / "registry.json"
         reg = dr.DeviceRegistry(vault, reg_path)
-        _, dev1_spki = cc.generate_p256_keypair(backend="cryptography")
-        _, dev2_spki = cc.generate_p256_keypair(backend="cryptography")
-        _, dev3_spki = cc.generate_p256_keypair(backend="cryptography")
+        _, dev1_spki = cc.generate_p256_keypair()
+        _, dev2_spki = cc.generate_p256_keypair()
+        _, dev3_spki = cc.generate_p256_keypair()
         reg.enroll_device(slot="mobile", nickname="android-1", platform="android", device_spki_b64=base64.b64encode(dev1_spki).decode("ascii"), device_profile="mobile-android")
         reg.enroll_device(slot="desktop", nickname="desk-linux", platform="linux", device_spki_b64=base64.b64encode(dev2_spki).decode("ascii"), device_profile="desktop-linux")
         reg.register_named_device(
@@ -110,6 +110,39 @@ class Wave2MultiDeviceAndIosTests(unittest.TestCase):
                 task={"cmd": "desktop.window_list"},
                 enforce_heartbeat=False,
             )
+
+        # R1-I1: rejected same-SPKI rotation must NOT poison revoked_spkis
+        with self.assertRaisesRegex(cc.ChaosSecurityError, "DEVICE_SPKI_REVOKED"):
+            reg.register_named_device(
+                slot="mobile",
+                nickname="iphone-lab",
+                platform="ios",
+                device_spki_b64=base64.b64encode(dev3_spki).decode("ascii"),
+                device_profile="mobile-ios",
+                subslot_device_id="ios-lab-01",
+                rotate=True,
+            )
+        self.assertNotIn(hashlib.sha256(dev3_spki).hexdigest(), reg._data["revoked_spkis"])
+
+        # R1-I4: reserved slot names rejected for named_devices
+        _, dev4_spki = cc.generate_p256_keypair()
+        with self.assertRaisesRegex(cc.ChaosSecurityError, "NICKNAME_RESERVED"):
+            reg.register_named_device(
+                slot="mobile",
+                nickname="mobile",
+                platform="ios",
+                device_spki_b64=base64.b64encode(dev4_spki).decode("ascii"),
+                device_profile="mobile-ios",
+            )
+
+        # R1-I5: shared reverse-DNS bundle ID routes cleanly to explicit iOS target
+        ios_bundle = nr.resolve_target_device(
+            reg,
+            target="iphone-lab",
+            task={"cmd": "ui.tap", "package": "com.example.app"},
+            enforce_heartbeat=False,
+        )
+        self.assertEqual(ios_bundle["nickname"], "iphone-lab")
 
     def test_ios_companion_live_attach_cert_warning_and_zero_xcodebuild(self) -> None:
         fake_udid = "00000000-000000000000TEST"
@@ -215,7 +248,30 @@ class Wave2MultiDeviceAndIosTests(unittest.TestCase):
         self.assertEqual(relay._sanitize_subslot_device_id("ios-lab-01"), "ios-lab-01")
         self.assertFalse(relay._sanitize_subslot_device_id("00008110-001234567890001E"))
         self.assertEqual(relay._sanitize_wda_cert_days_remaining(1.5), 1.5)
+        self.assertEqual(relay._sanitize_wda_cert_days_remaining(-0.5), -0.5)
         self.assertIsNone(relay._sanitize_wda_cert_days_remaining(True))
+
+        # R1-I2: quoted KV secrets, Basic auth, and raw UDID scrubbed in 3-tier locators
+        eng = le.LearningEngine(self.tmp_dir / "learning_r1")
+        scrubbed = eng.record_three_tier_locator(
+            "ios",
+            "com.example.app",
+            "0123456789abcdef",
+            'tap password="secret-pw" Basic dXNlcjpwYXNz 00008110-001234567890001E',
+            tier1_a11y={"strategy": "ACCESSIBILITY_ID", "value": "token='tok-val'"},
+        )
+        sdump = json.dumps(scrubbed)
+        for leak in ("secret-pw", "dXNlcjpwYXNz", "00008110-001234567890001E", "tok-val"):
+            self.assertNotIn(leak, sdump)
+
+        # R1-I6: camelCase wdaLocalPort honored on non-8100 port
+        probed_ports: list[int] = []
+        b2 = ic.IosCompanionBridge(
+            discovery_fn=lambda: [{"udid": "00000000-000000000000PORT", "wdaLocalPort": 8107}],
+            status_probe_fn=lambda port: (probed_ports.append(port) or {"ok": True, "ready": True, "port": port}),
+        )
+        b2.readiness_snapshot()
+        self.assertEqual(probed_ports, [8107])
 
 
 @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17 required")

@@ -34,6 +34,7 @@ MAX_STATUS_RESPONSE_BYTES = 65_536
 
 _UDID_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,127}$")
 _XCTRACE_DEVICE_RE = re.compile(r"^.+?\s+\([0-9][0-9A-Za-z. -]*\)\s+\(([A-Za-z0-9-]{8,128})\)\s*$")
+_XCTRACE_MAC_HOST_RE = re.compile(r"(?i)^(?:macbook|imac|mac\s+(?:mini|studio|pro))\b")
 
 
 def validate_wda_port(port: Any) -> int:
@@ -118,7 +119,7 @@ def _parse_xctrace_devices(stdout: str) -> list[dict[str, str]]:
         if not in_devices or not line:
             continue
         m = _XCTRACE_DEVICE_RE.fullmatch(line)
-        if m:
+        if m and not _XCTRACE_MAC_HOST_RE.match(line):
             out.append({"udid": m.group(1), "transport": "usb"})
     return out
 
@@ -344,7 +345,12 @@ class IosCompanionBridge:
                 "error": "capabilities must be a JSON object",
             }
 
-        raw_port = merged_args.get("wda_local_port")
+        raw_port = None
+        for pk in ("wda_local_port", "wda_port", "wdaLocalPort"):
+            if pk in merged_args and merged_args[pk] is not None:
+                raw_port = merged_args[pk]
+                break
+        merged_args.pop("wdaLocalPort", None)
         try:
             req_port = validate_wda_port(self.wda_local_port if raw_port is None else raw_port)
         except ValueError as exc:
@@ -370,9 +376,12 @@ class IosCompanionBridge:
             blocked_apps=tuple(blocked_apps),
         )
 
-    def readiness_snapshot(self) -> dict[str, Any]:
-        """Return secret-free iOS companion readiness summary (hashed UDID prefixes only)."""
+    def readiness_snapshot(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Return secret-free iOS companion readiness summary (hashed UDID prefixes only), TTL-cached."""
         now_ts = float(self._clock_fn())
+        cached = getattr(self, "_readiness_cache", None)
+        if not force_refresh and cached is not None and (now_ts - cached[0]) < 15.0:
+            return dict(cached[1])
         discovered = self.discover_devices()
         probe_cache: dict[int, bool] = {}
         ios_devices: list[dict[str, Any]] = []
@@ -385,7 +394,11 @@ class IosCompanionBridge:
             raw_transport = str(dev.get("transport") or "unknown").strip().lower()
             transport = raw_transport if raw_transport in ("usb", "wifi") else "unknown"
 
-            raw_port = dev.get("wda_local_port", dev.get("wda_port"))
+            raw_port = None
+            for pk in ("wda_local_port", "wda_port", "wdaLocalPort"):
+                if pk in dev and dev[pk] is not None:
+                    raw_port = dev[pk]
+                    break
             dev_port: int | None
             wda_ready = False
             try:
@@ -417,10 +430,12 @@ class IosCompanionBridge:
                 }
             )
 
-        return {
+        snap = {
             "ios_companion_ready": any_wda_ready,
             "ios_device_count": len(ios_devices),
             "wda_cert_days_remaining": min(cert_values) if cert_values else None,
             "wda_cert_expiring_soon": any_expiring,
             "ios_devices": ios_devices,
         }
+        self._readiness_cache = (now_ts, dict(snap))
+        return snap

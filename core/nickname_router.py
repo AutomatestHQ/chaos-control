@@ -217,7 +217,7 @@ def _infer_required_slot_and_profile(
     if needs_ios:
         return ("mobile", "mobile-ios")
     if pkg_hint and _ANDROID_REVERSE_DNS_RE.fullmatch(pkg_hint):
-        return ("mobile", "mobile-android")
+        return ("mobile", None)
     if needs_desktop:
         return ("desktop", None)
     if needs_mobile:

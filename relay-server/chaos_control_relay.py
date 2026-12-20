@@ -226,20 +226,21 @@ def _sanitize_subslot_device_id(raw: Any) -> str | None:
 def _sanitize_wda_cert_days_remaining(raw: Any) -> int | float | None:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    if not math.isfinite(raw) or raw < 0 or raw > MAX_WDA_CERT_DAYS_REMAINING:
+    if not math.isfinite(raw) or raw < -MAX_WDA_CERT_DAYS_REMAINING or raw > MAX_WDA_CERT_DAYS_REMAINING:
         return None
     return raw
 
 
 def _attach_optional_device_fields(dst: dict[str, Any], src: dict[str, Any], slot: str) -> None:
+    plat = str(dst.get("platform") or src.get("platform") or "").strip().lower()
     prof = _sanitize_device_profile(src.get("device_profile"), slot)
-    if prof is not None:
+    if prof is not None and (not plat or prof == f"{slot}-{plat}"):
         dst["device_profile"] = prof
     sub_id = _sanitize_subslot_device_id(src.get("subslot_device_id"))
     if sub_id is not None:
         dst["subslot_device_id"] = sub_id
     wda_days = _sanitize_wda_cert_days_remaining(src.get("wda_cert_days_remaining"))
-    if wda_days is not None:
+    if wda_days is not None and plat != "android":
         dst["wda_cert_days_remaining"] = wda_days
 DEFAULT_MOBILE_CAPABILITIES = [
     "android-ui",

@@ -110,8 +110,15 @@ def seal_drive_queue_task(
     if not isinstance(vault_dict, dict):
         raise ValueError("vault_dict must be a dict")
     clean_slot = _validate_slot(target_slot)
-    if clean_slot == "mobile" and "waves" in inner_task:
-        raise ValueError("waves[] is forbidden directly on mobile slot")
+    if clean_slot == "mobile":
+        if "waves" in inner_task:
+            raise ValueError("waves[] is forbidden directly on mobile slot")
+        for s_idx, step in enumerate(inner_task.get("steps") or ()):
+            if isinstance(step, dict) and "waves" in step:
+                raise ValueError(f"waves[] is forbidden directly on mobile slot (steps[{s_idx}])")
+        for g_idx, grp in enumerate(inner_task.get("item_groups") or ()):
+            if isinstance(grp, dict) and "waves" in grp:
+                raise ValueError(f"waves[] is forbidden directly on mobile slot (item_groups[{g_idx}])")
     if "batch_timeout_ms" in inner_task and inner_task["batch_timeout_ms"] is not None:
         _validate_batch_timeout_ms(inner_task["batch_timeout_ms"])
 

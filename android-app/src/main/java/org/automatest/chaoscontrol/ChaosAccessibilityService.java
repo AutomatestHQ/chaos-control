@@ -126,7 +126,7 @@ public final class ChaosAccessibilityService extends AccessibilityService {
     }
 
     static String formatWakeDiagnostic(int displayId, int displayState, String surface) {
-        boolean stateKnown = displayState >= 0;
+        boolean stateKnown = displayState > Display.STATE_UNKNOWN;
         String normSurface = surface == null ? "" : surface.trim().toLowerCase(Locale.ROOT);
         String safeSurface = ShaftMcpMobileAdapter.MiniJson.stringify(normSurface, false);
         return "{\"display_id\":" + displayId
