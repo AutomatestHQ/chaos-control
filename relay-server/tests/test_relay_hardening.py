@@ -2295,6 +2295,128 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         finally:
             w_ph.close()
 
+    async def test_adv_r2_b1_reacquire_session_lock_and_nb1_terminal_pre_dispatch(self) -> None:
+        step = [{"cmd": "tap", "x": 12, "y": 24}]
+        ledger = self.state.passthrough_campaign_ledger
+
+        r_desk, w_desk = await _open_authed_ws(
+            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="rog", key_bytes=b"advr2-desk-16byt"
+        )
+        self._tasks.append(asyncio.create_task(self._consume_ws_close_only(r_desk)))
+        await _wait_until(self.state.is_desktop_ws_online)
+
+        def _desk_env(lease: dict[str, Any], sid: str = "s1") -> dict[str, Any]:
+            return {
+                "v": 3,
+                "version": "3.0",
+                "alg": "ECDSA-P256+AES-256-GCM",
+                "target_nickname": "rog",
+                "target_slot": "desktop",
+                "session_id": sid,
+                "steps_sha256": lease["steps_sha256"],
+                "ciphertext_b64": "AAAA",
+                "sig_b64": "BBBB",
+                "campaign_lease": lease,
+            }
+
+        c1_base = _make_test_campaign_lease("advr2-c1", step, wave_index=0, max_waves=3, now_ms=self.fake_now_ms)
+        c2_base = _make_test_campaign_lease("advr2-c2", step, wave_index=0, max_waves=1, now_ms=self.fake_now_ms)
+        w1_entered = asyncio.Event()
+        w1_release = asyncio.Event()
+        call_num = 0
+
+        async def _fake_send_slot_action(_st: Any, _slot: str, _env: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                return {"ok": False, "error": relay.DESKTOP_DISCONNECTED_MSG}
+            if call_num == 2:
+                w1_entered.set()
+                await w1_release.wait()
+                return {"ok": True}
+            return {"ok": True}
+
+        try:
+            with mock.patch.object(relay, "send_slot_action", side_effect=_fake_send_slot_action):
+                # Wave 0 fails pre-dispatch: lock released while session_key remains bound on rec
+                c0_code, _ = await asyncio.to_thread(
+                    _http_call, "POST", f"{self.base_url}/batch", _desk_env(c1_base)
+                )
+                self.assertEqual(c0_code, 200)
+                self.assertNotIn("desktop:s1", ledger._active_session_campaign)
+                self.assertEqual(ledger._entries[("desktop", "advr2-c1")]["session_key"], "desktop:s1")
+
+                # Wave 1 resumes and blocks mid-flight -> MUST re-acquire lock and reject competing C2 with 409
+                t1 = asyncio.create_task(
+                    asyncio.to_thread(
+                        _http_call, "POST", f"{self.base_url}/batch", _desk_env({**c1_base, "wave_index": 1})
+                    )
+                )
+                await asyncio.wait_for(w1_entered.wait(), timeout=2.0)
+                self.assertEqual(ledger._active_session_campaign.get("desktop:s1"), "advr2-c1")
+
+                cc_code, _ = await asyncio.to_thread(
+                    _http_call, "POST", f"{self.base_url}/batch", _desk_env(c2_base)
+                )
+                self.assertEqual(cc_code, 409)
+
+                w1_release.set()
+                c1_code, _ = await t1
+                self.assertEqual(c1_code, 200)
+                self.assertEqual(ledger._active_session_campaign.get("desktop:s1"), "advr2-c1")
+
+                # Wave 2 completes cleanly and releases lock
+                c2_code, _ = await asyncio.to_thread(
+                    _http_call, "POST", f"{self.base_url}/batch", _desk_env({**c1_base, "wave_index": 2})
+                )
+                self.assertEqual(c2_code, 200)
+                self.assertNotIn("desktop:s1", ledger._active_session_campaign)
+                self.assertTrue(ledger._entries[("desktop", "advr2-c1")].get("completed"))
+
+            # allow_pre_registered_once re-acquires unlocked session lock while uncompleted
+            unit = relay.CampaignLeaseLedger()
+            l_pre = _make_test_campaign_lease("advr2-pre", step, wave_index=0, max_waves=2, now_ms=self.fake_now_ms)
+            unit.register_or_verify_wave(l_pre, device_id="desktop", session_id="s-pre", now_ms=self.fake_now_ms, source="endpoint")
+            self.assertTrue(unit.release_session_on_pre_dispatch_failure("advr2-pre", device_id="desktop", session_id="s-pre", wave_index=0))
+            self.assertNotIn("desktop:s-pre", unit._active_session_campaign)
+            unit.register_or_verify_wave(
+                l_pre, device_id="desktop", session_id="s-pre", now_ms=self.fake_now_ms, source="batch", allow_pre_registered_once=True
+            )
+            self.assertEqual(unit._active_session_campaign.get("desktop:s-pre"), "advr2-pre")
+
+            # /rpc verify_active_step_lease re-acquires unlocked session lock while uncompleted, rejects completed
+            l_rpc = _make_test_campaign_lease("advr2-rpc", step, wave_index=0, max_waves=2, now_ms=self.fake_now_ms)
+            unit.register_or_verify_wave(l_rpc, device_id="desktop", session_id="s-rpc", now_ms=self.fake_now_ms, source="batch")
+            self.assertTrue(unit.release_session_on_pre_dispatch_failure("advr2-rpc", device_id="desktop", session_id="s-rpc", wave_index=0))
+            self.assertNotIn("desktop:s-rpc", unit._active_session_campaign)
+            unit.verify_active_step_lease(l_rpc, device_id="desktop", session_id="s-rpc", now_ms=self.fake_now_ms)
+            self.assertEqual(unit._active_session_campaign.get("desktop:s-rpc"), "advr2-rpc")
+
+            # NB#1: terminal wave pre-dispatch failure or disconnect unlocks WITHOUT marking completed=True
+            l_nb1 = _make_test_campaign_lease("advr2-nb1", step, wave_index=0, max_waves=1, now_ms=self.fake_now_ms)
+            rec_nb1 = unit.register_or_verify_wave(l_nb1, device_id="desktop", session_id="s-nb1", now_ms=self.fake_now_ms, source="batch")
+            reg_nb1 = (unit, str(rec_nb1["campaign_id"]), "desktop", "s-nb1", 0, 1)
+            relay._release_registered_lease(reg_nb1, None, pre_dispatch_failure=True)
+            self.assertNotIn("desktop:s-nb1", unit._active_session_campaign)
+            self.assertFalse(unit._entries[("desktop", "advr2-nb1")].get("completed", False))
+
+            l_nb1_disc = _make_test_campaign_lease("advr2-nb1-d", step, wave_index=0, max_waves=1, now_ms=self.fake_now_ms)
+            rec_disc = unit.register_or_verify_wave(l_nb1_disc, device_id="desktop", session_id="s-nb1-d", now_ms=self.fake_now_ms, source="batch")
+            reg_disc = (unit, str(rec_disc["campaign_id"]), "desktop", "s-nb1-d", 0, 1)
+            relay._release_registered_lease(reg_disc, {"ok": False, "error": relay.DESKTOP_DISCONNECTED_MSG})
+            self.assertNotIn("desktop:s-nb1-d", unit._active_session_campaign)
+            self.assertFalse(unit._entries[("desktop", "advr2-nb1-d")].get("completed", False))
+
+            # Completed campaign is NOT re-bound by verify_active_step_lease
+            l_done = _make_test_campaign_lease("advr2-done", step, wave_index=0, max_waves=1, now_ms=self.fake_now_ms)
+            unit.register_or_verify_wave(l_done, device_id="desktop", session_id="s-done", now_ms=self.fake_now_ms, source="batch")
+            self.assertTrue(unit.release_session_if_terminal("advr2-done", device_id="desktop", session_id="s-done", wave_index=0, max_waves=1))
+            with self.assertRaises(relay.CampaignBudgetConflictError):
+                unit.verify_active_step_lease(l_done, device_id="desktop", session_id="s-done", now_ms=self.fake_now_ms)
+            self.assertNotIn("desktop:s-done", unit._active_session_campaign)
+        finally:
+            w_desk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

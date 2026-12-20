@@ -164,15 +164,21 @@ public class R3JavaHarness {
         deltaDrag.put("dx", 200); deltaDrag.put("dy", 0);
         expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(deltaDrag), SecurityException.class, "x1, y1, x2, y2", "dx/dy-only drag");
 
-        Map<String, Object> floatDrag = new LinkedHashMap<>();
-        floatDrag.put("cmd", "ui.drag");
-        floatDrag.put("x1", 100.4); floatDrag.put("y1", 200.6);
-        floatDrag.put("x2", 450.4); floatDrag.put("y2", 200.4);
-        Map<String, Object> fdOut = ShaftMcpMobileAdapter.normalizeStepMap(floatDrag);
-        check(Long.valueOf(100L).equals(fdOut.get("x1")), "float drag x1 rounded");
-        check(Long.valueOf(201L).equals(fdOut.get("y1")), "float drag y1 rounded");
-        check(Long.valueOf(450L).equals(fdOut.get("x2")), "float drag x2 rounded");
-        check(Long.valueOf(200L).equals(fdOut.get("y2")), "float drag y2 rounded");
+        // ui.drag rejects fractional coords in default px space and preserves finite Double in explicit dp space
+        Map<String, Object> floatDragPx = new LinkedHashMap<>();
+        floatDragPx.put("cmd", "ui.drag");
+        floatDragPx.put("x1", 100.4); floatDragPx.put("y1", 200.6);
+        floatDragPx.put("x2", 450.4); floatDragPx.put("y2", 200.4);
+        expectThrows(() -> ShaftMcpMobileAdapter.normalizeStepMap(floatDragPx), SecurityException.class, "PAYLOAD_INVALID", "fractional px drag");
+
+        Map<String, Object> floatDragDp = new LinkedHashMap<>(floatDragPx);
+        floatDragDp.put("coord_space", "dp");
+        Map<String, Object> fdOut = ShaftMcpMobileAdapter.normalizeStepMap(floatDragDp);
+        check("dp".equals(fdOut.get("coord_space")), "dp drag coord_space");
+        check(Double.valueOf(100.4).equals(fdOut.get("x1")), "dp drag x1 Double");
+        check(Double.valueOf(200.6).equals(fdOut.get("y1")), "dp drag y1 Double");
+        check(Double.valueOf(450.4).equals(fdOut.get("x2")), "dp drag x2 Double");
+        check(Double.valueOf(200.4).equals(fdOut.get("y2")), "dp drag y2 Double");
 
         // 2. ui.double_tap
         Map<String, Object> dt = new LinkedHashMap<>();

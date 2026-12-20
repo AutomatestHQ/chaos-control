@@ -1655,7 +1655,6 @@ class CampaignLeaseLedger:
                 self._active_session_campaign[sess_key] = cid
             return _snapshot_lease_rec(rec)
 
-        bind_session = not existing.get("session_key") and bool(sess_key)
         if issued_at_ms != int(existing["issued_at_ms"]):
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: issued_at_ms mismatch on wave {wave_idx} for '{cid}'"
@@ -1693,7 +1692,7 @@ class CampaignLeaseLedger:
             and existing.get("pre_registered_wave0")
             and 0 not in existing.get("executed_waves", set())
         ):
-            if bind_session:
+            if sess_key:
                 existing["session_key"] = sess_key
                 self._active_session_campaign[sess_key] = cid
             if bind_steps_sha:
@@ -1710,7 +1709,7 @@ class CampaignLeaseLedger:
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: non-monotonic or out-of-range wave_index={wave_idx}"
             )
-        if bind_session:
+        if sess_key:
             existing["session_key"] = sess_key
             self._active_session_campaign[sess_key] = cid
         if bind_steps_sha:
@@ -1777,7 +1776,6 @@ class CampaignLeaseLedger:
             raise CampaignBudgetConflictError(
                 f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' is locked to a different session"
             )
-        bind_session = not existing.get("session_key") and bool(sess_key)
         _cid, pdig, lease_steps_sha, wave_idx, max_waves, issued_at_ms, expires_at_ms = (
             self._parse_and_validate_lease_fields(
                 lease_dict,
@@ -1799,7 +1797,7 @@ class CampaignLeaseLedger:
             raise CampaignBudgetConflictError("APPROVAL_BUDGET_EXCEEDED: invalid wave progression")
         if existing.get("completed"):
             raise CampaignBudgetConflictError(f"APPROVAL_BUDGET_EXCEEDED: campaign '{cid}' already completed")
-        if bind_session:
+        if sess_key:
             existing["session_key"] = sess_key
             self._active_session_campaign[sess_key] = cid
         existing["last_wave_index"] = wave_idx
@@ -2319,25 +2317,10 @@ def _release_registered_lease(
     if reg is None:
         return
     ledger, cid, dev_id, sid, wave_idx, max_waves = reg
-    complete = isinstance(result, dict) and result.get("campaign_complete") is True
-    released = ledger.release_session_if_terminal(
-        cid,
-        device_id=dev_id,
-        session_id=sid,
-        wave_index=wave_idx,
-        max_waves=max_waves,
-        campaign_complete=complete,
-    )
-    if (
-        not released
-        and (
-            pre_dispatch_failure
-            or (
-                isinstance(result, dict)
-                and not result.get("ok", True)
-                and result.get("error") in (PHONE_DISCONNECTED_MSG, DESKTOP_DISCONNECTED_MSG)
-            )
-        )
+    if pre_dispatch_failure or (
+        isinstance(result, dict)
+        and not result.get("ok", True)
+        and result.get("error") in (PHONE_DISCONNECTED_MSG, DESKTOP_DISCONNECTED_MSG)
     ):
         ledger.release_session_on_pre_dispatch_failure(
             cid,
@@ -2345,6 +2328,16 @@ def _release_registered_lease(
             session_id=sid,
             wave_index=wave_idx,
         )
+        return
+    complete = isinstance(result, dict) and result.get("campaign_complete") is True
+    ledger.release_session_if_terminal(
+        cid,
+        device_id=dev_id,
+        session_id=sid,
+        wave_index=wave_idx,
+        max_waves=max_waves,
+        campaign_complete=complete,
+    )
 
 
 def _campaign_error_response(
@@ -7124,7 +7117,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     pre_dispatch_exc = True
                 raise
             finally:
-                _release_registered_lease(goal_reg, result, pre_dispatch_failure=pre_dispatch_exc)
+                if not (isinstance(result, dict) and result.get("status") == "confirmation_required"):
+                    _release_registered_lease(goal_reg, result, pre_dispatch_failure=pre_dispatch_exc)
             if result.get("error_code") in ("UNLEASED_MUTATION_FORBIDDEN", "PHASE0_MUTATION_FORBIDDEN"):
                 await _send_http_json(writer, 403, "Forbidden", result)
             else:
