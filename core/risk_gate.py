@@ -55,6 +55,9 @@ _READONLY_CMDS: frozenset[str] = frozenset({
     "stop_bg",
     "device.capabilities",
     "device.guide",
+    "shaft.list_toolsets",
+    "shaft.find_tools",
+    "shaft.describe_tool",
 })
 
 # Regex patterns (word-boundary matched) covering English stems and inflections.
@@ -724,6 +727,67 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
 
     # 1. Multilingual text/target inspection (EN, AR, CJK) across nested text/params/selector fields.
     normalized_texts = [_normalize_text(t) for t in _extract_inspect_strings(step)]
+    if cmd == "shaft.call_tool":
+        # Inspect inner SHAFT tool name and argument keys/values (with alias support and bounds).
+        truncated_scan = False
+
+        def _collect_str_vals(
+            obj: Any,
+            seen: set[int],
+            found: list[str],
+            budget: list[int],
+            depth: int = 0,
+        ) -> None:
+            nonlocal truncated_scan
+            if depth > 12 or budget[0] >= 512 or len(found) >= 512:
+                truncated_scan = True
+                return
+            budget[0] += 1
+            if isinstance(obj, str):
+                if obj.strip():
+                    found.append(obj)
+                return
+            if not isinstance(obj, (dict, list, tuple)):
+                return
+            oid = id(obj)
+            if oid in seen:
+                return
+            seen.add(oid)
+            try:
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if budget[0] >= 512 or len(found) >= 512:
+                            truncated_scan = True
+                            break
+                        if isinstance(k, str) and k.strip():
+                            found.append(k)
+                            if len(found) >= 512:
+                                truncated_scan = True
+                                break
+                        _collect_str_vals(v, seen, found, budget, depth + 1)
+                else:
+                    for item in obj:
+                        if budget[0] >= 512 or len(found) >= 512:
+                            truncated_scan = True
+                            break
+                        _collect_str_vals(item, seen, found, budget, depth + 1)
+            finally:
+                seen.discard(oid)
+
+        for src in _step_sources(step):
+            for tool_key in ("tool", "name"):
+                inner_tool = src.get(tool_key)
+                if isinstance(inner_tool, str) and inner_tool.strip():
+                    normalized_texts.append(_normalize_text(inner_tool))
+            for args_key in ("args", "arguments"):
+                if args_key in src and src[args_key] is not None:
+                    collected: list[str] = []
+                    _collect_str_vals(src[args_key], set(), collected, [0], 0)
+                    for val in collected:
+                        normalized_texts.append(_normalize_text(val))
+        if truncated_scan:
+            tier = _max_tier(tier, "high")
+            reasons.append("args_scan_truncated")
     if normalized_texts:
         seen_cats: set[str] = set()
         for norm in normalized_texts:

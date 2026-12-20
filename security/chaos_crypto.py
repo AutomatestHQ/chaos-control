@@ -1747,6 +1747,9 @@ DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
     "browser.open",
     "browser.dom",
     "browser.close",
+    "shaft.list_toolsets",
+    "shaft.find_tools",
+    "shaft.describe_tool",
 })
 
 PHASE0_READONLY_OPS: frozenset[str] = MOBILE_PHASE0_READONLY_OPS | DESKTOP_READONLY_EXTRA_OPS
@@ -1779,6 +1782,7 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "guide.annotate",
     "guide.clear",
     "cli.exec_scoped",
+    "shaft.call_tool",
 })
 
 SIG_DOMAIN_PREFIX_V3 = b"ChaosEnvelope-v3-SIG\x00"
@@ -1842,6 +1846,10 @@ DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
     "desktop.guide_annotate",
     "desktop.readiness",
     "cli.exec_scoped",
+    "shaft.list_toolsets",
+    "shaft.find_tools",
+    "shaft.describe_tool",
+    "shaft.call_tool",
 })
 
 MOBILE_ALLOWED_V3_COMMANDS: frozenset[str] = SHARED_V3_COMMANDS
@@ -3517,19 +3525,42 @@ def sign_zero_pc_pairing_ack(
 
 
 class GenerationEpochGuard:
-    """Tracks monotonic takeover epochs; any step carrying a stale generation_epoch fails closed."""
+    """Thread-safe monotonic takeover epoch guard; stale generation_epoch fails closed."""
 
     def __init__(self, initial_epoch: int = 1) -> None:
+        self._lock = threading.Lock()
         self._epoch = max(1, int(initial_epoch))
+        self._last_reason = ""
+
+    def current(self) -> int:
+        with self._lock:
+            return self._epoch
 
     @property
     def current_epoch(self) -> int:
-        return self._epoch
+        return self.current()
+
+    @property
+    def last_reason(self) -> str:
+        with self._lock:
+            return self._last_reason
+
+    def bump(self, reason: str = "USER_TAKEOVER_EPOCH_REVOKED") -> int:
+        """Advance epoch with a reason when local user takes over or batch times out."""
+        with self._lock:
+            self._epoch += 1
+            self._last_reason = str(reason or "USER_TAKEOVER_EPOCH_REVOKED")
+            return self._epoch
 
     def bump_takeover(self) -> int:
         """Advance epoch when local user takes over Display 0 or desktop focus."""
-        self._epoch += 1
-        return self._epoch
+        return self.bump("USER_TAKEOVER_EPOCH_REVOKED")
+
+    def is_current(self, epoch: int) -> bool:
+        if isinstance(epoch, bool) or not isinstance(epoch, int):
+            return False
+        with self._lock:
+            return epoch == self._epoch
 
     def validate_step(self, step: dict[str, Any]) -> None:
         if not isinstance(step, dict):
@@ -3555,10 +3586,11 @@ class GenerationEpochGuard:
                     "GENERATION_EPOCH_INVALID",
                     f"Step generation_epoch must be a finite integer: {raw_epoch!r}",
                 )
-            if step_epoch < self._epoch:
+            cur = self.current()
+            if step_epoch < cur:
                 raise ChaosSecurityError(
                     "GENERATION_EPOCH_STALE",
-                    f"Step generation_epoch={step_epoch} invalidated by current takeover epoch={self._epoch}",
+                    f"Step generation_epoch={step_epoch} invalidated by current takeover epoch={cur}",
                 )
 
 

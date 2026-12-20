@@ -45,7 +45,11 @@ public final class ShaftMcpMobileAdapter {
                     "desktop.act_background",
                     "desktop.guide_annotate",
                     "desktop.readiness",
-                    "cli.exec_scoped"
+                    "cli.exec_scoped",
+                    "shaft.list_toolsets",
+                    "shaft.find_tools",
+                    "shaft.describe_tool",
+                    "shaft.call_tool"
             ))
     );
 
@@ -121,7 +125,8 @@ public final class ShaftMcpMobileAdapter {
         if (DESKTOP_ONLY_COMMANDS.contains(cmd)
                 || cmd.startsWith("browser.")
                 || cmd.startsWith("desktop.")
-                || cmd.startsWith("cli.")) {
+                || cmd.startsWith("cli.")
+                || cmd.startsWith("shaft.")) {
             throw new SecurityException("SLOT_CMD_FORBIDDEN: desktop-only command '" + cmd + "' rejected on mobile");
         }
         if (!MOBILE_ALLOWED_V3_COMMANDS.contains(cmd)) {

@@ -22,6 +22,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
+from core.learning_engine import scrub_sensitive_telemetry
 from core.risk_gate import build_dry_run_preview
 from security import chaos_crypto as cc
 
@@ -206,6 +207,19 @@ def execute_item_groups_with_deferral(
                             continue
                         break
                 res = step_executor(step, wave_index, s_idx)
+                if isinstance(res, dict) and res.get("error_code") == "USER_TAKEOVER_EPOCH_REVOKED":
+                    unexpected_findings.append({
+                        "item_id": item_id,
+                        "wave_index": wave_index,
+                        "step_index": s_idx,
+                        "reason": "USER_TAKEOVER_EPOCH_REVOKED",
+                        "expected_state": exp_state,
+                        "observed_state": obs_state,
+                        "action": "ABORTED_BY_USER_TAKEOVER",
+                        "timestamp_ms": _ts(),
+                    })
+                    transport_aborted = True
+                    break
                 if isinstance(res, dict) and res.get("transport_uncertain"):
                     policy = cc.resolve_step_retry_policy(step, transport_uncertain=True)
                     if policy == cc.UNKNOWN_NO_RETRY:
@@ -240,13 +254,30 @@ def execute_item_groups_with_deferral(
                                 epoch_guard.validate_step(r_step)
                             step_executor(r_step, wave_index, r_idx)
                     break
-                executed_actions.append({
+                act_rec: dict[str, Any] = {
                     "item_id": item_id,
                     "wave_index": wave_index,
                     "step_index": s_idx,
                     "cmd": str(step.get("cmd") or ""),
-                    "result": res if isinstance(res, dict) else {"ok": True, "value": res},
-                })
+                    "result": scrub_sensitive_telemetry(res if isinstance(res, dict) else {"ok": True, "value": res}),
+                }
+                if str(step.get("cmd") or "").strip().lower() == "shaft.call_tool":
+                    raw_tool = step.get("tool") or step.get("name")
+                    if raw_tool is not None:
+                        act_rec["tool"] = scrub_sensitive_telemetry(str(raw_tool))
+                    raw_args = step.get("args") if step.get("args") is not None else step.get("arguments")
+                    if raw_args is not None:
+                        scrubbed_args = scrub_sensitive_telemetry(raw_args)
+                        act_rec["args_sha256"] = hashlib.sha256(
+                            json.dumps(
+                                scrubbed_args,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                ensure_ascii=False,
+                                default=str,
+                            ).encode("utf-8")
+                        ).hexdigest()
+                executed_actions.append(act_rec)
             except cc.ChaosSecurityError:
                 raise
             except Exception as exc:
@@ -573,6 +604,20 @@ class CampaignRunner:
                     cc.validate_phase0_investigate_steps(scroll_steps, slot=lease.target_slot or None)
                     for s_idx, sc_step in enumerate(scroll_steps):
                         sc_res = _checked_step_executor(sc_step, w_idx, s_idx)
+                        if isinstance(sc_res, dict) and sc_res.get("error_code") == "USER_TAKEOVER_EPOCH_REVOKED":
+                            unexpected_findings.append({
+                                "item_id": f"wave_{w_idx}_scroll",
+                                "wave_index": w_idx,
+                                "step_index": s_idx,
+                                "reason": "USER_TAKEOVER_EPOCH_REVOKED",
+                                "expected_state": {},
+                                "observed_state": {},
+                                "action": "ABORTED_BY_USER_TAKEOVER",
+                                "timestamp_ms": int(now_ms if now_ms is not None else round(time.time() * 1000)),
+                            })
+                            transport_aborted = True
+                            scroll_failed = True
+                            break
                         if isinstance(sc_res, dict) and sc_res.get("ok") is False:
                             unexpected_findings.append({
                                 "item_id": f"wave_{w_idx}_scroll",

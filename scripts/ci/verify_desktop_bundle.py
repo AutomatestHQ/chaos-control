@@ -29,10 +29,13 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "chaos-control",
     "scripts/chaos_control.py",
     "core/device_registry.py",
+    "core/protocol_manifest.json",
     "core/version.py",
     "security/chaos_crypto.py",
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",
+    "desktop-agent/shaft_mcp_client.py",
+    "desktop-agent/guide_hud.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (

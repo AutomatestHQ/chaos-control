@@ -220,12 +220,76 @@ def _compute_symbol_digests(tree: ast.Module) -> tuple[dict[str, str], set[str]]
     return digests, const_names
 
 
+def _extract_python_frozenset(tree: ast.Module, const_name: str) -> set[str]:
+    bindings: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            bindings[node.target.id] = node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            bindings[node.targets[0].id] = node.value
+
+    def _eval(expr: ast.expr, seen: frozenset[str]) -> set[str]:
+        if isinstance(expr, ast.Name):
+            if expr.id in seen or expr.id not in bindings:
+                raise ValueError(f"Unresolvable reference {expr.id} in {const_name}")
+            return _eval(bindings[expr.id], seen | {expr.id})
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+            return _eval(expr.left, seen) | _eval(expr.right, seen)
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in ("frozenset", "set")
+            and len(expr.args) == 1
+            and not expr.keywords
+            and isinstance(expr.args[0], (ast.Set, ast.List, ast.Tuple))
+        ):
+            vals: set[str] = set()
+            for elt in expr.args[0].elts:
+                if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                    raise ValueError(f"Non-string element in {const_name}")
+                vals.add(elt.value)
+            return vals
+        raise ValueError(f"Unsupported frozenset expression in {const_name}")
+
+    if const_name not in bindings:
+        raise ValueError(f"Could not locate Python frozenset {const_name}")
+    return _eval(bindings[const_name], frozenset({const_name}))
+
+
+def _check_relay_manifest_parity(relay_path: Path, manifest_path: Path) -> list[str]:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sets = manifest.get("sets") or {}
+    expected_map = {
+        "_FALLBACK_READONLY_OPS": set(sets["MOBILE_PHASE0_READONLY_OPS"]),
+        "_FALLBACK_DESKTOP_EXTRA_READONLY_OPS": set(sets["DESKTOP_READONLY_EXTRA_OPS"]),
+        "_FALLBACK_MOBILE_READONLY_OPS": set(sets["MOBILE_PHASE0_READONLY_OPS"]),
+        "_FALLBACK_ALLOWED_MOBILE_V3": set(sets["SHARED_V3_COMMANDS"]),
+        "_FALLBACK_MUTATING_OPS": set(sets["MUTATING_OPS"]),
+    }
+    tree = ast.parse(relay_path.read_text(encoding="utf-8"), filename=str(relay_path))
+    drift: list[str] = []
+    for const_name, expected in expected_map.items():
+        try:
+            actual = _extract_python_frozenset(tree, const_name)
+        except ValueError as exc:
+            drift.append(f"manifest parity check failed for {const_name}: {exc}")
+            continue
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        if missing or extra:
+            drift.append(
+                f"manifest parity drift ({const_name}): missing={missing}, extra={extra}"
+            )
+    return drift
+
+
 def check_parity(
     relay_path: Path,
     upstream_path: Path | None = None,
     *,
     all_symbols: bool = False,
     include_private: bool = False,
+    manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     relay = analyze_relay(relay_path)
     relay_symbols = set(relay["functions"]) | set(relay["classes"])
@@ -251,6 +315,22 @@ def check_parity(
 
     upstream: dict[str, Any] | None = None
     drift: list[str] = []
+
+    resolved_manifest: Path | None = None
+    if manifest_path is not None:
+        resolved_manifest = manifest_path.expanduser()
+        if not resolved_manifest.is_file():
+            errors.append(f"manifest file not found: {resolved_manifest}")
+            resolved_manifest = None
+    else:
+        candidate = relay_path.resolve().parent.parent / "core" / "protocol_manifest.json"
+        if candidate.is_file():
+            resolved_manifest = candidate
+    if resolved_manifest is not None:
+        try:
+            drift.extend(_check_relay_manifest_parity(relay_path, resolved_manifest))
+        except (OSError, UnicodeDecodeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            errors.append(f"manifest parity error: {exc}")
 
     if upstream_path is not None:
         upstream = analyze_relay(upstream_path)
@@ -358,11 +438,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="With --upstream, also report private (_-prefixed) symbol deltas and normalized AST definition drift",
     )
+    ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional protocol_manifest.json path (auto-detected beside relay when present)",
+    )
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)
 
     relay_path = args.relay.expanduser()
     upstream_path = args.upstream.expanduser() if args.upstream is not None else None
+    manifest_path = args.manifest.expanduser() if args.manifest is not None else None
     if (args.all_symbols or args.include_private) and upstream_path is None:
         ap.error("--all-symbols and --include-private require --upstream")
 
@@ -372,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
             upstream_path=upstream_path,
             all_symbols=args.all_symbols,
             include_private=args.include_private,
+            manifest_path=manifest_path,
         )
     except (OSError, UnicodeDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

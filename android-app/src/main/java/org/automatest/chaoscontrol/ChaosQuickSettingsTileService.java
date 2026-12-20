@@ -21,8 +21,9 @@ public final class ChaosQuickSettingsTileService extends TileService {
         boolean nextPaused = !cfg.isPaused();
         cfg.setPaused(nextPaused);
         if (nextPaused) {
-            ShizukuBridgeManager.get(this).expireQueuedCommands();
-            ShizukuBridgeManager.get(this).appendLog("Owner paused automation via Quick Settings tile.");
+            ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+            mgr.onUserStopGuide();
+            mgr.appendLog("Owner paused automation via Quick Settings tile.");
         } else {
             ShizukuBridgeManager.get(this).appendLog("Owner resumed automation via Quick Settings tile.");
         }

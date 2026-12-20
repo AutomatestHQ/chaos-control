@@ -89,7 +89,8 @@ _TASK_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 WS_SEND_TIMEOUT_S = 5.0
-MAX_BLIND_BATCH_TIMEOUT_S = 60.0
+MAX_BLIND_BATCH_TIMEOUT_S = 300.0
+DRIVE_TASK_HEARTBEAT_INTERVAL_S = 10.0
 _ACTION_CONTAINER_KEYS: frozenset[str] = frozenset({"steps", "item_groups", "waves"})
 _DIRECT_ENVELOPE_DISALLOWED_KEYS: frozenset[str] = (
     frozenset({"cmd", "goal"}) | _ACTION_CONTAINER_KEYS | _FORBIDDEN_PAYLOAD_KEYS
@@ -1935,6 +1936,7 @@ _FALLBACK_READONLY_OPS: frozenset[str] = frozenset({
 
 _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
     "desktop.window_list", "desktop.readiness", "browser.open", "browser.dom", "browser.close",
+    "shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool",
 })
 
 _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset({
@@ -1952,6 +1954,7 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "shell", "file.write", "browser.act", "browser.navigate",
     "desktop.focus_window", "desktop.act_background", "desktop.guide_annotate",
     "ui.if_present_tap", "guide.annotate", "guide.clear", "cli.exec_scoped",
+    "shaft.call_tool",
 })
 
 
@@ -2014,7 +2017,7 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
         if not scmd:
             raise ValueError(f"CWE78_CMD_REJECTED: missing 'cmd' in {label}")
         scmd_l = scmd.lower()
-        if scmd_l.startswith(("browser.", "desktop.")) or scmd_l == "cli.exec_scoped":
+        if scmd_l.startswith(("browser.", "desktop.", "shaft.")) or scmd_l == "cli.exec_scoped":
             raise ValueError(f"SLOT_CMD_FORBIDDEN: desktop command '{scmd}' forbidden on mobile slot in {label}")
         if scmd not in _FALLBACK_ALLOWED_MOBILE_V3:
             raise ValueError(f"CWE78_CMD_REJECTED: disallowed command '{scmd}' in {label}")
@@ -2596,6 +2599,18 @@ def _validate_timeout_ms_s(raw: Any) -> float:
     return ms / 1000.0
 
 
+def _extract_timeout_key_s(doc: dict[str, Any], label: str) -> float | None:
+    has_tm = "timeout_ms" in doc
+    has_btm = "batch_timeout_ms" in doc
+    if not has_tm and not has_btm:
+        return None
+    tm_s = _validate_timeout_ms_s(doc["timeout_ms"]) if has_tm else None
+    btm_s = _validate_timeout_ms_s(doc["batch_timeout_ms"]) if has_btm else None
+    if tm_s is not None and btm_s is not None and abs(tm_s - btm_s) > 1e-6:
+        raise ValueError(f"Conflicting timeout_ms and batch_timeout_ms in {label}")
+    return btm_s if btm_s is not None else tm_s
+
+
 def _parse_blind_batch_timeout_s(
     outer: dict[str, Any],
     env_v2: dict[str, Any],
@@ -2603,12 +2618,10 @@ def _parse_blind_batch_timeout_s(
     default_s: float = 30.0,
     max_s: float = MAX_BLIND_BATCH_TIMEOUT_S,
 ) -> float:
-    has_outer = outer is not env_v2 and "timeout_ms" in outer
-    has_inner = "timeout_ms" in env_v2
-    if not has_outer and not has_inner:
+    outer_s = _extract_timeout_key_s(outer, "outer") if outer is not env_v2 else None
+    inner_s = _extract_timeout_key_s(env_v2, "envelope")
+    if outer_s is None and inner_s is None:
         return min(max_s, max(1.0, float(default_s)))
-    outer_s = _validate_timeout_ms_s(outer["timeout_ms"]) if has_outer else None
-    inner_s = _validate_timeout_ms_s(env_v2["timeout_ms"]) if has_inner else None
     if outer_s is not None and inner_s is not None and abs(outer_s - inner_s) > 1e-6:
         raise ValueError("Conflicting outer and envelope timeout_ms")
     chosen_s = inner_s if inner_s is not None else outer_s
@@ -2672,6 +2685,7 @@ def _normalize_unique_wrapper_keys(doc: dict[str, Any], label: str) -> dict[str,
         "target_slot",
         "phase",
         "timeout_ms",
+        "batch_timeout_ms",
         "session_id",
         "contains_mutations",
         "campaign_lease",
@@ -2796,6 +2810,7 @@ def _validate_phase0_relay_payload(
 class RelayState:
     bg_display_active: bool = False
     last_phone_activity: float = 0.0
+    last_desktop_activity: float = 0.0
     active_runs: int = 0
     idle_bg_timeout_s: float = 90.0
 
@@ -2813,6 +2828,7 @@ class RelayState:
         self.phone_meta: dict[str, Any] | None = None
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._pending_owners: dict[str, tuple[asyncio.StreamWriter, str]] = {}
+        self._pending_heartbeats: dict[str, int] = {}
         self.write_lock = asyncio.Lock()
         self._writer_locks: weakref.WeakKeyDictionary[asyncio.StreamWriter, asyncio.Lock] = (
             weakref.WeakKeyDictionary()
@@ -2821,6 +2837,7 @@ class RelayState:
         self.desktop_task_lock = asyncio.Lock()
         self.bg_display_active: bool = False
         self.last_phone_activity: float = 0.0
+        self.last_desktop_activity: float = 0.0
         self.active_runs: int = 0
         self.idle_bg_timeout_s: float = float(os.environ.get("CHAOS_IDLE_BG_TIMEOUT_S", "90"))
         self.desktop_heartbeat_ttl_ms: int = int(
@@ -3251,11 +3268,13 @@ async def send_slot_action(
         return {"ok": False, "error": disc_msg}
 
     eff_timeout = max(1.0, min(max_timeout_s, float(timeout_s)))
-    if "timeout_ms" in payload:
+    if "timeout_ms" in payload or "batch_timeout_ms" in payload:
         try:
-            eff_timeout = min(max_timeout_s, max(1.0, _validate_timeout_ms_s(payload["timeout_ms"])))
-        except ValueError:
-            pass
+            parsed_tm = _extract_timeout_key_s(payload, "rpc")
+            if parsed_tm is not None:
+                eff_timeout = min(max_timeout_s, max(1.0, parsed_tm))
+        except ValueError as exc:
+            return {"ok": False, "error_code": "INVALID_TIMEOUT", "error": str(exc)}
 
     req_id = str(uuid.uuid4())
     fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -3295,6 +3314,8 @@ async def send_slot_action(
             return {"ok": False, "error": f"{label} WS send timed out after {WS_SEND_TIMEOUT_S:.1f}s"}
         if is_mobile and state.phone_writer is target_writer:
             state.last_phone_activity = time.monotonic()
+        elif not is_mobile and state.desktop_writer is target_writer:
+            state.last_desktop_activity = time.monotonic()
         res = await asyncio.wait_for(fut, timeout=eff_timeout)
         cur_writer = state.phone_writer if is_mobile else state.desktop_writer
         if cur_writer is target_writer:
@@ -3307,6 +3328,8 @@ async def send_slot_action(
                         state.bg_display_active = True
                     elif cmd_name == "stop_bg":
                         state.bg_display_active = False
+            else:
+                state.last_desktop_activity = time.monotonic()
         return res
     except asyncio.TimeoutError:
         return {
@@ -3320,6 +3343,7 @@ async def send_slot_action(
     finally:
         state.pending.pop(req_id, None)
         state._pending_owners.pop(req_id, None)
+        state._pending_heartbeats.pop(req_id, None)
 
 
 async def send_phone_action(
@@ -3984,18 +4008,18 @@ class DriveOAuthClient:
         )
         return json.loads(raw.decode("utf-8"))
 
-    def upsert_devices_registry(
+    def _upsert_named_json(
         self,
         access_token: str,
         folder_id: str,
-        registry_payload: dict[str, Any],
-    ) -> None:
-        if not folder_id or folder_id.startswith("REPLACE_WITH_"):
-            return
+        file_name: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
         _, files_url, upload_url = self._resolve_urls()
         safe_folder = _drive_query_escape(folder_id)
+        safe_name = _drive_query_escape(file_name)
         qs = urllib.parse.urlencode({
-            "q": f"'{safe_folder}' in parents and name = 'devices_registry.json' and trashed = false",
+            "q": f"'{safe_folder}' in parents and name = '{safe_name}' and trashed = false",
             "fields": "files(id,name)",
             "pageSize": "1",
         })
@@ -4005,10 +4029,10 @@ class DriveOAuthClient:
             headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
             timeout_s=20.0,
         )
-        found = (json.loads(raw.decode("utf-8")).get("files") or [])
+        found = json.loads(raw.decode("utf-8")).get("files") or []
         if found and isinstance(found[0], dict) and found[0].get("id"):
             fid = urllib.parse.quote(str(found[0]["id"]), safe="")
-            _http_request_bytes(
+            _, p_raw = _http_request_bytes(
                 "PATCH",
                 f"{upload_url}/{fid}?uploadType=media",
                 headers={
@@ -4016,11 +4040,35 @@ class DriveOAuthClient:
                     "Content-Type": "application/json; charset=UTF-8",
                     "Accept": "application/json",
                 },
-                body=json.dumps(registry_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+                body=json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8"),
                 timeout_s=25.0,
             )
-        else:
-            self._upload_named_json(access_token, folder_id, "devices_registry.json", registry_payload)
+            return json.loads(p_raw.decode("utf-8")) if p_raw else {}
+        return self._upload_named_json(access_token, folder_id, file_name, payload)
+
+    def upload_running_heartbeat(
+        self,
+        access_token: str,
+        results_folder_id: str,
+        task_id: str,
+        heartbeat_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        return self._upsert_named_json(
+            access_token,
+            results_folder_id,
+            f"RUNNING_task-{task_id}.json",
+            heartbeat_payload,
+        )
+
+    def upsert_devices_registry(
+        self,
+        access_token: str,
+        folder_id: str,
+        registry_payload: dict[str, Any],
+    ) -> None:
+        if not folder_id or folder_id.startswith("REPLACE_WITH_"):
+            return
+        self._upsert_named_json(access_token, folder_id, "devices_registry.json", registry_payload)
 
 
 def _derive_task_id(file_name: str, task_doc: dict[str, Any]) -> str:
@@ -4993,7 +5041,79 @@ async def process_drive_queue_once(
             if not isinstance(task_doc, dict):
                 raise ValueError("Task payload must be a JSON object.")
             task_id = _derive_task_id(file_name, task_doc)
-            result_payload = await _execute_drive_task_payload(state, task_id, task_doc)
+            hb_fn = getattr(client, "upload_running_heartbeat", None)
+            hb_stop = asyncio.Event()
+            done_event = threading.Event()
+            hb_lock = threading.Lock()
+            hb_task: asyncio.Task[None] | None = None
+            if callable(hb_fn):
+                started_at_ms = state.now_ms()
+                started_mono = time.monotonic()
+
+                def _emit_heartbeat_if_active(hb_payload: dict[str, Any]) -> None:
+                    with hb_lock:
+                        if done_event.is_set():
+                            return
+                        hb_fn(
+                            access_token,
+                            results_folder_id,
+                            task_id,
+                            hb_payload,
+                        )
+
+                async def _emit_running_heartbeats() -> None:
+                    while not hb_stop.is_set() and not done_event.is_set():
+                        try:
+                            await asyncio.wait_for(hb_stop.wait(), timeout=DRIVE_TASK_HEARTBEAT_INTERVAL_S)
+                            return
+                        except asyncio.TimeoutError:
+                            pass
+                        if hb_stop.is_set() or done_event.is_set():
+                            return
+                        hb_payload = {
+                            "task_id": task_id,
+                            "status": "running",
+                            "started_at_ms": started_at_ms,
+                            "heartbeat_at_ms": state.now_ms(),
+                            "elapsed_ms": max(0, int(round((time.monotonic() - started_mono) * 1000.0))),
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                        try:
+                            await asyncio.to_thread(_emit_heartbeat_if_active, hb_payload)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as hb_exc:
+                            print(
+                                f"[drive_task_worker] heartbeat error for '{task_id}': {hb_exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+
+                hb_task = asyncio.create_task(_emit_running_heartbeats())
+            try:
+                result_payload = await _execute_drive_task_payload(state, task_id, task_doc)
+            finally:
+                with hb_lock:
+                    done_event.set()
+                hb_stop.set()
+                if hb_task is not None and not hb_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(hb_task), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        hb_task.cancel()
+                        try:
+                            await asyncio.wait_for(hb_task, timeout=1.0)
+                        except (asyncio.CancelledError, asyncio.TimeoutError):
+                            pass
+                    except asyncio.CancelledError:
+                        outer_cancelled = not hb_task.cancelled()
+                        hb_task.cancel()
+                        try:
+                            await asyncio.wait_for(hb_task, timeout=0.5)
+                        except (asyncio.CancelledError, asyncio.TimeoutError):
+                            pass
+                        if outer_cancelled:
+                            raise
         except Exception as exc:
             task_id = _derive_task_id(file_name, {})
             result_payload = {
@@ -5583,6 +5703,23 @@ async def _handle_ws(
                         fut.set_result(raw_res)
                     else:
                         fut.set_result({"ok": False, "error": "invalid result" if raw_res is not None else "empty result"})
+            elif (
+                mtype == "progress"
+                and authed
+                and ws_slot == "desktop"
+                and state.desktop_writer is writer
+            ):
+                req_id = str(msg.get("id", ""))
+                owner = state._pending_owners.get(req_id)
+                if owner is None or owner != (writer, ws_slot):
+                    continue
+                fut = state.pending.get(req_id)
+                if fut is None or fut.done():
+                    continue
+                hb_ms = state.now_ms()
+                state.devices["desktop"]["last_seen_ms"] = hb_ms
+                state.last_desktop_activity = time.monotonic()
+                state._pending_heartbeats[req_id] = hb_ms
     except _WsProtocolError:
         try:
             await _send_ws_frame_locked(state, writer, 0x8, struct.pack("!H", 1002), timeout_s=1.0)

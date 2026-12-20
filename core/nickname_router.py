@@ -155,7 +155,7 @@ def _infer_required_slot(
     cmds = _extract_commands(task)
     needs_desktop = any(
         c in cc.DESKTOP_ONLY_V3_COMMANDS
-        or c.startswith(("browser.", "desktop.", "cli."))
+        or c.startswith(("browser.", "desktop.", "cli.", "shaft."))
         for c in cmds
     )
     needs_mobile = any(c in _MOBILE_EXCLUSIVE_COMMANDS for c in cmds) or bool(pkg_hint)
