@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -87,6 +88,24 @@ _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
 
 _MAX_LEARNING_BYTES = 1024 * 1024
+_MAX_DEMOTED_STRATEGIES = 20
+_MAX_THREE_TIER_LOCATORS = 256
+_THREE_TIER_SCHEMA = "chaos-three-tier-locator-playbook/v4.1"
+_THREE_TIER_STRATEGIES: frozenset[str] = frozenset({"ACCESSIBILITY_ID", "ROLE_NAME", "XPATH"})
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SIG_HASH_RE = re.compile(r"^[0-9a-f]{8,64}$")
+_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{2,4}[\s.-])\d{3,4}[\s.-]\d{3,4}(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9])\+\d{7,15}(?![A-Za-z0-9])"
+)
+_INLINE_KV_SECRET_RE = re.compile(
+    r"""(?i)\b(password|passwd|passcode|otp|totp|pin|cvv|cvc|cookie|ssn|token|api[_-]?key|secret)\s*[:=]\s*(?:(["'])([^"']+)\2|([^\s,;\"']+))"""
+)
+_BASIC_AUTH_RE = re.compile(r"(?i)\b(basic)\s+[A-Za-z0-9+/=]{8,}")
+_RAW_UDID_RE = re.compile(
+    r"(?i)\b(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
+)
+_MAX_ANTIPATTERNS = 50
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -197,6 +216,116 @@ def _slugify_app(app_or_domain: str) -> str:
 def _strategy_fingerprint(strategy: dict[str, Any]) -> str:
     canonical = json.dumps(strategy, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()[:16]
+
+
+def _scrub_locator_text(val: str) -> str:
+    out = _scrub_string(val)
+    out = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
+    out = _BASIC_AUTH_RE.sub(r"\1 [REDACTED]", out)
+    out = _RAW_UDID_RE.sub("[REDACTED_UDID]", out)
+    out = _PHONE_RE.sub("[REDACTED_PHONE]", out)
+    return out
+
+
+def _require_non_bool_int(val: Any, name: str, *, minimum: int = 0) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be a non-bool int")
+    if val < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    return val
+
+
+def _require_bounded_float(
+    val: Any,
+    name: str,
+    *,
+    lo: float = 0.0,
+    hi: float = 1.0,
+    exclusive_lo: bool = False,
+) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite non-bool number")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite")
+    if (fval <= lo if exclusive_lo else fval < lo) or fval > hi:
+        op = ">" if exclusive_lo else ">="
+        raise ValueError(f"{name} must satisfy {op} {lo} and <= {hi}")
+    return fval
+
+
+def _validate_tier1_a11y(raw: dict[str, Any], *, prev_hit_count: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("tier1_a11y must be a dict")
+    scrubbed = scrub_sensitive_telemetry(raw)
+    strategy = str(scrubbed.get("strategy") or "").strip().upper()
+    if strategy not in _THREE_TIER_STRATEGIES:
+        raise ValueError(f"tier1_a11y.strategy must be one of {sorted(_THREE_TIER_STRATEGIES)}")
+    value_raw = scrubbed.get("value")
+    if not isinstance(value_raw, str) or not value_raw.strip():
+        raise ValueError("tier1_a11y.value must be a non-empty string")
+    hit_count = (
+        _require_non_bool_int(raw["hit_count"], "tier1_a11y.hit_count", minimum=0)
+        if "hit_count" in raw
+        else prev_hit_count + 1
+    )
+    return {
+        "strategy": strategy,
+        "value": _scrub_locator_text(value_raw.strip()),
+        "hit_count": hit_count,
+    }
+
+
+def _validate_tier2_oculix(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("tier2_oculix must be a dict")
+    scrubbed = scrub_sensitive_telemetry(raw)
+    ocr_raw = scrubbed.get("ocr_anchor")
+    if not isinstance(ocr_raw, str):
+        raise ValueError("tier2_oculix.ocr_anchor must be a string")
+    sha_raw = str(raw.get("template_sha256") or "").strip().lower()
+    if not _HEX64_RE.fullmatch(sha_raw):
+        raise ValueError("tier2_oculix.template_sha256 must be a 64-char hex digest")
+    scale = _require_bounded_float(
+        raw.get("capture_backing_scale"),
+        "tier2_oculix.capture_backing_scale",
+        lo=0.0,
+        hi=16.0,
+        exclusive_lo=True,
+    )
+    sim_floor = _require_bounded_float(
+        raw.get("similarity_floor"),
+        "tier2_oculix.similarity_floor",
+        lo=0.0,
+        hi=1.0,
+    )
+    return {
+        "ocr_anchor": _scrub_locator_text(ocr_raw.strip()),
+        "template_sha256": sha_raw,
+        "capture_backing_scale": scale,
+        "similarity_floor": sim_floor,
+    }
+
+
+def _validate_tier3_norm_coords(raw: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("tier3_norm_coords must be a dict")
+    rx = _require_bounded_float(raw.get("rx"), "tier3_norm_coords.rx", lo=0.0, hi=1.0)
+    ry = _require_bounded_float(raw.get("ry"), "tier3_norm_coords.ry", lo=0.0, hi=1.0)
+    bounds_raw = raw.get("safe_bounds_ratio")
+    if not isinstance(bounds_raw, (list, tuple)) or len(bounds_raw) != 4:
+        raise ValueError("tier3_norm_coords.safe_bounds_ratio must be a 4-item [x1, y1, x2, y2] sequence")
+    x1, y1, x2, y2 = (
+        _require_bounded_float(bounds_raw[i], f"tier3_norm_coords.safe_bounds_ratio[{i}]", lo=0.0, hi=1.0)
+        for i in range(4)
+    )
+    if x1 > x2 or y1 > y2:
+        raise ValueError("tier3_norm_coords.safe_bounds_ratio must satisfy x1 <= x2 and y1 <= y2")
+    return {
+        "rx": rx,
+        "ry": ry,
+        "safe_bounds_ratio": [x1, y1, x2, y2],
+    }
 
 
 class LearningEngine:
@@ -338,8 +467,40 @@ class LearningEngine:
             fp = _strategy_fingerprint(strategy_body)
             prev_primary = goal_entry.get("primary_strategy")
             if isinstance(prev_primary, dict) and prev_primary.get("fingerprint") != fp and failed_attempts:
-                # Demote superseded primary strategy if it failed during this recovery run
-                pass
+                prev_fp = str(prev_primary.get("fingerprint") or "").strip()
+                prev_strat = prev_primary.get("strategy")
+                demoted: list[dict[str, Any]] = goal_entry.setdefault("demoted_strategies", [])
+                if prev_fp and not any(isinstance(item, dict) and item.get("fingerprint") == prev_fp for item in demoted):
+                    demoted.append({
+                        "fingerprint": prev_fp,
+                        "strategy": scrub_sensitive_telemetry(prev_strat),
+                        "success_count": int(prev_primary.get("success_count", 0)),
+                        "demoted_at_ms": ts_ms,
+                        "demoted_reason": "failed_during_recovery",
+                    })
+                    if len(demoted) > _MAX_DEMOTED_STRATEGIES:
+                        del demoted[:-_MAX_DEMOTED_STRATEGIES]
+                if isinstance(prev_strat, dict):
+                    anti_summary = {
+                        "cmd": prev_strat.get("cmd") or prev_strat.get("locator") or prev_strat.get("method") or "superseded-strategy",
+                        "demoted_from_fingerprint": prev_fp,
+                        "reason": "failed_during_recovery",
+                    }
+                    anti_fp = _strategy_fingerprint(anti_summary)
+                    existing_anti: list[dict[str, Any]] = goal_entry.setdefault("known_antipatterns", [])
+                    if not any(
+                        isinstance(item, dict) and item.get("fingerprint") in (prev_fp, anti_fp)
+                        for item in existing_anti
+                    ):
+                        existing_anti.append({
+                            "fingerprint": prev_fp or anti_fp,
+                            "antipattern": scrub_sensitive_telemetry(anti_summary),
+                            "failure_count": 1,
+                            "demoted_at_ms": ts_ms,
+                            "last_failed_at_ms": ts_ms,
+                        })
+                        if len(existing_anti) > _MAX_ANTIPATTERNS:
+                            del existing_anti[:-_MAX_ANTIPATTERNS]
             prev_hits = (
                 int(prev_primary.get("success_count", 0))
                 if isinstance(prev_primary, dict) and prev_primary.get("fingerprint") == fp
@@ -386,6 +547,141 @@ class LearningEngine:
             "last_failed_at_ms": ts_ms,
         })
 
+    def _three_tier_path(self, platform: str, app_identifier: str) -> Path:
+        plat_slug = _slugify_app(platform)
+        app_slug = _slugify_app(app_identifier)
+        return self.playbooks_dir / "three_tier" / f"{plat_slug}__{app_slug}.json"
+
+    @staticmethod
+    def _normalize_three_tier_key(
+        platform: str,
+        app_identifier: str,
+        screen_signature_hash: str,
+        semantic_intent: str,
+    ) -> tuple[str, str, str, str, str]:
+        clean_plat = _scrub_locator_text(str(platform or "").strip().lower())
+        clean_app = _scrub_locator_text(str(app_identifier or "").strip().lower())
+        clean_sig = str(screen_signature_hash or "").strip().lower()
+        clean_intent = _scrub_locator_text(str(semantic_intent or "").strip())
+        if not clean_plat:
+            raise ValueError("platform must be non-empty")
+        if not clean_app:
+            raise ValueError("app_identifier must be non-empty")
+        if not _SIG_HASH_RE.fullmatch(clean_sig):
+            raise ValueError("screen_signature_hash must be an 8-64 char lowercase hex digest")
+        if not clean_intent:
+            raise ValueError("semantic_intent must be non-empty")
+        return clean_plat, clean_app, clean_sig, clean_intent, f"{clean_sig}::{clean_intent}"
+
+    def record_three_tier_locator(
+        self,
+        platform: str,
+        app_identifier: str,
+        screen_signature_hash: str,
+        semantic_intent: str,
+        *,
+        tier1_a11y: dict[str, Any] | None = None,
+        tier2_oculix: dict[str, Any] | None = None,
+        tier3_norm_coords: dict[str, Any] | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Store a strictly PII-scrubbed 3-tier locator entry (A11y -> OculiX -> Coords) at mode 0600."""
+        if tier1_a11y is None and tier2_oculix is None and tier3_norm_coords is None:
+            raise ValueError("At least one of tier1_a11y, tier2_oculix, or tier3_norm_coords is required")
+        clean_plat, clean_app, clean_sig, clean_intent, loc_key = self._normalize_three_tier_key(
+            platform, app_identifier, screen_signature_hash, semantic_intent
+        )
+        ts_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        pb_path = self._three_tier_path(clean_plat, clean_app)
+        if os.path.lexists(pb_path):
+            raw = read_regular_file(pb_path, limit=_MAX_LEARNING_BYTES)
+            if raw is not None:
+                if os.name == "posix":
+                    os.chmod(pb_path, 0o600)
+                loaded = json.loads(raw.decode("utf-8"))
+                doc = loaded if isinstance(loaded, dict) and isinstance(loaded.get("locators"), dict) else {
+                    "schema": _THREE_TIER_SCHEMA,
+                    "platform": clean_plat,
+                    "app_identifier": clean_app,
+                    "updated_at_ms": ts_ms,
+                    "locators": {},
+                }
+            else:
+                doc = {
+                    "schema": _THREE_TIER_SCHEMA,
+                    "platform": clean_plat,
+                    "app_identifier": clean_app,
+                    "updated_at_ms": ts_ms,
+                    "locators": {},
+                }
+        else:
+            doc = {
+                "schema": _THREE_TIER_SCHEMA,
+                "platform": clean_plat,
+                "app_identifier": clean_app,
+                "updated_at_ms": ts_ms,
+                "locators": {},
+            }
+
+        locators: dict[str, Any] = doc["locators"]
+        existing = locators.get(loc_key) if isinstance(locators.get(loc_key), dict) else {}
+        prev_t1 = existing.get("tier1_a11y") if isinstance(existing.get("tier1_a11y"), dict) else {}
+        prev_hits = int(prev_t1.get("hit_count", 0)) if isinstance(prev_t1.get("hit_count"), int) and not isinstance(prev_t1.get("hit_count"), bool) else 0
+
+        entry: dict[str, Any] = {
+            "platform": clean_plat,
+            "app_identifier": clean_app,
+            "screen_signature_hash": clean_sig,
+            "semantic_intent": clean_intent,
+            "updated_at_ms": ts_ms,
+            "tier1_a11y": existing.get("tier1_a11y"),
+            "tier2_oculix": existing.get("tier2_oculix"),
+            "tier3_norm_coords": existing.get("tier3_norm_coords"),
+        }
+        if tier1_a11y is not None:
+            entry["tier1_a11y"] = _validate_tier1_a11y(tier1_a11y, prev_hit_count=prev_hits)
+        if tier2_oculix is not None:
+            entry["tier2_oculix"] = _validate_tier2_oculix(tier2_oculix)
+        if tier3_norm_coords is not None:
+            entry["tier3_norm_coords"] = _validate_tier3_norm_coords(tier3_norm_coords)
+
+        locators[loc_key] = entry
+        if len(locators) > _MAX_THREE_TIER_LOCATORS:
+            def _safe_ts(key: str) -> int:
+                raw_ts = (locators[key] or {}).get("updated_at_ms", 0) if isinstance(locators[key], dict) else 0
+                return raw_ts if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) else 0
+            oldest_keys = sorted(locators.keys(), key=_safe_ts)[: len(locators) - _MAX_THREE_TIER_LOCATORS]
+            for old_k in oldest_keys:
+                locators.pop(old_k, None)
+
+        doc["updated_at_ms"] = ts_ms
+        _write_0600(pb_path, json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        return entry
+
+    def lookup_three_tier_locator(
+        self,
+        platform: str,
+        app_identifier: str,
+        screen_signature_hash: str,
+        semantic_intent: str,
+    ) -> dict[str, Any] | None:
+        """Retrieve a scrubbed 3-tier locator entry if present."""
+        clean_plat, clean_app, _clean_sig, _clean_intent, loc_key = self._normalize_three_tier_key(
+            platform, app_identifier, screen_signature_hash, semantic_intent
+        )
+        pb_path = self._three_tier_path(clean_plat, clean_app)
+        raw = read_regular_file(pb_path, limit=_MAX_LEARNING_BYTES)
+        if raw is None:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+        if not isinstance(doc, dict):
+            return None
+        locators = doc.get("locators")
+        if not isinstance(locators, dict):
+            return None
+        hit = locators.get(loc_key)
+        return hit if isinstance(hit, dict) else None
+
     def lookup_playbook(
         self,
         nickname: str,
@@ -426,7 +722,7 @@ class LearningEngine:
                 if raw is None:
                     continue
                 doc = json.loads(raw.decode("utf-8"))
-                if not isinstance(doc, dict):
+                if not isinstance(doc, dict) or doc.get("schema") == _THREE_TIER_SCHEMA:
                     continue
                 nick = doc.get("nickname", "unknown")
                 app_name = doc.get("app_or_domain", pbf.stem)

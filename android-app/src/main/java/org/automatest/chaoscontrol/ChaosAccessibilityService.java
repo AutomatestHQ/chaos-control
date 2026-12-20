@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
@@ -124,6 +125,43 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         }
     }
 
+    static String formatWakeDiagnostic(int displayId, int displayState, String surface) {
+        boolean stateKnown = displayState > Display.STATE_UNKNOWN;
+        String normSurface = surface == null ? "" : surface.trim().toLowerCase(Locale.ROOT);
+        String safeSurface = ShaftMcpMobileAdapter.MiniJson.stringify(normSurface, false);
+        return "{\"display_id\":" + displayId
+                + ",\"main_display_state\":" + displayState
+                + ",\"display_state_known\":" + stateKnown
+                + ",\"execution_surface\":" + safeSurface + "}";
+    }
+
+    private int queryDefaultDisplayState() {
+        try {
+            DisplayManager dm = getSystemService(DisplayManager.class);
+            if (dm == null) {
+                return -1;
+            }
+            Display d = dm.getDisplay(Display.DEFAULT_DISPLAY);
+            return d == null ? -1 : d.getState();
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    private static JSONObject attachWakeDiagnostic(JSONObject resp, int displayId, int displayState, String surface) {
+        try {
+            String wakeDiag = formatWakeDiagnostic(displayId, displayState, surface);
+            JSONObject diag = new JSONObject(wakeDiag);
+            resp.put("display_id", diag.getInt("display_id"))
+                    .put("main_display_state", diag.getInt("main_display_state"))
+                    .put("display_state_known", diag.getBoolean("display_state_known"))
+                    .put("execution_surface", diag.getString("execution_surface"))
+                    .put("wake_diagnostic", wakeDiag);
+        } catch (Exception ignored) {
+        }
+        return resp;
+    }
+
     private JSONObject handleInternalRpc(
             JSONObject req,
             OwnerPolicy ownerPolicy,
@@ -132,22 +170,45 @@ public final class ChaosAccessibilityService extends AccessibilityService {
     ) {
         String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
         String effCmd = OwnerPolicy.resolvePolicyCommand(cmd, req.optString("keycode", ""));
+        String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
+        boolean isForeground = "foreground".equals(surface);
         try {
-            if (!"ping".equals(effCmd) && !"stop_bg".equals(effCmd)
-                    && !"session.close".equals(effCmd) && !"guide.clear".equals(effCmd)
-                    && !allowMainDisplay) {
+            boolean isExempt = "ping".equals(effCmd) || "stop_bg".equals(effCmd)
+                    || "session.close".equals(effCmd) || "guide.clear".equals(effCmd);
+            boolean isEscape = "home".equals(effCmd) || "back".equals(effCmd);
+            OwnerPolicy effectivePolicy = ownerPolicy == null
+                    ? ShizukuBridgeManager.get(this).buildOwnerPolicy()
+                    : ownerPolicy;
+            boolean effectiveAllowMain = effectivePolicy.effectiveAllowMainDisplay(allowMainDisplay);
+            if (!isExempt && isForeground) {
+                String fgErr = ShaftMcpMobileAdapter.evaluateForegroundAttachPolicy(surface, effectiveAllowMain, false);
+                if (fgErr != null) {
+                    return attachWakeDiagnostic(
+                            errJson(fgErr, "Foreground Display-0 attach denied by owner policy: Allow Main Screen is OFF."),
+                            Display.DEFAULT_DISPLAY, queryDefaultDisplayState(), surface);
+                }
+            } else if (!isExempt && !effectiveAllowMain) {
                 return errJson("MAIN_DISPLAY_LOCKED",
                         "Accessibility fallback targets the main display; Allow Main Screen is OFF.");
             }
             List<AccessibilityWindowInfo> windows = safeGetWindows();
             Set<String> visiblePkgs = collectVisiblePackages(windows);
+            if (!isExempt && !isEscape && isForeground) {
+                String fgErr = ShaftMcpMobileAdapter.evaluateForegroundAttachPolicy(
+                        surface, effectiveAllowMain, effectivePolicy.blocksAny(visiblePkgs));
+                if (fgErr != null) {
+                    return attachWakeDiagnostic(
+                            errJson(fgErr, "Foreground Display-0 attach denied: owner-blocked package visible."),
+                            Display.DEFAULT_DISPLAY, queryDefaultDisplayState(), surface);
+                }
+            }
             String targetPkg = req.optString("package", "").trim();
-            OwnerPolicy effectivePolicy = ownerPolicy == null
-                    ? ShizukuBridgeManager.get(this).buildOwnerPolicy()
-                    : ownerPolicy;
             OwnerPolicy.Decision dec = effectivePolicy.evaluateStep(effCmd, targetPkg, visiblePkgs, paused);
             if (!dec.allowed) {
-                return errJson(dec.errorCode, dec.reason);
+                JSONObject denied = errJson(dec.errorCode, dec.reason);
+                return isForeground
+                        ? attachWakeDiagnostic(denied, Display.DEFAULT_DISPLAY, queryDefaultDisplayState(), surface)
+                        : denied;
             }
 
             JSONObject resp;
@@ -259,7 +320,9 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                     resp = errJson("A11Y_UNSUPPORTED_CMD", "Unsupported command in accessibility fallback: " + cmd);
                     break;
             }
-            return resp;
+            return isForeground
+                    ? attachWakeDiagnostic(resp, Display.DEFAULT_DISPLAY, queryDefaultDisplayState(), surface)
+                    : resp;
         } catch (Throwable t) {
             return errJson("A11Y_ERROR", t.getClass().getSimpleName() + ": " + t.getMessage());
         }

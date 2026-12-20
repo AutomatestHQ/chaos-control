@@ -88,6 +88,7 @@ _bridge = _load_bridge_module()
 DesktopBatchExecutor = _bridge.DesktopBatchExecutor
 _shaft_client_mod = _load_sibling_module("chaos_desktop_shaft_mcp_client", "shaft_mcp_client.py")
 _guide_hud_mod = _load_sibling_module("chaos_desktop_guide_hud", "guide_hud.py")
+_ios_companion_mod = _load_sibling_module("chaos_desktop_ios_companion", "ios_companion.py")
 
 MAX_BATCH_TIMEOUT_MS = 300_000
 MIN_BATCH_TIMEOUT_MS = 1_000
@@ -989,6 +990,7 @@ class StandaloneDesktopDaemon:
         mock_backend: bool = False,
         shaft_client: Any | None = None,
         guide_hud: Any | None = None,
+        ios_companion: Any | None = None,
         batch_timeout_ms: int | None = None,
     ) -> None:
         self.nickname = validate_nickname(nickname)
@@ -1035,8 +1037,17 @@ class StandaloneDesktopDaemon:
                         )
                 except Exception:
                     shaft_client = None
+        if ios_companion is None and _ios_companion_mod is not None:
+            try:
+                if mock_backend:
+                    ios_companion = _ios_companion_mod.IosCompanionBridge(discovery_fn=lambda: [])
+                else:
+                    ios_companion = _ios_companion_mod.IosCompanionBridge()
+            except Exception:
+                ios_companion = None
         self.shaft_client = shaft_client
         self.guide_hud = guide_hud
+        self.ios_companion = ios_companion
         extra_scrub = (relay_secret_env,) if relay_secret_env else ()
         self.executor = DesktopBatchExecutor(
             nickname=self.nickname,
@@ -1048,6 +1059,7 @@ class StandaloneDesktopDaemon:
             secrets_dir=self.secrets_dir,
             shaft_client=self.shaft_client,
             guide_hud=self.guide_hud,
+            ios_companion=self.ios_companion,
         )
         if self.guide_hud is not None and getattr(self.guide_hud, "epoch_guard", None) is not self.executor.epoch_guard:
             self.guide_hud.epoch_guard = self.executor.epoch_guard

@@ -187,7 +187,61 @@ def _sanitize_readiness(obj: Any, depth: int = 0) -> Any:
 DESKTOP_HEARTBEAT_TTL_MS = 45_000
 DEVICE_NICKNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
 VALID_DEVICE_SLOTS = ("mobile", "desktop")
+VALID_MOBILE_PLATFORMS = ("android", "ios")
 VALID_DESKTOP_PLATFORMS = ("linux", "windows", "macos")
+VALID_DEVICE_PROFILES = (
+    "mobile-android",
+    "mobile-ios",
+    "desktop-linux",
+    "desktop-windows",
+    "desktop-macos",
+)
+_SUBSLOT_DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_RAW_UDID_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{8}-[0-9a-fA-F]{16}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$"
+)
+MAX_WDA_CERT_DAYS_REMAINING = 3660.0
+
+
+def _sanitize_device_profile(raw: Any, slot: str) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if val not in VALID_DEVICE_PROFILES or not val.startswith(f"{slot}-"):
+        return None
+    return val
+
+
+def _sanitize_subslot_device_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if not val or not _SUBSLOT_DEVICE_ID_RE.fullmatch(val):
+        return None
+    if _RAW_UDID_RE.fullmatch(val) or _READINESS_SECRET_VAL_RE.search(val):
+        return None
+    return val
+
+
+def _sanitize_wda_cert_days_remaining(raw: Any) -> int | float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if not math.isfinite(raw) or raw < -MAX_WDA_CERT_DAYS_REMAINING or raw > MAX_WDA_CERT_DAYS_REMAINING:
+        return None
+    return raw
+
+
+def _attach_optional_device_fields(dst: dict[str, Any], src: dict[str, Any], slot: str) -> None:
+    plat = str(dst.get("platform") or src.get("platform") or "").strip().lower()
+    prof = _sanitize_device_profile(src.get("device_profile"), slot)
+    if prof is not None and (not plat or prof == f"{slot}-{plat}"):
+        dst["device_profile"] = prof
+    sub_id = _sanitize_subslot_device_id(src.get("subslot_device_id"))
+    if sub_id is not None:
+        dst["subslot_device_id"] = sub_id
+    wda_days = _sanitize_wda_cert_days_remaining(src.get("wda_cert_days_remaining"))
+    if wda_days is not None and plat != "android":
+        dst["wda_cert_days_remaining"] = wda_days
 DEFAULT_MOBILE_CAPABILITIES = [
     "android-ui",
     "virtual-display",
@@ -2934,12 +2988,15 @@ class RelayState:
     def snapshot_devices(self, now_ms: int | None = None) -> list[dict[str, Any]]:
         ts = self.now_ms() if now_ms is None else int(now_ms)
         mob = self.devices["mobile"]
+        mob_plat = str(mob.get("platform") or "android")
+        if mob_plat not in VALID_MOBILE_PLATFORMS:
+            mob_plat = "android"
         mob_online = self.is_mobile_online()
         mob_disc = bool(mob.get("disconnected_by_user", False))
         mob_entry: dict[str, Any] = {
             "slot": "mobile",
             "nickname": str(mob.get("nickname") or "phone"),
-            "platform": "android",
+            "platform": mob_plat,
             "paired": True,
             "status": "online" if mob_online else ("disconnected" if mob_disc else "offline"),
             "online": mob_online,
@@ -2951,9 +3008,10 @@ class RelayState:
             "readiness": (
                 _sanitize_readiness(mob["readiness"])
                 if isinstance(mob.get("readiness"), dict)
-                else {"platform": "android", "background_ready": mob_online, "guide_ready": True}
+                else {"platform": mob_plat, "background_ready": mob_online, "guide_ready": True}
             ),
         }
+        _attach_optional_device_fields(mob_entry, mob, "mobile")
 
         desk = self.devices["desktop"]
         desk_enrolled = bool(desk.get("enrolled", False))
@@ -2993,6 +3051,7 @@ class RelayState:
                     else {"platform": str(desk.get("platform") or "linux"), "background_ready": desk_online}
                 ),
             }
+            _attach_optional_device_fields(desk_entry, desk, "desktop")
 
         return [mob_entry, desk_entry]
 
@@ -3081,7 +3140,7 @@ class RelayState:
                     dst["nickname"] = nick
                 plat = str(src.get("platform") or "").strip().lower()
                 if slot == "mobile":
-                    dst["platform"] = "android"
+                    dst["platform"] = plat if plat in VALID_MOBILE_PLATFORMS else "android"
                 elif plat in VALID_DESKTOP_PLATFORMS:
                     dst["platform"] = plat
                 if "enrolled" in src:
@@ -3098,6 +3157,7 @@ class RelayState:
                     san_r = _sanitize_readiness(src["readiness"])
                     if len(json.dumps(san_r, allow_nan=False).encode("utf-8")) <= 16384:
                         dst["readiness"] = san_r
+                _attach_optional_device_fields(dst, src, slot)
                 if "renamed_on_server" in src:
                     dst["renamed_on_server"] = bool(src["renamed_on_server"])
         except Exception as exc:
@@ -5192,6 +5252,9 @@ def _apply_ws_device_metadata(
     device_id: str,
     capabilities: list[str] | None,
     nickname_override: bool,
+    device_profile: Any = None,
+    subslot_device_id: Any = None,
+    wda_cert_days_remaining: Any = None,
     devices: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     dev_map = state.devices if devices is None else devices
@@ -5200,12 +5263,32 @@ def _apply_ws_device_metadata(
     rec["enrolled"] = True
     rec["disconnected_by_user"] = False
     rec["last_seen_ms"] = now_ms
+    san_profile = _sanitize_device_profile(device_profile, slot)
+    clean_plat = platform.strip().lower()
     if slot == "mobile":
-        rec["platform"] = "android"
-    elif platform in VALID_DESKTOP_PLATFORMS:
-        rec["platform"] = platform
+        if clean_plat in VALID_MOBILE_PLATFORMS:
+            rec["platform"] = clean_plat
+        elif not clean_plat and san_profile is not None:
+            rec["platform"] = san_profile.split("-", 1)[1]
+        elif rec.get("platform") not in VALID_MOBILE_PLATFORMS:
+            rec["platform"] = "android"
+    elif clean_plat in VALID_DESKTOP_PLATFORMS:
+        rec["platform"] = clean_plat
+    elif not clean_plat and san_profile is not None:
+        rec["platform"] = san_profile.split("-", 1)[1]
     elif not rec["platform"]:
         rec["platform"] = "linux"
+
+    if san_profile is not None and (not clean_plat or san_profile == f"{slot}-{rec['platform']}"):
+        rec["device_profile"] = san_profile
+    elif rec.get("device_profile") != f"{slot}-{rec['platform']}":
+        rec.pop("device_profile", None)
+    san_subslot = _sanitize_subslot_device_id(subslot_device_id)
+    if san_subslot is not None:
+        rec["subslot_device_id"] = san_subslot
+    san_wda = _sanitize_wda_cert_days_remaining(wda_cert_days_remaining)
+    if san_wda is not None:
+        rec["wda_cert_days_remaining"] = san_wda
 
     if device_id:
         rec["device_id"] = device_id[:128]
@@ -5257,6 +5340,8 @@ async def _handle_ws(
                 q_slot = q_slot_norm
     q_nick = (qs.get("nickname", [""])[0] or "").strip()
     q_plat = (qs.get("platform", [""])[0] or "").strip().lower()
+    q_profile = (qs.get("device_profile", [""])[0] or "").strip().lower() or None
+    q_subslot = (qs.get("subslot_device_id", [""])[0] or "").strip().lower() or None
     q_override = (qs.get("nickname_override", [""])[0] or "").strip().lower() in ("1", "true", "yes")
     q_reconnect: bool | None = None
     q_reconnect_error: str | None = None
@@ -5479,7 +5564,10 @@ async def _handle_ws(
                         break
                 ws_slot = msg_slot or q_slot or "mobile"
                 cand_nick = str(msg.get("nickname") or q_nick or "").strip()
-                plat = str(msg.get("platform") or q_plat or ("android" if ws_slot == "mobile" else "linux")).strip().lower()
+                plat = str(msg.get("platform") or q_plat or "").strip().lower()
+                raw_profile = msg.get("device_profile") if "device_profile" in msg else q_profile
+                raw_subslot = msg.get("subslot_device_id") if "subslot_device_id" in msg else q_subslot
+                raw_wda_days = msg.get("wda_cert_days_remaining")
                 dev_id = str(msg.get("device_id") or msg.get("device") or "").strip()
                 caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
                 try:
@@ -5514,10 +5602,13 @@ async def _handle_ws(
                             state,
                             slot=ws_slot,
                             candidate_nick=cand_nick,
-                            platform="android" if ws_slot == "mobile" else plat,
+                            platform=plat,
                             device_id=dev_id,
                             capabilities=caps,
                             nickname_override=override,
+                            device_profile=raw_profile,
+                            subslot_device_id=raw_subslot,
+                            wda_cert_days_remaining=raw_wda_days,
                             devices=candidate_devices,
                         )
                         candidate_slot_snap = {
@@ -5577,10 +5668,13 @@ async def _handle_ws(
                                 state,
                                 slot="mobile",
                                 candidate_nick=cand_nick,
-                                platform="android",
+                                platform=plat,
                                 device_id=dev_id,
                                 capabilities=caps,
                                 nickname_override=override,
+                                device_profile=raw_profile,
+                                subslot_device_id=raw_subslot,
+                                wda_cert_days_remaining=raw_wda_days,
                             )
                             state.phone_meta = {
                                 "device": msg.get("device", "Android"),
@@ -5588,6 +5682,7 @@ async def _handle_ws(
                                 "nickname": eff_nick,
                                 "slot": "mobile",
                             }
+                            _attach_optional_device_fields(state.phone_meta, state.devices["mobile"], "mobile")
                         else:
                             old_w = state.desktop_writer
                             if old_w is not None and old_w is not writer:
@@ -5605,6 +5700,9 @@ async def _handle_ws(
                                 device_id=dev_id,
                                 capabilities=caps,
                                 nickname_override=override,
+                                device_profile=raw_profile,
+                                subslot_device_id=raw_subslot,
+                                wda_cert_days_remaining=raw_wda_days,
                             )
                         live_slot_snap = {
                             k: v for k, v in state.devices[ws_slot].items() if k != "last_seen_ms"
@@ -5654,7 +5752,10 @@ async def _handle_ws(
                 if hello_slot not in VALID_DEVICE_SLOTS or hello_slot != ws_slot:
                     continue
                 cand_nick = str(msg.get("nickname") or "").strip()
-                plat = str(msg.get("platform") or ("android" if hello_slot == "mobile" else "linux")).strip().lower()
+                plat = str(msg.get("platform") or "").strip().lower()
+                raw_profile = msg.get("device_profile")
+                raw_subslot = msg.get("subslot_device_id")
+                raw_wda_days = msg.get("wda_cert_days_remaining")
                 dev_id = str(msg.get("device_id") or msg.get("device") or "").strip()
                 caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
                 try:
@@ -5677,9 +5778,13 @@ async def _handle_ws(
                         device_id=dev_id,
                         capabilities=caps,
                         nickname_override=override,
+                        device_profile=raw_profile,
+                        subslot_device_id=raw_subslot,
+                        wda_cert_days_remaining=raw_wda_days,
                     )
                     if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
                         state.phone_meta["nickname"] = eff_nick
+                        _attach_optional_device_fields(state.phone_meta, state.devices["mobile"], "mobile")
                     hello_save = state._snapshot_devices_state_bytes()
                 if hello_save is not None:
                     await state._flush_devices_state_bytes_async(*hello_save)
@@ -5853,6 +5958,9 @@ async def _handle_devices_heartbeat(
         )
         return
 
+    san_profile = _sanitize_device_profile(body.get("device_profile"), slot)
+    san_subslot = _sanitize_subslot_device_id(body.get("subslot_device_id"))
+    san_wda_days = _sanitize_wda_cert_days_remaining(body.get("wda_cert_days_remaining"))
     if slot == "desktop":
         plat = str(body.get("platform") or rec.get("platform") or "linux").strip().lower()
         if plat not in VALID_DESKTOP_PLATFORMS:
@@ -5864,7 +5972,13 @@ async def _handle_devices_heartbeat(
             )
             return
     else:
-        plat = "android"
+        raw_mob_plat = str(body.get("platform") or "").strip().lower()
+        if raw_mob_plat in VALID_MOBILE_PLATFORMS:
+            plat = raw_mob_plat
+        elif not raw_mob_plat and san_profile is not None:
+            plat = san_profile.split("-", 1)[1]
+        else:
+            plat = rec["platform"] if rec.get("platform") in VALID_MOBILE_PLATFORMS else "android"
 
     incoming_nick = str(body.get("nickname") or "").strip()
     try:
@@ -5917,6 +6031,14 @@ async def _handle_devices_heartbeat(
     rec["platform"] = plat
     rec["last_seen_ms"] = now_ms
     rec["disconnected_by_user"] = False
+    if san_profile is not None and san_profile == f"{slot}-{plat}":
+        rec["device_profile"] = san_profile
+    elif rec.get("device_profile") != f"{slot}-{plat}":
+        rec.pop("device_profile", None)
+    if san_subslot is not None:
+        rec["subslot_device_id"] = san_subslot
+    if san_wda_days is not None:
+        rec["wda_cert_days_remaining"] = san_wda_days
     if body.get("device_id") is not None:
         rec["device_id"] = str(body.get("device_id") or "")[:128]
     if isinstance(body.get("capabilities"), list):

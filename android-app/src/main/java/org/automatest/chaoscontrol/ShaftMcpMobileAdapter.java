@@ -113,6 +113,29 @@ public final class ShaftMcpMobileAdapter {
         return MiniJson.stringify(normalized, false);
     }
 
+    /**
+     * Evaluate owner policy for live Display-0 ("foreground") attachment.
+     * Returns an error code when blocked, or {@code null} when allowed.
+     */
+    static String evaluateForegroundAttachPolicy(
+            String executionSurface,
+            boolean allowMainDisplay,
+            boolean blockedAppVisible
+    ) {
+        String normalizedSurface = executionSurface == null
+                ? ""
+                : executionSurface.trim().toLowerCase(Locale.ROOT);
+        if ("foreground".equals(normalizedSurface)) {
+            if (!allowMainDisplay) {
+                return "MAIN_DISPLAY_DISALLOWED";
+            }
+            if (blockedAppVisible) {
+                return "BLOCKED_APP_VISIBLE";
+            }
+        }
+        return null;
+    }
+
     public static Map<String, Object> normalizeStepMap(Map<String, Object> step) {
         if (step == null) {
             throw new SecurityException("CWE78_CMD_REJECTED: null step");
@@ -366,6 +389,15 @@ public final class ShaftMcpMobileAdapter {
             default:
                 // Already a valid v2 base command
                 break;
+        }
+        if (!"guide.annotate".equals(cmd) && !"guide.clear".equals(cmd)) {
+            Object rawSurface = out.get("execution_surface");
+            if (rawSurface instanceof String) {
+                String normalizedSurface = ((String) rawSurface).trim().toLowerCase(Locale.ROOT);
+                if ("foreground".equals(normalizedSurface)) {
+                    out.put("execution_surface", "foreground");
+                }
+            }
         }
         return out;
     }
