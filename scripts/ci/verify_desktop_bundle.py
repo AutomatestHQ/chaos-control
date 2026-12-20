@@ -14,6 +14,8 @@ import argparse
 import errno
 import hashlib
 import hmac
+import io
+import json
 import os
 import re
 import secrets
@@ -21,7 +23,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +43,23 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/shaft_mcp_client.py",
     "desktop-agent/guide_hud.py",
     "desktop-agent/ios_companion.py",
+    "desktop-agent/capture_driver.py",
+    "desktop-agent/input_takeover.py",
+    "desktop-agent/visual_preflight.py",
+    "desktop-agent/voice_duplex.py",
+    "desktop-agent/gpu_readiness.py",
+    "desktop-agent/local_gpu_workers.py",
+    "desktop-agent/obs_capture_bridge.py",
+    "desktop-agent/nle_batch_runner.py",
+    "core/bench_runner.py",
+    "core/os_predicates.py",
+    "core/rfc8785.py",
+    "core/agui_bridge.py",
+    "core/codegraph_serve.py",
+    "core/graph_revision.py",
+    "core/timeout_reconcile.py",
+    "core/surface_leases.py",
+    "security/jws_bundle.py",
     "gemini-client/offline_drive_sealer.py",
 )
 
@@ -75,6 +97,16 @@ SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+ARCHIVE_EXPANDED_MAX = 25 * 1024 * 1024
+ARCHIVE_CENTRAL_DIR_MAX = 4 * 1024 * 1024
+ARCHIVE_MEMBER_MAX = 1_000_000
+ARCHIVE_RATIO_MAX = 100.0
+ARCHIVE_PARSE_BUDGET_S = 5.0
+STAGING_URL_RE = re.compile(
+    r"(?i)(?:\b[a-z0-9-]+\.trycloudflare\.com\b|nvcr\.io/nvstaging)"
+)
+ALLOWLISTED_BINARY_SUFFIXES = (".so", ".dll", ".dylib")
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
@@ -395,11 +427,123 @@ def verify_bundle_manifest(bundle_dir: Path) -> dict[str, Any]:
                 if rel_posix not in verified:
                     raise ValueError(f"Unverified payload file missing from SHA256SUMS.txt: {rel_posix}")
 
+    resources = collect_resource_digests(root)
+    assert_no_staging_urls(root)
     return {
         "ok": True,
         "bundle_dir": str(root),
         "verified_count": len(verified),
+        "resources": resources,
     }
+
+
+def collect_resource_digests(bundle_dir: Path) -> list[dict[str, Any]]:
+    root = Path(bundle_dir).expanduser().resolve()
+    resources: list[dict[str, Any]] = []
+    for cur_root, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        cur_p = Path(cur_root)
+        for fn in sorted(filenames):
+            src = cur_p / fn
+            if not src.is_file() or src.name.endswith(".jws") or src.name == "SHA256SUMS.txt":
+                continue
+            rel = src.relative_to(root).as_posix()
+            if _is_excluded_rel(Path(rel).parts):
+                continue
+            data = src.read_bytes()
+            resources.append({
+                "name": rel,
+                "algorithm": "sha256",
+                "digest": hashlib.sha256(data).hexdigest(),
+                "byte_len": len(data),
+            })
+    return resources
+
+
+def verify_resource_drift(bundle_dir: Path, expected: list[dict[str, Any]]) -> None:
+    live = {row["name"]: row for row in collect_resource_digests(bundle_dir)}
+    for row in expected:
+        name = str(row.get("name") or "")
+        current = live.get(name)
+        if current is None:
+            raise ValueError(f"signed resource missing on disk: {name}")
+        if current["digest"] != row.get("digest") or int(current["byte_len"]) != int(row.get("byte_len") or -1):
+            raise ValueError(f"post-sign resource drift: {name}")
+    extra = set(live) - {str(row.get("name") or "") for row in expected}
+    if extra:
+        raise ValueError(f"unsigned extra resources: {sorted(extra)}")
+
+
+def assert_no_staging_urls(bundle_dir: Path) -> None:
+    root = Path(bundle_dir).expanduser().resolve()
+    for cur_root, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        for fn in filenames:
+            path = Path(cur_root) / fn
+            if not path.is_file() or path.suffix.lower() not in {".py", ".md", ".json", ".txt", ".yml", ".yaml", ".sh"}:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if STAGING_URL_RE.search(text):
+                raise ValueError(f"staging URL forbidden in sealed bundle: {path.relative_to(root)}")
+
+
+def inspect_archive_bounds(archive_path: Path) -> dict[str, Any]:
+    started = time.monotonic()
+    path = Path(archive_path)
+    expanded = 0
+    members = 0
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as zf:
+            infos = zf.infolist()
+            central = sum(len(info.filename.encode("utf-8")) + 46 for info in infos)
+            if central > ARCHIVE_CENTRAL_DIR_MAX:
+                raise ValueError("archive central directory exceeds 4 MiB")
+            for info in infos:
+                _assert_archive_member_name(info.filename)
+                if info.is_dir():
+                    continue
+                if info.external_attr >> 16 & 0o170000 == 0o120000:
+                    raise ValueError("archive symlink rejected")
+                compressed = max(1, int(info.compress_size))
+                size = int(info.file_size)
+                if size > ARCHIVE_MEMBER_MAX and not info.filename.endswith(ALLOWLISTED_BINARY_SUFFIXES):
+                    raise ValueError(f"archive member exceeds 1000000 bytes: {info.filename}")
+                if size / compressed > ARCHIVE_RATIO_MAX:
+                    raise ValueError(f"archive compression ratio exceeds 100:1: {info.filename}")
+                expanded += size
+                members += 1
+                if expanded > ARCHIVE_EXPANDED_MAX:
+                    raise ValueError("archive expanded size exceeds 25 MiB")
+                if time.monotonic() - started > ARCHIVE_PARSE_BUDGET_S:
+                    raise ValueError("archive inspection exceeded 5s")
+    elif tarfile.is_tarfile(path):
+        with tarfile.open(path) as tf:
+            for member in tf.getmembers():
+                _assert_archive_member_name(member.name)
+                if member.issym() or member.islnk() or member.isfifo() or member.ischr() or member.isblk():
+                    raise ValueError("archive special member rejected")
+                if member.isdir():
+                    continue
+                size = int(member.size)
+                if size > ARCHIVE_MEMBER_MAX and not member.name.endswith(ALLOWLISTED_BINARY_SUFFIXES):
+                    raise ValueError(f"archive member exceeds 1000000 bytes: {member.name}")
+                expanded += size
+                members += 1
+                if expanded > ARCHIVE_EXPANDED_MAX:
+                    raise ValueError("archive expanded size exceeds 25 MiB")
+                if time.monotonic() - started > ARCHIVE_PARSE_BUDGET_S:
+                    raise ValueError("archive inspection exceeded 5s")
+    else:
+        raise ValueError("unsupported archive type")
+    return {"ok": True, "members": members, "expanded_bytes": expanded}
+
+
+def _assert_archive_member_name(name: str) -> None:
+    if name.startswith("/") or name.startswith("\\") or ".." in Path(name).parts:
+        raise ValueError(f"archive path traversal rejected: {name}")
 
 
 def run_verify_temp(repo_root: Path) -> dict[str, Any]:
@@ -525,8 +669,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Build & verify bundle, tamper check, and idempotent upgrade in a temp directory",
     )
+    ap.add_argument("--verify-jws", action="store_true", help="Verify detached ES256 JWS bundle manifest helpers")
     args = ap.parse_args(argv)
     repo_root = Path(args.repo_root).resolve()
+
+    if args.verify_jws:
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from security.chaos_crypto import generate_p256_keypair
+        from security.jws_bundle import sign_bundle_manifest, verify_bundle_manifest as verify_jws
+
+        priv, spki = generate_p256_keypair()
+        token = sign_bundle_manifest({"archive_name": "chaos-control-desktop.zip", "sha256": "0" * 64}, priv_pem=priv, spki_der=spki)
+        payload = verify_jws(token, spki_der=spki)
+        print(json.dumps({"ok": True, "jws": True, "archive_name": payload.get("archive_name")}, sort_keys=True))
+        return 0
 
     if args.verify_temp:
         info = run_verify_temp(repo_root)

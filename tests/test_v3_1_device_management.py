@@ -308,7 +308,11 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         self.fake_now_ms += 5_000
         writer.write(_ws_client_frame(0x9, b"ping-check"))
         await writer.drain()
-        await asyncio.sleep(0.05)
+        for _ in range(50):
+            _, snap_ping = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/devices")
+            if snap_ping["devices"][0].get("last_seen_ms") == self.fake_now_ms:
+                break
+            await asyncio.sleep(0)
 
         code, snap1 = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/devices")
         self.assertEqual(code, 200)
@@ -431,7 +435,10 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
 
         # Reconnect mobile sending stale nickname 's25' (no override) -> server's 'galaxy_s25' wins!
         writer.close()
-        await asyncio.sleep(0.05)
+        for _ in range(50):
+            if not self.state.is_mobile_online():
+                break
+            await asyncio.sleep(0)
         _, writer2, phone_task2, authed2 = await _connect_v31_mock_phone(
             "127.0.0.1",
             self.port,
@@ -442,7 +449,10 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         )
         self.bg_tasks.append(phone_task2)
         self.assertEqual(authed2.get("nickname"), "galaxy_s25")
-        await asyncio.sleep(0.05)
+        for _ in range(50):
+            if self.state.is_mobile_online():
+                break
+            await asyncio.sleep(0)
         _, snap_after = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/devices")
         self.assertEqual(snap_after["devices"][0]["nickname"], "galaxy_s25")
         writer2.close()

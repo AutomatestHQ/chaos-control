@@ -1243,7 +1243,7 @@ public final class SalJavaHarness {{
 
             relay_p = bundle_dir / "relay-server" / "chaos_control_relay.py"
             orig_relay = relay_p.read_text(encoding="utf-8")
-            drifted_relay = orig_relay.replace('"desktop.act_background", ', "", 1)
+            drifted_relay = orig_relay.replace('"desktop.act_background",\n', "", 1)
             self.assertNotEqual(drifted_relay, orig_relay)
             relay_p.write_text(drifted_relay, encoding="utf-8")
             try:

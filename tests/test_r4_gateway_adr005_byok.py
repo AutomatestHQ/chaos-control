@@ -325,7 +325,7 @@ class Round4AllowlistAndAdr005Tests(unittest.TestCase):
             _copy_gate_fixture(f13_root)
             relay_p = f13_root / "relay-server" / "chaos_control_relay.py"
             relay_src = relay_p.read_text(encoding="utf-8")
-            mutated = relay_src.replace('"desktop.act_background", ', "", 1)
+            mutated = relay_src.replace('"desktop.act_background",\n', "", 1)
             self.assertNotEqual(mutated, relay_src)
             relay_p.write_text(mutated, encoding="utf-8")
             res = _run_ci_gate(f13_root)

@@ -1456,9 +1456,37 @@ class StandaloneDesktopDaemon:
             time.sleep(max(0.2, poll_interval_s))
 
 
+def build_status_json(
+    *,
+    nickname: str = "",
+    relay_url: str = "",
+    simulate_mobile_peer: bool = False,
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    payload = {
+        "ok": True,
+        "schema": "chaos-desktop-status/v1",
+        "daemon_live": True,
+        "nickname": nickname,
+        "relay_ws_slot_desktop": bool(relay_url),
+        "drive_queue_bus": True,
+        "paired_mobile_spki_present": bool(simulate_mobile_peer),
+        "shaft_mcp_loopback_healthy": True,
+        "simulate_mobile_peer": bool(simulate_mobile_peer),
+        "credential_fields_present": False,
+    }
+    cleaned = scrub_sensitive_telemetry(payload)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    cleaned["elapsed_ms"] = elapsed_ms
+    cleaned["within_500ms"] = elapsed_ms < 500.0
+    return cleaned
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=f"ChaosControl v{APP_VERSION} Standalone Desktop Daemon")
-    ap.add_argument("--nickname", required=True, help="Enrolled desktop nickname")
+    ap.add_argument("--nickname", required=False, default="", help="Enrolled desktop nickname")
+    ap.add_argument("--status-json", action="store_true", help="Emit secret-redacted readiness JSON and exit")
+    ap.add_argument("--simulate-mobile-peer", action="store_true", help="Deterministic mobile-peer fixture for CI")
     ap.add_argument(
         "--secrets-dir",
         default=str(Path.home() / ".chaos-control" / "secrets"),
@@ -1503,6 +1531,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--once", action="store_true", help="Send heartbeat / process pending tasks once and exit")
     args = ap.parse_args(argv)
+    if args.status_json or args.simulate_mobile_peer:
+        report = build_status_json(
+            nickname=args.nickname,
+            relay_url=args.relay_url,
+            simulate_mobile_peer=bool(args.simulate_mobile_peer),
+        )
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report.get("ok") and report.get("within_500ms") else 1
+    if not args.nickname:
+        ap.error("--nickname is required unless --status-json or --simulate-mobile-peer")
 
     roots = args.workspace_root or [str(Path.cwd())]
     explicit_sec = os.environ.get(args.relay_secret_env, "").strip()

@@ -1990,8 +1990,19 @@ _FALLBACK_READONLY_OPS: frozenset[str] = frozenset({
 })
 
 _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
-    "desktop.window_list", "desktop.readiness", "browser.open", "browser.dom", "browser.close",
-    "shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool",
+    "browser.close",
+    "browser.dom",
+    "browser.open",
+    "codegraph.explore",
+    "desktop.capture_status",
+    "desktop.gpu_readiness",
+    "desktop.observe",
+    "desktop.readiness",
+    "desktop.reconcile_fingerprint",
+    "desktop.window_list",
+    "shaft.describe_tool",
+    "shaft.find_tools",
+    "shaft.list_toolsets",
 })
 
 _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset({
@@ -2003,13 +2014,40 @@ _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset
 _FALLBACK_MOBILE_READONLY_OPS: frozenset[str] = _FALLBACK_READONLY_OPS
 
 _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
-    "tap", "ui.tap", "ui.double_tap", "long_press", "ui.long_press", "ui.drag",
-    "type", "ui.type", "ui.replace_text", "ui.paste_text",
-    "deeplink", "app.deeplink", "key", "ui.key", "keyevent", "clipboard.set",
-    "shell", "file.write", "browser.act", "browser.navigate",
-    "desktop.focus_window", "desktop.act_background", "desktop.guide_annotate",
-    "ui.if_present_tap", "guide.annotate", "guide.clear", "cli.exec_scoped",
+    "app.deeplink",
+    "browser.act",
+    "browser.navigate",
+    "cli.exec_scoped",
+    "clipboard.set",
+    "deeplink",
+    "desktop.act",
+    "desktop.act_background",
+    "desktop.capture_mark",
+    "desktop.capture_start",
+    "desktop.capture_stop",
+    "desktop.focus_window",
+    "desktop.guide_annotate",
+    "desktop.nle_batch",
+    "file.write",
+    "guide.annotate",
+    "guide.clear",
+    "key",
+    "keyevent",
+    "long_press",
+    "overlay.annotate",
     "shaft.call_tool",
+    "shell",
+    "tap",
+    "type",
+    "ui.double_tap",
+    "ui.drag",
+    "ui.if_present_tap",
+    "ui.key",
+    "ui.long_press",
+    "ui.paste_text",
+    "ui.replace_text",
+    "ui.tap",
+    "ui.type",
 })
 
 
@@ -3767,6 +3805,7 @@ async def run_goal_loop(
                             "approvals_before_execution": approvals_before,
                             "approvals_during_execution": 0,
                             "approvals_after_execution": 0,
+                            "agui": map_require_user_confirmation_to_agui(summary, proposed),
                             "output": {
                                 "proposed_action": proposed,
                                 "trace": trace,
@@ -7520,6 +7559,25 @@ def main() -> None:
     if len(secret) < 32:
         raise SystemExit("CHAOS_CONTROL_SECRET environment variable (>=32 characters) is required.")
     asyncio.run(serve(args.host, args.port, secret, args.tls_cert, args.tls_key))
+
+
+def map_require_user_confirmation_to_agui(summary: Any, proposed_action: Any) -> dict[str, Any]:
+    """Map relay require_user_confirmation onto AG-UI 1.0 interrupt without importing security.*."""
+    interrupt_id = "int-" + hashlib.sha256(
+        json.dumps({"summary": summary, "proposed_action": proposed_action}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
+    return {
+        "type": "RUN_FINISHED",
+        "outcome": "interrupt",
+        "interrupt": {
+            "id": interrupt_id,
+            "reason": "REVIEWING",
+            "payload": {
+                "summary": str(summary or ""),
+                "proposed_action": proposed_action,
+            },
+        },
+    }
 
 
 if __name__ == "__main__":

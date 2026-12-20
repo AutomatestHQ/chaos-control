@@ -52,6 +52,7 @@ final class ChaosGuideOverlayManager {
     private volatile GuideCanvasView canvasView;
     private volatile TextView stopPillView;
     private volatile Runnable onUserStopCallback;
+    private final AtomicBoolean hiddenForObserve = new AtomicBoolean(false);
 
     private ChaosGuideOverlayManager(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
@@ -139,6 +140,36 @@ final class ChaosGuideOverlayManager {
                 return new JSONObject();
             }
         }
+    }
+
+    void hideAroundObserve() {
+        hiddenForObserve.set(true);
+        CountDownLatch latch = new CountDownLatch(1);
+        mainHandler.post(() -> {
+            try {
+                if (canvasView != null) canvasView.setVisibility(View.GONE);
+                if (stopPillView != null) stopPillView.setVisibility(View.GONE);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    void restoreAfterObserve() {
+        hiddenForObserve.set(false);
+        mainHandler.post(() -> {
+            if (canvasView != null) canvasView.setVisibility(View.VISIBLE);
+            if (stopPillView != null) stopPillView.setVisibility(View.VISIBLE);
+        });
+    }
+
+    boolean observeExclusionActive() {
+        return hiddenForObserve.get();
     }
 
     JSONObject clear() {

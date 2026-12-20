@@ -1742,47 +1742,58 @@ MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
 })
 
 DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
-    "desktop.window_list",
-    "desktop.readiness",
-    "browser.open",
-    "browser.dom",
     "browser.close",
-    "shaft.list_toolsets",
-    "shaft.find_tools",
+    "browser.dom",
+    "browser.open",
+    "codegraph.explore",
+    "desktop.capture_status",
+    "desktop.gpu_readiness",
+    "desktop.observe",
+    "desktop.readiness",
+    "desktop.reconcile_fingerprint",
+    "desktop.window_list",
     "shaft.describe_tool",
+    "shaft.find_tools",
+    "shaft.list_toolsets",
 })
 
 PHASE0_READONLY_OPS: frozenset[str] = MOBILE_PHASE0_READONLY_OPS | DESKTOP_READONLY_EXTRA_OPS
 
 MUTATING_OPS: frozenset[str] = frozenset({
-    "tap",
-    "ui.tap",
-    "ui.double_tap",
-    "long_press",
-    "ui.long_press",
-    "ui.drag",
-    "type",
-    "ui.type",
-    "ui.replace_text",
-    "ui.paste_text",
-    "deeplink",
     "app.deeplink",
-    "key",
-    "ui.key",
-    "keyevent",
-    "clipboard.set",
-    "shell",
-    "file.write",
     "browser.act",
     "browser.navigate",
-    "desktop.focus_window",
+    "cli.exec_scoped",
+    "clipboard.set",
+    "deeplink",
+    "desktop.act",
     "desktop.act_background",
+    "desktop.capture_mark",
+    "desktop.capture_start",
+    "desktop.capture_stop",
+    "desktop.focus_window",
     "desktop.guide_annotate",
-    "ui.if_present_tap",
+    "desktop.nle_batch",
+    "file.write",
     "guide.annotate",
     "guide.clear",
-    "cli.exec_scoped",
+    "key",
+    "keyevent",
+    "long_press",
+    "overlay.annotate",
     "shaft.call_tool",
+    "shell",
+    "tap",
+    "type",
+    "ui.double_tap",
+    "ui.drag",
+    "ui.if_present_tap",
+    "ui.key",
+    "ui.long_press",
+    "ui.paste_text",
+    "ui.replace_text",
+    "ui.tap",
+    "ui.type",
 })
 
 SIG_DOMAIN_PREFIX_V3 = b"ChaosEnvelope-v3-SIG\x00"
@@ -1835,21 +1846,32 @@ SHARED_V3_COMMANDS: frozenset[str] = frozenset({
 })
 
 DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
-    "browser.open",
-    "browser.navigate",
-    "browser.dom",
     "browser.act",
     "browser.close",
-    "desktop.window_list",
-    "desktop.focus_window",
-    "desktop.act_background",
-    "desktop.guide_annotate",
-    "desktop.readiness",
+    "browser.dom",
+    "browser.navigate",
+    "browser.open",
     "cli.exec_scoped",
-    "shaft.list_toolsets",
-    "shaft.find_tools",
-    "shaft.describe_tool",
+    "codegraph.explore",
+    "desktop.act",
+    "desktop.act_background",
+    "desktop.capture_mark",
+    "desktop.capture_start",
+    "desktop.capture_status",
+    "desktop.capture_stop",
+    "desktop.focus_window",
+    "desktop.gpu_readiness",
+    "desktop.guide_annotate",
+    "desktop.nle_batch",
+    "desktop.observe",
+    "desktop.readiness",
+    "desktop.reconcile_fingerprint",
+    "desktop.window_list",
+    "overlay.annotate",
     "shaft.call_tool",
+    "shaft.describe_tool",
+    "shaft.find_tools",
+    "shaft.list_toolsets",
 })
 
 MOBILE_ALLOWED_V3_COMMANDS: frozenset[str] = SHARED_V3_COMMANDS
@@ -3701,3 +3723,118 @@ def build_three_layer_observation(
             "boxes": masked_boxes,
         },
     }
+
+
+def _strict_fence_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ChaosSecurityError("SCENE_REVISION_INVALID", f"{field} must be a non-bool int")
+    return value
+
+
+def _strict_fence_float(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ChaosSecurityError("SCENE_REVISION_INVALID", f"{field} must be a finite number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ChaosSecurityError("SCENE_REVISION_INVALID", f"{field} must be finite")
+    return number
+
+
+class SceneRevisionFence:
+    """ChaosEnvelope v3.1 scene_revision coordinate fence."""
+
+    def __init__(self, *, initial_revision: int = 1, generation_epoch: int = 1) -> None:
+        self._lock = threading.Lock()
+        self.scene_revision = _strict_fence_int(initial_revision, "scene_revision")
+        self.generation_epoch = _strict_fence_int(generation_epoch, "generation_epoch")
+        self.geometry_digest = ""
+
+    def bump(self, *, geometry: dict[str, Any] | None = None) -> int:
+        with self._lock:
+            self.scene_revision += 1
+            if geometry is not None:
+                self.geometry_digest = self.digest_geometry(geometry)
+            return self.scene_revision
+
+    @staticmethod
+    def digest_geometry(geometry: dict[str, Any]) -> str:
+        width = _strict_fence_float(geometry.get("width", 0), "width")
+        height = _strict_fence_float(geometry.get("height", 0), "height")
+        dpi = _strict_fence_float(geometry.get("dpi", 0), "dpi")
+        material = f"{width:.4f}|{height:.4f}|{dpi:.4f}".encode("utf-8")
+        return hashlib.blake2b(material, digest_size=16).hexdigest()
+
+    def validate_action(self, step: dict[str, Any]) -> None:
+        if not isinstance(step, dict):
+            raise ChaosSecurityError("SCENE_REVISION_INVALID", "action step must be an object")
+        if "scene_revision" in step and step["scene_revision"] is not None:
+            claimed = _strict_fence_int(step["scene_revision"], "scene_revision")
+            with self._lock:
+                if claimed != self.scene_revision:
+                    raise ChaosSecurityError(
+                        "NACK_STALE_SCENE_REVISION",
+                        f"stale scene_revision {claimed} != {self.scene_revision}",
+                    )
+        if "generation_epoch" in step and step["generation_epoch"] is not None:
+            claimed_epoch = _strict_fence_int(step["generation_epoch"], "generation_epoch")
+            with self._lock:
+                if claimed_epoch != self.generation_epoch:
+                    raise ChaosSecurityError(
+                        "NACK_STALE_SCENE_REVISION",
+                        f"stale generation_epoch {claimed_epoch} != {self.generation_epoch}",
+                    )
+        geometry = step.get("geometry")
+        if isinstance(geometry, dict) and self.geometry_digest:
+            if self.digest_geometry(geometry) != self.geometry_digest:
+                raise ChaosSecurityError(
+                    "NACK_STALE_SCENE_REVISION",
+                    "geometry/DPI digest shifted since observation",
+                )
+
+
+class SentViewCache:
+    """LRU unchanged-frame cache using stdlib blake2b. if_changed short-circuit."""
+
+    def __init__(self, *, max_entries: int = 32) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError("max_entries must be a positive non-bool int")
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._items: collections.OrderedDict[str, str] = collections.OrderedDict()
+
+    @staticmethod
+    def frame_digest(frame: bytes) -> str:
+        if not isinstance(frame, (bytes, bytearray)):
+            raise TypeError("frame must be bytes")
+        return hashlib.blake2b(bytes(frame), digest_size=16).hexdigest()
+
+    def observe(self, key: str, frame: bytes, *, if_changed: bool = False) -> dict[str, Any]:
+        digest = self.frame_digest(frame)
+        with self._lock:
+            previous = self._items.get(key)
+            if previous == digest and if_changed:
+                self._items.move_to_end(key)
+                return {"status": "unchanged", "digest": digest, "image_bytes": 0}
+            self._items[key] = digest
+            self._items.move_to_end(key)
+            while len(self._items) > self.max_entries:
+                self._items.popitem(last=False)
+        return {"status": "changed", "digest": digest, "image_bytes": len(frame)}
+
+    def crop_roi_before_scale(
+        self,
+        frame: bytes,
+        *,
+        full_bounds: tuple[int, int, int, int],
+        roi: tuple[int, int, int, int],
+    ) -> dict[str, Any]:
+        left, top, right, bottom = full_bounds
+        rl, rt, rr, rb = roi
+        if rl < left or rt < top or rr > right or rb > bottom:
+            raise ChaosSecurityError("ROI_OUT_OF_BOUNDS", "ROI must stay inside full_bounds")
+        return {
+            "full_bounds": list(full_bounds),
+            "roi": list(roi),
+            "anchored": True,
+            "digest": self.frame_digest(frame),
+        }

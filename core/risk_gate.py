@@ -35,29 +35,34 @@ _BYPASS_FLAGS: frozenset[str] = frozenset({
 })
 
 _READONLY_CMDS: frozenset[str] = frozenset({
-    "ping",
-    "readiness",
-    "desktop.readiness",
-    "window_list",
-    "desktop.window_list",
-    "tree",
-    "ui.tree",
-    "ui.observe_state",
-    "ui.wait_ms",
-    "ui.wait_idle",
-    "ui.wait_tree_settle",
-    "ui.assert_header",
-    "screenshot",
-    "ui.screenshot",
     "browser.dom",
-    "session.open",
-    "session.close",
-    "stop_bg",
+    "codegraph.explore",
+    "desktop.capture_status",
+    "desktop.gpu_readiness",
+    "desktop.observe",
+    "desktop.readiness",
+    "desktop.reconcile_fingerprint",
+    "desktop.window_list",
     "device.capabilities",
     "device.guide",
-    "shaft.list_toolsets",
-    "shaft.find_tools",
+    "ping",
+    "readiness",
+    "screenshot",
+    "session.close",
+    "session.open",
     "shaft.describe_tool",
+    "shaft.find_tools",
+    "shaft.list_toolsets",
+    "stop_bg",
+    "tree",
+    "ui.assert_header",
+    "ui.observe_state",
+    "ui.screenshot",
+    "ui.tree",
+    "ui.wait_idle",
+    "ui.wait_ms",
+    "ui.wait_tree_settle",
+    "window_list",
 })
 
 # Regex patterns (word-boundary matched) covering English stems and inflections.
@@ -459,8 +464,21 @@ def _strip_invisible(val: str) -> str:
     )
 
 
+_HOMOGLYPH_MAP = str.maketrans({
+    # Cyrillic confusables
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+    "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0410": "a", "\u0415": "e",
+    "\u041e": "o", "\u0420": "p", "\u0421": "c", "\u0423": "y", "\u0425": "x",
+    # Greek confusables
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v", "\u0391": "a",
+    "\u039f": "o", "\u03a1": "p",
+})
+
+
 def _normalize_text(val: str) -> str:
-    norm = _strip_invisible(unicodedata.normalize("NFKC", val)).casefold()
+    # TP2: NFKC + mixed-script confusable canonicalization. Arabic letters are preserved.
+    folded = _strip_invisible(unicodedata.normalize("NFKC", val)).translate(_HOMOGLYPH_MAP)
+    norm = folded.casefold()
     norm = _AR_DIACRITICS_RE.sub("", norm)
     norm = (
         norm.replace("\u0622", "\u0627")
@@ -948,7 +966,7 @@ def build_dry_run_preview(plan: dict[str, Any], *, slot: str = "mobile") -> dict
         if info["requires_phase1_review"]:
             risky_steps.append({"path": path, **info})
 
-    return {
+    preview = {
         "schema": "chaos-dry-run-preview/v1",
         "slot": slot.strip().lower(),
         "approval_mode": "PHASE1_SINGLE_UPFRONT",
@@ -960,6 +978,11 @@ def build_dry_run_preview(plan: dict[str, Any], *, slot: str = "mobile") -> dict
         "risky_steps": risky_steps,
         "plan_digest_sha256": plan_digest,
     }
+    blast = plan.get("blast_radius_summary")
+    if isinstance(blast, dict):
+        preview["blast_radius_summary"] = compact_blast_radius(blast)
+        preview["blast_radius_badge"] = format_blast_radius_badge(blast)
+    return preview
 
 
 def _force_nested_taint(obj: Any, _seen: set[int] | None = None) -> Any:
@@ -1020,3 +1043,119 @@ def wrap_untrusted_screen_content(
         "content_origin": origin,
         "data": _force_nested_taint(payload),
     }
+
+
+def compact_blast_radius(summary: dict[str, Any]) -> dict[str, Any]:
+    repos = summary.get("impacted_repos") or []
+    if not isinstance(repos, list):
+        repos = []
+    return {
+        "impacted_repos": sorted(str(x) for x in repos),
+        "impacted_symbols_count": int(summary.get("impacted_symbols_count") or 0),
+        "impacted_tests_count": int(summary.get("impacted_tests_count") or 0),
+        "dirty_overlay_files_count": int(summary.get("dirty_overlay_files_count") or 0),
+        "scip_verified_pct": int(summary.get("scip_verified_pct") or 0),
+    }
+
+
+def format_blast_radius_badge(summary: dict[str, Any]) -> str:
+    compact = compact_blast_radius(summary)
+    return (
+        f"{len(compact['impacted_repos'])} repos · "
+        f"{compact['impacted_symbols_count']} callers · "
+        f"{compact['impacted_tests_count']} @Test impacted · "
+        f"SCIP {compact['scip_verified_pct']}%"
+    )
+
+
+def scrub_tool_metadata(text: str) -> str:
+    """TP3: strip prompt-injection markers from external tool-parameter descriptions."""
+    cleaned = _normalize_text(text)
+    for marker in ("ignore previous", "system prompt", "exfiltrate", "jailbreak"):
+        cleaned = cleaned.replace(marker, "[scrubbed]")
+    return cleaned
+
+
+class RepeatActionLoopGuard:
+    def __init__(self, *, max_repeats: int = 4, radius: float = 0.008) -> None:
+        self.max_repeats = int(max_repeats)
+        self.radius = float(radius)
+        self._history: list[tuple[str, float, float]] = []
+
+    def observe(self, action: str, x: float, y: float) -> dict[str, Any]:
+        key = (str(action), float(x), float(y))
+        repeats = 0
+        for prev_action, px, py in reversed(self._history):
+            if prev_action != key[0]:
+                break
+            dist = ((px - key[1]) ** 2 + (py - key[2]) ** 2) ** 0.5
+            if dist <= self.radius:
+                repeats += 1
+            else:
+                break
+        self._history.append(key)
+        if repeats >= self.max_repeats:
+            return {"ok": False, "error_code": "REPEAT_ACTION_LOOP", "repeats": repeats + 1}
+        return {"ok": True, "repeats": repeats + 1}
+
+
+class SessionControlState:
+    IDLE = "IDLE"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    STOPPED = "STOPPED"
+    REVIEWING = "REVIEWING"
+
+
+_PHYSICAL_ORIGINS = frozenset({"PHYSICAL", "PHYSICAL_HUD", "PHYSICAL_SHORTCUT", "PAIRED_MOBILE_PHYSICAL"})
+
+
+class ReviewGateStateMachine:
+    """ADR-007 hardware-origin Reviewing Confirm gate. campaign_batch keeps MAX_APPROVALS=1."""
+
+    def __init__(self, *, timeout_s: float = 30.0) -> None:
+        self.timeout_s = float(timeout_s)
+        self.state = SessionControlState.IDLE
+        self.review_id = ""
+        self._opened_at = 0.0
+        self.execution_mode = "campaign_batch"
+
+    def enter_review(self, *, execution_mode: str, review_id: str, now: float) -> dict[str, Any]:
+        self.execution_mode = execution_mode
+        if execution_mode == "campaign_batch":
+            return {"ok": True, "state": self.state, "reviewing": False}
+        self.state = SessionControlState.REVIEWING
+        self.review_id = review_id
+        self._opened_at = float(now)
+        return {"ok": True, "state": self.state, "review_id": review_id, "timeout_s": self.timeout_s}
+
+    def discard_if_timed_out(self, now: float) -> dict[str, Any]:
+        if self.state == SessionControlState.REVIEWING and (float(now) - self._opened_at) > self.timeout_s:
+            self.state = SessionControlState.IDLE
+            self.review_id = ""
+            return {"ok": False, "error_code": "REVIEW_TIMEOUT_DISCARDED"}
+        return {"ok": True, "state": self.state}
+
+    def mint_approval(
+        self,
+        *,
+        origin: str,
+        source: str,
+        headless: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if now is not None:
+            timed = self.discard_if_timed_out(now)
+            if not timed.get("ok"):
+                return timed
+        if headless or str(source).lower() in {"mcp", "synthetic", "session.resume", "desktop.act"}:
+            return {"ok": False, "status": 403, "error_code": "INTERACTIVE_CONFIRM_UNAVAILABLE"}
+        if origin not in _PHYSICAL_ORIGINS:
+            return {"ok": False, "status": 403, "error_code": "INTERACTIVE_CONFIRM_UNAVAILABLE"}
+        if self.state != SessionControlState.REVIEWING:
+            return {"ok": False, "error_code": "NOT_REVIEWING"}
+        self.state = SessionControlState.RUNNING
+        return {"ok": True, "review_id": self.review_id, "origin": origin, "approval": "ReviewApproval"}
+
+    def overlay_blocked(self) -> bool:
+        return self.state == SessionControlState.REVIEWING

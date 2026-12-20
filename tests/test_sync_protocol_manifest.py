@@ -88,9 +88,9 @@ class SyncProtocolManifestDesktopOnlyTests(unittest.TestCase):
 
     def test_03_desktop_only_rejects_drift_in_all_four_python_targets(self) -> None:
         mutations = (
-            (spm.RISK_GATE_REL, '_READONLY_CMDS: frozenset[str] = frozenset({\n    "ping",\n', '_READONLY_CMDS: frozenset[str] = frozenset({\n    "ping",\n    "drifted.risk_cmd",\n'),
-            (spm.CRYPTO_REL, 'MUTATING_OPS: frozenset[str] = frozenset({\n    "tap",\n', 'MUTATING_OPS: frozenset[str] = frozenset({\n    "tap",\n    "drifted.crypto_cmd",\n'),
-            (spm.RELAY_REL, '_FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({\n    "tap", "ui.tap",', '_FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({\n    "tap", "drifted.relay_cmd", "ui.tap",'),
+            (spm.RISK_GATE_REL, '_READONLY_CMDS: frozenset[str] = frozenset({\n    "browser.dom",\n', '_READONLY_CMDS: frozenset[str] = frozenset({\n    "browser.dom",\n    "drifted.risk_cmd",\n'),
+            (spm.CRYPTO_REL, 'MUTATING_OPS: frozenset[str] = frozenset({\n    "app.deeplink",\n', 'MUTATING_OPS: frozenset[str] = frozenset({\n    "app.deeplink",\n    "drifted.crypto_cmd",\n'),
+            (spm.RELAY_REL, '_FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({\n    "app.deeplink",\n', '_FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({\n    "app.deeplink",\n    "drifted.relay_cmd",\n'),
             (
                 spm.TOOL_REGISTRY_REL,
                 '        "ping",\n        "Query node engine status, version, SDK/platform, and active background session info.",\n        slot="shared", phase0_readonly=True,',
@@ -111,9 +111,9 @@ class SyncProtocolManifestDesktopOnlyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _copy_desktop_subset(root)
-            _replace_once(root / spm.RISK_GATE_REL, '_READONLY_CMDS: frozenset[str] = frozenset({\n    "ping",\n', '_READONLY_CMDS: frozenset[str] = frozenset({\n    "ping",\n    "drifted.risk_cmd",\n')
-            _replace_once(root / spm.CRYPTO_REL, 'MUTATING_OPS: frozenset[str] = frozenset({\n    "tap",\n', 'MUTATING_OPS: frozenset[str] = frozenset({\n    "tap",\n    "drifted.crypto_cmd",\n')
-            _replace_once(root / spm.RELAY_REL, '_FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({\n    "tap", "ui.tap",', '_FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({\n    "tap", "drifted.relay_cmd", "ui.tap",')
+            _replace_once(root / spm.RISK_GATE_REL, '_READONLY_CMDS: frozenset[str] = frozenset({\n    "browser.dom",\n', '_READONLY_CMDS: frozenset[str] = frozenset({\n    "browser.dom",\n    "drifted.risk_cmd",\n')
+            _replace_once(root / spm.CRYPTO_REL, 'MUTATING_OPS: frozenset[str] = frozenset({\n    "app.deeplink",\n', 'MUTATING_OPS: frozenset[str] = frozenset({\n    "app.deeplink",\n    "drifted.crypto_cmd",\n')
+            _replace_once(root / spm.RELAY_REL, '_FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({\n    "app.deeplink",\n', '_FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({\n    "app.deeplink",\n    "drifted.relay_cmd",\n')
 
             java_path = root / spm.JAVA_VERIFIER_REL
             java_path.parent.mkdir(parents=True, exist_ok=True)

@@ -77,6 +77,9 @@ class GuideHudController:
         self._annotations: list[dict[str, Any]] = []
         self._tk_root: Any | None = None
         self._rendered = False
+        self.hud_generation = 1
+        self.hud_window_ids: list[str] = ["hud-border", "hud-pill", "hud-canvas", "hud-confirm"]
+        self.hidden_for_capture = False
 
     @property
     def active(self) -> bool:
@@ -232,6 +235,12 @@ class GuideHudController:
         if _normalize_hotkey(combo) == _NORMALIZED_TAKEOVER_HOTKEY:
             return self.on_takeover(TAKEOVER_ERROR_CODE)
         return None
+
+    def hide_around_capture(self) -> None:
+        self.hidden_for_capture = True
+
+    def restore_after_capture(self) -> None:
+        self.hidden_for_capture = False
 
     def close(self) -> None:
         self.clear()

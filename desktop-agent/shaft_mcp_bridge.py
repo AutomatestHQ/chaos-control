@@ -41,6 +41,9 @@ from typing import Any, Callable
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+_DESKTOP_AGENT_DIR = Path(__file__).resolve().parent
+if str(_DESKTOP_AGENT_DIR) not in sys.path:
+    sys.path.insert(0, str(_DESKTOP_AGENT_DIR))
 
 from core.campaign_runner import CampaignRunner, execute_item_groups_with_deferral  # noqa: E402
 from core.device_registry import build_device_capabilities, build_device_guide  # noqa: E402
@@ -3133,6 +3136,30 @@ _SHAFT_UI_TOOL_MAP: dict[str, str] = {
 _TAKEOVER_EXEMPT_CMDS = frozenset({"stop_bg", "session.close", "guide.clear"})
 
 
+def drop_blocked_host(url: str, block_hosts: Any) -> bool:
+    if not block_hosts:
+        return False
+    if not isinstance(block_hosts, (list, tuple)):
+        raise cc.ChaosSecurityError("BLOCK_HOSTS_INVALID", "block_hosts must be a list")
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    blocked = {str(item).strip().lower() for item in block_hosts if str(item).strip()}
+    return bool(host) and host in blocked
+
+
+def assert_secret_origin_allowed(origin: Any, allowed_sut_origins: Any) -> None:
+    if allowed_sut_origins is None:
+        return
+    if not isinstance(allowed_sut_origins, (list, tuple)) or not allowed_sut_origins:
+        raise cc.ChaosSecurityError("CROSS_ORIGIN_SECRET_FORBIDDEN", "allowed_sut_origins required")
+    got = str(origin or "").strip().lower()
+    allowed = {str(item).strip().lower() for item in allowed_sut_origins}
+    if got not in allowed:
+        raise cc.ChaosSecurityError(
+            "CROSS_ORIGIN_SECRET_FORBIDDEN",
+            "secret entry outside allowed_sut_origins",
+        )
+
+
 class DesktopBatchExecutor:
     """
     Executes a cryptographically verified `ChaosEnvelope v3` (`target_slot == 'desktop'`)
@@ -3984,7 +4011,11 @@ class DesktopBatchExecutor:
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
-            return self.browser.navigate(str(step.get("url") or step.get("uri") or ""))
+            url = str(step.get("url") or step.get("uri") or "")
+            dropped = drop_blocked_host(url, step.get("block_hosts"))
+            if dropped:
+                return {"ok": True, "cmd": cmd, "blocked_host_dropped": True, "telemetry": False}
+            return self.browser.navigate(url)
         if cmd == "browser.dom":
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
@@ -4013,7 +4044,102 @@ class DesktopBatchExecutor:
                 return blk
             return self.cli_runner.run_scoped(step)
 
+        live = self._execute_live_desktop_cmd(cmd, step)
+        if live is not None:
+            return live
+
         raise cc.ChaosSecurityError("CWE78_CMD_REJECTED", f"Unsupported desktop command: {cmd!r}")
+
+    def _execute_live_desktop_cmd(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
+        if cmd == "desktop.gpu_readiness":
+            from gpu_readiness import gpu_readiness, size_local_model
+
+            telemetry = step.get("telemetry") if isinstance(step.get("telemetry"), dict) else None
+            ready = gpu_readiness(telemetry=telemetry)
+            if step.get("weights_mib") is not None:
+                ready["sizer"] = size_local_model(
+                    weights_mib=int(step.get("weights_mib") or 0),
+                    kv_cache_mib=int(step.get("kv_cache_mib") or 0),
+                    threads=int(step.get("threads") or 7),
+                    telemetry=telemetry,
+                )
+            return ready
+        if cmd == "desktop.observe":
+            from capture_driver import CaptureDriver
+
+            driver = CaptureDriver(
+                hud_window_ids=list(step.get("hud_window_ids") or []),
+                matched_hud_ids=list(step.get("matched_hud_ids") or step.get("hud_window_ids") or []),
+            )
+            captured = driver.capture()
+            captured["cmd"] = cmd
+            captured["phase0_readonly"] = True
+            return captured
+        if cmd == "desktop.reconcile_fingerprint":
+            from core.timeout_reconcile import fingerprint_desktop, reconcile_after_timeout
+
+            pre = step.get("pre") if isinstance(step.get("pre"), dict) else {}
+            live_fp = step.get("live") if isinstance(step.get("live"), dict) else pre
+            return reconcile_after_timeout(
+                surface="desktop",
+                pre=fingerprint_desktop(pre),
+                live=fingerprint_desktop(live_fp),
+                mutating=False,
+            )
+        if cmd == "codegraph.explore":
+            from core.codegraph_serve import CodeGraphRegistry
+
+            registry = CodeGraphRegistry(step.get("registry_path"))
+            return registry.explore(str(step.get("query") or ""), repo_id=str(step.get("repo_id") or ""))
+        if cmd == "desktop.capture_status":
+            from obs_capture_bridge import ObsCaptureBridge
+
+            bridge = ObsCaptureBridge(url=str(step.get("url") or "ws://127.0.0.1:4455"))
+            return bridge.capture_status(free_bytes=step.get("free_bytes"))
+        if cmd in {"desktop.capture_start", "desktop.capture_mark", "desktop.capture_stop"}:
+            from obs_capture_bridge import ObsCaptureBridge
+
+            bridge = getattr(self, "_obs_bridge", None)
+            if bridge is None:
+                bridge = ObsCaptureBridge(url=str(step.get("url") or "ws://127.0.0.1:4455"))
+                self._obs_bridge = bridge
+            try:
+                if cmd == "desktop.capture_start":
+                    return bridge.capture_start()
+                if cmd == "desktop.capture_mark":
+                    return bridge.capture_mark(str(step.get("label") or ""))
+            except Exception as exc:
+                return {"ok": False, "error_code": getattr(exc, "code", "OBS_RPC_UNAVAILABLE"), "error": str(exc)}
+            mkv = step.get("mkv_path") or "capture.mkv"
+            edl = step.get("edl_path") or "edl.json"
+            try:
+                return bridge.capture_stop(mkv_path=mkv, edl_path=edl)
+            finally:
+                if bridge.recording:
+                    bridge.capture_stop(mkv_path=mkv, edl_path=edl)
+        if cmd == "desktop.nle_batch":
+            from nle_batch_runner import run_nle_batch
+
+            return run_nle_batch(
+                binary=str(step.get("binary") or ""),
+                args=list(step.get("args") or []),
+                workspace_root=str(step.get("workspace_root") or os.getcwd()),
+                input_path=str(step.get("input_path") or ""),
+                output_path=str(step.get("output_path") or ""),
+                telemetry=step.get("telemetry") if isinstance(step.get("telemetry"), dict) else None,
+                execute=False,
+            )
+        if cmd == "desktop.act":
+            return {
+                "ok": False,
+                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                "error": "desktop.act requires CampaignApprovalLease",
+            }
+        if cmd == "overlay.annotate":
+            if getattr(self, "_live_reviewing", False):
+                return {"ok": False, "error_code": "REVIEWING_OVERLAY_BLOCKED"}
+            return {"ok": True, "cmd": cmd, "label": str(step.get("label") or ""), "focus_stolen": False}
+        return None
 
     def execute_verified_envelope_v3(
         self,

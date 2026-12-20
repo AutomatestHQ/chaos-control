@@ -911,7 +911,10 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         relay_secret_hex = env_secret_val
         _write_0600(relay_sec_file, relay_secret_hex + "\n")
     elif os.path.lexists(relay_sec_file):
-        relay_secret_hex = _read_text_and_chmod_0600(relay_sec_file, limit=4_096, label="relay HMAC secret").strip()
+        loaded_relay = _read_text_and_chmod_0600(
+            relay_sec_file, limit=4_096, label="relay HMAC secret"
+        )
+        relay_secret_hex = loaded_relay.strip()
     else:
         relay_secret_hex = secrets.token_hex(32)
         _write_0600(relay_sec_file, relay_secret_hex + "\n")
@@ -2523,7 +2526,24 @@ def run_doctor_checks(
         "exit_reason": exit_reason,
         "exit_code": DOCTOR_EXIT_CODES[exit_reason],
         "checks": checks,
+        "readiness": _doctor_readiness_booleans(),
     }
+
+
+def _doctor_readiness_booleans() -> dict[str, bool]:
+    try:
+        from core.bench_runner import doctor_readiness_booleans
+
+        return doctor_readiness_booleans()
+    except Exception:
+        return {
+            "hud_capture_exclusion": False,
+            "input_origin_discrimination": False,
+            "wayland_portal_stream_ready": False,
+            "audio_vad_ready": False,
+            "gpu_vram_budget_ok": False,
+            "spdx_worker_policy_ok": False,
+        }
 
 
 def _emit_doctor_report(report: dict[str, Any], *, as_json: bool) -> int:
@@ -2537,6 +2557,77 @@ def _emit_doctor_report(report: dict[str, Any], *, as_json: bool) -> int:
             if chk.get("fix"):
                 print(f"         fix: {chk['fix']}")
     return int(report.get("exit_code", 0 if report.get("ok") else 1))
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    from core.bench_runner import run_bench
+
+    report = run_bench(
+        output_dir=args.output or None,
+        ci_synthetic=True if args.ci_synthetic or not args.with_local_gpu else False,
+        with_local_gpu=bool(args.with_local_gpu),
+    )
+    if args.json or True:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report.get("ok") else 1
+
+
+def _mcp_host_snippet(host: str) -> dict[str, Any]:
+    return {
+        "mcpServers": {
+            "chaos-control": {
+                "command": "python3",
+                "args": ["mcp_server.py", "--slot", "desktop"],
+            }
+        },
+        "host": host,
+    }
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from core.safe_fs import atomic_write_regular_file, read_regular_file
+
+    host = (args.connect or "").strip().lower()
+    snippet = _mcp_host_snippet(host or "stdio")
+    if args.print_config and not host:
+        print(json.dumps(snippet, indent=2, sort_keys=True))
+        return 0
+    if host:
+        allowed = {"claude", "codex", "cursor", "opencode", "grok", "gemini", "antigravity"}
+        if host not in allowed:
+            print(json.dumps({"ok": False, "error": "unknown host"}, sort_keys=True))
+            return 2
+        cfg_path = Path(args.config_path) if args.config_path else None
+        existing: dict[str, Any] = {}
+        if cfg_path and cfg_path.exists():
+            raw = read_regular_file(cfg_path, limit=256 * 1024)
+            if raw:
+                loaded = json.loads(raw.decode("utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            backup = cfg_path.with_suffix(cfg_path.suffix + ".chaos-bak")
+            atomic_write_regular_file(backup, (json.dumps(existing, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
+        merged = dict(existing)
+        servers = dict(merged.get("mcpServers") or {})
+        servers["chaos-control"] = snippet["mcpServers"]["chaos-control"]
+        merged["mcpServers"] = servers
+        if cfg_path:
+            atomic_write_regular_file(
+                cfg_path,
+                (json.dumps(merged, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+        print(json.dumps({"ok": True, "host": host, "merged_keys": sorted(merged.keys())}, sort_keys=True))
+        return 0
+    if args.print_config:
+        print(json.dumps(snippet, indent=2, sort_keys=True))
+        return 0
+    import mcp_server
+
+    argv = ["--slot", "desktop"]
+    if args.headless:
+        argv.append("--headless")
+    return int(mcp_server.main(argv))
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -3013,6 +3104,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--skip-systemd", action="store_true", help="Skip systemd user unit activation check")
     p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
+    p_bench = sub.add_parser("bench", help="Zero-network capture/HUD/OsPredicate bench suite.")
+    p_bench.add_argument("--output", default="", help="Optional output directory for bench.json")
+    p_bench.add_argument("--ci-synthetic", action="store_true", help="Deterministic CPU-only synthetic mode")
+    p_bench.add_argument("--with-local-gpu", action="store_true", help="Include VRAM/thermal gates without waking GPU")
+    p_bench.add_argument("--json", action="store_true", help="Emit JSON")
+
+    p_mcp = sub.add_parser("mcp", help="Run or print MCP host config without destructive merges.")
+    p_mcp.add_argument("--headless", action="store_true")
+    p_mcp.add_argument("--print-config", action="store_true")
+    p_mcp.add_argument("--connect", default="", help="Host key: claude|codex|cursor|opencode|grok|gemini|antigravity")
+    p_mcp.add_argument("--config-path", default="", help="Optional host config path for --connect")
+
     p_camp = sub.add_parser(
         "campaign",
         help="4-phase Single-Approval Law runner (investigate, seal-lease, execute).",
@@ -3063,6 +3166,8 @@ def main(argv: list[str] | None = None) -> int:
         "bundle-desktop": cmd_bundle_desktop,
         "doctor": cmd_doctor,
         "campaign": cmd_campaign,
+        "bench": cmd_bench,
+        "mcp": cmd_mcp,
     }
     fn = handlers.get(args.subcmd)
     return fn(args) if fn is not None else 1

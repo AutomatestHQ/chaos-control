@@ -22,7 +22,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from core.safe_fs import atomic_write_regular_file, read_regular_file
 
@@ -760,3 +760,121 @@ class LearningEngine:
                 lines.append("")
 
         return "\n".join(lines).rstrip() + "\n"
+
+
+_VAULT_SLOT_KEYS = frozenset({"vault_ref", "otp_supplier_ref"})
+_LITERAL_SECRET_RE = re.compile(
+    r"(?i)(password|passwd|otp|token|secret|api[_-]?key)\s*[:=]\s*\S+"
+)
+CHECKPOINT_STATES = ("PASS", "KNOWN_DEFECT", "DEFECT_FIXED", "FAIL")
+
+
+def playbook_sha256(playbook: dict[str, Any]) -> str:
+    canonical = json.dumps(playbook, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+_SECRET_FIELD_NAMES = frozenset({
+    "password", "passwd", "otp", "token", "secret", "api_key", "apikey", "credential",
+})
+
+
+def _walk_literal_secrets(node: Any) -> bool:
+    if isinstance(node, dict):
+        for key, val in node.items():
+            lowered = str(key).strip().lower()
+            if lowered in _SECRET_FIELD_NAMES and not (
+                isinstance(val, str) and val.startswith("vault:")
+            ):
+                if val not in (None, "", False):
+                    return True
+            if _walk_literal_secrets(val):
+                return True
+    elif isinstance(node, list):
+        return any(_walk_literal_secrets(item) for item in node)
+    elif isinstance(node, str) and _LITERAL_SECRET_RE.search(node):
+        return True
+    return False
+
+
+def validate_vault_slots(playbook: dict[str, Any]) -> dict[str, Any]:
+    """Reject literal secrets in playbook slots. Values must be symbolic vault refs."""
+    if _walk_literal_secrets(playbook):
+        return {"ok": False, "error_code": "LITERAL_SECRET_FORBIDDEN"}
+    slots = playbook.get("parameter_slots") or []
+    if isinstance(slots, list):
+        for slot in slots:
+            if not isinstance(slot, dict):
+                return {"ok": False, "error_code": "VAULT_SLOT_INVALID"}
+            if not any(k in slot for k in _VAULT_SLOT_KEYS):
+                return {"ok": False, "error_code": "VAULT_SLOT_REQUIRED"}
+            for key in _VAULT_SLOT_KEYS:
+                if key in slot and not str(slot.get(key) or "").startswith("vault:"):
+                    return {"ok": False, "error_code": "VAULT_REF_INVALID"}
+    return {"ok": True, "playbook_sha256": playbook_sha256(playbook)}
+
+
+def resolve_vault_slot(slot: dict[str, Any], vault_dir: str | Path) -> dict[str, Any]:
+    root = Path(vault_dir)
+    ref = str(slot.get("vault_ref") or slot.get("otp_supplier_ref") or "")
+    if not ref.startswith("vault:"):
+        return {"ok": False, "error_code": "VAULT_REF_INVALID"}
+    name = ref.split(":", 1)[1]
+    if not name or "/" in name or "\\" in name or name in {".", ".."} or ".." in name:
+        return {"ok": False, "error_code": "VAULT_REF_INVALID"}
+    path = root / name
+    if os.name == "posix" and path.exists():
+        mode = os.stat(path).st_mode & 0o777
+        if mode & 0o077:
+            return {"ok": False, "error_code": "VAULT_PERMS"}
+    raw = read_regular_file(path, limit=4096)
+    if raw is None:
+        return {"ok": False, "error_code": "VAULT_UNREADABLE"}
+    return {"ok": True, "resolved": True, "byte_len": len(raw)}
+
+
+def evaluate_checkpoint(
+    *,
+    known_defect_id: str,
+    observed_fail: bool,
+    defect_still_present: bool,
+) -> str:
+    if not observed_fail and not known_defect_id:
+        return "PASS"
+    if known_defect_id and defect_still_present and observed_fail:
+        return "KNOWN_DEFECT"
+    if known_defect_id and not defect_still_present and not observed_fail:
+        return "DEFECT_FIXED"
+    return "FAIL"
+
+
+def heal_playbook_bounded(
+    playbook: dict[str, Any],
+    repairs: list[dict[str, Any]],
+    *,
+    witness_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if len(repairs) > 2:
+        return {"ok": False, "error_code": "HEAL_K_EXCEEDED"}
+    original_ck = playbook_sha256({"checkpoints": playbook.get("checkpoints") or []})
+    healed = json.loads(json.dumps(playbook))
+    steps = list(healed.get("steps") or [])
+    for repair in repairs:
+        if "checkpoints" in repair:
+            return {"ok": False, "error_code": "CHECKPOINTS_IMMUTABLE"}
+        idx = int(repair.get("index", -1))
+        if idx < 0 or idx >= len(steps):
+            return {"ok": False, "error_code": "HEAL_INDEX_INVALID"}
+        if witness_fn is None:
+            return {"ok": False, "error_code": "WITNESS_REQUIRED"}
+        witnessed = witness_fn(repair)
+        if not isinstance(witnessed, dict) or not witnessed.get("ok"):
+            return {"ok": False, "error_code": "WITNESS_REJECTED"}
+        steps[idx] = dict(repair.get("step") or steps[idx])
+    healed["steps"] = steps
+    if playbook_sha256({"checkpoints": healed.get("checkpoints") or []}) != original_ck:
+        return {"ok": False, "error_code": "CHECKPOINTS_IMMUTABLE"}
+    if "checkpoints" in playbook:
+        healed["checkpoints"] = playbook.get("checkpoints")
+    healed["playbook_sha256"] = playbook_sha256({k: v for k, v in healed.items() if k != "playbook_sha256"})
+    return {"ok": True, "playbook": healed}

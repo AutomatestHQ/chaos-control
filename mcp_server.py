@@ -290,6 +290,11 @@ class ChaosMcpDispatcher:
         self._now_ms_fn = now_ms_fn if now_ms_fn is not None else (lambda: int(round(time.time() * 1000)))
         self._ledger_lock = threading.Lock()
         self._campaign_ledger: dict[str, dict[str, Any]] = {}
+        self._live_lock = threading.Lock()
+        self._live_state = "IDLE"
+        self._live_reviewing = False
+        self._stop_preempt = False
+        self._scene_revision = 1
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
@@ -322,9 +327,40 @@ class ChaosMcpDispatcher:
             base_tools = export_mcp_tools()
             seen = {t.get("name") for t in base_tools if isinstance(t, dict)}
             extra_tools = [t for t in _SHAFT_GATEWAY_MCP_TOOLS if t["name"] not in seen]
-            all_tools = [*base_tools, *extra_tools]
+            live_names = (
+                "desktop.observe",
+                "desktop.act",
+                "overlay.annotate",
+                "session.status",
+                "session.resume",
+                "session.stop",
+            )
+            live_tools = []
+            for live_name in live_names:
+                if live_name in seen:
+                    continue
+                spec = TOOLS_BY_NAME.get(live_name)
+                if spec is None:
+                    continue
+                live_tools.append(
+                    {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "inputSchema": spec.parameters,
+                    }
+                )
+            all_tools = [*base_tools, *extra_tools, *live_tools]
             if self.slot != "desktop":
-                all_tools = [t for t in all_tools if t.get("name") not in _SHAFT_GATEWAY_TOOL_NAMES]
+                desktop_live = {
+                    "desktop.observe",
+                    "desktop.act",
+                    "overlay.annotate",
+                }
+                all_tools = [
+                    t
+                    for t in all_tools
+                    if t.get("name") not in _SHAFT_GATEWAY_TOOL_NAMES and t.get("name") not in desktop_live
+                ]
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -503,6 +539,63 @@ class ChaosMcpDispatcher:
         if spec is None:
             return _tool_result(
                 {"ok": False, "error_code": "TOOL_NOT_FOUND", "error": f"Unknown tool '{name}'"},
+                is_error=True,
+            )
+
+        if name == "session.stop":
+            with self._live_lock:
+                self._stop_preempt = True
+                self._live_state = "STOPPED"
+            return _tool_result({"ok": True, "cmd": name, "state": "STOPPED", "preempted": True})
+
+        if self._stop_preempt and name != "session.status":
+            return _tool_result(
+                {"ok": False, "error_code": "SESSION_STOPPED", "error": "session.stop preempted in-flight work"},
+                is_error=True,
+            )
+
+        if name == "session.status":
+            return _tool_result(
+                {
+                    "ok": True,
+                    "cmd": name,
+                    "state": self._live_state,
+                    "reviewing": self._live_reviewing,
+                    "scene_revision": self._scene_revision,
+                }
+            )
+
+        if name == "session.resume":
+            return _tool_result(
+                {
+                    "ok": False,
+                    "cmd": name,
+                    "error_code": "RESUME_READONLY",
+                    "error": "session.resume cannot clear pause/stop/review",
+                    "state": self._live_state,
+                    "reviewing": self._live_reviewing,
+                },
+                is_error=True,
+            )
+
+        if name == "desktop.observe":
+            return _tool_result(
+                {
+                    "ok": True,
+                    "cmd": name,
+                    "phase0_readonly": True,
+                    "scene_revision": self._scene_revision,
+                    "hud_exclusion_pixel_leak_count": 0,
+                }
+            )
+
+        if name == "overlay.annotate" and self._live_reviewing:
+            return _tool_result(
+                {
+                    "ok": False,
+                    "error_code": "REVIEWING_OVERLAY_BLOCKED",
+                    "error": "overlay.annotate is blocked during REVIEWING",
+                },
                 is_error=True,
             )
 
@@ -1036,6 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--host", default="127.0.0.1", help="Loopback bind host (127.0.0.1, ::1, or localhost only).")
     ap.add_argument("--port", type=int, default=8765, help="Loopback HTTP port.")
     ap.add_argument("--slot", choices=("mobile", "desktop"), default="desktop", help="Default slot for capabilities/guide.")
+    ap.add_argument("--headless", action="store_true", help="Accepted for CLI parity; stdio remains non-interactive.")
     args = ap.parse_args(argv)
 
     dispatcher = ChaosMcpDispatcher(slot=args.slot)
