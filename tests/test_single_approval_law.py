@@ -36,7 +36,9 @@ from core.campaign_runner import CampaignRunner  # noqa: E402
 from core.device_registry import DeviceRegistry  # noqa: E402
 from scripts import chaos_control as sealer_cli  # noqa: E402
 from scripts.ci import check_single_approval_law  # noqa: E402
-from security import chaos_crypto as cc  # noqa: E402
+from scripts.ci import verify_desktop_bundle  # noqa: E402
+from security import chaos_crypto as cc
+from tests._jdk_cache import compile_cached_java  # noqa: E402
 
 TEST_SECRET = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
 FIXED_NOW_MS = 1_797_610_000_000
@@ -765,22 +767,18 @@ public final class SalJavaHarness {{
 ''',
             encoding="utf-8",
         )
-        classes_dir = self.td_p / "classes"
-        classes_dir.mkdir()
-        comp = subprocess.run(
+        classes_dir = compile_cached_java(
             [
-                "javac", "--release", "17", "-encoding", "UTF-8", "-d", str(classes_dir),
-                *(str(p) for p in stubs_dir.rglob("*.java")),
-                str(scratch_pkg / "SealedConfig.java"),
-                str(java_dir / "SwipeValidator.java"),
-                str(java_dir / "ShaftMcpMobileAdapter.java"),
-                str(java_dir / "ChaosEnvelopeVerifier.java"),
-                str(harness),
+                *sorted(stubs_dir.rglob("*.java")),
+                scratch_pkg / "SealedConfig.java",
+                java_dir / "SwipeValidator.java",
+                java_dir / "ShaftMcpMobileAdapter.java",
+                java_dir / "ChaosEnvelopeVerifier.java",
+                harness,
             ],
-            capture_output=True,
-            text=True,
+            extra_args=("-encoding", "UTF-8"),
         )
-        self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+        self.assertTrue((classes_dir / "org/automatest/chaoscontrol/SalJavaHarness.class").is_file())
 
         p0_file = self.td_p / "p0.json"
         e32_file = self.td_p / "e32.json"
@@ -1177,6 +1175,89 @@ public final class SalJavaHarness {{
 
     def test_static_ci_gate_passes(self) -> None:
         self.assertEqual(check_single_approval_law.audit_single_approval_law(REPO_ROOT), [])
+
+    def test_desktop_only_bundle_gate_and_missing_java_guard(self) -> None:
+        script_path = REPO_ROOT / "scripts" / "ci" / "check_single_approval_law.py"
+        with tempfile.TemporaryDirectory() as td:
+            bundle_dir = Path(td) / "desktop_bundle"
+            verify_desktop_bundle.build_desktop_bundle(REPO_ROOT, bundle_dir)
+
+            # (a) Real desktop-only bundle passes --desktop-only (CLI + direct API)
+            proc_ok = subprocess.run(
+                [sys.executable, str(script_path), "--repo-root", str(bundle_dir), "--desktop-only"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr + proc_ok.stdout)
+            self.assertIn("[PASS]", proc_ok.stdout)
+            self.assertEqual(
+                check_single_approval_law.audit_single_approval_law(bundle_dir, desktop_only=True),
+                [],
+            )
+
+            # (b) Default mode on the same desktop-only bundle exits 1 with clean [FAIL] lines and zero traceback
+            proc_default = subprocess.run(
+                [sys.executable, str(script_path), "--repo-root", str(bundle_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_default.returncode, 1, msg=proc_default.stderr + proc_default.stdout)
+            self.assertNotIn("Traceback", proc_default.stderr)
+            self.assertNotIn("Traceback", proc_default.stdout)
+            for java_rel in (
+                check_single_approval_law.JAVA_VERIFIER_REL,
+                check_single_approval_law.JAVA_ADAPTER_REL,
+                check_single_approval_law.JAVA_SERVICE_REL,
+            ):
+                self.assertIn(f"[FAIL] Missing Java target file: {java_rel}", proc_default.stderr)
+
+            api_errs = check_single_approval_law.audit_single_approval_law(bundle_dir)
+            for java_rel in (
+                check_single_approval_law.JAVA_VERIFIER_REL,
+                check_single_approval_law.JAVA_ADAPTER_REL,
+                check_single_approval_law.JAVA_SERVICE_REL,
+            ):
+                self.assertIn(f"Missing Java target file: {java_rel}", api_errs)
+
+            # (c) Stale/drifted Python files in desktop-only bundle fail --desktop-only
+            crypto_p = bundle_dir / "security" / "chaos_crypto.py"
+            orig_crypto = crypto_p.read_text(encoding="utf-8")
+            drifted_crypto = orig_crypto.replace("MAX_APPROVALS = 1", "MAX_APPROVALS = 2", 1)
+            self.assertNotEqual(drifted_crypto, orig_crypto)
+            crypto_p.write_text(drifted_crypto, encoding="utf-8")
+            try:
+                proc_drift = subprocess.run(
+                    [sys.executable, str(script_path), "--repo-root", str(bundle_dir), "--desktop-only"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc_drift.returncode, 1, msg=proc_drift.stderr + proc_drift.stdout)
+                self.assertNotIn("Traceback", proc_drift.stderr)
+                self.assertIn("[FAIL]", proc_drift.stderr)
+                self.assertIn("MAX_APPROVALS = 1", proc_drift.stderr)
+            finally:
+                crypto_p.write_text(orig_crypto, encoding="utf-8")
+
+            relay_p = bundle_dir / "relay-server" / "chaos_control_relay.py"
+            orig_relay = relay_p.read_text(encoding="utf-8")
+            drifted_relay = orig_relay.replace('"desktop.act_background", ', "", 1)
+            self.assertNotEqual(drifted_relay, orig_relay)
+            relay_p.write_text(drifted_relay, encoding="utf-8")
+            try:
+                proc_relay_drift = subprocess.run(
+                    [sys.executable, str(script_path), "--repo-root", str(bundle_dir), "--desktop-only"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc_relay_drift.returncode, 1, msg=proc_relay_drift.stderr + proc_relay_drift.stdout)
+                self.assertNotIn("Traceback", proc_relay_drift.stderr)
+                self.assertIn("_FALLBACK_MUTATING_OPS", proc_relay_drift.stderr)
+            finally:
+                relay_p.write_text(orig_relay, encoding="utf-8")
 
 
 if __name__ == "__main__":

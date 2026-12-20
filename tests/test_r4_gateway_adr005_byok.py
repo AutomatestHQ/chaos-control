@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from tests._jdk_cache import compile_cached_java
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -1468,13 +1470,11 @@ public final class CoordHarness {
 """,
                 encoding="utf-8",
             )
-            r_javac = subprocess.run(
-                ["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(cls_dir), str(target_java), str(harness)],
-                capture_output=True,
-                text=True,
-                check=False,
+            cls_dir = compile_cached_java(
+                [target_java, harness],
+                extra_args=("-encoding", "UTF-8"),
             )
-            self.assertEqual(r_javac.returncode, 0, msg=r_javac.stderr + r_javac.stdout)
+            self.assertTrue((cls_dir / "org/automatest/chaoscontrol/CoordHarness.class").is_file())
             r_run = subprocess.run(
                 ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.CoordHarness"],
                 capture_output=True,

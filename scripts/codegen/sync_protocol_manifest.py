@@ -12,6 +12,10 @@ Modes:
                      Prints exact diffs for any out-of-sync constant without editing files.
   --write          : Deterministically rewrite out-of-sync allowlist blocks in the four
                      target source files (never modifies `core/tool_registry.py`).
+  --desktop-only   : Skip `android-app/.../ChaosEnvelopeVerifier.java` in both `--check`
+                     and `--write` modes (for desktop-only installs without `android-app/`).
+                     With `--write`, prints an `[INFO]` notice to stderr when the Java
+                     verifier exists or is a symlink and is intentionally skipped.
 """
 
 from __future__ import annotations
@@ -389,8 +393,11 @@ def sync_manifest(repo_root: Path, manifest_path: Path, *, write: bool, desktop_
             if actual != expected:
                 diffs.append(_format_set_diff(rel, const_name, actual, expected))
 
-    if not desktop_only:
-        java_path = repo_root / JAVA_VERIFIER_REL
+    java_path = repo_root / JAVA_VERIFIER_REL
+    if desktop_only:
+        if write and (java_path.exists() or java_path.is_symlink()):
+            print(f"[INFO] Skipped {JAVA_VERIFIER_REL} (--desktop-only).", file=sys.stderr)
+    else:
         if not java_path.is_file():
             diffs.append(f"Missing target file: {JAVA_VERIFIER_REL}")
         else:

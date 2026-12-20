@@ -27,6 +27,7 @@ from typing import Any
 
 REQUIRED_CORE_FILES: tuple[str, ...] = (
     "chaos-control",
+    "mcp_server.py",
     "scripts/chaos_control.py",
     "core/device_registry.py",
     "core/protocol_manifest.json",
@@ -42,6 +43,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
     "chaos-control",
+    "mcp_server.py",
     "upgrade-desktop.sh",
     "LICENSE",
     "README.md",

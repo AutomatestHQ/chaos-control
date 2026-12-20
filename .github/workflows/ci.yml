@@ -38,6 +38,23 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
+      - name: Cache Android API 35 SDK bits and Shizuku 13.1.5 JARs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /tmp/android-sdk/build-tools/35.0.0
+            /tmp/android-sdk/platforms/android-35
+            /usr/local/lib/android/sdk/build-tools/35.0.0
+            /usr/local/lib/android/sdk/platforms/android-35
+            /tmp/shizuku-libs
+          key: android-api35-${{ hashFiles('android-app/shizuku-13.1.5.sha256') }}
+
+      - name: Verify cached Shizuku JAR digests when present
+        run: |
+          if [ -d /tmp/shizuku-libs ]; then
+            (cd /tmp/shizuku-libs && sha256sum -c "$GITHUB_WORKSPACE/android-app/shizuku-13.1.5.sha256")
+          fi
+
       - name: CWE-798 Zero-PII & 40-char SHA supply-chain gate
         run: |
           python3 scripts/ci/check_zero_pii.py
@@ -61,12 +78,11 @@ jobs:
           python3 scripts/release/build_v4_release_assets.py --output-dir "$RUNNER_TEMP/v4-check"
           (cd "$RUNNER_TEMP/v4-check" && sha256sum -c SHA256SUMS.txt)
 
-      - name: Run Relay v1.3.0 unit and integration tests
+      - name: Run Relay v1.3.0 suites in parallel (normal + security-blocked)
         run: |
-          python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v
-
-      - name: Run Relay v1.3.0 standalone tests without security.chaos_crypto
-        run: |
+          set -euo pipefail
+          python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v &
+          pid_normal=$!
           PYTHONPATH=relay-server python3 -W error::SyntaxWarning -c '
           import sys, unittest
           class _BlockSecurity:
@@ -78,8 +94,31 @@ jobs:
           suite = unittest.defaultTestLoader.discover("relay-server/tests")
           res = unittest.TextTestRunner(verbosity=2).run(suite)
           raise SystemExit(0 if res.wasSuccessful() else 1)
-          '
+          ' &
+          pid_blocked=$!
+          rc=0
+          wait "$pid_normal" || rc=1
+          wait "$pid_blocked" || rc=1
+          exit "$rc"
 
       - name: Run ChaosControl v4.x + API 35 APK tests
         run: |
           python3 -W error::SyntaxWarning -m unittest discover -s tests -v
+
+      - name: Run stdlib-only crypto parity with cryptography blocked
+        run: |
+          python3 -W error::SyntaxWarning -c '
+          import sys, unittest
+          class _BlockCrypto:
+              def find_spec(self, fullname, path, target=None):
+                  if fullname == "cryptography" or fullname.startswith("cryptography."):
+                      raise ModuleNotFoundError("blocked for stdlib-only crypto CI")
+                  return None
+          sys.meta_path.insert(0, _BlockCrypto())
+          from security import chaos_crypto as cc
+          if cc._HAS_CRYPTOGRAPHY:
+              raise SystemExit("cryptography remained importable under stdlib-only CI")
+          suite = unittest.defaultTestLoader.loadTestsFromName("tests.test_stdlib_crypto_parity")
+          res = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(0 if res.wasSuccessful() and res.skipped == [] else 1)
+          '

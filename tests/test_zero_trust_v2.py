@@ -36,7 +36,8 @@ if str(REPO_ROOT / "relay-server") not in sys.path:
 import chaos_control_relay as relay  # noqa: E402
 from scripts import chaos_control as sealer_cli  # noqa: E402
 from scripts.ci import check_zero_pii  # noqa: E402
-from security import chaos_crypto as cc  # noqa: E402
+from security import chaos_crypto as cc
+from tests._jdk_cache import compile_cached_java  # noqa: E402
 
 TEST_RELAY_SECRET = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
 FIXED_NOW_MS = 1_797_548_800_000  # 2026-12-18T00:00:00Z
@@ -880,25 +881,16 @@ public final class InteropHarness {{
             )
 
             repo_pkg = REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol"
-            compile_proc = subprocess.run(
+            classes_dir = compile_cached_java(
                 [
-                    "javac",
-                    "--release",
-                    "17",
-                    "-encoding",
-                    "UTF-8",
-                    "-d",
-                    str(classes_dir),
-                    *(str(p) for p in stubs_dir.rglob("*.java")),
-                    str(repo_pkg / "SealedConfig.java"),
-                    str(repo_pkg / "SwipeValidator.java"),
-                    str(repo_pkg / "ChaosEnvelopeVerifier.java"),
-                    str(harness_java),
+                    *sorted(stubs_dir.rglob("*.java")),
+                    repo_pkg / "SealedConfig.java",
+                    repo_pkg / "SwipeValidator.java",
+                    repo_pkg / "ChaosEnvelopeVerifier.java",
+                    harness_java,
                 ],
-                capture_output=True,
-                text=True,
+                extra_args=("-encoding", "UTF-8"),
             )
-            self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
 
             run_proc = subprocess.run(
                 [

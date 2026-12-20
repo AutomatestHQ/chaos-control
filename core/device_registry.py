@@ -184,6 +184,16 @@ def build_device_capabilities(
             else "Desktop slot uses AT-SPI2/UIA/AXUIElement + Playwright/BiDi + shell=False cli.exec_scoped."
         ),
     }
+    if profile_cand == "mobile-android":
+        doc["app_functions_contract"] = {
+            "contract_version": "appfunctions-contract/v1",
+            "min_api_level": 36,
+            "mode": "additive_opt_in",
+            "default_enabled": False,
+            "bypasses_owner_policy": False,
+            "bypasses_approval_lease": False,
+            "max_approvals": cc.MAX_APPROVALS,
+        }
     if readiness is not None:
         doc["readiness"] = _scrub_secret_fields(readiness)
     return doc

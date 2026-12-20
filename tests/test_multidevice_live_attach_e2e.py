@@ -30,6 +30,7 @@ import core.learning_engine as le  # noqa: E402
 import core.nickname_router as nr  # noqa: E402
 import ios_companion as ic  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
+from tests._jdk_cache import compile_cached_java  # noqa: E402
 
 
 class _MockWdaHandler(BaseHTTPRequestHandler):
@@ -318,8 +319,8 @@ public final class Wave2FgCheck {
                 str(java_dir / "SwipeValidator.java"),
                 str(harness),
             ]
-            comp = subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(out), *srcs], capture_output=True, text=True, check=False)
-            self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+            out = compile_cached_java(srcs, extra_args=("-encoding", "UTF-8"))
+            self.assertTrue((out / "org/automatest/chaoscontrol/Wave2FgCheck.class").is_file())
             run = subprocess.run(["java", "-cp", str(out), "org.automatest.chaoscontrol.Wave2FgCheck"], capture_output=True, text=True, check=False)
             self.assertEqual(run.returncode, 0, msg=run.stdout + run.stderr)
             self.assertIn("WAVE2_FG_JDK_OK", run.stdout)

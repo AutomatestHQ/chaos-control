@@ -39,7 +39,8 @@ from core.nickname_router import (  # noqa: E402
 )
 from scripts import chaos_control as sealer_cli  # noqa: E402
 from scripts.ci import check_zero_pii  # noqa: E402
-from security import chaos_crypto as cc  # noqa: E402
+from security import chaos_crypto as cc
+from tests._jdk_cache import compile_cached_java  # noqa: E402
 
 FIXED_NOW_MS = 1_797_548_800_000  # 2026-12-18T00:00:00Z
 
@@ -410,25 +411,17 @@ class PureJdk17V3AndroidInteropTests(unittest.TestCase):
 
             # Step A: Compile SealedConfig + ZeroPcPairingManager + ShaftMcpMobileAdapter with ZERO stubs/JARs!
             pure_out = td_p / "pure_classes"
-            pure_out.mkdir(parents=True)
-            pure_compile = subprocess.run(
+            compile_cached_java(
                 [
-                    "javac",
-                    "--release",
-                    "17",
-                    "-encoding",
-                    "UTF-8",
-                    "-d",
-                    str(pure_out),
-                    str(pkg_dir / "SealedConfig.java"),
-                    str(pkg_dir / "ZeroPcPairingManager.java"),
-                    str(pkg_dir / "SwipeValidator.java"),
-                    str(pkg_dir / "ShaftMcpMobileAdapter.java"),
+                    pkg_dir / "SealedConfig.java",
+                    pkg_dir / "ZeroPcPairingManager.java",
+                    pkg_dir / "SwipeValidator.java",
+                    pkg_dir / "ShaftMcpMobileAdapter.java",
                 ],
-                capture_output=True,
-                text=True,
+                out_dir=pure_out,
+                extra_args=("-encoding", "UTF-8"),
             )
-            self.assertEqual(pure_compile.returncode, 0, pure_compile.stderr)
+            self.assertTrue((pure_out / "org/automatest/chaoscontrol/ShaftMcpMobileAdapter.class").is_file())
 
             # Step B: Compile all 4 security/mobile classes + Java Harness for end-to-end JVM execution
             stubs_dir = td_p / "stubs"
@@ -629,29 +622,19 @@ public final class V3JavaHarness {{
                 encoding="utf-8",
             )
 
-            all_classes = td_p / "all_classes"
-            all_classes.mkdir(parents=True)
-            comp = subprocess.run(
+            all_classes = compile_cached_java(
                 [
-                    "javac",
-                    "--release",
-                    "17",
-                    "-encoding",
-                    "UTF-8",
-                    "-d",
-                    str(all_classes),
-                    *(str(p) for p in stubs_dir.rglob("*.java")),
-                    str(pkg_dir / "SealedConfig.java"),
-                    str(pkg_dir / "ZeroPcPairingManager.java"),
-                    str(pkg_dir / "SwipeValidator.java"),
-                    str(pkg_dir / "ShaftMcpMobileAdapter.java"),
-                    str(pkg_dir / "ChaosEnvelopeVerifier.java"),
-                    str(harness_file),
+                    *sorted(stubs_dir.rglob("*.java")),
+                    pkg_dir / "SealedConfig.java",
+                    pkg_dir / "ZeroPcPairingManager.java",
+                    pkg_dir / "SwipeValidator.java",
+                    pkg_dir / "ShaftMcpMobileAdapter.java",
+                    pkg_dir / "ChaosEnvelopeVerifier.java",
+                    harness_file,
                 ],
-                capture_output=True,
-                text=True,
+                extra_args=("-encoding", "UTF-8"),
             )
-            self.assertEqual(comp.returncode, 0, comp.stderr)
+            self.assertTrue((all_classes / "org/automatest/chaoscontrol/V3JavaHarness.class").is_file())
 
             req_file = td_p / "pair_req.json"
             run1 = subprocess.run(
@@ -707,12 +690,13 @@ public final class ZeroPcRoundtripCheck {{
 ''',
                 encoding="utf-8",
             )
-            comp_hs = subprocess.run(
-                ["javac", "--release", "17", "-encoding", "UTF-8", "-cp", str(pure_out), "-d", str(pure_out), str(hs_java)],
-                capture_output=True,
-                text=True,
+            compile_cached_java(
+                [hs_java],
+                out_dir=pure_out,
+                extra_args=("-encoding", "UTF-8"),
+                classpath=(pure_out,),
             )
-            self.assertEqual(comp_hs.returncode, 0, comp_hs.stderr)
+            self.assertTrue((pure_out / "org/automatest/chaoscontrol/ZeroPcRoundtripCheck.class").is_file())
 
             rt_req_path = td_p / "rt_req.json"
             proc_hs = subprocess.Popen(

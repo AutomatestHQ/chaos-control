@@ -29,6 +29,7 @@ import mcp_server  # noqa: E402
 import shaft_mcp_bridge as smb  # noqa: E402
 import shaft_mcp_client as smc  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
+from tests._jdk_cache import compile_cached_java  # noqa: E402
 
 
 def _make_tool_index(tmp_dir: Path) -> tuple[Path, str]:
@@ -531,9 +532,8 @@ public final class Wave1JdkCheck {
                 str(java_dir / "SealedConfig.java"),
                 str(harness),
             ]
-            comp = subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", "-d", str(out), *srcs], capture_output=True, text=True, check=False)
-            if comp.returncode != 0:
-                self.fail(f"javac failed:\n{comp.stderr}")
+            out = compile_cached_java(srcs, extra_args=("-encoding", "UTF-8"))
+            self.assertTrue((out / "Wave1JdkCheck.class").is_file())
             run = subprocess.run(["java", "-cp", str(out), "Wave1JdkCheck"], capture_output=True, text=True, check=False)
             self.assertEqual(run.returncode, 0, msg=run.stdout + run.stderr)
             self.assertIn("WAVE1_JDK_OK", run.stdout)
