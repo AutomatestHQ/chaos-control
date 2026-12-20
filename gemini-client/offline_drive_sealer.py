@@ -47,6 +47,36 @@ def _validate_slot(target_slot: str) -> str:
     return clean_slot
 
 
+def _reject_mobile_waves(
+    obj: Any,
+    path: str = "inner_task",
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> None:
+    if _depth > 32:
+        raise ValueError(f"Nesting depth exceeds safe limit in mobile task ({path})")
+    if not isinstance(obj, (dict, list, tuple)):
+        return
+    if _seen is None:
+        _seen = set()
+    oid = id(obj)
+    if oid in _seen:
+        raise ValueError(f"Cyclic container forbidden in mobile task ({path})")
+    _seen.add(oid)
+    try:
+        if isinstance(obj, dict):
+            if "waves" in obj:
+                raise ValueError(f"waves[] is forbidden directly on mobile slot ({path})")
+            for k, v in obj.items():
+                _reject_mobile_waves(v, f"{path}.{k}", _depth=_depth + 1, _seen=_seen)
+        else:
+            for idx, item in enumerate(obj):
+                _reject_mobile_waves(item, f"{path}[{idx}]", _depth=_depth + 1, _seen=_seen)
+    finally:
+        _seen.discard(oid)
+
+
 def build_live_shaft_batch(
     steps: list[dict[str, Any]],
     *,
@@ -58,10 +88,8 @@ def build_live_shaft_batch(
 ) -> dict[str, Any]:
     """Build and validate a single-wave batch payload without mixing `cmd` or `campaign_lease`."""
     clean_slot = _validate_slot(target_slot)
-    if isinstance(steps, dict) and "waves" in steps:
-        if clean_slot == "mobile":
-            raise ValueError("waves[] is forbidden directly on mobile slot")
-        raise ValueError("steps must be a non-empty list of step dicts")
+    if clean_slot == "mobile":
+        _reject_mobile_waves(steps, "steps")
     if not isinstance(steps, list) or not steps:
         raise ValueError("steps must be a non-empty list of step dicts")
     if not isinstance(stop_bg_on_complete, bool):
@@ -71,8 +99,6 @@ def build_live_shaft_batch(
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
             raise ValueError(f"steps[{idx}] must be a dict")
-        if clean_slot == "mobile" and "waves" in step:
-            raise ValueError("waves[] is forbidden directly on mobile slot")
         copied_steps.append(dict(step))
 
     batch: dict[str, Any] = {
@@ -111,14 +137,14 @@ def seal_drive_queue_task(
         raise ValueError("vault_dict must be a dict")
     clean_slot = _validate_slot(target_slot)
     if clean_slot == "mobile":
-        if "waves" in inner_task:
-            raise ValueError("waves[] is forbidden directly on mobile slot")
-        for s_idx, step in enumerate(inner_task.get("steps") or ()):
-            if isinstance(step, dict) and "waves" in step:
-                raise ValueError(f"waves[] is forbidden directly on mobile slot (steps[{s_idx}])")
-        for g_idx, grp in enumerate(inner_task.get("item_groups") or ()):
-            if isinstance(grp, dict) and "waves" in grp:
-                raise ValueError(f"waves[] is forbidden directly on mobile slot (item_groups[{g_idx}])")
+        _reject_mobile_waves(inner_task)
+    for container_key in ("steps", "item_groups"):
+        if (
+            container_key in inner_task
+            and inner_task[container_key] is not None
+            and not isinstance(inner_task[container_key], list)
+        ):
+            raise ValueError(f"{container_key} must be a list when present")
     if "batch_timeout_ms" in inner_task and inner_task["batch_timeout_ms"] is not None:
         _validate_batch_timeout_ms(inner_task["batch_timeout_ms"])
 

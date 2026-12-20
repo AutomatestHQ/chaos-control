@@ -1,4 +1,4 @@
-"""ChaosControl v3.0.1 Zero-Trust Cryptographic Envelope (v2 + v3), Batch Lease & Owner Identity Vault."""
+"""ChaosControl v4.0.0 Zero-Trust Cryptographic Envelope (v2 + v3), Batch Lease & Owner Identity Vault."""
 
 from .chaos_crypto import (
     ALLOWED_COMMANDS,

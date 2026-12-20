@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   verify:
     name: CWE-798 Zero-PII, Py ${{ matrix.python-version }}, Relay, Zero-Trust & API 35 APK Tests
@@ -43,11 +47,19 @@ jobs:
         run: |
           find . -name '*.py' -not -path './.git/*' -print0 | xargs -0 python3 -m py_compile
 
-      - name: Verify desktop upgrader syntax and release bundle manifest
+      - name: Verify shell scripts, protocol manifest, release bundle & relay parity
         run: |
           bash -n upgrade-desktop.sh
+          bash -n android-app/build-apk.sh
+          if command -v shellcheck >/dev/null 2>&1; then shellcheck upgrade-desktop.sh android-app/build-apk.sh; fi
+          python3 scripts/codegen/sync_protocol_manifest.py --check
           python3 scripts/ci/verify_desktop_bundle.py --verify-temp
           python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py
+
+      - name: Smoke-test deterministic v4.0.0 release assets (temp dir)
+        run: |
+          python3 scripts/release/build_v4_release_assets.py --output-dir "$RUNNER_TEMP/v4-check"
+          (cd "$RUNNER_TEMP/v4-check" && sha256sum -c SHA256SUMS.txt)
 
       - name: Run Relay v1.3.0 unit and integration tests
         run: |
@@ -68,6 +80,6 @@ jobs:
           raise SystemExit(0 if res.wasSuccessful() else 1)
           '
 
-      - name: Run ChaosControl v2.0.0, v3.0.1, v3.1.1 & v4.0.0 + API 35 APK tests
+      - name: Run ChaosControl v4.x + API 35 APK tests
         run: |
           python3 -W error::SyntaxWarning -m unittest discover -s tests -v

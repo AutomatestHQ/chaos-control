@@ -19,6 +19,7 @@ import json
 import math
 import re
 import secrets
+import sys
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -28,6 +29,10 @@ from security import chaos_crypto as cc
 
 if TYPE_CHECKING:
     from core.audit_log import CampaignAuditLog
+
+
+def _log_diag(scope: str, exc: BaseException) -> None:
+    print(f"[campaign_runner] {scope}: {type(exc).__name__}", file=sys.stderr, flush=True)
 
 
 def _node_matches(node: Any, target: str) -> bool:
@@ -281,6 +286,7 @@ def execute_item_groups_with_deferral(
             except cc.ChaosSecurityError:
                 raise
             except Exception as exc:
+                _log_diag("item_step_exec", exc)
                 unexpected_findings.append({
                     "item_id": item_id,
                     "wave_index": wave_index,
@@ -470,8 +476,8 @@ class CampaignRunner:
                 return
             try:
                 audit_log.append(event, fields, ts_ms=now_ms)
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError) as exc:
+                _log_diag("audit_append", exc)
 
         def _audit_finding_summary(f: dict[str, Any]) -> dict[str, Any]:
             return {
@@ -669,6 +675,7 @@ class CampaignRunner:
         except cc.ChaosSecurityError:
             raise
         except Exception as exc:
+            _log_diag("campaign_transport", exc)
             unexpected_findings.append({
                 "item_id": "wave_transport",
                 "wave_index": 0,

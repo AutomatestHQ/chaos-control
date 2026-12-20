@@ -1,4 +1,4 @@
-"""ChaosControl v3.0.1 Core Multi-Device Registry, 3-Tier Nickname Router, and Self-Learning Engine."""
+"""ChaosControl v4.0.0 Core Multi-Device Registry, 3-Tier Nickname Router, and Self-Learning Engine."""
 
 from .audit_log import CampaignAuditLog
 from .campaign_runner import (
