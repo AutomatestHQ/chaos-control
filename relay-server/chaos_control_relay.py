@@ -5044,20 +5044,22 @@ async def process_drive_queue_once(
             hb_fn = getattr(client, "upload_running_heartbeat", None)
             hb_stop = asyncio.Event()
             done_event = threading.Event()
+            hb_lock = threading.Lock()
             hb_task: asyncio.Task[None] | None = None
             if callable(hb_fn):
                 started_at_ms = state.now_ms()
                 started_mono = time.monotonic()
 
                 def _emit_heartbeat_if_active(hb_payload: dict[str, Any]) -> None:
-                    if done_event.is_set():
-                        return
-                    hb_fn(
-                        access_token,
-                        results_folder_id,
-                        task_id,
-                        hb_payload,
-                    )
+                    with hb_lock:
+                        if done_event.is_set():
+                            return
+                        hb_fn(
+                            access_token,
+                            results_folder_id,
+                            task_id,
+                            hb_payload,
+                        )
 
                 async def _emit_running_heartbeats() -> None:
                     while not hb_stop.is_set() and not done_event.is_set():
@@ -5091,7 +5093,8 @@ async def process_drive_queue_once(
             try:
                 result_payload = await _execute_drive_task_payload(state, task_id, task_doc)
             finally:
-                done_event.set()
+                with hb_lock:
+                    done_event.set()
                 hb_stop.set()
                 if hb_task is not None and not hb_task.done():
                     try:
@@ -5105,6 +5108,10 @@ async def process_drive_queue_once(
                     except asyncio.CancelledError:
                         outer_cancelled = not hb_task.cancelled()
                         hb_task.cancel()
+                        try:
+                            await asyncio.wait_for(hb_task, timeout=0.5)
+                        except (asyncio.CancelledError, asyncio.TimeoutError):
+                            pass
                         if outer_cancelled:
                             raise
         except Exception as exc:

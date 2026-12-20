@@ -3933,12 +3933,18 @@ class DesktopBatchExecutor:
             tool_args = raw_args if isinstance(raw_args, dict) else {}
             client_mod = _load_sibling_module("chaos_desktop_shaft_mcp_client", "shaft_mcp_client.py")
             if client_mod is not None:
+                snap_fn = (
+                    getattr(self.shaft_client, "get_tool_index_snapshot", None)
+                    if self.shaft_client is not None
+                    else None
+                )
+                tool_index = snap_fn() if callable(snap_fn) else None
                 policy = client_mod.evaluate_shaft_call_policy(
                     tool_name,
                     tool_args,
                     has_lease=self._batch_preauthorized,
                     blocked_apps=self.blocked_apps,
-                    tool_index=getattr(self.shaft_client, "_tool_index_raw", None),
+                    tool_index=tool_index,
                 )
                 if not policy.get("allowed"):
                     return {
@@ -4045,13 +4051,16 @@ class DesktopBatchExecutor:
             results: list[dict[str, Any]] = []
             teardown_stop_bg_verified = False
             prev_leased = self._batch_preauthorized
+            prev_epoch = self._batch_start_epoch
             self._batch_preauthorized = False
+            self._batch_start_epoch = self._current_takeover_epoch()
             try:
                 for step in steps:
                     self.epoch_guard.validate_step(step)
                     results.append(self.execute_step(step))
             finally:
                 self._batch_preauthorized = prev_leased
+                self._batch_start_epoch = prev_epoch
                 if stop_bg:
                     stop_res = self.execute_step({"cmd": "stop_bg"})
                     teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False

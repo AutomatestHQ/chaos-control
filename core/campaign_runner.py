@@ -259,7 +259,7 @@ def execute_item_groups_with_deferral(
                     "wave_index": wave_index,
                     "step_index": s_idx,
                     "cmd": str(step.get("cmd") or ""),
-                    "result": res if isinstance(res, dict) else {"ok": True, "value": res},
+                    "result": scrub_sensitive_telemetry(res if isinstance(res, dict) else {"ok": True, "value": res}),
                 }
                 if str(step.get("cmd") or "").strip().lower() == "shaft.call_tool":
                     raw_tool = step.get("tool") or step.get("name")
@@ -274,6 +274,7 @@ def execute_item_groups_with_deferral(
                                 sort_keys=True,
                                 separators=(",", ":"),
                                 ensure_ascii=False,
+                                default=str,
                             ).encode("utf-8")
                         ).hexdigest()
                 executed_actions.append(act_rec)
@@ -603,6 +604,20 @@ class CampaignRunner:
                     cc.validate_phase0_investigate_steps(scroll_steps, slot=lease.target_slot or None)
                     for s_idx, sc_step in enumerate(scroll_steps):
                         sc_res = _checked_step_executor(sc_step, w_idx, s_idx)
+                        if isinstance(sc_res, dict) and sc_res.get("error_code") == "USER_TAKEOVER_EPOCH_REVOKED":
+                            unexpected_findings.append({
+                                "item_id": f"wave_{w_idx}_scroll",
+                                "wave_index": w_idx,
+                                "step_index": s_idx,
+                                "reason": "USER_TAKEOVER_EPOCH_REVOKED",
+                                "expected_state": {},
+                                "observed_state": {},
+                                "action": "ABORTED_BY_USER_TAKEOVER",
+                                "timestamp_ms": int(now_ms if now_ms is not None else round(time.time() * 1000)),
+                            })
+                            transport_aborted = True
+                            scroll_failed = True
+                            break
                         if isinstance(sc_res, dict) and sc_res.get("ok") is False:
                             unexpected_findings.append({
                                 "item_id": f"wave_{w_idx}_scroll",

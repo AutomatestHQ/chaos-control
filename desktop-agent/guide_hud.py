@@ -31,53 +31,13 @@ _MAX_ANNOTATIONS = 32
 _MAX_LABEL_LEN = 128
 
 
-class GenerationEpochGuard:
-    """Thread-safe monotonic integer takeover epoch guard."""
+from pathlib import Path as _Path
+import sys as _sys
 
-    def __init__(self, initial_epoch: int = 1) -> None:
-        self._lock = threading.Lock()
-        self._epoch = max(1, int(initial_epoch))
-        self._last_reason = ""
-
-    def current(self) -> int:
-        with self._lock:
-            return self._epoch
-
-    @property
-    def current_epoch(self) -> int:
-        return self.current()
-
-    @property
-    def last_reason(self) -> str:
-        with self._lock:
-            return self._last_reason
-
-    def bump(self, reason: str = TAKEOVER_ERROR_CODE) -> int:
-        with self._lock:
-            self._epoch += 1
-            self._last_reason = str(reason or TAKEOVER_ERROR_CODE)
-            return self._epoch
-
-    def bump_takeover(self) -> int:
-        return self.bump(TAKEOVER_ERROR_CODE)
-
-    def is_current(self, epoch: int) -> bool:
-        if isinstance(epoch, bool) or not isinstance(epoch, int):
-            return False
-        with self._lock:
-            return epoch == self._epoch
-
-    def validate_step(self, step: dict[str, Any]) -> None:
-        if not isinstance(step, dict):
-            return
-        if "generation_epoch" in step and step["generation_epoch"] is not None:
-            raw = step["generation_epoch"]
-            if isinstance(raw, bool) or not isinstance(raw, int):
-                raise ValueError(f"GENERATION_EPOCH_INVALID: invalid generation_epoch {raw!r}")
-            with self._lock:
-                cur = self._epoch
-            if raw < cur:
-                raise RuntimeError(f"{TAKEOVER_ERROR_CODE}: step epoch {raw} < current {cur}")
+_REPO_ROOT = _Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_REPO_ROOT))
+from security.chaos_crypto import GenerationEpochGuard  # noqa: E402,F401
 
 
 def _has_display() -> bool:

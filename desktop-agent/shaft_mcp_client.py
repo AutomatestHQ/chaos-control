@@ -104,6 +104,13 @@ _SQL_FORBIDDEN_KEYWORDS = frozenset(
         "QUERY_TO_XML",
         "PG_READ_FILE",
         "PG_WRITE_FILE",
+        "PG_EXECUTE_SERVER_PROGRAM",
+        "PG_LS_DIR",
+        "PG_STAT_FILE",
+        "DBLINK_EXEC",
+        "DBLINK",
+        "LO_UNLINK",
+        "LOAD_FILE",
     }
 )
 _SQL_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -176,6 +183,7 @@ def _validate_loopback_host(host: str) -> str:
             raise ValueError(f"NON_LOOPBACK_FORBIDDEN: failed to resolve host {host!r}") from exc
         if not infos:
             raise ValueError(f"NON_LOOPBACK_FORBIDDEN: empty resolution for host {host!r}")
+        pinned_ip = ""
         for info in infos:
             sockaddr = info[4]
             addr = str(sockaddr[0]) if sockaddr else ""
@@ -187,7 +195,9 @@ def _validate_loopback_host(host: str) -> str:
                 raise ValueError(f"NON_LOOPBACK_FORBIDDEN: rejected resolved address {addr!r}") from exc
             if (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None) or not ip.is_loopback:
                 raise ValueError(f"NON_LOOPBACK_FORBIDDEN: localhost resolved to non-loopback {addr!r}")
-        return "localhost"
+            if not pinned_ip:
+                pinned_ip = str(ip)
+        return pinned_ip
     try:
         ip = ipaddress.ip_address(low)
     except ValueError as exc:
@@ -201,8 +211,10 @@ def _validate_http_path(http_path: str | None) -> str:
     raw = "/mcp" if http_path is None else str(http_path)
     if not raw:
         raise ValueError("INVALID_HTTP_PATH: http_path must not be empty")
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
-        raise ValueError(f"INVALID_HTTP_PATH: rejected whitespace/control chars in {raw!r}")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in raw):
+        raise ValueError(f"INVALID_HTTP_PATH: rejected whitespace/control/non-ASCII chars in {raw!r}")
+    if "#" in raw or "\\" in raw or ".." in raw.split("/"):
+        raise ValueError(f"INVALID_HTTP_PATH: rejected unsafe path characters in {raw!r}")
     if "://" in raw or not raw.startswith("/") or raw.startswith("//"):
         raise ValueError(f"INVALID_HTTP_PATH: http_path must start with a single '/' ({raw!r})")
     return raw
@@ -269,7 +281,11 @@ def read_shaft_mcp_lease(path: str | Path | None = None) -> dict[str, Any] | Non
             return None
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or (stat.S_IMODE(st.st_mode) & 0o077) != 0
+                or (hasattr(os, "geteuid") and st.st_uid != os.geteuid())
+            ):
                 return None
             chunks: list[bytes] = []
             total = 0
@@ -282,6 +298,8 @@ def read_shaft_mcp_lease(path: str | Path | None = None) -> dict[str, Any] | Non
                     return None
                 chunks.append(chunk)
             raw = b"".join(chunks)
+        except OSError:
+            return None
         finally:
             os.close(fd)
     else:
@@ -338,7 +356,12 @@ def _strip_sql_comments_and_literals(sql: str) -> tuple[str, str | None]:
         nxt = sql[i + 1] if i + 1 < n else ""
         if ch == "#":
             return "", "SQL '#' comment syntax forbidden"
+        if ch in ('"', "`", "[", "]"):
+            return "", f"Quoted identifier delimiter {ch!r} forbidden in read-only SQL check"
         if ch == "-" and nxt == "-":
+            after = sql[i + 2] if i + 2 < n else ""
+            if after and not after.isspace():
+                return "", "Ambiguous SQL '--' without trailing whitespace forbidden"
             i += 2
             while i < n and sql[i] != "\n":
                 i += 1
@@ -415,7 +438,10 @@ def is_sql_read_only(sql: Any) -> tuple[bool, str]:
 
 
 def _normalize_token(val: str) -> str:
-    return val.strip().lower()
+    import unicodedata
+    norm = unicodedata.normalize("NFKC", val)
+    norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
+    return norm.strip().lower()
 
 
 def _args_match_blocked_app(
@@ -437,7 +463,11 @@ def _args_match_blocked_app(
         low = _normalize_token(args)
         return bool(low and any(blk in low for blk in norm_blocks))
     if isinstance(args, dict):
-        for v in args.values():
+        for k, v in args.items():
+            if isinstance(k, str):
+                k_low = _normalize_token(k)
+                if k_low and any(blk in k_low for blk in norm_blocks):
+                    return True
             if isinstance(v, str):
                 low = _normalize_token(v)
                 if low and any(blk in low for blk in norm_blocks):
@@ -750,13 +780,32 @@ class ShaftMcpClient:
             return "[REDACTED_CYCLE]"
         if isinstance(obj, dict):
             _seen.add(oid)
+            is_secret_container = obj.get("password") is True or obj.get("masked") is True
+            _secret_key_markers = (
+                "password",
+                "passwd",
+                "secret",
+                "token",
+                "api_key",
+                "apikey",
+                "authorization",
+                "auth_header",
+                "cookie",
+                "credential",
+                "private_key",
+            )
             try:
-                return {
-                    (self._redact_secret(k) if isinstance(k, str) else k): self._redact_obj(
-                        v, _depth=_depth + 1, _seen=_seen
-                    )
-                    for k, v in obj.items()
-                }
+                out_d: dict[Any, Any] = {}
+                for k, v in obj.items():
+                    rk = self._redact_secret(k) if isinstance(k, str) else k
+                    k_norm = k.strip().lower().replace("-", "_") if isinstance(k, str) else ""
+                    if is_secret_container and k_norm in ("text", "value", "content"):
+                        out_d[rk] = "[REDACTED]"
+                    elif k_norm and any(m in k_norm for m in _secret_key_markers) and isinstance(v, (str, bytes)):
+                        out_d[rk] = "[REDACTED]"
+                    else:
+                        out_d[rk] = self._redact_obj(v, _depth=_depth + 1, _seen=_seen)
+                return out_d
             finally:
                 _seen.discard(oid)
         if isinstance(obj, list):
@@ -838,22 +887,34 @@ class ShaftMcpClient:
         return child_env
 
     def _start_stdio_reader_unlocked(self, proc: subprocess.Popen[str]) -> queue.Queue[str | Exception | None]:
-        out_q: queue.Queue[str | Exception | None] = queue.Queue()
+        out_q: queue.Queue[str | Exception | None] = queue.Queue(maxsize=128)
 
         def _reader() -> None:
             stream = proc.stdout
             if stream is None:
-                out_q.put(None)
+                try:
+                    out_q.put(None, timeout=1.0)
+                except queue.Full:
+                    pass
                 return
             try:
                 while True:
                     line = stream.readline(_MAX_RPC_RESPONSE_BYTES + 1)
                     if not line:
-                        out_q.put(None)
+                        try:
+                            out_q.put(None, timeout=1.0)
+                        except queue.Full:
+                            pass
                         return
-                    out_q.put(line)
+                    try:
+                        out_q.put(line, timeout=2.0)
+                    except queue.Full:
+                        return
             except Exception as exc:
-                out_q.put(exc)
+                try:
+                    out_q.put(exc, timeout=1.0)
+                except queue.Full:
+                    pass
 
         t = threading.Thread(target=_reader, name="shaft-mcp-stdout-reader", daemon=True)
         t.start()
@@ -1053,15 +1114,22 @@ class ShaftMcpClient:
                     self._kill_stdio_on_timeout_unlocked()
                     raise TimeoutError(f"shaft-mcp RPC '{method}' timed out after {eff_timeout:.1f}s") from None
                 if item is None:
+                    self._kill_stdio_on_timeout_unlocked()
                     raise RuntimeError("SHAFT_MCP_DISCONNECTED: stdio EOF")
                 if isinstance(item, Exception):
+                    self._kill_stdio_on_timeout_unlocked()
                     raise RuntimeError(f"SHAFT_MCP_DISCONNECTED: {item}") from None
-                if len(item) > _MAX_RPC_RESPONSE_BYTES:
+                if len(item) > _MAX_RPC_RESPONSE_BYTES or len(item.encode("utf-8", errors="replace")) > _MAX_RPC_RESPONSE_BYTES:
+                    self._kill_stdio_on_timeout_unlocked()
                     raise RuntimeError("MCP stdio response exceeds size limit")
                 stripped = item.strip()
                 if not stripped:
                     continue
-                parsed = json.loads(stripped)
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    self._kill_stdio_on_timeout_unlocked()
+                    raise RuntimeError(f"SHAFT_MCP_DISCONNECTED: invalid JSON line: {exc}") from None
                 if isinstance(parsed, dict) and parsed.get("id") == req_id:
                     resp = parsed
                     break

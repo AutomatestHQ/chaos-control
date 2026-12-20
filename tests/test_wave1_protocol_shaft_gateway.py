@@ -376,6 +376,59 @@ class Wave1ShaftMcpClientAndHudTests(unittest.TestCase):
         self.assertNotIn("ghp_" + "A" * 24, act_dump)
         self.assertIn("args_sha256", act_dump)
 
+        # R2-B1: quoted identifiers, MySQL -- without space, and server-side FS funcs rejected
+        for r2_sql in (
+            "SELECT \"x'\"; INSERT INTO users VALUES(1); -- '",
+            "SELECT `x'`; DELETE FROM users; -- '`",
+            "SELECT \"$a$\"; DROP TABLE x; -- $a$",
+            "SELECT [x']; DELETE FROM users; -- ']",
+            "SELECT 1--'x'; DROP TABLE x;",
+            "SELECT pg_execute_server_program('id')",
+            "SELECT dblink_exec('conn', 'DROP TABLE x')",
+        ):
+            r2_res = client.call_tool("db_query", {"sql": r2_sql}, has_lease=False)
+            self.assertFalse(r2_res["ok"], msg=r2_sql)
+            self.assertEqual(r2_res["error_code"], "UNLEASED_MUTATION_FORBIDDEN", msg=r2_sql)
+
+        # R2-I1: key-based and password=True redaction inside _redact_obj
+        red = client._redact_obj({"password": "hunter2-value", "db_password": "secret-db", "x-api-key": "k-123", "node": {"password": True, "text": "hidden"}})
+        red_dump = json.dumps(red)
+        for leaked in ("hunter2-value", "secret-db", "k-123", "hidden"):
+            self.assertNotIn(leaked, red_dump)
+
+        # R2-I2: localhost pins to resolved numeric loopback IP literal
+        loc = smc.ShaftMcpClient(host="localhost", port=self.port)
+        self.assertIn(loc.host, ("127.0.0.1", "::1"))
+
+        # R2-I3: single shared GenerationEpochGuard raises ChaosSecurityError
+        self.assertIs(gh.GenerationEpochGuard, cc.GenerationEpochGuard)
+        g = gh.GenerationEpochGuard()
+        g.bump("USER_TAKEOVER_EPOCH_REVOKED")
+        with self.assertRaises(cc.ChaosSecurityError):
+            g.validate_step({"generation_epoch": 1})
+
+        # R2-I7 & mobile tools/list: non-dict args rejected; mobile tools/list hides shaft.*
+        mob = mcp_server.ChaosMcpDispatcher(slot="mobile", shaft_client=client)
+        mob_list = mob.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+        assert mob_list is not None
+        self.assertFalse(any(t["name"].startswith("shaft.") for t in mob_list["result"]["tools"]))
+        desk = mcp_server.ChaosMcpDispatcher(slot="desktop", shaft_client=client)
+        bad_arg_resp = desk.handle_message({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "shaft.call_tool", "arguments": {"tool": "ui_screenshot", "args": "1password"}},
+        })
+        assert bad_arg_resp is not None
+        self.assertIn("INVALID_ARGUMENTS", json.dumps(bad_arg_resp["result"]))
+
+        # R2-I8: risk_gate escalates truncated shaft.call_tool scan to >= high
+        pad_args = {f"k{i}": f"v{i}" for i in range(600)}
+        trunc_preview = rg.build_dry_run_preview({
+            "steps": [{"cmd": "shaft.call_tool", "tool": "bulk_op", "args": pad_args}]
+        })
+        self.assertIn(trunc_preview["risk_tier"], ("high", "critical"), msg=trunc_preview)
+
     def test_skill_docs_include_drive_queue_bus_pattern(self) -> None:
         skill = (REPO_ROOT / "skills" / "chaos-control" / "SKILL.md").read_text(encoding="utf-8")
         ref = (REPO_ROOT / "skills" / "chaos-control" / "references" / "chaos-control-multidevice-v3.md").read_text(encoding="utf-8")

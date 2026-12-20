@@ -318,10 +318,13 @@ class ChaosMcpDispatcher:
             base_tools = export_mcp_tools()
             seen = {t.get("name") for t in base_tools if isinstance(t, dict)}
             extra_tools = [t for t in _SHAFT_GATEWAY_MCP_TOOLS if t["name"] not in seen]
+            all_tools = [*base_tools, *extra_tools]
+            if self.slot != "desktop":
+                all_tools = [t for t in all_tools if t.get("name") not in _SHAFT_GATEWAY_TOOL_NAMES]
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": [*base_tools, *extra_tools]},
+                "result": {"tools": all_tools},
             }
         if method == "tools/call":
             try:
@@ -336,7 +339,16 @@ class ChaosMcpDispatcher:
     def _handle_shaft_gateway_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "shaft.call_tool":
             tool_name = str(args.get("tool") or args.get("name") or "").strip()
-            raw_args = args.get("args") if "args" in args else args.get("arguments")
+            raw_args = args.get("args") if args.get("args") is not None else args.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "error_code": "INVALID_ARGUMENTS",
+                        "error": "shaft.call_tool args/arguments must be a JSON object",
+                    },
+                    is_error=True,
+                )
             tool_args = raw_args if isinstance(raw_args, dict) else {}
             client_mod = _load_shaft_client_mod()
             if client_mod is not None:
