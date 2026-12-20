@@ -2564,7 +2564,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
     report = run_bench(
         output_dir=args.output or None,
-        ci_synthetic=True if args.ci_synthetic or not args.with_local_gpu else False,
+        ci_synthetic=bool(args.ci_synthetic),
         with_local_gpu=bool(args.with_local_gpu),
     )
     if args.json or True:

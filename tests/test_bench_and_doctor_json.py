@@ -32,6 +32,27 @@ class BenchAndDoctorJsonTests(unittest.TestCase):
         self.assertFalse(report["api_keys"])
         self.assertEqual(report["metrics"]["hud_exclusion_pixel_leak_count"], 0)
         self.assertFalse(report["gates"]["gpu_woken"])
+        self.assertTrue(report["ci_synthetic"])
+
+    def test_default_bench_measures_capture_or_fails_closed(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "chaos_control.py"), "bench", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            cwd=str(REPO_ROOT),
+        )
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ci_synthetic"])
+        self.assertNotEqual(
+            report["metrics"]["capture_1080p_ms"],
+            {"p50": 1.5, "p95": 2.0, "p99": 2.0},
+        )
+        if report["ok"]:
+            self.assertEqual(proc.returncode, 0)
+            self.assertGreater(report["metrics"]["capture_1080p_ms"]["p50"], 0)
+        else:
+            self.assertNotEqual(proc.returncode, 0)
 
     def test_doctor_json_readiness_booleans(self) -> None:
         proc = subprocess.run(

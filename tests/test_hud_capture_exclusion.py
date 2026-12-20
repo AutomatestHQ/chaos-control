@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -70,6 +73,44 @@ class HudCaptureExclusionTests(unittest.TestCase):
         overlay = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java").read_text(encoding="utf-8")
         self.assertIn("hideAroundObserve", overlay)
         self.assertIn("restoreAfterObserve", overlay)
+
+    def test_live_capture_reads_display_and_fails_closed_without_one(self) -> None:
+        import hashlib
+        import os
+        from unittest import mock
+
+        synthetic = hashlib.sha256(b"synthetic-frame").hexdigest()
+        if os.environ.get("DISPLAY"):
+            live = capture_driver.CaptureDriver().capture()
+            self.assertTrue(live["ok"], live)
+            self.assertFalse(live["synthetic"])
+            self.assertGreater(live["frame_bytes"], 0)
+            self.assertNotEqual(live["frame_sha256"], synthetic)
+        with mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}, clear=False):
+            closed = capture_driver.CaptureDriver(backend="x11-mit-shm").capture()
+        self.assertFalse(closed["ok"])
+        self.assertEqual(closed["error_code"], "CAPTURE_UNAVAILABLE")
+
+    @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
+    def test_xvfb_harness_captures_a_real_frame(self) -> None:
+        script = (
+            "import json,sys;"
+            "sys.path.insert(0, 'desktop-agent');"
+            "from capture_driver import CaptureDriver;"
+            "print(json.dumps(CaptureDriver().capture()))"
+        )
+        proc = subprocess.run(
+            ["xvfb-run", "-a", sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["ok"], report)
+        self.assertFalse(report["synthetic"])
+        self.assertGreater(report["frame_bytes"], 0)
 
 
 if __name__ == "__main__":

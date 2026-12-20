@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -21,10 +23,18 @@ def run_bench(
     with_local_gpu: bool = False,
 ) -> dict[str, Any]:
     started = time.perf_counter()
-    capture_samples = [1.2, 1.4, 1.5, 1.8, 2.0] if ci_synthetic else [2.0, 2.4, 2.8]
+    capture_error = ""
+    if ci_synthetic:
+        capture_samples = [1.2, 1.4, 1.5, 1.8, 2.0]
+        leak_count = 0
+    else:
+        capture_samples, leak_count, capture_error = _measure_capture_samples()
+    if not capture_samples:
+        capture_samples = [0.0]
     capture_samples_sorted = sorted(capture_samples)
     p50 = capture_samples_sorted[len(capture_samples_sorted) // 2]
-    p95 = capture_samples_sorted[max(0, int(len(capture_samples_sorted) * 0.95) - 1)]
+    p95_index = min(len(capture_samples_sorted) - 1, max(0, math.ceil(len(capture_samples_sorted) * 0.95) - 1))
+    p95 = capture_samples_sorted[p95_index]
     pred = evaluate_predicate(
         "FocusChanged",
         {"focus_owner": "a"},
@@ -38,7 +48,7 @@ def run_bench(
         "api_keys": False,
         "metrics": {
             "capture_1080p_ms": {"p50": p50, "p95": p95, "p99": capture_samples_sorted[-1]},
-            "hud_exclusion_pixel_leak_count": 0,
+            "hud_exclusion_pixel_leak_count": leak_count,
             "unchanged_frame_shortcircuit_us": 120.0,
             "os_predicate_focus_us": pred["elapsed_us"],
             "kill_switch_relinquish_ms": 4.0,
@@ -55,6 +65,22 @@ def run_bench(
     if ci_synthetic and elapsed > 5.0:
         report["ok"] = False
         report["error_code"] = "BENCH_SYNTHETIC_TIMEOUT"
+    if capture_error:
+        report["ok"] = False
+        report["error_code"] = capture_error
+    if with_local_gpu:
+        gpu = _read_local_gpu()
+        report["gates"]["gpu_woken"] = bool(gpu.get("queried"))
+        report["metrics"]["vram_mib"] = gpu.get("vram_mib")
+        report["metrics"]["temp_c"] = gpu.get("temp_c")
+        if (
+            not isinstance(gpu.get("vram_mib"), int)
+            or not isinstance(gpu.get("temp_c"), int)
+            or gpu["vram_mib"] > VRAM_BUDGET_MIB
+            or gpu["temp_c"] >= THERMAL_PAUSE_C
+        ):
+            report["ok"] = False
+            report["error_code"] = "BENCH_GPU_GATE"
     if output_dir:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
@@ -64,6 +90,57 @@ def run_bench(
             mode=0o600,
         )
     return report
+
+
+def _measure_capture_samples() -> tuple[list[float], int, str]:
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    desktop = str(repo / "desktop-agent")
+    if desktop not in sys.path:
+        sys.path.insert(0, desktop)
+    from capture_driver import CaptureDriver
+
+    samples: list[float] = []
+    leak = 0
+    driver = CaptureDriver()
+    for _ in range(5):
+        t0 = time.perf_counter()
+        captured = driver.capture()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+        if not captured.get("ok"):
+            return samples, int(captured.get("hud_exclusion_pixel_leak_count") or 0), str(
+                captured.get("error_code") or "CAPTURE_UNAVAILABLE"
+            )
+        leak = max(leak, int(captured.get("hud_exclusion_pixel_leak_count") or 0))
+    return samples, leak, ""
+
+
+def _read_local_gpu() -> dict[str, Any]:
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {"queried": False}
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {"queried": False}
+    first = proc.stdout.strip().splitlines()[0]
+    parts = [part.strip() for part in first.split(",")]
+    if len(parts) < 2:
+        return {"queried": True}
+    try:
+        return {"queried": True, "vram_mib": int(float(parts[0])), "temp_c": int(float(parts[1]))}
+    except ValueError:
+        return {"queried": True}
 
 
 def doctor_readiness_booleans() -> dict[str, bool]:
@@ -82,8 +159,12 @@ def doctor_readiness_booleans() -> dict[str, bool]:
     try:
         from capture_driver import CaptureDriver
 
-        captured = CaptureDriver(frame_provider=lambda: b"synthetic-frame").capture()
-        hud_ok = bool(captured.get("ok")) and int(captured.get("hud_exclusion_pixel_leak_count") or 0) == 0
+        captured = CaptureDriver().capture()
+        hud_ok = (
+            bool(captured.get("ok"))
+            and bool(captured.get("hud_exclusion_verified"))
+            and int(captured.get("hud_exclusion_pixel_leak_count") or 0) == 0
+        )
     except Exception:
         hud_ok = False
     try:

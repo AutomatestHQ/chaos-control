@@ -579,15 +579,25 @@ class ChaosMcpDispatcher:
             )
 
         if name == "desktop.observe":
-            return _tool_result(
-                {
-                    "ok": True,
-                    "cmd": name,
-                    "phase0_readonly": True,
-                    "scene_revision": self._scene_revision,
-                    "hud_exclusion_pixel_leak_count": 0,
-                }
-            )
+            driver_path = Path(__file__).resolve().parent / "desktop-agent" / "capture_driver.py"
+            spec = importlib.util.spec_from_file_location("chaos_mcp_capture_driver", driver_path)
+            if spec is None or spec.loader is None or not driver_path.is_file():
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "cmd": name,
+                        "error_code": "CAPTURE_UNAVAILABLE",
+                        "phase0_readonly": True,
+                    },
+                    is_error=True,
+                )
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            captured = mod.CaptureDriver().capture()
+            captured["cmd"] = name
+            captured["phase0_readonly"] = True
+            captured["scene_revision"] = self._scene_revision
+            return _tool_result(captured, is_error=not bool(captured.get("ok")))
 
         if name == "overlay.annotate" and self._live_reviewing:
             return _tool_result(
