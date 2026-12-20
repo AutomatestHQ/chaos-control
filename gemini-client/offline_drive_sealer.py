@@ -47,15 +47,34 @@ def _validate_slot(target_slot: str) -> str:
     return clean_slot
 
 
-def _reject_mobile_waves(obj: Any, path: str = "inner_task") -> None:
-    if isinstance(obj, dict):
-        if "waves" in obj:
-            raise ValueError(f"waves[] is forbidden directly on mobile slot ({path})")
-        for k, v in obj.items():
-            _reject_mobile_waves(v, f"{path}.{k}")
-    elif isinstance(obj, (list, tuple)):
-        for idx, item in enumerate(obj):
-            _reject_mobile_waves(item, f"{path}[{idx}]")
+def _reject_mobile_waves(
+    obj: Any,
+    path: str = "inner_task",
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> None:
+    if _depth > 32:
+        raise ValueError(f"Nesting depth exceeds safe limit in mobile task ({path})")
+    if not isinstance(obj, (dict, list, tuple)):
+        return
+    if _seen is None:
+        _seen = set()
+    oid = id(obj)
+    if oid in _seen:
+        raise ValueError(f"Cyclic container forbidden in mobile task ({path})")
+    _seen.add(oid)
+    try:
+        if isinstance(obj, dict):
+            if "waves" in obj:
+                raise ValueError(f"waves[] is forbidden directly on mobile slot ({path})")
+            for k, v in obj.items():
+                _reject_mobile_waves(v, f"{path}.{k}", _depth=_depth + 1, _seen=_seen)
+        else:
+            for idx, item in enumerate(obj):
+                _reject_mobile_waves(item, f"{path}[{idx}]", _depth=_depth + 1, _seen=_seen)
+    finally:
+        _seen.discard(oid)
 
 
 def build_live_shaft_batch(

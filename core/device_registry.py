@@ -727,7 +727,7 @@ class DeviceRegistry:
                 "at_ms": ts_ms,
             })
 
-        taken_aliases: set[str] = set()
+        taken_aliases: set[str] = set(VALID_SLOTS)
         for other_entry in self._iter_other_active_entries(exclude_bucket="named_devices", exclude_key=clean_nick):
             if other_entry.get("nickname"):
                 taken_aliases.add(str(other_entry["nickname"]))
@@ -832,7 +832,7 @@ class DeviceRegistry:
         entry["nickname"] = clean_new
         entry["queue_subpath"] = f"queue/{clean_new}"
         entry["results_subpath"] = f"results/{clean_new}"
-        entry["aliases"] = [a for a in (entry.get("aliases") or []) if a != clean_new]
+        entry["aliases"] = [a for a in (entry.get("aliases") or []) if _normalize_alias(a) != clean_new]
         if bucket == "named_devices" and key != clean_new:
             named = self._data.setdefault("named_devices", {})
             del named[key]

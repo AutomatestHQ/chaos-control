@@ -657,7 +657,7 @@ class DesktopRelayWsClient:
                 await progress_task
             except asyncio.CancelledError:
                 pass
-            except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+            except Exception as exc:
                 _log_diag("ws_progress_cancel", exc)
         try:
             await self._send_json(writer, {"type": "rpc_result", "id": req_id, "result": result})
@@ -804,7 +804,7 @@ class DesktopRelayWsClient:
                     await ping_task
                 except asyncio.CancelledError:
                     pass
-                except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                except Exception as exc:
                     _log_diag("ws_ping_cancel", exc)
             for t in list(self._rpc_tasks):
                 t.cancel()

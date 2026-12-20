@@ -36,7 +36,7 @@ MAX_STATUS_RESPONSE_BYTES = 65_536
 _UDID_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,127}$")
 _XCTRACE_DEVICE_RE = re.compile(r"^.+?\s+\([0-9][0-9A-Za-z. -]*\)\s+\(([A-Za-z0-9-]{8,128})\)\s*$")
 _XCTRACE_MAC_HOST_RE = re.compile(
-    r"(?i)(?:macbook(?:pro|air)?|imac|mac\s*(?:mini|studio|pro))(?![a-z])"
+    r"(?i)(?<![a-z])(?:macbook(?:pro|air)?|imac(?:\s*pro)?|mac\s*(?:mini|studio|pro))(?![a-z])"
 )
 
 

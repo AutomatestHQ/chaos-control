@@ -99,11 +99,11 @@ _PHONE_RE = re.compile(
     r"|(?<![A-Za-z0-9])\+\d{7,15}(?![A-Za-z0-9])"
 )
 _INLINE_KV_SECRET_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9])(password|passwd|passcode|otp|totp|pin|cvv|cvc|cookie|ssn|token|api[_-]?key|secret)\s*[:=]\s*(?:(["'])((?:\\.|(?!\2)[^\\])+)\2|([^\s,;\"']+))"""
+    r"""(?i)(?<![A-Za-z0-9])(password|passwd|passcode|otp|totp|pin|cvv|cvc|cookie|ssn|token|api[_-]?key|secret)\s*[:=]\s*(?:(["'])((?:(?s:\\.)|(?!\2)[^\\])+)\2|([^\s,;\"']+))"""
 )
 _BASIC_AUTH_RE = re.compile(
     r"(?i:\b(authorization\s*[:=]\s*basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/]+={0,2}"
-    r"|(?i:\b(basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))(?=[A-Za-z0-9+/=]*(?:[0-9+/]|[a-z][A-Z]|[A-Z]{2,}[a-z]|={1,2}(?![A-Za-z0-9+/=])))[A-Za-z0-9+/]+={0,2}"
+    r"|(?i:\b(basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))(?=[A-Za-z0-9+/=]*(?:[0-9+/]|[a-z][A-Z]|[A-Z]{2}[a-z]|={1,2}(?![A-Za-z0-9+/=])))[A-Za-z0-9+/]+={0,2}"
 )
 _RAW_UDID_RE = re.compile(
     r"(?i)\b(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
