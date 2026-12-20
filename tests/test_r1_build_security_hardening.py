@@ -1126,8 +1126,16 @@ class GeminiClientHardeningTests(unittest.TestCase):
             )
             bad_ext = tmp / "bundle.txt"
             bad_ext.write_text("{}", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                gemini_client.main(["--vault", str(vault_p), "execute-approved-campaign", "--plan-bundle", str(bad_ext)])
+            bad_ext_buf = io.StringIO()
+            with redirect_stdout(bad_ext_buf):
+                rc_bad_ext = gemini_client.main(
+                    ["--vault", str(vault_p), "execute-approved-campaign", "--plan-bundle", str(bad_ext)]
+                )
+            self.assertEqual(rc_bad_ext, 1)
+            bad_ext_doc = json.loads(bad_ext_buf.getvalue())
+            self.assertFalse(bad_ext_doc["ok"])
+            self.assertEqual(bad_ext_doc["error_code"], "INVALID_PLAN_BUNDLE")
+            self.assertIn(".json", bad_ext_doc["error"])
 
             now_ms = int(time.time() * 1000)
             valid_lease = cc.CampaignApprovalLease(
@@ -1139,9 +1147,11 @@ class GeminiClientHardeningTests(unittest.TestCase):
             ).to_wire_dict()
             no_steps_sha = {k: v for k, v in valid_lease.items() if k != "steps_sha256"}
             no_steps_sha["expires_at_ms"] = now_ms + 60_000
+            bad_hex_steps_sha = {**valid_lease, "steps_sha256": "z" * 64, "expires_at_ms": now_ms + 60_000}
             for label, lease_doc in (
                 ("malformed", {"issued_at_ms": "nope"}),
                 ("missing_steps_sha", no_steps_sha),
+                ("non_hex_steps_sha", bad_hex_steps_sha),
                 ("expired", valid_lease),
             ):
                 bf = tmp / f"{label}.json"
@@ -1248,7 +1258,7 @@ class GeminiClientHardeningTests(unittest.TestCase):
         class _FakeResp:
             status = 200
 
-            def read(self) -> bytes:
+            def read(self, amt: int | None = None) -> bytes:
                 return b'{"ok":true}'
 
         class _FakeCtx:
@@ -1297,6 +1307,48 @@ class GeminiClientHardeningTests(unittest.TestCase):
         self.assertEqual(out6, {"ok": True})
         self.assertEqual(attempts, [socket.AF_INET6, socket.AF_INET])
         self.assertEqual(sni_seen, ["relay.example.com"])
+
+        class _OversizedResp:
+            status = 200
+
+            def read(self, amt: int | None = None) -> bytes:
+                size = amt if amt is not None else gemini_client.MAX_HTTP_RESPONSE_BYTES + 1
+                return b"x" * size
+
+        class _OversizedHTTPSConn(_FakeHTTPSConn):
+            def getresponse(self) -> _OversizedResp:  # type: ignore[override]
+                return _OversizedResp()
+
+        with (
+            mock.patch.object(socket, "getaddrinfo", return_value=fake_infos),
+            mock.patch.object(socket, "socket", side_effect=_FakeSock),
+            mock.patch.object(gemini_client.ssl, "create_default_context", return_value=_FakeCtx()),
+            mock.patch.object(gemini_client.http.client, "HTTPSConnection", _OversizedHTTPSConn),
+            mock.patch.dict(os.environ, {"CHAOS_PREFER_IPV6": ""}),
+            self.assertRaises(ValueError),
+        ):
+            gemini_client._http_json("GET", "https://relay.example.com/health", "sec")
+
+        # NB#11: pure-Python fallback warning guarded by lock emits once across concurrent threads
+        stderr_buf = io.StringIO()
+        barrier = threading.Barrier(4)
+
+        def _warn_worker() -> None:
+            barrier.wait()
+            cc._emit_pure_python_fallback_warning("test-race")
+
+        with (
+            mock.patch.object(cc, "_PURE_PYTHON_FALLBACK_WARNED", False),
+            mock.patch.object(sys, "stderr", stderr_buf),
+        ):
+            workers = [threading.Thread(target=_warn_worker) for _ in range(4)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join(timeout=2.0)
+        lines = [ln for ln in stderr_buf.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["event"], "crypto_backend_fallback")
 
 
 if __name__ == "__main__":

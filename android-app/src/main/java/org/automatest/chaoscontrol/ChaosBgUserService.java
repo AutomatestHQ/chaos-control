@@ -1450,6 +1450,11 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 reader.join(500L);
             } catch (InterruptedException ignored) {
             }
+            try {
+                p.waitFor(500L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
             Thread.currentThread().interrupt();
             throw ie;
         }

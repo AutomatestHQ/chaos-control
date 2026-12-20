@@ -1,5 +1,6 @@
 package org.automatest.chaoscontrol;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -221,7 +222,8 @@ public final class ShaftMcpMobileAdapter {
                 String[] keys = new String[]{"x1", "y1", "x2", "y2"};
                 for (int i = 0; i < keys.length; i++) {
                     String k = keys[i];
-                    Double v = SwipeValidator.parseFiniteDoubleOrNull(out.get(k));
+                    Object raw = out.get(k);
+                    Double v = SwipeValidator.parseFiniteDoubleOrNull(raw);
                     if (v == null || v < 0.0 || v >= 0x1.0p63) {
                         throw new SecurityException("PAYLOAD_INVALID: ui.drag '" + k + "' must be a non-negative finite number");
                     }
@@ -230,7 +232,7 @@ public final class ShaftMcpMobileAdapter {
                     }
                     coords[i] = v;
                     if ("px".equals(coordSpace)) {
-                        out.put(k, Math.round(v));
+                        out.put(k, parseExactPxCoord(raw, v, k));
                     } else {
                         out.put(k, v);
                     }
@@ -361,6 +363,41 @@ public final class ShaftMcpMobileAdapter {
                 break;
         }
         return out;
+    }
+
+    private static long parseExactPxCoord(Object raw, double finiteVal, String fieldName) {
+        if (raw instanceof BigDecimal) {
+            try {
+                return ((BigDecimal) raw).longValueExact();
+            } catch (ArithmeticException ae) {
+                throw new SecurityException(
+                        "PAYLOAD_INVALID: ui.drag '" + fieldName + "' must be an integer for coord_space 'px'", ae);
+            }
+        }
+        if (raw instanceof BigInteger) {
+            try {
+                return ((BigInteger) raw).longValueExact();
+            } catch (ArithmeticException ae) {
+                throw new SecurityException(
+                        "PAYLOAD_INVALID: ui.drag '" + fieldName + "' must be an integer for coord_space 'px'", ae);
+            }
+        }
+        if (raw instanceof Byte || raw instanceof Short || raw instanceof Integer || raw instanceof Long) {
+            return ((Number) raw).longValue();
+        }
+        if (raw instanceof String) {
+            try {
+                return new BigDecimal(((String) raw).trim()).longValueExact();
+            } catch (NumberFormatException | ArithmeticException ex) {
+                throw new SecurityException(
+                        "PAYLOAD_INVALID: ui.drag '" + fieldName + "' must be an integer for coord_space 'px'", ex);
+            }
+        }
+        if (!Double.isFinite(finiteVal) || Math.rint(finiteVal) != finiteVal) {
+            throw new SecurityException(
+                    "PAYLOAD_INVALID: ui.drag '" + fieldName + "' must be an integer for coord_space 'px'");
+        }
+        return (long) finiteVal;
     }
 
     /**

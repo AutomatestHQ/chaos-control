@@ -36,6 +36,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -620,14 +621,16 @@ def _stdlib_aes256_gcm_decrypt(
 # ---------------------------------------------------------------------------
 
 
+_PURE_PYTHON_FALLBACK_LOCK = threading.Lock()
 _PURE_PYTHON_FALLBACK_WARNED = False
 
 
 def _emit_pure_python_fallback_warning(reason: str) -> None:
     global _PURE_PYTHON_FALLBACK_WARNED
-    if _PURE_PYTHON_FALLBACK_WARNED:
-        return
-    _PURE_PYTHON_FALLBACK_WARNED = True
+    with _PURE_PYTHON_FALLBACK_LOCK:
+        if _PURE_PYTHON_FALLBACK_WARNED:
+            return
+        _PURE_PYTHON_FALLBACK_WARNED = True
     sys.stderr.write(
         json.dumps({
             "event": "crypto_backend_fallback",

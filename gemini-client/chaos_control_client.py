@@ -14,6 +14,7 @@ import http.client
 import json
 import math
 import os
+import re
 import socket
 import ssl
 import sys
@@ -115,6 +116,8 @@ def _load_config(vault_path: str | None) -> tuple[str, str]:
 _INT32_MAX = 2_147_483_647
 MAX_SCREENSHOT_B64_CHARS = 24 * 1024 * 1024
 MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
+MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024
+_HEX64_RE = re.compile(r"[0-9a-fA-F]{64}")
 _MANDATORY_LEASE_FIELDS: tuple[str, ...] = (
     "campaign_id",
     "plan_digest_sha256",
@@ -210,7 +213,11 @@ def _http_json(
         conn.sock = raw_sock
         conn.request(method, target, body=body, headers=headers)
         resp = conn.getresponse()
-        raw_resp = resp.read()
+        raw_resp = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+        if len(raw_resp) > MAX_HTTP_RESPONSE_BYTES:
+            raise ValueError(
+                f"HTTP response exceeded maximum allowed size ({MAX_HTTP_RESPONSE_BYTES} bytes)"
+            )
         status = resp.status
     finally:
         if conn is not None:
@@ -232,7 +239,7 @@ def _validate_client_campaign_lease(lease_raw: dict[str, Any]) -> None:
     if missing:
         raise ValueError(f"Missing mandatory campaign_lease field(s): {', '.join(missing)}")
     steps_sha = lease_raw.get("steps_sha256")
-    if not isinstance(steps_sha, str) or len(steps_sha.strip()) != 64:
+    if not isinstance(steps_sha, str) or not _HEX64_RE.fullmatch(steps_sha.strip()):
         raise ValueError("campaign_lease steps_sha256 must be a 64-char hex string")
     lease_obj = _cc.CampaignApprovalLease.from_dict(lease_raw)
     now_ms = int(round(time.time() * 1000))
@@ -394,9 +401,12 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         bundle_path = Path(args.plan_bundle)
         if bundle_path.suffix.lower() != ".json":
-            raise ValueError(
-                f"Unsupported plan bundle extension '{bundle_path.suffix}'; only .json is supported"
-            )
+            print(json.dumps({
+                "ok": False,
+                "error_code": "INVALID_PLAN_BUNDLE",
+                "error": f"Unsupported plan bundle extension '{bundle_path.suffix}'; only .json is supported",
+            }))
+            return 1
         bundle = _read_json_safe(bundle_path, limit=262_144, label="plan bundle")
         if not isinstance(bundle, dict):
             raise ValueError(f"Plan bundle must be a JSON object: {bundle_path}")

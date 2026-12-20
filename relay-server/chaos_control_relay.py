@@ -1486,7 +1486,9 @@ class _WsProtocolError(ValueError):
 
 
 def _snapshot_lease_rec(rec: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy({k: v for k, v in rec.items() if k not in ("executed_waves", "completed")})
+    return copy.deepcopy(
+        {k: v for k, v in rec.items() if k not in ("executed_waves", "in_flight_waves", "completed")}
+    )
 
 
 class CampaignLeaseLedger:
@@ -1646,6 +1648,7 @@ class CampaignLeaseLedger:
                 "session_key": sess_key,
                 "pre_registered_wave0": (source == "endpoint"),
                 "executed_waves": set() if source == "endpoint" else {0},
+                "in_flight_waves": set() if source in ("endpoint", "rpc") else {0},
             }
             self._entries[key] = rec
             if sess_key:
@@ -1696,6 +1699,8 @@ class CampaignLeaseLedger:
             if bind_steps_sha:
                 existing["steps_sha256"] = bind_steps_sha
             existing.setdefault("executed_waves", set()).add(0)
+            if source not in ("endpoint", "rpc"):
+                existing.setdefault("in_flight_waves", set()).add(0)
             return _snapshot_lease_rec(existing)
         if wave_idx == 0:
             raise CampaignBudgetConflictError(
@@ -1712,6 +1717,8 @@ class CampaignLeaseLedger:
             existing["steps_sha256"] = bind_steps_sha
         existing["last_wave_index"] = wave_idx
         existing.setdefault("executed_waves", set()).add(wave_idx)
+        if source not in ("endpoint", "rpc"):
+            existing.setdefault("in_flight_waves", set()).add(wave_idx)
         return _snapshot_lease_rec(existing)
 
     def verify_active_step_lease(
@@ -1820,12 +1827,27 @@ class CampaignLeaseLedger:
             rec_sess = str(rec.get("session_key") or "")
             if expected_sess_key and rec_sess and expected_sess_key != rec_sess:
                 return False
+            in_flight = rec.setdefault("in_flight_waves", set())
+            if wave_index is not None:
+                if isinstance(wave_index, bool) or not isinstance(wave_index, int) or wave_index < 0:
+                    return False
+                in_flight.discard(wave_index)
             if mark_completed and wave_index is not None and max_waves is not None:
                 rec_max_waves = int(rec.get("max_waves", max_waves))
                 rec_last_wave = int(rec.get("last_wave_index", wave_index))
+                if in_flight:
+                    return False
                 if not campaign_complete and (rec_max_waves != max_waves or rec_last_wave < rec_max_waves - 1):
                     return False
                 rec["completed"] = True
+            elif not mark_completed:
+                if wave_index is not None:
+                    if int(rec.get("last_wave_index", wave_index)) != wave_index or in_flight:
+                        return False
+                elif len(in_flight) > 1:
+                    return False
+                else:
+                    in_flight.clear()
             sess_key = rec_sess or expected_sess_key
         else:
             sess_key = expected_sess_key
@@ -1850,6 +1872,16 @@ class CampaignLeaseLedger:
         if isinstance(max_waves, bool) or not isinstance(max_waves, int) or max_waves < 1:
             return False
         if not (bool(campaign_complete) or wave_index >= max_waves - 1):
+            cid = str(campaign_id or "").strip()
+            if cid and isinstance(session_id, str):
+                dev_key = (device_id or "mobile").strip().lower()
+                clean_sid = session_id.strip()
+                expected_sess_key = f"{dev_key}:{clean_sid}" if clean_sid else ""
+                rec = self._entries.get((dev_key, cid))
+                if rec is not None:
+                    rec_sess = str(rec.get("session_key") or "")
+                    if not (expected_sess_key and rec_sess and expected_sess_key != rec_sess):
+                        rec.setdefault("in_flight_waves", set()).discard(wave_index)
             return False
         return self._release_session_lock(
             campaign_id,
@@ -1867,6 +1899,7 @@ class CampaignLeaseLedger:
         *,
         device_id: str = "mobile",
         session_id: str = "",
+        wave_index: int | None = None,
     ) -> bool:
         """Release active session lock if dispatch failed before execution while keeping replay record until expiry."""
         return self._release_session_lock(
@@ -1874,6 +1907,7 @@ class CampaignLeaseLedger:
             device_id=device_id,
             session_id=session_id,
             mark_completed=False,
+            wave_index=wave_index,
         )
 
     def get_active_entry(
@@ -2279,6 +2313,8 @@ def _lease_err_code(msg: str) -> str:
 def _release_registered_lease(
     reg: tuple[CampaignLeaseLedger, str, str, str, int, int] | None,
     result: Any = None,
+    *,
+    pre_dispatch_failure: bool = False,
 ) -> None:
     if reg is None:
         return
@@ -2294,11 +2330,21 @@ def _release_registered_lease(
     )
     if (
         not released
-        and isinstance(result, dict)
-        and not result.get("ok", True)
-        and result.get("error") in (PHONE_DISCONNECTED_MSG, DESKTOP_DISCONNECTED_MSG)
+        and (
+            pre_dispatch_failure
+            or (
+                isinstance(result, dict)
+                and not result.get("ok", True)
+                and result.get("error") in (PHONE_DISCONNECTED_MSG, DESKTOP_DISCONNECTED_MSG)
+            )
+        )
     ):
-        ledger.release_session_on_pre_dispatch_failure(cid, device_id=dev_id, session_id=sid)
+        ledger.release_session_on_pre_dispatch_failure(
+            cid,
+            device_id=dev_id,
+            session_id=sid,
+            wave_index=wave_idx,
+        )
 
 
 def _campaign_error_response(
@@ -4338,9 +4384,12 @@ async def _execute_drive_task_payload(
                     include_approvals=True,
                 )
         slot_res: Any = None
+        dispatched = False
+        pre_dispatch_exc = False
         try:
             if is_desktop:
                 async with state.desktop_task_lock:
+                    dispatched = True
                     slot_res = await send_slot_action(
                         state,
                         "desktop",
@@ -4351,6 +4400,7 @@ async def _execute_drive_task_payload(
             else:
                 async with _active_run(state):
                     async with state.task_lock:
+                        dispatched = True
                         slot_res = await send_slot_action(
                             state,
                             "mobile",
@@ -4358,8 +4408,12 @@ async def _execute_drive_task_payload(
                             timeout_s=blind_timeout_s,
                             max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
                         )
+        except BaseException:
+            if not dispatched:
+                pre_dispatch_exc = True
+            raise
         finally:
-            _release_registered_lease(drive_registered_lease, slot_res)
+            _release_registered_lease(drive_registered_lease, slot_res, pre_dispatch_failure=pre_dispatch_exc)
         ok = bool(slot_res.get("ok", False))
         env_label = "v3" if is_chaos_envelope_v3(env_v2) else "v2"
         target_name = "desktop" if is_desktop else "phone"
@@ -4520,8 +4574,11 @@ async def _execute_drive_task_payload(
                 include_approvals=True,
             )
         camp_res: Any = None
+        dispatched = False
+        pre_dispatch_exc = False
         try:
             async with state.task_lock:
+                dispatched = True
                 camp_res = await _execute_campaign_item_groups_async(
                     state,
                     task_doc["item_groups"],
@@ -4529,8 +4586,12 @@ async def _execute_drive_task_payload(
                     approvals_before=approvals_before,
                     stop_bg_on_complete=stop_bg_opt,
                 )
+        except BaseException:
+            if not dispatched:
+                pre_dispatch_exc = True
+            raise
         finally:
-            _release_registered_lease(ig_reg, camp_res)
+            _release_registered_lease(ig_reg, camp_res, pre_dispatch_failure=pre_dispatch_exc)
         return {
             "task_id": task_id,
             **camp_res,
@@ -4653,54 +4714,68 @@ async def _execute_drive_task_payload(
     output_obj: Any = {}
     halted_for_confirmation = False
     goal_error_code: str | None = None
+    last_res: Any = None
+    dispatched = False
+    pre_dispatch_exc = False
 
-    async with state.task_lock:
-        try:
-            if steps:
-                batch_res = await run_batch_steps(
-                    state,
-                    steps,
-                    stop_bg_on_complete=False,
-                    continue_on_error=cont_err_opt,
-                )
-                total_steps += int(batch_res.get("steps_executed", 0))
-                output_obj["batch"] = batch_res
-                if not batch_res.get("ok", False):
-                    status = "error"
-                    summary = str(batch_res.get("error") or "Batch steps failed.")
-                else:
-                    summary = f"Executed {total_steps} batch step(s)."
-
-            if status != "error" and goal:
-                if gemini_key:
-                    goal_res = await run_goal_loop(
+    try:
+        async with state.task_lock:
+            try:
+                if steps:
+                    dispatched = True
+                    batch_res = await run_batch_steps(
                         state,
-                        goal=goal,
-                        gemini_api_key=gemini_key,
-                        max_steps=max_steps,
+                        steps,
                         stop_bg_on_complete=False,
-                        batch_preauthorized=goal_preauth,
-                        phase=task_phase,
+                        continue_on_error=cont_err_opt,
                     )
-                    total_steps += int(goal_res.get("steps_executed", 0))
-                    output_obj["goal"] = goal_res
-                    status = str(goal_res.get("status") or "completed")
-                    summary = str(goal_res.get("summary") or summary)
-                    goal_error_code = str(goal_res.get("error_code") or "").strip() or None
-                    if status == "confirmation_required":
-                        halted_for_confirmation = True
-                elif not steps:
-                    status = "error"
-                    summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
-                else:
-                    output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
-        except Exception as exc:
-            status = "error"
-            summary = f"Task execution error: {exc}"
-        finally:
-            if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
-                await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-            _release_registered_lease(drv_reg)
+                    last_res = batch_res
+                    total_steps += int(batch_res.get("steps_executed", 0))
+                    output_obj["batch"] = batch_res
+                    if not batch_res.get("ok", False):
+                        status = "error"
+                        summary = str(batch_res.get("error") or "Batch steps failed.")
+                    else:
+                        summary = f"Executed {total_steps} batch step(s)."
+
+                if status != "error" and goal:
+                    if gemini_key:
+                        dispatched = True
+                        goal_res = await run_goal_loop(
+                            state,
+                            goal=goal,
+                            gemini_api_key=gemini_key,
+                            max_steps=max_steps,
+                            stop_bg_on_complete=False,
+                            batch_preauthorized=goal_preauth,
+                            phase=task_phase,
+                        )
+                        last_res = goal_res
+                        total_steps += int(goal_res.get("steps_executed", 0))
+                        output_obj["goal"] = goal_res
+                        status = str(goal_res.get("status") or "completed")
+                        summary = str(goal_res.get("summary") or summary)
+                        goal_error_code = str(goal_res.get("error_code") or "").strip() or None
+                        if status == "confirmation_required":
+                            halted_for_confirmation = True
+                    elif not steps:
+                        status = "error"
+                        summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
+                    else:
+                        output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
+            except Exception as exc:
+                status = "error"
+                summary = f"Task execution error: {exc}"
+            finally:
+                if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
+                    await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+    except BaseException:
+        if not dispatched:
+            pre_dispatch_exc = True
+        raise
+    finally:
+        if not halted_for_confirmation:
+            _release_registered_lease(drv_reg, last_res, pre_dispatch_failure=pre_dispatch_exc)
 
     final_output: Any = output_obj
     if set(output_obj.keys()) == {"goal"} and isinstance(output_obj["goal"], dict):
@@ -6567,9 +6642,12 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         )
                         return
                 result: Any = None
+                dispatched = False
+                pre_dispatch_exc = False
                 try:
                     if target_slot == "desktop":
                         async with state.desktop_task_lock:
+                            dispatched = True
                             result = await send_slot_action(
                                 state,
                                 "desktop",
@@ -6580,6 +6658,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     else:
                         async with _active_run(state):
                             async with state.task_lock:
+                                dispatched = True
                                 result = await send_slot_action(
                                     state,
                                     "mobile",
@@ -6587,8 +6666,12 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                                     timeout_s=blind_timeout_s,
                                     max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
                                 )
+                except BaseException:
+                    if not dispatched:
+                        pre_dispatch_exc = True
+                    raise
                 finally:
-                    _release_registered_lease(registered_lease, result)
+                    _release_registered_lease(registered_lease, result, pre_dispatch_failure=pre_dispatch_exc)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -6715,8 +6798,11 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     await _send_http_json(writer, *_campaign_error_response(exc))
                     return
                 result = None
+                dispatched = False
+                pre_dispatch_exc = False
                 try:
                     async with state.task_lock:
+                        dispatched = True
                         result = await _execute_campaign_item_groups_async(
                             state,
                             body["item_groups"],
@@ -6732,8 +6818,12 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": "PHASE0_MUTATION_FORBIDDEN", "error": str(exc)},
                     )
                     return
+                except BaseException:
+                    if not dispatched:
+                        pre_dispatch_exc = True
+                    raise
                 finally:
-                    _release_registered_lease(ig_reg, result)
+                    _release_registered_lease(ig_reg, result, pre_dispatch_failure=pre_dispatch_exc)
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -6834,16 +6924,23 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     await _send_http_json(writer, *_campaign_error_response(exc))
                     return
             result = None
+            dispatched = False
+            pre_dispatch_exc = False
             try:
                 async with state.task_lock:
+                    dispatched = True
                     result = await run_batch_steps(
                         state,
                         steps,
                         stop_bg_on_complete=stop_bg,
                         continue_on_error=cont_err,
                     )
+            except BaseException:
+                if not dispatched:
+                    pre_dispatch_exc = True
+                raise
             finally:
-                _release_registered_lease(steps_reg, result)
+                _release_registered_lease(steps_reg, result, pre_dispatch_failure=pre_dispatch_exc)
             await _send_http_json(writer, 200, "OK", result)
             return
 
@@ -6998,8 +7095,11 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     return
 
             result = None
+            dispatched = False
+            pre_dispatch_exc = False
             try:
                 async with state.task_lock:
+                    dispatched = True
                     result = await run_goal_loop(
                         state,
                         goal=goal,
@@ -7010,6 +7110,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         phase=req_phase,
                     )
             except Exception as exc:
+                if not dispatched:
+                    pre_dispatch_exc = True
                 await _send_http_json(
                     writer,
                     502,
@@ -7017,8 +7119,12 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "status": "error", "error": f"Goal execution failed: {exc}"},
                 )
                 return
+            except BaseException:
+                if not dispatched:
+                    pre_dispatch_exc = True
+                raise
             finally:
-                _release_registered_lease(goal_reg, result)
+                _release_registered_lease(goal_reg, result, pre_dispatch_failure=pre_dispatch_exc)
             if result.get("error_code") in ("UNLEASED_MUTATION_FORBIDDEN", "PHASE0_MUTATION_FORBIDDEN"):
                 await _send_http_json(writer, 403, "Forbidden", result)
             else:

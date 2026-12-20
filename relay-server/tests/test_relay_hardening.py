@@ -2073,6 +2073,228 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         finally:
             w_desk.close()
 
+    async def _consume_ws_close_only(self, reader: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                _, op, _ = await relay._ws_read_frame(reader)
+                if op == 0x8:
+                    break
+        except (asyncio.IncompleteReadError, asyncio.CancelledError, ConnectionError) as exc:
+            self.assertIsNotNone(exc)
+
+    async def test_b1_in_flight_waves_pre_dispatch_and_early_complete_guards(self) -> None:
+        # 1. Snapshot excludes in_flight_waves (JSON-safe), early campaign_complete blocked, non-terminal discards
+        step = [{"cmd": "desktop.window_list"}]
+        ledger = relay.CampaignLeaseLedger()
+        l0 = _make_test_campaign_lease("b1-snap", step, wave_index=0, max_waves=3, now_ms=self.fake_now_ms)
+        snap = ledger.register_or_verify_wave(l0, device_id="desktop", session_id="s1", now_ms=self.fake_now_ms, source="batch")
+        self.assertNotIn("in_flight_waves", snap)
+        json.dumps(snap)
+
+        l1 = {**l0, "wave_index": 1}
+        ledger.register_or_verify_wave(l1, device_id="desktop", session_id="s1", now_ms=self.fake_now_ms, source="batch")
+        # Wave 0 returning early campaign_complete=True while wave 1 is in-flight must NOT complete or unlock
+        self.assertFalse(
+            ledger.release_session_if_terminal(
+                "b1-snap", device_id="desktop", session_id="s1", wave_index=0, max_waves=3, campaign_complete=True
+            )
+        )
+        self.assertEqual(ledger._active_session_campaign.get("desktop:s1"), "b1-snap")
+        self.assertFalse(ledger._entries[("desktop", "b1-snap")].get("completed", False))
+        # Wave 0 pre-dispatch failure while wave 1 is still in-flight keeps lock
+        self.assertFalse(
+            ledger.release_session_on_pre_dispatch_failure("b1-snap", device_id="desktop", session_id="s1", wave_index=0)
+        )
+        self.assertEqual(ledger._active_session_campaign.get("desktop:s1"), "b1-snap")
+        # Wave 1 completing now unlocks cleanly
+        self.assertTrue(
+            ledger.release_session_if_terminal(
+                "b1-snap", device_id="desktop", session_id="s1", wave_index=1, max_waves=3, campaign_complete=True
+            )
+        )
+        self.assertNotIn("desktop:s1", ledger._active_session_campaign)
+
+        # Non-terminal wave 0 discards itself while staying locked; wave 1 terminal unlocks
+        n0 = _make_test_campaign_lease("b1-nt", step, wave_index=0, max_waves=2, now_ms=self.fake_now_ms)
+        ledger.register_or_verify_wave(n0, device_id="desktop", session_id="s2", now_ms=self.fake_now_ms, source="batch")
+        self.assertFalse(
+            ledger.release_session_if_terminal("b1-nt", device_id="desktop", session_id="s2", wave_index=0, max_waves=2)
+        )
+        self.assertEqual(ledger._active_session_campaign.get("desktop:s2"), "b1-nt")
+        self.assertEqual(ledger._entries[("desktop", "b1-nt")]["in_flight_waves"], set())
+        ledger.register_or_verify_wave({**n0, "wave_index": 1}, device_id="desktop", session_id="s2", now_ms=self.fake_now_ms, source="batch")
+        self.assertTrue(
+            ledger.release_session_if_terminal("b1-nt", device_id="desktop", session_id="s2", wave_index=1, max_waves=2)
+        )
+        self.assertNotIn("desktop:s2", ledger._active_session_campaign)
+
+        # source="rpc" / "endpoint" must not strand wave 0 in in_flight_waves
+        r0 = _make_test_campaign_lease("b1-rpc", step, wave_index=0, max_waves=2, now_ms=self.fake_now_ms)
+        ledger.verify_active_step_lease(r0, device_id="desktop", session_id="s3", now_ms=self.fake_now_ms)
+        self.assertEqual(ledger._entries[("desktop", "b1-rpc")]["in_flight_waves"], set())
+        ledger.register_or_verify_wave({**r0, "wave_index": 1}, device_id="desktop", session_id="s3", now_ms=self.fake_now_ms, source="batch")
+        self.assertTrue(
+            ledger.release_session_if_terminal("b1-rpc", device_id="desktop", session_id="s3", wave_index=1, max_waves=2)
+        )
+        self.assertNotIn("desktop:s3", ledger._active_session_campaign)
+
+        # 2. Exact concurrency race over HTTP /batch: W0 registers, W1 registers & queues on lock,
+        # W0 returns pre-dispatch disconnect -> session stays locked to C1, C2 gets 409, W1 completes -> unlocks
+        r_desk, w_desk = await _open_authed_ws(
+            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="rog", key_bytes=b"b1-desk-key-16bt"
+        )
+        self._tasks.append(asyncio.create_task(self._consume_ws_close_only(r_desk)))
+        await _wait_until(self.state.is_desktop_ws_online)
+
+        def _desk_env(cid: str, lease: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "v": 3,
+                "version": "3.0",
+                "alg": "ECDSA-P256+AES-256-GCM",
+                "target_nickname": "rog",
+                "target_slot": "desktop",
+                "session_id": "default",
+                "steps_sha256": lease["steps_sha256"],
+                "ciphertext_b64": "AAAA",
+                "sig_b64": "BBBB",
+                "campaign_lease": lease,
+            }
+
+        c1_base = _make_test_campaign_lease("b1-c1", step, wave_index=0, max_waves=2, now_ms=self.fake_now_ms)
+        c2_base = _make_test_campaign_lease("b1-c2", step, wave_index=0, max_waves=1, now_ms=self.fake_now_ms)
+        w0_entered = asyncio.Event()
+        w0_release = asyncio.Event()
+        w1_entered = asyncio.Event()
+        w1_release = asyncio.Event()
+        call_num = 0
+
+        async def _fake_send_slot_action(_st: Any, _slot: str, _env: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                w0_entered.set()
+                await w0_release.wait()
+                return {"ok": False, "error": relay.DESKTOP_DISCONNECTED_MSG}
+            if call_num == 2:
+                w1_entered.set()
+                await w1_release.wait()
+                return {"ok": True}
+            return {"ok": True}
+
+        try:
+            with mock.patch.object(relay, "send_slot_action", side_effect=_fake_send_slot_action):
+                t0 = asyncio.create_task(
+                    asyncio.to_thread(_http_call, "POST", f"{self.base_url}/batch", _desk_env("b1-c1", c1_base))
+                )
+                await asyncio.wait_for(w0_entered.wait(), timeout=2.0)
+
+                t1 = asyncio.create_task(
+                    asyncio.to_thread(
+                        _http_call, "POST", f"{self.base_url}/batch", _desk_env("b1-c1", {**c1_base, "wave_index": 1})
+                    )
+                )
+                await _wait_until(lambda: self.state.passthrough_campaign_ledger._entries.get(("desktop", "b1-c1"), {}).get("last_wave_index") == 1)
+
+                w0_release.set()
+                c0_code, _ = await t0
+                self.assertEqual(c0_code, 200)
+                await asyncio.wait_for(w1_entered.wait(), timeout=2.0)
+
+                # While W1 is running after W0 pre-dispatch disconnect, session MUST remain locked to b1-c1
+                self.assertEqual(
+                    self.state.passthrough_campaign_ledger._active_session_campaign.get("desktop:default"),
+                    "b1-c1",
+                )
+                cc_code, _ = await asyncio.to_thread(
+                    _http_call, "POST", f"{self.base_url}/batch", _desk_env("b1-c2", c2_base)
+                )
+                self.assertEqual(cc_code, 409)
+
+                w1_release.set()
+                c1_code, _ = await t1
+                self.assertEqual(c1_code, 200)
+                self.assertNotIn("desktop:default", self.state.passthrough_campaign_ledger._active_session_campaign)
+
+                cc_ok, _ = await asyncio.to_thread(
+                    _http_call, "POST", f"{self.base_url}/batch", _desk_env("b1-c2", c2_base)
+                )
+                self.assertEqual(cc_ok, 200)
+
+            # 3. NB#6: pre_dispatch_failure=True releases lock when no other wave in-flight; False keeps lock
+            c4 = _make_test_campaign_lease("b1-nb6", step, wave_index=0, max_waves=2, now_ms=self.fake_now_ms)
+            rec4 = ledger.register_or_verify_wave(c4, device_id="desktop", session_id="s4", now_ms=self.fake_now_ms, source="batch")
+            reg4 = (ledger, str(rec4["campaign_id"]), "desktop", "s4", 0, 2)
+            relay._release_registered_lease(reg4, None, pre_dispatch_failure=False)
+            self.assertEqual(ledger._active_session_campaign.get("desktop:s4"), "b1-nb6")
+            relay._release_registered_lease(reg4, None, pre_dispatch_failure=True)
+            self.assertNotIn("desktop:s4", ledger._active_session_campaign)
+        finally:
+            w_desk.close()
+
+    async def test_b3_drive_plaintext_lease_confirmation_complete_and_disconnect(self) -> None:
+        os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
+        os.environ["GEMINI_API_KEY"] = "test-gemini-key"
+        r_ph, w_ph = await _open_authed_ws(
+            "127.0.0.1", self.port, TEST_SECRET, slot="mobile", nickname="s25", key_bytes=b"b3-phone-key16bt"
+        )
+        self._tasks.append(asyncio.create_task(self._consume_ws_close_only(r_ph)))
+        await _wait_until(self.state.is_mobile_online)
+        try:
+            goal_text = "Open notes safely"
+            goal_step = [{"cmd": "goal", "goal": goal_text}]
+
+            # (a) max_waves == 1 + confirmation_required retains lock and does NOT mark completed
+            lease_conf = _make_test_campaign_lease("b3-conf", goal_step, wave_index=0, max_waves=1, now_ms=self.fake_now_ms)
+            with mock.patch.object(
+                relay,
+                "run_goal_loop",
+                new=mock.AsyncMock(return_value={"status": "confirmation_required", "steps_executed": 1, "summary": "Needs confirm"}),
+            ):
+                out_conf = await relay._execute_drive_task_payload(
+                    self.state,
+                    "t-b3-conf",
+                    {"goal": goal_text, "session_id": "drv-conf", "stop_bg_on_complete": False, "campaign_lease": lease_conf},
+                )
+            self.assertEqual(out_conf["status"], "confirmation_required")
+            self.assertEqual(self.state.campaign_ledger._active_session_campaign.get("mobile:drv-conf"), "b3-conf")
+            self.assertFalse(self.state.campaign_ledger._entries[("mobile", "b3-conf")].get("completed", False))
+            self.state.campaign_ledger.verify_active_step_lease(
+                lease_conf, device_id="mobile", session_id="drv-conf", now_ms=self.fake_now_ms
+            )
+
+            # (b) max_waves > 1 + campaign_complete: True releases lock
+            lease_comp = _make_test_campaign_lease("b3-comp", goal_step, wave_index=0, max_waves=3, now_ms=self.fake_now_ms)
+            with mock.patch.object(
+                relay,
+                "run_goal_loop",
+                new=mock.AsyncMock(return_value={"status": "completed", "campaign_complete": True, "steps_executed": 1, "summary": "Done"}),
+            ):
+                out_comp = await relay._execute_drive_task_payload(
+                    self.state,
+                    "t-b3-comp",
+                    {"goal": goal_text, "session_id": "drv-comp", "stop_bg_on_complete": False, "campaign_lease": lease_comp},
+                )
+            self.assertEqual(out_comp["status"], "completed")
+            self.assertNotIn("mobile:drv-comp", self.state.campaign_ledger._active_session_campaign)
+
+            # (c) max_waves > 1 + PHONE_DISCONNECTED_MSG releases lock (no other wave in flight)
+            steps = [{"cmd": "tap", "x": 10, "y": 20}]
+            lease_disc = _make_test_campaign_lease("b3-disc", steps, wave_index=0, max_waves=3, now_ms=self.fake_now_ms)
+            with mock.patch.object(
+                relay,
+                "run_batch_steps",
+                new=mock.AsyncMock(return_value={"ok": False, "status": "error", "steps_executed": 1, "error": relay.PHONE_DISCONNECTED_MSG}),
+            ):
+                out_disc = await relay._execute_drive_task_payload(
+                    self.state,
+                    "t-b3-disc",
+                    {"steps": steps, "session_id": "drv-disc", "stop_bg_on_complete": False, "campaign_lease": lease_disc},
+                )
+            self.assertEqual(out_disc["status"], "error")
+            self.assertNotIn("mobile:drv-disc", self.state.campaign_ledger._active_session_campaign)
+        finally:
+            w_ph.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -601,6 +601,64 @@ public final class R2HelpersHarness {
         expectSecurity("short px drag still rejected", "PAYLOAD_INVALID",
                 () -> ShaftMcpMobileAdapter.normalizeStepMap(shortPxDrag));
 
+        // B2: fractional px ui.drag rejected across Double/Float/BigDecimal/String and coord_space defaults
+        for (Object fracPx : new Object[]{
+                100.4, 200.6, 100.4f,
+                new BigDecimal("100.0000000000000001"),
+                "100.5", "100.0000000000000001"
+        }) {
+            Map<String, Object> fracDrag = new LinkedHashMap<>();
+            fracDrag.put("cmd", "ui.drag");
+            fracDrag.put("x1", fracPx); fracDrag.put("y1", 0);
+            fracDrag.put("x2", 400); fracDrag.put("y2", 0);
+            expectSecurity("fractional default-px drag " + fracPx, "must be an integer for coord_space 'px'",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(fracDrag));
+        }
+        for (Object pxAlias : new Object[]{null, "   ", " PX ", "px"}) {
+            Map<String, Object> aliasDrag = new LinkedHashMap<>();
+            aliasDrag.put("cmd", "ui.drag");
+            aliasDrag.put("coord_space", pxAlias);
+            aliasDrag.put("x1", 100.4); aliasDrag.put("y1", 0);
+            aliasDrag.put("x2", 400); aliasDrag.put("y2", 0);
+            expectSecurity("fractional px alias " + pxAlias, "PAYLOAD_INVALID",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(aliasDrag));
+        }
+        for (Object badStr : new Object[]{"NaN", "Infinity", "abc"}) {
+            Map<String, Object> badStrDrag = new LinkedHashMap<>();
+            badStrDrag.put("cmd", "ui.drag");
+            badStrDrag.put("x1", badStr); badStrDrag.put("y1", 0);
+            badStrDrag.put("x2", 400); badStrDrag.put("y2", 0);
+            expectSecurity("bad str px drag " + badStr, "PAYLOAD_INVALID",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(badStrDrag));
+        }
+        for (Object exactPx : new Object[]{
+                100, 100.0, 100.0f, new BigDecimal("100.0"), BigInteger.valueOf(100), "100", "100.0"
+        }) {
+            Map<String, Object> okPxDrag = new LinkedHashMap<>();
+            okPxDrag.put("cmd", "ui.drag");
+            okPxDrag.put("coord_space", "px");
+            okPxDrag.put("x1", exactPx); okPxDrag.put("y1", 0);
+            okPxDrag.put("x2", 400); okPxDrag.put("y2", 0);
+            Map<String, Object> okOut = ShaftMcpMobileAdapter.normalizeStepMap(okPxDrag);
+            check(Long.valueOf(100L).equals(okOut.get("x1")),
+                    "exact integral px drag must store Long 100 for " + exactPx.getClass().getSimpleName() + ": " + okOut.get("x1"));
+        }
+        Map<String, Object> exactLongDrag = new LinkedHashMap<>();
+        exactLongDrag.put("cmd", "ui.drag");
+        exactLongDrag.put("x1", 9223372036854774785L); exactLongDrag.put("y1", 0);
+        exactLongDrag.put("x2", 9223372036854772737L); exactLongDrag.put("y2", 0);
+        Map<String, Object> exactLongOut = ShaftMcpMobileAdapter.normalizeStepMap(exactLongDrag);
+        check(Long.valueOf(9223372036854774785L).equals(exactLongOut.get("x1")),
+                "exact Long px coord must not lose precision via double round-trip");
+        Map<String, Object> fracDpDrag = new LinkedHashMap<>();
+        fracDpDrag.put("cmd", "ui.drag");
+        fracDpDrag.put("coord_space", "dp");
+        fracDpDrag.put("x1", 0); fracDpDrag.put("y1", 100.5);
+        fracDpDrag.put("x2", 0); fracDpDrag.put("y2", 160.25);
+        Map<String, Object> fracDpOut = ShaftMcpMobileAdapter.normalizeStepMap(fracDpDrag);
+        check(Double.valueOf(100.5).equals(fracDpOut.get("y1")) && Double.valueOf(160.25).equals(fracDpOut.get("y2")),
+                "dp drag preserves fractional coords");
+
         // 11. Issue #70: AndroidTreeCompact.resolveCoordPx parity rules
         check(AndroidTreeCompact.resolveCoordPx(100.0, "px", 1080, 450, "x") == 100, "integral double px ok");
         check(AndroidTreeCompact.resolveCoordPx(new BigDecimal("10.0"), "px", 1080, 450, "x") == 10, "integral BigDecimal px ok");
@@ -965,6 +1023,7 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             "import java.nio.charset.StandardCharsets;\n"
             "import java.util.*;\n"
             "import java.util.concurrent.TimeUnit;\n"
+            "import java.util.concurrent.atomic.AtomicBoolean;\n"
             "import java.util.regex.Pattern;\n"
             "public final class ExtractedPolicyHarness {\n"
             "    private static final int DISPLAY_STATE_ON = 2;\n"
@@ -1034,6 +1093,24 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
             "        check(hung.timedOut && hung.exitCode == -1 && hangMs < 2500L, \"hung child must time out promptly: \" + hangMs + \"ms\");\n"
             "        ProcResult noisy = execProcessResult(Arrays.asList(\"sh\", \"-c\", \"dd if=/dev/zero bs=1024 count=512 2>&1 | tr '\\\\0' 'A'; dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\\\0' 'B' >&2\"), 5000L);\n"
             "        check(!noisy.timedOut && noisy.exitCode == 0 && noisy.output.length() == MAX_PROCESS_OUTPUT_BYTES, \"noisy stdout+stderr must stay capped at MAX_PROCESS_OUTPUT_BYTES, got \" + noisy.output.length());\n"
+            "        AtomicBoolean sawIe = new AtomicBoolean(false);\n"
+            "        AtomicBoolean keptFlag = new AtomicBoolean(false);\n"
+            "        Thread intWorker = new Thread(() -> {\n"
+            "            try {\n"
+            "                execProcessResult(Arrays.asList(\"sh\", \"-c\", \"sleep 10\"), 10_000L);\n"
+            "            } catch (InterruptedException ie) {\n"
+            "                sawIe.set(true);\n"
+            "                keptFlag.set(Thread.currentThread().isInterrupted());\n"
+            "            } catch (Exception ignored) {\n"
+            "            }\n"
+            "        });\n"
+            "        intWorker.start();\n"
+            "        Thread.sleep(150L);\n"
+            "        long tInt0 = System.nanoTime();\n"
+            "        intWorker.interrupt();\n"
+            "        intWorker.join(2500L);\n"
+            "        long intMs = (System.nanoTime() - tInt0) / 1_000_000L;\n"
+            "        check(!intWorker.isAlive() && sawIe.get() && keptFlag.get() && intMs < 2000L, \"interrupted execProcessResult must rethrow with flag preserved promptly: \" + intMs + \"ms\");\n"
             "        System.out.println(\"EXTRACTED_HELPERS_OK\");\n"
             "    }\n"
             "}\n"

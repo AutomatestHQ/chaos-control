@@ -48,7 +48,13 @@ _FORBIDDEN_PLAN_KEYS: frozenset[str] = frozenset({
 _FORBIDDEN_PLAN_KEYS_COMPACT: frozenset[str] = frozenset(k.replace("_", "") for k in _FORBIDDEN_PLAN_KEYS)
 _REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?i)(authorization(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?(?:(?:bearer|basic|token|digest|apikey)\s+)?)[^\s,;\"'&\\]+"
+        r"(?i)(authorization[\"']?[ \t]*+[:=][ \t]*+(?P<q>[\"']))(?:[^\r\n\"'\\]++|\\[^\r\n]|(?!(?P=q))[\"'])+"
+    ),
+    re.compile(
+        r"(?i)(authorization(?:\\*+[\"'])?[ \t]*+[:=][ \t]*+(?P<vq>\\++[\"']))(?:[^\r\n\"'\\]++|(?!(?P=vq))(?:\\*+[\"']|\\++))+"
+    ),
+    re.compile(
+        r"(?i)(authorization(?:\\*+[\"'])?[ \t]*+[:=][ \t]*+)(?!\\*+[\"'])(?:[^\r\n\"'&\\]++|\\++(?![\"']))+"
     ),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(
@@ -174,7 +180,10 @@ def redact_secrets(text: str, *, extra_secrets: tuple[str, ...] = ()) -> str:
 def validate_norm1000_value(val: Any, name: str = "coord") -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"COORD_INVALID: {name} must be a non-bool finite number in [0, 1000]")
-    fval = float(val)
+    try:
+        fval = float(val)
+    except OverflowError:
+        raise ValueError(f"COORD_INVALID: {name} out of norm1000 range [0, 1000] (overflow)") from None
     if not math.isfinite(fval) or not (0.0 <= fval <= 1000.0):
         raise ValueError(f"COORD_INVALID: {name}={val!r} out of norm1000 range [0, 1000]")
     return fval
@@ -275,9 +284,15 @@ def _validate_plan_coords(plan: dict[str, Any]) -> None:
                     if cur_space == "norm1000":
                         vals.append(validate_norm1000_value(bv, f"bounds[{idx}]"))
                     else:
-                        if isinstance(bv, bool) or not isinstance(bv, (int, float)) or not math.isfinite(float(bv)):
+                        if isinstance(bv, bool) or not isinstance(bv, (int, float)):
                             raise ValueError(f"COORD_INVALID: bounds[{idx}] must be a non-bool finite number")
-                        vals.append(float(bv))
+                        try:
+                            fbv = float(bv)
+                        except OverflowError:
+                            raise ValueError(f"COORD_INVALID: bounds[{idx}] must be a non-bool finite number") from None
+                        if not math.isfinite(fbv):
+                            raise ValueError(f"COORD_INVALID: bounds[{idx}] must be a non-bool finite number")
+                        vals.append(fbv)
                 if vals[2] < vals[0] or vals[3] < vals[1]:
                     raise ValueError("COORD_INVALID: bounds must satisfy x2 >= x1 and y2 >= y1")
             for v in node.values():

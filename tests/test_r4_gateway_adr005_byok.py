@@ -950,12 +950,23 @@ class Round4McpServerTests(unittest.TestCase):
                 f"[::1]]:{port}",
                 f"[[::1]]:{port}",
                 f"[::ffff:127.0.0.1]:{port}",
+                f"[::ffff:7f00:1]:{port}",
                 "::1",
             ):
                 self.assertFalse(mcp_server._is_valid_loopback_host_header(bad_hdr, port), msg=bad_hdr)
                 c_bh, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": bad_hdr, "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
                 self.assertEqual(c_bh, 400, msg=bad_hdr)
-            for bad_val_host in ("[127.0.0.1]", "[::1%25eth0]", "[::1%eth0]", "[::1", "::1]"):
+            for bad_val_host in (
+                "[127.0.0.1]",
+                "[::1%25eth0]",
+                "[::1%eth0]",
+                "[::1",
+                "::1]",
+                "::ffff:127.0.0.1",
+                "[::ffff:127.0.0.1]",
+                "::ffff:7f00:1",
+                "[::ffff:7f00:1]",
+            ):
                 with self.assertRaisesRegex(ValueError, "MCP_NON_LOOPBACK_FORBIDDEN"):
                     mcp_server.validate_loopback_host(bad_val_host)
             self.assertEqual(mcp_server.validate_loopback_host("[::1]"), "::1")
@@ -1156,7 +1167,7 @@ class Round4BYOKPlannerTests(unittest.TestCase):
 
         # norm1000 bounds enforcement
         self.assertEqual(pa.validate_norm1000_point(0, 1000), (0.0, 1000.0))
-        for bad in (-1, 1001, True, False, float("nan"), float("inf"), "500"):
+        for bad in (-1, 1001, True, False, float("nan"), float("inf"), "500", 10**400):
             with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
                 pa.validate_norm1000_value(bad)
 
@@ -1269,14 +1280,62 @@ class Round4BYOKPlannerTests(unittest.TestCase):
         red_esc = pa.redact_secrets(r'{\"api_key\": \"escPlainSecret77\", \"authorization\": \"Basic dXNlcjpwYXNz\"}')
         self.assertNotIn("escPlainSecret77", red_esc)
         self.assertNotIn("dXNlcjpwYXNz", red_esc)
+        red_dbl_esc = pa.redact_secrets(
+            r'{\\\"authorization\\\": \\\"Negotiate dblEscNegTok99\\\", \\\"status\\\": 401}'
+        )
+        self.assertNotIn("dblEscNegTok99", red_dbl_esc)
+        self.assertIn(r'\\\"status\\\": 401', red_dbl_esc)
+        self.assertEqual(
+            red_dbl_esc,
+            r'{\\\"authorization\\\": \\\"[REDACTED]\\\", \\\"status\\\": 401}',
+        )
+        red_dbl_bs = pa.redact_secrets(
+            r'{\\"authorization\\": \\"AWS4-HMAC-SHA256 Credential=AKIA99/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig99deadbeef\\", \\"status\\": 403}'
+        )
+        self.assertNotIn("AKIA99", red_dbl_bs)
+        self.assertNotIn("sig99deadbeef", red_dbl_bs)
+        self.assertIn(r'\\"status\\": 403', red_dbl_bs)
+        self.assertEqual(
+            red_dbl_bs,
+            r'{\\"authorization\\": \\"[REDACTED]\\", \\"status\\": 403}',
+        )
+        red_json_aws = pa.redact_secrets(
+            '{"authorization": "AWS4-HMAC-SHA256 Credential=AKIA77/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=sig77cafe", "status": 403}'
+        )
+        self.assertNotIn("AKIA77", red_json_aws)
+        self.assertNotIn("sig77cafe", red_json_aws)
+        self.assertIn('"status": 403', red_json_aws)
+        self.assertEqual(
+            red_json_aws,
+            '{"authorization": "[REDACTED]", "status": 403}',
+        )
+        self.assertEqual(pa.redact_secrets('{"authorization": ""}'), '{"authorization": ""}')
+        self.assertEqual(
+            pa.redact_secrets("Authorization:\nX-Request-Id: req-ok-22"),
+            "Authorization:\nX-Request-Id: req-ok-22",
+        )
         for raw_auth, sec_tok in (
             ("Authorization: Basic dXNlcjpwYXNzMTI=", "dXNlcjpwYXNzMTI="),
             ("Authorization: Token rawTokValue88", "rawTokValue88"),
             ("Authorization: directHeaderSecret99", "directHeaderSecret99"),
+            ("Authorization: Negotiate YIIGnegTokenValue42", "YIIGnegTokenValue42"),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA55/20261220/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig55beef",
+                "AKIA55",
+            ),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA55/20261220/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=sig55beef",
+                "sig55beef",
+            ),
         ):
             red_a = pa.redact_secrets(raw_auth)
             self.assertNotIn(sec_tok, red_a)
             self.assertIn("[REDACTED]", red_a)
+        red_multiline = pa.redact_secrets(
+            "Authorization: Negotiate multiLineNegTok11\nX-Request-Id: req-ok-11"
+        )
+        self.assertNotIn("multiLineNegTok11", red_multiline)
+        self.assertIn("X-Request-Id: req-ok-11", red_multiline)
         raw_sec = "tok/a+b=c?d"
         encoded_sec = urllib.parse.quote(raw_sec, safe="")
         encoded_low = re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), encoded_sec)
@@ -1305,9 +1364,11 @@ class Round4BYOKPlannerTests(unittest.TestCase):
             pa.FakePlanner({"coord_space": "norm1000", "item_groups": [{"steps": [{"cmd": "ui.tap", "bounds": [0, 0, 1200, 100]}]}]}).plan(goal="x", observation={}, tools=[])
         with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
             pa.FakePlanner({"coord_space": "norm1000", "waves": [{"steps": [{"cmd": "ui.tap", "bounds": [0, 0, 100]}]}]}).plan(goal="x", observation={}, tools=[])
-        for bad_bounds in ([100, 10, 50, 200], [10, 200, 50, 100], [0, 0, True, 10], [0, 0, float("inf"), 10]):
+        for bad_bounds in ([100, 10, 50, 200], [10, 200, 50, 100], [0, 0, True, 10], [0, 0, float("inf"), 10], [0, 0, 10**400, 10]):
             with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
                 pa.FakePlanner({"coord_space": "px", "steps": [{"cmd": "ui.tap", "bounds": bad_bounds}]}).plan(goal="x", observation={}, tools=[])
+        with self.assertRaisesRegex(ValueError, "COORD_INVALID"):
+            pa.FakePlanner({"coord_space": "norm1000", "steps": [{"cmd": "ui.tap", "bounds": [0, 0, 10**400, 10]}]}).plan(goal="x", observation={}, tools=[])
         for bad_to in (0, -1, float("nan"), float("inf"), True, 10**400):
             with self.assertRaisesRegex(pa.PlannerError, "PROVIDER_CONFIG_INVALID"):
                 pa.HttpBYOKPlanner("local_openai_compat", base_url="http://127.0.0.1:11434/v1", timeout_s=bad_to)

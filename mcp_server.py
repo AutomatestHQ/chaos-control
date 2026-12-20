@@ -57,6 +57,12 @@ class _JsonRpcInvalidParams(ValueError):
         super().__init__(f"{code}: {message}")
 
 
+def _is_strict_loopback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return False
+    return ip.is_loopback
+
+
 def validate_loopback_host(host: str) -> str:
     clean = (host or "").strip()
     if not clean or "%" in clean:
@@ -71,7 +77,7 @@ def validate_loopback_host(host: str) -> str:
             ip = ipaddress.IPv6Address(inner)
         except ValueError as exc:
             raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected") from exc
-        if not ip.is_loopback:
+        if not _is_strict_loopback_ip(ip):
             raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected")
         return str(ip)
     low = clean.lower()
@@ -81,7 +87,7 @@ def validate_loopback_host(host: str) -> str:
         ip = ipaddress.ip_address(low)
     except ValueError as exc:
         raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected") from exc
-    if not ip.is_loopback:
+    if not _is_strict_loopback_ip(ip):
         raise ValueError(f"MCP_NON_LOOPBACK_FORBIDDEN: non-loopback host '{host}' rejected")
     return str(ip)
 
@@ -146,7 +152,7 @@ def _is_valid_loopback_host_header(raw_host: str, expected_port: int) -> bool:
             ip = ipaddress.IPv6Address(inner)
         except ValueError:
             return False
-        if not ip.is_loopback:
+        if not _is_strict_loopback_ip(ip):
             return False
         rest = raw_host[end + 1 :]
         if rest:
