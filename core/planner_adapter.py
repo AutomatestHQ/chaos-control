@@ -18,12 +18,14 @@ Security invariants:
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import math
 import os
 import re
 import ssl
+import sys
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -309,8 +311,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         if fp is not None:
             try:
                 fp.close()
-            except Exception:
-                pass
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                print(f"[planner_adapter] redirect_fp_close: {type(exc).__name__}", file=sys.stderr, flush=True)
         raise PlannerError(
             "PROVIDER_REDIRECT_FORBIDDEN",
             "Provider HTTP redirect refused to prevent credential forwarding or downgrade",
@@ -538,7 +540,7 @@ class HttpBYOKPlanner:
             raise PlannerError("PROVIDER_RESPONSE_MALFORMED", "Empty planner response content")
         try:
             parsed = json.loads(raw_text)
-        except Exception as exc:
+        except (ValueError, RecursionError) as exc:
             raise PlannerError("PROVIDER_RESPONSE_MALFORMED", "Planner content is not valid JSON") from exc
         if not isinstance(parsed, dict):
             raise PlannerError("PROVIDER_RESPONSE_MALFORMED", "Planner JSON must be an object")
@@ -572,18 +574,19 @@ class HttpBYOKPlanner:
             detail = ""
             try:
                 detail = _read_bounded_bytes(he, min(self.max_response_bytes, 4096)).decode("utf-8", errors="replace")
-            except Exception:
+            except (PlannerError, http.client.HTTPException, OSError, ValueError) as exc:
+                print(f"[planner_adapter] http_error_body_read: {type(exc).__name__}", file=sys.stderr, flush=True)
                 detail = ""
             safe_detail = redact_secrets(detail, extra_secrets=extra_sec)[:240]
             raise PlannerError("PROVIDER_HTTP_ERROR", f"HTTP {he.code} from {self.profile.provider_id}: {safe_detail}") from None
         except PlannerError:
             raise
-        except Exception as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
             safe_err = redact_secrets(str(exc), extra_secrets=extra_sec)[:240]
             raise PlannerError("PROVIDER_TRANSPORT_ERROR", f"{self.profile.provider_id} request failed: {safe_err}") from None
         try:
             doc = json.loads(raw.decode("utf-8"))
-        except Exception:
+        except (ValueError, RecursionError):
             raise PlannerError("PROVIDER_RESPONSE_MALFORMED", "Malformed JSON from provider") from None
         if not isinstance(doc, dict):
             raise PlannerError("PROVIDER_RESPONSE_MALFORMED", "Provider JSON root must be an object")

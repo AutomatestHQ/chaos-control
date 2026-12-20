@@ -14,7 +14,7 @@ import java.util.Set;
 import java.util.TreeMap;
 
 /**
- * Pure-JDK-17 `shaft-mcp` v3 Mobile Action Adapter & Password-Node Scrubber for ChaosControl v3.0.1.
+ * Pure-JDK-17 `shaft-mcp` v3 Mobile Action Adapter & Password-Node Scrubber for ChaosControl v4.0.0.
  *
  * Zero `android.*` or `org.json.*` compile-time dependencies so this class compiles and runs
  * identically under pure JDK 17 (`javac --release 17`) and inside Android API 31-35+ APKs.

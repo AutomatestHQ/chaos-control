@@ -2,7 +2,7 @@
 
 Zero-trust, multi-device, zero-popup background automation monorepo (`AutomatestHQ/chaos-control`) for **Android 12–17+ (`VirtualDisplay` via Shizuku `uid 2000` + hybrid `AccessibilityService` fallback)** and **Standalone Linux / Windows / macOS Desktops (`AT-SPI2` / `UIA` / `AX` + `shaft-cli`)**, protected by owner-locked `ChaosEnvelope v3` (`ECDSA-P256 + HKDF-SHA256 + AES-256-GCM`), **Two-Gate Approval UX ([ADR-005](docs/ADR-005-two-gate-approval-and-byok-providers.md))**, a unified multi-assistant tool gateway (`core/tool_registry.py`, `mcp_server.py`), and client-side 6-provider BYOK planning (`core/planner_adapter.py`).
 
-> **Release status:** `v4.0.0` (Android `versionCode=35`) is prepared on `main` — see [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for draft release notes, reproducible asset checksums, and remaining owner-gate checks. No git tag or GitHub Release has been published yet.
+> **Release status:** `v4.0.0` (Android `versionCode=35`) is prepared on `main` through PRs `#73` (closed `#62, #64, #65, #66, #68, #70, #72`), `#92` (closed `#74, #75`), and `#93` (closed `#76`); `#57` Render cutover is closed (archived `MohabMohie/chaos-control-relay` kept intact per owner decision 2026-12-20); `#47` (`-1` / `display_state_known: false`) and `#48` (post-recovery window verification) code fixes are on `main`. Remaining owner actions: branch protection / required CI ruleset on `main`, physical Android `s25` verification for `#47`/`#48`, and public `v4.0.0` release tag (`#44`). See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for the `#31` hardening review summary, reproducible asset checksums, and checklists. No git tag or GitHub Release has been published yet.
 
 ## Architecture Overview (`v4.0.0` + `Relay v1.3.0`)
 
@@ -29,10 +29,10 @@ Zero-trust, multi-device, zero-popup background automation monorepo (`Automatest
 ## Key Capabilities in `v4.0.0`
 
 - **Two-Gate Approval UX & Execution Lease (`ADR-003` + `ADR-005`):** Preserves `MAX_APPROVALS = 1` on every execution-gate `CampaignApprovalLease` (`BatchApprovalLease`), adds optional Gate 1 discovery scope approval (`MAX_DISCOVERY_GATE_APPROVALS = 1`, `TOTAL_CAMPAIGN_APPROVALS_MAX = 2`), enforces `0` mid-run/post-run prompts, and defers unexpected UI drift in `unexpected_findings[]`.
-- **Unified Multi-Assistant Tool Gateway (`core/tool_registry.py`, `mcp_server.py`):** Single-source stdlib registry exporting deterministic Gemini, OpenAPI 3.1, MCP, and OpenAI schemas verified 1:1 against `security/chaos_crypto.py`, plus fail-closed `stdio` / loopback `127.0.0.1` MCP hosting and runtime introspection (`device.capabilities`, `device.guide`).
+- **Unified Multi-Assistant Tool Gateway (`core/protocol_manifest.json`, `core/tool_registry.py`, `mcp_server.py`):** Single-source `core/protocol_manifest.json` (`57` tool specs / `53` desktop-allowed v3 commands, enforced by `scripts/codegen/sync_protocol_manifest.py --check`) exporting deterministic Gemini, OpenAPI 3.1, MCP, and OpenAI schemas verified 1:1 against `security/chaos_crypto.py`, `desktop-agent/shaft_mcp_client.py` (`ShaftMcpClient`), fail-closed `stdio` / loopback `127.0.0.1` MCP hosting, and runtime introspection (`device.capabilities`, `device.guide`).
 - **Client-Side 6-Provider BYOK (`core/planner_adapter.py`):** Zero mandatory vendor SDKs (`urllib.request` stdlib only) for `gemini`, `openai`, `anthropic`, `openrouter`, `xai`, and `local_openai_compat` — header-only auth, redirect blocking, secret redaction, and `norm1000` coordinate validation. Zero LLM keys are required on the blind relay (`/goal` fails closed with `HTTP 403 LEGACY_GOAL_DISABLED` unless explicitly opted in).
-- **Android `v4.0.0` (`versionCode=35`):** Warm Shizuku `UserService` lease (`90s` watchdog), hybrid `AccessibilityService` fallback, `ui.paste_text` with clipboard overwrite gating, `OwnerPolicy.java` (`blocked_packages`, pause state), deeplink filtering, Display-0 click-through `ChaosGuideOverlayManager` HUD, honest `display_state_known` state reporting, edge-to-edge `WindowInsets`, conditional `Open ChaosTerminal`, and frozen `"ChaosControl-SealedDefaults-v3.1.1|"` in-place upgrade auto-sync.
-- **Desktop `v4.0.0` (Linux / Windows / macOS):** Non-focus-stealing `desktop.act_background` (`AT-SPI2` / `UIA` / `AXUIElement`), Wayland Portal `0600` `restore_token` + `libei` fallback, `blocked_apps.json`, `ui.drag`, `shaft-cli` browser ops, layered `doctor` taxonomy, secret scrubbing, and `ZeroPcPairingManager` single-instance lock.
+- **Android `v4.0.0` (`versionCode=35`):** Warm Shizuku `UserService` lease (`90s` watchdog), hybrid `AccessibilityService` fallback, `ui.paste_text` with clipboard overwrite gating, `OwnerPolicy.java` (`blocked_packages`, Quick Settings pause epoch revocation), deeplink filtering, Display-0 click-through `ChaosGuideOverlayManager` HUD + foreground attach, honest `-1` / `display_state_known: false` state reporting (`#47`), post-recovery window verification (`#48`), edge-to-edge `WindowInsets`, conditional `Open ChaosTerminal` ([ADR-006](docs/ADR-006-chaos-terminal-handoff.md)), and frozen `"ChaosControl-SealedDefaults-v3.1.1|"` in-place upgrade auto-sync.
+- **Multi-Device, Desktop & Offline Sealing (`v4.0.0` / Skill `v4.1`):** Non-focus-stealing `desktop.act_background` (`AT-SPI2` / `UIA` / `AXUIElement`), Wayland Portal `0600` `restore_token` + `libei` fallback, `blocked_apps.json`, `ui.drag`, `desktop-agent/guide_hud.py`, `desktop-agent/ios_companion.py`, `shaft-cli` browser ops, `300s` heartbeated leases, 3-tier playbooks, `gemini-client/offline_drive_sealer.py` + Drive Queue Bus docs, layered `doctor` taxonomy, secret scrubbing, and `ZeroPcPairingManager` single-instance lock.
 - **Zero-Trust Supply Chain & Reproducible Release Prep:** `relay-server/Dockerfile`, pinned `android-app/shizuku-13.1.5.sha256`, `build-apk.sh --verify-only`, `core/safe_fs.py` (`O_NOFOLLOW | O_NONBLOCK`, `0600` atomic writes), 40-char SHA GitHub Action pinning, and deterministic `scripts/release/build_v4_release_assets.py`.
 
 ## Quick Start — Zero-Default Bootstrap
@@ -83,19 +83,21 @@ See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for Option A (c
 | Directory / File | Component | Description |
 | :--- | :--- | :--- |
 | `chaos-control` & `scripts/chaos_control.py` | Multi-Device Sealer & Router CLI | `init-and-seal`, `pair-phone`, `enroll-desktop`, `reconnect-desktop`, `devices`, `dispatch`, `revoke`, `learn-digest`, `seal-task`, `self-test`, `bundle-desktop`, `doctor`. |
-| `core/` | Shared Core & Gateway | `version.py`, `safe_fs.py`, `device_registry.py`, `nickname_router.py`, `risk_gate.py`, `audit_log.py`, `campaign_runner.py`, `task_file.py`, `tool_registry.py`, `planner_adapter.py`, `learning_engine.py`. |
+| `core/` | Shared Core & Gateway | `version.py`, `safe_fs.py`, `protocol_manifest.json` (`57`/`53` specs), `device_registry.py`, `nickname_router.py`, `risk_gate.py`, `audit_log.py`, `campaign_runner.py`, `task_file.py`, `tool_registry.py`, `planner_adapter.py`, `learning_engine.py`. |
 | `security/chaos_crypto.py` | Zero-Trust Crypto Engine (`v2` + `v3`) | `ChaosEnvelope v2/v3`, `BatchApprovalLease`, `CampaignApprovalLease`, slot-aware allowlists, taint wrapping, Zero-PC pairing crypto. |
 | `mcp_server.py` | MCP Gateway | Fail-closed `stdio` (default) or loopback `127.0.0.1` HTTP server exposing Phase 0 read-only tools and signed campaign execution. |
-| `android-app/` | Android Shizuku Agent (`v4.0.0`) | `org.automatest.chaoscontrol` (`versionCode=35`), hybrid a11y fallback, `OwnerPolicy`, `build-apk.sh --verify-only`, `shizuku-13.1.5.sha256`, unsealed templates. |
-| `desktop-agent/` | Standalone Desktop Node (`v4.0.0`) | `chaos_desktop_daemon.py`, `shaft_mcp_bridge.py`, `install_service.py` (least-privilege Linux/Windows/macOS manifests). |
-| `relay-server/` | Blind E2EE Cloud Relay (`v1.3.0`) | Standalone pure-stdlib `asyncio` WSS/HTTPS relay, `Dockerfile`, `render.yaml` (`rootDir: relay-server`). |
+| `android-app/` | Android Shizuku Agent (`v4.0.0`) | `org.automatest.chaoscontrol` (`versionCode=35`), hybrid a11y fallback, Display-0 foreground attach, `OwnerPolicy` + Quick Settings pause epoch revocation, `build-apk.sh --verify-only`, `shizuku-13.1.5.sha256`, unsealed templates. |
+| `desktop-agent/` | Standalone Desktop & iOS Companion (`v4.0.0`) | `chaos_desktop_daemon.py`, `shaft_mcp_client.py` (`ShaftMcpClient`), `shaft_mcp_bridge.py`, `guide_hud.py`, `ios_companion.py`, `install_service.py` (least-privilege Linux/Windows/macOS manifests). |
+| `gemini-client/` | Offline Drive Sealer | `offline_drive_sealer.py` and Drive Queue Bus client helpers. |
+| `relay-server/` | Blind E2EE Cloud Relay (`v1.3.0`) | Standalone pure-stdlib `asyncio` WSS/HTTPS relay (`300s` heartbeated leases), `Dockerfile`, `render.yaml` (`rootDir: relay-server`). |
+| `scripts/codegen/` | Protocol Manifest Parity | `sync_protocol_manifest.py --check` validating `core/protocol_manifest.json` drift. |
 | `scripts/release/build_v4_release_assets.py` | Deterministic Release Builder | Reproducible tarballs (desktop, relay, unsealed android source, tool schemas) + `SHA256SUMS.txt` (zero secrets/APKs/network/tags). |
 | `scripts/ci/` | CI Security & Parity Gates | `check_zero_pii.py`, `check_single_approval_law.py`, `check_relay_parity.py`, `verify_desktop_bundle.py`. |
-| `skills/chaos-control/` | Portable Skill Package | Portable `SKILL.md` and protocol reference enforcing `MAX_APPROVALS = 1`. |
+| `skills/chaos-control/` | Portable Skill Package (`v4.1`) | Portable `SKILL.md` and protocol reference enforcing `MAX_APPROVALS = 1`. |
 
 ## Self-Hosted Blind E2EE Relay
 
-Deploy `relay-server/` directly from this monorepo using `relay-server/render.yaml` (Blueprint Path `relay-server/render.yaml`, `rootDir: relay-server`, health check `/healthz`, all secrets `sync: false`) or `relay-server/Dockerfile`.
+Deploy `relay-server/` directly from this monorepo using `relay-server/render.yaml` (Blueprint Path `relay-server/render.yaml`, `rootDir: relay-server`, health check `/healthz`, all secrets `sync: false`) or `relay-server/Dockerfile`. Render cutover (`#57`) is closed; the archived `MohabMohie/chaos-control-relay` repository is kept intact (owner decision 2026-12-20).
 
 > **Deprecated (`cloudflare-worker/`):** The legacy single-phone Cloudflare Worker relay is disabled (`HTTP 410 Gone`, `DEPRECATED_RELAY`). Deploy `relay-server/chaos_control_relay.py` instead.
 
@@ -108,6 +110,7 @@ Deploy `relay-server/` directly from this monorepo using `relay-server/render.ya
   - [ADR-003: Hard Single-Upfront-Approval Law (`MAX_APPROVALS = 1`)](docs/ADR-003-single-upfront-approval-law.md)
   - [ADR-004: Full Desktop + Android Autonomy](docs/ADR-004-v3-2-full-autonomy-cleanroom-parity.md)
   - [ADR-005: Two-Gate Approval UX & 6-Provider BYOK](docs/ADR-005-two-gate-approval-and-byok-providers.md)
+  - [ADR-006: ChaosControl <-> ChaosTerminal Session Handoff](docs/ADR-006-chaos-terminal-handoff.md)
 - **Strategy & Release:** [COMPETITOR_MATRIX.md](docs/COMPETITOR_MATRIX.md) | [RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md)
 
 ## Verification & Test Suite
@@ -115,6 +118,8 @@ Deploy `relay-server/` directly from this monorepo using `relay-server/render.ya
 ```bash
 python3 scripts/ci/check_zero_pii.py
 python3 scripts/ci/check_single_approval_law.py
+bash -n upgrade-desktop.sh android-app/build-apk.sh
+python3 scripts/codegen/sync_protocol_manifest.py --check
 python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py
 python3 scripts/ci/verify_desktop_bundle.py --verify-temp
 PYTHONPATH=.:relay-server python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v

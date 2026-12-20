@@ -383,6 +383,8 @@ class DeviceRegistry:
                     raw_spki = base64.b64decode(spki_b64.encode("ascii"), validate=True)
                 except Exception as exc:
                     raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"Bad SPKI in named_devices[{nkey!r}]") from exc
+                if len(raw_spki) < 65:
+                    raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"SPKI too short in named_devices[{nkey!r}]")
                 if hashlib.sha256(raw_spki).hexdigest() != spki_hex:
                     raise cc.ChaosSecurityError("REGISTRY_MALFORMED", f"SPKI digest mismatch in named_devices[{nkey!r}]")
                 aliases_val = nval.get("aliases")
@@ -482,7 +484,7 @@ class DeviceRegistry:
             entry = self._data["slots"].get(slot_name)
             if not isinstance(entry, dict) or entry.get("status") != "active":
                 continue
-            if query == slot_name or query == entry.get("nickname") or query in entry.get("aliases", []):
+            if query == slot_name or query == entry.get("nickname") or query in (entry.get("aliases") or []):
                 return ("slots", slot_name, entry)
         named = self._data.get("named_devices")
         if isinstance(named, dict):
@@ -495,7 +497,7 @@ class DeviceRegistry:
                     query == nkey
                     or query == entry.get("nickname")
                     or (isinstance(sub_id, str) and sub_id and query == sub_id)
-                    or query in entry.get("aliases", [])
+                    or query in (entry.get("aliases") or [])
                 ):
                     return ("named_devices", nkey, entry)
         return None
@@ -538,11 +540,26 @@ class DeviceRegistry:
         clean_platform = (platform or "").strip().lower()
         resolved_profile = self._validate_profile_arg(clean_slot, clean_platform, device_profile)
         clean_nick = validate_nickname(nickname)
+        if clean_nick in VALID_SLOTS and clean_nick != clean_slot:
+            raise cc.ChaosSecurityError(
+                "NICKNAME_RESERVED",
+                f"Nickname '{clean_nick}' is reserved for canonical slot names {VALID_SLOTS}",
+            )
         clean_spki_b64, spki_sha = self._validate_spki_and_sha(device_spki_b64)
         clean_subslot = validate_subslot_device_id(subslot_device_id or "")
+        if clean_subslot and clean_subslot in VALID_SLOTS and clean_subslot != clean_slot:
+            raise cc.ChaosSecurityError(
+                "SUBSLOT_ID_RESERVED",
+                f"subslot_device_id '{clean_subslot}' is reserved for canonical slot names {VALID_SLOTS}",
+            )
 
         for other_entry in self._iter_other_active_entries(exclude_bucket="slots", exclude_key=clean_slot):
-            if other_entry.get("nickname") == clean_nick or other_entry.get("subslot_device_id") == clean_nick:
+            other_aliases = {_normalize_alias(a) for a in (other_entry.get("aliases") or [])}
+            if (
+                other_entry.get("nickname") == clean_nick
+                or other_entry.get("subslot_device_id") == clean_nick
+                or clean_nick in other_aliases
+            ):
                 raise cc.ChaosSecurityError(
                     "NICKNAME_CONFLICT",
                     f"Nickname '{clean_nick}' is already bound to active '{other_entry.get('slot')}' device",
@@ -555,7 +572,7 @@ class DeviceRegistry:
             if clean_subslot and (
                 other_entry.get("subslot_device_id") == clean_subslot
                 or other_entry.get("nickname") == clean_subslot
-                or clean_subslot in (other_entry.get("aliases") or [])
+                or clean_subslot in other_aliases
             ):
                 raise cc.ChaosSecurityError(
                     "SUBSLOT_ID_CONFLICT",
@@ -654,9 +671,19 @@ class DeviceRegistry:
             )
         clean_spki_b64, spki_sha = self._validate_spki_and_sha(device_spki_b64)
         clean_subslot = validate_subslot_device_id(subslot_device_id or clean_nick)
+        if clean_subslot in VALID_SLOTS:
+            raise cc.ChaosSecurityError(
+                "SUBSLOT_ID_RESERVED",
+                f"subslot_device_id '{clean_subslot}' is reserved for canonical slot names {VALID_SLOTS}",
+            )
 
         for other_entry in self._iter_other_active_entries(exclude_bucket="named_devices", exclude_key=clean_nick):
-            if other_entry.get("nickname") == clean_nick or other_entry.get("subslot_device_id") == clean_nick:
+            other_aliases = {_normalize_alias(a) for a in (other_entry.get("aliases") or [])}
+            if (
+                other_entry.get("nickname") == clean_nick
+                or other_entry.get("subslot_device_id") == clean_nick
+                or clean_nick in other_aliases
+            ):
                 raise cc.ChaosSecurityError(
                     "NICKNAME_CONFLICT",
                     f"Nickname '{clean_nick}' is already bound to active '{other_entry.get('slot')}' device",
@@ -669,7 +696,7 @@ class DeviceRegistry:
             if clean_subslot and (
                 other_entry.get("subslot_device_id") == clean_subslot
                 or other_entry.get("nickname") == clean_subslot
-                or clean_subslot in (other_entry.get("aliases") or [])
+                or clean_subslot in other_aliases
             ):
                 raise cc.ChaosSecurityError(
                     "SUBSLOT_ID_CONFLICT",
@@ -702,8 +729,11 @@ class DeviceRegistry:
 
         taken_aliases: set[str] = set()
         for other_entry in self._iter_other_active_entries(exclude_bucket="named_devices", exclude_key=clean_nick):
-            taken_aliases.add(str(other_entry.get("nickname", "")))
-            taken_aliases.update(_normalize_alias(a) for a in other_entry.get("aliases", []))
+            if other_entry.get("nickname"):
+                taken_aliases.add(str(other_entry["nickname"]))
+            if other_entry.get("subslot_device_id"):
+                taken_aliases.add(str(other_entry["subslot_device_id"]))
+            taken_aliases.update(_normalize_alias(a) for a in (other_entry.get("aliases") or []))
 
         merged_aliases: list[str] = []
         seen_aliases: set[str] = {clean_nick}
@@ -779,17 +809,18 @@ class DeviceRegistry:
                 f"No active enrolled device matched {nickname_or_slot!r}",
             )
         bucket, key, entry = located
-        if bucket == "named_devices" and clean_new in VALID_SLOTS:
+        if clean_new in VALID_SLOTS and (bucket != "slots" or clean_new != key):
             raise cc.ChaosSecurityError(
                 "NICKNAME_RESERVED",
                 f"Nickname '{clean_new}' is reserved for canonical slot names {VALID_SLOTS}",
             )
         slot_name = str(entry["slot"])
         for other_entry in self._iter_other_active_entries(exclude_bucket=bucket, exclude_key=key):
+            other_aliases = {_normalize_alias(a) for a in (other_entry.get("aliases") or [])}
             if (
                 other_entry.get("nickname") == clean_new
                 or other_entry.get("subslot_device_id") == clean_new
-                or clean_new in (other_entry.get("aliases") or [])
+                or clean_new in other_aliases
             ):
                 raise cc.ChaosSecurityError(
                     "NICKNAME_CONFLICT",
@@ -801,7 +832,7 @@ class DeviceRegistry:
         entry["nickname"] = clean_new
         entry["queue_subpath"] = f"queue/{clean_new}"
         entry["results_subpath"] = f"results/{clean_new}"
-        entry["aliases"] = [a for a in entry.get("aliases", []) if a != clean_new]
+        entry["aliases"] = [a for a in (entry.get("aliases") or []) if a != clean_new]
         if bucket == "named_devices" and key != clean_new:
             named = self._data.setdefault("named_devices", {})
             del named[key]

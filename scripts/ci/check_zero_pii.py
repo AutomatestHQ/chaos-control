@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-check_zero_pii.py - ChaosControl v3.0.1 CWE-798 Zero-PII & Supply-Chain Hygiene Gate.
+check_zero_pii.py - ChaosControl v4.0.0 CWE-798 Zero-PII & Supply-Chain Hygiene Gate.
 
 Fails non-zero if any tracked repository file contains:
   1. Forbidden binary/secret/vault files (*.p12, *.pfx, *.jks, *.keystore, *.apk, *.aab, *.pem,

@@ -14,6 +14,9 @@
 - **PR `#67` (`#28`, `#30`):** Live AT-SPI2 / Windows UIA / macOS AX gap closures, `blocked_apps.json`, `ui.drag`, `shaft-cli` browser ops, layered `doctor` diagnostics taxonomy, secret scrubbing, and `ZeroPcPairingManager` single-instance lock.
 - **PR `#69` (`#29`, `#43`):** `core/tool_registry.py` (Gemini, OpenAPI 3.1, MCP, OpenAI), fail-closed `mcp_server.py`, 6-provider stdlib `core/planner_adapter.py`, [ADR-005](ADR-005-two-gate-approval-and-byok-providers.md) Two-Gate UX, and relay `/goal` opt-in gate.
 - **Round 5 (`#60`, `#45`, `#44` prep):** `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`, [COMPETITOR_MATRIX.md](COMPETITOR_MATRIX.md), stale docstring refresh, version bump (`4.0.0` / `versionCode=35`), and deterministic `scripts/release/build_v4_release_assets.py`.
+- **PR `#73` (closes `#62`, `#64`, `#65`, `#66`, `#68`, `#70`, `#72`):** Consolidated hardening follow-ups across task keys, lease expiry and bounds, session lock re-acquisition, Windows UIA/cross-OS parity, and MCP/planner guards.
+- **PR `#92` (closes `#74`, `#75`):** Single-source `core/protocol_manifest.json` (`57` tool specs / `53` desktop-allowed v3 commands, verified by `scripts/codegen/sync_protocol_manifest.py --check`), `desktop-agent/shaft_mcp_client.py` (`ShaftMcpClient`), `desktop-agent/guide_hud.py`, `300s` heartbeated leases, `#48` post-recovery window verification, Quick Settings pause epoch revocation, and Drive Queue Bus docs.
+- **PR `#93` (closes `#76`):** Multi-device registry/router upgrades, `desktop-agent/ios_companion.py`, Android Display-0 foreground attach, 3-tier playbooks, `gemini-client/offline_drive_sealer.py`, Skill `v4.1` ([skills/chaos-control/SKILL.md](../skills/chaos-control/SKILL.md)), and [ADR-006](ADR-006-chaos-terminal-handoff.md).
 
 ## Breaking Changes & Migration from `v3.2.0`
 
@@ -87,19 +90,27 @@ mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control
 - [x] `#29`, `#43` — `core/tool_registry.py`, `mcp_server.py`, 6-provider BYOK, `ADR-005` Two-Gate UX, `/goal` gate (PR `#69`).
 - [x] `#60`, `#45` — Governance docs, stale docstring refresh, frozen hash literal comment, competitor matrix (Round 5).
 - [x] `#44` prep — `core/version.py` & `AndroidManifest.xml` at `4.0.0` / `versionCode=35`, deterministic release builder, draft notes.
+- [x] `#62`, `#64`, `#65`, `#66`, `#68`, `#70`, `#72` — Consolidated review hardening follow-ups closed (PR `#73`).
+- [x] `#74`, `#75` — Single-source `core/protocol_manifest.json` (`57`/`53` specs), `ShaftMcpClient`, `desktop-agent/guide_hud.py`, `300s` heartbeated leases, `#48` post-recovery check, Quick Settings pause epoch revocation, and Drive Queue Bus docs (PR `#92`).
+- [x] `#76` — Multi-device registry/router, `desktop-agent/ios_companion.py`, Android Display-0 foreground attach, 3-tier playbooks, `gemini-client/offline_drive_sealer.py`, Skill `v4.1`, and [ADR-006](ADR-006-chaos-terminal-handoff.md) (PR `#93`).
+- [x] `#57` — Render relay cutover closed; archived `MohabMohie/chaos-control-relay` kept intact (owner decision 2026-12-20).
+- [x] `#47` (code) — Already fixed on `main` (returns `-1` / `display_state_known: false` instead of fabricating awake/asleep state).
+- [x] `#48` (code) — Post-recovery window verification fixed in PR `#92`.
 
-### Remaining `[owner-gate]` Actions Before Publishing `v4.0.0`
+### `#31` Hardening Review Summary
 
-- [ ] **`#57` (`[owner-gate]`):** Switch Render service source to `AutomatestHQ/chaos-control` (`main`, Root Directory `relay-server`), verify live `/healthz` `HTTP 200`, and verify desktop/mobile slot connectivity without rotating existing secrets.
-- [ ] **`#47` (`[owner-gate]`):** Physical One UI / Android 16 check verifying `screenshot` before `tree`/`tap` succeeds on `display_group: 0` when awake and returns `DISPLAY_GROUP_0_ASLEEP` when Display 0 sleeps.
-- [ ] **`#48` (`[owner-gate]`):** Physical Android 12–16 check verifying `launch(package="com.android.chrome", force_move=true)` renders non-zero XML nodes on the background `VirtualDisplay` with accurate `trampoline_recovered` telemetry.
-- [ ] **`#31` (epic review):** Confirm all 4 code children (`#27`–`#30`) meet Do-Not-Adopt exclusions and close epic when ready.
-- [ ] **`#44` (release execution):** Run fresh-clone test of Option B, generate release tarballs + `SHA256SUMS.txt`, record owner sign-off, create tag `v4.0.0`, and publish GitHub Release with assets.
-- [ ] **`#46` (launch epic):** Confirm intended public repository visibility state and retention/retirement policy for archived legacy repositories (never delete autonomously).
+- **Zero-PII & supply chain:** `check_zero_pii.py` enforces zero secrets/emails/personal paths/Drive IDs and 40-char SHA pinning on all GitHub Actions; CI also checks `sync_protocol_manifest.py --check`, `bash -n android-app/build-apk.sh` (plus optional `shellcheck`), and a temp-dir `build_v4_release_assets.py` + `sha256sum -c SHA256SUMS.txt` smoke test.
+- **Approval law invariants:** [ADR-003](ADR-003-single-upfront-approval-law.md) (`MAX_APPROVALS = 1`) and [ADR-005](ADR-005-two-gate-approval-and-byok-providers.md) (`TOTAL_CAMPAIGN_APPROVALS_MAX = 2`, zero mid-run/post-run prompts) verified by `check_single_approval_law.py`.
+- **Single-source manifest & standalone relay parity:** `core/protocol_manifest.json` (`57`/`53` specs) stays in sync across Python/gateway layers; `relay-server/chaos_control_relay.py` passes standalone parity tests without `security.chaos_crypto`.
+- **Do-Not-Adopt boundaries:** Zero plaintext relay LLM keys, zero unsealed `SEALED_MODE = true` git templates, zero pre-sealed APKs/secrets in release assets, and zero runtime approval-popup regression.
 
-### Non-Blocking Post-`v4.0.0` Hardening Follow-Ups
+### Owner Actions Remaining Before / After `v4.0.0`
 
-- `#62` — NFKC task keys, atomic parent dir creation, client lease expiry / JAR cap polish (from PR `#61` review).
-- `#64` — `item_groups` error code propagation, `rawItems` buffer, async stdout drain, sensitive hint/PGP polish (from PR `#63` review).
-- `#68` — Windows UIA filter, `ui.drag` `2^63` bound, cross-OS parity & hex scrub polish (from PR `#67` review).
-- `#70` — Planner NFKC/coord/proxy polish, MCP ledger cap & IPv6 `Host` check, cross-layer `coord_space` parity (from PR `#69` review).
+- [ ] **GitHub branch protection / ruleset on `main`:** Enable branch protection requiring CI checks before merge.
+- [ ] **Physical Android `s25` verification (`#47`, `#48`):** Run physical One UI / Android 16 smoke for `#47` (`-1` / `display_state_known: false` handling) and physical Chrome Android 12–16 smoke for `#48` (`launch(package="com.android.chrome", force_move=true)` post-recovery XML nodes and `trampoline_recovered` telemetry).
+- [ ] **`#44` (public `v4.0.0` release tag):** Run fresh-clone test of Option B, generate release tarballs + `SHA256SUMS.txt`, record owner sign-off, create tag `v4.0.0`, and publish GitHub Release with assets.
+- [ ] **`#46` (launch epic):** Confirm intended public repository visibility state and retention status (`MohabMohie/chaos-control-relay` archived and kept intact per owner decision 2026-12-20).
+
+### Previously Tracked Hardening Follow-Ups (Resolved)
+
+- Closed by PR `#73`: `#62`, `#64`, `#65`, `#66`, `#68`, `#70`, `#72`.

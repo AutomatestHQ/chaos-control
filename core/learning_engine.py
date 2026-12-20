@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-learning_engine.py - Continuous Zero-PII Self-Learning Engine for ChaosControl v3.0.1.
+learning_engine.py - Continuous Zero-PII Self-Learning Engine for ChaosControl v4.0.0.
 
 Lifecycle (`Observe -> Verify -> Codify -> Reuse`):
   1. `scrub_sensitive_telemetry`: client-side scrubber stripping `password=True` node values,
@@ -99,9 +99,12 @@ _PHONE_RE = re.compile(
     r"|(?<![A-Za-z0-9])\+\d{7,15}(?![A-Za-z0-9])"
 )
 _INLINE_KV_SECRET_RE = re.compile(
-    r"""(?i)\b(password|passwd|passcode|otp|totp|pin|cvv|cvc|cookie|ssn|token|api[_-]?key|secret)\s*[:=]\s*(?:(["'])([^"']+)\2|([^\s,;\"']+))"""
+    r"""(?i)(?<![A-Za-z0-9])(password|passwd|passcode|otp|totp|pin|cvv|cvc|cookie|ssn|token|api[_-]?key|secret)\s*[:=]\s*(?:(["'])((?:\\.|(?!\2)[^\\])+)\2|([^\s,;\"']+))"""
 )
-_BASIC_AUTH_RE = re.compile(r"(?i)\b(basic)\s+[A-Za-z0-9+/=]{8,}")
+_BASIC_AUTH_RE = re.compile(
+    r"(?i:\b(authorization\s*[:=]\s*basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/]+={0,2}"
+    r"|(?i:\b(basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))(?=[A-Za-z0-9+/=]*(?:[0-9+/]|[a-z][A-Z]|[A-Z]{2,}[a-z]|={1,2}(?![A-Za-z0-9+/=])))[A-Za-z0-9+/]+={0,2}"
+)
 _RAW_UDID_RE = re.compile(
     r"(?i)\b(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
 )
@@ -221,7 +224,7 @@ def _strategy_fingerprint(strategy: dict[str, Any]) -> str:
 def _scrub_locator_text(val: str) -> str:
     out = _scrub_string(val)
     out = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
-    out = _BASIC_AUTH_RE.sub(r"\1 [REDACTED]", out)
+    out = _BASIC_AUTH_RE.sub(lambda m: f"{m.group(1) or m.group(2)} [REDACTED]", out)
     out = _RAW_UDID_RE.sub("[REDACTED_UDID]", out)
     out = _PHONE_RE.sub("[REDACTED_PHONE]", out)
     return out
@@ -546,6 +549,8 @@ class LearningEngine:
             "demoted_at_ms": ts_ms,
             "last_failed_at_ms": ts_ms,
         })
+        if len(existing_list) > _MAX_ANTIPATTERNS:
+            del existing_list[:-_MAX_ANTIPATTERNS]
 
     def _three_tier_path(self, platform: str, app_identifier: str) -> Path:
         plat_slug = _slugify_app(platform)
@@ -702,7 +707,7 @@ class LearningEngine:
     def render_memory_digest(self) -> str:
         """Render a compact, zero-PII Markdown digest of learned device preferences and playbooks."""
         prefs_map = self.get_preferred_device_map()
-        lines = ["# ChaosControl v3.0.1 — Self-Learning Playbook Digest", ""]
+        lines = ["# ChaosControl v4.0.0 — Self-Learning Playbook Digest", ""]
 
         lines.append("## Learned Device Routing Preferences (`preferred_device_by_app`)")
         if prefs_map:

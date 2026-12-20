@@ -22,6 +22,7 @@ import base64
 import concurrent.futures
 import hashlib
 import hmac
+import http.client
 import importlib.util
 import json
 import os
@@ -122,6 +123,10 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_TASK_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+def _log_diag(scope: str, exc: BaseException) -> None:
+    print(f"[desktop_daemon] {scope}: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+
 def _der_read_tlv(buf: bytes, offset: int) -> tuple[int, int, int, int]:
     """Return (tag, header_end, value_end, next_offset) for one minimal ASN.1 DER TLV."""
     if offset + 2 > len(buf):
@@ -210,16 +215,16 @@ def resolve_desktop_relay_ws_url(
             desk_cfg_doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
             if desk_cfg_doc is not None:
                 cand = str(desk_cfg_doc.get("relay_ws_url") or "").strip()
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _log_diag("read_desktop_relay_config", exc)
     vault_cfg = secrets_dir / "mobile_pairing_vault_v2.json"
     if not cand and os.path.lexists(vault_cfg):
         try:
             doc = _read_json_safe(vault_cfg, _MAX_CONFIG_BYTES)
             if doc is not None and (desk_cfg_doc is not None or explicit_relay_url or os.environ.get("CHAOS_RELAY_URL")):
                 cand = str(doc.get("relay_ws_url") or "").strip()
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _log_diag("read_pairing_vault_ws", exc)
     if not cand:
         cand = (explicit_relay_url or resolved_http_url).strip()
     return _normalize_ws_url(cand)
@@ -240,7 +245,8 @@ def _local_placeholder_spki_hashes(secrets_dir: Path) -> set[str]:
             if pub_pt is not None:
                 spki_der = cc._stdlib_encode_spki_der(pub_pt)
                 hashes.add(hashlib.sha256(spki_der).hexdigest().lower())
-        except Exception:
+        except (cc.ChaosSecurityError, ValueError, TypeError, OverflowError) as exc:
+            _log_diag("placeholder_spki_parse", exc)
             continue
     return hashes
 
@@ -500,8 +506,8 @@ class DesktopRelayWsClient:
                         raise _WsClientProtocolError("Invalid server close frame payload length")
                     try:
                         await self._send_frame(writer, 0x8, b"")
-                    except Exception:
-                        pass
+                    except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                        _log_diag("ws_close_reply", exc)
                     return None
                 if opcode == 0x9:
                     await self._send_frame(writer, 0xA, payload)
@@ -595,6 +601,8 @@ class DesktopRelayWsClient:
                 )
             return scrubbed if isinstance(scrubbed, dict) else {"ok": exec_ok, "output": scrubbed}
         except Exception as exc:
+            if not isinstance(exc, cc.ChaosSecurityError):
+                _log_diag("rpc_envelope_exec", exc)
             code = str(getattr(exc, "code", "EXECUTION_ERROR"))
             return {
                 "ok": False,
@@ -623,7 +631,8 @@ class DesktopRelayWsClient:
                             "elapsed_ms": elapsed_ms,
                         },
                     )
-                except Exception:
+                except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                    _log_diag("ws_progress_send", exc)
                     return
 
         progress_task = asyncio.create_task(_progress_loop())
@@ -646,17 +655,19 @@ class DesktopRelayWsClient:
             progress_task.cancel()
             try:
                 await progress_task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
                 pass
+            except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                _log_diag("ws_progress_cancel", exc)
         try:
             await self._send_json(writer, {"type": "rpc_result", "id": req_id, "result": result})
-        except Exception:
-            pass
+        except (OSError, asyncio.TimeoutError, RuntimeError, TypeError, ValueError) as exc:
+            _log_diag("ws_rpc_result_send", exc)
         if self._revoked:
             try:
                 await self._send_frame(writer, 0x8, b"")
-            except Exception:
-                pass
+            except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                _log_diag("ws_revoked_close_send", exc)
             writer.close()
 
     async def _ping_loop(self, writer: asyncio.StreamWriter) -> None:
@@ -763,8 +774,8 @@ class DesktopRelayWsClient:
                     await self.daemon._run_on_exec_thread(self.daemon.executor.reap_if_idle, 0.0)
                     try:
                         await self._send_frame(writer, 0x8, b"")
-                    except Exception:
-                        pass
+                    except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                        _log_diag("ws_disconnect_close_send", exc)
                     break
                 if mtype == "rpc":
                     req_id = str(msg.get("id") or "")
@@ -791,8 +802,10 @@ class DesktopRelayWsClient:
                 ping_task.cancel()
                 try:
                     await ping_task
-                except (asyncio.CancelledError, Exception):
+                except asyncio.CancelledError:
                     pass
+                except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                    _log_diag("ws_ping_cancel", exc)
             for t in list(self._rpc_tasks):
                 t.cancel()
             if self._rpc_tasks:
@@ -801,8 +814,8 @@ class DesktopRelayWsClient:
             try:
                 writer.close()
                 await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
-            except Exception:
-                pass
+            except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                _log_diag("ws_writer_close", exc)
 
     async def close(self) -> None:
         w = self._writer
@@ -810,12 +823,12 @@ class DesktopRelayWsClient:
             if self._handshake_done:
                 try:
                     await self._send_frame(w, 0x8, b"")
-                except Exception:
-                    pass
+                except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                    _log_diag("ws_close_frame", exc)
             try:
                 w.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError) as exc:
+                _log_diag("ws_close_writer", exc)
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
         attempt = 0
@@ -848,7 +861,7 @@ class DesktopRelayWsClient:
                 raise
             except Exception as exc:
                 print(
-                    f"[desktop_ws] reconnect after error: {scrub_sensitive_telemetry(str(exc))}",
+                    f"[desktop_ws] reconnect after error ({type(exc).__name__}): {scrub_sensitive_telemetry(str(exc))}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -932,8 +945,8 @@ def resolve_desktop_relay_credentials(
             desk_cfg_doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
             if desk_cfg_doc is not None and not relay_url:
                 relay_url = str(desk_cfg_doc.get("relay_http_url") or "").strip()
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _log_diag("read_desktop_relay_config", exc)
 
     vault_cfg = secrets_dir / "mobile_pairing_vault_v2.json"
     if os.path.lexists(vault_cfg):
@@ -946,8 +959,8 @@ def resolve_desktop_relay_credentials(
                         relay_url = str(doc.get("relay_http_url") or "").strip()
                 if not relay_secret:
                     relay_secret = str(doc.get("relay_secret_hex") or "").strip()
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _log_diag("read_pairing_vault_creds", exc)
 
     sec_file = secrets_dir / "relay_hmac_secret.hex"
     if not relay_secret and os.path.lexists(sec_file):
@@ -955,8 +968,8 @@ def resolve_desktop_relay_credentials(
             raw_sec = read_regular_file(sec_file, limit=_MAX_SECRET_BYTES)
             if raw_sec is not None:
                 relay_secret = raw_sec.decode("utf-8").strip()
-        except Exception:
-            pass
+        except (OSError, ValueError) as exc:
+            _log_diag("read_relay_hmac_secret", exc)
 
     if relay_url.startswith("wss://"):
         relay_url = "https://" + relay_url[len("wss://") :]
@@ -1035,7 +1048,8 @@ class StandaloneDesktopDaemon:
                             port=port_val,
                             lease_path=lease_path,
                         )
-                except Exception:
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    _log_diag("init_shaft_client", exc)
                     shaft_client = None
         if ios_companion is None and _ios_companion_mod is not None:
             try:
@@ -1043,7 +1057,8 @@ class StandaloneDesktopDaemon:
                     ios_companion = _ios_companion_mod.IosCompanionBridge(discovery_fn=lambda: [])
                 else:
                     ios_companion = _ios_companion_mod.IosCompanionBridge()
-            except Exception:
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                _log_diag("init_ios_companion", exc)
                 ios_companion = None
         self.shaft_client = shaft_client
         self.guide_hud = guide_hud
@@ -1102,15 +1117,15 @@ class StandaloneDesktopDaemon:
             if callable(close_fn):
                 try:
                     close_fn()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_diag("close_client", exc)
 
     def _touch_heartbeat_safe(self) -> None:
         with self._state_lock:
             try:
                 self.registry.touch_heartbeat("desktop")
-            except Exception:
-                pass
+            except (cc.ChaosSecurityError, OSError, ValueError) as exc:
+                _log_diag("registry_heartbeat", exc)
 
     async def _run_on_exec_thread(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         loop = asyncio.get_running_loop()
@@ -1185,7 +1200,8 @@ class StandaloneDesktopDaemon:
         except urllib.error.HTTPError as he:
             raw = he.read().decode("utf-8", errors="replace") if he.fp is not None else ""
             return {"ok": False, "http_status": int(he.code), "error": raw[:300]}
-        except Exception as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
+            _log_diag("heartbeat_post", exc)
             return {"ok": False, "error": str(exc)}
 
         if isinstance(data, dict):
@@ -1194,8 +1210,8 @@ class StandaloneDesktopDaemon:
                 if server_nick and server_nick != self.nickname:
                     try:
                         self.update_local_nickname(server_nick)
-                    except Exception:
-                        pass
+                    except (cc.ChaosSecurityError, OSError, ValueError) as exc:
+                        _log_diag("heartbeat_rename", exc)
                 new_disc = bool(data.get("disconnected_by_user", False))
                 if new_disc and (not self.disconnected_by_user or self._pending_reconnect):
                     self._disconnect_epoch += 1
@@ -1205,8 +1221,8 @@ class StandaloneDesktopDaemon:
                 else:
                     try:
                         self.registry.touch_heartbeat("desktop")
-                    except Exception:
-                        pass
+                    except (cc.ChaosSecurityError, OSError, ValueError) as exc:
+                        _log_diag("heartbeat_touch", exc)
             if new_disc and reap_browser:
                 self.executor.reap_if_idle(idle_timeout_s=0.0)
             return data
@@ -1301,7 +1317,8 @@ class StandaloneDesktopDaemon:
 
             try:
                 raw_doc = _read_json_safe(claimed_path, _MAX_TASK_BYTES)
-            except Exception:
+            except (OSError, ValueError, TypeError) as exc:
+                _log_diag("read_task_file", exc)
                 raw_doc = None
             if raw_doc is None:
                 task_id = _sanitize_task_id(task_file.stem.replace("task-", "", 1))
@@ -1360,6 +1377,8 @@ class StandaloneDesktopDaemon:
                     now_ms=now_ms,
                 )
             except Exception as exc:
+                if not isinstance(exc, cc.ChaosSecurityError):
+                    _log_diag("queue_task_exec", exc)
                 code = getattr(exc, "code", "EXECUTION_ERROR")
                 result_doc = {
                     "task_id": task_id,
@@ -1416,12 +1435,14 @@ class StandaloneDesktopDaemon:
                     ws_task.cancel()
                     try:
                         await ws_task
-                    except (asyncio.CancelledError, Exception):
+                    except asyncio.CancelledError:
                         pass
+                    except Exception as exc:
+                        _log_diag("ws_task_cancel", exc)
                 try:
                     await self._run_on_exec_thread(self.executor.reap_if_idle, 0.0)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_diag("shutdown_reap", exc)
                 self.close_clients()
             finally:
                 self._exec_pool.shutdown(wait=False, cancel_futures=True)

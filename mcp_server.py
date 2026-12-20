@@ -80,6 +80,10 @@ _SHAFT_GATEWAY_MCP_TOOLS: tuple[dict[str, Any], ...] = (
 )
 
 
+def _log_diag(scope: str, exc: BaseException) -> None:
+    print(f"[mcp_server] {scope}: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+
 def _load_shaft_client_mod() -> Any:
     global _SHAFT_CLIENT_MOD_CACHE
     if _SHAFT_CLIENT_MOD_CACHE is not None:
@@ -396,7 +400,8 @@ class ChaosMcpDispatcher:
                 )
             try:
                 res = self._shaft_client.call_tool(tool_name, tool_args, has_lease=False)
-            except Exception:
+            except (RuntimeError, TimeoutError, OSError, ValueError, TypeError) as exc:
+                _log_diag("shaft_call_tool", exc)
                 return _tool_result(
                     {"ok": False, "error_code": "SHAFT_MCP_UNAVAILABLE", "error": "shaft-mcp call failed"},
                     is_error=True,
@@ -426,7 +431,8 @@ class ChaosMcpDispatcher:
                 )
             else:
                 res = self._shaft_client.describe_tool(str(args.get("name") or args.get("tool") or ""))
-        except Exception:
+        except (RuntimeError, TimeoutError, OSError, ValueError, TypeError) as exc:
+            _log_diag("shaft_query", exc)
             return _tool_result(
                 {"ok": False, "error_code": "SHAFT_MCP_UNAVAILABLE", "error": "shaft-mcp call failed"},
                 is_error=True,
@@ -438,7 +444,8 @@ class ChaosMcpDispatcher:
         assert self._execute_readonly_fn is not None
         try:
             res = self._execute_readonly_fn(name, payload)
-        except Exception:
+        except Exception as exc:
+            _log_diag("readonly_callback", exc)
             return _tool_result(
                 {"ok": False, "error_code": "EXECUTION_FAILED", "error": "Read-only tool execution failed"},
                 is_error=True,
@@ -454,7 +461,8 @@ class ChaosMcpDispatcher:
         assert self._execute_campaign_fn is not None
         try:
             res = self._execute_campaign_fn(payload)
-        except Exception:
+        except Exception as exc:
+            _log_diag("campaign_callback", exc)
             return _tool_result(
                 {"ok": False, "error_code": "EXECUTION_FAILED", "error": "Campaign execution failed"},
                 is_error=True,
@@ -537,7 +545,7 @@ class ChaosMcpDispatcher:
             try:
                 scan_task_payload(args, "campaign.plan_dry_run")
                 preview = build_dry_run_preview(plan, slot=target_slot)
-            except Exception as exc:
+            except (cc.ChaosSecurityError, ValueError, TypeError, OverflowError) as exc:
                 return _tool_result(
                     {"ok": False, "error_code": "DRY_RUN_REJECTED", "error": str(exc)},
                     is_error=True,
@@ -549,7 +557,7 @@ class ChaosMcpDispatcher:
             try:
                 scan_task_payload(args, "investigate_readonly")
                 validated = cc.validate_phase0_investigate_steps(steps, slot=self.slot)
-            except Exception as exc:
+            except (cc.ChaosSecurityError, ValueError, TypeError, OverflowError) as exc:
                 return _tool_result(
                     {"ok": False, "error_code": getattr(exc, "code", "PHASE0_MUTATION_FORBIDDEN"), "error": str(exc)},
                     is_error=True,
@@ -832,6 +840,8 @@ class ChaosMcpDispatcher:
                     entry["used_leases"].add(lease_fp)
                     entry["max_expires_at_ms"] = max(entry["max_expires_at_ms"], lease.expires_at_ms)
             except Exception as exc:
+                if not isinstance(exc, cc.ChaosSecurityError):
+                    _log_diag("campaign_execute_guard", exc)
                 return _tool_result(
                     {"ok": False, "error_code": getattr(exc, "code", "CAMPAIGN_LEASE_INVALID"), "error": str(exc)},
                     is_error=True,
@@ -842,7 +852,7 @@ class ChaosMcpDispatcher:
         try:
             scan_task_payload(args, name)
             cc.validate_phase0_investigate_steps([{**args, "cmd": name}], slot=self.slot)
-        except Exception as exc:
+        except (cc.ChaosSecurityError, ValueError, TypeError, OverflowError) as exc:
             return _tool_result(
                 {"ok": False, "error_code": getattr(exc, "code", "PHASE0_MUTATION_FORBIDDEN"), "error": str(exc)},
                 is_error=True,
@@ -908,14 +918,15 @@ def serve_stdio(dispatcher: ChaosMcpDispatcher, *, in_stream: Any = None, out_st
             continue
         try:
             msg = json.loads(stripped)
-        except Exception:
+        except (ValueError, RecursionError):
             err = _jsonrpc_error(None, -32700, "Parse error")
             dst.write(json.dumps(err, separators=(",", ":")) + "\n")
             dst.flush()
             continue
         try:
             resp = dispatcher.handle_message(msg)
-        except Exception:
+        except Exception as exc:
+            _log_diag("stdio_dispatch", exc)
             req_id = msg.get("id") if isinstance(msg, dict) else None
             resp = _jsonrpc_error(req_id, -32603, "Internal error")
         if resp is not None:
@@ -993,12 +1004,13 @@ def create_http_server(
                     return
                 try:
                     msg = json.loads(raw_body.decode("utf-8"))
-                except Exception:
+                except (ValueError, RecursionError):
                     self._send_json(400, _jsonrpc_error(None, -32700, "Parse error"))
                     return
                 try:
                     resp = dispatcher.handle_message(msg)
-                except Exception:
+                except Exception as exc:
+                    _log_diag("http_dispatch", exc)
                     self._send_json(500, _jsonrpc_error(None, -32603, "Internal error"))
                     return
                 if resp is None:

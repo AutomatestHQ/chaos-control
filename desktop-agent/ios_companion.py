@@ -12,6 +12,7 @@ Zero third-party deps, zero `input()`, zero `xcodebuild` calls, zero hardcoded U
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.client
 import json
@@ -34,7 +35,9 @@ MAX_STATUS_RESPONSE_BYTES = 65_536
 
 _UDID_LINE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,127}$")
 _XCTRACE_DEVICE_RE = re.compile(r"^.+?\s+\([0-9][0-9A-Za-z. -]*\)\s+\(([A-Za-z0-9-]{8,128})\)\s*$")
-_XCTRACE_MAC_HOST_RE = re.compile(r"(?i)^(?:macbook|imac|mac\s+(?:mini|studio|pro))\b")
+_XCTRACE_MAC_HOST_RE = re.compile(
+    r"(?i)(?:macbook(?:pro|air)?|imac|mac\s*(?:mini|studio|pro))(?![a-z])"
+)
 
 
 def validate_wda_port(port: Any) -> int:
@@ -119,7 +122,7 @@ def _parse_xctrace_devices(stdout: str) -> list[dict[str, str]]:
         if not in_devices or not line:
             continue
         m = _XCTRACE_DEVICE_RE.fullmatch(line)
-        if m and not _XCTRACE_MAC_HOST_RE.match(line):
+        if m and not _XCTRACE_MAC_HOST_RE.search(line):
             out.append({"udid": m.group(1), "transport": "usb"})
     return out
 
@@ -380,8 +383,8 @@ class IosCompanionBridge:
         """Return secret-free iOS companion readiness summary (hashed UDID prefixes only), TTL-cached."""
         now_ts = float(self._clock_fn())
         cached = getattr(self, "_readiness_cache", None)
-        if not force_refresh and cached is not None and (now_ts - cached[0]) < 15.0:
-            return dict(cached[1])
+        if not force_refresh and cached is not None and 0.0 <= (now_ts - cached[0]) < 15.0:
+            return copy.deepcopy(cached[1])
         discovered = self.discover_devices()
         probe_cache: dict[int, bool] = {}
         ios_devices: list[dict[str, Any]] = []
@@ -437,5 +440,5 @@ class IosCompanionBridge:
             "wda_cert_expiring_soon": any_expiring,
             "ios_devices": ios_devices,
         }
-        self._readiness_cache = (now_ts, dict(snap))
+        self._readiness_cache = (now_ts, copy.deepcopy(snap))
         return snap

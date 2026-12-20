@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nickname_router.py - Deterministic 3-Tier Device Nickname & Capability Router for ChaosControl v3.0.1.
+nickname_router.py - Deterministic 3-Tier Device Nickname & Capability Router for ChaosControl v4.0.0.
 
 Routing tiers:
   1. Explicit nickname, slot, or bilingual English/Arabic alias match (with heartbeat TTL check).
@@ -216,6 +216,8 @@ def _infer_required_slot_and_profile(
         )
     if needs_ios:
         return ("mobile", "mobile-ios")
+    if needs_android_exclusive:
+        return ("mobile", "mobile-android")
     if pkg_hint and _ANDROID_REVERSE_DNS_RE.fullmatch(pkg_hint):
         return ("mobile", None)
     if needs_desktop:
