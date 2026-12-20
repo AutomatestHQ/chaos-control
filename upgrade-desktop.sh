@@ -366,7 +366,8 @@ def _supports_posix_dirfd() -> bool:
         os.name == "posix"
         and os.open in os.supports_dir_fd
         and os.mkdir in os.supports_dir_fd
-        and os.lstat in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
         and os.rename in os.supports_dir_fd
         and os.unlink in os.supports_dir_fd
     )
@@ -424,7 +425,7 @@ def _copy_file_atomic(root_dir: Path, src: Path, dst: Path) -> None:
         try:
             leaf = dst.name
             try:
-                dst_st = os.lstat(leaf, dir_fd=dfd)
+                dst_st = os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
             except FileNotFoundError:
                 dst_st = None
             if dst_st is not None and not stat.S_ISLNK(dst_st.st_mode):
