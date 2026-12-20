@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.device_registry import build_device_capabilities, build_device_guide
+from core.learning_engine import scrub_sensitive_telemetry
 from core.risk_gate import build_dry_run_preview
 from core.task_file import scan_bundle_payload, scan_task_payload
 from core.tool_registry import TOOLS_BY_NAME, export_mcp_tools
@@ -56,33 +57,6 @@ _SHAFT_GATEWAY_TOOL_NAMES = frozenset(
     {"shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool", "shaft.call_tool"}
 )
 _SHAFT_GATEWAY_MCP_TOOLS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "shaft.list_toolsets",
-        "description": "List available toolsets exposed by the local shaft-mcp daemon (read-only).",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    },
-    {
-        "name": "shaft.find_tools",
-        "description": "Search tools exposed by the local shaft-mcp daemon (read-only).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "toolset": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "shaft.describe_tool",
-        "description": "Return schema and mutability metadata for one shaft-mcp tool (read-only).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"name": {"type": "string"}, "tool": {"type": "string"}},
-            "additionalProperties": False,
-        },
-    },
     {
         "name": "shaft.call_tool",
         "description": "Invoke a shaft-mcp tool through the two-layer mutability firewall (Phase 0 permits READ_ONLY only).",
@@ -277,6 +251,7 @@ class ChaosMcpDispatcher:
         replay_cache: cc.BoundedReplayCache | None = None,
         now_ms_fn: Callable[[], int] | None = None,
         shaft_client: Any | None = None,
+        blocked_apps: Iterable[str] = (),
     ) -> None:
         clean_slot = (slot or "desktop").strip().lower()
         if clean_slot not in ("mobile", "desktop"):
@@ -285,6 +260,11 @@ class ChaosMcpDispatcher:
         self._execute_campaign_fn = execute_campaign_fn
         self._execute_readonly_fn = execute_readonly_fn
         self._shaft_client = shaft_client
+        if isinstance(blocked_apps, (str, bytes)):
+            raise ValueError("blocked_apps must be an iterable of app/window tokens")
+        self._blocked_apps: frozenset[str] = frozenset(
+            str(b).strip().lower() for b in (blocked_apps or ()) if isinstance(b, str) and str(b).strip()
+        )
         if owner_spki_der is not None:
             if not isinstance(owner_spki_der, (bytes, bytearray)):
                 raise ValueError("owner_spki_der must be bytes")
@@ -360,20 +340,28 @@ class ChaosMcpDispatcher:
             tool_args = raw_args if isinstance(raw_args, dict) else {}
             client_mod = _load_shaft_client_mod()
             if client_mod is not None:
+                snap_fn = (
+                    getattr(self._shaft_client, "get_tool_index_snapshot", None)
+                    if self._shaft_client is not None
+                    else None
+                )
+                tool_index = snap_fn() if callable(snap_fn) else None
                 policy = client_mod.evaluate_shaft_call_policy(
                     tool_name,
                     tool_args,
                     has_lease=False,
-                    blocked_apps=(),
-                    tool_index=getattr(self._shaft_client, "_tool_index_raw", None),
+                    blocked_apps=self._blocked_apps,
+                    tool_index=tool_index,
                 )
                 if not policy.get("allowed"):
                     return _tool_result(
-                        {
-                            "ok": False,
-                            "error_code": policy["error_code"],
-                            "error": policy["error"],
-                        },
+                        scrub_sensitive_telemetry(
+                            {
+                                "ok": False,
+                                "error_code": policy["error_code"],
+                                "error": policy["error"],
+                            }
+                        ),
                         is_error=True,
                     )
             else:
@@ -401,7 +389,8 @@ class ChaosMcpDispatcher:
                     {"ok": False, "error_code": "SHAFT_MCP_UNAVAILABLE", "error": "shaft-mcp call failed"},
                     is_error=True,
                 )
-            return _tool_result(res, is_error=not bool(isinstance(res, dict) and res.get("ok", True)))
+            scrubbed = scrub_sensitive_telemetry(res)
+            return _tool_result(scrubbed, is_error=not bool(isinstance(scrubbed, dict) and scrubbed.get("ok", True)))
 
         if self._shaft_client is None:
             return _tool_result(
@@ -430,7 +419,8 @@ class ChaosMcpDispatcher:
                 {"ok": False, "error_code": "SHAFT_MCP_UNAVAILABLE", "error": "shaft-mcp call failed"},
                 is_error=True,
             )
-        return _tool_result(res, is_error=not bool(isinstance(res, dict) and res.get("ok", True)))
+        scrubbed = scrub_sensitive_telemetry(res)
+        return _tool_result(scrubbed, is_error=not bool(isinstance(scrubbed, dict) and scrubbed.get("ok", True)))
 
     def _invoke_readonly(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         assert self._execute_readonly_fn is not None
@@ -478,6 +468,15 @@ class ChaosMcpDispatcher:
             raise _JsonRpcInvalidParams("PAYLOAD_INVALID", "Direct tool arguments must not contain 'cmd'")
 
         if name in _SHAFT_GATEWAY_TOOL_NAMES:
+            if self.slot != "desktop":
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "error_code": "SLOT_CMD_FORBIDDEN",
+                        "error": f"Desktop-only command '{name}' forbidden on '{self.slot}' slot",
+                    },
+                    is_error=True,
+                )
             return self._handle_shaft_gateway_tool(name, args)
 
         spec = TOOLS_BY_NAME.get(name)

@@ -11,6 +11,7 @@ Pure Python stdlib (+ lazy optional `tkinter`), zero `input()`.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -131,10 +132,12 @@ class GuideHudController:
                 "label": str(scrub_sensitive_telemetry(str(item.get("label") or "")))[:_MAX_LABEL_LEN]
             }
             bounds = item.get("bounds")
-            if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+            if isinstance(bounds, (list, tuple)) and len(bounds) == 4 and all(not isinstance(v, bool) for v in bounds):
                 try:
-                    cleaned["bounds"] = [float(v) for v in bounds]
-                except (TypeError, ValueError):
+                    vals = [float(v) for v in bounds]
+                    if all(math.isfinite(v) for v in vals):
+                        cleaned["bounds"] = vals
+                except (TypeError, ValueError, OverflowError):
                     pass
             safe.append(cleaned)
         return safe
@@ -188,8 +191,15 @@ class GuideHudController:
         *,
         annotations: list[dict[str, Any]] | None = None,
         label: str = "",
+        cmd: str | None = None,
     ) -> dict[str, Any]:
         src = step if isinstance(step, dict) else {}
+        raw_cmd = cmd if cmd is not None else src.get("cmd")
+        eff_cmd = (
+            raw_cmd.strip()
+            if isinstance(raw_cmd, str) and raw_cmd.strip() in ("desktop.guide_annotate", "guide.annotate")
+            else "desktop.guide_annotate"
+        )
         eff_label = label or str(src.get("label") or "")
         eff_label = str(scrub_sensitive_telemetry(eff_label))[:_MAX_LABEL_LEN]
         eff_items = annotations if annotations is not None else (
@@ -206,7 +216,7 @@ class GuideHudController:
             epoch = self.epoch_guard.current()
         return {
             "ok": True,
-            "cmd": "desktop.guide_annotate",
+            "cmd": eff_cmd,
             "execution_surface": "guide",
             "active": True,
             "rendered": rendered,

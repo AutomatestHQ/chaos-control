@@ -37,13 +37,9 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",
     "desktop-agent/shaft_mcp_bridge.py",
-    "gemini-client/chaos_control_client.py",
-)
-
-# WS1-B files scanned whenever present in the checkout.
-OPTIONAL_RUNTIME_PYTHON_FILES = (
     "desktop-agent/shaft_mcp_client.py",
     "desktop-agent/guide_hud.py",
+    "gemini-client/chaos_control_client.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
@@ -119,14 +115,6 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         fpath = repo_root / rel
         if not fpath.is_file():
             errors.append(f"Missing runtime file: {rel}")
-            continue
-        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=rel)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
-                errors.append(f"Interactive input() forbidden in runtime path: {rel}:{node.lineno}")
-    for rel in OPTIONAL_RUNTIME_PYTHON_FILES:
-        fpath = repo_root / rel
-        if not fpath.is_file():
             continue
         tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=rel)
         for node in ast.walk(tree):

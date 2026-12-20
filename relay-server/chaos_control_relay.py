@@ -3273,8 +3273,8 @@ async def send_slot_action(
             parsed_tm = _extract_timeout_key_s(payload, "rpc")
             if parsed_tm is not None:
                 eff_timeout = min(max_timeout_s, max(1.0, parsed_tm))
-        except ValueError:
-            pass
+        except ValueError as exc:
+            return {"ok": False, "error_code": "INVALID_TIMEOUT", "error": str(exc)}
 
     req_id = str(uuid.uuid4())
     fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -5043,19 +5043,30 @@ async def process_drive_queue_once(
             task_id = _derive_task_id(file_name, task_doc)
             hb_fn = getattr(client, "upload_running_heartbeat", None)
             hb_stop = asyncio.Event()
+            done_event = threading.Event()
             hb_task: asyncio.Task[None] | None = None
             if callable(hb_fn):
                 started_at_ms = state.now_ms()
                 started_mono = time.monotonic()
 
+                def _emit_heartbeat_if_active(hb_payload: dict[str, Any]) -> None:
+                    if done_event.is_set():
+                        return
+                    hb_fn(
+                        access_token,
+                        results_folder_id,
+                        task_id,
+                        hb_payload,
+                    )
+
                 async def _emit_running_heartbeats() -> None:
-                    while not hb_stop.is_set():
+                    while not hb_stop.is_set() and not done_event.is_set():
                         try:
                             await asyncio.wait_for(hb_stop.wait(), timeout=DRIVE_TASK_HEARTBEAT_INTERVAL_S)
                             return
                         except asyncio.TimeoutError:
                             pass
-                        if hb_stop.is_set():
+                        if hb_stop.is_set() or done_event.is_set():
                             return
                         hb_payload = {
                             "task_id": task_id,
@@ -5066,13 +5077,7 @@ async def process_drive_queue_once(
                             "updated_at": datetime.now(timezone.utc).isoformat(),
                         }
                         try:
-                            await asyncio.to_thread(
-                                hb_fn,
-                                access_token,
-                                results_folder_id,
-                                task_id,
-                                hb_payload,
-                            )
+                            await asyncio.to_thread(_emit_heartbeat_if_active, hb_payload)
                         except asyncio.CancelledError:
                             raise
                         except Exception as hb_exc:
@@ -5086,13 +5091,22 @@ async def process_drive_queue_once(
             try:
                 result_payload = await _execute_drive_task_payload(state, task_id, task_doc)
             finally:
+                done_event.set()
                 hb_stop.set()
-                if hb_task is not None:
-                    hb_task.cancel()
+                if hb_task is not None and not hb_task.done():
                     try:
-                        await hb_task
+                        await asyncio.wait_for(asyncio.shield(hb_task), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        hb_task.cancel()
+                        try:
+                            await asyncio.wait_for(hb_task, timeout=1.0)
+                        except (asyncio.CancelledError, asyncio.TimeoutError):
+                            pass
                     except asyncio.CancelledError:
-                        pass
+                        outer_cancelled = not hb_task.cancelled()
+                        hb_task.cancel()
+                        if outer_cancelled:
+                            raise
         except Exception as exc:
             task_id = _derive_task_id(file_name, {})
             result_payload = {

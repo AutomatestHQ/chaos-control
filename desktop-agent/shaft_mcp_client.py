@@ -13,13 +13,17 @@ Zero third-party dependencies, zero `input()`, zero secret logging.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import http.client
 import ipaddress
 import json
 import os
+import queue
 import re
+import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -47,6 +51,7 @@ _MIN_TIMEOUT_S = 1.0
 _MAX_TIMEOUT_S = 300.0
 _DEFAULT_TIMEOUT_S = 30.0
 _MAX_BLOCKED_SCAN_DEPTH = 10
+_MAX_REDACT_DEPTH = 32
 
 SHAFT_GATEWAY_TOOL_MAP: dict[str, str] = {
     "shaft.list_toolsets": "shaft_list_toolsets",
@@ -80,32 +85,64 @@ _SQL_FORBIDDEN_KEYWORDS = frozenset(
         "CALL",
         "EXEC",
         "EXECUTE",
+        "LOAD_EXTENSION",
+        "DO",
+        "SET",
+        "LOCK",
+        "COMMENT",
+        "PREPARE",
+        "DEALLOCATE",
+        "ANALYZE",
+        "REINDEX",
+        "CLUSTER",
+        "CHECKPOINT",
+        "SET_CONFIG",
+        "PG_TERMINATE_BACKEND",
+        "PG_CANCEL_BACKEND",
+        "LO_EXPORT",
+        "LO_IMPORT",
+        "QUERY_TO_XML",
+        "PG_READ_FILE",
+        "PG_WRITE_FILE",
     }
 )
 _SQL_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_SQL_INTO_OUTFILE_RE = re.compile(r"\bINTO\s+OUTFILE\b", re.IGNORECASE)
+_SQL_INTO_RE = re.compile(r"\bINTO\b", re.IGNORECASE)
 _SQL_DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
-_BLOCKED_APP_KEYS = frozenset(
+_STDIO_ENV_ALLOWLIST = frozenset(
     {
-        "window_title",
-        "title",
-        "app",
-        "app_id",
-        "bundle",
-        "bundle_id",
-        "package",
-        "package_name",
-        "class",
-        "executable",
-        "window",
-        "target",
-        "uri",
-        "url",
-        "selector",
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "USER",
+        "LOGNAME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "JAVA_HOME",
     }
 )
+_SCRUBBED_CHILD_ENV_PREFIXES = (
+    "CHAOS_KS_PASS",
+    "CHAOS_RELAY_SECRET",
+    "CHAOS_CONTROL_SECRET",
+    "CHAOS_E2EE_",
+    "CHAOS_OWNER_PBKDF2_SALT_B64",
+    "SIGNING_KS_PASS",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GDRIVE_CLIENT_SECRET",
+    "GDRIVE_REFRESH_TOKEN",
+    "GEMINI_API_KEY",
+)
+_ENV_SECRET_SUBSTRINGS = ("TOKEN", "KEY", "SECRET", "PASS", "AUTH")
 _DB_TOOL_HINTS = ("db_", "sql_", "_sql", "_db", "query")
 _DB_QUERY_KEYS = ("query", "sql")
 _OCULIX_HINTS = ("oculix", "visual_verify", "visual_assert", "visual_diff")
@@ -130,8 +167,27 @@ def _validate_loopback_host(host: str) -> str:
             raise ValueError(f"NON_LOOPBACK_FORBIDDEN: rejected host {host!r}")
         return str(ip)
     low = clean.lower()
-    if low in _LOOPBACK_HOSTS:
+    if low in ("127.0.0.1", "::1"):
         return low
+    if low == "localhost":
+        try:
+            infos = socket.getaddrinfo("localhost", None, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"NON_LOOPBACK_FORBIDDEN: failed to resolve host {host!r}") from exc
+        if not infos:
+            raise ValueError(f"NON_LOOPBACK_FORBIDDEN: empty resolution for host {host!r}")
+        for info in infos:
+            sockaddr = info[4]
+            addr = str(sockaddr[0]) if sockaddr else ""
+            if not addr or "%" in addr:
+                raise ValueError(f"NON_LOOPBACK_FORBIDDEN: rejected resolved address {addr!r}")
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError as exc:
+                raise ValueError(f"NON_LOOPBACK_FORBIDDEN: rejected resolved address {addr!r}") from exc
+            if (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None) or not ip.is_loopback:
+                raise ValueError(f"NON_LOOPBACK_FORBIDDEN: localhost resolved to non-loopback {addr!r}")
+        return "localhost"
     try:
         ip = ipaddress.ip_address(low)
     except ValueError as exc:
@@ -139,6 +195,17 @@ def _validate_loopback_host(host: str) -> str:
     if (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None) or not ip.is_loopback:
         raise ValueError(f"NON_LOOPBACK_FORBIDDEN: rejected host {host!r}")
     return str(ip)
+
+
+def _validate_http_path(http_path: str | None) -> str:
+    raw = "/mcp" if http_path is None else str(http_path)
+    if not raw:
+        raise ValueError("INVALID_HTTP_PATH: http_path must not be empty")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"INVALID_HTTP_PATH: rejected whitespace/control chars in {raw!r}")
+    if "://" in raw or not raw.startswith("/") or raw.startswith("//"):
+        raise ValueError(f"INVALID_HTTP_PATH: http_path must start with a single '/' ({raw!r})")
+    return raw
 
 
 def _clamp_timeout_s(timeout_s: float | None, default: float = _DEFAULT_TIMEOUT_S) -> float:
@@ -189,7 +256,36 @@ def write_shaft_mcp_lease(path: str | Path, lease_data: dict[str, Any]) -> None:
 
 def read_shaft_mcp_lease(path: str | Path | None = None) -> dict[str, Any] | None:
     target = Path(path).expanduser() if path is not None else DEFAULT_LEASE_PATH
-    raw = read_regular_file(target, limit=_MAX_LEASE_BYTES)
+    if os.name == "posix":
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(target, open_flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                return None
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, _MAX_LEASE_BYTES + 1 - total)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_LEASE_BYTES:
+                    return None
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+    else:
+        raw = read_regular_file(target, limit=_MAX_LEASE_BYTES)
     if not raw:
         return None
     try:
@@ -205,8 +301,10 @@ def normalize_shaft_tool_name(name: str) -> str:
 
 
 def map_gateway_call_args(gateway_tool: str, args: dict[str, Any] | None) -> dict[str, Any]:
+    if args is not None and not isinstance(args, dict):
+        raise ValueError("INVALID_ARGUMENTS: args must be a dict or None")
     mapped_tool = normalize_shaft_tool_name(gateway_tool)
-    src = dict(args) if isinstance(args, dict) else {}
+    src = dict(args) if args is not None else {}
     if mapped_tool == "shaft_list_toolsets":
         return {}
     if mapped_tool == "shaft_find_tools":
@@ -221,7 +319,9 @@ def map_gateway_call_args(gateway_tool: str, args: dict[str, Any] | None) -> dic
     if mapped_tool == "shaft_call_tool":
         name_val = src.get("name") if "name" in src else src.get("tool")
         raw_args = src["arguments"] if "arguments" in src else src.get("args", {})
-        call_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        if raw_args is not None and not isinstance(raw_args, dict):
+            raise ValueError("INVALID_ARGUMENTS: shaft_call_tool arguments must be a dict or None")
+        call_args = dict(raw_args) if raw_args is not None else {}
         return {"name": str(name_val or "").strip(), "arguments": call_args}
     return src
 
@@ -236,6 +336,8 @@ def _strip_sql_comments_and_literals(sql: str) -> tuple[str, str | None]:
     while i < n:
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
+        if ch == "#":
+            return "", "SQL '#' comment syntax forbidden"
         if ch == "-" and nxt == "-":
             i += 2
             while i < n and sql[i] != "\n":
@@ -243,6 +345,8 @@ def _strip_sql_comments_and_literals(sql: str) -> tuple[str, str | None]:
             out.append(" ")
             continue
         if ch == "/" and nxt == "*":
+            if i + 2 < n and sql[i + 2] == "!":
+                return "", "SQL executable comment '/*!' forbidden"
             end = sql.find("*/", i + 2)
             if end < 0:
                 return "", "Unclosed SQL block comment"
@@ -254,9 +358,8 @@ def _strip_sql_comments_and_literals(sql: str) -> tuple[str, str | None]:
             closed = False
             while i < n:
                 c = sql[i]
-                if c == "\\" and i + 1 < n:
-                    i += 2
-                    continue
+                if c == "\\":
+                    return "", "Backslash escape in SQL string literal forbidden"
                 if c == "'":
                     if i + 1 < n and sql[i + 1] == "'":
                         i += 2
@@ -298,8 +401,8 @@ def is_sql_read_only(sql: Any) -> tuple[bool, str]:
         clean = clean[:-1].rstrip()
     if ";" in clean:
         return False, "Multiple SQL statements forbidden"
-    if _SQL_INTO_OUTFILE_RE.search(clean):
-        return False, "SQL INTO OUTFILE forbidden"
+    if _SQL_INTO_RE.search(clean):
+        return False, "SQL INTO clause forbidden"
     tokens = [t.upper() for t in _SQL_TOKEN_RE.findall(clean)]
     if not tokens:
         return False, "SQL query contains no statement keyword"
@@ -321,25 +424,34 @@ def _args_match_blocked_app(
     *,
     _depth: int = 0,
 ) -> bool:
-    norm_blocks = {_normalize_token(b) for b in blocked_apps if isinstance(b, str) and _normalize_token(b)}
-    if not norm_blocks or args is None or _depth > _MAX_BLOCKED_SCAN_DEPTH:
+    norm_blocks = (
+        blocked_apps
+        if isinstance(blocked_apps, frozenset) and _depth > 0
+        else frozenset(_normalize_token(b) for b in blocked_apps if isinstance(b, str) and _normalize_token(b))
+    )
+    if not norm_blocks or args is None:
         return False
+    if _depth > _MAX_BLOCKED_SCAN_DEPTH:
+        return True
     if isinstance(args, str):
         low = _normalize_token(args)
         return bool(low and any(blk in low for blk in norm_blocks))
     if isinstance(args, dict):
-        for k, v in args.items():
-            kl = str(k).strip().lower()
-            if isinstance(v, str) and kl in _BLOCKED_APP_KEYS:
+        for v in args.values():
+            if isinstance(v, str):
                 low = _normalize_token(v)
                 if low and any(blk in low for blk in norm_blocks):
                     return True
-            elif isinstance(v, (dict, list, tuple)):
+            elif isinstance(v, (dict, list, tuple, set, frozenset)):
                 if _args_match_blocked_app(v, norm_blocks, _depth=_depth + 1):
                     return True
-    elif isinstance(args, (list, tuple)):
+    elif isinstance(args, (list, tuple, set, frozenset)):
         for item in args:
-            if isinstance(item, (dict, list, tuple)):
+            if isinstance(item, str):
+                low = _normalize_token(item)
+                if low and any(blk in low for blk in norm_blocks):
+                    return True
+            elif isinstance(item, (dict, list, tuple, set, frozenset)):
                 if _args_match_blocked_app(item, norm_blocks, _depth=_depth + 1):
                     return True
     return False
@@ -436,7 +548,13 @@ def evaluate_shaft_call_policy(
             "error": f"Recursive call to gateway tool '{clean_name}' is forbidden",
         }
 
-    call_args = args if isinstance(args, dict) else {}
+    if args is not None and not isinstance(args, dict):
+        return {
+            "allowed": False,
+            "error_code": "INVALID_ARGUMENTS",
+            "error": "Tool arguments must be a dict or None",
+        }
+    call_args = args if args is not None else {}
     if _args_match_blocked_app(call_args, blocked_apps):
         return {
             "allowed": False,
@@ -526,7 +644,7 @@ class ShaftMcpClient:
         self.transport = clean_transport
         self.host = _validate_loopback_host(host) if self.transport == "http" else "127.0.0.1"
         self.port = int(port) if port is not None else None
-        self.http_path = http_path if (http_path or "").startswith("/") else f"/{http_path or 'mcp'}"
+        self.http_path = _validate_http_path(http_path)
         self.lease_path = Path(lease_path).expanduser() if lease_path is not None else DEFAULT_LEASE_PATH
         self._explicit_bearer = (bearer_token or "").strip() or None
         self._bearer_token: str | None = self._explicit_bearer
@@ -551,6 +669,8 @@ class ShaftMcpClient:
         self._connected = False
         self._session_id: str | None = None
         self._proc: subprocess.Popen[str] | None = None
+        self._stdout_queue: queue.Queue[str | Exception | None] | None = None
+        self._stdout_reader: threading.Thread | None = None
         self._wayland_token_cache: str = ""
         self._shaft_version = ""
         self._tools_map: dict[str, dict[str, Any]] = {}
@@ -581,8 +701,13 @@ class ShaftMcpClient:
         return self._shaft_version
 
     def get_tool_entry(self, name: str) -> dict[str, Any] | None:
-        entry = self._tools_map.get(str(name or "").strip())
-        return dict(entry) if isinstance(entry, dict) else None
+        with self._lock:
+            entry = self._tools_map.get(str(name or "").strip())
+            return copy.deepcopy(entry) if isinstance(entry, dict) else None
+
+    def get_tool_index_snapshot(self) -> dict[str, Any] | None:
+        with self._lock:
+            return copy.deepcopy(self._tool_index_raw) if self._tool_index_raw is not None else None
 
     def _read_wayland_restore_token(self) -> str:
         tok = ""
@@ -605,10 +730,57 @@ class ShaftMcpClient:
                 out = out.replace(secret, "[REDACTED]")
         return str(scrub_sensitive_telemetry(out))
 
+    def _redact_obj(
+        self,
+        obj: Any,
+        *,
+        _depth: int = 0,
+        _seen: set[int] | None = None,
+    ) -> Any:
+        if _depth > _MAX_REDACT_DEPTH:
+            return "[REDACTED_DEPTH_LIMIT]"
+        if isinstance(obj, str):
+            return self._redact_secret(obj)
+        if obj is None or isinstance(obj, (bool, int, float)):
+            return obj
+        if _seen is None:
+            _seen = set()
+        oid = id(obj)
+        if oid in _seen:
+            return "[REDACTED_CYCLE]"
+        if isinstance(obj, dict):
+            _seen.add(oid)
+            try:
+                return {
+                    (self._redact_secret(k) if isinstance(k, str) else k): self._redact_obj(
+                        v, _depth=_depth + 1, _seen=_seen
+                    )
+                    for k, v in obj.items()
+                }
+            finally:
+                _seen.discard(oid)
+        if isinstance(obj, list):
+            _seen.add(oid)
+            try:
+                return [self._redact_obj(v, _depth=_depth + 1, _seen=_seen) for v in obj]
+            finally:
+                _seen.discard(oid)
+        if isinstance(obj, tuple):
+            _seen.add(oid)
+            try:
+                return tuple(self._redact_obj(v, _depth=_depth + 1, _seen=_seen) for v in obj)
+            finally:
+                _seen.discard(oid)
+        return self._redact_secret(str(obj))
+
     def _load_lease_metadata(self) -> dict[str, Any] | None:
         lease = read_shaft_mcp_lease(self.lease_path)
         if not lease:
             return None
+        idx_sha = str(lease.get("tool_index_sha256") or "").strip().lower()
+        if self.tool_index_sha256 and idx_sha:
+            if not _HEX64_RE.fullmatch(idx_sha) or not hmac.compare_digest(self.tool_index_sha256, idx_sha):
+                raise ValueError("TOOL_INDEX_SHA256_MISMATCH: lease tool_index_sha256 conflicts with pinned digest")
         if self._bearer_token is None:
             raw_tok = lease.get("bearer_token") or lease.get("token")
             if isinstance(raw_tok, str) and raw_tok.strip():
@@ -619,9 +791,9 @@ class ShaftMcpClient:
                 self.port = raw_port
         if not self._tools_map:
             idx_path = lease.get("tool_index_path")
-            idx_sha = str(lease.get("tool_index_sha256") or "")
+            eff_sha = self.tool_index_sha256 or idx_sha
             if isinstance(idx_path, str) and idx_path.strip() and Path(idx_path).expanduser().exists():
-                self.load_tool_index(idx_path, expected_sha256=idx_sha)
+                self.load_tool_index(idx_path, expected_sha256=eff_sha)
         return lease
 
     def load_tool_index(
@@ -648,7 +820,15 @@ class ShaftMcpClient:
         return loaded
 
     def _build_stdio_env(self) -> dict[str, str]:
-        child_env = dict(os.environ)
+        child_env: dict[str, str] = {}
+        for k, v in os.environ.items():
+            ku = k.upper()
+            if ku in _STDIO_ENV_ALLOWLIST or ku.startswith("SHAFT_"):
+                if any(ku.startswith(pref) for pref in _SCRUBBED_CHILD_ENV_PREFIXES):
+                    continue
+                if any(tok in ku for tok in _ENV_SECRET_SUBSTRINGS):
+                    continue
+                child_env[k] = v
         child_env.update(self._extra_env)
         if self.toolsets:
             child_env["SHAFT_MCP_TOOLSETS"] = self.toolsets
@@ -656,6 +836,51 @@ class ShaftMcpClient:
         if wayland_tok:
             child_env["CHAOS_WAYLAND_RESTORE_TOKEN"] = wayland_tok
         return child_env
+
+    def _start_stdio_reader_unlocked(self, proc: subprocess.Popen[str]) -> queue.Queue[str | Exception | None]:
+        out_q: queue.Queue[str | Exception | None] = queue.Queue()
+
+        def _reader() -> None:
+            stream = proc.stdout
+            if stream is None:
+                out_q.put(None)
+                return
+            try:
+                while True:
+                    line = stream.readline(_MAX_RPC_RESPONSE_BYTES + 1)
+                    if not line:
+                        out_q.put(None)
+                        return
+                    out_q.put(line)
+            except Exception as exc:
+                out_q.put(exc)
+
+        t = threading.Thread(target=_reader, name="shaft-mcp-stdout-reader", daemon=True)
+        t.start()
+        self._stdout_queue = out_q
+        self._stdout_reader = t
+        return out_q
+
+    def _kill_stdio_on_timeout_unlocked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._stdout_queue = None
+        self._stdout_reader = None
+        self._connected = False
+        self._session_id = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
     def connect(self) -> dict[str, Any]:
         with self._lock:
@@ -680,6 +905,7 @@ class ShaftMcpClient:
                     env=self._build_stdio_env(),
                     bufsize=1,
                 )
+                self._start_stdio_reader_unlocked(self._proc)
 
             try:
                 init_res = self._rpc_unlocked(
@@ -709,24 +935,18 @@ class ShaftMcpClient:
                 raise RuntimeError(self._redact_secret(str(exc))) from None
 
     def _try_refresh_tool_index_unlocked(self) -> None:
+        if self.tool_index_sha256:
+            return
         try:
             res = self._call_gateway_unlocked("shaft_find_tools", {"limit": 500})
-            if isinstance(res, dict) and res.get("schemaVersion") == "1.1":
-                loaded = verify_and_load_tool_index(res, expected_sha256=self.tool_index_sha256)
-                self._tools_map = loaded["tools_map"]
-                self._tool_index_raw = loaded["raw"]
-                self._tool_index_sha256 = loaded["sha256"]
-                if loaded["shaft_version"]:
-                    self._shaft_version = loaded["shaft_version"]
+            if not isinstance(res, dict) or str(res.get("schemaVersion") or "").strip() != "1.1":
                 return
-            tools_list = None
-            if isinstance(res, dict):
-                tools_list = res.get("tools") or res.get("items")
-            if isinstance(tools_list, list):
-                idx = _index_tools_map({"tools": tools_list})
-                if idx:
-                    self._tools_map = idx
-                    self._tool_index_raw = {"schemaVersion": "1.1", "tools": tools_list}
+            loaded = verify_and_load_tool_index(res, expected_sha256="")
+            self._tools_map = loaded["tools_map"]
+            self._tool_index_raw = loaded["raw"]
+            self._tool_index_sha256 = loaded["sha256"]
+            if loaded["shaft_version"]:
+                self._shaft_version = loaded["shaft_version"]
         except Exception:
             pass
 
@@ -736,6 +956,8 @@ class ShaftMcpClient:
             self._session_id = None
             proc = self._proc
             self._proc = None
+            self._stdout_queue = None
+            self._stdout_reader = None
         if proc is not None:
             try:
                 if proc.poll() is None:
@@ -813,27 +1035,36 @@ class ShaftMcpClient:
         if self.transport == "http":
             resp = self._http_post_unlocked(msg, timeout_s=eff_timeout)
         else:
-            if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
+            if self._proc is None or self._proc.stdin is None or self._stdout_queue is None:
                 raise RuntimeError("SHAFT_MCP_UNAVAILABLE: stdio process closed")
+            out_q = self._stdout_queue
             self._proc.stdin.write(json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n")
             self._proc.stdin.flush()
             resp = {}
             deadline = time.monotonic() + eff_timeout
-            while time.monotonic() < deadline:
-                line = self._proc.stdout.readline(_MAX_RPC_RESPONSE_BYTES + 1)
-                if not line:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._kill_stdio_on_timeout_unlocked()
+                    raise TimeoutError(f"shaft-mcp RPC '{method}' timed out after {eff_timeout:.1f}s")
+                try:
+                    item = out_q.get(timeout=remaining)
+                except queue.Empty:
+                    self._kill_stdio_on_timeout_unlocked()
+                    raise TimeoutError(f"shaft-mcp RPC '{method}' timed out after {eff_timeout:.1f}s") from None
+                if item is None:
                     raise RuntimeError("SHAFT_MCP_DISCONNECTED: stdio EOF")
-                if len(line) > _MAX_RPC_RESPONSE_BYTES:
+                if isinstance(item, Exception):
+                    raise RuntimeError(f"SHAFT_MCP_DISCONNECTED: {item}") from None
+                if len(item) > _MAX_RPC_RESPONSE_BYTES:
                     raise RuntimeError("MCP stdio response exceeds size limit")
-                stripped = line.strip()
+                stripped = item.strip()
                 if not stripped:
                     continue
                 parsed = json.loads(stripped)
                 if isinstance(parsed, dict) and parsed.get("id") == req_id:
                     resp = parsed
                     break
-            else:
-                raise TimeoutError(f"shaft-mcp RPC '{method}' timed out after {eff_timeout:.1f}s")
         if "error" in resp and resp["error"] is not None:
             err_obj = resp["error"]
             err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
@@ -842,9 +1073,9 @@ class ShaftMcpClient:
 
     def _extract_tool_payload(self, result: Any) -> dict[str, Any]:
         if not isinstance(result, dict):
-            return {"ok": True, "result": result}
+            return {"ok": True, "result": self._redact_obj(result)}
         if isinstance(result.get("structuredContent"), dict):
-            out = dict(result["structuredContent"])
+            out = self._redact_obj(result["structuredContent"])
             if "ok" not in out:
                 out["ok"] = not bool(result.get("isError"))
             return out
@@ -855,12 +1086,13 @@ class ShaftMcpClient:
                 try:
                     parsed = json.loads(txt)
                     if isinstance(parsed, dict):
-                        if "ok" not in parsed:
-                            parsed["ok"] = not bool(result.get("isError"))
-                        return parsed
+                        out = self._redact_obj(parsed)
+                        if "ok" not in out:
+                            out["ok"] = not bool(result.get("isError"))
+                        return out
                 except Exception:
                     return {"ok": not bool(result.get("isError")), "text": self._redact_secret(txt)}
-        return {"ok": not bool(result.get("isError")), "result": result}
+        return {"ok": not bool(result.get("isError")), "result": self._redact_obj(result)}
 
     def _call_gateway_unlocked(
         self,
@@ -928,15 +1160,23 @@ class ShaftMcpClient:
         blocked_apps: Iterable[str] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
+        if args is not None and not isinstance(args, dict):
+            return {
+                "ok": False,
+                "error_code": "INVALID_ARGUMENTS",
+                "error": "Tool arguments must be a dict or None",
+            }
         eff_blocks = self.blocked_apps | frozenset(
             _normalize_token(x) for x in (blocked_apps or ()) if isinstance(x, str) and _normalize_token(x)
         )
+        with self._lock:
+            idx_raw = self._tool_index_raw
         policy = evaluate_shaft_call_policy(
             tool_name,
             args,
             has_lease=has_lease,
             blocked_apps=eff_blocks,
-            tool_index=self._tool_index_raw,
+            tool_index=idx_raw,
         )
         if not policy.get("allowed"):
             return {
@@ -955,12 +1195,12 @@ class ShaftMcpClient:
             except Exception as exc:
                 return {"ok": False, "error_code": "SHAFT_MCP_UNAVAILABLE", "error": self._redact_secret(str(exc))}
 
-    def rehydrate_drivers(self, *, timeout_s: float | None = None) -> dict[str, Any]:
+    def rehydrate_drivers(self, *, has_lease: bool = False, timeout_s: float | None = None) -> dict[str, Any]:
         """Rehydrate SHAFT drivers after daemon reconnect/crash."""
         return self.call_tool(
             "driver_session_manage",
             {"action": "rehydrate"},
-            has_lease=True,
+            has_lease=bool(has_lease),
             timeout_s=timeout_s,
         )
 

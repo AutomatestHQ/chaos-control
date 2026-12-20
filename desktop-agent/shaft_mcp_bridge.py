@@ -3120,6 +3120,19 @@ def _load_sibling_module(mod_name: str, filename: str) -> Any:
     return mod
 
 
+_SHAFT_UI_TOOL_MAP: dict[str, str] = {
+    "tap": "desktop_click",
+    "ui.tap": "desktop_click",
+    "swipe": "desktop_swipe",
+    "ui.swipe": "desktop_swipe",
+    "type": "desktop_type",
+    "ui.type": "desktop_type",
+    "screenshot": "ui_screenshot",
+    "ui.screenshot": "ui_screenshot",
+}
+_TAKEOVER_EXEMPT_CMDS = frozenset({"stop_bg", "session.close", "guide.clear"})
+
+
 class DesktopBatchExecutor:
     """
     Executes a cryptographically verified `ChaosEnvelope v3` (`target_slot == 'desktop'`)
@@ -3141,6 +3154,7 @@ class DesktopBatchExecutor:
         blocked_apps: Iterable[str] | None = None,
         shaft_client: Any | None = None,
         guide_hud: Any | None = None,
+        epoch_guard: Any | None = None,
     ) -> None:
         self.nickname = nickname.strip().lower()
         self.device_spki_sha256 = device_spki_sha256.strip().lower()
@@ -3154,7 +3168,17 @@ class DesktopBatchExecutor:
         self.browser = BrowserSessionManager(mock_backend=mock_backend, extra_scrub_env=extra_scrub_env)
         self.cli_runner = ScopedCliRunner(allowed_workspace_roots, extra_scrub_env=extra_scrub_env)
         self.budget_guard = cc.ApprovalBudgetGuard()
-        self.epoch_guard = cc.GenerationEpochGuard()
+        hud_guard = getattr(guide_hud, "epoch_guard", None) if guide_hud is not None else None
+        if epoch_guard is not None:
+            self.epoch_guard = epoch_guard
+            if guide_hud is not None and hud_guard is not epoch_guard:
+                guide_hud.epoch_guard = epoch_guard
+        elif hud_guard is not None:
+            self.epoch_guard = hud_guard
+        else:
+            self.epoch_guard = cc.GenerationEpochGuard()
+            if guide_hud is not None:
+                guide_hud.epoch_guard = self.epoch_guard
         self.portal_store = WaylandPortalTokenStore()
         self.shaft_client = shaft_client
         self.guide_hud = guide_hud
@@ -3170,12 +3194,9 @@ class DesktopBatchExecutor:
         self.last_activity_monotonic: float = time.monotonic()
 
     def _current_takeover_epoch(self) -> int:
-        hud_guard = getattr(self.guide_hud, "epoch_guard", None) if self.guide_hud is not None else None
-        if hud_guard is not None:
-            cur_fn = getattr(hud_guard, "current", None)
-            if callable(cur_fn):
-                return int(cur_fn())
-            return int(getattr(hud_guard, "current_epoch", self.epoch_guard.current_epoch))
+        cur_fn = getattr(self.epoch_guard, "current", None)
+        if callable(cur_fn):
+            return int(cur_fn())
         return int(self.epoch_guard.current_epoch)
 
     def _check_takeover_epoch(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
@@ -3427,6 +3448,10 @@ class DesktopBatchExecutor:
         if self._secrets_dir is not None:
             self.reload_blocked_apps()
         cmd = str(step.get("cmd") or "").strip().lower()
+        if cmd not in _TAKEOVER_EXEMPT_CMDS:
+            revoked = self._check_takeover_epoch(cmd, step)
+            if revoked is not None:
+                return revoked
 
         if cmd == "ping":
             return {
@@ -3440,7 +3465,11 @@ class DesktopBatchExecutor:
         if cmd in ("session.open", "start_bg"):
             return {"ok": True, "cmd": cmd, "mode": "headless_desktop_session"}
         if cmd in ("session.close", "stop_bg"):
-            self.browser.close_session()
+            try:
+                self.browser.close_session()
+            finally:
+                if self.guide_hud is not None:
+                    self.guide_hud.clear()
             return {"ok": True, "cmd": cmd, "released": True}
         if cmd in ("wait_ms", "ui.wait_ms", "ui.wait_idle"):
             ms = max(0, min(5000, int(step.get("ms", step.get("timeout_ms", 50)))))
@@ -3847,17 +3876,14 @@ class DesktopBatchExecutor:
                 }
             argv = build_deeplink_argv(uri, platform_name=self.platform_name)
             return self._exec_validated_argv(cmd, argv)
-        if cmd in ("tap", "ui.tap", "swipe", "ui.swipe", "type", "ui.type", "screenshot", "ui.screenshot"):
+        if cmd in _SHAFT_UI_TOOL_MAP:
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
             if self.shaft_client is not None:
-                revoked = self._check_takeover_epoch(cmd, step)
-                if revoked is not None:
-                    return revoked
                 call_args = {k: v for k, v in step.items() if k != "cmd"}
                 res = self.shaft_client.call_tool(
-                    cmd,
+                    _SHAFT_UI_TOOL_MAP[cmd],
                     call_args,
                     has_lease=self._batch_preauthorized,
                     blocked_apps=self.blocked_apps,
@@ -3872,9 +3898,6 @@ class DesktopBatchExecutor:
                 "driver": self.ui_adapter.backend_driver,
             }
         if cmd in ("shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool"):
-            revoked = self._check_takeover_epoch(cmd, step)
-            if revoked is not None:
-                return revoked
             if self.shaft_client is None:
                 return {
                     "ok": False,
@@ -3898,11 +3921,15 @@ class DesktopBatchExecutor:
                 self.shaft_client.describe_tool(str(step.get("name") or step.get("tool") or ""))
             )
         if cmd == "shaft.call_tool":
-            revoked = self._check_takeover_epoch(cmd, step)
-            if revoked is not None:
-                return revoked
             tool_name = str(step.get("tool") or step.get("name") or "").strip()
-            raw_args = step.get("args") if "args" in step else step.get("arguments")
+            raw_args = step.get("args") if step.get("args") is not None else step.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "INVALID_ARGUMENTS",
+                    "error": "shaft.call_tool args/arguments must be a JSON object",
+                }
             tool_args = raw_args if isinstance(raw_args, dict) else {}
             client_mod = _load_sibling_module("chaos_desktop_shaft_mcp_client", "shaft_mcp_client.py")
             if client_mod is not None:
@@ -4017,11 +4044,14 @@ class DesktopBatchExecutor:
             )
             results: list[dict[str, Any]] = []
             teardown_stop_bg_verified = False
+            prev_leased = self._batch_preauthorized
+            self._batch_preauthorized = False
             try:
                 for step in steps:
                     self.epoch_guard.validate_step(step)
                     results.append(self.execute_step(step))
             finally:
+                self._batch_preauthorized = prev_leased
                 if stop_bg:
                     stop_res = self.execute_step({"cmd": "stop_bg"})
                     teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False

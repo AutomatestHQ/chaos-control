@@ -315,7 +315,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 List<String> argv = Arrays.asList(
                         "/system/bin/am", "start", "--display", String.valueOf(displayId), "-n", component);
                 String out = execProcess(argv, 10_000L);
-                boolean launchErrored = out.contains("Error:") || out.contains("Exception");
+                boolean launchErrored = out.contains("Error:") || out.contains("Error type") || out.contains("Exception");
                 boolean sawWarning = !launchErrored && out.contains(TRAMPOLINE_DELIVERED_WARNING);
                 Boolean hasWindowOnTarget = Boolean.TRUE;
                 if (!launchErrored && displayId != 0 && forceMove && !sawWarning) {
@@ -363,7 +363,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         recArgv.add("-n");
                         recArgv.add(component);
                         out = execProcess(recArgv, 10_000L);
-                        boolean recoveryLaunchErrored = out.contains("Error:") || out.contains("Exception");
+                        boolean recoveryLaunchErrored = out.contains("Error:") || out.contains("Error type") || out.contains("Exception");
                         Boolean postRecoveryWindow = recoveryLaunchErrored
                                 ? Boolean.FALSE
                                 : waitForPackageWindowOnDisplay(displayId, pkgOnly, FORCE_MOVE_SETTLE_ATTEMPTS, FORCE_MOVE_SETTLE_POLL_MS);
@@ -395,7 +395,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 boolean launchGroupKnown = launchGroup != DISPLAY_GROUP_UNKNOWN;
                 boolean launchStateKnown = launchMainState != DISPLAY_STATE_UNKNOWN;
                 JSONObject launchResp = new JSONObject()
-                        .put("ok", !out.contains("Error:") && !out.contains("Exception"))
+                        .put("ok", !out.contains("Error:") && !out.contains("Error type") && !out.contains("Exception"))
                         .put("display_id", displayId)
                         .put("display_group", launchGroup)
                         .put("display_group_known", launchGroupKnown)

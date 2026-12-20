@@ -22,6 +22,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
+from core.learning_engine import scrub_sensitive_telemetry
 from core.risk_gate import build_dry_run_preview
 from security import chaos_crypto as cc
 
@@ -261,10 +262,20 @@ def execute_item_groups_with_deferral(
                     "result": res if isinstance(res, dict) else {"ok": True, "value": res},
                 }
                 if str(step.get("cmd") or "").strip().lower() == "shaft.call_tool":
-                    if "tool" in step:
-                        act_rec["tool"] = step["tool"]
-                    if "args" in step:
-                        act_rec["args"] = step["args"]
+                    raw_tool = step.get("tool") or step.get("name")
+                    if raw_tool is not None:
+                        act_rec["tool"] = scrub_sensitive_telemetry(str(raw_tool))
+                    raw_args = step.get("args") if step.get("args") is not None else step.get("arguments")
+                    if raw_args is not None:
+                        scrubbed_args = scrub_sensitive_telemetry(raw_args)
+                        act_rec["args_sha256"] = hashlib.sha256(
+                            json.dumps(
+                                scrubbed_args,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                                ensure_ascii=False,
+                            ).encode("utf-8")
+                        ).hexdigest()
                 executed_actions.append(act_rec)
             except cc.ChaosSecurityError:
                 raise

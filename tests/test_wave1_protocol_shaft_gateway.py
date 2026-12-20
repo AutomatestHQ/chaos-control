@@ -275,6 +275,107 @@ class Wave1ShaftMcpClientAndHudTests(unittest.TestCase):
         self.assertTrue(denied["isError"])
         self.assertIn("UNLEASED_MUTATION_FORBIDDEN", json.dumps(denied))
 
+        # B5: mobile MCP slot must reject shaft.* with SLOT_CMD_FORBIDDEN
+        mob_disp = mcp_server.ChaosMcpDispatcher(slot="mobile", shaft_client=client)
+        mob_resp = mob_disp.handle_message({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "shaft.list_toolsets", "arguments": {}},
+        })
+        assert mob_resp is not None
+        self.assertTrue(mob_resp["result"]["isError"])
+        self.assertIn("SLOT_CMD_FORBIDDEN", json.dumps(mob_resp["result"]))
+
+        # B4: shared epoch guard halts non-UI commands (e.g. browser.act) after takeover
+        self.assertIs(exe.epoch_guard, hud.epoch_guard)
+        b_halt = exe.execute_step({"cmd": "browser.act", "action": "click", "selector": "#btn"})
+        self.assertEqual(b_halt["error_code"], "USER_TAKEOVER_EPOCH_REVOKED")
+
+        # I8: UI step names map to SHAFT canonical tool names
+        mapped_calls = [c for c in _MockShaftMcpHandler.calls if c["name"] == "shaft_call_tool"]
+        dispatched = {c["arguments"]["name"] for c in mapped_calls}
+        self.assertTrue({"desktop_click", "desktop_swipe", "desktop_type", "ui_screenshot"} <= dispatched, msg=dispatched)
+
+    def test_adv_r1_security_regressions(self) -> None:
+        client = self._client()
+        # B2: SQL lexer rejects backslash escape, MySQL # / /*!, INTO, LOAD_EXTENSION, set_config
+        for tricky_sql in (
+            "SELECT 'a\\', '; DROP TABLE x; -- '",
+            "SELECT 1 # '\n ; INSERT INTO x VALUES(1); -- '",
+            "SELECT 1 /*!50000 ; DROP TABLE x */",
+            "SELECT * INTO temp_tbl FROM users",
+            "SELECT load_extension('/tmp/evil.so')",
+            "SELECT set_config('log_statement', 'none', false)",
+        ):
+            res = client.call_tool("db_query", {"sql": tricky_sql}, has_lease=False)
+            self.assertFalse(res["ok"], msg=tricky_sql)
+            self.assertEqual(res["error_code"], "UNLEASED_MUTATION_FORBIDDEN", msg=tricky_sql)
+
+        # B3: blocked-app scan checks list elements and fails closed on excessive nesting
+        blk_list = client.call_tool(
+            "ui_screenshot",
+            {"window_title": ["1Password"]},
+            has_lease=True,
+            blocked_apps=("1password",),
+        )
+        self.assertEqual(blk_list["error_code"], "BLOCKED_APP_VISIBLE")
+        deep: Any = "ok"
+        for _ in range(15):
+            deep = [deep]
+        blk_deep = client.call_tool(
+            "ui_screenshot",
+            {"nested": deep},
+            has_lease=True,
+            blocked_apps=("1password",),
+        )
+        self.assertEqual(blk_deep["error_code"], "BLOCKED_APP_VISIBLE")
+
+        # I7: risk_gate inspects name/arguments aliases for shaft.call_tool
+        preview = rg.build_dry_run_preview({
+            "steps": [{"cmd": "shaft.call_tool", "name": "delete_user", "arguments": {"sql": "DROP TABLE users"}}]
+        })
+        self.assertIn(preview["risk_tier"], ("high", "critical"), msg=preview)
+
+        # M2: non-dict args rejected cleanly
+        bad_args = client.call_tool("ui_screenshot", "not-a-dict", has_lease=True)  # type: ignore[arg-type]
+        self.assertEqual(bad_args["error_code"], "INVALID_ARGUMENTS")
+
+        # B1: lease with conflicting SHA-256 must not override caller-pinned tool_index_sha256
+        lease_p = self.tmp_dir / "shaft-mcp-lease.json"
+        lease_p.write_text(
+            json.dumps({
+                "port": self.port,
+                "bearer_token": _MockShaftMcpHandler.bearer,
+                "tool_index_path": str(self.index_path),
+                "tool_index_sha256": "0" * 64,
+            }),
+            encoding="utf-8",
+        )
+        lease_p.chmod(0o600)
+        pinned = smc.ShaftMcpClient(
+            host="127.0.0.1",
+            port=self.port,
+            lease_path=lease_p,
+            tool_index_sha256=self.index_sha,
+        )
+        with self.assertRaisesRegex(ValueError, "TOOL_INDEX_SHA256_MISMATCH"):
+            pinned.connect()
+
+        # I5: group-readable lease file rejected
+        lease_p.chmod(0o644)
+        self.assertIsNone(smc.read_shaft_mcp_lease(lease_p))
+
+        # B6: campaign_runner scrubs raw args and stores args_sha256 only
+        from core.campaign_runner import execute_item_groups_with_deferral
+        executed_actions, _findings, _aborted = execute_item_groups_with_deferral(
+            [{"item_id": "i1", "steps": [{"cmd": "shaft.call_tool", "name": "api_post", "arguments": {"token": "ghp_" + "A" * 24}}]}],
+            step_executor=lambda _s, _wi, _si: {"ok": True},
+        )
+        act_dump = json.dumps(executed_actions)
+        self.assertNotIn("ghp_" + "A" * 24, act_dump)
+        self.assertIn("args_sha256", act_dump)
+
     def test_skill_docs_include_drive_queue_bus_pattern(self) -> None:
         skill = (REPO_ROOT / "skills" / "chaos-control" / "SKILL.md").read_text(encoding="utf-8")
         ref = (REPO_ROOT / "skills" / "chaos-control" / "references" / "chaos-control-multidevice-v3.md").read_text(encoding="utf-8")

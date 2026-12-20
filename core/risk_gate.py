@@ -728,37 +728,56 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
     # 1. Multilingual text/target inspection (EN, AR, CJK) across nested text/params/selector fields.
     normalized_texts = [_normalize_text(t) for t in _extract_inspect_strings(step)]
     if cmd == "shaft.call_tool":
-        # Inspect inner SHAFT tool name and argument values without altering other commands.
-        def _collect_str_vals(obj: Any, seen: set[int]) -> list[str]:
+        # Inspect inner SHAFT tool name and argument keys/values (with alias support and bounds).
+        def _collect_str_vals(
+            obj: Any,
+            seen: set[int],
+            found: list[str],
+            budget: list[int],
+            depth: int = 0,
+        ) -> None:
+            if depth > 12 or budget[0] >= 512 or len(found) >= 512:
+                return
+            budget[0] += 1
             if isinstance(obj, str):
-                return [obj] if obj.strip() else []
+                if obj.strip():
+                    found.append(obj)
+                return
+            if not isinstance(obj, (dict, list, tuple)):
+                return
             oid = id(obj)
             if oid in seen:
-                return []
-            found: list[str] = []
-            if isinstance(obj, dict):
-                seen.add(oid)
-                try:
-                    for v in obj.values():
-                        found.extend(_collect_str_vals(v, seen))
-                finally:
-                    seen.discard(oid)
-            elif isinstance(obj, (list, tuple)):
-                seen.add(oid)
-                try:
+                return
+            seen.add(oid)
+            try:
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        if budget[0] >= 512 or len(found) >= 512:
+                            break
+                        if isinstance(k, str) and k.strip():
+                            found.append(k)
+                            if len(found) >= 512:
+                                break
+                        _collect_str_vals(v, seen, found, budget, depth + 1)
+                else:
                     for item in obj:
-                        found.extend(_collect_str_vals(item, seen))
-                finally:
-                    seen.discard(oid)
-            return found
+                        if budget[0] >= 512 or len(found) >= 512:
+                            break
+                        _collect_str_vals(item, seen, found, budget, depth + 1)
+            finally:
+                seen.discard(oid)
 
         for src in _step_sources(step):
-            inner_tool = src.get("tool")
-            if isinstance(inner_tool, str) and inner_tool.strip():
-                normalized_texts.append(_normalize_text(inner_tool))
-            if "args" in src and src["args"] is not None:
-                for val in _collect_str_vals(src["args"], set()):
-                    normalized_texts.append(_normalize_text(val))
+            for tool_key in ("tool", "name"):
+                inner_tool = src.get(tool_key)
+                if isinstance(inner_tool, str) and inner_tool.strip():
+                    normalized_texts.append(_normalize_text(inner_tool))
+            for args_key in ("args", "arguments"):
+                if args_key in src and src[args_key] is not None:
+                    collected: list[str] = []
+                    _collect_str_vals(src[args_key], set(), collected, [0], 0)
+                    for val in collected:
+                        normalized_texts.append(_normalize_text(val))
     if normalized_texts:
         seen_cats: set[str] = set()
         for norm in normalized_texts:

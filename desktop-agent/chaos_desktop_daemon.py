@@ -97,6 +97,8 @@ PROGRESS_HEARTBEAT_INTERVAL_S = 10.0
 
 def _resolve_batch_timeout_s(payload: Any, *, default_ms: int | None = None) -> float:
     raw = payload.get("batch_timeout_ms") if isinstance(payload, dict) else None
+    if raw is None and isinstance(payload, dict):
+        raw = payload.get("timeout_ms")
     if raw is None:
         raw = default_ms
     if raw is None or isinstance(raw, bool):
@@ -627,6 +629,13 @@ class DesktopRelayWsClient:
         try:
             result = await asyncio.wait_for(asyncio.shield(exec_task), timeout=eff_timeout_s)
         except asyncio.TimeoutError:
+            eg = getattr(self.daemon.executor, "epoch_guard", None)
+            bump_fn = getattr(eg, "bump", None) if eg is not None else None
+            if callable(bump_fn):
+                bump_fn("BATCH_TIMEOUT")
+            elif eg is not None and callable(getattr(eg, "bump_takeover", None)):
+                eg.bump_takeover()
+            exec_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
             result = {
                 "ok": False,
                 "error_code": "BATCH_TIMEOUT",
@@ -1014,11 +1023,16 @@ class StandaloneDesktopDaemon:
             has_cfg = bool(raw_port) or lease_path.is_file()
             if has_cfg:
                 try:
-                    port_val = int(raw_port) if raw_port.isdigit() else None
-                    shaft_client = _shaft_client_mod.ShaftMcpClient(
-                        port=port_val,
-                        lease_path=lease_path,
+                    port_val = (
+                        int(raw_port)
+                        if (raw_port.isascii() and raw_port.isdigit() and 1 <= int(raw_port) <= 65535)
+                        else None
                     )
+                    if port_val is not None or (not raw_port and lease_path.is_file()):
+                        shaft_client = _shaft_client_mod.ShaftMcpClient(
+                            port=port_val,
+                            lease_path=lease_path,
+                        )
                 except Exception:
                     shaft_client = None
         self.shaft_client = shaft_client
@@ -1035,6 +1049,8 @@ class StandaloneDesktopDaemon:
             shaft_client=self.shaft_client,
             guide_hud=self.guide_hud,
         )
+        if self.guide_hud is not None and getattr(self.guide_hud, "epoch_guard", None) is not self.executor.epoch_guard:
+            self.guide_hud.epoch_guard = self.executor.epoch_guard
 
         resolved_url, resolved_sec = resolve_desktop_relay_credentials(
             self.secrets_dir,

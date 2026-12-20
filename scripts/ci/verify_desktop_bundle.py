@@ -34,6 +34,8 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "security/chaos_crypto.py",
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",
+    "desktop-agent/shaft_mcp_client.py",
+    "desktop-agent/guide_hud.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
