@@ -405,3 +405,7 @@ for legacy_unit in chaos-control.service chaos-control-relay.service chaos-contr
     echo "[INFO] Legacy unit ${legacy_unit} detected; run 'chaos-control enroll-desktop --nickname <nick> --platform linux --install-service --migrate-legacy' to migrate to chaos-control-desktop.service."
   fi
 done
+
+if [[ -d "$DEST/android-app" && ! -d "$SOURCE_DIR/android-app" ]]; then
+  echo "[WARN] Stale android-app/ directory detected in $DEST (not shipped in desktop-only bundles; left untouched). Use 'sync_protocol_manifest.py --check --desktop-only' or remove $DEST/android-app manually if unused." >&2
+fi

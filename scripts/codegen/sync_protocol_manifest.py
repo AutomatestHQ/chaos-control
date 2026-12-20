@@ -302,7 +302,7 @@ def _check_tool_registry(repo_root: Path, commands: list[dict[str, Any]]) -> lis
     return errs
 
 
-def sync_manifest(repo_root: Path, manifest_path: Path, *, write: bool) -> list[str]:
+def sync_manifest(repo_root: Path, manifest_path: Path, *, write: bool, desktop_only: bool = False) -> list[str]:
     sets, commands, manifest_errs = _load_and_validate_manifest(manifest_path)
     if manifest_errs:
         return manifest_errs
@@ -389,33 +389,34 @@ def sync_manifest(repo_root: Path, manifest_path: Path, *, write: bool) -> list[
             if actual != expected:
                 diffs.append(_format_set_diff(rel, const_name, actual, expected))
 
-    java_path = repo_root / JAVA_VERIFIER_REL
-    if not java_path.is_file():
-        diffs.append(f"Missing target file: {JAVA_VERIFIER_REL}")
-    else:
-        java_src = java_path.read_text(encoding="utf-8")
-        java_specs = (
-            ("DESKTOP_ONLY_V3_COMMANDS", sets["DESKTOP_ONLY_V3_COMMANDS"]),
-            ("ALLOWED_V3_MOBILE_COMMANDS", sets["SHARED_V3_COMMANDS"]),
-            ("PHASE0_READONLY_OPS", sets["MOBILE_PHASE0_READONLY_OPS"]),
-            ("MUTATING_OPS", sets["MUTATING_OPS"]),
-        )
-        java_updated = java_src
-        java_changed = False
-        for const_name, expected in java_specs:
-            try:
-                actual, _ = _extract_java_set(java_src, const_name)
-            except ValueError as exc:
-                diffs.append(f"{JAVA_VERIFIER_REL}:{const_name}: {exc}")
-                continue
-            if actual != expected:
-                if write:
-                    java_updated = _replace_java_set(java_updated, const_name, expected)
-                    java_changed = True
-                else:
-                    diffs.append(_format_set_diff(JAVA_VERIFIER_REL, const_name, actual, expected))
-        if write and java_changed:
-            java_path.write_text(java_updated, encoding="utf-8")
+    if not desktop_only:
+        java_path = repo_root / JAVA_VERIFIER_REL
+        if not java_path.is_file():
+            diffs.append(f"Missing target file: {JAVA_VERIFIER_REL}")
+        else:
+            java_src = java_path.read_text(encoding="utf-8")
+            java_specs = (
+                ("DESKTOP_ONLY_V3_COMMANDS", sets["DESKTOP_ONLY_V3_COMMANDS"]),
+                ("ALLOWED_V3_MOBILE_COMMANDS", sets["SHARED_V3_COMMANDS"]),
+                ("PHASE0_READONLY_OPS", sets["MOBILE_PHASE0_READONLY_OPS"]),
+                ("MUTATING_OPS", sets["MUTATING_OPS"]),
+            )
+            java_updated = java_src
+            java_changed = False
+            for const_name, expected in java_specs:
+                try:
+                    actual, _ = _extract_java_set(java_src, const_name)
+                except ValueError as exc:
+                    diffs.append(f"{JAVA_VERIFIER_REL}:{const_name}: {exc}")
+                    continue
+                if actual != expected:
+                    if write:
+                        java_updated = _replace_java_set(java_updated, const_name, expected)
+                        java_changed = True
+                    else:
+                        diffs.append(_format_set_diff(JAVA_VERIFIER_REL, const_name, actual, expected))
+            if write and java_changed:
+                java_path.write_text(java_updated, encoding="utf-8")
 
     return diffs
 
@@ -425,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Verify or sync ChaosControl allowlists from core/protocol_manifest.json")
     ap.add_argument("--repo-root", type=Path, default=default_root, help="Repository root path")
     ap.add_argument("--manifest", type=Path, default=None, help="Optional protocol manifest JSON path")
+    ap.add_argument("--desktop-only", action="store_true", help="Skip Android Java verifier checks (for desktop-only installs)")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Check parity without modifying files (default)")
     mode.add_argument("--write", action="store_true", help="Rewrite out-of-sync allowlist blocks from manifest")
@@ -434,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = (args.manifest.expanduser().resolve() if args.manifest else repo_root / "core" / "protocol_manifest.json")
 
     try:
-        diffs = sync_manifest(repo_root, manifest_path, write=bool(args.write))
+        diffs = sync_manifest(repo_root, manifest_path, write=bool(args.write), desktop_only=bool(args.desktop_only))
     except (OSError, UnicodeDecodeError, ValueError, SyntaxError, json.JSONDecodeError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
