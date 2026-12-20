@@ -51,7 +51,7 @@ from core.task_file import parse_json_strict_bytes, reject_bypass_flags  # noqa:
 from security import chaos_crypto as cc  # noqa: E402
 
 PINNED_SHAFT_REPO = "AutomatestHQ/shaft"
-PINNED_SHAFT_RELEASE_TAG = "v9.4.20261218"
+PINNED_SHAFT_RELEASE_TAG = "10.4.20261217"
 ALLOWED_BROWSER_SCHEMES = frozenset({"http", "https", "about"})
 ALLOWED_DEEPLINK_SCHEMES = frozenset({"https", "http"})
 VALID_EXECUTION_SURFACES = frozenset({"background", "foreground", "guide"})
@@ -1647,7 +1647,7 @@ def _default_subprocess_runner(
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=max(1.0, min(30.0, float(timeout_s))),
+        timeout=max(1.0, min(300.0, float(timeout_s))),
     )
     return {
         "returncode": proc.returncode,
@@ -3102,6 +3102,24 @@ class ScopedCliRunner:
 # ---------------------------------------------------------------------------
 
 
+_SIBLING_MOD_CACHE: dict[str, Any] = {}
+
+
+def _load_sibling_module(mod_name: str, filename: str) -> Any:
+    if mod_name in _SIBLING_MOD_CACHE:
+        return _SIBLING_MOD_CACHE[mod_name]
+    mod_path = Path(__file__).resolve().parent / filename
+    if not mod_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _SIBLING_MOD_CACHE[mod_name] = mod
+    return mod
+
+
 class DesktopBatchExecutor:
     """
     Executes a cryptographically verified `ChaosEnvelope v3` (`target_slot == 'desktop'`)
@@ -3121,6 +3139,8 @@ class DesktopBatchExecutor:
         mock_backend: bool = False,
         secrets_dir: str | Path | None = None,
         blocked_apps: Iterable[str] | None = None,
+        shaft_client: Any | None = None,
+        guide_hud: Any | None = None,
     ) -> None:
         self.nickname = nickname.strip().lower()
         self.device_spki_sha256 = device_spki_sha256.strip().lower()
@@ -3136,6 +3156,10 @@ class DesktopBatchExecutor:
         self.budget_guard = cc.ApprovalBudgetGuard()
         self.epoch_guard = cc.GenerationEpochGuard()
         self.portal_store = WaylandPortalTokenStore()
+        self.shaft_client = shaft_client
+        self.guide_hud = guide_hud
+        self._batch_preauthorized: bool = False
+        self._batch_start_epoch: int | None = None
         self._secrets_dir: Path | None = Path(secrets_dir).expanduser() if secrets_dir is not None else None
         self._extra_blocked_apps: frozenset[str] = frozenset(
             _normalize_blocked_token(x) for x in (blocked_apps or ()) if isinstance(x, str) and _normalize_blocked_token(x)
@@ -3144,6 +3168,37 @@ class DesktopBatchExecutor:
         if self._secrets_dir is not None:
             self.reload_blocked_apps()
         self.last_activity_monotonic: float = time.monotonic()
+
+    def _current_takeover_epoch(self) -> int:
+        hud_guard = getattr(self.guide_hud, "epoch_guard", None) if self.guide_hud is not None else None
+        if hud_guard is not None:
+            cur_fn = getattr(hud_guard, "current", None)
+            if callable(cur_fn):
+                return int(cur_fn())
+            return int(getattr(hud_guard, "current_epoch", self.epoch_guard.current_epoch))
+        return int(self.epoch_guard.current_epoch)
+
+    def _check_takeover_epoch(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
+        cur_epoch = self._current_takeover_epoch()
+        if self._batch_start_epoch is not None and cur_epoch != self._batch_start_epoch:
+            return {
+                "ok": False,
+                "cmd": cmd,
+                "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
+                "error": "Active batch revoked by local user takeover",
+                "epoch": cur_epoch,
+            }
+        raw_epoch = step.get("generation_epoch")
+        if raw_epoch is not None and not isinstance(raw_epoch, bool) and isinstance(raw_epoch, int):
+            if raw_epoch < cur_epoch:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
+                    "error": f"Step generation_epoch={raw_epoch} revoked by current epoch={cur_epoch}",
+                    "epoch": cur_epoch,
+                }
+        return None
 
     def reload_blocked_apps(self) -> frozenset[str]:
         disk_blocks = load_blocked_apps(self._secrets_dir) if self._secrets_dir is not None else frozenset()
@@ -3291,7 +3346,20 @@ class DesktopBatchExecutor:
         }
 
     def get_readiness(self) -> dict[str, Any]:
-        return self.ui_adapter.readiness_probe(self.portal_store)
+        res = self.ui_adapter.readiness_probe(self.portal_store)
+        wayland_info = res.get("wayland") if isinstance(res.get("wayland"), dict) else {}
+        if self.shaft_client is not None and callable(getattr(self.shaft_client, "readiness_snapshot", None)):
+            snap = self.shaft_client.readiness_snapshot()
+            if isinstance(snap, dict):
+                res.update(scrub_sensitive_telemetry(snap))
+                return res
+        res.setdefault("shaft_mcp_connected", False)
+        res.setdefault("shaft_mcp_version", "")
+        res.setdefault("shaft_tool_count", 0)
+        res.setdefault("oculix_visual_ready", False)
+        res.setdefault("live_browser_attach_ready", False)
+        res.setdefault("wayland_portal_ready", bool(wayland_info.get("restore_token_present", False)))
+        return res
 
     def execute_rpc_checked(
         self,
@@ -3307,6 +3375,7 @@ class DesktopBatchExecutor:
         if clean_phase == "INVESTIGATE":
             cc.validate_phase0_investigate_steps([step], slot="desktop")
             return self.execute_step(step)
+        is_leased = False
         if cc.is_mutating_step(step):
             if campaign_lease is None:
                 raise cc.UnleasedMutationError(
@@ -3345,7 +3414,13 @@ class DesktopBatchExecutor:
                     "STEPS_DIGEST_MISMATCH",
                     "CampaignApprovalLease lacks steps/steps_sha256 binding for single-RPC execution",
                 )
-        return self.execute_step(step)
+            is_leased = True
+        prev_leased = self._batch_preauthorized
+        self._batch_preauthorized = is_leased
+        try:
+            return self.execute_step(step)
+        finally:
+            self._batch_preauthorized = prev_leased
 
     def execute_step(self, step: dict[str, Any]) -> dict[str, Any]:
         self.last_activity_monotonic = time.monotonic()
@@ -3424,6 +3499,12 @@ class DesktopBatchExecutor:
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
+            if self.guide_hud is not None:
+                return self.guide_hud.annotate(
+                    step=step,
+                    annotations=step.get("annotations") if isinstance(step.get("annotations"), list) else [],
+                    label=str(step.get("label") or ""),
+                )
             return self.ui_adapter.guide_annotate(
                 annotations=step.get("annotations") if isinstance(step.get("annotations"), list) else [],
                 label=str(step.get("label") or ""),
@@ -3433,6 +3514,8 @@ class DesktopBatchExecutor:
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
+            if self.guide_hud is not None:
+                return self.guide_hud.clear()
             return self.ui_adapter.guide_annotate(clear=True)
         if cmd == "desktop.readiness":
             return {"ok": True, "cmd": "desktop.readiness", "readiness": self.get_readiness()}
@@ -3768,6 +3851,18 @@ class DesktopBatchExecutor:
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
+            if self.shaft_client is not None:
+                revoked = self._check_takeover_epoch(cmd, step)
+                if revoked is not None:
+                    return revoked
+                call_args = {k: v for k, v in step.items() if k != "cmd"}
+                res = self.shaft_client.call_tool(
+                    cmd,
+                    call_args,
+                    has_lease=self._batch_preauthorized,
+                    blocked_apps=self.blocked_apps,
+                )
+                return scrub_sensitive_telemetry(res)
             return {
                 "ok": False,
                 "cmd": cmd,
@@ -3776,6 +3871,69 @@ class DesktopBatchExecutor:
                 "platform": self.platform_name,
                 "driver": self.ui_adapter.backend_driver,
             }
+        if cmd in ("shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool"):
+            revoked = self._check_takeover_epoch(cmd, step)
+            if revoked is not None:
+                return revoked
+            if self.shaft_client is None:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "SHAFT_MCP_UNAVAILABLE",
+                    "error": "shaft-mcp client is not connected",
+                }
+            if cmd == "shaft.list_toolsets":
+                return scrub_sensitive_telemetry(self.shaft_client.list_toolsets())
+            if cmd == "shaft.find_tools":
+                raw_lim = step.get("limit")
+                lim = raw_lim if (isinstance(raw_lim, int) and not isinstance(raw_lim, bool)) else None
+                return scrub_sensitive_telemetry(
+                    self.shaft_client.find_tools(
+                        query=str(step.get("query") or ""),
+                        toolset=str(step["toolset"]) if isinstance(step.get("toolset"), str) else None,
+                        limit=lim,
+                    )
+                )
+            return scrub_sensitive_telemetry(
+                self.shaft_client.describe_tool(str(step.get("name") or step.get("tool") or ""))
+            )
+        if cmd == "shaft.call_tool":
+            revoked = self._check_takeover_epoch(cmd, step)
+            if revoked is not None:
+                return revoked
+            tool_name = str(step.get("tool") or step.get("name") or "").strip()
+            raw_args = step.get("args") if "args" in step else step.get("arguments")
+            tool_args = raw_args if isinstance(raw_args, dict) else {}
+            client_mod = _load_sibling_module("chaos_desktop_shaft_mcp_client", "shaft_mcp_client.py")
+            if client_mod is not None:
+                policy = client_mod.evaluate_shaft_call_policy(
+                    tool_name,
+                    tool_args,
+                    has_lease=self._batch_preauthorized,
+                    blocked_apps=self.blocked_apps,
+                    tool_index=getattr(self.shaft_client, "_tool_index_raw", None),
+                )
+                if not policy.get("allowed"):
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error_code": policy["error_code"],
+                        "error": policy["error"],
+                    }
+            if self.shaft_client is None:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "SHAFT_MCP_UNAVAILABLE",
+                    "error": "shaft-mcp client is not connected",
+                }
+            res = self.shaft_client.call_tool(
+                tool_name,
+                tool_args,
+                has_lease=self._batch_preauthorized,
+                blocked_apps=self.blocked_apps,
+            )
+            return scrub_sensitive_telemetry(res)
         if cmd == "browser.open":
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
@@ -3889,6 +4047,10 @@ class DesktopBatchExecutor:
 
         if isinstance(task_dict.get("item_groups"), list):
             teardown_stop_bg_verified = False
+            prev_leased = self._batch_preauthorized
+            prev_epoch = self._batch_start_epoch
+            self._batch_preauthorized = True
+            self._batch_start_epoch = self._current_takeover_epoch()
             try:
                 executed_actions, unexpected_findings, aborted = execute_item_groups_with_deferral(
                     task_dict["item_groups"],
@@ -3899,6 +4061,8 @@ class DesktopBatchExecutor:
                     epoch_guard=self.epoch_guard,
                 )
             finally:
+                self._batch_preauthorized = prev_leased
+                self._batch_start_epoch = prev_epoch
                 stop_res = self.execute_step({"cmd": "stop_bg"})
                 teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
             return {
@@ -3929,6 +4093,10 @@ class DesktopBatchExecutor:
                 raise cc.ChaosSecurityError("PLAN_DIGEST_MISMATCH", "waves[] plan_digest_sha256 mismatch")
             runner = CampaignRunner(budget_guard=self.budget_guard)
             teardown_stop_bg_verified = False
+            prev_leased = self._batch_preauthorized
+            prev_epoch = self._batch_start_epoch
+            self._batch_preauthorized = True
+            self._batch_start_epoch = self._current_takeover_epoch()
             try:
                 rep = runner.run_preapproved_campaign(
                     plan_for_runner,
@@ -3939,6 +4107,8 @@ class DesktopBatchExecutor:
                     epoch_guard=self.epoch_guard,
                 )
             finally:
+                self._batch_preauthorized = prev_leased
+                self._batch_start_epoch = prev_epoch
                 stop_res = self.execute_step({"cmd": "stop_bg"})
                 teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
             return {
@@ -3967,6 +4137,10 @@ class DesktopBatchExecutor:
         all_ok = True
         ts_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
         teardown_stop_bg_verified = False
+        prev_leased = self._batch_preauthorized
+        prev_epoch = self._batch_start_epoch
+        self._batch_preauthorized = True
+        self._batch_start_epoch = self._current_takeover_epoch()
         try:
             for idx, step in enumerate(steps):
                 self.epoch_guard.validate_step(step)
@@ -3974,6 +4148,16 @@ class DesktopBatchExecutor:
                 res = self.execute_step(step)
                 res_dict = res if isinstance(res, dict) else {"ok": True, "result": res}
                 results.append(res_dict)
+                if res_dict.get("error_code") == "USER_TAKEOVER_EPOCH_REVOKED":
+                    unexpected_findings.append({
+                        "step_index": idx,
+                        "cmd": str(step.get("cmd") or ""),
+                        "reason": "USER_TAKEOVER_EPOCH_REVOKED",
+                        "action": "ABORTED_BY_USER_TAKEOVER",
+                        "timestamp_ms": ts_ms,
+                    })
+                    all_ok = False
+                    break
                 if res_dict.get("transport_uncertain"):
                     if cc.resolve_step_retry_policy(step, transport_uncertain=True) == cc.UNKNOWN_NO_RETRY:
                         unexpected_findings.append({
@@ -4000,6 +4184,8 @@ class DesktopBatchExecutor:
                         continue
                     all_ok = False
         finally:
+            self._batch_preauthorized = prev_leased
+            self._batch_start_epoch = prev_epoch
             if stop_bg:
                 stop_res = self.execute_step({"cmd": "stop_bg"})
                 teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False

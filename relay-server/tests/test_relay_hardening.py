@@ -1839,7 +1839,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 relay._validate_timeout_ms_s(bad_tm)
         with self.assertRaisesRegex(ValueError, "Conflicting outer and envelope timeout_ms"):
             relay._parse_blind_batch_timeout_s({"timeout_ms": 5000}, {"timeout_ms": 6000})
-        self.assertEqual(relay._parse_blind_batch_timeout_s({}, {"timeout_ms": 90_000}), relay.MAX_BLIND_BATCH_TIMEOUT_S)
+        self.assertEqual(relay._parse_blind_batch_timeout_s({}, {"timeout_ms": 360_000}), relay.MAX_BLIND_BATCH_TIMEOUT_S)
+        self.assertEqual(relay._parse_blind_batch_timeout_s({}, {"timeout_ms": 90_000}), 90.0)
         self.assertEqual(relay._safe_steps_executed({"steps_executed": -1}, 2), 2)
         self.assertEqual(relay._safe_steps_executed({"steps_executed": True}, 3), 3)
         self.assertEqual(relay._safe_steps_executed({"steps_executed": 4}, 0), 4)
@@ -1939,7 +1940,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             mut_p = Path(td) / "upstream_mut.py"
             mut_p.write_text(
-                relay_p.read_text(encoding="utf-8").replace("MAX_BLIND_BATCH_TIMEOUT_S = 60.0", "MAX_BLIND_BATCH_TIMEOUT_S = 45.0", 1),
+                relay_p.read_text(encoding="utf-8").replace("MAX_BLIND_BATCH_TIMEOUT_S = 300.0", "MAX_BLIND_BATCH_TIMEOUT_S = 45.0", 1),
                 encoding="utf-8",
             )
             rep = parity_mod.check_parity(relay_p, upstream_path=mut_p, include_private=True)

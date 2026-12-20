@@ -14,22 +14,40 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import re
 import sys
 from pathlib import Path
 
 RUNTIME_PYTHON_FILES = (
+    "core/audit_log.py",
     "core/campaign_runner.py",
+    "core/device_registry.py",
+    "core/learning_engine.py",
+    "core/nickname_router.py",
     "core/planner_adapter.py",
+    "core/risk_gate.py",
+    "core/safe_fs.py",
+    "core/task_file.py",
     "core/tool_registry.py",
     "mcp_server.py",
     "security/chaos_crypto.py",
     "scripts/chaos_control.py",
     "relay-server/chaos_control_relay.py",
     "desktop-agent/chaos_desktop_daemon.py",
+    "desktop-agent/install_service.py",
     "desktop-agent/shaft_mcp_bridge.py",
     "gemini-client/chaos_control_client.py",
 )
+
+# WS1-B files scanned whenever present in the checkout.
+OPTIONAL_RUNTIME_PYTHON_FILES = (
+    "desktop-agent/shaft_mcp_client.py",
+    "desktop-agent/guide_hud.py",
+)
+
+PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
+RISK_GATE_REL = "core/risk_gate.py"
 
 JAVA_VERIFIER_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ChaosEnvelopeVerifier.java"
 JAVA_ADAPTER_REL = "android-app/src/main/java/org/automatest/chaoscontrol/ShaftMcpMobileAdapter.java"
@@ -101,6 +119,14 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
         fpath = repo_root / rel
         if not fpath.is_file():
             errors.append(f"Missing runtime file: {rel}")
+            continue
+        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
+                errors.append(f"Interactive input() forbidden in runtime path: {rel}:{node.lineno}")
+    for rel in OPTIONAL_RUNTIME_PYTHON_FILES:
+        fpath = repo_root / rel
+        if not fpath.is_file():
             continue
         tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=rel)
         for node in ast.walk(tree):
@@ -211,6 +237,37 @@ def audit_single_approval_law(repo_root: Path) -> list[str]:
             errors.append(f"core/tool_registry.py parity drift: {reg_err}")
     except Exception as exc:
         errors.append(f"core/tool_registry.py parity check failed: {exc}")
+
+    # 3c. core/risk_gate.py:_READONLY_CMDS vs core/protocol_manifest.json
+    manifest_path = repo_root / PROTOCOL_MANIFEST_REL
+    risk_gate_path = repo_root / RISK_GATE_REL
+    if not manifest_path.is_file():
+        errors.append(f"Missing protocol manifest: {PROTOCOL_MANIFEST_REL}")
+    elif not risk_gate_path.is_file():
+        errors.append(f"Missing risk gate file: {RISK_GATE_REL}")
+    else:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            m_sets = manifest.get("sets") or {}
+            manifest_ro = set(m_sets.get("PHASE0_READONLY_OPS") or ())
+            manifest_mut = set(m_sets.get("MUTATING_OPS") or ())
+            manifest_aliases = set(manifest.get("risk_readonly_aliases") or ())
+            risk_gate_ro = _extract_python_frozenset(
+                risk_gate_path.read_text(encoding="utf-8"), "_READONLY_CMDS"
+            )
+            allowed_risk_ro = manifest_ro | manifest_aliases
+            extra_risk_ro = sorted(risk_gate_ro - allowed_risk_ro)
+            if extra_risk_ro:
+                errors.append(
+                    f"core/risk_gate.py:_READONLY_CMDS outside manifest PHASE0_READONLY_OPS | risk_readonly_aliases: {extra_risk_ro}"
+                )
+            mut_risk_ro = sorted(risk_gate_ro & manifest_mut)
+            if mut_risk_ro:
+                errors.append(
+                    f"core/risk_gate.py:_READONLY_CMDS overlaps manifest MUTATING_OPS: {mut_risk_ro}"
+                )
+        except Exception as exc:
+            errors.append(f"Protocol manifest / risk_gate check failed: {exc}")
 
     # 4. Guaranteed finally stop_bg teardown & unexpected_findings reporting
     runner_src = (repo_root / "core/campaign_runner.py").read_text(encoding="utf-8")

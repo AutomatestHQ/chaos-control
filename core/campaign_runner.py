@@ -206,6 +206,19 @@ def execute_item_groups_with_deferral(
                             continue
                         break
                 res = step_executor(step, wave_index, s_idx)
+                if isinstance(res, dict) and res.get("error_code") == "USER_TAKEOVER_EPOCH_REVOKED":
+                    unexpected_findings.append({
+                        "item_id": item_id,
+                        "wave_index": wave_index,
+                        "step_index": s_idx,
+                        "reason": "USER_TAKEOVER_EPOCH_REVOKED",
+                        "expected_state": exp_state,
+                        "observed_state": obs_state,
+                        "action": "ABORTED_BY_USER_TAKEOVER",
+                        "timestamp_ms": _ts(),
+                    })
+                    transport_aborted = True
+                    break
                 if isinstance(res, dict) and res.get("transport_uncertain"):
                     policy = cc.resolve_step_retry_policy(step, transport_uncertain=True)
                     if policy == cc.UNKNOWN_NO_RETRY:
@@ -240,13 +253,19 @@ def execute_item_groups_with_deferral(
                                 epoch_guard.validate_step(r_step)
                             step_executor(r_step, wave_index, r_idx)
                     break
-                executed_actions.append({
+                act_rec: dict[str, Any] = {
                     "item_id": item_id,
                     "wave_index": wave_index,
                     "step_index": s_idx,
                     "cmd": str(step.get("cmd") or ""),
                     "result": res if isinstance(res, dict) else {"ok": True, "value": res},
-                })
+                }
+                if str(step.get("cmd") or "").strip().lower() == "shaft.call_tool":
+                    if "tool" in step:
+                        act_rec["tool"] = step["tool"]
+                    if "args" in step:
+                        act_rec["args"] = step["args"]
+                executed_actions.append(act_rec)
             except cc.ChaosSecurityError:
                 raise
             except Exception as exc:

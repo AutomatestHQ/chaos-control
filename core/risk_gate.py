@@ -55,6 +55,9 @@ _READONLY_CMDS: frozenset[str] = frozenset({
     "stop_bg",
     "device.capabilities",
     "device.guide",
+    "shaft.list_toolsets",
+    "shaft.find_tools",
+    "shaft.describe_tool",
 })
 
 # Regex patterns (word-boundary matched) covering English stems and inflections.
@@ -724,6 +727,38 @@ def classify_step_risk(step: dict[str, Any]) -> dict[str, Any]:
 
     # 1. Multilingual text/target inspection (EN, AR, CJK) across nested text/params/selector fields.
     normalized_texts = [_normalize_text(t) for t in _extract_inspect_strings(step)]
+    if cmd == "shaft.call_tool":
+        # Inspect inner SHAFT tool name and argument values without altering other commands.
+        def _collect_str_vals(obj: Any, seen: set[int]) -> list[str]:
+            if isinstance(obj, str):
+                return [obj] if obj.strip() else []
+            oid = id(obj)
+            if oid in seen:
+                return []
+            found: list[str] = []
+            if isinstance(obj, dict):
+                seen.add(oid)
+                try:
+                    for v in obj.values():
+                        found.extend(_collect_str_vals(v, seen))
+                finally:
+                    seen.discard(oid)
+            elif isinstance(obj, (list, tuple)):
+                seen.add(oid)
+                try:
+                    for item in obj:
+                        found.extend(_collect_str_vals(item, seen))
+                finally:
+                    seen.discard(oid)
+            return found
+
+        for src in _step_sources(step):
+            inner_tool = src.get("tool")
+            if isinstance(inner_tool, str) and inner_tool.strip():
+                normalized_texts.append(_normalize_text(inner_tool))
+            if "args" in src and src["args"] is not None:
+                for val in _collect_str_vals(src["args"], set()):
+                    normalized_texts.append(_normalize_text(val))
     if normalized_texts:
         seen_cats: set[str] = set()
         for norm in normalized_texts:

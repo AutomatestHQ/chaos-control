@@ -120,7 +120,11 @@ public final class ChaosEnvelopeVerifier {
                     "desktop.act_background",
                     "desktop.guide_annotate",
                     "desktop.readiness",
-                    "cli.exec_scoped"
+                    "cli.exec_scoped",
+                    "shaft.list_toolsets",
+                    "shaft.find_tools",
+                    "shaft.describe_tool",
+                    "shaft.call_tool"
             ))
     );
 
@@ -194,6 +198,23 @@ public final class ChaosEnvelopeVerifier {
             ))
     );
 
+    /**
+     * Desktop-only read-only metadata matching security/chaos_crypto.py DESKTOP_READONLY_EXTRA_OPS.
+     * Intentionally excluded from PHASE0_READONLY_OPS so mobile always fails closed on desktop ops.
+     */
+    public static final Set<String> DESKTOP_READONLY_EXTRA_OPS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "desktop.window_list",
+                    "desktop.readiness",
+                    "browser.open",
+                    "browser.dom",
+                    "browser.close",
+                    "shaft.list_toolsets",
+                    "shaft.find_tools",
+                    "shaft.describe_tool"
+            ))
+    );
+
     public static final Set<String> MUTATING_OPS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
                     "tap",
@@ -222,7 +243,8 @@ public final class ChaosEnvelopeVerifier {
                     "ui.if_present_tap",
                     "guide.annotate",
                     "guide.clear",
-                    "cli.exec_scoped"
+                    "cli.exec_scoped",
+                    "shaft.call_tool"
             ))
     );
 
@@ -1288,7 +1310,8 @@ public final class ChaosEnvelopeVerifier {
         if (DESKTOP_ONLY_V3_COMMANDS.contains(cmd)
                 || cmd.startsWith("browser.")
                 || cmd.startsWith("desktop.")
-                || cmd.startsWith("cli.")) {
+                || cmd.startsWith("cli.")
+                || cmd.startsWith("shaft.")) {
             throw new SecurityException(
                     "SLOT_CMD_FORBIDDEN: desktop-only command '" + cmd + "' rejected on mobile slot");
         }

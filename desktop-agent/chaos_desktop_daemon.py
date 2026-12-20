@@ -72,8 +72,39 @@ def _load_bridge_module() -> Any:
     return mod
 
 
+def _load_sibling_module(mod_name: str, filename: str) -> Any:
+    mod_path = Path(__file__).resolve().parent / filename
+    if not mod_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 _bridge = _load_bridge_module()
 DesktopBatchExecutor = _bridge.DesktopBatchExecutor
+_shaft_client_mod = _load_sibling_module("chaos_desktop_shaft_mcp_client", "shaft_mcp_client.py")
+_guide_hud_mod = _load_sibling_module("chaos_desktop_guide_hud", "guide_hud.py")
+
+MAX_BATCH_TIMEOUT_MS = 300_000
+MIN_BATCH_TIMEOUT_MS = 1_000
+DEFAULT_INTERACTIVE_TIMEOUT_S = 20.0
+PROGRESS_HEARTBEAT_INTERVAL_S = 10.0
+
+
+def _resolve_batch_timeout_s(payload: Any, *, default_ms: int | None = None) -> float:
+    raw = payload.get("batch_timeout_ms") if isinstance(payload, dict) else None
+    if raw is None:
+        raw = default_ms
+    if raw is None or isinstance(raw, bool):
+        return DEFAULT_INTERACTIVE_TIMEOUT_S
+    if isinstance(raw, int):
+        clamped_ms = max(MIN_BATCH_TIMEOUT_MS, min(MAX_BATCH_TIMEOUT_MS, raw))
+        return clamped_ms / 1000.0
+    return DEFAULT_INTERACTIVE_TIMEOUT_S
 
 
 _MAX_CONFIG_BYTES = 65_536
@@ -569,7 +600,44 @@ class DesktopRelayWsClient:
             }
 
     async def _handle_rpc_task(self, writer: asyncio.StreamWriter, req_id: str, payload: Any) -> None:
-        result = await self.daemon._run_on_exec_thread(self._run_rpc_envelope_sync, payload)
+        eff_timeout_s = _resolve_batch_timeout_s(payload, default_ms=self.daemon.batch_timeout_ms)
+        exec_task = asyncio.create_task(self.daemon._run_on_exec_thread(self._run_rpc_envelope_sync, payload))
+        started = time.monotonic()
+
+        async def _progress_loop() -> None:
+            while not exec_task.done():
+                await asyncio.sleep(PROGRESS_HEARTBEAT_INTERVAL_S)
+                if exec_task.done():
+                    return
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                try:
+                    await self._send_json(
+                        writer,
+                        {
+                            "type": "progress",
+                            "id": req_id,
+                            "status": "running",
+                            "elapsed_ms": elapsed_ms,
+                        },
+                    )
+                except Exception:
+                    return
+
+        progress_task = asyncio.create_task(_progress_loop())
+        try:
+            result = await asyncio.wait_for(asyncio.shield(exec_task), timeout=eff_timeout_s)
+        except asyncio.TimeoutError:
+            result = {
+                "ok": False,
+                "error_code": "BATCH_TIMEOUT",
+                "error": f"Desktop batch exceeded timeout ({int(eff_timeout_s * 1000)}ms)",
+            }
+        finally:
+            progress_task.cancel()
+            try:
+                await progress_task
+            except (asyncio.CancelledError, Exception):
+                pass
         try:
             await self._send_json(writer, {"type": "rpc_result", "id": req_id, "result": result})
         except Exception:
@@ -910,6 +978,9 @@ class StandaloneDesktopDaemon:
         heartbeat_interval_s: float = 15.0,
         reconnect_on_start: bool = False,
         mock_backend: bool = False,
+        shaft_client: Any | None = None,
+        guide_hud: Any | None = None,
+        batch_timeout_ms: int | None = None,
     ) -> None:
         self.nickname = validate_nickname(nickname)
         self.secrets_dir = Path(secrets_dir).expanduser().resolve()
@@ -929,6 +1000,29 @@ class StandaloneDesktopDaemon:
         self.replay_cache = cc.BoundedReplayCache(max_entries=1024)
         self.learning = LearningEngine(self.secrets_dir / "learning")
         self.idle_timeout_s = float(idle_timeout_s)
+        if batch_timeout_ms is not None and not isinstance(batch_timeout_ms, bool):
+            self.batch_timeout_ms: int | None = max(
+                MIN_BATCH_TIMEOUT_MS, min(MAX_BATCH_TIMEOUT_MS, int(batch_timeout_ms))
+            )
+        else:
+            self.batch_timeout_ms = None
+        if guide_hud is None and _guide_hud_mod is not None:
+            guide_hud = _guide_hud_mod.GuideHudController(enable_tk=False)
+        if shaft_client is None and _shaft_client_mod is not None and not mock_backend:
+            raw_port = os.environ.get("CHAOS_SHAFT_MCP_PORT", "").strip()
+            lease_path = _shaft_client_mod.DEFAULT_LEASE_PATH
+            has_cfg = bool(raw_port) or lease_path.is_file()
+            if has_cfg:
+                try:
+                    port_val = int(raw_port) if raw_port.isdigit() else None
+                    shaft_client = _shaft_client_mod.ShaftMcpClient(
+                        port=port_val,
+                        lease_path=lease_path,
+                    )
+                except Exception:
+                    shaft_client = None
+        self.shaft_client = shaft_client
+        self.guide_hud = guide_hud
         extra_scrub = (relay_secret_env,) if relay_secret_env else ()
         self.executor = DesktopBatchExecutor(
             nickname=self.nickname,
@@ -938,6 +1032,8 @@ class StandaloneDesktopDaemon:
             extra_scrub_env=extra_scrub,
             mock_backend=mock_backend,
             secrets_dir=self.secrets_dir,
+            shaft_client=self.shaft_client,
+            guide_hud=self.guide_hud,
         )
 
         resolved_url, resolved_sec = resolve_desktop_relay_credentials(
@@ -971,6 +1067,15 @@ class StandaloneDesktopDaemon:
             if parsed_ws.scheme in ("ws", "wss") and parsed_ws.netloc:
                 http_scheme = "https" if parsed_ws.scheme == "wss" else "http"
                 self.relay_url = f"{http_scheme}://{parsed_ws.netloc}"
+
+    def close_clients(self) -> None:
+        for obj in (self.guide_hud, self.shaft_client):
+            close_fn = getattr(obj, "close", None) if obj is not None else None
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def _touch_heartbeat_safe(self) -> None:
         with self._state_lock:
@@ -1289,6 +1394,7 @@ class StandaloneDesktopDaemon:
                     await self._run_on_exec_thread(self.executor.reap_if_idle, 0.0)
                 except Exception:
                     pass
+                self.close_clients()
             finally:
                 self._exec_pool.shutdown(wait=False, cancel_futures=True)
 

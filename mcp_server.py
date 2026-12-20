@@ -24,6 +24,7 @@ import copy
 import hashlib
 import hmac
 import http.server
+import importlib.util
 import ipaddress
 import json
 import os
@@ -31,6 +32,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any, Callable
 
 from core.device_registry import build_device_capabilities, build_device_guide
@@ -49,6 +51,75 @@ MAX_HTTP_CONCURRENCY = 16
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _ALLOWED_EXECUTE_ARGS = frozenset({"campaign_lease", "envelope_v3", "steps", "item_groups", "waves"})
 _MAX_LEDGER_ENTRIES = 4096
+_SHAFT_CLIENT_MOD_CACHE: Any | None = None
+_SHAFT_GATEWAY_TOOL_NAMES = frozenset(
+    {"shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool", "shaft.call_tool"}
+)
+_SHAFT_GATEWAY_MCP_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "shaft.list_toolsets",
+        "description": "List available toolsets exposed by the local shaft-mcp daemon (read-only).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "shaft.find_tools",
+        "description": "Search tools exposed by the local shaft-mcp daemon (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "toolset": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "shaft.describe_tool",
+        "description": "Return schema and mutability metadata for one shaft-mcp tool (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "tool": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "shaft.call_tool",
+        "description": "Invoke a shaft-mcp tool through the two-layer mutability firewall (Phase 0 permits READ_ONLY only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string"},
+                "name": {"type": "string"},
+                "args": {"type": "object"},
+                "arguments": {"type": "object"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+)
+
+
+def _load_shaft_client_mod() -> Any:
+    global _SHAFT_CLIENT_MOD_CACHE
+    if _SHAFT_CLIENT_MOD_CACHE is not None:
+        return _SHAFT_CLIENT_MOD_CACHE
+    mod_path = Path(__file__).resolve().parent / "desktop-agent" / "shaft_mcp_client.py"
+    if not mod_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("chaos_mcp_shaft_client", mod_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _SHAFT_CLIENT_MOD_CACHE = mod
+    return mod
 
 
 class _JsonRpcInvalidParams(ValueError):
@@ -205,6 +276,7 @@ class ChaosMcpDispatcher:
         envelope_verifier_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
         replay_cache: cc.BoundedReplayCache | None = None,
         now_ms_fn: Callable[[], int] | None = None,
+        shaft_client: Any | None = None,
     ) -> None:
         clean_slot = (slot or "desktop").strip().lower()
         if clean_slot not in ("mobile", "desktop"):
@@ -212,6 +284,7 @@ class ChaosMcpDispatcher:
         self.slot = clean_slot
         self._execute_campaign_fn = execute_campaign_fn
         self._execute_readonly_fn = execute_readonly_fn
+        self._shaft_client = shaft_client
         if owner_spki_der is not None:
             if not isinstance(owner_spki_der, (bytes, bytearray)):
                 raise ValueError("owner_spki_der must be bytes")
@@ -262,7 +335,14 @@ class ChaosMcpDispatcher:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": export_mcp_tools()}}
+            base_tools = export_mcp_tools()
+            seen = {t.get("name") for t in base_tools if isinstance(t, dict)}
+            extra_tools = [t for t in _SHAFT_GATEWAY_MCP_TOOLS if t["name"] not in seen]
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"tools": [*base_tools, *extra_tools]},
+            }
         if method == "tools/call":
             try:
                 result = self._handle_tool_call(params)
@@ -272,6 +352,85 @@ class ChaosMcpDispatcher:
                 )
             return None if is_notification else {"jsonrpc": "2.0", "id": req_id, "result": result}
         return None if is_notification else _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+
+    def _handle_shaft_gateway_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "shaft.call_tool":
+            tool_name = str(args.get("tool") or args.get("name") or "").strip()
+            raw_args = args.get("args") if "args" in args else args.get("arguments")
+            tool_args = raw_args if isinstance(raw_args, dict) else {}
+            client_mod = _load_shaft_client_mod()
+            if client_mod is not None:
+                policy = client_mod.evaluate_shaft_call_policy(
+                    tool_name,
+                    tool_args,
+                    has_lease=False,
+                    blocked_apps=(),
+                    tool_index=getattr(self._shaft_client, "_tool_index_raw", None),
+                )
+                if not policy.get("allowed"):
+                    return _tool_result(
+                        {
+                            "ok": False,
+                            "error_code": policy["error_code"],
+                            "error": policy["error"],
+                        },
+                        is_error=True,
+                    )
+            else:
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                        "error": "UNLEASED_MUTATION_FORBIDDEN: shaft mutability firewall unavailable",
+                    },
+                    is_error=True,
+                )
+            if self._shaft_client is None:
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "error_code": "SHAFT_MCP_UNAVAILABLE",
+                        "error": "No shaft-mcp client configured",
+                    },
+                    is_error=True,
+                )
+            try:
+                res = self._shaft_client.call_tool(tool_name, tool_args, has_lease=False)
+            except Exception:
+                return _tool_result(
+                    {"ok": False, "error_code": "SHAFT_MCP_UNAVAILABLE", "error": "shaft-mcp call failed"},
+                    is_error=True,
+                )
+            return _tool_result(res, is_error=not bool(isinstance(res, dict) and res.get("ok", True)))
+
+        if self._shaft_client is None:
+            return _tool_result(
+                {
+                    "ok": False,
+                    "error_code": "SHAFT_MCP_UNAVAILABLE",
+                    "error": "No shaft-mcp client configured",
+                },
+                is_error=True,
+            )
+        try:
+            if name == "shaft.list_toolsets":
+                res = self._shaft_client.list_toolsets()
+            elif name == "shaft.find_tools":
+                raw_lim = args.get("limit")
+                lim = raw_lim if (isinstance(raw_lim, int) and not isinstance(raw_lim, bool)) else None
+                res = self._shaft_client.find_tools(
+                    query=str(args.get("query") or ""),
+                    toolset=str(args["toolset"]) if isinstance(args.get("toolset"), str) else None,
+                    limit=lim,
+                )
+            else:
+                res = self._shaft_client.describe_tool(str(args.get("name") or args.get("tool") or ""))
+        except Exception:
+            return _tool_result(
+                {"ok": False, "error_code": "SHAFT_MCP_UNAVAILABLE", "error": "shaft-mcp call failed"},
+                is_error=True,
+            )
+        return _tool_result(res, is_error=not bool(isinstance(res, dict) and res.get("ok", True)))
 
     def _invoke_readonly(self, name: str, payload: dict[str, Any]) -> dict[str, Any]:
         assert self._execute_readonly_fn is not None
@@ -317,6 +476,9 @@ class ChaosMcpDispatcher:
             )
         if any(str(k).strip().lower() == "cmd" for k in args.keys()):
             raise _JsonRpcInvalidParams("PAYLOAD_INVALID", "Direct tool arguments must not contain 'cmd'")
+
+        if name in _SHAFT_GATEWAY_TOOL_NAMES:
+            return self._handle_shaft_gateway_tool(name, args)
 
         spec = TOOLS_BY_NAME.get(name)
         if spec is None:

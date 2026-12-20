@@ -538,6 +538,46 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         required=("argv",),
     ),
 
+    # --- Desktop-only SHAFT MCP gateway tools ---
+    _spec(
+        "shaft.list_toolsets",
+        "List available SHAFT MCP toolsets from the desktop gateway catalog.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "shaft.find_tools",
+        "Search SHAFT MCP tools by optional query, toolset filter, and limit.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+        properties={
+            "query": {"type": "string", "description": "Optional search query matching tool name, summary, or tags."},
+            "toolset": {"type": "string", "description": "Optional SHAFT toolset filter."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum matching tools to return."},
+        },
+    ),
+    _spec(
+        "shaft.describe_tool",
+        "Return schema and mutability metadata for one named SHAFT MCP tool.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+        properties={
+            "name": {"type": "string", "description": "Canonical SHAFT tool name to describe."},
+        },
+        required=("name",),
+    ),
+    _spec(
+        "shaft.call_tool",
+        "Invoke a SHAFT MCP tool via the desktop gateway (fail-closed mutating default; requires signed CampaignApprovalLease unless local tool-index.json v1.1 proves READ_ONLY at runtime).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=30_000, queue_limit_ms=60_000,
+        properties={
+            "tool": {"type": "string", "description": "Canonical SHAFT tool name to invoke."},
+            "args": {"type": "object", "additionalProperties": True, "description": "Tool-specific JSON arguments bound into steps_sha256."},
+        },
+        required=("tool",),
+    ),
+
     # --- Campaign gateway orchestration tools ---
     _spec(
         "campaign.plan_dry_run",

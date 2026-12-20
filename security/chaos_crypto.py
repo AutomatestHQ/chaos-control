@@ -1747,6 +1747,9 @@ DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
     "browser.open",
     "browser.dom",
     "browser.close",
+    "shaft.list_toolsets",
+    "shaft.find_tools",
+    "shaft.describe_tool",
 })
 
 PHASE0_READONLY_OPS: frozenset[str] = MOBILE_PHASE0_READONLY_OPS | DESKTOP_READONLY_EXTRA_OPS
@@ -1779,6 +1782,7 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "guide.annotate",
     "guide.clear",
     "cli.exec_scoped",
+    "shaft.call_tool",
 })
 
 SIG_DOMAIN_PREFIX_V3 = b"ChaosEnvelope-v3-SIG\x00"
@@ -1842,6 +1846,10 @@ DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
     "desktop.guide_annotate",
     "desktop.readiness",
     "cli.exec_scoped",
+    "shaft.list_toolsets",
+    "shaft.find_tools",
+    "shaft.describe_tool",
+    "shaft.call_tool",
 })
 
 MOBILE_ALLOWED_V3_COMMANDS: frozenset[str] = SHARED_V3_COMMANDS

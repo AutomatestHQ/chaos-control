@@ -353,10 +353,43 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         }
                     } else {
                         recoveryMethod = sawWarning ? "warning_triggered" : "missing_target_window";
+                        boolean multiTaskFallback = req.optBoolean("multi_task_fallback", false);
                         execProcess(Arrays.asList("/system/bin/am", "force-stop", pkgOnly), 6_000L);
-                        out = execProcess(Arrays.asList(
-                                "/system/bin/am", "start", "-S", "--display", String.valueOf(displayId), "-n", component), 10_000L);
-                        trampolineRecovered = !out.contains("Error:") && !out.contains("Exception");
+                        List<String> recArgv = new ArrayList<>(Arrays.asList(
+                                "/system/bin/am", "start", "-S", "--display", String.valueOf(displayId)));
+                        if (multiTaskFallback) {
+                            recArgv.add("--activity-multiple-task");
+                        }
+                        recArgv.add("-n");
+                        recArgv.add(component);
+                        out = execProcess(recArgv, 10_000L);
+                        boolean recoveryLaunchErrored = out.contains("Error:") || out.contains("Exception");
+                        Boolean postRecoveryWindow = recoveryLaunchErrored
+                                ? Boolean.FALSE
+                                : waitForPackageWindowOnDisplay(displayId, pkgOnly, FORCE_MOVE_SETTLE_ATTEMPTS, FORCE_MOVE_SETTLE_POLL_MS);
+                        trampolineRecovered = isPostRecoveryConfirmed(!recoveryLaunchErrored, postRecoveryWindow);
+                        if (!trampolineRecovered) {
+                            String failCode;
+                            String failMsg;
+                            if (recoveryLaunchErrored) {
+                                failCode = "TRAMPOLINE_RECOVERY_FAILED";
+                                failMsg = "Recovery launch failed for '" + pkgOnly + "' on display " + displayId + ".";
+                            } else if (postRecoveryWindow == null) {
+                                recoveryMethod = "recovery_query_unavailable";
+                                failCode = "UIA_QUERY_UNAVAILABLE";
+                                failMsg = "Post-recovery window check unavailable for '" + pkgOnly + "' on display " + displayId + ".";
+                            } else {
+                                recoveryMethod = "recovery_window_missing";
+                                failCode = "TRAMPOLINE_RECOVERY_FAILED";
+                                failMsg = "App '" + pkgOnly + "' window was not confirmed on display " + displayId + " after recovery.";
+                            }
+                            return errWithCode(cmd, failCode, failMsg)
+                                    .put("display_id", displayId)
+                                    .put("component", component)
+                                    .put("trampoline_recovered", false)
+                                    .put("recovery_method", recoveryMethod)
+                                    .put("stdout", out.trim());
+                        }
                     }
                 }
                 boolean launchGroupKnown = launchGroup != DISPLAY_GROUP_UNKNOWN;
@@ -1665,6 +1698,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             return false;
         }
         return sawTrampolineWarning || (forceMove && !hasWindowOnTargetDisplay);
+    }
+
+    static boolean isPostRecoveryConfirmed(boolean launchSucceeded, Boolean windowOnTarget) {
+        return launchSucceeded && Boolean.TRUE.equals(windowOnTarget);
     }
 
     private JSONObject buildCompactTree(int displayId, int maxNodes) throws Exception {
