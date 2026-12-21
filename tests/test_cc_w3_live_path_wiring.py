@@ -187,6 +187,32 @@ class LivePathWiringTests(unittest.TestCase):
             self.assertEqual(vault["playbook_cache"]["status"], "DISABLED")
 
             engine = LearningEngine(secrets / "learning")
+            stored_after_hit = engine.act_cache().count()
+            self.assertGreaterEqual(stored_after_hit, 1)
+            vault_cases = (
+                {"cmd": "ping", "otp_supplier_ref": "vault:otp", "locator": {**locator, "intent": "type otp"}},
+                {"cmd": "ping", "vault_slots": ["slot-1"], "locator": {**locator, "intent": "type slots"}},
+                {"cmd": "ping", "text": "%vault:slot-1%", "locator": {**locator, "intent": "type token"}},
+            )
+            for vault_step in vault_cases:
+                vault_res = exe.execute_step(vault_step)
+                self.assertEqual(vault_res["playbook_cache"]["status"], "DISABLED", vault_step)
+                self.assertEqual(engine.act_cache().count(), stored_after_hit, vault_step)
+
+            (secrets / "fresh").mkdir()
+            fresh = DesktopBatchExecutor(
+                nickname="desk-vault",
+                device_spki_sha256="b" * 64,
+                allowed_workspace_roots=[td],
+                mock_backend=True,
+                secrets_dir=secrets / "fresh",
+            )
+            for vault_step in vault_cases:
+                vault_res = fresh.execute_step(vault_step)
+                self.assertEqual(vault_res["playbook_cache"]["status"], "DISABLED", vault_step)
+            fresh_engine = LearningEngine(secrets / "fresh" / "learning")
+            self.assertEqual(fresh_engine.act_cache().count(), 0)
+
             engine.record_three_tier_locator(
                 "desktop",
                 "app",
@@ -198,7 +224,11 @@ class LivePathWiringTests(unittest.TestCase):
             self.assertIsNotNone(cached)
             daemon_src = (REPO_ROOT / "desktop-agent/chaos_desktop_daemon.py").read_text(encoding="utf-8")
             self.assertIn("replay_playbook_act(", daemon_src)
+            self.assertIn("replay_step = dict(payload)", daemon_src)
+            self.assertNotIn('{"intent": str(locator.get("intent") or task_id)}', daemon_src)
             self.assertIn('"playbook_cache" not in exec_res', daemon_src)
+            bridge_src = (REPO_ROOT / "desktop-agent/shaft_mcp_bridge.py").read_text(encoding="utf-8")
+            self.assertIn("replay_step = dict(step)", bridge_src)
 
     def test_browser_open_session_enforces_live_bridge_guards(self) -> None:
         browser = BrowserSessionManager(mock_backend=True)

@@ -587,8 +587,11 @@ class DesktopRelayWsClient:
             playbook_cache = None
             if locator:
                 roots = locator.get("roots") if isinstance(locator.get("roots"), list) else []
+                replay_step = dict(payload)
+                if not str(replay_step.get("intent") or "").strip():
+                    replay_step["intent"] = str(locator.get("intent") or task_id)
                 replay = self.daemon.learning.replay_playbook_act(
-                    {"intent": str(locator.get("intent") or task_id)},
+                    replay_step,
                     str(locator.get("app") or payload.get("app") or "desktop-ws"),
                     str(locator.get("route") or "desktop"),
                     roots,

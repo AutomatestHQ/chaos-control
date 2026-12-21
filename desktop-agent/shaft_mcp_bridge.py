@@ -3779,10 +3779,9 @@ class DesktopBatchExecutor:
 
         cmd = str(step.get("cmd") or "").strip().lower()
         learning = LearningEngine(learning_dir)
-        replay_step = {
-            "intent": str(locator.get("intent") or cmd),
-            **{k: step[k] for k in ("vault_ref", "vault_slot") if k in step},
-        }
+        replay_step = dict(step)
+        if not str(replay_step.get("intent") or "").strip():
+            replay_step["intent"] = str(locator.get("intent") or cmd)
         replay = learning.replay_playbook_act(
             replay_step,
             str(locator.get("app") or "desktop"),

@@ -281,3 +281,78 @@ print(json.dumps({
         self.assertIn("map_x11_hud_windows", driver_src)
         self.assertIn("if not x11.XUnmapWindow(display, win):", driver_src)
         self.assertIn("if int(attrs.map_state) == _IS_VIEWABLE:", driver_src)
+        self.assertNotIn("_HUD_ID_CACHE", driver_src)
+
+    @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
+    def test_xvfb_hud_mapped_after_empty_discover_cannot_return_verified_leak(self) -> None:
+        script = r'''
+import ctypes, ctypes.util, json, sys, time
+sys.path.insert(0, "desktop-agent")
+import capture_driver
+from capture_driver import CaptureDriver, discover_x11_hud_ids
+
+x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11"))
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XDefaultScreen.restype = ctypes.c_int
+x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+x11.XRootWindow.restype = ctypes.c_ulong
+x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+x11.XCreateSimpleWindow.restype = ctypes.c_ulong
+x11.XCreateSimpleWindow.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+    ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong,
+]
+x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+empty_ids = discover_x11_hud_ids()
+display = x11.XOpenDisplay(None)
+screen = x11.XDefaultScreen(display)
+root = x11.XRootWindow(display, screen)
+win = x11.XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0xFF00FF)
+x11.XStoreName(display, win, b"ChaosControl HUD")
+x11.XMapRaised(display, win)
+x11.XSync(display, 0)
+frames = []
+orig = capture_driver.capture_x11_mit_shm
+def _wrap():
+    frame = orig()
+    frames.append(frame)
+    return frame
+capture_driver.capture_x11_mit_shm = _wrap
+reports = []
+leaks = []
+for _ in range(8):
+    frames.clear()
+    report = CaptureDriver().capture()
+    driver_frame = frames[-1] if frames else b""
+    hits = driver_frame.count(b"\xff\x00\xff") + driver_frame.count(b"\xff\x00\xff\x00")
+    reports.append(report)
+    leaks.append(hits)
+print(json.dumps({
+    "empty_ids": empty_ids,
+    "mapped_ids": discover_x11_hud_ids(),
+    "reports": reports,
+    "leaks": leaks,
+}))
+'''
+        proc = subprocess.run(
+            ["xvfb-run", "-a", sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["empty_ids"], [], payload)
+        self.assertTrue(payload["mapped_ids"], payload)
+        self.assertEqual(len(payload["reports"]), 8, payload)
+        for report, hits in zip(payload["reports"], payload["leaks"]):
+            leaked_verified = bool(report.get("ok")) and bool(report.get("hud_exclusion_verified")) and hits > 0
+            self.assertFalse(leaked_verified, payload)
+            if report.get("ok"):
+                self.assertEqual(hits, 0, payload)
+                self.assertTrue(report.get("hud_exclusion_verified"), payload)

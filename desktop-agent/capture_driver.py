@@ -117,18 +117,10 @@ def _bind_x11(x11: Any) -> None:
     x11.XGetWindowAttributes.restype = ctypes.c_int
 
 
-_HUD_ID_CACHE: tuple[float, str, list[str]] | None = None
-
-
 def discover_x11_hud_ids() -> list[str]:
     """Return live X11 window ids whose title marks a ChaosControl HUD overlay."""
-    global _HUD_ID_CACHE
     if not os.environ.get("DISPLAY"):
         return []
-    now = __import__("time").monotonic()
-    display_name = os.environ.get("DISPLAY") or ""
-    if _HUD_ID_CACHE is not None and _HUD_ID_CACHE[1] == display_name and (now - _HUD_ID_CACHE[0]) < 0.05:
-        return list(_HUD_ID_CACHE[2])
     libname = ctypes.util.find_library("X11")
     if not libname:
         raise RuntimeError("libX11 is unavailable")
@@ -167,7 +159,6 @@ def discover_x11_hud_ids() -> list[str]:
                     x11.XFree(children)
     finally:
         x11.XCloseDisplay(display)
-    _HUD_ID_CACHE = (now, display_name, list(found))
     return found
 
 
