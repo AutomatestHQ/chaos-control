@@ -24,6 +24,7 @@ Published as signed tag `v4.0.0` at commit `1c48df7` with GitHub Release assets 
   - Sandbox preflight probes bwrap when AppArmor userns restriction is on, and CI enables bubblewrap so scoped CLI tests run inside the sandbox.
   - Remaining-wave follow-up: relay HTTP `401` denials append WORM `PERIMETER_TRANSPORT` audit records (`#128`); the desktop daemon starts the ACP worker mux runtime (`#126`); Win32 HUD capture applies `WDA_EXCLUDEFROMCAPTURE` and macOS/Wayland grabs stay fail-closed without verified exclusion (`#79`); upfront 3D SPDX/VRAM lease admission and MCP raw-exec socket policy (`#139`).
   - Review follow-up: default relay audit writes into a private nested directory; 3D/MCP gates run before `seal_lease` and on live `item_groups`; bare `9876` argv is denied; symbolic Win32 HUD ids resolve to window handles; ACP `cli.exec_scoped` turns open a mux worker.
+  - Review 2 follow-up: nested `item_groups` TRELLIS/MCP plans are denied before seal; MCP `argv` and `env.PORT=9876` are denied; relay audit write failures are no longer silent; live ACP `cli.exec_scoped` starts a session and writes `mux.jsonl`.
 - **v4.1 live desktop, graph, supply-chain, and NLE guardrails (mega PR; owner closed `#31`/`#47`/`#48` on 2026-12-21; `v4.0.0` published; `#46` closed):**
   - Dual-slot QR pairing helpers, `--status-json`, and `--simulate-mobile-peer` (`#77`).
   - AG-UI interrupt-to-lease bridge and relay `require_user_confirmation` mapping (`#78`).

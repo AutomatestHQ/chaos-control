@@ -90,6 +90,26 @@ class WormAccessAuditTests(unittest.TestCase):
                 if previous is not None:
                     os.environ["CHAOS_RELAY_AUDIT_PATH"] = previous
 
+    def test_relay_audit_write_failure_is_not_silent(self) -> None:
+        relay_dir = str(REPO_ROOT / "relay-server")
+        if relay_dir not in sys.path:
+            sys.path.insert(0, relay_dir)
+        import chaos_control_relay as relay
+
+        with tempfile.TemporaryDirectory() as td:
+            blocker = Path(td) / "not-a-dir"
+            blocker.write_text("x", encoding="utf-8")
+            previous = os.environ.get("CHAOS_RELAY_AUDIT_PATH")
+            os.environ["CHAOS_RELAY_AUDIT_PATH"] = str(blocker / "access.jsonl")
+            try:
+                with self.assertRaises(OSError):
+                    relay._audit_access_deny(error="Unauthorized", path="/rpc")
+            finally:
+                if previous is None:
+                    os.environ.pop("CHAOS_RELAY_AUDIT_PATH", None)
+                else:
+                    os.environ["CHAOS_RELAY_AUDIT_PATH"] = previous
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,13 +117,20 @@ def _audit_access_deny(*, error: str, path: str, denial_layer: str = "PERIMETER_
                 handle.write(json.dumps(payload, sort_keys=True) + "\n")
             os.chmod(dest, 0o600)
             _ACCESS_AUDIT_PREV = digest
-    except (OSError, ValueError, TypeError):
-        return
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"[relay] access audit write failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+        raise
 
 
 async def _deny_unauthorized(writer: Any, error: str, path: str) -> None:
-    _audit_access_deny(error=error, path=path, denial_layer="PERIMETER_TRANSPORT")
+    audit_exc: BaseException | None = None
+    try:
+        _audit_access_deny(error=error, path=path, denial_layer="PERIMETER_TRANSPORT")
+    except (OSError, ValueError, TypeError) as exc:
+        audit_exc = exc
     await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": error})
+    if audit_exc is not None:
+        raise audit_exc
 
 VERSION = "1.3.0"
 RELAY_VERSION = VERSION

@@ -35,36 +35,56 @@ def _log_diag(scope: str, exc: BaseException) -> None:
     print(f"[campaign_runner] {scope}: {type(exc).__name__}", file=sys.stderr, flush=True)
 
 
+def _iter_plan_dicts(node: Any) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+
+    def walk(cur: Any) -> None:
+        if isinstance(cur, dict):
+            found.append(cur)
+            for value in cur.values():
+                walk(value)
+        elif isinstance(cur, list):
+            for item in cur:
+                walk(item)
+
+    walk(node)
+    return found
+
+
 def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
     """Deny non-permissive 3D/audio leases and raw-exec MCP before the single approval."""
     req = dict(plan or {})
     from core.mcp_exec_guard import McpSocketExecPolicyGuard
     from core.three_d_lease import ThreeDLeasePreflightValidator
 
-    lease_req = {
-        "capability": req.get("capability"),
-        "model": req.get("model") or req.get("checkpoint"),
-        "template": req.get("template"),
-        "estimated_peak_vram_mib": req.get("estimated_peak_vram_mib"),
-        "cpu_nice": req.get("cpu_nice", 10),
-        "max_threads": req.get("max_threads", 7),
-        "gpu_temp_c": req.get("gpu_temp_c"),
-    }
-    if any(lease_req.get(k) for k in ("capability", "model", "template")):
-        decision_3d = ThreeDLeasePreflightValidator().validate(lease_req)
-        if not decision_3d.get("ok"):
+    validator = ThreeDLeasePreflightValidator()
+    guard = McpSocketExecPolicyGuard()
+
+    def deny_3d(decision: dict[str, Any]) -> None:
+        if not decision.get("ok"):
             raise cc.ChaosSecurityError(
-                str(decision_3d.get("error_code") or "DENY_NON_PERMISSIVE_3D_OR_AUDIO"),
-                str(decision_3d.get("hint") or "3D lease admission denied"),
+                str(decision.get("error_code") or "DENY_NON_PERMISSIVE_3D_OR_AUDIO"),
+                str(decision.get("hint") or "3D lease admission denied"),
             )
-    mcp_desc = req.get("mcp_server") or req.get("mcp_descriptor")
-    if mcp_desc:
-        decision_mcp = McpSocketExecPolicyGuard().validate(mcp_desc)
-        if not decision_mcp.get("ok"):
+
+    def deny_mcp(decision: dict[str, Any]) -> None:
+        if not decision.get("ok"):
             raise cc.ChaosSecurityError(
-                str(decision_mcp.get("error_code") or "DENY_MCP_RAW_EXEC_SOCKET"),
+                str(decision.get("error_code") or "DENY_MCP_RAW_EXEC_SOCKET"),
                 "MCP raw-exec or unpinned launcher denied",
             )
+
+    deny_3d(validator.validate(req))
+    for node in _iter_plan_dicts(req):
+        if any(k in node for k in ("capability", "model", "checkpoint", "template", "estimated_peak_vram_mib", "vram_mib")):
+            deny_3d(validator.validate(node))
+        mcp_desc = node.get("mcp_server") or node.get("mcp_descriptor")
+        if mcp_desc:
+            deny_mcp(guard.validate(mcp_desc))
+        env = node.get("env") if isinstance(node.get("env"), dict) else {}
+        has_port_env = any(str(key).lower() == "port" for key in env)
+        if any(k in node for k in ("command", "args", "argv", "port", "url", "socket")) or has_port_env:
+            deny_mcp(guard.validate(node))
 
 
 def _iter_plan_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:

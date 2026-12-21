@@ -3288,11 +3288,22 @@ class DesktopBatchExecutor:
         if not callable(opener):
             raise cc.ChaosSecurityError("ACP_MUX_UNAVAILABLE", "ACP worker mux is not attached")
         mux = opener(profile, getattr(self, "_active_lease", None) or step.get("lease"))
+        starter = getattr(mux, "start", None)
+        if not callable(starter):
+            raise cc.ChaosSecurityError("ACP_MUX_UNAVAILABLE", "ACP worker mux cannot start a session")
+        roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+        cwd = str(Path(str(step.get("cwd") or roots[0])).resolve())
+        session_id = starter(cwd)
+        status = getattr(getattr(mux, "state", None), "status", None)
+        if not session_id or status != "ACTIVE":
+            raise cc.ChaosSecurityError("ACP_SESSION_FAILED", "ACP worker mux did not enter an active session")
         return {
             "ok": True,
             "cmd": "cli.exec_scoped",
             "acp_profile": profile,
-            "mux_started": mux is not None,
+            "mux_started": True,
+            "session_id": session_id,
+            "status": status,
             "transport": "stdio",
         }
 

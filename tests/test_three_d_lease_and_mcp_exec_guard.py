@@ -117,6 +117,68 @@ class ThreeDLeaseAndMcpGuardTests(unittest.TestCase):
         )
         self.assertEqual(blocked_port["error_code"], DENY_MCP_RAW_EXEC_SOCKET)
 
+    def test_nested_item_groups_trellis_and_uvx_denied_before_seal(self) -> None:
+        from core.campaign_runner import CampaignRunner
+        from security import chaos_crypto as cc
+
+        runner = CampaignRunner()
+        nested_trellis = {
+            "campaign_id": "camp-nested-trellis",
+            "approved_items": ["item_1"],
+            "item_groups": [
+                {
+                    "item_id": "item_1",
+                    "preconditions": {},
+                    "steps": [
+                        {
+                            "cmd": "cli.exec_scoped",
+                            "argv": ["python3", "-c", "print(1)"],
+                            "capability": "3d_mesh_gen",
+                            "model": "microsoft/TRELLIS",
+                        }
+                    ],
+                }
+            ],
+        }
+        with self.assertRaises(cc.ChaosSecurityError) as denied:
+            runner.seal_lease(
+                nested_trellis,
+                campaign_id="camp-nested-trellis",
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256="a" * 64,
+            )
+        self.assertEqual(denied.exception.code, DENY_NON_PERMISSIVE_3D_OR_AUDIO)
+
+        nested_uvx = {
+            "campaign_id": "camp-nested-uvx",
+            "approved_items": ["item_1"],
+            "item_groups": [
+                {
+                    "item_id": "item_1",
+                    "preconditions": {},
+                    "steps": [{"cmd": "cli.exec_scoped", "argv": ["uvx", "mcp-for-blender"]}],
+                }
+            ],
+        }
+        with self.assertRaises(cc.ChaosSecurityError) as mcp_denied:
+            runner.seal_lease(
+                nested_uvx,
+                campaign_id="camp-nested-uvx",
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256="a" * 64,
+            )
+        self.assertEqual(mcp_denied.exception.code, DENY_MCP_RAW_EXEC_SOCKET)
+
+    def test_mcp_argv_and_env_port_9876_denied(self) -> None:
+        blocked_argv = self.mcp.validate({"argv": ["9876"]})
+        self.assertEqual(blocked_argv["error_code"], DENY_MCP_RAW_EXEC_SOCKET)
+        blocked_env = self.mcp.validate({"command": "echo", "env": {"PORT": "9876"}})
+        self.assertEqual(blocked_env["error_code"], DENY_MCP_RAW_EXEC_SOCKET)
+        blocked_env_int = self.mcp.validate({"command": "echo", "env": {"PORT": 9876}})
+        self.assertEqual(blocked_env_int["error_code"], DENY_MCP_RAW_EXEC_SOCKET)
+
 
 if __name__ == "__main__":
     unittest.main()

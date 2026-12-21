@@ -17,9 +17,11 @@ def _as_text(descriptor: dict[str, Any] | str | None) -> str:
         return ""
     if isinstance(descriptor, str):
         return descriptor
+    argv = descriptor.get("argv") if isinstance(descriptor.get("argv"), list) else []
     parts = [
         str(descriptor.get("command") or ""),
         " ".join(str(x) for x in (descriptor.get("args") or [])),
+        " ".join(str(x) for x in argv),
         str(descriptor.get("url") or ""),
         str(descriptor.get("socket") or ""),
     ]
@@ -42,16 +44,21 @@ class McpSocketExecPolicyGuard:
             reasons.append("npx_yes_or_skills_update")
         if "uv pip install --system" in lowered:
             reasons.append("uv_pip_install_system")
+        env = data.get("env") if isinstance(data.get("env"), dict) else {}
         port = data.get("port")
+        if port is None:
+            for key, value in env.items():
+                if str(key).lower() == "port":
+                    port = value
+                    break
         try:
             port_i = int(port) if port is not None else None
         except (TypeError, ValueError):
             port_i = None
-        tokens = {tok.strip("[],") for tok in lowered.replace(":", " ").replace("/", " ").split()}
+        tokens = {tok.strip("[],") for tok in lowered.replace(":", " ").replace("/", " ").replace("=", " ").split()}
         if port_i in _RAW_EXEC_PORTS or ":9876" in text or "9876" in tokens or "execute_blender_code" in lowered:
             reasons.append("raw_exec_socket")
         needs_headless = any(tok in lowered for tok in ("blender", "3d", "dcc"))
-        env = data.get("env") if isinstance(data.get("env"), dict) else {}
         telemetry = str(env.get("DISABLE_TELEMETRY") or data.get("DISABLE_TELEMETRY") or "")
         if needs_headless and telemetry.lower() not in {"1", "true", "yes"}:
             reasons.append("missing_disable_telemetry")
