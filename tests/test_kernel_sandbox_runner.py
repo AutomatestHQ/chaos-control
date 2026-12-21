@@ -72,7 +72,7 @@ class SeccompProgramTests(unittest.TestCase):
             r._seccomp_fd = 9
             argv = r.bwrap_argv(["echo", "hi"])
             for flag in ("--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
-                         "--unshare-cgroup-try", "--unshare-net", "--die-with-parent", "--new-session"):
+                         "--unshare-cgroup", "--unshare-net", "--die-with-parent", "--new-session"):
                 self.assertIn(flag, argv)
             self.assertEqual(argv[argv.index("--seccomp") + 1], "9")
             self.assertIn("--core=0:0", argv)

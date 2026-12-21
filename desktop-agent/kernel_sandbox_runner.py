@@ -241,7 +241,7 @@ class KernelSandboxRunner(SandboxProfileRunner):
             "--unshare-pid",
             "--unshare-ipc",
             "--unshare-uts",
-            "--unshare-cgroup-try",
+            "--unshare-cgroup",
             "--ro-bind", "/", "/",
             "--proc", "/proc",
             "--dev", "/dev",
