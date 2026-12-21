@@ -239,7 +239,30 @@ class CampaignAuditLog:
         self.max_backups = max_backups
         self._lit_re = _compile_literal_pattern(literal_secrets)
         self._lock = threading.Lock()
-        self._prev_record_sha256 = "0" * 64
+        self._prev_record_sha256 = self._reload_chain_tail()
+
+    def _reload_chain_tail(self) -> str:
+        """Resume the hash chain from the last intact record on disk."""
+        try:
+            if not self.path.is_file() or self.path.is_symlink():
+                return "0" * 64
+            raw = self.path.read_bytes()
+        except OSError:
+            return "0" * 64
+        last = ""
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            if line.strip():
+                last = line
+        if not last:
+            return "0" * 64
+        try:
+            rec = json.loads(last)
+        except json.JSONDecodeError:
+            return "0" * 64
+        digest = rec.get("record_sha256") if isinstance(rec, dict) else None
+        if isinstance(digest, str) and len(digest) == 64:
+            return digest
+        return "0" * 64
 
     def _open_parent_dirfd(self) -> int:
         parent = self.path.parent

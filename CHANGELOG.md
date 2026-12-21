@@ -20,6 +20,7 @@ Prepared on `main` ahead of owner-gated tagging and GitHub Release publication (
   - RFC 9449 DPoP proofs, derived node HMAC tokens, PAM Entitlement/Grant split, Cedar forbid>permit, WORM hash-chained audit, MCP Host DNS-rebinding `403`, AIMD/redirect guards (`#128`).
   - Cross-OS sandbox runner, ACP stdio multiplexer, permission-subset invariant, session resurrection, PTY/ConPTY backpressure (`#126`).
   - HUD-excluded capture backends with fail-closed non-local OS grabs, mobile streaming TTL, playbook actCache, Android spatial selectors and canonical window-root order (`#79`).
+  - Live-path follow-up: 64-bit MIT-SHM capture, WebSocket DPoP, entitlement permits on seal/run, fail-closed action policy, persistent session locks, WORM chain reload, sandboxed `cli.exec_scoped`, and daemon wave/session wiring.
 - **v4.1 live desktop, graph, supply-chain, and NLE guardrails (mega PR; owner gates `#31`/`#44`/`#46`/`#47`/`#48` stay open):**
   - Dual-slot QR pairing helpers, `--status-json`, and `--simulate-mobile-peer` (`#77`).
   - AG-UI interrupt-to-lease bridge and relay `require_user_confirmation` mapping (`#78`).

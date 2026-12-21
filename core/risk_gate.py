@@ -1310,4 +1310,3 @@ def confine_path(workspace_root: str, candidate: str) -> str:
     target = Path(candidate).resolve()
     target.relative_to(root)
     return str(target)
-

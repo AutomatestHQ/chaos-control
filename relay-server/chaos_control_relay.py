@@ -6452,6 +6452,32 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+            require_dpop = os.environ.get("CHAOS_REQUIRE_DPOP", "").strip().lower() in ("1", "true", "yes")
+            dpop_proof = headers.get("dpop", "")
+            if require_dpop or dpop_proof:
+                if _dpop is None or _DPOP_REPLAY is None:
+                    await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "DPOP_UNAVAILABLE"})
+                    return
+                try:
+                    host = headers.get("host", "127.0.0.1")
+                    htu = f"https://{host}{path}"
+                    auth_hdr = headers.get("authorization", "")
+                    token = ""
+                    if auth_hdr.startswith("Bearer "):
+                        token = auth_hdr[7:].strip()
+                    elif auth_hdr.startswith("DPoP "):
+                        token = auth_hdr[5:].strip()
+                    _dpop.verify_proof(
+                        dpop_proof,
+                        method,
+                        htu,
+                        token or None,
+                        replay_cache=_DPOP_REPLAY,
+                    )
+                except Exception as exc:
+                    code = getattr(exc, "code", "DPOP_INVALID")
+                    await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": code})
+                    return
             sec_key = headers.get("sec-websocket-key", "").strip()
             try:
                 key_ok = bool(sec_key) and len(base64.b64decode(sec_key, validate=True)) == 16

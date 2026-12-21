@@ -35,6 +35,9 @@ class WormAccessAuditTests(unittest.TestCase):
             self.assertEqual(len(lines), 3)
             rec = json.loads(lines[1])
             self.assertEqual(rec["prev_record_sha256"], first["record_sha256"])
+            resumed = CampaignAuditLog(path)
+            fourth = resumed.append("access", {"decision": "DENY", "denial_layer": "LEASE_POLICY"})
+            self.assertEqual(fourth["prev_record_sha256"], third["record_sha256"])
 
 
 if __name__ == "__main__":

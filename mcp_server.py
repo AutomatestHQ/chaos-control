@@ -599,7 +599,23 @@ class ChaosMcpDispatcher:
                 )
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            captured = mod.CaptureDriver().capture()
+            hud_path = Path(__file__).resolve().parent / "desktop-agent" / "guide_hud.py"
+            hud_spec = importlib.util.spec_from_file_location("chaos_mcp_guide_hud", hud_path)
+            hud = None
+            if hud_spec and hud_spec.loader and hud_path.is_file():
+                hud_mod = importlib.util.module_from_spec(hud_spec)
+                hud_spec.loader.exec_module(hud_mod)
+                hud = hud_mod.GuideHudController(enable_tk=False)
+                hud.hide_around_capture()
+            try:
+                driver = mod.CaptureDriver(
+                    hud_window_ids=list(getattr(hud, "hud_window_ids", []) or []),
+                    matched_hud_ids=list(getattr(hud, "hud_window_ids", []) or []) if hud and hud.hidden_for_capture else [],
+                )
+                captured = driver.capture()
+            finally:
+                if hud is not None:
+                    hud.restore_after_capture()
             captured["cmd"] = name
             captured["phase0_readonly"] = True
             captured["scene_revision"] = self._scene_revision
@@ -1059,6 +1075,8 @@ def create_http_server(
     token = require_bearer_token(bearer_token)
     req_sem = threading.BoundedSemaphore(MAX_HTTP_CONCURRENCY)
     aimd = AimdController(minimum=1, maximum=MAX_HTTP_CONCURRENCY)
+    inflight = {"n": 0}
+    inflight_lock = threading.Lock()
     srv_holder: list[http.server.ThreadingHTTPServer] = []
 
     class McpHttpHandler(http.server.BaseHTTPRequestHandler):
@@ -1083,7 +1101,16 @@ def create_http_server(
             self.wfile.write(raw)
 
         def do_POST(self) -> None:  # noqa: N802
-            if not req_sem.acquire(blocking=False):
+            with inflight_lock:
+                if inflight["n"] >= int(aimd.limit):
+                    admitted = False
+                else:
+                    inflight["n"] += 1
+                    admitted = True
+            if not admitted or not req_sem.acquire(blocking=False):
+                if admitted:
+                    with inflight_lock:
+                        inflight["n"] = max(0, inflight["n"] - 1)
                 self._send_json(503, {"ok": False, "error": "Server busy"})
                 return
             try:
@@ -1146,6 +1173,8 @@ def create_http_server(
                     self._send_json(status, resp)
             finally:
                 req_sem.release()
+                with inflight_lock:
+                    inflight["n"] = max(0, inflight["n"] - 1)
 
     srv = http.server.ThreadingHTTPServer((safe_host, int(port)), McpHttpHandler)
     srv_holder.append(srv)

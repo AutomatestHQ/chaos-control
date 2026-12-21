@@ -36,6 +36,29 @@ class SessionLockEnvParityTests(unittest.TestCase):
             table.release("sess1")
             again = table.acquire("sess1", attach_mode="exclusive")
             self.assertTrue(again["ok"])
+            table.release("sess1")
+            held = table.acquire("sess-xproc", attach_mode="exclusive")
+            self.assertTrue(held["ok"])
+            child = __import__("subprocess").run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from core.session_lock import SessionLockTable, SessionLockError\n"
+                    "import sys\n"
+                    "try:\n"
+                    "    SessionLockTable(sys.argv[1]).acquire('sess-xproc')\n"
+                    "except SessionLockError as exc:\n"
+                    "    raise SystemExit(0 if exc.code=='SESSION_BUSY_EXCLUSIVE' else 2)\n"
+                    "raise SystemExit(3)\n",
+                    td,
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(child.returncode, 0, child.stderr)
+            table.release("sess-xproc")
 
     def test_env_overlay_blocks_preload_and_keeps_java_home(self) -> None:
         bridge = _load_bridge()

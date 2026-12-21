@@ -33,6 +33,7 @@ class ActionPolicyContentGateTests(unittest.TestCase):
         self.assertFalse(denied["ok"])
         self.assertEqual(denied["reason"], "EXPLICIT_FORBID")
         empty = evaluate_action_policy([], ctx)
+        self.assertFalse(empty["ok"])
         self.assertEqual(empty["reason"], "EMPTY_POLICY")
 
     def test_content_scanner_and_override_and_cache_flush(self) -> None:

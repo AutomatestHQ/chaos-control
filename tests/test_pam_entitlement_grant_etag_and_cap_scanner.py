@@ -39,6 +39,24 @@ class PamEntitlementGrantTests(unittest.TestCase):
         with self.assertRaises(CapabilityScanError):
             derive_capabilities(plan, lease_prefixes=["desktop."])
 
+    def test_seal_lease_enforces_entitlement_permits(self) -> None:
+        from core.campaign_runner import CampaignRunner
+        from security.chaos_crypto import ChaosSecurityError
+
+        plan = {
+            "campaign_id": "camp-ent-deny",
+            "steps": [{"cmd": "desktop.act", "action": "click"}],
+            "entitlement": {
+                "entitlement_id": "ent-mobile",
+                "allowed_slots": ["mobile"],
+                "allowed_command_prefixes": ["ui."],
+                "max_request_duration_ms": 60_000,
+            },
+        }
+        with self.assertRaises(ChaosSecurityError) as ctx:
+            CampaignRunner().seal_lease(plan, target_slot="desktop", now_ms=1_800_000_000_000)
+        self.assertEqual(ctx.exception.code, "ENTITLEMENT_DENIED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3087,21 +3087,34 @@ class ScopedCliRunner:
         cwd = self._resolve_scoped_cwd(step.get("cwd"))
         bounded_timeout = max(1.0, min(120.0, float(step.get("timeout_s", timeout_s))))
 
-        proc = subprocess.run(
-            argv,
-            cwd=str(cwd),
-            env=self.apply_env_overlay(
-                self._sanitized_env(extra_scrub_env=self._extra_scrub_env),
-                step.get("env_overlay") if isinstance(step.get("env_overlay"), dict) else None,
-                self.allowed_roots,
-            ),
-            shell=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=bounded_timeout,
+        env = self.apply_env_overlay(
+            self._sanitized_env(extra_scrub_env=self._extra_scrub_env),
+            step.get("env_overlay") if isinstance(step.get("env_overlay"), dict) else None,
+            self.allowed_roots,
         )
+        try:
+            from sandbox_runner import SandboxError, SandboxProfileRunner
+
+            sandboxed = SandboxProfileRunner(self.allowed_roots, network=bool(step.get("network")))
+            proc = sandboxed.spawn(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            try:
+                stdout, stderr = proc.communicate(timeout=bounded_timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout, stderr = proc.communicate()
+                raise
+            proc = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        except SandboxError as exc:
+            raise cc.ChaosSecurityError(exc.code, exc.detail or str(exc)) from exc
         # Scrub BEFORE truncating so a secret straddling the 16,384-char boundary cannot partially leak.
         # total_chars/total_bytes reflect the scrubbed output so exact secret lengths are not leaked.
         max_chars = 16384
@@ -4092,12 +4105,18 @@ class DesktopBatchExecutor:
             return ready
         if cmd == "desktop.observe":
             from capture_driver import CaptureDriver
+            from guide_hud import GuideHudController
 
-            driver = CaptureDriver(
-                hud_window_ids=list(step.get("hud_window_ids") or []),
-                matched_hud_ids=list(step.get("matched_hud_ids") or []),
-            )
-            captured = driver.capture()
+            hud = GuideHudController(enable_tk=False)
+            hud.hide_around_capture()
+            try:
+                driver = CaptureDriver(
+                    hud_window_ids=list(hud.hud_window_ids),
+                    matched_hud_ids=list(hud.hud_window_ids) if hud.hidden_for_capture else [],
+                )
+                captured = driver.capture()
+            finally:
+                hud.restore_after_capture()
             captured["cmd"] = cmd
             captured["phase0_readonly"] = True
             return captured
@@ -4306,6 +4325,26 @@ class DesktopBatchExecutor:
             plan_for_runner = dict(task_dict)
             if plan_for_runner.get("approved_items") is None:
                 plan_for_runner["approved_items"] = task_dict["waves"] or []
+            if not isinstance(plan_for_runner.get("policy_rules"), list):
+                cmds: list[str] = []
+
+                def _collect(node: Any) -> None:
+                    if isinstance(node, dict):
+                        if isinstance(node.get("cmd"), str):
+                            cmds.append(str(node["cmd"]))
+                        for key in ("steps", "item_groups", "waves", "items", "recovery_nav", "scroll_steps"):
+                            _collect(node.get(key))
+                    elif isinstance(node, list):
+                        for item in node:
+                            _collect(item)
+
+                _collect(plan_for_runner)
+                plan_for_runner["policy_rules"] = [{
+                    "effect": "permit",
+                    "actions": sorted(set(cmds)) or ["*"],
+                    "principals": ["agent", "*"],
+                    "surfaces": ["*"],
+                }]
             expected_plan_digest = cc.compute_plan_digest_sha256(plan_for_runner["approved_items"])
             if not cc._safe_digest_eq(lease.plan_digest_sha256, expected_plan_digest):
                 # Align with CampaignApprovalLease sealed directly over task_dict["waves"]
