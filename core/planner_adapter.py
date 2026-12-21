@@ -596,6 +596,18 @@ class HttpBYOKPlanner:
         return plan_obj
 
 
+def poll_background_agent_run(state: str) -> dict[str, Any]:
+    from core.ephemeral_token_broker import poll_background_run
+
+    return poll_background_run(state)
+
+
+def scrub_planner_error(message: str, *, secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+    from core.ephemeral_token_broker import scrub_provider_error
+
+    return scrub_provider_error(message, secrets=secrets)
+
+
 def create_planner(
     provider_id: str,
     *,

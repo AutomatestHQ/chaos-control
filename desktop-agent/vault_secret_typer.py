@@ -1,0 +1,64 @@
+"""Out-of-band vault secret typing bound to the focused origin (#144)."""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+from urllib.parse import quote, urlsplit
+
+SECRET_ORIGIN_MISMATCH = "SECRET_ORIGIN_MISMATCH"
+
+
+def _origin_ok(focused: str, allowed: str) -> bool:
+    a = urlsplit(str(focused or "").strip())
+    b = urlsplit(str(allowed or "").strip())
+    return (
+        (a.scheme or "").lower() == (b.scheme or "").lower()
+        and (a.hostname or "").lower().rstrip(".") == (b.hostname or "").lower().rstrip(".")
+        and bool(a.hostname)
+    )
+
+
+def type_vault_secret(
+    *,
+    secret: str,
+    focused_origin: str,
+    allowed_origin: str,
+    typer: Callable[[str], Any],
+) -> dict[str, Any]:
+    if not _origin_ok(focused_origin, allowed_origin):
+        return {"ok": False, "error_code": SECRET_ORIGIN_MISMATCH, "typed": False}
+    typer(str(secret))
+    return {"ok": True, "typed": True, "origin": allowed_origin}
+
+
+def redact_secret_encodings(text: str, secret: str) -> str:
+    out = str(text or "")
+    raw = str(secret or "")
+    if not raw:
+        return out
+    blob = raw.encode("utf-8")
+    variants = {
+        raw,
+        quote(raw, safe=""),
+        quote(raw, safe="/"),
+        blob.hex(),
+        blob.hex().upper(),
+        "".join(f"%{b:02x}" for b in blob),
+        "".join(f"%{b:02X}" for b in blob),
+    }
+    for item in sorted(variants, key=len, reverse=True):
+        if item:
+            out = out.replace(item, "[REDACTED]")
+    return out
+
+
+def mask_password_bboxes(frame: bytearray | bytes, boxes: list[tuple[int, int, int, int]], *, width: int) -> bytes:
+    buf = bytearray(frame)
+    stride = max(1, int(width))
+    for x, y, w, h in boxes:
+        for row in range(max(0, y), max(0, y) + max(0, h)):
+            start = row * stride + max(0, x)
+            end = min(len(buf), start + max(0, w))
+            if 0 <= start < len(buf):
+                buf[start:end] = b"\x00" * (end - start)
+    return bytes(buf)

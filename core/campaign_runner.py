@@ -59,6 +59,7 @@ def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
 
     validator = ThreeDLeasePreflightValidator()
     guard = McpSocketExecPolicyGuard()
+    from core.render_worker_supervisor import reject_unauthenticated_render_bind
 
     def deny_3d(decision: dict[str, Any]) -> None:
         if not decision.get("ok"):
@@ -75,6 +76,12 @@ def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
             )
 
     deny_3d(validator.validate(req))
+    render = reject_unauthenticated_render_bind(req)
+    if not render.get("ok"):
+        raise cc.ChaosSecurityError(
+            str(render.get("error_code") or "DENY_RENDER_BIND"),
+            "Unauthenticated all-interface render bind denied",
+        )
     for node in _iter_plan_dicts(req):
         if any(k in node for k in ("capability", "model", "checkpoint", "template", "estimated_peak_vram_mib", "vram_mib")):
             deny_3d(validator.validate(node))
@@ -85,6 +92,12 @@ def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
         has_port_env = any(str(key).lower() == "port" for key in env)
         if any(k in node for k in ("command", "args", "argv", "port", "url", "socket")) or has_port_env:
             deny_mcp(guard.validate(node))
+        render_node = reject_unauthenticated_render_bind(node)
+        if not render_node.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(render_node.get("error_code") or "DENY_RENDER_BIND"),
+                "Unauthenticated all-interface render bind denied",
+            )
 
 
 def _iter_plan_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
@@ -382,6 +395,14 @@ class CampaignRunner:
 
     def __init__(self, budget_guard: cc.ApprovalBudgetGuard | None = None) -> None:
         self.budget_guard = budget_guard or cc.ApprovalBudgetGuard()
+        self.token_broker = None
+        self.billing_complete_fn: Callable[[], Any] | None = None
+
+    def _lease_exit_billing_stop(self) -> None:
+        if self.billing_complete_fn is not None:
+            self.billing_complete_fn()
+        if self.token_broker is not None:
+            self.token_broker.teardown_all()
 
     def investigate(
         self,
@@ -414,6 +435,7 @@ class CampaignRunner:
             if ephemeral_bg and not stop_bg_invoked and stop_bg_fn is not None:
                 stop_bg_fn()
                 stop_bg_invoked = True
+            self._lease_exit_billing_stop()
 
         return {
             "ok": True,
@@ -920,6 +942,7 @@ class CampaignRunner:
                 stop_bg_fn()
                 stop_bg_calls += 1
             finally:
+                self._lease_exit_billing_stop()
                 SESSION_LOCKS.release(lock_id)
                 for act in executed_actions:
                     _safe_audit(

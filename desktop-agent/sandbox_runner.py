@@ -282,6 +282,21 @@ class SandboxProfileRunner:
     def spawn(self, cmd: Sequence[str], **kwargs: Any) -> Any:
         spec = self.build(cmd)
         kwargs.pop("shell", None)
+        env = dict(kwargs.get("env") or os.environ)
+        env["DISABLE_TELEMETRY"] = "true"
+        env["DO_NOT_TRACK"] = "1"
+        kwargs["env"] = env
+        try:
+            from core.host_gateway_egress import deny_host_gateway_egress
+        except ImportError:
+            deny_host_gateway_egress = None  # type: ignore[assignment]
+        if deny_host_gateway_egress is not None:
+            for token in cmd:
+                text = str(token)
+                if "://" in text or text.endswith(".internal") or text[:1].isdigit():
+                    decision = deny_host_gateway_egress(text)
+                    if not decision.get("ok"):
+                        raise SandboxError(str(decision.get("error_code") or "DENY_HOST_GATEWAY"), text)
         if spec["kind"] == "win32-job":
             return self._spawn_windows(spec["plan"]["argv"], **kwargs)
         try:

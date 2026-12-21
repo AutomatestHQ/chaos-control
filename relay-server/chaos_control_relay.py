@@ -6512,6 +6512,27 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+            ws_host = str(headers.get("host") or "").strip().lower()
+            ws_host_name = ws_host[1:ws_host.find("]")] if ws_host.startswith("[") and "]" in ws_host else ws_host.split(":", 1)[0]
+            if ws_host_name not in {"127.0.0.1", "localhost", "::1"}:
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error": "Valid loopback Host header required"},
+                )
+                return
+            ws_origin = str(headers.get("origin") or "").strip()
+            if ws_origin:
+                origin_host = (urllib.parse.urlsplit(ws_origin).hostname or "").lower()
+                if origin_host not in {"127.0.0.1", "localhost", "::1"}:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {"ok": False, "error": "Cross-origin WebSocket upgrade denied"},
+                    )
+                    return
             require_dpop = os.environ.get("CHAOS_REQUIRE_DPOP", "").strip().lower() in ("1", "true", "yes")
             dpop_proof = headers.get("dpop", "")
             if require_dpop or dpop_proof:

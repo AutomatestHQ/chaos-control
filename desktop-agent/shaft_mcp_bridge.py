@@ -2660,6 +2660,18 @@ class BrowserSessionManager:
                 "BROWSER_SCHEME_FORBIDDEN",
                 f"Disallowed browser URL scheme {parsed.scheme!r} (allowed: http, https, about)",
             )
+        from browser_domain_guard import authorize_browser_url
+
+        guarded = authorize_browser_url(
+            clean,
+            allowed_domains=getattr(self, "allowed_domains", None),
+            prohibited_domains=getattr(self, "prohibited_domains", None),
+        )
+        if not guarded.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(guarded.get("error_code") or "BROWSER_DOMAIN_DENIED"),
+                str(guarded.get("reason") or "browser domain denied"),
+            )
         if not self.active:
             self.open_session(headless=self.headless)
 
