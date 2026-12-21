@@ -39,6 +39,33 @@ class WormAccessAuditTests(unittest.TestCase):
             fourth = resumed.append("access", {"decision": "DENY", "denial_layer": "LEASE_POLICY"})
             self.assertEqual(fourth["prev_record_sha256"], third["record_sha256"])
 
+    def test_relay_401_writes_perimeter_worm_deny(self) -> None:
+        relay_dir = str(REPO_ROOT / "relay-server")
+        if relay_dir not in sys.path:
+            sys.path.insert(0, relay_dir)
+        import chaos_control_relay as relay
+
+        with tempfile.TemporaryDirectory() as td:
+            audit_path = Path(td) / "relay-access.jsonl"
+            previous = os.environ.get("CHAOS_RELAY_AUDIT_PATH")
+            os.environ["CHAOS_RELAY_AUDIT_PATH"] = str(audit_path)
+            try:
+                relay._audit_access_deny(error="Unauthorized", path="/rpc")
+            finally:
+                if previous is None:
+                    os.environ.pop("CHAOS_RELAY_AUDIT_PATH", None)
+                else:
+                    os.environ["CHAOS_RELAY_AUDIT_PATH"] = previous
+            self.assertTrue(audit_path.is_file())
+            mode = stat.S_IMODE(os.lstat(audit_path).st_mode)
+            self.assertEqual(mode, 0o600)
+            rec = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[0])
+            payload = rec.get("data") if isinstance(rec.get("data"), dict) else rec
+            self.assertEqual(payload["decision"], "DENY")
+            self.assertEqual(payload["denial_layer"], "PERIMETER_TRANSPORT")
+            self.assertEqual(payload["error"], "Unauthorized")
+            self.assertEqual(payload["path"], "/rpc")
+
 
 if __name__ == "__main__":
     unittest.main()

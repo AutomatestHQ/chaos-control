@@ -81,6 +81,7 @@ def _load_sibling_module(mod_name: str, filename: str) -> Any:
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -90,6 +91,7 @@ DesktopBatchExecutor = _bridge.DesktopBatchExecutor
 _shaft_client_mod = _load_sibling_module("chaos_desktop_shaft_mcp_client", "shaft_mcp_client.py")
 _guide_hud_mod = _load_sibling_module("chaos_desktop_guide_hud", "guide_hud.py")
 _ios_companion_mod = _load_sibling_module("chaos_desktop_ios_companion", "ios_companion.py")
+_acp_mux_mod = _load_sibling_module("chaos_desktop_acp_worker_mux", "acp_worker_mux.py")
 
 MAX_BATCH_TIMEOUT_MS = 300_000
 MIN_BATCH_TIMEOUT_MS = 1_000
@@ -1110,6 +1112,40 @@ class StandaloneDesktopDaemon:
             if parsed_ws.scheme in ("ws", "wss") and parsed_ws.netloc:
                 http_scheme = "https" if parsed_ws.scheme == "wss" else "http"
                 self.relay_url = f"{http_scheme}://{parsed_ws.netloc}"
+        self.acp_mux = None
+        self.acp_mux_started = False
+        self.start_worker_mux()
+
+    def start_worker_mux(self) -> dict[str, Any]:
+        """Start the zero-port ACP multiplexer runtime used by live daemon turns."""
+        override = os.environ.get("CHAOS_ACP_MUX_DIR", "").strip()
+        runtime = Path(override) if override else (Path.home() / ".chaos-control" / "acp-mux")
+        runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.acp_mux_log = runtime / "mux.jsonl"
+        self.acp_mux_blobs = runtime / "blobs"
+        self.acp_mux_blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.acp_mux_started = _acp_mux_mod is not None
+        return {
+            "ok": self.acp_mux_started,
+            "started": self.acp_mux_started,
+            "profiles": sorted(getattr(_acp_mux_mod, "PROFILES", {}) or {}),
+        }
+
+    def open_acp_worker(self, profile: str, lease: Any, *, transport: Any | None = None) -> Any:
+        if _acp_mux_mod is None:
+            raise cc.ChaosSecurityError("ACP_MUX_UNAVAILABLE", "acp_worker_mux is not installed")
+        if not self.acp_mux_started:
+            self.start_worker_mux()
+        if transport is None:
+            raise cc.ChaosSecurityError("ACP_TRANSPORT_REQUIRED", "live worker spawn requires a sandbox transport")
+        self.acp_mux = _acp_mux_mod.AcpWorkerMux(
+            profile,
+            transport,
+            lease,
+            log_path=self.acp_mux_log,
+            blob_dir=self.acp_mux_blobs,
+        )
+        return self.acp_mux
 
     def close_clients(self) -> None:
         for obj in (self.guide_hud, self.shaft_client):
@@ -1341,6 +1377,16 @@ class StandaloneDesktopDaemon:
             locked = False
             wave_snap = None
             try:
+                mcp_desc = raw_doc.get("mcp_server") or raw_doc.get("mcp_descriptor")
+                if mcp_desc:
+                    from core.mcp_exec_guard import McpSocketExecPolicyGuard
+
+                    mcp_decision = McpSocketExecPolicyGuard().validate(mcp_desc)
+                    if not mcp_decision.get("ok"):
+                        raise cc.ChaosSecurityError(
+                            str(mcp_decision.get("error_code") or "DENY_MCP_RAW_EXEC_SOCKET"),
+                            "MCP raw-exec or unpinned launcher denied",
+                        )
                 from core.session_lock import SessionLockError, session_lock_id
                 from core.state_store import SESSION_LOCKS
 
@@ -1470,6 +1516,7 @@ class StandaloneDesktopDaemon:
             )
             ws_task = asyncio.create_task(ws_client.run_forever(stop_event=stop_event))
         try:
+            self.start_worker_mux()
             interval = max(0.2, poll_interval_s)
             while stop_event is None or not stop_event.is_set():
                 await self._run_on_exec_thread(self.process_queue_once)

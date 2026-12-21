@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [4.0.0] - 2026-12-21
 
-Published as signed tag `v4.0.0` at commit `1c48df7` with GitHub Release assets and `SHA256SUMS.txt` (`#44`). Android `versionCode` bumps from `34` to `35`. The owner closed physical-check issues `#47` and `#48`, and umbrella `#31`, as completed on 2026-12-21, then instructed publish. Public-launch epic `#46` stays open.
+Published as signed tag `v4.0.0` at commit `1c48df7` with GitHub Release assets and `SHA256SUMS.txt` (`#44`). Android `versionCode` bumps from `34` to `35`. The owner closed physical-check issues `#47` and `#48`, and umbrella `#31`, as completed on 2026-12-21, then instructed publish. Public-launch epic `#46` is closed. Legacy `MohabMohie/chaos-control` stays private and is archived permanently.
 
 ### Breaking Changes
 
@@ -16,13 +16,14 @@ Published as signed tag `v4.0.0` at commit `1c48df7` with GitHub Release assets 
 
 ### Added
 
-- **v4.2 zero-trust, sandbox, and capture waves (mega PR `#136`; owner closed `#31`/`#47`/`#48` on 2026-12-21; `v4.0.0` published; `#46` stays open):**
+- **v4.2 zero-trust, sandbox, and capture waves (mega PR `#136`; owner closed `#31`/`#47`/`#48` on 2026-12-21; `v4.0.0` published; `#46` closed):**
   - RFC 9449 DPoP proofs, derived node HMAC tokens, PAM Entitlement/Grant split, Cedar forbid>permit, WORM hash-chained audit, MCP Host DNS-rebinding `403`, AIMD/redirect guards (`#128`).
   - Cross-OS sandbox runner, ACP stdio multiplexer, permission-subset invariant, session resurrection, PTY/ConPTY backpressure (`#126`).
   - HUD-excluded capture backends with fail-closed non-local OS grabs, mobile streaming TTL, playbook actCache, Android spatial selectors and canonical window-root order (`#79`).
   - Live-path follow-up: 64-bit MIT-SHM capture, WebSocket DPoP, entitlement permits on seal/run, fail-closed action policy, persistent session locks, WORM chain reload, sandboxed `cli.exec_scoped`, and daemon wave/session wiring.
   - Sandbox preflight probes bwrap when AppArmor userns restriction is on, and CI enables bubblewrap so scoped CLI tests run inside the sandbox.
-- **v4.1 live desktop, graph, supply-chain, and NLE guardrails (mega PR; owner closed `#31`/`#47`/`#48` on 2026-12-21; `v4.0.0` published; `#46` stays open):**
+  - Remaining-wave follow-up: relay HTTP `401` denials append WORM `PERIMETER_TRANSPORT` audit records (`#128`); the desktop daemon starts the ACP worker mux runtime (`#126`); Win32 HUD capture applies `WDA_EXCLUDEFROMCAPTURE` and macOS/Wayland grabs stay fail-closed without verified exclusion (`#79`); upfront 3D SPDX/VRAM lease admission and MCP raw-exec socket policy (`#139`).
+- **v4.1 live desktop, graph, supply-chain, and NLE guardrails (mega PR; owner closed `#31`/`#47`/`#48` on 2026-12-21; `v4.0.0` published; `#46` closed):**
   - Dual-slot QR pairing helpers, `--status-json`, and `--simulate-mobile-peer` (`#77`).
   - AG-UI interrupt-to-lease bridge and relay `require_user_confirmation` mapping (`#78`).
   - HUD-excluded capture, scene_revision fencing, physical takeover, ADR-007 confirm gate (`#81`–`#84`).

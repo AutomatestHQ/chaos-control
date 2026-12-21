@@ -4232,6 +4232,16 @@ class DesktopBatchExecutor:
             revoked_spkis=revoked_spkis,
             now_ms=now_ms,
         )
+        mcp_desc = task_dict.get("mcp_server") or task_dict.get("mcp_descriptor")
+        if mcp_desc:
+            from core.mcp_exec_guard import McpSocketExecPolicyGuard
+
+            mcp_decision = McpSocketExecPolicyGuard().validate(mcp_desc)
+            if not mcp_decision.get("ok"):
+                raise cc.ChaosSecurityError(
+                    str(mcp_decision.get("error_code") or "DENY_MCP_RAW_EXEC_SOCKET"),
+                    "MCP raw-exec or unpinned launcher denied",
+                )
         env_phase = str(envelope_v3.get("phase") or "").strip().upper()
         stop_bg = bool(
             task_dict.get(

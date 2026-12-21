@@ -72,6 +72,56 @@ except Exception:  # pragma: no cover - standalone relay keeps bearer auth when 
 
 _DPOP_REPLAY = _dpop.ReplayCache() if _dpop is not None else None
 
+try:
+    from core.audit_log import CampaignAuditLog as _CampaignAuditLog
+except Exception:  # pragma: no cover - standalone relay keeps a local hash chain
+    _CampaignAuditLog = None  # type: ignore[assignment]
+
+_ACCESS_AUDIT_LOCK = threading.Lock()
+_ACCESS_AUDIT_PREV = "0" * 64
+
+
+def _access_audit_path() -> Path:
+    raw = os.environ.get("CHAOS_RELAY_AUDIT_PATH", "").strip()
+    if raw:
+        return Path(raw)
+    return Path(tempfile.gettempdir()) / "chaos-control-relay-access.jsonl"
+
+
+def _audit_access_deny(*, error: str, path: str, denial_layer: str = "PERIMETER_TRANSPORT") -> None:
+    """Append a 0600 hash-chained DENY record. Never swallow the typed 401."""
+    global _ACCESS_AUDIT_PREV
+    record = {
+        "decision": "DENY",
+        "denial_layer": denial_layer,
+        "error": error,
+        "path": path,
+        "blast_radius": "PHASE0_READ",
+    }
+    try:
+        if _CampaignAuditLog is not None:
+            _CampaignAuditLog(_access_audit_path()).append("access", record)
+            return
+        dest = _access_audit_path()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with _ACCESS_AUDIT_LOCK:
+            payload = dict(record)
+            payload["prev_record_sha256"] = _ACCESS_AUDIT_PREV
+            line = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            digest = hashlib.sha256(line.encode("utf-8")).hexdigest()
+            payload["record_sha256"] = digest
+            with dest.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, sort_keys=True) + "\n")
+            os.chmod(dest, 0o600)
+            _ACCESS_AUDIT_PREV = digest
+    except (OSError, ValueError, TypeError):
+        return
+
+
+async def _deny_unauthorized(writer: Any, error: str, path: str) -> None:
+    _audit_access_deny(error=error, path=path, denial_layer="PERIMETER_TRANSPORT")
+    await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": error})
+
 VERSION = "1.3.0"
 RELAY_VERSION = VERSION
 BLIND_E2EE_PROFILE = "1.2.0"
@@ -6456,7 +6506,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             dpop_proof = headers.get("dpop", "")
             if require_dpop or dpop_proof:
                 if _dpop is None or _DPOP_REPLAY is None:
-                    await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "DPOP_UNAVAILABLE"})
+                    await _deny_unauthorized(writer, "DPOP_UNAVAILABLE", path)
                     return
                 try:
                     host = headers.get("host", "127.0.0.1")
@@ -6476,7 +6526,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     )
                 except Exception as exc:
                     code = getattr(exc, "code", "DPOP_INVALID")
-                    await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": code})
+                    await _deny_unauthorized(writer, str(code), path)
                     return
             sec_key = headers.get("sec-websocket-key", "").strip()
             try:
@@ -6563,14 +6613,14 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     drain_timeout_s=0.25,
                 )
             else:
-                await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "Unauthorized"})
+                await _deny_unauthorized(writer, "Unauthorized", path)
             return
 
         require_dpop = os.environ.get("CHAOS_REQUIRE_DPOP", "").strip().lower() in ("1", "true", "yes")
         dpop_proof = headers.get("dpop", "")
         if require_dpop or dpop_proof:
             if _dpop is None or _DPOP_REPLAY is None:
-                await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "DPOP_UNAVAILABLE"})
+                await _deny_unauthorized(writer, "DPOP_UNAVAILABLE", path)
                 return
             try:
                 host = headers.get("host", "127.0.0.1")
@@ -6584,7 +6634,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 )
             except Exception as exc:
                 code = getattr(exc, "code", "DPOP_INVALID")
-                await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": code})
+                await _deny_unauthorized(writer, str(code), path)
                 return
 
         if path == "/health" and method == "GET":

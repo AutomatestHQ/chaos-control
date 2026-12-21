@@ -68,6 +68,8 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/transport_guards.py",
     "core/recipe_verifier.py",
     "core/session_lock.py",
+    "core/three_d_lease.py",
+    "core/mcp_exec_guard.py",
     "security/dpop.py",
     "security/node_tokens.py",
     "desktop-agent/acp_worker_mux.py",

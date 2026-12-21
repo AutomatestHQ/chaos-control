@@ -47,7 +47,7 @@ Distilled from tracking issue `#45` (research baseline `2026-12-19`) and updated
 | P2 | OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`), docstring refresh, competitor matrix | `#60`, `#45` | **Delivered** (Round 5 prep) |
 | Gate | Physical One UI / Android 16 `display_group: 0` & Chrome `Theme.NoDisplay` checks | `#47`, `#48` | **Closed** (owner completed 2026-12-21; code landed in PRs `#54`/`#55`/`#63`) |
 | Gate | Render dashboard cutover to `AutomatestHQ/chaos-control` (`rootDir: relay-server`) | `#57` | **Closed** (2026-12-20) |
-| Gate | Tag, owner sign-off, and publish `v4.0.0` GitHub Release | `#44`, `#46` | **Published** (signed tag `v4.0.0` and GitHub Release assets on 2026-12-21; `#46` stays open) |
+| Gate | Tag, owner sign-off, and publish `v4.0.0` GitHub Release | `#44`, `#46` | **Published** (signed tag `v4.0.0` and GitHub Release assets on 2026-12-21; `#46` closed; legacy `MohabMohie/chaos-control` archived private) |
 | Epic | Clean-room MuseDive capability umbrella | `#31` | **Closed** (owner completed 2026-12-21) |
 | Polish | Non-blocking Round 1–4 review follow-ups (NFKC task keys, `rawItems` buffer, UIA filter, planner/MCP caps) | `#62`, `#64`, `#68`, `#70` | **Closed** (PR `#73`) |
 
