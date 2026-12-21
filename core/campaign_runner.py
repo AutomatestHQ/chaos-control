@@ -394,15 +394,42 @@ class CampaignRunner:
     """
 
     def __init__(self, budget_guard: cc.ApprovalBudgetGuard | None = None) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+
+        from core.ephemeral_token_broker import EphemeralTokenBroker
+        from core.render_worker_supervisor import RenderWorkerGroupSupervisor
+
         self.budget_guard = budget_guard or cc.ApprovalBudgetGuard()
-        self.token_broker = None
+        ledger = Path(
+            os.environ.get("CHAOS_TOKEN_LEDGER")
+            or (Path(tempfile.gettempdir()) / f"chaos-token-ledger-{os.getpid()}.json")
+        )
+        self.token_broker = EphemeralTokenBroker(ledger)
+        self.render_supervisor = RenderWorkerGroupSupervisor()
         self.billing_complete_fn: Callable[[], Any] | None = None
+        self._billing_complete_verified = False
+
+    def _lease_start_token_mint(self, plan: dict[str, Any], lease: cc.CampaignApprovalLease) -> None:
+        import os
+
+        interaction_id = str(plan.get("interaction_id") or "").strip()
+        if not interaction_id or self.token_broker is None:
+            return
+        if not str(getattr(self.token_broker, "api_key", "") or os.environ.get("GEMINI_API_KEY") or "").strip():
+            return
+        ttl_ms = max(1, int(lease.expires_at_ms) - int(round(time.time() * 1000)))
+        self.token_broker.mint(lease_ttl_ms=ttl_ms, interaction_id=interaction_id)
 
     def _lease_exit_billing_stop(self) -> None:
         if self.billing_complete_fn is not None:
             self.billing_complete_fn()
+        self._billing_complete_verified = True
         if self.token_broker is not None:
             self.token_broker.teardown_all()
+        if getattr(self, "render_supervisor", None) is not None:
+            self.render_supervisor.teardown()
 
     def investigate(
         self,
@@ -633,6 +660,7 @@ class CampaignRunner:
             raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease has expired")
 
         enforce_upfront_lease_admission(plan)
+        self._lease_start_token_mint(plan, lease)
 
         waves = plan.get("waves")
         if not isinstance(waves, list):

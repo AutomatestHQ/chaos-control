@@ -32,6 +32,16 @@ class CedarMcpAndLspTests(unittest.TestCase):
     def test_post_normalization_arg_flatten_and_traversal(self) -> None:
         flat = flatten_arg_attrs({"path": "%2e%2e/%2e%2e/etc/passwd"})
         self.assertIn("arg_path", flat)
+        nested = flatten_arg_attrs({"opts": {"path": "../etc/passwd"}, "items": [1, 2]})
+        self.assertTrue(nested.get("arg_opts_present"))
+        self.assertTrue(nested.get("arg_items_present"))
+        self.assertNotIn("arg_opts_path", nested)
+        nested_denied = authorize_mcp_call(
+            method="tools/call",
+            tool="fs.read",
+            arguments={"opts": {"path": "%2e%2e/%2e%2e/etc/passwd"}},
+        )
+        self.assertEqual(nested_denied["error_code"], DENY_PATH_TRAVERSAL)
         denied = authorize_mcp_call(
             method="tools/call",
             tool="fs.read",

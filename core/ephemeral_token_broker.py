@@ -23,12 +23,25 @@ class EphemeralTokenBroker:
         *,
         opener: Callable[..., Any] | None = None,
         clock_ms: Callable[[], int] | None = None,
-        mint_url: str = "https://localhost.invalid/v1/auth_tokens",
+        mint_url: str = "https://generativelanguage.googleapis.com/v1beta/interactions",
+        api_key: str | None = None,
     ) -> None:
         self.ledger_path = Path(ledger_path)
         self._opener = opener or urllib.request.urlopen
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self.mint_url = mint_url
+        self.api_key = api_key if api_key is not None else str(os.environ.get("GEMINI_API_KEY") or "")
+
+    def _auth_headers(self, *, content_type: bool = False) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if content_type:
+            headers["Content-Type"] = "application/json"
+        key = str(self.api_key or "").strip()
+        if key:
+            headers["x-goog-api-key"] = key
+        if "key=" in str(self.mint_url).lower():
+            raise RuntimeError("API key must not appear in the mint URL")
+        return headers
 
     def _load(self) -> dict[str, Any]:
         raw = read_regular_file(self.ledger_path, limit=1_048_576)
@@ -53,11 +66,14 @@ class EphemeralTokenBroker:
         if ttl <= 0:
             raise ValueError("lease_ttl_ms must be positive")
         body = json.dumps({"ttl_ms": ttl, "interaction_id": interaction_id}).encode("utf-8")
+        mint_url = self.mint_url.rstrip("/")
+        if interaction_id and "/auth_tokens" not in mint_url:
+            mint_url = f"{mint_url}/{interaction_id}/auth_tokens"
         req = urllib.request.Request(
-            self.mint_url,
+            mint_url,
             data=body,
             method="POST",
-            headers={"Content-Type": "application/json"},
+            headers=self._auth_headers(content_type=True),
         )
         with self._opener(req, timeout=10) as resp:
             minted = json.loads(resp.read().decode("utf-8"))
@@ -70,6 +86,7 @@ class EphemeralTokenBroker:
             "interaction_id": interaction_id,
             "expires_at_ms": now + ttl,
             "revoked": False,
+            "revoke_uri": mint_url.rstrip("/") + "/" + token,
         }
         self._save(ledger)
         return {"token": token, "ttl_ms": ttl, "expires_at_ms": now + ttl}
@@ -78,8 +95,15 @@ class EphemeralTokenBroker:
         tok = str(token or "")
         if not tok:
             raise ValueError("token required")
-        url = self.mint_url.rstrip("/") + "/" + tok
-        req = urllib.request.Request(url, method="DELETE")
+        ledger = self._load()
+        meta = ledger["tokens"].get(tok) if isinstance(ledger.get("tokens"), dict) else None
+        url = ""
+        if isinstance(meta, dict):
+            url = str(meta.get("revoke_uri") or "")
+        if not url:
+            base = self.mint_url.rstrip("/")
+            url = base + "/" + tok
+        req = urllib.request.Request(url, method="DELETE", headers=self._auth_headers())
         try:
             with self._opener(req, timeout=10) as resp:
                 resp.read()
@@ -108,6 +132,7 @@ BACKGROUND_STATES = (
     "queued",
     "in_progress",
     "requires_action",
+    "requires_continuation",
     "completed",
     "failed",
     "cancelled",

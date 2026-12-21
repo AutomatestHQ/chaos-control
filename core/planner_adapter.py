@@ -553,6 +553,19 @@ class HttpBYOKPlanner:
         observation: dict[str, Any],
         tools: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        bg_state = ""
+        if isinstance(observation, dict):
+            bg_state = str(observation.get("background_state") or observation.get("agent_state") or "").strip()
+        if bg_state:
+            decision = poll_background_agent_run(bg_state)
+            if decision.get("action") == "SKIPPED_LEFT_UNTOUCHED":
+                return {
+                    "ok": True,
+                    "action": "SKIPPED_LEFT_UNTOUCHED",
+                    "background_state": bg_state,
+                    "mid_run_prompt": False,
+                    "max_approvals": 1,
+                }
         endpoint, body = self._endpoint_and_body(goal=goal, observation=observation, tools=tools)
         headers = _build_auth_headers(self.profile, self._api_key)
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -578,12 +591,14 @@ class HttpBYOKPlanner:
                 print(f"[planner_adapter] http_error_body_read: {type(exc).__name__}", file=sys.stderr, flush=True)
                 detail = ""
             safe_detail = redact_secrets(detail, extra_secrets=extra_sec)[:240]
-            raise PlannerError("PROVIDER_HTTP_ERROR", f"HTTP {he.code} from {self.profile.provider_id}: {safe_detail}") from None
+            scrubbed = scrub_planner_error(safe_detail, secrets=extra_sec)
+            raise PlannerError("PROVIDER_HTTP_ERROR", f"HTTP {he.code} from {self.profile.provider_id}: {scrubbed['message']}") from None
         except PlannerError:
             raise
         except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
             safe_err = redact_secrets(str(exc), extra_secrets=extra_sec)[:240]
-            raise PlannerError("PROVIDER_TRANSPORT_ERROR", f"{self.profile.provider_id} request failed: {safe_err}") from None
+            scrubbed = scrub_planner_error(safe_err, secrets=extra_sec)
+            raise PlannerError("PROVIDER_TRANSPORT_ERROR", f"{self.profile.provider_id} request failed: {scrubbed['message']}") from None
         try:
             doc = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError):

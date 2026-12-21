@@ -30,22 +30,35 @@ def normalize_mcp_value(value: Any) -> Any:
 
 
 def flatten_arg_attrs(arguments: dict[str, Any] | None) -> dict[str, Any]:
-    """Flatten normalized MCP arguments onto Cedar `arg_*` attributes."""
+    """Flatten normalized MCP arguments onto Cedar `arg_*` attributes.
+
+    Scalars become `arg_<key>`. Nested objects and arrays become `arg_<key>_present`.
+    """
     flat: dict[str, Any] = {}
-
-    def walk(prefix: str, node: Any) -> None:
-        if isinstance(node, dict):
-            for key, val in node.items():
-                walk(f"{prefix}_{key}" if prefix else f"arg_{key}", val)
-            return
-        if isinstance(node, list):
-            for idx, val in enumerate(node):
-                walk(f"{prefix}_{idx}", val)
-            return
-        flat[prefix] = node
-
-    walk("", normalize_mcp_value(dict(arguments or {})))
+    normalized = normalize_mcp_value(dict(arguments or {}))
+    if not isinstance(normalized, dict):
+        return flat
+    for key, val in normalized.items():
+        attr = f"arg_{key}"
+        if isinstance(val, (dict, list)):
+            flat[f"{attr}_present"] = True
+        else:
+            flat[attr] = val
     return flat
+
+
+def _iter_normalized_strings(node: Any) -> list[str]:
+    found: list[str] = []
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            found.append(cur)
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return found
 
 
 def deny_inexact_numbers(arguments: Any) -> dict[str, Any] | None:
@@ -117,8 +130,12 @@ def authorize_mcp_call(
     inexact = deny_inexact_numbers(arguments)
     if inexact:
         return inexact
+    normalized = normalize_mcp_value(dict(arguments or {}))
     flat = flatten_arg_attrs(arguments)
-    traversal = deny_normalized_path_traversal(flat)
+    traversal_attrs = dict(flat)
+    for idx, text in enumerate(_iter_normalized_strings(normalized)):
+        traversal_attrs[f"nested_{idx}"] = text
+    traversal = deny_normalized_path_traversal(traversal_attrs)
     if traversal:
         return traversal
     hint = cached_hint(tool)

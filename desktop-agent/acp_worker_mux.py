@@ -131,23 +131,41 @@ class Transport(Protocol):
 class SubprocessTransport:
     """Pipes-only transport. Spawned through a SandboxProfileRunner (never unsandboxed)."""
 
-    def __init__(self, proc: Any) -> None:
+    def __init__(self, proc: Any, *, workspace_lock: Any = None, retry: Any = None) -> None:
         self.proc = proc
+        self._workspace_lock = workspace_lock
+        self._retry = retry
+        self._started = time.monotonic()
         self._q: queue.Queue[bytes | None] = queue.Queue(maxsize=1024)
         self._reader = threading.Thread(target=self._pump, name="acp-stdout", daemon=True)
         self._reader.start()
 
     @classmethod
     def spawn(cls, profile: WorkerProfile, sandbox: Any, *, cwd: str | None = None, env: dict | None = None) -> "SubprocessTransport":
-        proc = sandbox.spawn(
-            list(profile.argv),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            cwd=cwd,
-            env=env,
-        )
-        return cls(proc)
+        from core.lsp_worker_lifecycle import LspWorkspaceLock, StdioWorkerRetry, lsp_launch_env
+
+        data_dir = Path(cwd) if cwd else Path.cwd()
+        lock = LspWorkspaceLock(data_dir / ".chaos-lsp-data")
+        acquired = lock.acquire(blocking=False)
+        if not acquired.get("ok"):
+            raise RuntimeError(str(acquired.get("error_code") or "WORKSPACE_LOCK_BUSY"))
+        launch_env = lsp_launch_env(env)
+        retry = StdioWorkerRetry()
+        try:
+            proc = sandbox.spawn(
+                list(profile.argv),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=cwd,
+                env=launch_env,
+            )
+        except Exception:
+            retry.mark_failure()
+            lock.release()
+            raise
+        retry.mark_healthy()
+        return cls(proc, workspace_lock=lock, retry=retry)
 
     def _pump(self) -> None:
         try:
@@ -177,15 +195,28 @@ class SubprocessTransport:
 
     def wait(self, timeout: float) -> int | None:
         try:
-            return self.proc.wait(timeout=timeout)
+            rc = self.proc.wait(timeout=timeout)
+            if self._retry is not None:
+                self._retry.mark_healthy()
+            return rc
         except subprocess.TimeoutExpired:
             return None
 
     def kill(self) -> None:
+        from core.lsp_worker_lifecycle import wait_after_exit
+
         try:
-            self.proc.kill()
-        except OSError:
-            pass
+            wait_after_exit(self.proc, terminate=self.proc.kill)
+        except Exception:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+        if self._workspace_lock is not None:
+            try:
+                self._workspace_lock.release()
+            except Exception:
+                pass
 
 
 @dataclass

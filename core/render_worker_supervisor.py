@@ -88,12 +88,15 @@ class RenderWorkerGroupSupervisor:
         self._workers: list[Any] = []
         self._pgids: list[int] = []
 
-    def spawn(self, argv: Sequence[str], *, env: dict[str, str] | None = None) -> Any:
+    def spawn(self, argv: Sequence[str], *, env: dict[str, str] | None = None, **kwargs: Any) -> Any:
+        kwargs.pop("shell", None)
+        kwargs.pop("start_new_session", None)
         proc = self._popen(
             list(argv),
             shell=False,
             start_new_session=True,
             env=scoped_render_env(env),
+            **kwargs,
         )
         self._workers.append(proc)
         try:

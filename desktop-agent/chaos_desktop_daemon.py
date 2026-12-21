@@ -1762,6 +1762,14 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--nickname is required unless --status-json or --simulate-mobile-peer")
 
     roots = args.workspace_root or [str(Path.cwd())]
+    try:
+        from browser_watchdog import sweep_unlocked_profile
+
+        profile_root = Path(os.environ.get("CHAOS_BROWSER_PROFILE") or (Path.home() / ".chaos-control" / "browser-profile"))
+        if profile_root.exists():
+            sweep_unlocked_profile(profile_root)
+    except Exception:
+        pass
     explicit_sec = os.environ.get(args.relay_secret_env, "").strip()
     daemon = StandaloneDesktopDaemon(
         nickname=args.nickname,

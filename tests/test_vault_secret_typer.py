@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import base64
+import html
+import json
 import unittest
 from pathlib import Path
 from urllib.parse import quote
@@ -81,6 +84,9 @@ class VaultSecretTyperTests(unittest.TestCase):
             blob.hex().upper(),
             "".join(f"%{b:02x}" for b in blob),
             "".join(f"%{b:02X}" for b in blob),
+            base64.b64encode(blob).decode("ascii"),
+            json.dumps(secret)[1:-1],
+            html.escape(secret, quote=True),
         ]
         for sample in samples:
             redacted = typer.redact_secret_encodings(f"leak:{sample}:end", secret)

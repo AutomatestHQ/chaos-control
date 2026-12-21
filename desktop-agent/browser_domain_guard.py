@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 from typing import Any, Iterable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 BROWSER_DOMAIN_DENIED = "BROWSER_DOMAIN_DENIED"
 _BLOCKED_SCHEMES = frozenset({"file", "javascript", "data", "blob", "ftp"})
@@ -86,4 +86,5 @@ def authorize_browser_url(
 
 
 def intercept_redirect(current_url: str, location: str, **policy: Any) -> dict[str, Any]:
-    return authorize_browser_url(location, **policy)
+    joined = urljoin(str(current_url or ""), str(location or ""))
+    return authorize_browser_url(joined, **policy)

@@ -54,3 +54,17 @@ class BrowserDomainGuardTests(unittest.TestCase):
         )
         self.assertFalse(decision["ok"])
         self.assertEqual(decision["reason"], "prohibited")
+
+    def test_relative_redirect_is_joined_and_rechecked(self) -> None:
+        denied = guard.intercept_redirect(
+            "https://allowed.com/app",
+            "https://evil.example/steal",
+            allowed_domains=["allowed.com"],
+        )
+        self.assertFalse(denied["ok"])
+        ok = guard.intercept_redirect(
+            "https://allowed.com/app",
+            "/next",
+            allowed_domains=["allowed.com"],
+        )
+        self.assertTrue(ok["ok"], ok)

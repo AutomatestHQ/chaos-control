@@ -43,15 +43,18 @@ class EphemeralTokenBrokerTests(unittest.TestCase):
 
         def opener(req, timeout=10):
             calls.append(req.get_method())
+            self.assertEqual(req.get_header("X-goog-api-key"), "gem-test-key")
+            self.assertNotIn("key=", req.full_url)
             if req.get_method() == "POST":
                 body = json.loads(req.data.decode("utf-8"))
                 self.assertLessEqual(body["ttl_ms"], MAX_TOKEN_TTL_MS)
+                self.assertIn("/auth_tokens", req.full_url)
                 return _Resp({"token": "tok-1"})
             return _Resp({"ok": True})
 
         with tempfile.TemporaryDirectory() as td:
             ledger = Path(td) / "tokens.json"
-            broker = EphemeralTokenBroker(ledger, opener=opener, clock_ms=lambda: 1_000)
+            broker = EphemeralTokenBroker(ledger, opener=opener, clock_ms=lambda: 1_000, api_key="gem-test-key")
             minted = broker.mint(lease_ttl_ms=2_000_000, interaction_id="ix-1")
             self.assertEqual(minted["ttl_ms"], MAX_TOKEN_TTL_MS)
             mode = stat.S_IMODE(ledger.stat().st_mode)

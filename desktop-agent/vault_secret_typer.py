@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import html
+import json
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 
@@ -59,6 +62,9 @@ def redact_secret_encodings(text: str, secret: str) -> str:
         blob.hex().upper(),
         "".join(f"%{b:02x}" for b in blob),
         "".join(f"%{b:02X}" for b in blob),
+        base64.b64encode(blob).decode("ascii"),
+        json.dumps(raw)[1:-1],
+        html.escape(raw, quote=True),
     }
     for item in sorted(variants, key=len, reverse=True):
         if item:
