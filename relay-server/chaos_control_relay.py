@@ -85,7 +85,7 @@ def _access_audit_path() -> Path:
     raw = os.environ.get("CHAOS_RELAY_AUDIT_PATH", "").strip()
     if raw:
         return Path(raw)
-    return Path(tempfile.gettempdir()) / "chaos-control-relay-access.jsonl"
+    return Path(tempfile.gettempdir()) / "chaos-control-relay" / "access.jsonl"
 
 
 def _audit_access_deny(*, error: str, path: str, denial_layer: str = "PERIMETER_TRANSPORT") -> None:
@@ -98,12 +98,15 @@ def _audit_access_deny(*, error: str, path: str, denial_layer: str = "PERIMETER_
         "path": path,
         "blast_radius": "PHASE0_READ",
     }
+    dest = _access_audit_path()
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if _CampaignAuditLog is not None:
-            _CampaignAuditLog(_access_audit_path()).append("access", record)
-            return
-        dest = _access_audit_path()
-        dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                _CampaignAuditLog(dest).append("access", record)
+                return
+            except (OSError, ValueError, TypeError):
+                pass
         with _ACCESS_AUDIT_LOCK:
             payload = dict(record)
             payload["prev_record_sha256"] = _ACCESS_AUDIT_PREV

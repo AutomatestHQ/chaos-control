@@ -92,6 +92,7 @@ _shaft_client_mod = _load_sibling_module("chaos_desktop_shaft_mcp_client", "shaf
 _guide_hud_mod = _load_sibling_module("chaos_desktop_guide_hud", "guide_hud.py")
 _ios_companion_mod = _load_sibling_module("chaos_desktop_ios_companion", "ios_companion.py")
 _acp_mux_mod = _load_sibling_module("chaos_desktop_acp_worker_mux", "acp_worker_mux.py")
+_sandbox_mod = _load_sibling_module("chaos_desktop_sandbox_runner", "sandbox_runner.py")
 
 MAX_BATCH_TIMEOUT_MS = 300_000
 MIN_BATCH_TIMEOUT_MS = 1_000
@@ -1080,6 +1081,7 @@ class StandaloneDesktopDaemon:
         )
         if self.guide_hud is not None and getattr(self.guide_hud, "epoch_guard", None) is not self.executor.epoch_guard:
             self.guide_hud.epoch_guard = self.executor.epoch_guard
+        self.executor.acp_runtime = self
 
         resolved_url, resolved_sec = resolve_desktop_relay_credentials(
             self.secrets_dir,
@@ -1125,10 +1127,15 @@ class StandaloneDesktopDaemon:
         self.acp_mux_blobs = runtime / "blobs"
         self.acp_mux_blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.acp_mux_started = _acp_mux_mod is not None
+        self.acp_mux_runtime = {
+            "profiles": sorted(getattr(_acp_mux_mod, "PROFILES", {}) or {}),
+            "log_path": str(self.acp_mux_log),
+            "blob_dir": str(self.acp_mux_blobs),
+        }
         return {
             "ok": self.acp_mux_started,
             "started": self.acp_mux_started,
-            "profiles": sorted(getattr(_acp_mux_mod, "PROFILES", {}) or {}),
+            "profiles": list(self.acp_mux_runtime["profiles"]),
         }
 
     def open_acp_worker(self, profile: str, lease: Any, *, transport: Any | None = None) -> Any:
@@ -1136,12 +1143,24 @@ class StandaloneDesktopDaemon:
             raise cc.ChaosSecurityError("ACP_MUX_UNAVAILABLE", "acp_worker_mux is not installed")
         if not self.acp_mux_started:
             self.start_worker_mux()
+        worker_lease = lease
+        if not isinstance(worker_lease, getattr(_acp_mux_mod, "BatchLease", tuple)):
+            roots = tuple(str(Path(r).resolve()) for r in (self.executor.allowed_workspace_roots or [Path.cwd()]))
+            worker_lease = _acp_mux_mod.BatchLease(
+                lease_id=str(getattr(lease, "campaign_id", None) or getattr(lease, "task_id", None) or "acp-live"),
+                scope=frozenset({"execute", "read"}),
+                allowed_roots=roots,
+            )
         if transport is None:
-            raise cc.ChaosSecurityError("ACP_TRANSPORT_REQUIRED", "live worker spawn requires a sandbox transport")
+            if _sandbox_mod is None:
+                raise cc.ChaosSecurityError("ACP_TRANSPORT_REQUIRED", "sandbox runner is not installed")
+            sandbox = _sandbox_mod.SandboxProfileRunner(list(self.executor.allowed_workspace_roots or [Path.cwd()]))
+            worker_profile = _acp_mux_mod.PROFILES[profile]
+            transport = _acp_mux_mod.SubprocessTransport.spawn(worker_profile, sandbox)
         self.acp_mux = _acp_mux_mod.AcpWorkerMux(
             profile,
             transport,
-            lease,
+            worker_lease,
             log_path=self.acp_mux_log,
             blob_dir=self.acp_mux_blobs,
         )

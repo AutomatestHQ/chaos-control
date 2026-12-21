@@ -136,6 +136,11 @@ class HudCaptureExclusionTests(unittest.TestCase):
         self.assertTrue(capture_driver.apply_win32_hud_exclusion([11, 22], fake))
         self.assertEqual(fake.affinity[11], 0x00000011)
         self.assertEqual(fake.affinity[22], 0x00000011)
+        resolved = capture_driver.resolve_win32_hud_hwnds(
+            ["hud-border", "hud-pill"],
+            enumerator=lambda: [(11, "ChaosControl Active"), (22, "hud-pill overlay"), (33, "Other")],
+        )
+        self.assertEqual(resolved, [11, 22])
 
         class BrokenUser32(FakeUser32):
             def SetWindowDisplayAffinity(self, hwnd: int, value: int) -> int:

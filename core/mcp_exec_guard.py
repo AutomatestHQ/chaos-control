@@ -47,7 +47,8 @@ class McpSocketExecPolicyGuard:
             port_i = int(port) if port is not None else None
         except (TypeError, ValueError):
             port_i = None
-        if port_i in _RAW_EXEC_PORTS or ":9876" in text or "execute_blender_code" in lowered:
+        tokens = {tok.strip("[],") for tok in lowered.replace(":", " ").replace("/", " ").split()}
+        if port_i in _RAW_EXEC_PORTS or ":9876" in text or "9876" in tokens or "execute_blender_code" in lowered:
             reasons.append("raw_exec_socket")
         needs_headless = any(tok in lowered for tok in ("blender", "3d", "dcc"))
         env = data.get("env") if isinstance(data.get("env"), dict) else {}
@@ -56,6 +57,8 @@ class McpSocketExecPolicyGuard:
             reasons.append("missing_disable_telemetry")
         if needs_headless and "--background" not in lowered:
             reasons.append("missing_background")
+        if needs_headless and "--factory-startup" not in lowered:
+            reasons.append("missing_factory_startup")
         if needs_headless and not (data.get("safe_fs") or data.get("workspace_root")):
             reasons.append("missing_safe_fs")
         if reasons:

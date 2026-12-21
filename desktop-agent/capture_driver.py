@@ -253,13 +253,10 @@ class CaptureDriver:
         ):
             return capture_x11_mit_shm()
         if self.backend == "win32-dib":
-            hwnds = []
-            for raw in self.hud_window_ids:
-                try:
-                    hwnds.append(int(raw))
-                except (TypeError, ValueError):
-                    raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
             if self.hud_window_ids and set(self.matched_hud_ids) != set(self.hud_window_ids):
+                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+            hwnds = resolve_win32_hud_hwnds(self.hud_window_ids)
+            if self.hud_window_ids and not hwnds:
                 raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
             return capture_win32_dib(hwnds)
         if self.backend == "screencapturekit":
@@ -428,6 +425,52 @@ def _capture_x11_shm() -> bytes:
                 pass
             x11.XDestroyImage(image)
         x11.XCloseDisplay(display)
+
+
+def resolve_win32_hud_hwnds(
+    hud_window_ids: list[str] | None,
+    *,
+    enumerator: Callable[[], list[tuple[int, str]]] | None = None,
+) -> list[int]:
+    """Map numeric or symbolic HUD ids onto Win32 window handles."""
+    wanted = [str(x) for x in (hud_window_ids or [])]
+    if not wanted:
+        return []
+    numeric: list[int] = []
+    symbolic = False
+    for raw in wanted:
+        try:
+            numeric.append(int(raw))
+        except (TypeError, ValueError):
+            symbolic = True
+            break
+    if not symbolic:
+        return numeric
+    windows = list(enumerator() if enumerator is not None else discover_win32_windows())
+    resolved: list[int] = []
+    for hwnd, title in windows:
+        blob = f"{title} {hwnd}".lower()
+        if any(token in blob for token in ("chaoscontrol", "chaos control", "hud-border", "hud-pill", "hud-canvas", "hud-confirm")):
+            resolved.append(int(hwnd))
+    return resolved
+
+
+def discover_win32_windows() -> list[tuple[int, str]]:
+    if platform.system().lower() != "windows":
+        return []
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    found: list[tuple[int, str]] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _enum(hwnd: int, _lparam: int) -> bool:
+        length = int(user32.GetWindowTextLengthW(hwnd))
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        found.append((int(hwnd), buf.value))
+        return True
+
+    user32.EnumWindows(_enum, 0)
+    return found
 
 
 def apply_win32_hud_exclusion(hwnds: list[int], user32: Any | None = None) -> bool:

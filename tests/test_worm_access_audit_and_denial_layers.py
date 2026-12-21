@@ -66,6 +66,30 @@ class WormAccessAuditTests(unittest.TestCase):
             self.assertEqual(payload["error"], "Unauthorized")
             self.assertEqual(payload["path"], "/rpc")
 
+    def test_relay_401_default_path_writes_when_core_imports(self) -> None:
+        from unittest import mock
+
+        relay_dir = str(REPO_ROOT / "relay-server")
+        if relay_dir not in sys.path:
+            sys.path.insert(0, relay_dir)
+        import chaos_control_relay as relay
+
+        with tempfile.TemporaryDirectory() as td:
+            previous = os.environ.pop("CHAOS_RELAY_AUDIT_PATH", None)
+            try:
+                with mock.patch.object(relay.tempfile, "gettempdir", return_value=td):
+                    self.assertIsNotNone(relay._CampaignAuditLog)
+                    relay._audit_access_deny(error="Unauthorized", path="/rpc")
+                    audit_path = Path(td) / "chaos-control-relay" / "access.jsonl"
+                    self.assertTrue(audit_path.is_file())
+                    rec = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[0])
+                    payload = rec.get("data") if isinstance(rec.get("data"), dict) else rec
+                    self.assertEqual(payload["denial_layer"], "PERIMETER_TRANSPORT")
+                    self.assertEqual(stat.S_IMODE(os.lstat(audit_path).st_mode), 0o600)
+            finally:
+                if previous is not None:
+                    os.environ["CHAOS_RELAY_AUDIT_PATH"] = previous
+
 
 if __name__ == "__main__":
     unittest.main()

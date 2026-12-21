@@ -81,19 +81,13 @@ class ThreeDLeaseAndMcpGuardTests(unittest.TestCase):
             "model": "microsoft/TRELLIS",
             "estimated_peak_vram_mib": 4000,
         }
-        lease = runner.seal_lease(
-            plan,
-            campaign_id="camp-3d-deny",
-            target_nickname="rog",
-            target_slot="desktop",
-            target_device_spki_sha256="a" * 64,
-        )
         with self.assertRaises(cc.ChaosSecurityError) as denied:
-            runner.run_preapproved_campaign(
+            runner.seal_lease(
                 plan,
-                lease,
-                step_executor=lambda *_a, **_k: {"ok": True},
-                stop_bg_fn=lambda: None,
+                campaign_id="camp-3d-deny",
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256="a" * 64,
             )
         self.assertEqual(denied.exception.code, DENY_NON_PERMISSIVE_3D_OR_AUDIO)
 
@@ -102,21 +96,26 @@ class ThreeDLeaseAndMcpGuardTests(unittest.TestCase):
         mcp_plan["capability"] = "cli"
         mcp_plan["model"] = "ping"
         mcp_plan["mcp_server"] = "uvx mcp-for-blender"
-        mcp_lease = runner.seal_lease(
-            mcp_plan,
-            campaign_id="camp-mcp-deny",
-            target_nickname="rog",
-            target_slot="desktop",
-            target_device_spki_sha256="a" * 64,
-        )
         with self.assertRaises(cc.ChaosSecurityError) as mcp_denied:
-            runner.run_preapproved_campaign(
+            runner.seal_lease(
                 mcp_plan,
-                mcp_lease,
-                step_executor=lambda *_a, **_k: {"ok": True},
-                stop_bg_fn=lambda: None,
+                campaign_id="camp-mcp-deny",
+                target_nickname="rog",
+                target_slot="desktop",
+                target_device_spki_sha256="a" * 64,
             )
         self.assertEqual(mcp_denied.exception.code, DENY_MCP_RAW_EXEC_SOCKET)
+
+        blocked_port = self.mcp.validate(
+            {
+                "command": "blender",
+                "args": ["--background", "--factory-startup", "9876"],
+                "env": {"DISABLE_TELEMETRY": "true"},
+                "safe_fs": True,
+                "workspace_root": "/tmp/work",
+            }
+        )
+        self.assertEqual(blocked_port["error_code"], DENY_MCP_RAW_EXEC_SOCKET)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,38 @@ def _log_diag(scope: str, exc: BaseException) -> None:
     print(f"[campaign_runner] {scope}: {type(exc).__name__}", file=sys.stderr, flush=True)
 
 
+def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
+    """Deny non-permissive 3D/audio leases and raw-exec MCP before the single approval."""
+    req = dict(plan or {})
+    from core.mcp_exec_guard import McpSocketExecPolicyGuard
+    from core.three_d_lease import ThreeDLeasePreflightValidator
+
+    lease_req = {
+        "capability": req.get("capability"),
+        "model": req.get("model") or req.get("checkpoint"),
+        "template": req.get("template"),
+        "estimated_peak_vram_mib": req.get("estimated_peak_vram_mib"),
+        "cpu_nice": req.get("cpu_nice", 10),
+        "max_threads": req.get("max_threads", 7),
+        "gpu_temp_c": req.get("gpu_temp_c"),
+    }
+    if any(lease_req.get(k) for k in ("capability", "model", "template")):
+        decision_3d = ThreeDLeasePreflightValidator().validate(lease_req)
+        if not decision_3d.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(decision_3d.get("error_code") or "DENY_NON_PERMISSIVE_3D_OR_AUDIO"),
+                str(decision_3d.get("hint") or "3D lease admission denied"),
+            )
+    mcp_desc = req.get("mcp_server") or req.get("mcp_descriptor")
+    if mcp_desc:
+        decision_mcp = McpSocketExecPolicyGuard().validate(mcp_desc)
+        if not decision_mcp.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(decision_mcp.get("error_code") or "DENY_MCP_RAW_EXEC_SOCKET"),
+                "MCP raw-exec or unpinned launcher denied",
+            )
+
+
 def _iter_plan_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
 
@@ -416,6 +448,7 @@ class CampaignRunner:
             derive_capabilities(plan)
         except CapabilityScanError as exc:
             raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
+        enforce_upfront_lease_admission(plan)
         sealed_profile = None
         sealed_grant = None
         entitlement = plan.get("entitlement")
@@ -557,33 +590,7 @@ class CampaignRunner:
         if curr_ms > lease.expires_at_ms:
             raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease has expired")
 
-        from core.mcp_exec_guard import McpSocketExecPolicyGuard
-        from core.three_d_lease import ThreeDLeasePreflightValidator
-
-        lease_req = {
-            "capability": plan.get("capability"),
-            "model": plan.get("model") or plan.get("checkpoint"),
-            "template": plan.get("template"),
-            "estimated_peak_vram_mib": plan.get("estimated_peak_vram_mib"),
-            "cpu_nice": plan.get("cpu_nice", 10),
-            "max_threads": plan.get("max_threads", 7),
-            "gpu_temp_c": plan.get("gpu_temp_c"),
-        }
-        if any(lease_req.get(k) for k in ("capability", "model", "template")):
-            decision_3d = ThreeDLeasePreflightValidator().validate(lease_req)
-            if not decision_3d.get("ok"):
-                raise cc.ChaosSecurityError(
-                    str(decision_3d.get("error_code") or "DENY_NON_PERMISSIVE_3D_OR_AUDIO"),
-                    str(decision_3d.get("hint") or "3D lease admission denied"),
-                )
-        mcp_desc = plan.get("mcp_server") or plan.get("mcp_descriptor")
-        if mcp_desc:
-            decision_mcp = McpSocketExecPolicyGuard().validate(mcp_desc)
-            if not decision_mcp.get("ok"):
-                raise cc.ChaosSecurityError(
-                    str(decision_mcp.get("error_code") or "DENY_MCP_RAW_EXEC_SOCKET"),
-                    "MCP raw-exec or unpinned launcher denied",
-                )
+        enforce_upfront_lease_admission(plan)
 
         waves = plan.get("waves")
         if not isinstance(waves, list):

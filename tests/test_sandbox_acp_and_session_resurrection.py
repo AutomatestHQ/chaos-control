@@ -273,6 +273,27 @@ class Wave2Tests(unittest.TestCase):
                 self.assertTrue(daemon.acp_mux_started)
                 self.assertTrue((mux_dir / "blobs").is_dir())
                 self.assertIn("opencode", started["profiles"])
+                self.assertIs(daemon.executor.acp_runtime, daemon)
+                self.assertEqual(daemon.executor._acp_profile_for_argv(["opencode", "acp"]), "opencode")
+
+                class FakeTransport:
+                    def send(self, line: bytes) -> None:
+                        return None
+
+                    def read_line(self, timeout: float) -> bytes | None:
+                        return None
+
+                    def close_stdin(self) -> None:
+                        return None
+
+                    def wait(self, timeout: float) -> int | None:
+                        return 0
+
+                    def kill(self) -> None:
+                        return None
+
+                mux = daemon.open_acp_worker("opencode", None, transport=FakeTransport())
+                self.assertIs(daemon.acp_mux, mux)
             finally:
                 daemon.close_clients()
                 daemon._exec_pool.shutdown(wait=True)
