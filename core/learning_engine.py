@@ -350,6 +350,11 @@ class LearningEngine:
         self.base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.playbooks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
+    def act_cache(self):
+        from core.playbook_cache import PlaybookActCache
+
+        return PlaybookActCache(self.base_dir / "playbook_act_cache.sqlite3")
+
     def _playbook_path(self, nickname: str, app_or_domain: str) -> Path:
         nick_slug = _slugify_app(nickname)
         app_slug = _slugify_app(app_or_domain)
@@ -683,16 +688,26 @@ class LearningEngine:
         )
         pb_path = self._three_tier_path(clean_plat, clean_app)
         raw = read_regular_file(pb_path, limit=_MAX_LEARNING_BYTES)
-        if raw is None:
-            return None
-        doc = json.loads(raw.decode("utf-8"))
-        if not isinstance(doc, dict):
-            return None
-        locators = doc.get("locators")
-        if not isinstance(locators, dict):
-            return None
-        hit = locators.get(loc_key)
-        return hit if isinstance(hit, dict) else None
+        hit = None
+        if raw is not None:
+            doc = json.loads(raw.decode("utf-8"))
+            if isinstance(doc, dict):
+                locators = doc.get("locators")
+                if isinstance(locators, dict):
+                    found = locators.get(loc_key)
+                    if isinstance(found, dict):
+                        hit = found
+        if hit is not None:
+            return hit
+        cached = self.act_cache().lookup(
+            {"intent": semantic_intent},
+            clean_app,
+            clean_plat,
+            screen_signature_hash,
+        )
+        if cached.get("status") == "HIT":
+            return {"cache": "HIT", "selector_chain": cached.get("selector_chain"), "llm_calls": 0}
+        return None
 
     def lookup_playbook(
         self,

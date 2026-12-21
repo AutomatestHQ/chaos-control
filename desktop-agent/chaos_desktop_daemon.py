@@ -1338,8 +1338,49 @@ class StandaloneDesktopDaemon:
                 processed_results.append(result_doc)
                 continue
             task_id = _sanitize_task_id(raw_doc.get("task_id"), fallback=task_file.stem.replace("task-", "", 1))
+            locked = False
+            wave_snap = None
             try:
+                from core.session_lock import SessionLockError, session_lock_id
+                from core.state_store import SESSION_LOCKS
+
+                lock_id = session_lock_id("desktop", self.nickname)
+                try:
+                    SESSION_LOCKS.acquire(lock_id, device_id=self.nickname)
+                    locked = True
+                except SessionLockError as exc:
+                    raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
                 self.executor.reload_blocked_apps()
+                wave_snap = None
+                try:
+                    from wave_snapshot import rollback_workspace, snapshot_workspace
+
+                    roots = list(getattr(self.executor, "allowed_workspace_roots", []) or [Path.cwd()])
+                    workspace = Path(roots[0])
+                    if (workspace / ".git").exists():
+                        wave_snap = snapshot_workspace(workspace)
+                except Exception as snap_exc:
+                    _log_diag("wave_snapshot", snap_exc)
+                try:
+                    from session_resurrection import SessionIndex
+
+                    runtime_dir = Path.home() / ".chaos-control" / "run"
+                    runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    SessionIndex(Path.home() / ".chaos-control" / "sessions.sqlite").record_spawn(
+                        task_id,
+                        argv=["chaos-desktop-daemon", task_id],
+                        cwd=str(Path.cwd()),
+                        env_profile_id="default",
+                        runtime_dir=runtime_dir,
+                    )
+                except Exception as res_exc:
+                    _log_diag("session_resurrection", res_exc)
+                try:
+                    from pty_backpressure import PtyLane
+
+                    PtyLane().push_control("LEASE", {"task_id": task_id})
+                except Exception as pty_exc:
+                    _log_diag("pty_backpressure", pty_exc)
                 exec_res = self.executor.execute_verified_envelope_v3(
                     raw_doc,
                     owner_pub_spki_b64=self.vault["owner_pub_spki_b64"],
@@ -1377,6 +1418,13 @@ class StandaloneDesktopDaemon:
                     now_ms=now_ms,
                 )
             except Exception as exc:
+                if wave_snap is not None:
+                    try:
+                        from wave_snapshot import rollback_workspace
+
+                        rollback_workspace(wave_snap)
+                    except Exception as rb_exc:
+                        _log_diag("wave_rollback", rb_exc)
                 if not isinstance(exc, cc.ChaosSecurityError):
                     _log_diag("queue_task_exec", exc)
                 code = getattr(exc, "code", "EXECUTION_ERROR")
@@ -1391,6 +1439,12 @@ class StandaloneDesktopDaemon:
                     "steps_executed": 0,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }
+            finally:
+                if locked:
+                    from core.session_lock import session_lock_id
+                    from core.state_store import SESSION_LOCKS
+
+                    SESSION_LOCKS.release(session_lock_id("desktop", self.nickname))
 
             out_file = _result_file_path(self.results_dir, task_id)
             _write_0600(out_file, json.dumps(result_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
@@ -1538,7 +1592,40 @@ def build_status_json(
         "shaft_mcp_loopback_healthy": _shaft_loopback_healthy(),
         "simulate_mobile_peer": bool(simulate_mobile_peer),
         "credential_fields_present": False,
+        "is_busy": False,
+        "attached_clients": 0,
     }
+    try:
+        from core.state_store import SESSION_LOCKS
+
+        from core.session_lock import session_lock_id
+
+        payload.update(SESSION_LOCKS.telemetry(session_lock_id("desktop", nickname)))
+    except Exception:
+        pass
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "sandbox_runner", Path(__file__).resolve().parent / "sandbox_runner.py"
+        )
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            roots = [str(Path.cwd())]
+            payload["sandbox"] = mod.SandboxProfileRunner(roots).doctor()
+    except Exception as exc:
+        payload["sandbox"] = {"ok": False, "code": type(exc).__name__}
+    try:
+        here = Path(__file__).resolve().parent
+        payload["acp_profiles"] = ["opencode", "codex", "gemini"]
+        payload["session_resurrection"] = (here / "session_resurrection.py").is_file()
+        payload["pty_backpressure"] = (here / "pty_backpressure.py").is_file()
+        payload["watcher_tokens"] = (here / "watcher_tokens.py").is_file()
+        payload["wave_snapshot"] = (here / "wave_snapshot.py").is_file()
+        payload["wave_snapshot_ready"] = payload["wave_snapshot"]
+    except Exception as exc:
+        payload["wave_runtime"] = {"ok": False, "code": type(exc).__name__}
     cleaned = scrub_sensitive_telemetry(payload)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     cleaned["elapsed_ms"] = elapsed_ms

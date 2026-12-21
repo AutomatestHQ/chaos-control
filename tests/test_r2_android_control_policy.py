@@ -216,6 +216,12 @@ public final class R2HelpersHarness {
         AndroidTreeCompact.NodeSnapshot r3 = new AndroidTreeCompact.NodeSnapshot("p", "T", "3", "c", "", "", 0, 50, 100, 90, null, false, "none", false, 0);
         List<AndroidTreeCompact.NodeSnapshot> sorted = AndroidTreeCompact.sortRowOrder(Arrays.asList(r3, r1, r2));
         check("2".equals(sorted.get(0).id) && "1".equals(sorted.get(1).id) && "3".equals(sorted.get(2).id), "row order top then left");
+        check(AndroidTreeCompact.compareWindowRoot(1, 1, "b", 0, 10, 10, 20, 2, 1, "a", 0, 0, 10, 10) < 0, "canonical window layer order");
+        check(AndroidTreeCompact.compareWindowRoot(1, 1, "a", 0, 0, 10, 10, 1, 1, "b", 0, 0, 10, 10) < 0, "canonical window package order");
+        check(AndroidTreeCompact.spatiallyRelated(new int[]{0, 12, 10, 22}, new int[]{0, 0, 10, 10}, "below"), "spatial below");
+        check(!AndroidTreeCompact.spatiallyRelated(new int[]{0, 0, 10, 10}, new int[]{0, 12, 10, 22}, "below"), "spatial below rejects above");
+        check(AndroidTreeCompact.animationLeashStuck("starting_reveal splash", 1500L), "leash stuck after 1.5s");
+        check(!AndroidTreeCompact.animationLeashStuck("starting_reveal splash", 1499L), "leash not stuck before 1.5s");
 
         // coord_space + hint + tri-state checked
         int[] dp = AndroidTreeCompact.convertBounds(0, 320, 480, 640, 1080, 2400, 320, "dp");

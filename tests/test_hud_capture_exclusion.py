@@ -97,6 +97,26 @@ class HudCaptureExclusionTests(unittest.TestCase):
         self.assertFalse(closed["ok"])
         self.assertEqual(closed["error_code"], "CAPTURE_UNAVAILABLE")
 
+        for backend in ("win32-dib", "screencapturekit", "wayland-pipewire"):
+            mocked = capture_driver.CaptureDriver(
+                backend=backend,
+                hud_window_ids=["hud-border"],
+                matched_hud_ids=["hud-border"],
+                frame_provider=lambda: b"os-mock-frame",
+                hud_pixels=b"HUDPIXEL",
+            ).capture()
+            self.assertTrue(mocked["ok"], mocked)
+            self.assertEqual(mocked["backend"], backend)
+            self.assertEqual(mocked["hud_exclusion_pixel_leak_count"], 0)
+
+        closed_win = capture_driver.CaptureDriver(backend="win32-dib").capture()
+        self.assertFalse(closed_win["ok"])
+        self.assertEqual(closed_win["error_code"], "CAPTURE_UNAVAILABLE")
+        closed_mac = capture_driver.CaptureDriver(backend="screencapturekit").capture()
+        self.assertFalse(closed_mac["ok"])
+        closed_wl = capture_driver.CaptureDriver(backend="wayland-pipewire").capture()
+        self.assertFalse(closed_wl["ok"])
+
     @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
     def test_xvfb_harness_captures_a_real_frame(self) -> None:
         script = (

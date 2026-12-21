@@ -7,6 +7,27 @@ from typing import Any
 from core.learning_engine import scrub_sensitive_telemetry
 from security import chaos_crypto as cc
 
+ALLOWED_DECISIONS = ("this_action", "this_campaign", "this_node", "none", "handled")
+REACH_BY_DECISION = {
+    "allow_once": "this_action",
+    "this_action": "this_action",
+    "allow_campaign": "this_campaign",
+    "this_campaign": "this_campaign",
+    "this_node": "this_node",
+    "deny": "none",
+    "none": "none",
+    "handled": "handled",
+}
+
+
+class ApprovalHeldError(BaseException):
+    """Pending approval hold. Inherits BaseException so tool wrappers cannot swallow it."""
+
+    def __init__(self, interrupt_id: str, reach: str = "this_campaign") -> None:
+        super().__init__(f"APPROVAL_HELD:{interrupt_id}")
+        self.interrupt_id = interrupt_id
+        self.reach = reach
+
 
 class AguiInterruptBridge:
     def __init__(self, epoch_guard: cc.GenerationEpochGuard | None = None) -> None:
@@ -53,6 +74,8 @@ class AguiInterruptBridge:
             "campaign_id": campaign_id,
             "generation_epoch": self.epoch_guard.current(),
             "reason": reason,
+            "allowedDecisions": list(ALLOWED_DECISIONS),
+            "reach": "this_campaign",
         }
         self._interrupts[interrupt_id] = rec
         return {
@@ -61,6 +84,19 @@ class AguiInterruptBridge:
             "outcome": "interrupt",
             "interrupt": rec,
         }
+
+    def apply_decision(self, interrupt_id: str, decision: str) -> dict[str, Any]:
+        rec = self._interrupts.get(interrupt_id)
+        if rec is None:
+            return {"ok": False, "error_code": "INTERRUPT_UNKNOWN"}
+        reach = REACH_BY_DECISION.get(str(decision))
+        if reach is None:
+            return {"ok": False, "error_code": "DECISION_UNKNOWN"}
+        rec["reach"] = reach
+        rec["decision"] = decision
+        if reach == "none":
+            return {"ok": False, "error_code": "DENIED", "reach": reach}
+        return {"ok": True, "reach": reach, "decision": decision}
 
     def resume(self, interrupt_id: str, *, generation_epoch: int) -> dict[str, Any]:
         rec = self._interrupts.get(interrupt_id)

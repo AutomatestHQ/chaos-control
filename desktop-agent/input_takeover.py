@@ -10,6 +10,21 @@ from security.chaos_crypto import GenerationEpochGuard
 CALM_WINDOW_MS = 300
 DOUBLE_ESC_MS = 350
 RELEASE_BUDGET_MS = 12
+_TAKEOVER_EVENTS: list[dict[str, str]] = []
+
+
+def emit_takeover_event(event: str) -> dict[str, str]:
+    rec = {"event": str(event)}
+    _TAKEOVER_EVENTS.append(rec)
+    return rec
+
+
+def help_requested(reason: str = "hardware_key") -> dict[str, str]:
+    return emit_takeover_event("node.help_requested")
+
+
+def control_released() -> dict[str, str]:
+    return emit_takeover_event("node.control_released")
 
 
 def classify_input_origin(event: dict[str, Any]) -> str:
@@ -61,6 +76,7 @@ class DoubleEscKillSwitch:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             self.epoch_guard.bump_takeover()
             self._last_esc_ms = None
+            emit_takeover_event("node.control_taken")
             return {
                 "ok": True,
                 "swallow_second_escape": True,

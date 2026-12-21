@@ -52,6 +52,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -780,7 +781,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     JSONObject curr = buildCompactTree(displayId, 60);
                     status = tracker.update(curr.optString("tree_signature", ""), SystemClock.elapsedRealtime());
                 }
-                return new JSONObject()
+                JSONObject settledOut = new JSONObject()
                         .put("ok", true)
                         .put("cmd", cmd)
                         .put("display_id", displayId)
@@ -790,6 +791,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         .put("elapsed_ms", status.elapsedMs)
                         .put("baseline_signature", initialSig)
                         .put("tree_signature", status.signature);
+                JSONObject lastTree = buildCompactTree(displayId, 60);
+                if (AndroidTreeCompact.animationLeashStuck(lastTree.toString(), status.elapsedMs)) {
+                    settledOut.put("ok", false)
+                            .put("settled", false)
+                            .put("leash_stuck", true)
+                            .put("error_code", AndroidTreeCompact.ANIMATION_LEASH_STUCK);
+                }
+                return settledOut;
             }
 
             case "ui.scroll_until_visible": {
@@ -835,7 +844,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return scrollCancelledResult(cmd, displayId, 0);
                 }
                 List<Map<String, Object>> nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
-                Map<String, Object> matched = findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef);
+                Map<String, Object> matched = refineSpatialMatch(req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef), false);
                 if (cancelGen.get() != startCancelGen) {
                     return scrollCancelledResult(cmd, displayId, 0);
                 }
@@ -857,7 +866,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         return scrollCancelledResult(cmd, displayId, k);
                     }
                     nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
-                    matched = findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef);
+                    matched = refineSpatialMatch(req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef), false);
                     if (cancelGen.get() != startCancelGen) {
                         return scrollCancelledResult(cmd, displayId, k);
                     }
@@ -902,7 +911,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int displayId = resolveTargetDisplayId(req);
                 int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
                 List<Map<String, Object>> nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
-                Map<String, Object> matched = findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true);
+                Map<String, Object> matched = refineSpatialMatch(req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true), true);
                 int[] center = matched == null ? null : extractCenterFromBounds(matched);
                 if (matched == null || center == null) {
                     return new JSONObject()
@@ -1405,6 +1414,134 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return null;
     }
 
+    static List<Map<String, Object>> findAllMatchingNodes(
+            List<Map<String, Object>> nodes,
+            String text,
+            String target,
+            String contentDesc,
+            String resourceId,
+            String nodeRef,
+            boolean forTap) {
+        List<Map<String, Object>> hits = new ArrayList<>();
+        if (nodes == null) {
+            return hits;
+        }
+        for (Map<String, Object> n : nodes) {
+            Map<String, Object> hit = findMatchingNode(
+                    Collections.singletonList(n), text, target, contentDesc, resourceId, nodeRef, forTap);
+            if (hit != null) {
+                hits.add(hit);
+            }
+        }
+        return hits;
+    }
+
+    static int[] nodeBounds(Map<String, Object> node) {
+        if (node == null) {
+            return null;
+        }
+        Object raw = node.get("bounds");
+        if (!(raw instanceof List) || ((List<?>) raw).size() < 4) {
+            return null;
+        }
+        List<?> b = (List<?>) raw;
+        try {
+            return new int[]{
+                    ((Number) b.get(0)).intValue(),
+                    ((Number) b.get(1)).intValue(),
+                    ((Number) b.get(2)).intValue(),
+                    ((Number) b.get(3)).intValue()
+            };
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    static String spatialRelationOf(JSONObject req) {
+        if (req == null) {
+            return "";
+        }
+        for (String rel : new String[]{"below", "above", "leftOf", "rightOf"}) {
+            if (req.has(rel) && !req.isNull(rel)) {
+                return rel;
+            }
+        }
+        return "";
+    }
+
+    static Map<String, Object> refineSpatialMatch(
+            JSONObject req,
+            List<Map<String, Object>> nodes,
+            Map<String, Object> fallback,
+            boolean forTap) {
+        String rel = spatialRelationOf(req);
+        if (rel.isEmpty()) {
+            return fallback;
+        }
+        String anchorSel;
+        try {
+            anchorSel = optStrictString(req, rel).trim();
+        } catch (IllegalArgumentException iae) {
+            return null;
+        }
+        if (anchorSel.isEmpty()) {
+            return fallback;
+        }
+        Map<String, Object> anchor = findMatchingNode(nodes, anchorSel, anchorSel, anchorSel, anchorSel, anchorSel, false);
+        int[] anchorBounds = nodeBounds(anchor);
+        if (anchorBounds == null) {
+            return null;
+        }
+        String selText, selTarget, selDesc, selResId, selRef;
+        try {
+            selText = optStrictString(req, "text");
+            selTarget = optStrictString(req, "target");
+            selDesc = optStrictString(req, "content_desc");
+            selResId = optStrictString(req, "resource_id");
+            selRef = optStrictString(req, "node_ref");
+        } catch (IllegalArgumentException iae) {
+            return fallback;
+        }
+        List<Map<String, Object>> candidates = hasSelector(selText, selTarget, selDesc, selResId, selRef)
+                ? findAllMatchingNodes(nodes, selText, selTarget, selDesc, selResId, selRef, forTap)
+                : (nodes == null ? Collections.emptyList() : nodes);
+        for (Map<String, Object> cand : candidates) {
+            if (cand == null || Boolean.TRUE.equals(cand.get("masked"))) continue;
+            if (forTap && Boolean.FALSE.equals(cand.get("enabled"))) continue;
+            if (AndroidTreeCompact.spatiallyRelated(nodeBounds(cand), anchorBounds, rel)) {
+                return cand;
+            }
+        }
+        return null;
+    }
+
+    static List<AccessibilityWindowInfo> canonicalWindowRoots(List<AccessibilityWindowInfo> windows) {
+        List<AccessibilityWindowInfo> ordered = new ArrayList<>();
+        if (windows != null) {
+            ordered.addAll(windows);
+        }
+        ordered.sort(new Comparator<AccessibilityWindowInfo>() {
+            @Override
+            public int compare(AccessibilityWindowInfo a, AccessibilityWindowInfo b) {
+                if (a == null && b == null) return 0;
+                if (a == null) return 1;
+                if (b == null) return -1;
+                Rect ba = new Rect();
+                Rect bb = new Rect();
+                a.getBoundsInScreen(ba);
+                b.getBoundsInScreen(bb);
+                AccessibilityNodeInfo ra = a.getRoot();
+                AccessibilityNodeInfo rb = b.getRoot();
+                String pa = (ra != null && ra.getPackageName() != null) ? ra.getPackageName().toString() : "";
+                String pb = (rb != null && rb.getPackageName() != null) ? rb.getPackageName().toString() : "";
+                return AndroidTreeCompact.compareWindowRoot(
+                        a.getLayer(), a.getType(), pa, ba.left, ba.top, ba.right, ba.bottom,
+                        b.getLayer(), b.getType(), pb, bb.left, bb.top, bb.right, bb.bottom);
+            }
+        });
+        return ordered;
+    }
+
     static int[] computeScrollSwipe(int width, int height, String direction, int requestedDurationMs) {
         String dir = safeTrim(direction).toLowerCase(Locale.ROOT);
         int w = width > 0 ? width : 1080;
@@ -1768,7 +1905,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             int[] labeledCount = {0};
 
             if (windows != null) {
-                for (AccessibilityWindowInfo win : windows) {
+                List<AccessibilityWindowInfo> orderedWindows = canonicalWindowRoots(windows);
+                for (AccessibilityWindowInfo win : orderedWindows) {
                     if (win == null) continue;
                     if (win.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                         keyboardVisible = true;

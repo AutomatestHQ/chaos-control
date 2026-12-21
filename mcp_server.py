@@ -37,7 +37,13 @@ from typing import Any, Callable
 
 from core.device_registry import build_device_capabilities, build_device_guide
 from core.learning_engine import scrub_sensitive_telemetry
-from core.risk_gate import build_dry_run_preview
+from core.risk_gate import (
+    build_dry_run_preview,
+    flush_annotation_cache,
+    reject_caller_storage_overrides,
+    scan_content_arguments,
+)
+from core.transport_guards import AimdController, validate_loopback_request
 from core.task_file import scan_bundle_payload, scan_task_payload
 from core.tool_registry import TOOLS_BY_NAME, export_mcp_tools
 from core.version import APP_VERSION
@@ -593,7 +599,23 @@ class ChaosMcpDispatcher:
                 )
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            captured = mod.CaptureDriver().capture()
+            hud_path = Path(__file__).resolve().parent / "desktop-agent" / "guide_hud.py"
+            hud_spec = importlib.util.spec_from_file_location("chaos_mcp_guide_hud", hud_path)
+            hud = None
+            if hud_spec and hud_spec.loader and hud_path.is_file():
+                hud_mod = importlib.util.module_from_spec(hud_spec)
+                hud_spec.loader.exec_module(hud_mod)
+                hud = hud_mod.GuideHudController(enable_tk=False)
+                hud.hide_around_capture()
+            try:
+                driver = mod.CaptureDriver(
+                    hud_window_ids=list(getattr(hud, "hud_window_ids", []) or []),
+                    matched_hud_ids=list(getattr(hud, "hud_window_ids", []) or []) if hud and hud.hidden_for_capture else [],
+                )
+                captured = driver.capture()
+            finally:
+                if hud is not None:
+                    hud.restore_after_capture()
             captured["cmd"] = name
             captured["phase0_readonly"] = True
             captured["scene_revision"] = self._scene_revision
@@ -688,7 +710,12 @@ class ChaosMcpDispatcher:
                         f"Unexpected argument key(s) in {name}: {unexpected}",
                     )
                 scan_bundle_payload(args, name)
+                flush_annotation_cache()
+                reject_caller_storage_overrides(args)
                 containers = {k: args[k] for k in ("steps", "item_groups", "waves") if k in args}
+                scan = scan_content_arguments(containers)
+                if not scan["ok"]:
+                    raise cc.ChaosSecurityError("CONTENT_SCANNER", ",".join(scan["hits"]))
                 if len(containers) != 1:
                     raise cc.ChaosSecurityError(
                         "PAYLOAD_INVALID",
@@ -1047,6 +1074,9 @@ def create_http_server(
     safe_host = validate_loopback_host(host)
     token = require_bearer_token(bearer_token)
     req_sem = threading.BoundedSemaphore(MAX_HTTP_CONCURRENCY)
+    aimd = AimdController(minimum=1, maximum=MAX_HTTP_CONCURRENCY)
+    inflight = {"n": 0}
+    inflight_lock = threading.Lock()
     srv_holder: list[http.server.ThreadingHTTPServer] = []
 
     class McpHttpHandler(http.server.BaseHTTPRequestHandler):
@@ -1057,6 +1087,7 @@ def create_http_server(
             return
 
         def _send_json(self, code: int, obj: dict[str, Any] | None) -> None:
+            code = aimd.on_response(code)
             if obj is None:
                 self.send_response(code)
                 self.send_header("Content-Length", "0")
@@ -1070,14 +1101,29 @@ def create_http_server(
             self.wfile.write(raw)
 
         def do_POST(self) -> None:  # noqa: N802
-            if not req_sem.acquire(blocking=False):
+            with inflight_lock:
+                if inflight["n"] >= int(aimd.limit):
+                    admitted = False
+                else:
+                    inflight["n"] += 1
+                    admitted = True
+            if not admitted or not req_sem.acquire(blocking=False):
+                if admitted:
+                    with inflight_lock:
+                        inflight["n"] = max(0, inflight["n"] - 1)
                 self._send_json(503, {"ok": False, "error": "Server busy"})
                 return
             try:
                 bound_port = srv_holder[0].server_address[1] if srv_holder else int(port)
                 host_vals = self.headers.get_all("Host") or []
-                if len(host_vals) != 1 or not _is_valid_loopback_host_header(host_vals[0].strip(), bound_port):
-                    self._send_json(400, {"ok": False, "error": "Valid loopback Host header required"})
+                origin_vals = self.headers.get_all("Origin") or []
+                origin = origin_vals[0] if origin_vals else None
+                if (
+                    len(host_vals) != 1
+                    or not _is_valid_loopback_host_header(host_vals[0].strip(), bound_port)
+                    or not validate_loopback_request(host_vals[0].strip(), origin)
+                ):
+                    self._send_json(403, {"ok": False, "error": "Valid loopback Host header required"})
                     return
                 if self.headers.get_all("Transfer-Encoding"):
                     self._send_json(400, {"ok": False, "error": "Transfer-Encoding not supported"})
@@ -1127,6 +1173,8 @@ def create_http_server(
                     self._send_json(status, resp)
             finally:
                 req_sem.release()
+                with inflight_lock:
+                    inflight["n"] = max(0, inflight["n"] - 1)
 
     srv = http.server.ThreadingHTTPServer((safe_host, int(port)), McpHttpHandler)
     srv_holder.append(srv)

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from core.rfc8785 import canonicalize
+from core.session_lock import SessionLockTable
 
 DEFAULT_TTL_S = 30.0
 _MAX_RING = 64
@@ -92,3 +95,7 @@ class ObservationStore:
             if rec is None:
                 raise KeyError(digest)
             rec["result"] = dict(result)
+
+
+_LOCK_ROOT = Path(os.environ.get("CHAOS_SESSION_LOCK_DIR") or (Path.home() / ".chaos-control" / "session-locks"))
+SESSION_LOCKS = SessionLockTable(_LOCK_ROOT)

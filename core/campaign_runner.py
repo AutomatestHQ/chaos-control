@@ -35,6 +35,23 @@ def _log_diag(scope: str, exc: BaseException) -> None:
     print(f"[campaign_runner] {scope}: {type(exc).__name__}", file=sys.stderr, flush=True)
 
 
+def _iter_plan_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if isinstance(node.get("cmd"), str):
+                steps.append(node)
+            for key in ("steps", "item_groups", "waves", "approved_items", "items", "recovery_nav", "scroll_steps"):
+                walk(node.get(key))
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(plan)
+    return steps
+
+
 def _node_matches(node: Any, target: str) -> bool:
     if isinstance(node, str):
         return target in node
@@ -387,11 +404,64 @@ class CampaignRunner:
                 "blast_radius_summary": compact_blast_radius(blast),
             }
             plan_digest = hashlib.sha256(canonicalize(wrapped)).hexdigest()
+        from core.risk_gate import flush_annotation_cache, reject_caller_storage_overrides, scan_content_arguments
+        from scripts.ci.derive_envelope_capabilities import CapabilityScanError, derive_capabilities
+
+        reject_caller_storage_overrides(plan)
+        flush_annotation_cache()
+        scan = scan_content_arguments(plan)
+        if not scan["ok"]:
+            raise cc.ChaosSecurityError("CONTENT_SCANNER", ",".join(scan["hits"]))
+        try:
+            derive_capabilities(plan)
+        except CapabilityScanError as exc:
+            raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
+        sealed_profile = None
+        sealed_grant = None
+        entitlement = plan.get("entitlement")
+        if isinstance(entitlement, dict):
+            from core.entitlements import EntitlementError, EntitlementProfile, mint_grant
+
+            try:
+                profile = EntitlementProfile(
+                    str(entitlement.get("entitlement_id") or ""),
+                    list(entitlement.get("allowed_slots") or [target_slot]),
+                    list(entitlement.get("allowed_command_prefixes") or []),
+                    int(entitlement.get("max_request_duration_ms") or ttl_ms),
+                )
+                grant = mint_grant(profile, ttl_ms=min(int(ttl_ms), profile.max_request_duration_ms), now_ms=now_ms)
+                for sealed_step in _iter_plan_steps({"approved_items": approved_items, **plan}):
+                    cmd = str(sealed_step.get("cmd") or "")
+                    if cmd and not profile.permits(target_slot, cmd):
+                        raise EntitlementError("ENTITLEMENT_DENIED", f"{target_slot}:{cmd}")
+            except (EntitlementError, TypeError, ValueError) as exc:
+                code = getattr(exc, "code", "ENTITLEMENT_INVALID")
+                raise cc.ChaosSecurityError(str(code), str(exc)) from exc
+            else:
+                sealed_profile = profile
+                sealed_grant = grant
+        recipe = plan.get("recipe")
+        if isinstance(recipe, dict):
+            from core.recipe_verifier import RecipeVerifierError, recipe_steps_sha256, verify_recipe_before_spawn
+
+            digest = str(plan.get("recipe_steps_sha256") or recipe_steps_sha256(recipe))
+            try:
+                verify_recipe_before_spawn(recipe, approved_steps_sha256=digest)
+            except RecipeVerifierError as exc:
+                raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
+        if plan.get("streaming_mode") or isinstance(plan.get("device_pin"), dict) or plan.get("device_model_codename"):
+            from core.mobile_streaming import MobileStreamingError, pin_device, require_pin_before_seal
+
+            observed = plan.get("device_pin") if isinstance(plan.get("device_pin"), dict) else plan
+            try:
+                require_pin_before_seal(pin_device(observed if isinstance(observed, dict) else None))
+            except MobileStreamingError as exc:
+                raise cc.ChaosSecurityError(exc.error_code, str(exc)) from exc
         self.budget_guard.consume_single_upfront_approval(cid, plan_digest)
 
         curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
         steps_digest = cc.compute_steps_sha256(plan)
-        return cc.CampaignApprovalLease(
+        lease = cc.CampaignApprovalLease(
             campaign_id=cid,
             plan_digest_sha256=plan_digest,
             steps_sha256=steps_digest,
@@ -410,6 +480,10 @@ class CampaignRunner:
             post_run_approval_policy="FORBIDDEN",
             unexpected_policy="SKIP_AND_DEFER_TO_END_REPORT",
         )
+        if sealed_profile is not None and sealed_grant is not None:
+            lease._entitlement_profile = sealed_profile
+            lease._grant = sealed_grant
+        return lease
 
     def preview_risk(self, plan: dict[str, Any], *, slot: str = "mobile") -> dict[str, Any]:
         """Run pre-Phase-1 dry-run risk preview (rejects confirm_risky bypasses, zero execution)."""
@@ -571,6 +645,72 @@ class CampaignRunner:
                 ).hexdigest()
                 if cand not in allowed_step_digests:
                     raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "Step not present in CampaignApprovalLease")
+            from core.risk_gate import evaluate_action_policy, scan_content_arguments
+
+            scan = scan_content_arguments(step)
+            if not scan["ok"]:
+                _safe_audit(
+                    "access",
+                    {
+                        "decision": "DENY",
+                        "denial_layer": "CONTENT_SCANNER",
+                        "campaign_id": lease.campaign_id,
+                        "cmd": str(step.get("cmd") or ""),
+                    },
+                )
+                raise cc.ChaosSecurityError("CONTENT_SCANNER", ",".join(scan["hits"]))
+            profile = getattr(lease, "_entitlement_profile", None)
+            grant = getattr(lease, "_grant", None)
+            if profile is not None and grant is not None:
+                try:
+                    grant.authorize(profile, lease.target_slot, str(step.get("cmd") or ""), now_ms=step_now)
+                except Exception as exc:
+                    _safe_audit(
+                        "access",
+                        {
+                            "decision": "DENY",
+                            "denial_layer": "LEASE_POLICY",
+                            "campaign_id": lease.campaign_id,
+                            "cmd": str(step.get("cmd") or ""),
+                        },
+                    )
+                    code = getattr(exc, "code", "ENTITLEMENT_DENIED")
+                    raise cc.ChaosSecurityError(str(code), str(exc)) from exc
+            rules = plan.get("policy_rules")
+            if rules is None:
+                sealed_cmds = sorted({
+                    str(item.get("cmd"))
+                    for item in _iter_plan_steps(plan)
+                    if isinstance(item.get("cmd"), str) and item.get("cmd")
+                })
+                rules = [{
+                    "effect": "permit",
+                    "actions": sealed_cmds or ["__none__"],
+                    "principals": ["agent", "*"],
+                    "surfaces": ["*"],
+                }]
+            elif not isinstance(rules, list):
+                rules = []
+            decision = evaluate_action_policy(
+                rules,
+                {
+                    "tool.name": str(step.get("cmd") or ""),
+                    "surface": str(step.get("execution_surface") or "background"),
+                    "initiator.kind": "agent",
+                },
+                step=step,
+            )
+            if not decision.get("ok"):
+                _safe_audit(
+                    "access",
+                    {
+                        "decision": "DENY",
+                        "denial_layer": str(decision.get("denial_layer") or "LEASE_POLICY"),
+                        "campaign_id": lease.campaign_id,
+                        "cmd": str(step.get("cmd") or ""),
+                    },
+                )
+                raise cc.ChaosSecurityError(str(decision.get("reason") or "LEASE_POLICY"), "action policy denied")
             return step_executor(step, w_idx, s_idx)
 
         if len(waves) > lease.max_waves:
@@ -585,6 +725,15 @@ class CampaignRunner:
         stop_bg_calls = 0
         transport_aborted = False
         completed_normally = False
+
+        from core.session_lock import SessionLockError, session_lock_id
+        from core.state_store import SESSION_LOCKS
+
+        lock_id = session_lock_id(lease.target_slot, lease.target_nickname)
+        try:
+            SESSION_LOCKS.acquire(lock_id, device_id=lease.target_nickname or "")
+        except SessionLockError as exc:
+            raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
 
         try:
             _safe_audit(
@@ -716,6 +865,7 @@ class CampaignRunner:
                 stop_bg_fn()
                 stop_bg_calls += 1
             finally:
+                SESSION_LOCKS.release(lock_id)
                 for act in executed_actions:
                     _safe_audit(
                         "action",

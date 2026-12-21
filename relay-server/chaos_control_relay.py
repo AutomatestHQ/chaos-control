@@ -63,6 +63,15 @@ except Exception:  # pragma: no cover - standalone single-file relay deployment 
     _campaign_runner = None  # type: ignore[assignment]
     _chaos_crypto = None  # type: ignore[assignment]
 
+try:
+    from security import dpop as _dpop
+    from security import node_tokens as _node_tokens
+except Exception:  # pragma: no cover - standalone relay keeps bearer auth when security extras are absent
+    _dpop = None  # type: ignore[assignment]
+    _node_tokens = None  # type: ignore[assignment]
+
+_DPOP_REPLAY = _dpop.ReplayCache() if _dpop is not None else None
+
 VERSION = "1.3.0"
 RELAY_VERSION = VERSION
 BLIND_E2EE_PROFILE = "1.2.0"
@@ -6443,6 +6452,32 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+            require_dpop = os.environ.get("CHAOS_REQUIRE_DPOP", "").strip().lower() in ("1", "true", "yes")
+            dpop_proof = headers.get("dpop", "")
+            if require_dpop or dpop_proof:
+                if _dpop is None or _DPOP_REPLAY is None:
+                    await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "DPOP_UNAVAILABLE"})
+                    return
+                try:
+                    host = headers.get("host", "127.0.0.1")
+                    htu = f"https://{host}{path}"
+                    auth_hdr = headers.get("authorization", "")
+                    token = ""
+                    if auth_hdr.startswith("Bearer "):
+                        token = auth_hdr[7:].strip()
+                    elif auth_hdr.startswith("DPoP "):
+                        token = auth_hdr[5:].strip()
+                    _dpop.verify_proof(
+                        dpop_proof,
+                        method,
+                        htu,
+                        token or None,
+                        replay_cache=_DPOP_REPLAY,
+                    )
+                except Exception as exc:
+                    code = getattr(exc, "code", "DPOP_INVALID")
+                    await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": code})
+                    return
             sec_key = headers.get("sec-websocket-key", "").strip()
             try:
                 key_ok = bool(sec_key) and len(base64.b64decode(sec_key, validate=True)) == 16
@@ -6506,8 +6541,19 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         auth = headers.get("authorization", "")
-        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-        if not _safe_digest_equal(state.secret, token):
+        token = ""
+        if auth.startswith("Bearer "):
+            token = auth[7:].strip()
+        elif auth.startswith("DPoP "):
+            token = auth[5:].strip()
+        node_ok = False
+        master = os.environ.get("CHAOS_NODE_MASTER_KEY", "").encode("utf-8")
+        if _node_tokens is not None and len(master) >= 32:
+            slot = str(headers.get("x-chaos-slot") or "")
+            device_id = str(headers.get("x-chaos-device-id") or "")
+            org_id = str(headers.get("x-chaos-org-id") or "default")
+            node_ok = bool(slot and device_id and _node_tokens.verify_node_token(master, token, slot, device_id, org_id))
+        if not (_safe_digest_equal(state.secret, token) or node_ok):
             if in_reserved_lane:
                 await _send_http_json(
                     writer,
@@ -6519,6 +6565,27 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             else:
                 await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "Unauthorized"})
             return
+
+        require_dpop = os.environ.get("CHAOS_REQUIRE_DPOP", "").strip().lower() in ("1", "true", "yes")
+        dpop_proof = headers.get("dpop", "")
+        if require_dpop or dpop_proof:
+            if _dpop is None or _DPOP_REPLAY is None:
+                await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": "DPOP_UNAVAILABLE"})
+                return
+            try:
+                host = headers.get("host", "127.0.0.1")
+                htu = f"https://{host}{path}"
+                _dpop.verify_proof(
+                    dpop_proof,
+                    method,
+                    htu,
+                    token or None,
+                    replay_cache=_DPOP_REPLAY,
+                )
+            except Exception as exc:
+                code = getattr(exc, "code", "DPOP_INVALID")
+                await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": code})
+                return
 
         if path == "/health" and method == "GET":
             now_ms = state.now_ms()

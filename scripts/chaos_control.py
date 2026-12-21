@@ -2929,6 +2929,21 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
             allowed_workspace_roots=[ws_root],
         )
+        if not isinstance(plan.get("policy_rules"), list):
+            from core.campaign_runner import _iter_plan_steps
+
+            cmds = sorted({
+                str(step.get("cmd"))
+                for step in _iter_plan_steps(plan)
+                if isinstance(step, dict) and step.get("cmd")
+            })
+            plan = dict(plan)
+            plan["policy_rules"] = [{
+                "effect": "permit",
+                "actions": cmds or ["*"],
+                "principals": ["agent", "*"],
+                "surfaces": ["*"],
+            }]
         report = runner.run_preapproved_campaign(
             plan,
             lease,

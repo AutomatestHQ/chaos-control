@@ -24,6 +24,9 @@ final class AndroidTreeCompact {
     static final long FIRST_CHANGE_MS = 600L;
     static final long QUIET_MS = 250L;
     static final long CAP_MS = 2500L;
+    static final long LEASH_STUCK_MS = 1500L;
+    static final String STARTING_REVEAL_MARKER = "starting_reveal";
+    static final String ANIMATION_LEASH_STUCK = "ANIMATION_LEASH_STUCK";
     static final double DEFAULT_OCCLUSION_THRESHOLD = 0.95;
     static final int MAX_OCCLUDERS = 64;
     static final String WINDOW_OCCLUDER_CLASS = "__window_occluder__";
@@ -649,5 +652,41 @@ final class AndroidTreeCompact {
 
     static List<String> standardCoordSpaces() {
         return Collections.unmodifiableList(Arrays.asList("px", "dp", "norm1000"));
+    }
+
+    static int compareWindowRoot(
+            int layerA, int typeA, String pkgA, int leftA, int topA, int rightA, int bottomA,
+            int layerB, int typeB, String pkgB, int leftB, int topB, int rightB, int bottomB) {
+        int cmp = Integer.compare(layerA, layerB);
+        if (cmp != 0) return cmp;
+        cmp = Integer.compare(typeA, typeB);
+        if (cmp != 0) return cmp;
+        cmp = safe(pkgA).compareTo(safe(pkgB));
+        if (cmp != 0) return cmp;
+        cmp = Integer.compare(topA, topB);
+        if (cmp != 0) return cmp;
+        cmp = Integer.compare(leftA, leftB);
+        if (cmp != 0) return cmp;
+        cmp = Integer.compare(bottomA, bottomB);
+        if (cmp != 0) return cmp;
+        return Integer.compare(rightA, rightB);
+    }
+
+    static boolean spatiallyRelated(int[] target, int[] anchor, String relation) {
+        if (target == null || anchor == null || target.length < 4 || anchor.length < 4) {
+            return false;
+        }
+        String rel = safe(relation);
+        boolean overlapX = target[0] < anchor[2] && target[2] > anchor[0];
+        boolean overlapY = target[1] < anchor[3] && target[3] > anchor[1];
+        if ("below".equals(rel)) return target[1] >= anchor[3] && overlapX;
+        if ("above".equals(rel)) return target[3] <= anchor[1] && overlapX;
+        if ("leftOf".equals(rel)) return target[2] <= anchor[0] && overlapY;
+        if ("rightOf".equals(rel)) return target[0] >= anchor[2] && overlapY;
+        return false;
+    }
+
+    static boolean animationLeashStuck(String treeBlob, long elapsedMs) {
+        return elapsedMs >= LEASH_STUCK_MS && safe(treeBlob).contains(STARTING_REVEAL_MARKER);
     }
 }
