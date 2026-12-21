@@ -260,6 +260,72 @@ public final class ZeroPcPairingManager {
     /**
      * Validate device nickname strictly against `^[a-z0-9][a-z0-9_-]{1,23}$`.
      */
+    public static final String DUAL_SLOT_QR_SCHEMA = "chaos-dual-slot-qr/v4";
+
+    public static Map<String, Object> encodeDualSlotQrPayload(
+            String mobileSpkiB64,
+            String workstationSpkiB64,
+            String mobileNickname,
+            String workstationNickname
+    ) {
+        byte[] mobileRaw = decodeSpki(mobileSpkiB64, 65);
+        byte[] workRaw = decodeSpki(workstationSpkiB64, 32);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("schema", DUAL_SLOT_QR_SCHEMA);
+        out.put("mobile_nickname", validateNickname(mobileNickname));
+        out.put("workstation_nickname", validateNickname(workstationNickname));
+        out.put("mobile_spki_b64", mobileSpkiB64.trim());
+        out.put("workstation_spki_b64", workstationSpkiB64.trim());
+        out.put("mobile_spki_sha256", sha256Hex(mobileRaw));
+        out.put("workstation_spki_sha256", sha256Hex(workRaw));
+        out.put("max_approvals", 1);
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> validateDualSlotQrPayload(Map<String, Object> payload) {
+        if (payload == null || !DUAL_SLOT_QR_SCHEMA.equals(String.valueOf(payload.get("schema")))) {
+            throw new SecurityException("QR_SCHEMA_INVALID: dual-slot QR schema mismatch");
+        }
+        Map<String, Object> encoded = encodeDualSlotQrPayload(
+                String.valueOf(payload.get("mobile_spki_b64")),
+                String.valueOf(payload.get("workstation_spki_b64")),
+                String.valueOf(payload.get("mobile_nickname")),
+                String.valueOf(payload.get("workstation_nickname"))
+        );
+        if (!encoded.get("mobile_spki_sha256").equals(String.valueOf(payload.get("mobile_spki_sha256")))) {
+            throw new SecurityException("SPKI_INVALID: mobile SPKI digest mismatch");
+        }
+        if (!encoded.get("workstation_spki_sha256").equals(String.valueOf(payload.get("workstation_spki_sha256")))) {
+            throw new SecurityException("SPKI_INVALID: workstation SPKI digest mismatch");
+        }
+        String blob = String.valueOf(payload).toLowerCase(Locale.ROOT);
+        if (blob.contains("udid") || blob.contains("begin ")) {
+            throw new SecurityException("QR_SECRET_LEAK: QR payload must not contain raw secrets or UDID");
+        }
+        return encoded;
+    }
+
+    private static byte[] decodeSpki(String b64, int minLen) {
+        try {
+            byte[] raw = Base64.getDecoder().decode(b64 == null ? "" : b64.trim());
+            if (raw.length < minLen) {
+                throw new SecurityException("SPKI_INVALID: dual-slot SPKI too short");
+            }
+            return raw;
+        } catch (IllegalArgumentException ex) {
+            throw new SecurityException("SPKI_INVALID: dual-slot SPKI is not valid Base64", ex);
+        }
+    }
+
+    private static String sha256Hex(byte[] raw) {
+        try {
+            return SealedConfig.toLowerHex(MessageDigest.getInstance("SHA-256").digest(raw));
+        } catch (Exception ex) {
+            throw new SecurityException("SPKI_INVALID: SHA-256 unavailable", ex);
+        }
+    }
+
     public static String validateNickname(String nickname) {
         String clean = nickname == null ? "" : nickname.trim().toLowerCase(Locale.ROOT);
         if (!NICKNAME_PATTERN.matcher(clean).matches()) {

@@ -22,7 +22,7 @@ Detailed protocol schemas, slot actions, and runtime guarantees live in [referen
 Every mutating campaign executes strictly across 4 phases (with optional Gate 1 discovery confirmation before Phase 0):
 
 1. **Phase 0 (`INVESTIGATE`) — 0 Approvals:**
-   - Silent read-only discovery only (`ui.tree`, `ui.observe_state`, `ui.assert_header`, `ui.scroll_until_visible`, `ui.wait_tree_settle`, `desktop.window_list`, `desktop.readiness`).
+   - Silent read-only discovery only (`ui.tree`, `ui.observe_state`, `ui.assert_header`, `ui.scroll_until_visible`, `ui.wait_tree_settle`, `desktop.window_list`, `desktop.readiness`, `desktop.observe`, `desktop.gpu_readiness`, `desktop.capture_status`, `desktop.reconcile_fingerprint`, `codegraph.explore`).
    - Zero device wakes, zero mutations, zero `campaign_lease` header.
    - Scroll swipes require finite coordinates, distance `>= 120px`, and strict integral `duration_ms >= 180`.
 2. **Phase 1 (`APPROVE_ONCE`) — Exactly 1 Approval:**

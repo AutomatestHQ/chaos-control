@@ -45,6 +45,17 @@ public final class ShaftMcpMobileAdapter {
                     "desktop.act_background",
                     "desktop.guide_annotate",
                     "desktop.readiness",
+                    "desktop.observe",
+                    "desktop.act",
+                    "desktop.gpu_readiness",
+                    "desktop.reconcile_fingerprint",
+                    "desktop.capture_status",
+                    "desktop.capture_start",
+                    "desktop.capture_mark",
+                    "desktop.capture_stop",
+                    "desktop.nle_batch",
+                    "codegraph.explore",
+                    "overlay.annotate",
                     "cli.exec_scoped",
                     "shaft.list_toolsets",
                     "shaft.find_tools",
@@ -100,6 +111,50 @@ public final class ShaftMcpMobileAdapter {
 
     private ShaftMcpMobileAdapter() {}
 
+    public static void assertBlockHosts(Object raw) {
+        if (raw == null) {
+            return;
+        }
+        if (!(raw instanceof List)) {
+            throw new SecurityException("BLOCK_HOSTS_INVALID: block_hosts must be an array");
+        }
+        for (Object item : (List<?>) raw) {
+            String host = item == null ? "" : String.valueOf(item).trim().toLowerCase(Locale.ROOT);
+            if (host.isEmpty() || host.contains("/") || host.contains(" ")) {
+                throw new SecurityException("BLOCK_HOSTS_INVALID: block_hosts entries must be hostnames");
+            }
+        }
+    }
+
+    public static boolean hostBlocked(String host, Object rawBlockHosts) {
+        if (host == null || rawBlockHosts == null || !(rawBlockHosts instanceof List)) {
+            return false;
+        }
+        String needle = host.trim().toLowerCase(Locale.ROOT);
+        for (Object item : (List<?>) rawBlockHosts) {
+            if (needle.equals(String.valueOf(item).trim().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void assertSecretOriginAllowed(Object origin, Object allowed) {
+        if (allowed == null) {
+            return;
+        }
+        if (!(allowed instanceof List) || ((List<?>) allowed).isEmpty()) {
+            throw new SecurityException("CROSS_ORIGIN_SECRET_FORBIDDEN: allowed_sut_origins required");
+        }
+        String got = origin == null ? "" : String.valueOf(origin).trim().toLowerCase(Locale.ROOT);
+        for (Object item : (List<?>) allowed) {
+            if (got.equals(String.valueOf(item).trim().toLowerCase(Locale.ROOT))) {
+                return;
+            }
+        }
+        throw new SecurityException("CROSS_ORIGIN_SECRET_FORBIDDEN: secret entry outside allowed_sut_origins");
+    }
+
     /**
      * Normalize a `shaft-mcp` v3 (or legacy v2) mobile step JSON into a Shizuku VirtualDisplay RPC JSON.
      */
@@ -149,13 +204,19 @@ public final class ShaftMcpMobileAdapter {
                 || cmd.startsWith("browser.")
                 || cmd.startsWith("desktop.")
                 || cmd.startsWith("cli.")
-                || cmd.startsWith("shaft.")) {
+                || cmd.startsWith("shaft.")
+                || cmd.startsWith("codegraph.")
+                || cmd.startsWith("overlay.")) {
             throw new SecurityException("SLOT_CMD_FORBIDDEN: desktop-only command '" + cmd + "' rejected on mobile");
         }
         if (!MOBILE_ALLOWED_V3_COMMANDS.contains(cmd)) {
             throw new SecurityException("CWE78_CMD_REJECTED: disallowed mobile command '" + cmd + "'");
         }
 
+        assertBlockHosts(step.get("block_hosts"));
+        if (Boolean.TRUE.equals(step.get("secret_entry")) || "ui.type".equals(cmd) || "type".equals(cmd)) {
+            assertSecretOriginAllowed(step.get("origin"), step.get("allowed_sut_origins"));
+        }
         Map<String, Object> out = new LinkedHashMap<>(step);
         switch (cmd) {
             case "session.open":

@@ -916,3 +916,48 @@ class DeviceRegistry:
 
     def to_dict(self) -> dict[str, Any]:
         return json.loads(json.dumps(self._data))
+
+
+DUAL_SLOT_QR_SCHEMA = "chaos-dual-slot-qr/v4"
+
+
+def encode_dual_slot_qr_payload(
+    *,
+    mobile_spki_b64: str,
+    workstation_spki_b64: str,
+    mobile_nickname: str,
+    workstation_nickname: str,
+) -> dict[str, Any]:
+    mobile_raw = base64.b64decode(mobile_spki_b64.encode("ascii"), validate=True)
+    work_raw = base64.b64decode(workstation_spki_b64.encode("ascii"), validate=True)
+    if len(mobile_raw) < 65 or len(work_raw) < 32:
+        raise cc.ChaosSecurityError("SPKI_INVALID", "dual-slot SPKI too short")
+    return {
+        "schema": DUAL_SLOT_QR_SCHEMA,
+        "mobile_nickname": validate_nickname(mobile_nickname),
+        "workstation_nickname": validate_nickname(workstation_nickname),
+        "mobile_spki_b64": mobile_spki_b64.strip(),
+        "workstation_spki_b64": workstation_spki_b64.strip(),
+        "mobile_spki_sha256": hashlib.sha256(mobile_raw).hexdigest(),
+        "workstation_spki_sha256": hashlib.sha256(work_raw).hexdigest(),
+        "max_approvals": 1,
+    }
+
+
+def validate_dual_slot_qr_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict) or payload.get("schema") != DUAL_SLOT_QR_SCHEMA:
+        raise cc.ChaosSecurityError("QR_SCHEMA_INVALID", "dual-slot QR schema mismatch")
+    encoded = encode_dual_slot_qr_payload(
+        mobile_spki_b64=str(payload.get("mobile_spki_b64") or ""),
+        workstation_spki_b64=str(payload.get("workstation_spki_b64") or ""),
+        mobile_nickname=str(payload.get("mobile_nickname") or ""),
+        workstation_nickname=str(payload.get("workstation_nickname") or ""),
+    )
+    if encoded["mobile_spki_sha256"] != str(payload.get("mobile_spki_sha256") or ""):
+        raise cc.ChaosSecurityError("SPKI_INVALID", "mobile SPKI digest mismatch")
+    if encoded["workstation_spki_sha256"] != str(payload.get("workstation_spki_sha256") or ""):
+        raise cc.ChaosSecurityError("SPKI_INVALID", "workstation SPKI digest mismatch")
+    blob = json.dumps(payload)
+    if "udid" in blob.lower() or "BEGIN " in blob:
+        raise cc.ChaosSecurityError("QR_SECRET_LEAK", "QR payload must not contain raw secrets or UDID")
+    return encoded

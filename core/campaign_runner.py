@@ -377,6 +377,16 @@ class CampaignRunner:
         if approved_items is None:
             approved_items = plan.get("waves") or plan.get("item_groups") or plan.get("steps") or []
         plan_digest = cc.compute_plan_digest_sha256(approved_items)
+        blast = plan.get("blast_radius_summary")
+        if isinstance(blast, dict):
+            from core.risk_gate import compact_blast_radius
+            from core.rfc8785 import canonicalize
+
+            wrapped = {
+                "approved_items": approved_items,
+                "blast_radius_summary": compact_blast_radius(blast),
+            }
+            plan_digest = hashlib.sha256(canonicalize(wrapped)).hexdigest()
         self.budget_guard.consume_single_upfront_approval(cid, plan_digest)
 
         curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
@@ -437,6 +447,20 @@ class CampaignRunner:
         if approved_items is None:
             approved_items = plan.get("waves") or plan.get("item_groups") or plan.get("steps") or []
         expected_plan_digest = cc.compute_plan_digest_sha256(approved_items)
+        blast = plan.get("blast_radius_summary")
+        if isinstance(blast, dict):
+            from core.risk_gate import compact_blast_radius
+            from core.rfc8785 import canonicalize
+
+            wrapped = {
+                "approved_items": approved_items,
+                "blast_radius_summary": compact_blast_radius(blast),
+            }
+            expected_plan_digest = hashlib.sha256(canonicalize(wrapped)).hexdigest()
+        expected_graph = plan.get("graph_revision")
+        live_graph = plan.get("live_graph_revision")
+        if expected_graph and live_graph and expected_graph != live_graph:
+            raise cc.ChaosSecurityError("graph_revision_stale", "graph_revision drifted before EXECUTE_SILENTLY")
         if not hmac.compare_digest(expected_plan_digest.encode("ascii"), lease.plan_digest_sha256.encode("ascii")):
             raise cc.ChaosSecurityError(
                 "PLAN_DIGEST_MISMATCH",

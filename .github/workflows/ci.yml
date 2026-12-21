@@ -59,6 +59,7 @@ jobs:
         run: |
           python3 scripts/ci/check_zero_pii.py
           python3 scripts/ci/check_single_approval_law.py
+          python3 scripts/ci/check_manifest_lp_parity.py
 
       - name: Compile all Python files (py_compile)
         run: |
@@ -71,6 +72,7 @@ jobs:
           if command -v shellcheck >/dev/null 2>&1; then shellcheck upgrade-desktop.sh android-app/build-apk.sh; fi
           python3 scripts/codegen/sync_protocol_manifest.py --check
           python3 scripts/ci/verify_desktop_bundle.py --verify-temp
+          python3 scripts/ci/verify_desktop_bundle.py --verify-jws
           python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py
 
       - name: Smoke-test deterministic v4.0.0 release assets (temp dir)

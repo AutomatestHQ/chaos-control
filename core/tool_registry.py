@@ -627,6 +627,95 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         },
         required=("campaign_lease", "item_groups"),
     ),
+    # --- Desktop live / graph / capture / NLE tools ---
+    _spec(
+        "codegraph.explore",
+        "Phase 0 read-only workstation ChaosGraph explore over the off-repo 0600 registry.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+        properties={"query": {"type": "string"}, "repo_id": {"type": "string"}},
+    ),
+    _spec(
+        "desktop.capture_status",
+        "Phase 0 OBS loopback capture readiness: scene, MKV crash-safe container, mute, free space.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "desktop.gpu_readiness",
+        "Phase 0 read-only GPU/VRAM/thermal telemetry and CPU-only local-model sizer. Never wakes GPU compute.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "desktop.observe",
+        "Low-latency live desktop observation with HUD exclusion and optional scene_revision.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+        properties={"if_changed": {"type": "boolean"}, "scene_revision": {"type": "integer"}},
+    ),
+    _spec(
+        "desktop.reconcile_fingerprint",
+        "Phase 0 post-timeout target-fingerprint probe. Read-only; never retries mutations.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "desktop.act",
+        "Live desktop motor action. Single-step MCP mutation remains forbidden without CampaignApprovalLease.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=10_000, queue_limit_ms=30_000,
+        properties={"action": {"type": "string"}, "scene_revision": {"type": "integer"}},
+    ),
+    _spec(
+        "desktop.capture_mark",
+        "Append a timestamped EDL marker during a leased OBS capture.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={"label": {"type": "string"}},
+        required=("label",),
+    ),
+    _spec(
+        "desktop.capture_start",
+        "Start loopback OBS multi-track MKV capture under CampaignApprovalLease.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+    ),
+    _spec(
+        "desktop.capture_stop",
+        "Stop OBS capture, write edl.json, and verify teardown StopRecord.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+    ),
+    _spec(
+        "desktop.nle_batch",
+        "Root-confined headless NLE/ffmpeg batch with VRAM and thermal gates.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=60_000, queue_limit_ms=120_000,
+        properties={"binary": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}},
+        required=("binary",),
+    ),
+    _spec(
+        "overlay.annotate",
+        "Live overlay annotation. Blocked during ADR-007 REVIEWING to prevent Confirm-sheet spoofing.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+        properties={"label": {"type": "string"}},
+    ),
+    _spec(
+        "session.status",
+        "Read-only live session status including pause, stop, and REVIEWING.",
+        slot="campaign", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "session.resume",
+        "Read-only live session resume probe. Cannot clear pause, stop, or REVIEWING.",
+        slot="campaign", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
+    _spec(
+        "session.stop",
+        "Out-of-band live session stop. Priority-preempted ahead of in-flight MCP requests.",
+        slot="campaign", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+    ),
 )
 
 TOOL_SPECS: tuple[ToolSpec, ...] = tuple(sorted(_RAW_SPECS, key=lambda spec: spec.name))

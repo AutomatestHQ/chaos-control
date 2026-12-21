@@ -16,6 +16,16 @@ Prepared on `main` ahead of owner-gated tagging and GitHub Release publication (
 
 ### Added
 
+- **v4.1 live desktop, graph, supply-chain, and NLE guardrails (mega PR; owner gates `#31`/`#44`/`#46`/`#47`/`#48` stay open):**
+  - Dual-slot QR pairing helpers, `--status-json`, and `--simulate-mobile-peer` (`#77`).
+  - AG-UI interrupt-to-lease bridge and relay `require_user_confirmation` mapping (`#78`).
+  - HUD-excluded capture, scene_revision fencing, physical takeover, ADR-007 confirm gate (`#81`–`#84`).
+  - Voice duplex quota guard, OsPredicate/VRAM worker gate, 6-tool live MCP, bench/doctor JSON (`#85`–`#88`).
+  - Vault slots, known-defect checkpoints, bounded L6 healing, and `block_hosts` (`#90`, `#91`).
+  - Visual preflight, RFC 8785 idempotency, timeout fingerprint reconcile, JWS bundle manifests (`#108`–`#110`).
+  - Workstation `codegraph.explore`, blast-radius digest sealing, graph/scene co-fencing (`#112`–`#114`).
+  - Per-resource JWS drift checks, archive ceilings, GPU readiness sizer, LP/homoglyph shield (`#116`–`#118`).
+  - Loopback OBS capture and root-confined NLE batch runner (`#121`, `#122`).
 - **Unified Tool Gateway & 6-Provider BYOK (PR `#69`, closing `#29`, `#43`):**
   - `core/tool_registry.py`: pure-stdlib single source of truth exporting deterministic Gemini, OpenAPI 3.1, MCP, and OpenAI schemas with 1:1 `security/chaos_crypto.py` parity verification.
   - `mcp_server.py`: fail-closed MCP gateway (`stdio` default, optional loopback `127.0.0.1` HTTP with constant-time bearer auth, device/revocation/replay bindings, `30s` skew alignment).
