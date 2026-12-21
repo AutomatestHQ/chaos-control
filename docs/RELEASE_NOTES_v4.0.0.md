@@ -101,7 +101,7 @@ mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control
 - [x] `#28`, `#30` — Desktop AT-SPI2/UIA/AX actions, `blocked_apps.json`, `OwnerPolicy` / `doctor` taxonomy, pairing lock (PR `#67`).
 - [x] `#29`, `#43` — `core/tool_registry.py`, `mcp_server.py`, 6-provider BYOK, `ADR-005` Two-Gate UX, `/goal` gate (PR `#69`).
 - [x] `#60`, `#45` — Governance docs, stale docstring refresh, frozen hash literal comment, competitor matrix (Round 5).
-- [x] `#44` prep — `core/version.py` & `AndroidManifest.xml` at `4.0.0` / `versionCode=35`, deterministic release builder, draft notes.
+- [x] `#44` prep — `core/version.py` & `AndroidManifest.xml` at `4.0.0` / `versionCode=35`, deterministic release builder, release notes.
 - [x] `#62`, `#64`, `#65`, `#66`, `#68`, `#70`, `#72` — Consolidated review hardening follow-ups closed (PR `#73`).
 - [x] `#74`, `#75` — Single-source `core/protocol_manifest.json` (`57`/`53` specs), `ShaftMcpClient`, `desktop-agent/guide_hud.py`, `300s` heartbeated leases, `#48` post-recovery check, Quick Settings pause epoch revocation, and Drive Queue Bus docs (PR `#92`).
 - [x] `#76` — Multi-device registry/router, `desktop-agent/ios_companion.py`, Android Display-0 foreground attach, 3-tier playbooks, `gemini-client/offline_drive_sealer.py`, Skill `v4.1`, and [ADR-006](ADR-006-chaos-terminal-handoff.md) (PR `#93`).
