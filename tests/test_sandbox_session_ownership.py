@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sqlite3
 import sys
 import tempfile
@@ -89,8 +90,84 @@ class SandboxSessionOwnershipTests(unittest.TestCase):
         self.assertEqual(key.stat().st_mode & 0o777, 0o600)
 
     def test_daemon_live_spawn_pins_tier(self) -> None:
-        src = (REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py").read_text(encoding="utf-8")
-        self.assertIn('isolation_tier="kernel_sandbox" if sys.platform.startswith("linux") else "sandbox"', src)
+        # The suite runner is threaded in one process. Keep the home patch in a child.
+        if os.environ.get("CHAOS_PIN_TIER_CHILD") != "1":
+            import subprocess
+
+            env = os.environ.copy()
+            env["CHAOS_PIN_TIER_CHILD"] = "1"
+            env["PYTHONPATH"] = os.pathsep.join(
+                [str(REPO_ROOT), str(REPO_ROOT / "desktop-agent"), env.get("PYTHONPATH", "")]
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "unittest",
+                    "tests.test_sandbox_session_ownership.SandboxSessionOwnershipTests.test_daemon_live_spawn_pins_tier",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr[-2000:] + proc.stdout[-500:])
+            return
+        self._assert_daemon_pins_tier()
+
+    def _assert_daemon_pins_tier(self) -> None:
+        from unittest import mock
+
+        import chaos_desktop_daemon as daemon_mod
+        import session_resurrection as live_sr
+        from core.device_registry import DeviceRegistry
+        from security import chaos_crypto as cc
+
+        pins: list[str] = []
+        real = live_sr.SessionIndex.record_spawn
+
+        def spy(index, *args, **kwargs):
+            pins.append(kwargs.get("isolation_tier"))
+            return real(index, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            sec = root / "secrets"
+            bus = root / "bus"
+            ws = root / "ws"
+            ws.mkdir()
+            mux = root / "mux"
+            with mock.patch.dict(os.environ, {"CHAOS_ACP_MUX_DIR": str(mux), "CHAOS_PIN_TIER_CHILD": "1"}):
+                vault = cc.generate_owner_vault(sec)
+                reg = DeviceRegistry(vault)
+                reg.enroll_device(
+                    slot="desktop",
+                    nickname="rog",
+                    platform="linux",
+                    device_spki_b64=vault["owner_pub_spki_b64"],
+                )
+                daemon = daemon_mod.StandaloneDesktopDaemon(
+                    nickname="rog",
+                    secrets_dir=sec,
+                    bus_root=bus,
+                    workspace_roots=[ws],
+                    mock_backend=True,
+                )
+                (daemon.queue_dir / "task-pin.json").write_text(
+                    '{"task_id":"pin-tier-1","cmd":"ping"}',
+                    encoding="utf-8",
+                )
+                with mock.patch.object(daemon_mod.Path, "home", return_value=home), mock.patch.object(
+                    live_sr.SessionIndex, "record_spawn", spy
+                ):
+                    daemon.process_queue_once()
+            db = home / ".chaos-control" / "sessions.sqlite"
+            self.assertTrue(db.is_file())
+        expected = "kernel_sandbox" if sys.platform.startswith("linux") else "sandbox"
+        self.assertEqual(pins, [expected])
 
 
 if __name__ == "__main__":

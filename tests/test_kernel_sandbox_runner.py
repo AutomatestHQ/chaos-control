@@ -123,9 +123,40 @@ class SeccompProgramTests(unittest.TestCase):
                 r.deny_masks()
 
     def test_scoped_cli_runner_uses_kernel_sandbox_on_linux(self) -> None:
-        src = (REPO_ROOT / "desktop-agent" / "shaft_mcp_bridge.py").read_text(encoding="utf-8")
-        self.assertIn("from kernel_sandbox_runner import KernelSandboxRunner", src)
-        self.assertIn("egress = EgressProxy(raw_domains, unix_path=sock).start()", src)
+        if not sys.platform.startswith("linux"):
+            self.skipTest("linux kernel sandbox path")
+        from unittest import mock
+
+        import shaft_mcp_bridge as bridge
+
+        captured: dict = {}
+
+        class FakeProc:
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return ("ok", "")
+
+        class FakeRunner:
+            def __init__(self, roots, network=False, allowed_domains=None, proxy_socket=None):
+                captured["network"] = network
+                captured["domains"] = list(allowed_domains or [])
+                captured["proxy"] = proxy_socket
+
+            def spawn(self, argv, **kwargs):
+                captured["argv"] = list(argv)
+                return FakeProc()
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            ksr, "KernelSandboxRunner", FakeRunner
+        ):
+            result = bridge.ScopedCliRunner([td]).run_scoped({"argv": ["/usr/bin/true"]})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["stdout"], "ok")
+        self.assertIs(captured["network"], False)
+        self.assertEqual(captured["domains"], [])
+        self.assertIsNone(captured["proxy"])
+        self.assertEqual(captured["argv"], ["/usr/bin/true"])
 
 
 @unittest.skipUnless(LIVE, "bwrap with unprivileged userns + prlimit required")

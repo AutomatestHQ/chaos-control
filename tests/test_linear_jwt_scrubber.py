@@ -50,6 +50,22 @@ class LinearJwtScrubberTests(unittest.TestCase):
         out = learning_engine.scrub_sensitive_telemetry({"stdout": f"token {JWT}"})
         self.assertNotIn(JWT.split(".")[2], out["stdout"])
 
+    def test_relay_readiness_redacts_jwt_without_quadratic_eyj(self) -> None:
+        relay_dir = REPO_ROOT / "relay-server"
+        if str(relay_dir) not in sys.path:
+            sys.path.insert(0, str(relay_dir))
+        import chaos_control_relay as relay
+
+        self.assertNotIn("eyJ", relay._READINESS_SECRET_VAL_RE.pattern)
+        redacted = relay._sanitize_readiness({"note": f"token {JWT}"})
+        self.assertEqual(redacted["note"], "[REDACTED]")
+        payload = "eyJ" * 200_000
+        start = time.perf_counter()
+        trimmed = relay._sanitize_readiness(payload)
+        self.assertLess(time.perf_counter() - start, 1.0)
+        self.assertEqual(trimmed, payload[:256])
+        self.assertNotEqual(trimmed, "[REDACTED]")
+
 
 if __name__ == "__main__":
     unittest.main()

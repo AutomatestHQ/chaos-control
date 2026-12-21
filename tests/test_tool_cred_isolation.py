@@ -57,9 +57,33 @@ class ToolCredIsolationTests(unittest.TestCase):
         self.assertNotIn(VALUE, text)
 
     def test_browser_act_result_uses_credential_slots(self) -> None:
-        src = (REPO_ROOT / "desktop-agent" / "shaft_mcp_bridge.py").read_text(encoding="utf-8")
-        self.assertIn('slots.put("vault_secret", typed_secret)', src)
-        self.assertIn("result = slots.redact(result)", src)
+        import os
+
+        desk = REPO_ROOT / "desktop-agent"
+        if str(desk) not in sys.path:
+            sys.path.insert(0, str(desk))
+        import shaft_mcp_bridge as smb
+
+        secret = "vault-" + secrets.token_hex(8)
+        with tempfile.TemporaryDirectory() as td:
+            vault = Path(td)
+            handle = vault / "login.txt"
+            handle.write_text(secret, encoding="utf-8")
+            os.chmod(handle, 0o600)
+            mgr = smb.BrowserSessionManager(mock_backend=True)
+            mgr.active = True
+            mgr.vault_dir = vault
+            mgr.current_url = "https://app.example/login"
+            result = mgr.act(
+                "fill",
+                selector="#field-" + secret,
+                secret_ref="vault:login.txt",
+                allowed_origin="https://app.example",
+            )
+        blob = json.dumps(result)
+        self.assertNotIn(secret, blob)
+        self.assertTrue(result.get("secret_typed"))
+        self.assertIn("REDACTED", str(result.get("selector")))
 
 
 if __name__ == "__main__":

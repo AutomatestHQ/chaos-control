@@ -27,6 +27,7 @@ import base64
 import copy
 import hashlib
 import hmac
+import importlib.util
 import json
 import math
 import os
@@ -200,6 +201,24 @@ _READINESS_SECRET_SUBSTRS: tuple[str, ...] = (
     "tokens",
     "pem",
 )
+
+
+def _load_scrub_jwts_linear():
+    """Load the O(N) scrubber by path so relay CI never imports core/__init__.py."""
+    path = _REPO_ROOT / "core" / "linear_jwt_scrubber.py"
+    spec = importlib.util.spec_from_file_location("_chaos_linear_jwt_scrubber", path)
+    if spec is None or spec.loader is None or not path.is_file():
+        raise RuntimeError("linear JWT scrubber is required for readiness redaction")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "scrub_jwts_linear", None)
+    if not callable(fn):
+        raise RuntimeError("linear JWT scrubber is required for readiness redaction")
+    return fn
+
+
+_scrub_jwts_linear = _load_scrub_jwts_linear()
+
 _READINESS_SECRET_VAL_RE = re.compile(
     r"(?i)(?:"
     r"bearer\s+\S{8,}"
@@ -212,11 +231,16 @@ _READINESS_SECRET_VAL_RE = re.compile(
     r"|ghp_[A-Za-z0-9]{16,}"
     r"|github_pat_[A-Za-z0-9_]{16,}"
     r"|AIza[0-9A-Za-z_-]{20,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
     r"|\b[a-fA-F0-9]{64}\b"
     r"|://[^/\s:@]+:[^/\s@]+@"
     r")"
 )
+
+
+def _readiness_has_secret(text: str) -> bool:
+    if _scrub_jwts_linear(text) != text:
+        return True
+    return _READINESS_SECRET_VAL_RE.search(text) is not None
 
 
 def _sanitize_readiness(obj: Any, depth: int = 0) -> Any:
@@ -228,7 +252,7 @@ def _sanitize_readiness(obj: Any, depth: int = 0) -> Any:
             ks = str(k)
             if len(ks) > 64:
                 continue
-            if _READINESS_SECRET_VAL_RE.search(ks):
+            if _readiness_has_secret(ks):
                 continue
             kn = re.sub(r"[^a-z0-9]", "", ks.lower())
             if any(s in kn for s in _READINESS_SECRET_SUBSTRS):
@@ -248,7 +272,7 @@ def _sanitize_readiness(obj: Any, depth: int = 0) -> Any:
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, str):
-        if _READINESS_SECRET_VAL_RE.search(obj):
+        if _readiness_has_secret(obj):
             return "[REDACTED]"
         return obj[:256]
     return None
@@ -287,7 +311,7 @@ def _sanitize_subslot_device_id(raw: Any) -> str | None:
     val = raw.strip().lower()
     if not val or not _SUBSLOT_DEVICE_ID_RE.fullmatch(val):
         return None
-    if _RAW_UDID_RE.fullmatch(val) or _READINESS_SECRET_VAL_RE.search(val):
+    if _RAW_UDID_RE.fullmatch(val) or _readiness_has_secret(val):
         return None
     return val
 

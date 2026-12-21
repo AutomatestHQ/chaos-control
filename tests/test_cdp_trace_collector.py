@@ -112,9 +112,33 @@ class CdpTraceCollectorTests(unittest.TestCase):
         self.assertLess(max(peaks) - min(peaks), 512 * 1024)
 
     def test_live_browser_manager_exposes_trace_window(self) -> None:
-        src = (REPO_ROOT / "desktop-agent" / "shaft_mcp_bridge.py").read_text(encoding="utf-8")
-        self.assertIn('cdp.on("Tracing.dataCollected", collector.on_data_collected)', src)
-        self.assertIn("trace.close()", src)
+        import shaft_mcp_bridge as smb
+
+        mgr = smb.BrowserSessionManager(mock_backend=True)
+        mgr._backend_kind = "playwright"
+        mgr._page = object()
+        handlers: dict = {}
+
+        class CDP:
+            def on(self, name, cb):
+                handlers[name] = cb
+
+            def send(self, method, params):
+                return {}
+
+        class Ctx:
+            def new_cdp_session(self, page):
+                return CDP()
+
+        mgr._context = Ctx()
+        res = mgr.trace_start(self.dir, "live")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["cmd"], "browser.trace_start")
+        self.assertIn("Tracing.dataCollected", handlers)
+        handlers["Tracing.dataCollected"]({"value": [{"name": "unit"}]})
+        mgr._teardown_playwright()
+        self.assertIsNone(getattr(mgr, "_trace", None))
+        self.assertIn("unit", Path(res["path"]).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
