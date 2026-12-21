@@ -117,6 +117,56 @@ class HudCaptureExclusionTests(unittest.TestCase):
         closed_wl = capture_driver.CaptureDriver(backend="wayland-pipewire").capture()
         self.assertFalse(closed_wl["ok"])
 
+    def test_win32_affinity_and_cross_os_fail_closed_seams(self) -> None:
+        import ctypes
+
+        class FakeUser32:
+            def __init__(self) -> None:
+                self.affinity: dict[int, int] = {}
+
+            def SetWindowDisplayAffinity(self, hwnd: int, value: int) -> int:
+                self.affinity[int(hwnd)] = int(value)
+                return 1
+
+            def GetWindowDisplayAffinity(self, hwnd: int, affinity_ptr: object) -> int:
+                ctypes.cast(affinity_ptr, ctypes.POINTER(ctypes.c_uint)).contents.value = self.affinity.get(int(hwnd), 0)
+                return 1
+
+        fake = FakeUser32()
+        self.assertTrue(capture_driver.apply_win32_hud_exclusion([11, 22], fake))
+        self.assertEqual(fake.affinity[11], 0x00000011)
+        self.assertEqual(fake.affinity[22], 0x00000011)
+        resolved = capture_driver.resolve_win32_hud_hwnds(
+            ["hud-border", "hud-pill"],
+            enumerator=lambda: [(11, "ChaosControl Active"), (22, "hud-pill overlay"), (33, "Other")],
+        )
+        self.assertEqual(resolved, [11, 22])
+
+        class BrokenUser32(FakeUser32):
+            def SetWindowDisplayAffinity(self, hwnd: int, value: int) -> int:
+                return 0
+
+        self.assertFalse(capture_driver.apply_win32_hud_exclusion([11], BrokenUser32()))
+
+        grabbed = capture_driver.capture_screencapturekit(
+            hud_window_ids=["hud-border"],
+            matched_hud_ids=["hud-border"],
+            grabber=lambda: b"mac-frame",
+        )
+        self.assertEqual(grabbed, b"mac-frame")
+        with self.assertRaises(RuntimeError) as mac_closed:
+            capture_driver.capture_screencapturekit(
+                hud_window_ids=["hud-border"],
+                matched_hud_ids=[],
+                grabber=lambda: b"mac-frame",
+            )
+        self.assertIn("HUD_EXCLUSION_INCOMPLETE", str(mac_closed.exception))
+        with self.assertRaises(RuntimeError):
+            capture_driver.capture_wayland_pipewire(
+                hud_window_ids=["hud-border"],
+                matched_hud_ids=["hud-border"],
+            )
+
     @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
     def test_xvfb_harness_captures_a_real_frame(self) -> None:
         script = (

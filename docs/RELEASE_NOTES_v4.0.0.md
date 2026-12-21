@@ -1,7 +1,7 @@
 # ChaosControl `v4.0.0` Release Notes
 
 - **Version:** `4.0.0` (Android `versionCode=35`)
-- **Status:** Published on 2026-12-21 as signed tag `v4.0.0` at commit `1c48df7fbad68f172010f3c930b36c2b2fdf7cbc`, with GitHub Release assets and `SHA256SUMS.txt`. Public-launch epic `#46` stays open.
+- **Status:** Published on 2026-12-21 as signed tag `v4.0.0` at commit `1c48df7fbad68f172010f3c930b36c2b2fdf7cbc`, with GitHub Release assets and `SHA256SUMS.txt`. Public-launch epic `#46` is closed. Legacy `MohabMohie/chaos-control` stays private and is archived permanently.
 - **Release:** [https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0](https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0)
 - **License:** [MIT License](../LICENSE)
 - **Full history:** [CHANGELOG.md](../CHANGELOG.md)
@@ -122,7 +122,7 @@ mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control
 ### Owner Actions Remaining Before / After `v4.0.0`
 
 - [x] **`#44` (public `v4.0.0` release tag):** Owner instructed publish. Signed tag `v4.0.0`, GitHub Release assets, `SHA256SUMS.txt`, and a fresh-clone rebuild check landed on 2026-12-21.
-- [ ] **`#46` (launch epic):** Confirm intended public repository visibility state and retention status (`MohabMohie/chaos-control-relay` archived and kept intact per owner decision 2026-12-20). The repository is already public. Legacy repository deletion stays owner-gated.
+- [x] **`#46` (launch epic):** Owner closed the public-launch epic on 2026-12-21. `AutomatestHQ/chaos-control` stays public. Legacy `MohabMohie/chaos-control` stays private, is not deleted, and is archived permanently. `MohabMohie/chaos-control-relay` remains archived and kept intact.
 
 ### Previously Tracked Hardening Follow-Ups (Resolved)
 

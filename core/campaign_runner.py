@@ -35,6 +35,58 @@ def _log_diag(scope: str, exc: BaseException) -> None:
     print(f"[campaign_runner] {scope}: {type(exc).__name__}", file=sys.stderr, flush=True)
 
 
+def _iter_plan_dicts(node: Any) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+
+    def walk(cur: Any) -> None:
+        if isinstance(cur, dict):
+            found.append(cur)
+            for value in cur.values():
+                walk(value)
+        elif isinstance(cur, list):
+            for item in cur:
+                walk(item)
+
+    walk(node)
+    return found
+
+
+def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
+    """Deny non-permissive 3D/audio leases and raw-exec MCP before the single approval."""
+    req = dict(plan or {})
+    from core.mcp_exec_guard import McpSocketExecPolicyGuard
+    from core.three_d_lease import ThreeDLeasePreflightValidator
+
+    validator = ThreeDLeasePreflightValidator()
+    guard = McpSocketExecPolicyGuard()
+
+    def deny_3d(decision: dict[str, Any]) -> None:
+        if not decision.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(decision.get("error_code") or "DENY_NON_PERMISSIVE_3D_OR_AUDIO"),
+                str(decision.get("hint") or "3D lease admission denied"),
+            )
+
+    def deny_mcp(decision: dict[str, Any]) -> None:
+        if not decision.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(decision.get("error_code") or "DENY_MCP_RAW_EXEC_SOCKET"),
+                "MCP raw-exec or unpinned launcher denied",
+            )
+
+    deny_3d(validator.validate(req))
+    for node in _iter_plan_dicts(req):
+        if any(k in node for k in ("capability", "model", "checkpoint", "template", "estimated_peak_vram_mib", "vram_mib")):
+            deny_3d(validator.validate(node))
+        mcp_desc = node.get("mcp_server") or node.get("mcp_descriptor")
+        if mcp_desc:
+            deny_mcp(guard.validate(mcp_desc))
+        env = node.get("env") if isinstance(node.get("env"), dict) else {}
+        has_port_env = any(str(key).lower() == "port" for key in env)
+        if any(k in node for k in ("command", "args", "argv", "port", "url", "socket")) or has_port_env:
+            deny_mcp(guard.validate(node))
+
+
 def _iter_plan_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
 
@@ -416,6 +468,7 @@ class CampaignRunner:
             derive_capabilities(plan)
         except CapabilityScanError as exc:
             raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
+        enforce_upfront_lease_admission(plan)
         sealed_profile = None
         sealed_grant = None
         entitlement = plan.get("entitlement")
@@ -556,6 +609,8 @@ class CampaignRunner:
         curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
         if curr_ms > lease.expires_at_ms:
             raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease has expired")
+
+        enforce_upfront_lease_admission(plan)
 
         waves = plan.get("waves")
         if not isinstance(waves, list):

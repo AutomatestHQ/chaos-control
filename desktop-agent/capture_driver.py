@@ -253,11 +253,22 @@ class CaptureDriver:
         ):
             return capture_x11_mit_shm()
         if self.backend == "win32-dib":
-            return capture_win32_dib()
+            if self.hud_window_ids and set(self.matched_hud_ids) != set(self.hud_window_ids):
+                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+            hwnds = resolve_win32_hud_hwnds(self.hud_window_ids)
+            if self.hud_window_ids and not hwnds:
+                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+            return capture_win32_dib(hwnds)
         if self.backend == "screencapturekit":
-            return capture_screencapturekit()
+            return capture_screencapturekit(
+                hud_window_ids=self.hud_window_ids,
+                matched_hud_ids=self.matched_hud_ids,
+            )
         if self.backend == "wayland-pipewire":
-            return capture_wayland_pipewire()
+            return capture_wayland_pipewire(
+                hud_window_ids=self.hud_window_ids,
+                matched_hud_ids=self.matched_hud_ids,
+            )
         raise RuntimeError(f"live capture is unavailable for backend {self.backend}")
 
 
@@ -416,31 +427,108 @@ def _capture_x11_shm() -> bytes:
         x11.XCloseDisplay(display)
 
 
-def capture_win32_dib() -> bytes:
+def resolve_win32_hud_hwnds(
+    hud_window_ids: list[str] | None,
+    *,
+    enumerator: Callable[[], list[tuple[int, str]]] | None = None,
+) -> list[int]:
+    """Map numeric or symbolic HUD ids onto Win32 window handles."""
+    wanted = [str(x) for x in (hud_window_ids or [])]
+    if not wanted:
+        return []
+    numeric: list[int] = []
+    symbolic = False
+    for raw in wanted:
+        try:
+            numeric.append(int(raw))
+        except (TypeError, ValueError):
+            symbolic = True
+            break
+    if not symbolic:
+        return numeric
+    windows = list(enumerator() if enumerator is not None else discover_win32_windows())
+    resolved: list[int] = []
+    for hwnd, title in windows:
+        blob = f"{title} {hwnd}".lower()
+        if any(token in blob for token in ("chaoscontrol", "chaos control", "hud-border", "hud-pill", "hud-canvas", "hud-confirm")):
+            resolved.append(int(hwnd))
+    return resolved
+
+
+def discover_win32_windows() -> list[tuple[int, str]]:
     if platform.system().lower() != "windows":
-        raise RuntimeError("Win32 DIB capture is unavailable on this OS")
+        return []
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-    gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
-    hwnd = user32.GetDesktopWindow()
-    hdc = user32.GetWindowDC(hwnd)
+    found: list[tuple[int, str]] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _enum(hwnd: int, _lparam: int) -> bool:
+        length = int(user32.GetWindowTextLengthW(hwnd))
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        found.append((int(hwnd), buf.value))
+        return True
+
+    user32.EnumWindows(_enum, 0)
+    return found
+
+
+def apply_win32_hud_exclusion(hwnds: list[int], user32: Any | None = None) -> bool:
+    """Apply and read back WDA_EXCLUDEFROMCAPTURE on every HUD hwnd."""
+    if not hwnds:
+        return True
+    api = user32
+    if api is None:
+        if platform.system().lower() != "windows":
+            return False
+        api = ctypes.windll.user32  # type: ignore[attr-defined]
+    WDA_EXCLUDEFROMCAPTURE = 0x00000011
+    try:
+        api.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        api.SetWindowDisplayAffinity.restype = ctypes.c_int
+        api.GetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+        api.GetWindowDisplayAffinity.restype = ctypes.c_int
+    except Exception:
+        # Injectable test doubles may not accept ctypes signatures.
+        pass
+    for hwnd in hwnds:
+        if not api.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
+            return False
+        affinity = ctypes.c_uint(0)
+        if not api.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity)):
+            return False
+        if int(affinity.value) != WDA_EXCLUDEFROMCAPTURE:
+            return False
+    return True
+
+
+def capture_win32_dib(hud_hwnds: list[int] | None = None, user32: Any | None = None) -> bytes:
+    if platform.system().lower() != "windows" and user32 is None:
+        raise RuntimeError("Win32 DIB capture is unavailable on this OS")
+    api = user32
+    gdi32 = None
+    if api is None:
+        api = ctypes.windll.user32  # type: ignore[attr-defined]
+        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+    hwnds = list(hud_hwnds or [])
+    if hwnds and not apply_win32_hud_exclusion(hwnds, api):
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+    if gdi32 is None:
+        raise RuntimeError("Win32 DIB capture is unavailable on this OS")
+    hwnd = api.GetDesktopWindow()
+    hdc = api.GetWindowDC(hwnd)
     if not hdc:
         raise RuntimeError("GetWindowDC failed")
     mem = None
     bmp = None
     try:
-        width = int(user32.GetSystemMetrics(0))
-        height = int(user32.GetSystemMetrics(1))
+        width = int(api.GetSystemMetrics(0))
+        height = int(api.GetSystemMetrics(1))
         if width <= 0 or height <= 0:
             raise RuntimeError("Win32 desktop has no pixels")
         mem = gdi32.CreateCompatibleDC(hdc)
         bmp = gdi32.CreateCompatibleBitmap(hdc, width, height)
         gdi32.SelectObject(mem, bmp)
-        WDA_EXCLUDEFROMCAPTURE = 0x00000011
-        try:
-            user32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-            user32.SetWindowDisplayAffinity.restype = ctypes.c_int
-        except Exception:
-            pass
         if not gdi32.BitBlt(mem, 0, 0, width, height, hdc, 0, 0, 0x00CC0020):
             raise RuntimeError("BitBlt failed")
         buf = (ctypes.c_char * (width * height * 4))()
@@ -463,16 +551,40 @@ def capture_win32_dib() -> bytes:
             gdi32.DeleteObject(bmp)
         if mem:
             gdi32.DeleteDC(mem)
-        user32.ReleaseDC(hwnd, hdc)
+        api.ReleaseDC(hwnd, hdc)
 
 
-def capture_screencapturekit() -> bytes:
-    if platform.system().lower() != "darwin":
+def capture_screencapturekit(
+    *,
+    hud_window_ids: list[str] | None = None,
+    matched_hud_ids: list[str] | None = None,
+    grabber: Callable[[], bytes] | None = None,
+) -> bytes:
+    if platform.system().lower() != "darwin" and grabber is None:
         raise RuntimeError("ScreenCaptureKit capture is unavailable on this OS")
+    wanted = list(hud_window_ids or [])
+    matched = list(matched_hud_ids or [])
+    if wanted and set(wanted) != set(matched):
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+    if grabber is not None:
+        return grabber()
     raise RuntimeError("ScreenCaptureKit live grab requires a verified HUD exclusion filter")
 
 
-def capture_wayland_pipewire() -> bytes:
-    if not os_wayland():
+def capture_wayland_pipewire(
+    *,
+    hud_window_ids: list[str] | None = None,
+    matched_hud_ids: list[str] | None = None,
+    grabber: Callable[[], bytes] | None = None,
+) -> bytes:
+    if not os_wayland() and grabber is None:
         raise RuntimeError("WAYLAND_DISPLAY is unset")
+    wanted = list(hud_window_ids or [])
+    matched = list(matched_hud_ids or [])
+    if wanted and set(wanted) != set(matched):
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+    if grabber is not None:
+        if wanted and set(wanted) != set(matched):
+            raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+        return grabber()
     raise RuntimeError("Wayland PipeWire live grab requires a warm ScreenCast session")

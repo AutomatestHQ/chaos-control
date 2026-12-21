@@ -29,6 +29,7 @@ def _load(name: str, rel: str):
 
 
 sandbox_runner = _load("sandbox_runner", "desktop-agent/sandbox_runner.py")
+desktop_daemon = _load("chaos_desktop_daemon_mux", "desktop-agent/chaos_desktop_daemon.py")
 acp_worker_mux = _load("acp_worker_mux", "desktop-agent/acp_worker_mux.py")
 session_resurrection = _load("session_resurrection", "desktop-agent/session_resurrection.py")
 ipc_socket = _load("ipc_socket", "desktop-agent/ipc_socket.py")
@@ -235,6 +236,126 @@ class Wave2Tests(unittest.TestCase):
 
             with self.assertRaises(wave_snapshot.WaveSnapshotError):
                 wave_snapshot.snapshot_workspace(td, runner=runner)
+
+    def test_daemon_starts_acp_worker_mux_runtime(self) -> None:
+        from core.device_registry import DeviceRegistry
+        from security import chaos_crypto as cc
+        import base64
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            secrets_dir = td_p / "secrets"
+            bus_root = td_p / "bus"
+            ws_root = td_p / "ws"
+            mux_dir = td_p / "acp-mux"
+            ws_root.mkdir()
+            vault = cc.generate_owner_vault(secrets_dir, owner_identifier="owner@example.com")
+            registry = DeviceRegistry(vault)
+            _, desk_spki = cc.generate_p256_keypair()
+            registry.enroll_device(
+                slot="desktop",
+                nickname="rog",
+                platform="linux",
+                device_spki_b64=base64.b64encode(desk_spki).decode("ascii"),
+            )
+            previous = os.environ.get("CHAOS_ACP_MUX_DIR")
+            os.environ["CHAOS_ACP_MUX_DIR"] = str(mux_dir)
+            daemon = desktop_daemon.StandaloneDesktopDaemon(
+                nickname="rog",
+                secrets_dir=secrets_dir,
+                bus_root=bus_root,
+                workspace_roots=[ws_root],
+                mock_backend=True,
+            )
+            try:
+                started = daemon.start_worker_mux()
+                self.assertTrue(started["ok"], started)
+                self.assertTrue(daemon.acp_mux_started)
+                self.assertTrue((mux_dir / "blobs").is_dir())
+                self.assertIn("opencode", started["profiles"])
+                self.assertIs(daemon.executor.acp_runtime, daemon)
+                self.assertEqual(daemon.executor._acp_profile_for_argv(["opencode", "acp"]), "opencode")
+
+                class FakeTransport:
+                    def send(self, line: bytes) -> None:
+                        return None
+
+                    def read_line(self, timeout: float) -> bytes | None:
+                        return None
+
+                    def close_stdin(self) -> None:
+                        return None
+
+                    def wait(self, timeout: float) -> int | None:
+                        return 0
+
+                    def kill(self) -> None:
+                        return None
+
+                mux = daemon.open_acp_worker("opencode", None, transport=FakeTransport())
+                self.assertIs(daemon.acp_mux, mux)
+            finally:
+                daemon.close_clients()
+                daemon._exec_pool.shutdown(wait=True)
+                if previous is None:
+                    os.environ.pop("CHAOS_ACP_MUX_DIR", None)
+                else:
+                    os.environ["CHAOS_ACP_MUX_DIR"] = previous
+
+    def test_live_cli_exec_scoped_starts_acp_session(self) -> None:
+        from core.device_registry import DeviceRegistry
+        from security import chaos_crypto as cc
+        import base64
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            secrets_dir = td_p / "secrets"
+            bus_root = td_p / "bus"
+            ws_root = td_p / "ws"
+            mux_dir = td_p / "acp-mux"
+            ws_root.mkdir()
+            vault = cc.generate_owner_vault(secrets_dir, owner_identifier="owner@example.com")
+            registry = DeviceRegistry(vault)
+            _, desk_spki = cc.generate_p256_keypair()
+            registry.enroll_device(
+                slot="desktop",
+                nickname="rog",
+                platform="linux",
+                device_spki_b64=base64.b64encode(desk_spki).decode("ascii"),
+            )
+            previous = os.environ.get("CHAOS_ACP_MUX_DIR")
+            os.environ["CHAOS_ACP_MUX_DIR"] = str(mux_dir)
+            daemon = desktop_daemon.StandaloneDesktopDaemon(
+                nickname="rog",
+                secrets_dir=secrets_dir,
+                bus_root=bus_root,
+                workspace_roots=[ws_root],
+                mock_backend=True,
+            )
+            fake = FakeTransport()
+            orig = daemon.open_acp_worker
+
+            def wrapped(profile, lease, *, transport=None):
+                return orig(profile, lease, transport=fake)
+
+            daemon.open_acp_worker = wrapped
+            daemon.executor.acp_runtime = daemon
+            try:
+                daemon.start_worker_mux()
+                result = daemon.executor.execute_step({"cmd": "cli.exec_scoped", "argv": ["opencode", "acp"]})
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["status"], "ACTIVE")
+                self.assertEqual(result["session_id"], "sess-1")
+                self.assertEqual(daemon.acp_mux.state.status, "ACTIVE")
+                self.assertTrue(fake.sent)
+                self.assertTrue((mux_dir / "mux.jsonl").is_file())
+            finally:
+                daemon.close_clients()
+                daemon._exec_pool.shutdown(wait=True)
+                if previous is None:
+                    os.environ.pop("CHAOS_ACP_MUX_DIR", None)
+                else:
+                    os.environ["CHAOS_ACP_MUX_DIR"] = previous
 
 
 if __name__ == "__main__":

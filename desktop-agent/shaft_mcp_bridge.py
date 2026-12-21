@@ -3234,6 +3234,9 @@ class DesktopBatchExecutor:
         )
         self.browser = BrowserSessionManager(mock_backend=mock_backend, extra_scrub_env=extra_scrub_env)
         self.cli_runner = ScopedCliRunner(allowed_workspace_roots, extra_scrub_env=extra_scrub_env)
+        self.allowed_workspace_roots = list(self.cli_runner.allowed_roots)
+        self.acp_runtime = None
+        self._active_lease = None
         self.budget_guard = cc.ApprovalBudgetGuard()
         hud_guard = getattr(guide_hud, "epoch_guard", None) if guide_hud is not None else None
         if epoch_guard is not None:
@@ -3266,6 +3269,43 @@ class DesktopBatchExecutor:
         if callable(cur_fn):
             return int(cur_fn())
         return int(self.epoch_guard.current_epoch)
+
+    def _acp_profile_for_argv(self, argv: Any) -> str | None:
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+            return None
+        exe = Path(str(argv[0])).name.lower()
+        args = [str(x).lower() for x in argv[1:]]
+        if exe == "opencode" and "acp" in args:
+            return "opencode"
+        if exe == "codex" and "app-server" in args:
+            return "codex"
+        if exe == "gemini" and "--acp" in args:
+            return "gemini"
+        return None
+
+    def _run_acp_worker(self, profile: str, step: dict[str, Any]) -> dict[str, Any]:
+        opener = getattr(self.acp_runtime, "open_acp_worker", None)
+        if not callable(opener):
+            raise cc.ChaosSecurityError("ACP_MUX_UNAVAILABLE", "ACP worker mux is not attached")
+        mux = opener(profile, getattr(self, "_active_lease", None) or step.get("lease"))
+        starter = getattr(mux, "start", None)
+        if not callable(starter):
+            raise cc.ChaosSecurityError("ACP_MUX_UNAVAILABLE", "ACP worker mux cannot start a session")
+        roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+        cwd = str(Path(str(step.get("cwd") or roots[0])).resolve())
+        session_id = starter(cwd)
+        status = getattr(getattr(mux, "state", None), "status", None)
+        if not session_id or status != "ACTIVE":
+            raise cc.ChaosSecurityError("ACP_SESSION_FAILED", "ACP worker mux did not enter an active session")
+        return {
+            "ok": True,
+            "cmd": "cli.exec_scoped",
+            "acp_profile": profile,
+            "mux_started": True,
+            "session_id": session_id,
+            "status": status,
+            "transport": "stdio",
+        }
 
     def _check_takeover_epoch(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
         cur_epoch = self._current_takeover_epoch()
@@ -4081,6 +4121,9 @@ class DesktopBatchExecutor:
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
+            acp_profile = self._acp_profile_for_argv(step.get("argv"))
+            if acp_profile and self.acp_runtime is not None:
+                return self._run_acp_worker(acp_profile, step)
             return self.cli_runner.run_scoped(step)
 
         live = self._execute_live_desktop_cmd(cmd, step)
@@ -4232,6 +4275,10 @@ class DesktopBatchExecutor:
             revoked_spkis=revoked_spkis,
             now_ms=now_ms,
         )
+        from core.campaign_runner import enforce_upfront_lease_admission
+
+        enforce_upfront_lease_admission(task_dict)
+        self._active_lease = lease
         env_phase = str(envelope_v3.get("phase") or "").strip().upper()
         stop_bg = bool(
             task_dict.get(
