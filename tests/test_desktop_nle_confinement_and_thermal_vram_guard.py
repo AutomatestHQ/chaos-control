@@ -75,6 +75,9 @@ class NleConfinementTests(unittest.TestCase):
             )
             self.assertFalse(unknown["ok"])
             self.assertEqual(unknown["gate"]["error_code"], "NLE_TELEMETRY_UNKNOWN")
+            nulls = nle.evaluate_thermal_vram({"gpu_temp_c": None, "vram_used_mib": None})
+            self.assertFalse(nulls["ok"])
+            self.assertEqual(nulls["error_code"], "NLE_TELEMETRY_UNKNOWN")
 
 
 if __name__ == "__main__":

@@ -47,8 +47,11 @@ def nle_env() -> dict[str, str]:
 def evaluate_thermal_vram(telemetry: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(telemetry, dict) or "gpu_temp_c" not in telemetry or "vram_used_mib" not in telemetry:
         return {"ok": False, "action": "ABORT", "error_code": "NLE_TELEMETRY_UNKNOWN", "signal": "SIGKILL"}
-    temp = float(telemetry.get("gpu_temp_c") or 0)
-    vram = int(telemetry.get("vram_used_mib") or 0)
+    try:
+        temp = float(telemetry["gpu_temp_c"])
+        vram = int(telemetry["vram_used_mib"])
+    except (TypeError, ValueError):
+        return {"ok": False, "action": "ABORT", "error_code": "NLE_TELEMETRY_UNKNOWN", "signal": "SIGKILL"}
     if temp >= THERMAL_ABORT_C or vram > VRAM_BUDGET_MIB:
         return {"ok": False, "action": "ABORT", "signal": "SIGKILL"}
     if temp >= THERMAL_PAUSE_C:

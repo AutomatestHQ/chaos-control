@@ -76,9 +76,9 @@ def _read_server_frame(sock: socket.socket, pending: bytearray | None = None) ->
     masked = bool(header[1] & 0x80)
     length = header[1] & 0x7F
     if length == 126:
-        length = struct.unpack("!H", _recv_exact(sock, 2))[0]
+        length = struct.unpack("!H", _recv_exact(sock, 2, pending))[0]
     elif length == 127:
-        length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+        length = struct.unpack("!Q", _recv_exact(sock, 8, pending))[0]
     if length > _MAX_OBS_MESSAGE:
         raise ObsCaptureError("OBS_PROTOCOL", "OBS WebSocket message exceeds the size limit")
     mask = _recv_exact(sock, 4, pending) if masked else b""
