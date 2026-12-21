@@ -2444,6 +2444,8 @@ class BrowserSessionManager:
         self._owns_browser: bool = False
         self._owns_context: bool = False
         self._owns_page: bool = False
+        self._watchdog: Any = None
+        self.vault_dir: Path | None = None
 
     def _resolve_shaft_cli(self) -> str | None:
         if self.shaft_cli_path and _is_executable_file(Path(self.shaft_cli_path)):
@@ -2508,6 +2510,79 @@ class BrowserSessionManager:
         self._owns_browser = False
         self._owns_context = False
         self._owns_page = False
+        if self._watchdog is not None:
+            try:
+                self._watchdog.reap()
+            except Exception:
+                pass
+            self._watchdog = None
+
+    def _attach_browser_watchdog(self) -> None:
+        from browser_watchdog import BrowserWatchdog
+
+        child_pid = None
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            children: dict[int, list[int]] = {}
+            comms: dict[int, str] = {}
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat = (entry / "stat").read_text(encoding="utf-8").split()
+                    pid = int(entry.name)
+                    ppid = int(stat[3])
+                    comms[pid] = stat[1].strip("()")
+                    children.setdefault(ppid, []).append(pid)
+                except (OSError, IndexError, ValueError):
+                    continue
+            stack = [os.getpid()]
+            seen: set[int] = set()
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                for child in children.get(cur, []):
+                    comm = comms.get(child, "").lower()
+                    if any(tok in comm for tok in ("chrom", "headless")):
+                        child_pid = child
+                        break
+                    stack.append(child)
+                if child_pid is not None:
+                    break
+        if child_pid is None:
+            return
+        watchdog = BrowserWatchdog()
+        watchdog.attach(child_pid)
+        self._watchdog = watchdog
+
+    def _focused_frame_origin(self) -> str:
+        if self._backend_kind == "playwright" and self._page is not None:
+            try:
+                frame = getattr(self._page, "focused_frame", None) or self._page.main_frame
+                url = str(getattr(frame, "url", "") or self._page.url or "")
+                if url:
+                    return url
+            except Exception:
+                pass
+        return self.current_url or "about:blank"
+
+    def _reauthorize_live_url(self, live_url: str, requested: str) -> str:
+        from browser_domain_guard import intercept_redirect
+
+        checked = intercept_redirect(
+            requested,
+            live_url or requested,
+            allowed_domains=getattr(self, "allowed_domains", None),
+            prohibited_domains=getattr(self, "prohibited_domains", None),
+        )
+        if not checked.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(checked.get("error_code") or "BROWSER_DOMAIN_DENIED"),
+                str(checked.get("reason") or "redirected browser URL denied"),
+            )
+        return live_url or requested
 
     def open_session(self, *, headless: bool = True, attach_url: str = "") -> dict[str, Any]:
         clean_attach = (attach_url or "").strip()
@@ -2586,6 +2661,8 @@ class BrowserSessionManager:
                 self._backend_kind = "playwright"
                 self.active = True
                 self.last_activity_monotonic = time.monotonic()
+                if not clean_attach:
+                    self._attach_browser_watchdog()
                 return {
                     "ok": True,
                     "cmd": "browser.open",
@@ -2660,12 +2737,24 @@ class BrowserSessionManager:
                 "BROWSER_SCHEME_FORBIDDEN",
                 f"Disallowed browser URL scheme {parsed.scheme!r} (allowed: http, https, about)",
             )
+        from browser_domain_guard import authorize_browser_url
+
+        guarded = authorize_browser_url(
+            clean,
+            allowed_domains=getattr(self, "allowed_domains", None),
+            prohibited_domains=getattr(self, "prohibited_domains", None),
+        )
+        if not guarded.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(guarded.get("error_code") or "BROWSER_DOMAIN_DENIED"),
+                str(guarded.get("reason") or "browser domain denied"),
+            )
         if not self.active:
             self.open_session(headless=self.headless)
 
         if self._backend_kind == "playwright" and self._page is not None:
             self._page.goto(clean, wait_until="domcontentloaded", timeout=30_000)
-            self.current_url = str(self._page.url or clean)
+            self.current_url = self._reauthorize_live_url(str(self._page.url or clean), clean)
         elif self._backend_kind == "shaft-cli":
             self._run_shaft_cli(
                 [
@@ -2691,9 +2780,10 @@ class BrowserSessionManager:
                     except json.JSONDecodeError:
                         live_url = first_txt.strip()
             live_scheme = urllib.parse.urlparse(live_url).scheme.lower() if live_url else ""
-            self.current_url = live_url if live_scheme in ALLOWED_BROWSER_SCHEMES else clean
+            chosen = live_url if live_scheme in ALLOWED_BROWSER_SCHEMES else clean
+            self.current_url = self._reauthorize_live_url(chosen, clean)
         else:
-            self.current_url = clean
+            self.current_url = self._reauthorize_live_url(clean, clean)
 
         self.last_activity_monotonic = time.monotonic()
         return {
@@ -2765,7 +2855,15 @@ class BrowserSessionManager:
             "fields": dict(self.dom_state),
         })
 
-    def act(self, action: str, selector: str = "", value: str = "") -> dict[str, Any]:
+    def act(
+        self,
+        action: str,
+        selector: str = "",
+        value: str = "",
+        *,
+        secret_ref: str = "",
+        allowed_origin: str = "",
+    ) -> dict[str, Any]:
         act_norm = (action or "").strip().lower()
         if act_norm not in ("click", "fill", "replace_text", "press", "hover", "select"):
             raise cc.ChaosSecurityError(
@@ -2774,6 +2872,49 @@ class BrowserSessionManager:
             )
         if not self.active:
             self.open_session(headless=self.headless)
+        typed_secret = ""
+        if secret_ref:
+            from vault_secret_typer import type_vault_secret
+            from core.learning_engine import resolve_vault_slot
+            from core.safe_fs import read_regular_file
+
+            vault_root = self.vault_dir or Path(os.environ.get("CHAOS_VAULT_DIR") or (Path.home() / ".chaos-control" / "vault"))
+            resolved = resolve_vault_slot({"vault_ref": secret_ref}, vault_root)
+            if not resolved.get("ok"):
+                raise cc.ChaosSecurityError(
+                    str(resolved.get("error_code") or "VAULT_UNREADABLE"),
+                    "Vault secret handle could not be resolved",
+                )
+            name = str(secret_ref).split(":", 1)[1]
+            raw = read_regular_file(Path(vault_root) / name, limit=4096)
+            if raw is None:
+                raise cc.ChaosSecurityError("VAULT_UNREADABLE", "Vault secret handle could not be read")
+            typed_secret = raw.decode("utf-8")
+            focused = self._focused_frame_origin()
+            allowed = str(allowed_origin or "").strip()
+            if not allowed:
+                raise cc.ChaosSecurityError(
+                    "SECRET_ORIGIN_MISMATCH",
+                    "Vault secret typing requires an explicit allowed origin",
+                )
+
+            def _type(secret: str) -> None:
+                nonlocal value
+                value = secret
+
+            decision = type_vault_secret(
+                secret=typed_secret,
+                focused_origin=focused,
+                allowed_origin=allowed,
+                typer=_type,
+            )
+            if not decision.get("ok"):
+                raise cc.ChaosSecurityError(
+                    str(decision.get("error_code") or "SECRET_ORIGIN_MISMATCH"),
+                    "Vault secret typing denied for focused origin",
+                )
+            if act_norm not in ("fill", "replace_text"):
+                act_norm = "fill"
 
         if self._backend_kind == "playwright" and self._page is not None:
             if act_norm == "click":
@@ -2887,12 +3028,18 @@ class BrowserSessionManager:
                 self.dom_state[selector] = value
 
         self.last_activity_monotonic = time.monotonic()
-        return scrub_sensitive_telemetry({
+        result = {
             "ok": True,
             "cmd": "browser.act",
             "action": act_norm,
             "selector": selector,
-        })
+        }
+        if typed_secret:
+            from vault_secret_typer import redact_secret_encodings
+
+            result["secret_typed"] = True
+            result["selector"] = redact_secret_encodings(str(selector), typed_secret)
+        return scrub_sensitive_telemetry(result)
 
     def storage_save(self, path: str | Path) -> dict[str, Any]:
         target = _validate_storage_path(path)
@@ -3037,6 +3184,17 @@ class ScopedCliRunner:
                 "CLI_SCOPE_VIOLATION",
                 f"Requested cwd '{target}' escapes allowed workspace roots",
             )
+        from ignore_guard import confine_realpath
+
+        for root in self.allowed_roots:
+            if target == root or root in target.parents:
+                decision = confine_realpath(root, target)
+                if not decision.get("ok"):
+                    raise cc.ChaosSecurityError(
+                        str(decision.get("error_code") or "IGNORE_DENIED"),
+                        "Requested cwd is ignored or escapes the workspace",
+                    )
+                break
         return target
 
     @staticmethod
@@ -3052,6 +3210,14 @@ class ScopedCliRunner:
             clean_env[k] = v
         clean_env["CI"] = "true"
         clean_env["NO_COLOR"] = "1"
+        clean_env["DISABLE_TELEMETRY"] = "true"
+        clean_env["DO_NOT_TRACK"] = "1"
+        try:
+            from core.lsp_worker_lifecycle import lsp_launch_env
+
+            clean_env = lsp_launch_env(clean_env)
+        except ImportError:
+            clean_env["BROWSER"] = "none"
         return clean_env
 
     @staticmethod
@@ -4064,6 +4230,23 @@ class DesktopBatchExecutor:
                         "error_code": policy["error_code"],
                         "error": policy["error"],
                     }
+            from ignore_guard import confine_realpath
+
+            roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+            for raw in tool_args.values():
+                if not isinstance(raw, str):
+                    continue
+                if "/" not in raw and "\\" not in raw and not raw.startswith("."):
+                    continue
+                confined_ok = False
+                for root in roots:
+                    candidate = raw if Path(raw).is_absolute() else Path(root) / raw
+                    decision = confine_realpath(root, candidate)
+                    if decision.get("ok"):
+                        confined_ok = True
+                        break
+                if not confined_ok:
+                    raise cc.ChaosSecurityError("IGNORE_DENIED", "shaft.call_tool path is ignored or escapes the workspace")
             if self.shaft_client is None:
                 return {
                     "ok": False,
@@ -4111,7 +4294,58 @@ class DesktopBatchExecutor:
                 str(step.get("action", "")),
                 selector=str(step.get("selector", "")),
                 value=str(step.get("value", step.get("text", ""))),
+                secret_ref=str(step.get("secret_ref") or step.get("vault_ref") or ""),
+                allowed_origin=str(step.get("allowed_origin") or ""),
             )
+        if cmd in ("file.read", "file.write"):
+            from ignore_guard import confine_realpath
+            from core.safe_fs import atomic_write_regular_file, read_regular_file
+
+            roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+            target = str(step.get("path") or "")
+            confined = None
+            for root in roots:
+                decision = confine_realpath(root, target if Path(target).is_absolute() else Path(root) / target)
+                if decision.get("ok"):
+                    confined = decision
+                    break
+            if confined is None:
+                raise cc.ChaosSecurityError("IGNORE_DENIED", "File path is ignored or escapes the workspace")
+            path = Path(confined["path"])
+            if cmd == "file.read":
+                raw = read_regular_file(path, limit=65_536)
+                if raw is None:
+                    raise cc.ChaosSecurityError("FILE_UNREADABLE", "File could not be read")
+                return {"ok": True, "cmd": "file.read", "path": confined["relative"], "text": raw.decode("utf-8", errors="replace")}
+            payload = str(step.get("text") or step.get("content") or "").encode("utf-8")
+            atomic_write_regular_file(path, payload, mode=0o600)
+            return {"ok": True, "cmd": "file.write", "path": confined["relative"]}
+        if cmd == "file.patch":
+            from atomic_patch_applier import apply_exact_patch
+            from ignore_guard import confine_realpath
+
+            roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+            target = str(step.get("path") or "")
+            confined = None
+            for root in roots:
+                decision = confine_realpath(root, target if Path(target).is_absolute() else Path(root) / target)
+                if decision.get("ok"):
+                    confined = decision
+                    break
+            if confined is None:
+                raise cc.ChaosSecurityError("IGNORE_DENIED", "Patch path is ignored or escapes the workspace")
+            patched = apply_exact_patch(
+                confined["path"],
+                str(step.get("old") or ""),
+                str(step.get("new") or ""),
+                fuzzy_threshold=float(step.get("fuzzy_threshold", 1.0)),
+            )
+            if not patched.get("ok"):
+                raise cc.ChaosSecurityError(
+                    str(patched.get("error_code") or "PATCH_DENIED"),
+                    "Exact patch applier rejected the edit",
+                )
+            return {"ok": True, "cmd": "file.patch", "path": confined["relative"], "focus_disrupted": False}
         if cmd == "browser.close":
             blk = self._blocked_app_response(cmd, step, check_live=False)
             if blk is not None:

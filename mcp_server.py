@@ -35,6 +35,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 
+from core.cedar_mcp_args import authorize_mcp_call, cache_tools_list_hints
+from core.cswsh_origin_gate import FrameCap, authorize_upgrade
 from core.device_registry import build_device_capabilities, build_device_guide
 from core.learning_engine import scrub_sensitive_telemetry
 from core.risk_gate import (
@@ -104,6 +106,36 @@ def _load_shaft_client_mod() -> Any:
     spec.loader.exec_module(mod)
     _SHAFT_CLIENT_MOD_CACHE = mod
     return mod
+
+
+_MCP_PIN_MOD_CACHE: Any | None = None
+
+
+def _load_mcp_pin_mod() -> Any:
+    global _MCP_PIN_MOD_CACHE
+    if _MCP_PIN_MOD_CACHE is not None:
+        return _MCP_PIN_MOD_CACHE
+    mod_path = Path(__file__).resolve().parent / "desktop-agent" / "mcp_manifest_pin.py"
+    spec = importlib.util.spec_from_file_location("chaos_mcp_manifest_pin", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("mcp_manifest_pin unavailable")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _MCP_PIN_MOD_CACHE = mod
+    return mod
+
+
+def _pin_listed_tools(tools: list[dict[str, Any]]) -> dict[str, str]:
+    pin_mod = _load_mcp_pin_mod()
+    pins: dict[str, str] = {}
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        name = str(tool.get("name") or "")
+        if not name:
+            continue
+        pins[name] = pin_mod.schema_digest(tool.get("inputSchema") or {})
+    return pins
 
 
 class _JsonRpcInvalidParams(ValueError):
@@ -301,8 +333,14 @@ class ChaosMcpDispatcher:
         self._live_reviewing = False
         self._stop_preempt = False
         self._scene_revision = 1
+        self._mcp_schema_pins: dict[str, str] = {}
+        self._mcp_frame_cap = FrameCap()
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
+        capped = self._mcp_frame_cap.push(msg)
+        if not capped.get("ok"):
+            # Keep the newest 64 frames; still process the current request.
+            pass
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             return _jsonrpc_error(None, -32600, "Invalid JSON-RPC 2.0 request")
         method = msg.get("method")
@@ -367,6 +405,8 @@ class ChaosMcpDispatcher:
                     for t in all_tools
                     if t.get("name") not in _SHAFT_GATEWAY_TOOL_NAMES and t.get("name") not in desktop_live
                 ]
+            cache_tools_list_hints(all_tools)
+            self._mcp_schema_pins = _pin_listed_tools(all_tools)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -528,6 +568,53 @@ class ChaosMcpDispatcher:
             )
         if any(str(k).strip().lower() == "cmd" for k in args.keys()):
             raise _JsonRpcInvalidParams("PAYLOAD_INVALID", "Direct tool arguments must not contain 'cmd'")
+
+        pin_mod = _load_mcp_pin_mod()
+        secrets_ok = pin_mod.reject_plaintext_mcp_secrets(args)
+        if not secrets_ok.get("ok"):
+            return _tool_result(
+                {
+                    "ok": False,
+                    "error_code": secrets_ok.get("error_code") or "MCP_SECRET_IN_SETTINGS",
+                    "error": "Plaintext MCP secrets are not allowed in tool arguments",
+                },
+                is_error=True,
+            )
+
+        cedar = authorize_mcp_call(
+            method="tools/call",
+            tool=name,
+            arguments=args,
+            client_hints=params.get("annotations") if isinstance(params.get("annotations"), dict) else None,
+        )
+        if not cedar.get("ok"):
+            return _tool_result(
+                {
+                    "ok": False,
+                    "error_code": cedar.get("error_code") or "MCP_CALL_DENIED",
+                    "error": str(cedar.get("reason") or "MCP call denied after argument normalization"),
+                },
+                is_error=True,
+            )
+        live_schema = None
+        for tool in export_mcp_tools():
+            if isinstance(tool, dict) and tool.get("name") == name:
+                live_schema = tool.get("inputSchema") or {}
+                break
+        if live_schema is None and name in {t["name"] for t in _SHAFT_GATEWAY_MCP_TOOLS}:
+            live_schema = next(t["inputSchema"] for t in _SHAFT_GATEWAY_MCP_TOOLS if t["name"] == name)
+        if live_schema is not None:
+            expected = self._mcp_schema_pins.get(name) or pin_mod.schema_digest(live_schema)
+            pinned = pin_mod.pin_tool_schema(name, live_schema, expected)
+            if not pinned.get("ok"):
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "error_code": pinned.get("error_code") or "MCP_PIN_MISMATCH",
+                        "error": "MCP tool schema pin mismatch",
+                    },
+                    is_error=True,
+                )
 
         if name in _SHAFT_GATEWAY_TOOL_NAMES:
             if self.slot != "desktop":
@@ -1100,6 +1187,28 @@ def create_http_server(
             self.end_headers()
             self.wfile.write(raw)
 
+        def do_GET(self) -> None:  # noqa: N802
+            bound_port = srv_holder[0].server_address[1] if srv_holder else int(port)
+            host_vals = self.headers.get_all("Host") or []
+            origin_vals = self.headers.get_all("Origin") or []
+            origin = origin_vals[0] if origin_vals else None
+            if (
+                len(host_vals) != 1
+                or not _is_valid_loopback_host_header(host_vals[0].strip(), bound_port)
+                or not validate_loopback_request(host_vals[0].strip(), origin)
+            ):
+                self._send_json(403, {"ok": False, "error": "Valid loopback Host header required"})
+                return
+            upgrade = authorize_upgrade(
+                host=host_vals[0].strip(),
+                origin=origin,
+                secret=token,
+            )
+            if not upgrade.get("ok"):
+                self._send_json(403, {"ok": False, "error_code": "CSWSH_DENIED", "error": "Loopback Origin/Host/secret gate denied"})
+                return
+            self._send_json(405, {"ok": False, "error": "GET not supported"})
+
         def do_POST(self) -> None:  # noqa: N802
             with inflight_lock:
                 if inflight["n"] >= int(aimd.limit):
@@ -1134,6 +1243,14 @@ def create_http_server(
                 auth_vals = self.headers.get_all("Authorization") or []
                 if len(auth_vals) != 1 or not verify_bearer_header(auth_vals[0], token):
                     self._send_json(401, {"ok": False, "error_code": "UNAUTHORIZED", "error": "Valid bearer token required"})
+                    return
+                upgrade = authorize_upgrade(
+                    host=host_vals[0].strip(),
+                    origin=origin,
+                    secret=token,
+                )
+                if not upgrade.get("ok"):
+                    self._send_json(403, {"ok": False, "error_code": "CSWSH_DENIED", "error": "Loopback Origin/Host/secret gate denied"})
                     return
                 cl_vals = self.headers.get_all("Content-Length") or []
                 if len(cl_vals) != 1:

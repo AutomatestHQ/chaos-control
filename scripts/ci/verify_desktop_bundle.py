@@ -81,6 +81,18 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/watcher_tokens.py",
     "desktop-agent/wave_snapshot.py",
     "desktop-agent/pty_win32.py",
+    "core/render_worker_supervisor.py",
+    "core/cedar_mcp_args.py",
+    "core/lsp_worker_lifecycle.py",
+    "core/host_gateway_egress.py",
+    "core/ephemeral_token_broker.py",
+    "core/cswsh_origin_gate.py",
+    "desktop-agent/browser_domain_guard.py",
+    "desktop-agent/vault_secret_typer.py",
+    "desktop-agent/browser_watchdog.py",
+    "desktop-agent/ignore_guard.py",
+    "desktop-agent/atomic_patch_applier.py",
+    "desktop-agent/mcp_manifest_pin.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (

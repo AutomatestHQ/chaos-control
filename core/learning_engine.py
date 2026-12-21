@@ -157,6 +157,17 @@ def _scrub_string(val: str, *, parent_key: str = "") -> str:
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
     out = _OTP_CONTEXT_RE.sub(lambda m: m.group(0)[: len(m.group(0)) - len(m.group(2))] + "[REDACTED_OTP]", out)
     out = _CARD_DIGITS_RE.sub(lambda m: _redact_luhn_pan(m, parent_key=parent_key), out)
+    try:
+        from urllib.parse import unquote
+
+        decoded = unquote(out)
+        if decoded != out:
+            decoded_scrubbed = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", decoded)
+            decoded_scrubbed = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", decoded_scrubbed)
+            if decoded_scrubbed != decoded:
+                return "[REDACTED]"
+    except Exception:
+        pass
     return out
 
 

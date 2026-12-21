@@ -111,6 +111,9 @@ class SandboxProfileRunner:
         self._popen = popen
         self._userns_probe = userns_probe
         self.spawn_timeout_s = float(spawn_timeout_s)
+        from core.render_worker_supervisor import RenderWorkerGroupSupervisor
+
+        self.render_supervisor = RenderWorkerGroupSupervisor(popen=self._popen)
 
     # ---- carveouts -------------------------------------------------------------------------
     def carveouts(self) -> list[Path]:
@@ -282,10 +285,34 @@ class SandboxProfileRunner:
     def spawn(self, cmd: Sequence[str], **kwargs: Any) -> Any:
         spec = self.build(cmd)
         kwargs.pop("shell", None)
+        env = dict(kwargs.get("env") or os.environ)
+        env["DISABLE_TELEMETRY"] = "true"
+        env["DO_NOT_TRACK"] = "1"
+        try:
+            from core.lsp_worker_lifecycle import lsp_launch_env
+
+            env = lsp_launch_env(env)
+        except ImportError:
+            env["BROWSER"] = "none"
+        kwargs["env"] = env
+        kwargs.pop("start_new_session", None)
+        try:
+            from core.host_gateway_egress import deny_host_gateway_egress
+        except ImportError:
+            deny_host_gateway_egress = None  # type: ignore[assignment]
+        if deny_host_gateway_egress is not None:
+            for token in list(cmd) + list(spec.get("argv") or []):
+                text = str(token)
+                if not text:
+                    continue
+                decision = deny_host_gateway_egress(text)
+                if not decision.get("ok"):
+                    raise SandboxError(str(decision.get("error_code") or "DENY_HOST_GATEWAY"), text)
         if spec["kind"] == "win32-job":
             return self._spawn_windows(spec["plan"]["argv"], **kwargs)
         try:
-            return self._popen(spec["argv"], shell=False, **kwargs)
+            env = kwargs.pop("env", None)
+            return self.render_supervisor.spawn(spec["argv"], env=env, **kwargs)
         except OSError as exc:
             raise SandboxError(SANDBOX_UNAVAILABLE, f"sandbox launch failed: {exc.strerror or exc}") from None
 
