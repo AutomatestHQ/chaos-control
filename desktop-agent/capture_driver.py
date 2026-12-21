@@ -131,12 +131,12 @@ def discover_x11_hud_ids() -> list[str]:
         return list(_HUD_ID_CACHE[2])
     libname = ctypes.util.find_library("X11")
     if not libname:
-        return []
+        raise RuntimeError("libX11 is unavailable")
     x11 = ctypes.cdll.LoadLibrary(libname)
     _bind_x11(x11)
     display = x11.XOpenDisplay(None)
     if not display:
-        return []
+        raise RuntimeError("XOpenDisplay failed")
     found: list[str] = []
     try:
         screen = x11.XDefaultScreen(display)
@@ -197,9 +197,16 @@ def unmap_x11_hud_windows(window_ids: list[str]) -> list[str]:
                 raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
             if int(attrs.map_state) != _IS_VIEWABLE:
                 continue
-            x11.XUnmapWindow(display, win)
+            if not x11.XUnmapWindow(display, win):
+                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
             unmapped.append(str(win))
         x11.XSync(display, 0)
+        for raw in unmapped:
+            attrs = _XWindowAttributes()
+            if not x11.XGetWindowAttributes(display, int(raw), ctypes.byref(attrs)):
+                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+            if int(attrs.map_state) == _IS_VIEWABLE:
+                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
         return unmapped
     finally:
         x11.XCloseDisplay(display)
@@ -280,7 +287,14 @@ class CaptureDriver:
         unmapped_hud: list[str] = []
         live_x11 = live and platform.system().lower() == "linux" and bool(os.environ.get("DISPLAY"))
         if live_x11:
-            discovered = discover_x11_hud_ids()
+            try:
+                discovered = discover_x11_hud_ids()
+            except Exception:
+                return {
+                    "ok": False,
+                    "error_code": HUD_EXCLUSION_INCOMPLETE,
+                    "backend": self.backend,
+                }
             if discovered:
                 self.hud_window_ids = list(discovered)
                 self.matched_hud_ids = list(discovered)

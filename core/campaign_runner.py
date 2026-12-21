@@ -477,9 +477,12 @@ class CampaignRunner:
             for raw_pid in plan.get("forwarder_pids") or []:
                 session.register_forwarder(int(raw_pid))
         except (MobileStreamingError, TypeError, ValueError) as exc:
-            if session._acquired:
-                session.arbiter.release(session.run_id)
-                session._acquired = False
+            try:
+                session.registry.terminate_all(session._kill)
+            finally:
+                if session._acquired:
+                    session.arbiter.release(session.run_id)
+                    session._acquired = False
             code = getattr(exc, "error_code", "MOBILE_STREAMING_INVALID")
             raise cc.ChaosSecurityError(str(code), str(exc)) from exc
         return session

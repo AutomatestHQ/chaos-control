@@ -93,6 +93,12 @@ class LivePathWiringTests(unittest.TestCase):
         self.assertTrue(teardown["teardown_stop_bg_verified"])
         self.assertTrue(teardown["slot_released"])
         self.assertEqual(teardown["provenance"]["mobile"]["mode"], "interactive")
+        cli_src = (REPO_ROOT / "scripts/chaos_control.py").read_text(encoding="utf-8")
+        self.assertIn("runner._open_mobile_streaming_session(", cli_src)
+        self.assertIn("mobile_session.close()", cli_src)
+        self.assertIn("_cli_mobile_stop_bg", cli_src)
+        self.assertIn('out_res.get("stop_bg_invoked") is True', cli_src)
+        self.assertIn("if args.bus_root:\n                    return False", cli_src)
 
     def test_helper_only_pin_is_not_enough_for_streaming_campaign(self) -> None:
         src = (REPO_ROOT / "core/campaign_runner.py").read_text(encoding="utf-8")
@@ -103,6 +109,43 @@ class LivePathWiringTests(unittest.TestCase):
         plan = {"steps": [{"cmd": "ping"}], "streaming_mode": True}
         with self.assertRaises(Exception):
             runner.seal_lease(plan, campaign_id="camp-no-pin", target_slot="mobile", now_ms=1_800_000_000_000)
+
+    def test_open_failure_terminates_registered_forwarders_without_double_stop(self) -> None:
+        runner = CampaignRunner()
+        runner.mobile_arbiter = MobileSlotArbiter()
+        runner.mobile_clock_ms = lambda: 1_800_000_000_000
+        killed: list[int] = []
+        runner.mobile_kill = lambda pid, _sig: killed.append(pid)
+        runner.mobile_readiness_runner = lambda _argv: "36\n"
+        plan = {
+            "steps": [{"cmd": "ping"}],
+            "streaming_mode": True,
+            "device_pin": dict(PIN),
+            "forwarder_pids": [4242, 1],
+        }
+        lease = runner.seal_lease(
+            plan,
+            campaign_id="camp-bad-forwarder",
+            target_slot="mobile",
+            now_ms=1_800_000_000_000,
+        )
+        stops = {"n": 0}
+
+        def stop_bg():
+            stops["n"] += 1
+            return True
+
+        with self.assertRaises(Exception):
+            runner.run_preapproved_campaign(
+                plan,
+                lease,
+                step_executor=lambda _step, _w, _s: {"ok": True},
+                stop_bg_fn=stop_bg,
+                now_ms=1_800_000_000_000,
+            )
+        self.assertEqual(killed, [4242])
+        self.assertEqual(stops["n"], 1)
+        self.assertIsNone(runner.mobile_arbiter.holder)
 
     def test_desktop_execute_step_replays_playbook_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:
