@@ -2600,6 +2600,34 @@ class BrowserSessionManager:
                     "BROWSER_SCHEME_FORBIDDEN",
                     f"Refusing non-loopback CDP attach host {host!r} without CHAOS_ALLOW_REMOTE_CDP=1",
                 )
+            from browser_bridge import BrowserBridgeError, discover_cdp, guard_bridge_request
+
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            if not guard_bridge_request({"Host": parsed.netloc, "Origin": origin}):
+                raise cc.ChaosSecurityError(
+                    "BROWSER_SCHEME_FORBIDDEN",
+                    f"Refusing non-loopback CDP Host/Origin for {clean_attach!r}",
+                )
+            token = os.environ.get("CHAOS_CDP_BEARER", "").strip()
+            if token:
+                try:
+                    discover_cdp(host, int(parsed.port or 9222), token)
+                except BrowserBridgeError as exc:
+                    raise cc.ChaosSecurityError(exc.error_code, str(exc)) from exc
+        profile_dir = None
+        if self.storage_state_path is not None:
+            profile_dir = Path(self.storage_state_path).expanduser().resolve().parent
+        elif self.vault_dir is not None:
+            profile_dir = Path(self.vault_dir) / "browser-profile"
+        if profile_dir is not None:
+            from browser_bridge import check_profile_lock
+
+            lock_state = check_profile_lock(profile_dir)
+            if lock_state.get("locked"):
+                raise cc.ChaosSecurityError(
+                    "PROFILE_LOCKED",
+                    f"Browser profile lock held by pid {lock_state.get('pid')}",
+                )
 
         if self.active and not self.mock_backend:
             self.close_session()
@@ -3720,7 +3748,70 @@ class DesktopBatchExecutor:
         finally:
             self._batch_preauthorized = prev_leased
 
+    def _playbook_learning_dir(self) -> Path | None:
+        if self._secrets_dir is not None:
+            return Path(self._secrets_dir) / "learning"
+        env_dir = os.environ.get("CHAOS_SECRETS_DIR", "").strip()
+        if env_dir:
+            return Path(env_dir).expanduser() / "learning"
+        return None
+
+    @staticmethod
+    def _selector_from_chain(chain: Any) -> str:
+        if not isinstance(chain, list) or not chain:
+            return ""
+        first = chain[0]
+        if isinstance(first, str):
+            return first.strip()
+        if isinstance(first, dict):
+            for key in ("value", "selector", "text", "name"):
+                raw = first.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+        return ""
+
+    def _replay_playbook_for_step(self, step: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        locator = step.get("locator") if isinstance(step.get("locator"), dict) else None
+        learning_dir = self._playbook_learning_dir()
+        if locator is None or learning_dir is None:
+            return step, None
+        from core.learning_engine import LearningEngine
+
+        cmd = str(step.get("cmd") or "").strip().lower()
+        learning = LearningEngine(learning_dir)
+        replay_step = {
+            "intent": str(locator.get("intent") or cmd),
+            **{k: step[k] for k in ("vault_ref", "vault_slot") if k in step},
+        }
+        replay = learning.replay_playbook_act(
+            replay_step,
+            str(locator.get("app") or "desktop"),
+            str(locator.get("route") or "desktop"),
+            list(locator.get("roots") or []),
+            lambda _s, _r: list(locator.get("selector_chain") or []),
+        )
+        next_step = dict(step)
+        cached_selector = self._selector_from_chain(replay.get("selector_chain"))
+        if replay.get("status") == "HIT" and cached_selector:
+            next_step["selector"] = cached_selector
+        elif cached_selector and not str(next_step.get("selector") or "").strip():
+            next_step["selector"] = cached_selector
+        meta = {
+            "status": replay.get("status"),
+            "model_calls": replay.get("model_calls"),
+            "selector": cached_selector,
+        }
+        return next_step, meta
+
     def execute_step(self, step: dict[str, Any]) -> dict[str, Any]:
+        replayed, cache_meta = self._replay_playbook_for_step(step)
+        result = self._execute_step_uncached(replayed)
+        if cache_meta is not None and isinstance(result, dict):
+            result = dict(result)
+            result["playbook_cache"] = cache_meta
+        return result
+
+    def _execute_step_uncached(self, step: dict[str, Any]) -> dict[str, Any]:
         self.last_activity_monotonic = time.monotonic()
         if self._secrets_dir is not None:
             self.reload_blocked_apps()

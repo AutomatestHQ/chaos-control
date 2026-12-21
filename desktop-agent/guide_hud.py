@@ -113,6 +113,7 @@ class GuideHudController:
 
             if self._tk_root is None:
                 root = tk.Tk()
+                root.title("ChaosControl HUD")
                 root.overrideredirect(True)
                 root.attributes("-topmost", True)
                 try:
@@ -238,9 +239,24 @@ class GuideHudController:
 
     def hide_around_capture(self) -> None:
         self.hidden_for_capture = True
+        root = self._tk_root
+        if root is not None:
+            try:
+                root.withdraw()
+                root.update_idletasks()
+            except Exception:
+                pass
 
     def restore_after_capture(self) -> None:
         self.hidden_for_capture = False
+        root = self._tk_root
+        if root is not None and self._active:
+            try:
+                root.deiconify()
+                root.attributes("-topmost", True)
+                root.update_idletasks()
+            except Exception:
+                pass
 
     def close(self) -> None:
         self.clear()

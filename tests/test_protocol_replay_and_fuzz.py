@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.risk_gate import classify_step_risk  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
+from tests._jdk_cache import compile_cached_java  # noqa: E402
 
 SEED = 20261220
 CASES_PER_PARSER = 1000
@@ -370,30 +371,20 @@ class ProtocolReplayAndFuzzTests(unittest.TestCase):
                 " }",
                 encoding="utf-8",
             )
-            comp = subprocess.run(
+            cls_dir = compile_cached_java(
                 [
-                    "javac",
-                    "-J-XX:TieredStopAtLevel=1",
-                    "-proc:none",
-                    "--release",
-                    "17",
-                    "-encoding",
-                    "UTF-8",
-                    "-d",
-                    str(classes),
-                    str(stubs / "JSONObject.java"),
-                    str(stubs / "JSONArray.java"),
-                    str(JAVA_DIR / "SealedConfig.java"),
-                    str(JAVA_DIR / "SwipeValidator.java"),
-                    str(JAVA_DIR / "ChaosEnvelopeVerifier.java"),
-                    str(JAVA_DIR / "ShaftMcpMobileAdapter.java"),
-                    str(harness),
+                    stubs / "JSONObject.java",
+                    stubs / "JSONArray.java",
+                    JAVA_DIR / "SealedConfig.java",
+                    JAVA_DIR / "SwipeValidator.java",
+                    JAVA_DIR / "ChaosEnvelopeVerifier.java",
+                    JAVA_DIR / "ShaftMcpMobileAdapter.java",
+                    harness,
                 ],
-                capture_output=True,
-                text=True,
-                check=False,
+                out_dir=classes,
+                extra_args=("-encoding", "UTF-8", "-proc:none"),
             )
-            self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+            self.assertTrue((cls_dir / "org/automatest/chaoscontrol/JsonFuzzHarness.class").is_file())
             case_file = td_p / "cases.b64"
             case_file.write_text(
                 "\n".join(base64.b64encode(c.encode("utf-8")).decode("ascii") for c in cases) + "\n",

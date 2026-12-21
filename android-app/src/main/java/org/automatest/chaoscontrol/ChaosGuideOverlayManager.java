@@ -53,6 +53,9 @@ final class ChaosGuideOverlayManager {
     private volatile TextView stopPillView;
     private volatile Runnable onUserStopCallback;
     private final AtomicBoolean hiddenForObserve = new AtomicBoolean(false);
+    private volatile List<GuideBox> lastBoxes = new ArrayList<>();
+    private volatile String lastLabel = "";
+    private final AtomicBoolean restoreAfterHide = new AtomicBoolean(false);
 
     private ChaosGuideOverlayManager(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
@@ -100,6 +103,9 @@ final class ChaosGuideOverlayManager {
             }
             List<GuideBox> boxes = parseBoxes(req.optJSONArray("annotations"));
             String label = req.optString("label", "ChaosControl Guide");
+            lastBoxes = boxes;
+            lastLabel = label;
+            restoreAfterHide.set(true);
 
             final AtomicBoolean cancelled = new AtomicBoolean(false);
             CountDownLatch latch = new CountDownLatch(1);
@@ -116,6 +122,7 @@ final class ChaosGuideOverlayManager {
             });
             latch.await(1_500L, TimeUnit.MILLISECONDS);
             if (cancelled.get()) {
+                restoreAfterHide.set(false);
                 return new JSONObject()
                         .put("ok", false)
                         .put("cmd", "guide.annotate")
@@ -147,8 +154,12 @@ final class ChaosGuideOverlayManager {
         CountDownLatch latch = new CountDownLatch(1);
         mainHandler.post(() -> {
             try {
-                if (canvasView != null) canvasView.setVisibility(View.GONE);
-                if (stopPillView != null) stopPillView.setVisibility(View.GONE);
+                // Detach overlay windows. View.GONE still leaked HUD pixels into
+                // AccessibilityService.takeScreenshot() on this API 35 host.
+                if (canvasView != null || stopPillView != null) {
+                    restoreAfterHide.set(true);
+                    detachOverlayWindowsOnMain(false);
+                }
             } finally {
                 latch.countDown();
             }
@@ -158,14 +169,39 @@ final class ChaosGuideOverlayManager {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
+        CountDownLatch frame = new CountDownLatch(1);
+        mainHandler.post(frame::countDown);
+        try {
+            frame.await(500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        // Accessibility takeScreenshot can return the previous composed frame.
+        // Give SurfaceFlinger time to drop the detached overlay windows.
+        try {
+            Thread.sleep(160L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     void restoreAfterObserve() {
         hiddenForObserve.set(false);
+        CountDownLatch latch = new CountDownLatch(1);
         mainHandler.post(() -> {
-            if (canvasView != null) canvasView.setVisibility(View.VISIBLE);
-            if (stopPillView != null) stopPillView.setVisibility(View.VISIBLE);
+            try {
+                if (restoreAfterHide.get()) {
+                    ensureWindowsAttached(lastBoxes, lastLabel);
+                }
+            } finally {
+                latch.countDown();
+            }
         });
+        try {
+            latch.await(500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     boolean observeExclusionActive() {
@@ -247,6 +283,13 @@ final class ChaosGuideOverlayManager {
     }
 
     private void detachWindowsOnMain() {
+        restoreAfterHide.set(false);
+        lastBoxes = new ArrayList<>();
+        lastLabel = "";
+        detachOverlayWindowsOnMain(true);
+    }
+
+    private void detachOverlayWindowsOnMain(boolean markInactive) {
         WindowManager wm = (WindowManager) appCtx.getSystemService(Context.WINDOW_SERVICE);
         if (wm != null) {
             if (canvasView != null) {
@@ -258,7 +301,9 @@ final class ChaosGuideOverlayManager {
                 stopPillView = null;
             }
         }
-        active.set(false);
+        if (markInactive) {
+            active.set(false);
+        }
     }
 
     private static List<GuideBox> parseBoxes(JSONArray arr) {

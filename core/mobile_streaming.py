@@ -41,6 +41,15 @@ INVALID_MODE = "INVALID_MODE"
 
 GETPROP_SDK_ARGV = ("shell", "getprop", "ro.build.version.sdk")
 _GUESSED_CODENAMES = frozenset({"", "unknown", "generic", "guess", "guessed", "default", "android", "none", "null"})
+_PROCESS_ARBITER = None
+
+
+def process_mobile_arbiter() -> "MobileSlotArbiter":
+    """One process-wide mobile slot holder for live campaign and desktop paths."""
+    global _PROCESS_ARBITER
+    if _PROCESS_ARBITER is None:
+        _PROCESS_ARBITER = MobileSlotArbiter()
+    return _PROCESS_ARBITER
 
 
 class MobileStreamingError(RuntimeError):

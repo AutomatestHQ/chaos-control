@@ -114,7 +114,7 @@ jobs:
 
       - name: Run ChaosControl v4.x + API 35 APK tests
         run: |
-          python3 -W error::SyntaxWarning -m unittest discover -s tests -v
+          python3 scripts/ci/run_unittest_parallel.py -s tests -v
 
       - name: Run stdlib-only crypto parity with cryptography blocked
         run: |

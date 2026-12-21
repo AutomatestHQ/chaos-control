@@ -583,6 +583,21 @@ class DesktopRelayWsClient:
             self.daemon.executor.reload_blocked_apps()
             # Execute outside _state_lock so long browser/CLI steps never stall the WS event loop.
             # Serialization and Playwright thread affinity are enforced by _exec_pool(max_workers=1).
+            locator = payload.get("locator") if isinstance(payload.get("locator"), dict) else None
+            playbook_cache = None
+            if locator:
+                roots = locator.get("roots") if isinstance(locator.get("roots"), list) else []
+                replay = self.daemon.learning.replay_playbook_act(
+                    {"intent": str(locator.get("intent") or task_id)},
+                    str(locator.get("app") or payload.get("app") or "desktop-ws"),
+                    str(locator.get("route") or "desktop"),
+                    roots,
+                    lambda _step, _roots: list(locator.get("selector_chain") or []),
+                )
+                playbook_cache = {
+                    "status": replay.get("status"),
+                    "model_calls": replay.get("model_calls"),
+                }
             exec_res = self.daemon.executor.execute_verified_envelope_v3(
                 payload,
                 owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
@@ -591,6 +606,9 @@ class DesktopRelayWsClient:
                 replay_cache=self.daemon.replay_cache,
                 revoked_spkis=revoked_snap,
             )
+            if playbook_cache is not None and isinstance(exec_res, dict) and "playbook_cache" not in exec_res:
+                exec_res = dict(exec_res)
+                exec_res["playbook_cache"] = playbook_cache
             scrubbed = scrub_sensitive_telemetry(exec_res)
             exec_ok = bool(exec_res.get("ok", True))
             with self.daemon._state_lock:

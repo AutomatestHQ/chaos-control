@@ -76,9 +76,26 @@ class HudCaptureExclusionTests(unittest.TestCase):
         self.assertTrue(hud.hidden_for_capture)
         hud.restore_after_capture()
         self.assertFalse(hud.hidden_for_capture)
+        hud_src = (REPO_ROOT / "desktop-agent/guide_hud.py").read_text(encoding="utf-8")
+        self.assertIn("root.withdraw()", hud_src)
+        self.assertIn("root.deiconify()", hud_src)
         overlay = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java").read_text(encoding="utf-8")
         self.assertIn("hideAroundObserve", overlay)
         self.assertIn("restoreAfterObserve", overlay)
+        self.assertIn("removeViewImmediate", overlay)
+        self.assertIn("detachOverlayWindowsOnMain", overlay)
+        self.assertIn("Thread.sleep(160L)", overlay)
+        a11y = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosAccessibilityService.java").read_text(encoding="utf-8")
+        self.assertIn('case "ui.observe_state":', a11y)
+        bridge = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ShizukuBridgeManager.java").read_text(encoding="utf-8")
+        hide_at = bridge.find("hideAroundObserve()")
+        restore_at = bridge.find("restoreAfterObserve()")
+        observe_at = bridge.find("ui.observe_state")
+        self.assertGreater(hide_at, 0)
+        self.assertGreater(restore_at, hide_at)
+        self.assertGreater(observe_at, 0)
+        self.assertIn("hudObserve", bridge)
+        self.assertIn("finally", bridge[hide_at:])
 
     def test_live_capture_reads_display_and_fails_closed_without_one(self) -> None:
         import hashlib
@@ -188,6 +205,69 @@ class HudCaptureExclusionTests(unittest.TestCase):
         self.assertFalse(report["synthetic"])
         self.assertGreater(report["frame_bytes"], 0)
 
+    @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
+    def test_xvfb_live_hud_pixels_are_excluded_from_root_grab(self) -> None:
+        script = r'''
+import ctypes, ctypes.util, json, os, sys, time
+sys.path.insert(0, "desktop-agent")
+import capture_driver
+from capture_driver import CaptureDriver, capture_x11_mit_shm, discover_x11_hud_ids
 
-if __name__ == "__main__":
-    unittest.main()
+x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11"))
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XDefaultScreen.restype = ctypes.c_int
+x11.XRootWindow.restype = ctypes.c_ulong
+x11.XCreateSimpleWindow.restype = ctypes.c_ulong
+x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+display = x11.XOpenDisplay(None)
+screen = x11.XDefaultScreen(display)
+root = x11.XRootWindow(display, screen)
+win = x11.XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0xFF00FF)
+x11.XStoreName(display, win, b"ChaosControl HUD")
+x11.XMapRaised(display, win)
+x11.XSync(display, 0)
+time.sleep(0.05)
+ids = discover_x11_hud_ids()
+raw = capture_x11_mit_shm()
+raw_hits = raw.count(b"\xff\x00\xff") + raw.count(b"\xff\x00\xff\x00")
+frames = []
+orig = capture_driver.capture_x11_mit_shm
+def _wrap():
+    frame = orig()
+    frames.append(frame)
+    return frame
+capture_driver.capture_x11_mit_shm = _wrap
+report = CaptureDriver().capture()
+driver_frame = frames[-1] if frames else b""
+driver_hits = driver_frame.count(b"\xff\x00\xff") + driver_frame.count(b"\xff\x00\xff\x00")
+print(json.dumps({
+    "ids": ids,
+    "raw_hits": raw_hits,
+    "driver_hits": driver_hits,
+    "driver": report,
+    "remapped_ids": discover_x11_hud_ids(),
+}))
+'''
+        proc = subprocess.run(
+            ["xvfb-run", "-a", sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ids"], payload)
+        self.assertGreater(payload["raw_hits"], 0, payload)
+        self.assertEqual(payload["driver_hits"], 0, payload)
+        self.assertTrue(payload["driver"]["ok"], payload)
+        self.assertTrue(payload["driver"]["hud_exclusion_verified"], payload)
+        self.assertTrue(payload["remapped_ids"], payload)
+        overlay = (REPO_ROOT / "desktop-agent/guide_hud.py").read_text(encoding="utf-8")
+        self.assertIn('root.title("ChaosControl HUD")', overlay)
+        self.assertIn("root.withdraw()", overlay)
+        driver_src = (REPO_ROOT / "desktop-agent/capture_driver.py").read_text(encoding="utf-8")
+        self.assertIn("unmap_x11_hud_windows", driver_src)
+        self.assertIn("map_x11_hud_windows", driver_src)

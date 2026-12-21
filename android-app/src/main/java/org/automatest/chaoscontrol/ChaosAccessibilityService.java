@@ -229,7 +229,8 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                     break;
 
                 case "tree":
-                case "ui.tree": {
+                case "ui.tree":
+                case "ui.observe_state": {
                     int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
                     String coordSpace;
                     try {

@@ -194,7 +194,11 @@ class Turn5PerfAndCryptoStrictnessTests(unittest.TestCase):
     def test_ci_has_no_duplicate_test_commands(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("-W error::SyntaxWarning -m unittest discover -s relay-server/tests -v", ci_text)
-        self.assertIn("-W error::SyntaxWarning -m unittest discover -s tests -v", ci_text)
+        self.assertIn("python3 scripts/ci/run_unittest_parallel.py -s tests -v", ci_text)
+        runner = (REPO_ROOT / "scripts" / "ci" / "run_unittest_parallel.py").read_text(encoding="utf-8")
+        self.assertIn("-W", runner)
+        self.assertIn("error::SyntaxWarning", runner)
+        self.assertIn("unittest", runner)
         self.assertNotIn("python3 -m unittest tests/test_v3_1_device_management.py", ci_text)
         self.assertNotIn("python3 -m unittest tests/test_v3_2_autonomy_program.py", ci_text)
 

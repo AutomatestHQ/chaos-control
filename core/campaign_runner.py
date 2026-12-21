@@ -410,6 +410,79 @@ class CampaignRunner:
         self.render_supervisor = RenderWorkerGroupSupervisor()
         self.billing_complete_fn: Callable[[], Any] | None = None
         self._billing_complete_verified = False
+        self.mobile_arbiter = None
+        self.mobile_readiness_runner: Callable[..., Any] | None = None
+        self.mobile_kill: Callable[[int, int], None] | None = None
+        self.mobile_clock_ms: Callable[[], int] | None = None
+
+    def _mobile_streaming_requested(self, plan: dict[str, Any], lease: cc.CampaignApprovalLease) -> bool:
+        if str(lease.target_slot or "").strip().lower() != "mobile":
+            return False
+        return bool(
+            plan.get("streaming_mode")
+            or isinstance(plan.get("device_pin"), dict)
+            or plan.get("device_model_codename")
+        )
+
+    @staticmethod
+    def _default_adb_readiness_runner(argv: list[str] | tuple[str, ...]) -> tuple[int, str]:
+        import subprocess
+
+        completed = subprocess.run(list(argv), capture_output=True, text=True, timeout=5, check=False)
+        return completed.returncode, completed.stdout
+
+    def _open_mobile_streaming_session(
+        self,
+        plan: dict[str, Any],
+        lease: cc.CampaignApprovalLease,
+        stop_bg_fn: Callable[[], Any],
+    ):
+        from core.mobile_streaming import (
+            MODE_BATCH,
+            MODE_INTERACTIVE,
+            MobileStreamingError,
+            MobileStreamingSession,
+            pin_device,
+            probe_readiness,
+            process_mobile_arbiter,
+            require_pin_before_seal,
+        )
+
+        observed = plan.get("device_pin") if isinstance(plan.get("device_pin"), dict) else plan
+        try:
+            pin = require_pin_before_seal(pin_device(observed if isinstance(observed, dict) else None))
+        except MobileStreamingError as exc:
+            raise cc.ChaosSecurityError(exc.error_code, str(exc)) from exc
+        runner = self.mobile_readiness_runner
+        if runner is None and plan.get("streaming_mode"):
+            runner = self._default_adb_readiness_runner
+        if runner is not None:
+            ready = probe_readiness(runner, serial=plan.get("adb_serial") if isinstance(plan.get("adb_serial"), str) else None, pin=pin)
+            if not ready.get("ready"):
+                raise cc.ChaosSecurityError(str(ready.get("error_code") or "DEVICE_NOT_READY"), "mobile readiness probe failed")
+        session = MobileStreamingSession(
+            arbiter=self.mobile_arbiter or process_mobile_arbiter(),
+            mode=MODE_INTERACTIVE if plan.get("streaming_mode") else MODE_BATCH,
+            run_id=str(lease.campaign_id),
+            pin=pin,
+            lease=lease,
+            stop_bg=stop_bg_fn,
+            kill=self.mobile_kill or __import__("os").kill,
+            clock_ms=self.mobile_clock_ms or (lambda: int(time.time() * 1000)),
+        )
+        try:
+            session.__enter__()
+            remaining = max(1, int(lease.expires_at_ms) - int(session._clock_ms()))
+            session.renew(remaining)
+            for raw_pid in plan.get("forwarder_pids") or []:
+                session.register_forwarder(int(raw_pid))
+        except (MobileStreamingError, TypeError, ValueError) as exc:
+            if session._acquired:
+                session.arbiter.release(session.run_id)
+                session._acquired = False
+            code = getattr(exc, "error_code", "MOBILE_STREAMING_INVALID")
+            raise cc.ChaosSecurityError(str(code), str(exc)) from exc
+        return session
 
     def _lease_start_token_mint(self, plan: dict[str, Any], lease: cc.CampaignApprovalLease) -> None:
         import os
@@ -830,6 +903,8 @@ class CampaignRunner:
         stop_bg_calls = 0
         transport_aborted = False
         completed_normally = False
+        mobile_session = None
+        mobile_teardown: dict[str, Any] | None = None
 
         from core.session_lock import SessionLockError, session_lock_id
         from core.state_store import SESSION_LOCKS
@@ -841,6 +916,8 @@ class CampaignRunner:
             raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
 
         try:
+            if self._mobile_streaming_requested(plan, lease):
+                mobile_session = self._open_mobile_streaming_session(plan, lease, stop_bg_fn)
             _safe_audit(
                 "run_start",
                 {"campaign_id": lease.campaign_id, "target_slot": target_slot, "wave_count": len(waves)},
@@ -967,8 +1044,13 @@ class CampaignRunner:
             transport_aborted = True
         finally:
             try:
-                stop_bg_fn()
-                stop_bg_calls += 1
+                if mobile_session is not None:
+                    mobile_teardown = mobile_session.close()
+                    if mobile_teardown.get("stop_bg_ok"):
+                        stop_bg_calls += 1
+                else:
+                    stop_bg_fn()
+                    stop_bg_calls += 1
             finally:
                 self._lease_exit_billing_stop()
                 SESSION_LOCKS.release(lock_id)
@@ -1023,4 +1105,5 @@ class CampaignRunner:
             "teardown_stop_bg_verified": stop_bg_calls == 1,
             "executed_actions": executed_actions,
             "unexpected_findings": unexpected_findings,
+            "mobile_streaming": mobile_teardown,
         }
