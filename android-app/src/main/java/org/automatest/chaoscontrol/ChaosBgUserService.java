@@ -77,6 +77,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private static final String TRAMPOLINE_DELIVERED_WARNING =
             "Warning: Activity not started, intent has been delivered to currently running top-most instance";
     private static final long IDLE_RELEASE_MS = 15L * 60L * 1000L;
+    private static final int DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1;
+    private static final long CLIENT_WATCHDOG_MS = 5_000L;
+    private static final int MAX_PENDING_CHUNKED = 4;
     private static final int DONT_SUPPRESS_A11Y = 1;
     private static final int MAX_TREE_SCAN = 4500;
     private static final int MAX_TREE_DEPTH = 75;
@@ -140,6 +143,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private final OwnerPolicy.CommandTrace commandTrace = new OwnerPolicy.CommandTrace(100);
     private volatile Integer primaryBgDisplayId = null;
     private volatile long lastCommandAt = System.currentTimeMillis();
+    private final java.util.concurrent.atomic.AtomicInteger chunkMsgIds = new java.util.concurrent.atomic.AtomicInteger(1);
+    private final java.util.LinkedHashMap<Integer, List<byte[]>> pendingChunks = new java.util.LinkedHashMap<>();
+    private final VirtualDisplayWatchdog clientWatchdog = new VirtualDisplayWatchdog(
+            ChaosBgUserService::clientAlive, () -> { }, this::releaseAllDisplays);
 
     public ChaosBgUserService() {
         this(null);
@@ -157,6 +164,87 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
         this.shellCtx = resolved;
         startIdleDisplayReaper();
+        startClientWatchdog();
+    }
+
+    /** #150: client pid liveness via kill(pid, 0); EPERM means alive, ESRCH means gone. */
+    static boolean clientAlive(int pid) {
+        try {
+            Os.kill(pid, 0);
+            return true;
+        } catch (android.system.ErrnoException e) {
+            return e.errno != android.system.OsConstants.ESRCH;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private void startClientWatchdog() {
+        Thread t = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(CLIENT_WATCHDOG_MS);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                boolean has;
+                synchronized (screens) {
+                    has = !screens.isEmpty();
+                }
+                try {
+                    if (clientWatchdog.tick(has)) {
+                        cancelGen.incrementAndGet();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "chaoscontrol-client-watchdog");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** #150: >256 KiB responses are framed and fetched chunk by chunk (no TransactionTooLarge). */
+    private String maybeChunk(String json) throws Exception {
+        byte[] raw = json.getBytes(StandardCharsets.UTF_8);
+        if (raw.length <= ShizukuBinderTransport.MAX_DATA_BYTES / 2) {
+            return json;
+        }
+        int id = chunkMsgIds.getAndIncrement();
+        List<byte[]> frames = ShizukuBinderTransport.frame(raw, id);
+        synchronized (pendingChunks) {
+            while (pendingChunks.size() >= MAX_PENDING_CHUNKED) {
+                Integer eldest = pendingChunks.keySet().iterator().next();
+                pendingChunks.remove(eldest);
+            }
+            pendingChunks.put(id, frames);
+        }
+        return new JSONObject()
+                .put("ok", true)
+                .put("chunked", true)
+                .put("msg_id", id)
+                .put("total", frames.size())
+                .put("bytes", raw.length)
+                .toString();
+    }
+
+    private String fetchChunk(JSONObject req) throws Exception {
+        int id = req.optInt("msg_id", -1);
+        int seq = req.optInt("seq", -1);
+        byte[] frame = null;
+        synchronized (pendingChunks) {
+            List<byte[]> frames = pendingChunks.get(id);
+            if (frames != null && seq >= 0 && seq < frames.size()) {
+                frame = frames.get(seq);
+                if (seq == frames.size() - 1) {
+                    pendingChunks.remove(id);
+                }
+            }
+        }
+        if (frame == null) {
+            return new JSONObject().put("ok", false).put("error_code", "CHUNK_UNKNOWN").toString();
+        }
+        return new JSONObject().put("ok", true).put("msg_id", id).put("seq", seq)
+                .put("frame_b64", Base64.encodeToString(frame, Base64.NO_WRAP)).toString();
     }
 
     @Override
@@ -176,10 +264,15 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         try {
             JSONObject req = new JSONObject(requestJson == null || requestJson.isEmpty() ? "{}" : requestJson);
             cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+            clientWatchdog.noteClient(req.optInt("client_pid", -1));
+            if ("fetch_chunk".equals(cmd)) {
+                ok = true;
+                return fetchChunk(req);
+            }
             JSONObject out = dispatch(cmd, req);
             ok = out.optBoolean("ok", false);
             errCode = out.optString("error_code", "");
-            return out.toString();
+            return maybeChunk(out.toString());
         } catch (Throwable t) {
             Throwable root = unwrap(t);
             errCode = root.getClass().getSimpleName();
@@ -2846,20 +2939,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             ht.start();
             ImageReader reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
 
-            VirtualDisplay vd;
-            boolean isTrusted = true;
+            // #150: API 31-36 flag ladder; ADD_TRUSTED_DISPLAY SecurityException drops a rung.
+            final String vdName = VirtualDisplayWatchdog.displayName("bg");
+            VirtualDisplayFlagNegotiator.Result<VirtualDisplay> neg;
             try {
-                vd = dm.createVirtualDisplay("chaoscontrol-bg", w, h, dpi, reader.getSurface(), flags(true));
-            } catch (SecurityException se) {
-                isTrusted = false;
-                vd = dm.createVirtualDisplay("chaoscontrol-bg", w, h, dpi, reader.getSurface(), flags(false));
-            }
-            if (vd == null) {
+                neg = VirtualDisplayFlagNegotiator.negotiate(Build.VERSION.SDK_INT,
+                        f -> dm.createVirtualDisplay(vdName, w, h, dpi, reader.getSurface(), f));
+            } catch (RuntimeException e) {
                 reader.close();
                 ht.quitSafely();
-                throw new IllegalStateException("createVirtualDisplay returned null");
+                throw e;
             }
-            return new VirtualScreen(vd, reader, ht, isTrusted, w, h, dpi);
+            return new VirtualScreen(neg.display, reader, ht, neg.trusted, w, h, dpi);
         }
 
         private static int flags(boolean trusted) {
@@ -2929,6 +3020,13 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     (double) maxLong / Math.max(rw, rh)));
             int ow = Math.max(1, (int) Math.round(rw * scale));
             int oh = Math.max(1, (int) Math.round(rh * scale));
+            int[] sample = new int[32 * 32];
+            for (int sy = 0; sy < 32; sy++) {
+                for (int sx = 0; sx < 32; sx++) {
+                    sample[sy * 32 + sx] = snap.getPixel(Math.min(rw - 1, sx * rw / 32), Math.min(rh - 1, sy * rh / 32));
+                }
+            }
+            String frameStatus = VirtualDisplayFlagNegotiator.classifyFrame(sample, 32, 32);
             Bitmap scaled = scale < 1.0 ? Bitmap.createScaledBitmap(snap, ow, oh, true) : snap;
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             scaled.compress(Bitmap.CompressFormat.JPEG, quality, bos);
@@ -2938,6 +3036,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     .put("height", oh)
                     .put("raw_width", rw)
                     .put("raw_height", rh)
+                    .put("frame_status", frameStatus)
                     .put("jpeg_base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
         }
 
@@ -2961,6 +3060,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
         void close() {
             if (awakeExec != null) awakeExec.shutdownNow();
+            restoreImePolicy(displayId);
             vd.release();
             reader.close();
             ht.quitSafely();
@@ -3013,6 +3113,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         Field f = cls.getDeclaredField(name);
         f.setAccessible(true);
         f.set(target, val);
+    }
+
+    private static void restoreImePolicy(int displayId) {
+        try {
+            IBinder b = (IBinder) Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "window");
+            Object wm = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, b);
+            wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class)
+                    .invoke(wm, displayId, DISPLAY_IME_POLICY_FALLBACK_DISPLAY);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void setLocalImePolicy(int displayId) {

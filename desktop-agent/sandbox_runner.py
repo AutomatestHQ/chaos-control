@@ -376,6 +376,8 @@ def validate_browser_open_url(url: str) -> str:
         raise SandboxError(BROWSER_URL_REJECTED, "malformed URL") from None
     if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         raise SandboxError(BROWSER_URL_REJECTED, "credentials in URL")
+    if "%" in parts.netloc:
+        raise SandboxError(BROWSER_URL_REJECTED, "percent-encoded or IPv6 zone host rejected")
     host = (parts.hostname or "").lower()
     if parts.scheme == "https" and host:
         return url

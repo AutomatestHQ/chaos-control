@@ -7688,6 +7688,21 @@ async def _shutdown_relay_state(state: RelayState) -> None:
     await asyncio.to_thread(_drain_save_lock)
 
 
+def _refuse_unauthenticated_bind(host: str, secret: str) -> None:
+    """CWE-1327: exposed (wildcard/non-loopback) binds require the >=32-char relay secret."""
+    text = str(host or "").strip().lower().strip("[]")
+    if text == "localhost":
+        return
+    try:
+        import ipaddress as _ip
+
+        exposed = not _ip.ip_address(text).is_loopback
+    except ValueError:
+        exposed = True
+    if exposed and len(str(secret or "").strip()) < 32:
+        raise PermissionError("CWE1327_UNAUTHENTICATED_BIND: exposed relay bind requires CHAOS_CONTROL_SECRET")
+
+
 async def serve(
     host: str,
     port: int,
@@ -7695,6 +7710,7 @@ async def serve(
     tls_cert: str | None = None,
     tls_key: str | None = None,
 ) -> None:
+    _refuse_unauthenticated_bind(host, secret)
     state = RelayState(secret, load_persisted_state=True)
     ssl_ctx = None
     if tls_cert and tls_key:

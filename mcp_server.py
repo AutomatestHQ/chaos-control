@@ -1158,6 +1158,9 @@ def create_http_server(
     port: int = 8765,
     bearer_token: str | None = None,
 ) -> http.server.ThreadingHTTPServer:
+    from core.bind_guard import preflight_bind
+
+    preflight_bind(host, authenticated=bool(str(bearer_token or "").strip()))
     safe_host = validate_loopback_host(host)
     token = require_bearer_token(bearer_token)
     req_sem = threading.BoundedSemaphore(MAX_HTTP_CONCURRENCY)

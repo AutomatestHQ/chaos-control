@@ -14,9 +14,69 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  unittest:
+    name: Unittest shard ${{ matrix.shard }}/4, Py ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+        shard: [1, 2, 3, 4]
+    env:
+      PYTHONPATH: .:relay-server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up Temurin JDK 17 for pure-Java & Android API 35 APK builds
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Cache Android API 35 SDK bits and Shizuku 13.1.5 JARs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /tmp/android-sdk/build-tools/35.0.0
+            /tmp/android-sdk/platforms/android-35
+            /usr/local/lib/android/sdk/build-tools/35.0.0
+            /usr/local/lib/android/sdk/platforms/android-35
+            /tmp/shizuku-libs
+          key: android-api35-${{ hashFiles('android-app/shizuku-13.1.5.sha256') }}
+
+      - name: Verify cached Shizuku JAR digests when present
+        run: |
+          if [ -d /tmp/shizuku-libs ]; then
+            (cd /tmp/shizuku-libs && sha256sum -c "$GITHUB_WORKSPACE/android-app/shizuku-13.1.5.sha256")
+          fi
+
+      - name: Enable bubblewrap user namespaces for sandboxed CLI tests
+        run: |
+          if ! bwrap --unshare-user --ro-bind / / -- true; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          fi
+          bwrap --unshare-user --ro-bind / / -- true
+
+      - name: Run ChaosControl v4.x + API 35 APK tests
+        run: |
+          python3 scripts/ci/run_unittest_parallel.py -s tests -v --shard ${{ matrix.shard }}/4
+
   verify:
     name: CWE-798 Zero-PII, Py ${{ matrix.python-version }}, Relay, Zero-Trust & API 35 APK Tests
+    needs: unittest
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
@@ -102,19 +162,6 @@ jobs:
           wait "$pid_normal" || rc=1
           wait "$pid_blocked" || rc=1
           exit "$rc"
-
-      - name: Enable bubblewrap user namespaces for sandboxed CLI tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
-          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          fi
-          bwrap --unshare-user --ro-bind / / -- true
-
-      - name: Run ChaosControl v4.x + API 35 APK tests
-        run: |
-          python3 scripts/ci/run_unittest_parallel.py -s tests -v
 
       - name: Run stdlib-only crypto parity with cryptography blocked
         run: |

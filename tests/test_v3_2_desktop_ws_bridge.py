@@ -47,7 +47,7 @@ desktop_daemon = _load_mod("cc_test_ws_daemon", "desktop-agent/chaos_desktop_dae
 shaft_bridge = _load_mod("cc_test_ws_bridge", "desktop-agent/shaft_mcp_bridge.py")
 sealer_cli = _load_mod("cc_test_ws_cli", "scripts/chaos_control.py")
 
-TEST_SECRET = "test-relay-secret-34-0123456789abcdef"
+TEST_SECRET = "ab" * 32  # 64 hex chars; a fixture key, not a live credential
 
 
 def _http_json(method: str, url: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
@@ -562,10 +562,12 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
         (ph_dir / "relay_leaf_primary.pem").write_text(ph_pem, encoding="utf-8")
         ph_hash = hashlib.sha256(ph_spki).hexdigest()
         real_hash = "b" * 64
-        (ph_dir / "relay_spki_pins.json").write_text(
+        pins_path = ph_dir / "relay_spki_pins.json"
+        pins_path.write_text(
             json.dumps({"relay_spki_pin_sha256": ph_hash, "relay_next_spki_pin_sha256": real_hash}),
             encoding="utf-8",
         )
+        pins_path.chmod(0o600)
         self.assertEqual(desktop_daemon.resolve_desktop_spki_pins(ph_dir), (real_hash,))
 
         # 4. RFC 6455 frame validation rejects non-minimal 16-bit length, oversized control frame, reserved opcode.

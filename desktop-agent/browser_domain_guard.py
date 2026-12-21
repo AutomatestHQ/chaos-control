@@ -6,6 +6,15 @@ import ipaddress
 from typing import Any, Iterable
 from urllib.parse import urljoin, urlsplit
 
+try:
+    from core.host_gateway_egress import has_ipv6_zone
+except ImportError:  # pragma: no cover - desktop-agent run without the repo root on sys.path
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    _sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+    from core.host_gateway_egress import has_ipv6_zone
+
 BROWSER_DOMAIN_DENIED = "BROWSER_DOMAIN_DENIED"
 _BLOCKED_SCHEMES = frozenset({"file", "javascript", "data", "blob", "ftp"})
 
@@ -29,7 +38,14 @@ def canonicalize_browser_url(url: str) -> dict[str, Any]:
         return {"ok": True, "scheme": scheme, "host": "", "url": raw}
     if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
         return {"ok": False, "error_code": BROWSER_DOMAIN_DENIED, "reason": "userinfo"}
-    host = _canonical_host(parts.hostname or "")
+    if has_ipv6_zone(parts.netloc or ""):
+        return {"ok": False, "error_code": BROWSER_DOMAIN_DENIED, "reason": "ipv6_zone"}
+    try:
+        hostname = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return {"ok": False, "error_code": BROWSER_DOMAIN_DENIED, "reason": "malformed"}
+    host = _canonical_host(hostname)
     if not host:
         return {"ok": False, "error_code": BROWSER_DOMAIN_DENIED, "reason": "missing_host"}
     try:
@@ -40,7 +56,6 @@ def canonicalize_browser_url(url: str) -> dict[str, Any]:
             return {"ok": False, "error_code": BROWSER_DOMAIN_DENIED, "reason": "ip_literal"}
     except ValueError:
         pass
-    port = parts.port
     default_port = 443 if scheme == "https" else 80
     if port in {None, default_port}:
         port = None
@@ -88,3 +103,58 @@ def authorize_browser_url(
 def intercept_redirect(current_url: str, location: str, **policy: Any) -> dict[str, Any]:
     joined = urljoin(str(current_url or ""), str(location or ""))
     return authorize_browser_url(joined, **policy)
+
+
+# ---- #149 Service-Worker / Shared-Worker domain enforcement (GHSA-xfxg-8r4q-wj4v) ----------------
+WORKER_TARGET_TYPES = ("service_worker", "shared_worker", "worker")
+GUARDED_TARGET_TYPES = ("page", "iframe", *WORKER_TARGET_TYPES)
+
+
+def has_domain_policy(allowed_domains: Iterable[str] | None, prohibited_domains: Iterable[str] | None) -> bool:
+    return bool(list(allowed_domains or [])) or bool(list(prohibited_domains or []))
+
+
+def auto_attach_params() -> dict[str, Any]:
+    """CDP ``Target.setAutoAttach`` params whose filter includes every worker target type."""
+    return {
+        "autoAttach": True,
+        "waitForDebuggerOnStart": False,
+        "flatten": True,
+        "filter": [{"type": t, "exclude": False} for t in GUARDED_TARGET_TYPES],
+    }
+
+
+def discover_targets_params() -> dict[str, Any]:
+    return {"discover": True, "filter": [{"type": t, "exclude": False} for t in GUARDED_TARGET_TYPES]}
+
+
+def authorize_target(target_info: dict[str, Any] | None, **policy: Any) -> dict[str, Any]:
+    """Decide whether an auto-attached/discovered CDP target may live. Workers are guarded too."""
+    info = target_info if isinstance(target_info, dict) else {}
+    ttype = str(info.get("type") or "")
+    url = str(info.get("url") or "")
+    if ttype not in GUARDED_TARGET_TYPES:
+        return {"ok": True, "action": "ignore", "type": ttype}
+    if not url or url == "about:blank":
+        return {"ok": True, "action": "allow", "type": ttype}
+    decision = authorize_browser_url(url, **policy)
+    if decision.get("ok"):
+        return {"ok": True, "action": "allow", "type": ttype}
+    return {
+        "ok": False,
+        "action": "close",
+        "type": ttype,
+        "target_id": str(info.get("targetId") or ""),
+        "error_code": BROWSER_DOMAIN_DENIED,
+        "reason": decision.get("reason"),
+    }
+
+
+def route_decision(url: str, **policy: Any) -> dict[str, Any]:
+    """Per-request decision for context routing (covers fetch() from dedicated workers too)."""
+    scheme = urlsplit(str(url or "")).scheme.lower()
+    if scheme not in {"http", "https", "ws", "wss"}:
+        return {"ok": True, "reason": "non_network_scheme"}
+    if scheme in {"ws", "wss"}:
+        url = ("https" if scheme == "wss" else "http") + str(url)[len(scheme):]
+    return authorize_browser_url(url, **policy)
