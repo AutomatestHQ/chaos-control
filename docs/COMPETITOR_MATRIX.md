@@ -45,11 +45,11 @@ Distilled from tracking issue `#45` (research baseline `2026-12-19`) and updated
 | P1 | Installer/upgrader/`safe_fs`/fail-closed client hardening | `#58` | **Delivered** (PR `#61`) |
 | P1 | `build-apk.sh --verify-only`, Shizuku SHA-256 pinning, `relay-server/Dockerfile`, bundle parity | `#59` | **Delivered** (PR `#61`) |
 | P2 | OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`), docstring refresh, competitor matrix | `#60`, `#45` | **Delivered** (Round 5 prep) |
-| Gate | Physical One UI / Android 16 `display_group: 0` & Chrome `Theme.NoDisplay` checks | `#47`, `#48` | **Open `[owner-gate]`** (code landed in PRs `#54`/`#55`/`#63`) |
-| Gate | Render dashboard cutover to `AutomatestHQ/chaos-control` (`rootDir: relay-server`) | `#57` | **Open `[owner-gate]`** |
-| Gate | Tag, owner sign-off, and publish `v4.0.0` GitHub Release | `#44`, `#46` | **Prepared** (draft notes + deterministic asset builder in Round 5) |
-| Epic | Clean-room MuseDive capability umbrella | `#31` | **Tracking** (all 4 code children `#27`–`#30` merged) |
-| Polish | Non-blocking Round 1–4 review follow-ups (NFKC task keys, `rawItems` buffer, UIA filter, planner/MCP caps) | `#62`, `#64`, `#68`, `#70` | **Open follow-up** |
+| Gate | Physical One UI / Android 16 `display_group: 0` & Chrome `Theme.NoDisplay` checks | `#47`, `#48` | **Closed** (owner completed 2026-12-21; code landed in PRs `#54`/`#55`/`#63`) |
+| Gate | Render dashboard cutover to `AutomatestHQ/chaos-control` (`rootDir: relay-server`) | `#57` | **Closed** (2026-12-20) |
+| Gate | Tag, owner sign-off, and publish `v4.0.0` GitHub Release | `#44`, `#46` | **Prepared** (draft notes + deterministic asset builder in Round 5; tag still unpublished) |
+| Epic | Clean-room MuseDive capability umbrella | `#31` | **Closed** (owner completed 2026-12-21) |
+| Polish | Non-blocking Round 1–4 review follow-ups (NFKC task keys, `rawItems` buffer, UIA filter, planner/MCP caps) | `#62`, `#64`, `#68`, `#70` | **Closed** (PR `#73`) |
 
 Earlier closed prerequisites: `#14`, `#41`, `#42` (PR `#56`), `#50`–`#53` (PR `#54`), `#25` (PRs `#35`, `#40`), `#26`, `#33` (PR `#37`), `#34` (PR `#39`).
 

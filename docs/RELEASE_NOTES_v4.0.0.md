@@ -96,6 +96,9 @@ mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control
 - [x] `#57` — Render relay cutover closed; archived `MohabMohie/chaos-control-relay` kept intact (owner decision 2026-12-20).
 - [x] `#47` (code) — Already fixed on `main` (returns `-1` / `display_state_known: false` instead of fabricating awake/asleep state).
 - [x] `#48` (code) — Post-recovery window verification fixed in PR `#92`.
+- [x] `#47`, `#48` — Owner closed the physical Android checks as completed on 2026-12-21.
+- [x] `#31` — Owner closed the MuseDive umbrella as completed on 2026-12-21.
+- [x] GitHub branch protection / ruleset on `main` — `main-protection` requires both CI jobs before merge.
 
 ### `#31` Hardening Review Summary
 
@@ -106,10 +109,8 @@ mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control
 
 ### Owner Actions Remaining Before / After `v4.0.0`
 
-- [ ] **GitHub branch protection / ruleset on `main`:** Enable branch protection requiring CI checks before merge.
-- [ ] **Physical Android `s25` verification (`#47`, `#48`):** Run physical One UI / Android 16 smoke for `#47` (`-1` / `display_state_known: false` handling) and physical Chrome Android 12–16 smoke for `#48` (`launch(package="com.android.chrome", force_move=true)` post-recovery XML nodes and `trampoline_recovered` telemetry).
 - [ ] **`#44` (public `v4.0.0` release tag):** Run fresh-clone test of Option B, generate release tarballs + `SHA256SUMS.txt`, record owner sign-off, create tag `v4.0.0`, and publish GitHub Release with assets.
-- [ ] **`#46` (launch epic):** Confirm intended public repository visibility state and retention status (`MohabMohie/chaos-control-relay` archived and kept intact per owner decision 2026-12-20).
+- [ ] **`#46` (launch epic):** Confirm intended public repository visibility state and retention status (`MohabMohie/chaos-control-relay` archived and kept intact per owner decision 2026-12-20). Tagging still waits for an explicit publish instruction.
 
 ### Previously Tracked Hardening Follow-Ups (Resolved)
 

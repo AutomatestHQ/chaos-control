@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [4.0.0] - Unreleased (prepared)
 
-Prepared on `main` ahead of owner-gated tagging and GitHub Release publication (`#44`). **No git tag or GitHub Release has been published yet.** Android `versionCode` bumps from `34` to `35`.
+Prepared on `main` ahead of owner-gated tagging and GitHub Release publication (`#44`). **No git tag or GitHub Release has been published yet.** Android `versionCode` bumps from `34` to `35`. The owner closed physical-check issues `#47` and `#48`, and umbrella `#31`, as completed on 2026-12-21. Release issues `#44` and `#46` stay open.
 
 ### Breaking Changes
 
@@ -16,13 +16,13 @@ Prepared on `main` ahead of owner-gated tagging and GitHub Release publication (
 
 ### Added
 
-- **v4.2 zero-trust, sandbox, and capture waves (mega PR; owner gates `#31`/`#44`/`#46`/`#47`/`#48` stay open):**
+- **v4.2 zero-trust, sandbox, and capture waves (mega PR `#136`; owner closed `#31`/`#47`/`#48` on 2026-12-21; `#44`/`#46` stay open):**
   - RFC 9449 DPoP proofs, derived node HMAC tokens, PAM Entitlement/Grant split, Cedar forbid>permit, WORM hash-chained audit, MCP Host DNS-rebinding `403`, AIMD/redirect guards (`#128`).
   - Cross-OS sandbox runner, ACP stdio multiplexer, permission-subset invariant, session resurrection, PTY/ConPTY backpressure (`#126`).
   - HUD-excluded capture backends with fail-closed non-local OS grabs, mobile streaming TTL, playbook actCache, Android spatial selectors and canonical window-root order (`#79`).
   - Live-path follow-up: 64-bit MIT-SHM capture, WebSocket DPoP, entitlement permits on seal/run, fail-closed action policy, persistent session locks, WORM chain reload, sandboxed `cli.exec_scoped`, and daemon wave/session wiring.
   - Sandbox preflight probes bwrap when AppArmor userns restriction is on, and CI enables bubblewrap so scoped CLI tests run inside the sandbox.
-- **v4.1 live desktop, graph, supply-chain, and NLE guardrails (mega PR; owner gates `#31`/`#44`/`#46`/`#47`/`#48` stay open):**
+- **v4.1 live desktop, graph, supply-chain, and NLE guardrails (mega PR; owner closed `#31`/`#47`/`#48` on 2026-12-21; `#44`/`#46` stay open):**
   - Dual-slot QR pairing helpers, `--status-json`, and `--simulate-mobile-peer` (`#77`).
   - AG-UI interrupt-to-lease bridge and relay `require_user_confirmation` mapping (`#78`).
   - HUD-excluded capture, scene_revision fencing, physical takeover, ADR-007 confirm gate (`#81`–`#84`).
@@ -71,7 +71,7 @@ Full Desktop + Android autonomy program (`ADR-004`, Android `versionCode=34`) pl
 
 - **Pre-public monorepo convergence (PR `#56`, closing `#14`, `#41`, `#42`):** Full relay superset sync with `check_relay_parity.py --include-private`, hardened `check_zero_pii.py`, removed personal defaults/endpoints, and added `rootDir: relay-server` to `relay-server/render.yaml`.
 - **Safety wiring & real desktop errors (PR `#55`):** Removed fake-success `ok: True` desktop no-ops, added `core/task_file.py`, wired `core/risk_gate.py` + `core/audit_log.py` into `core/campaign_runner.py`, and taint-wrapped desktop `tree`/`browser.dom` reads.
-- **Cycle 1 fixes & relay parity (PR `#54`, closing `#50`–`#53`):** Fixed Python 3.11 `asyncTearDown` CI race, added Luhn PAN redaction, `desktop.readiness` lookup improvements, flat `steps[]` `on_fail=skip_and_record` + scrub-before-truncate, and landed core code for `#47` (`display_group: 0`) and `#48` (trampoline recovery) pending physical checks.
+- **Cycle 1 fixes & relay parity (PR `#54`, closing `#50`–`#53`):** Fixed Python 3.11 `asyncTearDown` CI race, added Luhn PAN redaction, `desktop.readiness` lookup improvements, flat `steps[]` `on_fail=skip_and_record` + scrub-before-truncate, and landed core code for `#47` (`display_group: 0`) and `#48` (trampoline recovery). The owner later closed those physical-check issues as completed on 2026-12-21.
 - **Crypto strictness & Python 3.11 CI matrix (PR `#35`, PR `#40`, closing `#25`):** Strict DER/SPKI/OID checks, `campaign_lease` header bounds, TTL parity, and ECDH/Phase-0 parity hardening.
 - **Desktop outbound WS & browser engine (PR `#39`, closing `#34`):** Outbound `/ws?slot=desktop`, real Playwright/`shaft-cli` `BrowserSessionManager`, `export-vault-bundle`, and Drive slot parity.
 - **Safety primitives (PR `#38`):** Stdlib `core/risk_gate.py`, `0600` `core/audit_log.py`, taint envelope, and `OwnerPolicy.java`.
