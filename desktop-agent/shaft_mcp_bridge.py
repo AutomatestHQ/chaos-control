@@ -4069,7 +4069,7 @@ class DesktopBatchExecutor:
 
             driver = CaptureDriver(
                 hud_window_ids=list(step.get("hud_window_ids") or []),
-                matched_hud_ids=list(step.get("matched_hud_ids") or step.get("hud_window_ids") or []),
+                matched_hud_ids=list(step.get("matched_hud_ids") or []),
             )
             captured = driver.capture()
             captured["cmd"] = cmd
@@ -4095,7 +4095,10 @@ class DesktopBatchExecutor:
             from obs_capture_bridge import ObsCaptureBridge
 
             bridge = ObsCaptureBridge(url=str(step.get("url") or "ws://127.0.0.1:4455"))
-            return bridge.capture_status(free_bytes=step.get("free_bytes"))
+            try:
+                return bridge.capture_status(free_bytes=step.get("free_bytes"))
+            except Exception as exc:
+                return {"ok": False, "error_code": getattr(exc, "code", "OBS_UNAVAILABLE"), "error": str(exc)}
         if cmd in {"desktop.capture_start", "desktop.capture_mark", "desktop.capture_stop"}:
             from obs_capture_bridge import ObsCaptureBridge
 
@@ -4114,19 +4117,39 @@ class DesktopBatchExecutor:
             edl = step.get("edl_path") or "edl.json"
             try:
                 return bridge.capture_stop(mkv_path=mkv, edl_path=edl)
+            except Exception as exc:
+                return {"ok": False, "error_code": getattr(exc, "code", "OBS_UNAVAILABLE"), "error": str(exc)}
             finally:
                 if bridge.recording:
-                    bridge.capture_stop(mkv_path=mkv, edl_path=edl)
+                    try:
+                        bridge.capture_stop(mkv_path=mkv, edl_path=edl)
+                    except Exception:
+                        bridge.recording = False
         if cmd == "desktop.nle_batch":
             from nle_batch_runner import run_nle_batch
 
+            telemetry = step.get("telemetry") if isinstance(step.get("telemetry"), dict) else None
+            if telemetry is None:
+                from gpu_readiness import gpu_readiness
+
+                ready = gpu_readiness()
+                if ready.get("gpu_temp_c") is None or int(ready.get("vram_used_mib") or 0) <= 0:
+                    return {
+                        "ok": False,
+                        "error_code": "NLE_TELEMETRY_UNKNOWN",
+                        "spawned": False,
+                    }
+                telemetry = {
+                    "gpu_temp_c": ready["gpu_temp_c"],
+                    "vram_used_mib": ready["vram_used_mib"],
+                }
             return run_nle_batch(
                 binary=str(step.get("binary") or ""),
                 args=list(step.get("args") or []),
                 workspace_root=str(step.get("workspace_root") or os.getcwd()),
                 input_path=str(step.get("input_path") or ""),
                 output_path=str(step.get("output_path") or ""),
-                telemetry=step.get("telemetry") if isinstance(step.get("telemetry"), dict) else None,
+                telemetry=telemetry,
                 execute=False,
             )
         if cmd == "desktop.act":

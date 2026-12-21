@@ -109,9 +109,12 @@ def _measure_capture_samples() -> tuple[list[float], int, str]:
         captured = driver.capture()
         samples.append((time.perf_counter() - t0) * 1000.0)
         if not captured.get("ok"):
-            return samples, int(captured.get("hud_exclusion_pixel_leak_count") or 0), str(
+            raw_leak = captured.get("hud_exclusion_pixel_leak_count")
+            return samples, int(raw_leak) if isinstance(raw_leak, int) else -1, str(
                 captured.get("error_code") or "CAPTURE_UNAVAILABLE"
             )
+        if not captured.get("hud_exclusion_verified"):
+            return samples, -1, "HUD_EXCLUSION_UNVERIFIED"
         leak = max(leak, int(captured.get("hud_exclusion_pixel_leak_count") or 0))
     return samples, leak, ""
 

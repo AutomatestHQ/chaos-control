@@ -66,6 +66,15 @@ class NleConfinementTests(unittest.TestCase):
             self.assertEqual(aborted["action"], "ABORT")
             vram = nle.evaluate_thermal_vram({"gpu_temp_c": 40, "vram_used_mib": 4800})
             self.assertEqual(vram["action"], "ABORT")
+            unknown = nle.run_nle_batch(
+                binary="ffmpeg",
+                args=["-i", str(src), str(dst)],
+                workspace_root=root,
+                input_path=src,
+                output_path=dst,
+            )
+            self.assertFalse(unknown["ok"])
+            self.assertEqual(unknown["gate"]["error_code"], "NLE_TELEMETRY_UNKNOWN")
 
 
 if __name__ == "__main__":

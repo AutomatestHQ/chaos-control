@@ -44,7 +44,9 @@ def nle_env() -> dict[str, str]:
     return env
 
 
-def evaluate_thermal_vram(telemetry: dict[str, Any]) -> dict[str, Any]:
+def evaluate_thermal_vram(telemetry: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(telemetry, dict) or "gpu_temp_c" not in telemetry or "vram_used_mib" not in telemetry:
+        return {"ok": False, "action": "ABORT", "error_code": "NLE_TELEMETRY_UNKNOWN", "signal": "SIGKILL"}
     temp = float(telemetry.get("gpu_temp_c") or 0)
     vram = int(telemetry.get("vram_used_mib") or 0)
     if temp >= THERMAL_ABORT_C or vram > VRAM_BUDGET_MIB:
@@ -76,7 +78,7 @@ def run_nle_batch(
 ) -> dict[str, Any]:
     confine_path(input_path, workspace_root)
     confine_path(output_path, workspace_root)
-    gate = evaluate_thermal_vram(telemetry or {"gpu_temp_c": 40, "vram_used_mib": 0})
+    gate = evaluate_thermal_vram(telemetry)
     argv = build_nle_argv(binary, args)
     if not gate["ok"]:
         return {"ok": False, "gate": gate, "argv": argv, "spawned": False}

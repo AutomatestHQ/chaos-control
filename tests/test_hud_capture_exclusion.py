@@ -40,6 +40,12 @@ class HudCaptureExclusionTests(unittest.TestCase):
         ok = driver.capture()
         self.assertTrue(ok["ok"])
         self.assertEqual(ok["hud_exclusion_pixel_leak_count"], 0)
+        self.assertTrue(ok["hud_exclusion_verified"])
+
+        unverified = capture_driver.CaptureDriver(frame_provider=lambda: b"clean-frame").capture()
+        self.assertTrue(unverified["ok"])
+        self.assertFalse(unverified["hud_exclusion_verified"])
+        self.assertIsNone(unverified["hud_exclusion_pixel_leak_count"])
 
         leaky = capture_driver.CaptureDriver(
             hud_window_ids=["hud-border"],

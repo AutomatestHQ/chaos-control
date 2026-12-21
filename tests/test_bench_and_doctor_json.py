@@ -51,8 +51,10 @@ class BenchAndDoctorJsonTests(unittest.TestCase):
         if report["ok"]:
             self.assertEqual(proc.returncode, 0)
             self.assertGreater(report["metrics"]["capture_1080p_ms"]["p50"], 0)
+            self.assertEqual(report["metrics"]["hud_exclusion_pixel_leak_count"], 0)
         else:
             self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(report.get("error_code"), {"CAPTURE_UNAVAILABLE", "HUD_EXCLUSION_UNVERIFIED"})
 
     def test_doctor_json_readiness_booleans(self) -> None:
         proc = subprocess.run(

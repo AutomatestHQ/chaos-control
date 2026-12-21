@@ -98,7 +98,7 @@ class CaptureDriver:
     ) -> None:
         self.backend = backend or _default_backend()
         self.hud_window_ids = list(hud_window_ids or [])
-        self.matched_hud_ids = list(matched_hud_ids if matched_hud_ids is not None else self.hud_window_ids)
+        self.matched_hud_ids = list(matched_hud_ids or [])
         self.frame_provider = frame_provider
         self.hud_pixels = hud_pixels or b""
 
@@ -134,14 +134,15 @@ class CaptureDriver:
                 "hud_exclusion_pixel_leak_count": leak,
             }
         exclusion_verified = bool(self.hud_window_ids) and set(self.matched_hud_ids) == set(self.hud_window_ids)
+        leak_checked = bool(self.hud_pixels) or exclusion_verified
         return {
             "ok": True,
             "backend": self.backend,
-            "hud_exclusion_pixel_leak_count": 0,
+            "hud_exclusion_pixel_leak_count": 0 if leak_checked else None,
             "hud_exclusion_verified": exclusion_verified,
             "frame_sha256": hashlib.sha256(frame).hexdigest(),
             "frame_bytes": len(frame),
-            "zero_copy": True,
+            "zero_copy": False,
             "synthetic": self.frame_provider is not None,
         }
 
