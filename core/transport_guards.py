@@ -117,6 +117,21 @@ class AimdController:
             if self._clean >= self.clean_windows:
                 self.limit = min(self.max, self.limit + 1)
                 self._clean = 0
+        if (
+            remaining is not None
+            and quota is not None
+            and isinstance(quota, int)
+            and not isinstance(quota, bool)
+            and quota > 0
+            and isinstance(remaining, int)
+            and not isinstance(remaining, bool)
+        ):
+            try:
+                from core.terminal_hud_status import note_usage_pct
+
+                note_usage_pct(int(round((quota - remaining) * 100 / quota)))
+            except Exception:
+                pass
         return status
 
 

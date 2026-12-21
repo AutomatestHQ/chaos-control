@@ -1459,14 +1459,16 @@ class StandaloneDesktopDaemon:
 
                     runtime_dir = Path.home() / ".chaos-control" / "run"
                     runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    tier = "kernel_sandbox" if sys.platform.startswith("linux") else "sandbox"
                     SessionIndex(Path.home() / ".chaos-control" / "sessions.sqlite").record_spawn(
                         task_id,
                         argv=["chaos-desktop-daemon", task_id],
                         cwd=str(Path.cwd()),
                         env_profile_id="default",
                         runtime_dir=runtime_dir,
-                        isolation_tier="kernel_sandbox" if sys.platform.startswith("linux") else "sandbox",
+                        isolation_tier=tier,
                     )
+                    _publish_isolation_tier(tier)
                 except Exception as res_exc:
                     _log_diag("session_resurrection", res_exc)
                 try:
@@ -1662,6 +1664,35 @@ def _paired_mobile_spki_present(secrets_dir: str) -> bool:
         return False
 
 
+def _load_core_attr(module_file: str, attr: str):
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "core" / module_file
+    spec = importlib.util.spec_from_file_location("_chaos_" + module_file.replace(".", "_"), path)
+    if spec is None or spec.loader is None or not path.is_file():
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return getattr(mod, attr, None)
+
+
+def _load_hud_snapshot() -> dict[str, Any] | None:
+    fn = _load_core_attr("terminal_hud_status.py", "snapshot")
+    if not callable(fn):
+        return None
+    out = fn()
+    return out if isinstance(out, dict) else None
+
+
+def _publish_isolation_tier(tier: str) -> None:
+    try:
+        fn = _load_core_attr("terminal_hud_status.py", "note_isolation_tier")
+        if callable(fn):
+            fn(tier)
+    except Exception:
+        return
+
+
 def build_status_json(
     *,
     nickname: str = "",
@@ -1721,6 +1752,12 @@ def build_status_json(
         payload["wave_snapshot_ready"] = payload["wave_snapshot"]
     except Exception as exc:
         payload["wave_runtime"] = {"ok": False, "code": type(exc).__name__}
+    try:
+        hud = _load_hud_snapshot()
+        if isinstance(hud, dict):
+            payload.update(hud)
+    except Exception:
+        pass
     cleaned = scrub_sensitive_telemetry(payload)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     cleaned["elapsed_ms"] = elapsed_ms

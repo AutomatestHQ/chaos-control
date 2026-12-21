@@ -483,6 +483,16 @@ class CampaignRunner:
                 if session._acquired:
                     session.arbiter.release(session.run_id)
                     session._acquired = False
+                try:
+                    from core.streaming_lease_status import clear
+
+                    clear()
+                    if session.mode == "interactive":
+                        from core.terminal_hud_status import note_mobile_bridge
+
+                        note_mobile_bridge(vd_active=False)
+                except Exception:
+                    pass
             code = getattr(exc, "error_code", "MOBILE_STREAMING_INVALID")
             raise cc.ChaosSecurityError(str(code), str(exc)) from exc
         return session
@@ -813,10 +823,19 @@ class CampaignRunner:
                     cc.validate_task_commands_v3({"item_groups": w_groups}, target_slot)
 
         allowed_step_digests = set(getattr(lease, "_step_digests", ()))
+        _live_stream: list[Any] = []
+
+        def _note_stream_denial(layer: str) -> None:
+            if not _live_stream:
+                return
+            note = getattr(_live_stream[0], "note_denial", None)
+            if callable(note):
+                note(layer)
 
         def _checked_step_executor(step: dict[str, Any], w_idx: int, s_idx: int) -> dict[str, Any]:
             step_now = int(now_ms if now_ms is not None else round(time.time() * 1000))
             if step_now > lease.expires_at_ms:
+                _note_stream_denial("LEASE_POLICY")
                 raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease expired mid-wave")
             if epoch_guard is not None:
                 epoch_guard.validate_step(step)
@@ -839,6 +858,7 @@ class CampaignRunner:
                         "cmd": str(step.get("cmd") or ""),
                     },
                 )
+                _note_stream_denial("CONTENT_SCANNER")
                 raise cc.ChaosSecurityError("CONTENT_SCANNER", ",".join(scan["hits"]))
             profile = getattr(lease, "_entitlement_profile", None)
             grant = getattr(lease, "_grant", None)
@@ -855,6 +875,7 @@ class CampaignRunner:
                             "cmd": str(step.get("cmd") or ""),
                         },
                     )
+                    _note_stream_denial("LEASE_POLICY")
                     code = getattr(exc, "code", "ENTITLEMENT_DENIED")
                     raise cc.ChaosSecurityError(str(code), str(exc)) from exc
             rules = plan.get("policy_rules")
@@ -891,6 +912,7 @@ class CampaignRunner:
                         "cmd": str(step.get("cmd") or ""),
                     },
                 )
+                _note_stream_denial(str(decision.get("denial_layer") or "LEASE_POLICY"))
                 raise cc.ChaosSecurityError(str(decision.get("reason") or "LEASE_POLICY"), "action policy denied")
             return step_executor(step, w_idx, s_idx)
 
@@ -921,6 +943,7 @@ class CampaignRunner:
         try:
             if self._mobile_streaming_requested(plan, lease):
                 mobile_session = self._open_mobile_streaming_session(plan, lease, stop_bg_fn)
+                _live_stream.append(mobile_session)
             _safe_audit(
                 "run_start",
                 {"campaign_id": lease.campaign_id, "target_slot": target_slot, "wave_count": len(waves)},
@@ -1046,6 +1069,13 @@ class CampaignRunner:
             })
             transport_aborted = True
         finally:
+            if transport_aborted:
+                try:
+                    from core.terminal_hud_status import note_dead_letter
+
+                    note_dead_letter()
+                except Exception:
+                    pass
             try:
                 if mobile_session is not None:
                     mobile_teardown = mobile_session.close()

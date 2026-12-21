@@ -568,6 +568,14 @@ class LearningEngine:
             if item.get("fingerprint") == fp:
                 item["failure_count"] = int(item.get("failure_count", 1)) + 1
                 item["last_failed_at_ms"] = ts_ms
+                if int(item["failure_count"]) >= 2:
+                    cmd = str(anti_body.get("cmd") or "repeat")
+                    try:
+                        from core.terminal_hud_status import note_stuck
+
+                        note_stuck(cmd)
+                    except Exception:
+                        pass
                 return
         existing_list.append({
             "fingerprint": fp,
