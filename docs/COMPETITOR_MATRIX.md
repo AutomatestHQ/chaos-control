@@ -1,12 +1,12 @@
 # AI Device-Control Competitor Matrix & Roadmap Alignment
 
-Distilled from tracking issue `#45` (research baseline `2026-12-19`) and updated to reflect the live shipped state on `main` after PR `#136` (`v4.0.0` prepared, tag unpublished).
+Distilled from tracking issue `#45` (research baseline `2026-12-19`) and updated to reflect the live shipped state on `main` after PR `#136` and the published `v4.0.0` tag.
 
 ## Live Capability Matrix
 
 | Solution | Platforms | Execution Isolation | E2EE / Blind Relay / Owner-Lock | Approval UX | BYOK / Local Models | MCP / OpenAPI | Pricing / License |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **ChaosControl (`v4.0.0` prepared)** | Android, Linux, Windows, macOS, Web | **Background Shizuku `VirtualDisplay`** + hybrid `AccessibilityService` fallback + AT-SPI2/UIA/AX (non-focus-stealing) + Display-0 Guide HUD | **Yes** (`ChaosEnvelope v3`, `ECDSA-P256` + `AES-256-GCM`, blind relay, owner-sealed APK, dual SPKI pin) | **Two-Gate** ([ADR-005](ADR-005-two-gate-approval-and-byok-providers.md): Gate 1 discovery `<= 1`; Gate 2 `BatchApprovalLease` `<= 1`; `0` mid/post popups) | **Yes** (6 stdlib client-side profiles: Gemini, OpenAI, Anthropic, OpenRouter, xAI, `local_openai_compat`) | **Yes** (`core/tool_registry.py`, `mcp_server.py`, OpenAPI 3.1, Gemini, OpenAI) | Free / Self-host (**MIT**) |
+| **ChaosControl (`v4.0.0`)** | Android, Linux, Windows, macOS, Web | **Background Shizuku `VirtualDisplay`** + hybrid `AccessibilityService` fallback + AT-SPI2/UIA/AX (non-focus-stealing) + Display-0 Guide HUD | **Yes** (`ChaosEnvelope v3`, `ECDSA-P256` + `AES-256-GCM`, blind relay, owner-sealed APK, dual SPKI pin) | **Two-Gate** ([ADR-005](ADR-005-two-gate-approval-and-byok-providers.md): Gate 1 discovery `<= 1`; Gate 2 `BatchApprovalLease` `<= 1`; `0` mid/post popups) | **Yes** (6 stdlib client-side profiles: Gemini, OpenAI, Anthropic, OpenRouter, xAI, `local_openai_compat`) | **Yes** (`core/tool_registry.py`, `mcp_server.py`, OpenAPI 3.1, Gemini, OpenAI) | Free / Self-host (**MIT**) |
 | Anthropic Computer Use | Desktop / Linux / Web | Docker/VM sandbox | No blind E2EE relay | Developer-implemented | Anthropic / Bedrock / Vertex only | Companion MCP | Token API; proprietary |
 | OpenAI Operator / CUA | Web + cloud VM | Cloud sandbox / Xvfb / Docker | No blind E2EE relay | Managed guardrails | OpenAI only | Responses API / wrappers | Subscription or token API; proprietary |
 | Google Gemini Computer Use | Browser, Desktop, Android | Cloud Agent Runtime sandbox | No owner-locked blind relay | Configurable safety policies | Gemini API only | Native FC + Android `AppFunctions` (API 36+) | Token API + vCPU-hr; proprietary |
@@ -47,7 +47,7 @@ Distilled from tracking issue `#45` (research baseline `2026-12-19`) and updated
 | P2 | OSS governance (`SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`), docstring refresh, competitor matrix | `#60`, `#45` | **Delivered** (Round 5 prep) |
 | Gate | Physical One UI / Android 16 `display_group: 0` & Chrome `Theme.NoDisplay` checks | `#47`, `#48` | **Closed** (owner completed 2026-12-21; code landed in PRs `#54`/`#55`/`#63`) |
 | Gate | Render dashboard cutover to `AutomatestHQ/chaos-control` (`rootDir: relay-server`) | `#57` | **Closed** (2026-12-20) |
-| Gate | Tag, owner sign-off, and publish `v4.0.0` GitHub Release | `#44`, `#46` | **Prepared** (draft notes + deterministic asset builder in Round 5; tag still unpublished) |
+| Gate | Tag, owner sign-off, and publish `v4.0.0` GitHub Release | `#44`, `#46` | **Published** (signed tag `v4.0.0` and GitHub Release assets on 2026-12-21; `#46` stays open) |
 | Epic | Clean-room MuseDive capability umbrella | `#31` | **Closed** (owner completed 2026-12-21) |
 | Polish | Non-blocking Round 1–4 review follow-ups (NFKC task keys, `rawItems` buffer, UIA filter, planner/MCP caps) | `#62`, `#64`, `#68`, `#70` | **Closed** (PR `#73`) |
 

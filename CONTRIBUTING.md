@@ -17,7 +17,7 @@ Please review [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURIT
 | `mcp_server.py` | Fail-closed MCP gateway (`stdio` default, optional loopback `127.0.0.1` HTTP with bearer auth). |
 | `scripts/` | Owner CLI (`chaos_control.py`), CI gates (`scripts/ci/`), and deterministic release asset builder (`scripts/release/`). |
 | `skills/` | Portable `skills/chaos-control/` skill package (`MAX_APPROVALS = 1` contract). |
-| `docs/` | Architecture Decision Records (`ADR-001`..`ADR-005`), competitor matrix, and draft release notes. |
+| `docs/` | Architecture Decision Records (`ADR-001`..`ADR-005`), competitor matrix, and `v4.0.0` release notes. |
 | `tests/` | Cross-component unit, contract, pure-JDK, and release-prep tests. |
 | `cloudflare-worker/` | Deprecated legacy relay (`HTTP 410 Gone`); do not add features here. |
 

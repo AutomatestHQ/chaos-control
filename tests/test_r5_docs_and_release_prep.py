@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 test_r5_docs_and_release_prep.py - Round 5 Verification Suite:
-  - Governance docs, competitor matrix, and draft v4.0.0 release notes exist with valid
+  - Governance docs, competitor matrix, and v4.0.0 release notes exist with valid
     relative Markdown links and zero personal data.
   - Stale v3.1.0 / v3.1.1 headers removed from the 4 refreshed Python modules.
   - Frozen ChaosConfigStore.java migration literal preserved with explanatory comment.
