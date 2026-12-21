@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from core.device_registry import build_device_capabilities, build_device_guide
+from tests._jdk_cache import compile_cached_java
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_JAVA = (
@@ -127,23 +128,12 @@ class TestAppFunctionsContract(unittest.TestCase):
             harness = Path(td) / "AppFunctionsContractHarness.java"
             harness.write_text(_JAVA_HARNESS, encoding="utf-8")
 
-            comp = subprocess.run(
-                [
-                    "javac",
-                    "--release",
-                    "17",
-                    "-encoding",
-                    "UTF-8",
-                    "-d",
-                    str(out_dir),
-                    str(CONTRACT_JAVA),
-                    str(harness),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+            cls_dir = compile_cached_java(
+                [CONTRACT_JAVA, harness],
+                out_dir=out_dir,
+                extra_args=("-encoding", "UTF-8"),
             )
-            self.assertEqual(comp.returncode, 0, msg=f"javac failed:\n{comp.stderr}\n{comp.stdout}")
+            self.assertTrue((cls_dir / "AppFunctionsContractHarness.class").is_file())
 
             run = subprocess.run(
                 ["java", "-cp", str(out_dir), "AppFunctionsContractHarness"],

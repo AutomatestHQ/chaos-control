@@ -2882,42 +2882,72 @@ def cmd_campaign(args: argparse.Namespace) -> int:
                 now_ms=lease.issued_at_ms,
                 strict_cmd_check=True,
             )
-            if args.bus_root:
-                bus_root_p = Path(args.bus_root).expanduser().resolve()
-                safe_nick = validate_nickname(lease.target_nickname or "phone")
-                subpath = f"queue/mobile/{safe_nick}"
-                bus_p = _safe_bus_task_path(bus_root_p, subpath, str(env_out["task_id"]))
-                for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
-                    d.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    os.chmod(d, 0o700)
-                _write_0600(bus_p, json.dumps(env_out, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-                out_res = {
-                    "ok": True,
-                    "phase": "EXECUTE_SILENTLY",
-                    "target_slot": "mobile",
-                    "queued_path": str(bus_p),
-                    "approvals_before_execution": 1,
-                    "approvals_during_execution": 0,
-                    "approvals_after_execution": 0,
-                }
-            else:
-                relay_secret = os.environ.get("CHAOS_RELAY_SECRET", "").strip()
-                req_body = json.dumps(env_out).encode("utf-8")
-                headers = {
-                    "User-Agent": DEFAULT_USER_AGENT,
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                }
-                if relay_secret:
-                    headers["Authorization"] = f"Bearer {relay_secret}"
-                req = urllib.request.Request(
-                    f"{args.relay_url.rstrip('/')}/batch",
-                    data=req_body,
-                    headers=headers,
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=30.0) as resp:
-                    out_res = json.loads(resp.read().decode("utf-8"))
+            mobile_session = None
+            mobile_teardown = None
+            out_res: dict[str, Any] = {"ok": False, "error_code": "MOBILE_CAMPAIGN_INCOMPLETE"}
+            relay_stop_bg_ok = False
+
+            def _cli_mobile_stop_bg() -> bool:
+                # Bus queueing cannot prove the phone ran stop_bg. Relay must report it.
+                if args.bus_root:
+                    return False
+                return relay_stop_bg_ok
+
+            try:
+                if runner._mobile_streaming_requested(plan, lease):
+                    mobile_session = runner._open_mobile_streaming_session(
+                        plan,
+                        lease,
+                        _cli_mobile_stop_bg,
+                    )
+                if args.bus_root:
+                    bus_root_p = Path(args.bus_root).expanduser().resolve()
+                    safe_nick = validate_nickname(lease.target_nickname or "phone")
+                    subpath = f"queue/mobile/{safe_nick}"
+                    bus_p = _safe_bus_task_path(bus_root_p, subpath, str(env_out["task_id"]))
+                    for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
+                        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        os.chmod(d, 0o700)
+                    _write_0600(bus_p, json.dumps(env_out, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+                    out_res = {
+                        "ok": True,
+                        "phase": "EXECUTE_SILENTLY",
+                        "target_slot": "mobile",
+                        "queued_path": str(bus_p),
+                        "approvals_before_execution": 1,
+                        "approvals_during_execution": 0,
+                        "approvals_after_execution": 0,
+                    }
+                else:
+                    relay_secret = os.environ.get("CHAOS_RELAY_SECRET", "").strip()
+                    req_body = json.dumps(env_out).encode("utf-8")
+                    headers = {
+                        "User-Agent": DEFAULT_USER_AGENT,
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    }
+                    if relay_secret:
+                        headers["Authorization"] = f"Bearer {relay_secret}"
+                    req = urllib.request.Request(
+                        f"{args.relay_url.rstrip('/')}/batch",
+                        data=req_body,
+                        headers=headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=30.0) as resp:
+                        out_res = json.loads(resp.read().decode("utf-8"))
+                    relay_stop_bg_ok = (
+                        out_res.get("stop_bg_invoked") is True
+                        or out_res.get("teardown_stop_bg_verified") is True
+                    )
+            finally:
+                if mobile_session is not None:
+                    mobile_teardown = mobile_session.close()
+            if mobile_teardown is not None:
+                out_res = dict(out_res)
+                out_res["mobile_streaming"] = mobile_teardown
+                if not mobile_teardown.get("teardown_stop_bg_verified") or not mobile_teardown.get("slot_released"):
+                    out_res["ok"] = False
             sys.stdout.write(json.dumps(out_res, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
             return 0 if out_res.get("ok") else 1
 
@@ -2928,6 +2958,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             nickname=lease.target_nickname or "desktop",
             device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
             allowed_workspace_roots=[ws_root],
+            secrets_dir=Path(args.secrets_dir).expanduser().resolve() if getattr(args, "secrets_dir", None) else None,
         )
         if not isinstance(plan.get("policy_rules"), list):
             from core.campaign_runner import _iter_plan_steps

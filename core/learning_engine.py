@@ -360,11 +360,14 @@ class LearningEngine:
         self.prefs_path = self.base_dir / "routing_preferences.json"
         self.base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.playbooks_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._act_cache = None
 
     def act_cache(self):
         from core.playbook_cache import PlaybookActCache
 
-        return PlaybookActCache(self.base_dir / "playbook_act_cache.sqlite3")
+        if self._act_cache is None:
+            self._act_cache = PlaybookActCache(self.base_dir / "playbook_act_cache.sqlite3")
+        return self._act_cache
 
     def _playbook_path(self, nickname: str, app_or_domain: str) -> Path:
         nick_slug = _slugify_app(nickname)
@@ -684,6 +687,14 @@ class LearningEngine:
 
         doc["updated_at_ms"] = ts_ms
         _write_0600(pb_path, json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        chain = [part for part in (tier1_a11y, tier2_oculix, tier3_norm_coords) if part is not None]
+        self.act_cache().store(
+            {"intent": clean_intent},
+            clean_app,
+            clean_plat,
+            clean_sig,
+            chain,
+        )
         return entry
 
     def lookup_three_tier_locator(
@@ -694,7 +705,7 @@ class LearningEngine:
         semantic_intent: str,
     ) -> dict[str, Any] | None:
         """Retrieve a scrubbed 3-tier locator entry if present."""
-        clean_plat, clean_app, _clean_sig, _clean_intent, loc_key = self._normalize_three_tier_key(
+        clean_plat, clean_app, clean_sig, clean_intent, loc_key = self._normalize_three_tier_key(
             platform, app_identifier, screen_signature_hash, semantic_intent
         )
         pb_path = self._three_tier_path(clean_plat, clean_app)
@@ -711,14 +722,25 @@ class LearningEngine:
         if hit is not None:
             return hit
         cached = self.act_cache().lookup(
-            {"intent": semantic_intent},
+            {"intent": clean_intent},
             clean_app,
             clean_plat,
-            screen_signature_hash,
+            clean_sig,
         )
         if cached.get("status") == "HIT":
             return {"cache": "HIT", "selector_chain": cached.get("selector_chain"), "llm_calls": 0}
         return None
+
+    def replay_playbook_act(
+        self,
+        step: dict[str, Any],
+        app: str,
+        route: str,
+        roots: list[Any],
+        planner: Callable[[dict[str, Any], list[Any]], list[Any]],
+    ) -> dict[str, Any]:
+        """Live zero-LLM replay: HIT uses the 0600 cache; vault steps stay DISABLED."""
+        return self.act_cache().act(step, app, route, roots, planner)
 
     def lookup_playbook(
         self,
