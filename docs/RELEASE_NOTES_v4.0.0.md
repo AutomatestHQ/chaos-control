@@ -1,7 +1,8 @@
-# ChaosControl `v4.0.0` Release Notes (Draft — Prepared, Not Yet Published)
+# ChaosControl `v4.0.0` Release Notes
 
 - **Version:** `4.0.0` (Android `versionCode=35`)
-- **Status:** Draft preparation only — **no git tag or GitHub Release has been published yet.** Owner sign-off (`[owner-gate]`) is required before tagging `v4.0.0` and publishing assets.
+- **Status:** Published on 2026-12-21 as signed tag `v4.0.0` at commit `1c48df7fbad68f172010f3c930b36c2b2fdf7cbc`, with GitHub Release assets and `SHA256SUMS.txt`. Public-launch epic `#46` stays open.
+- **Release:** [https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0](https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0)
 - **License:** [MIT License](../LICENSE)
 - **Full history:** [CHANGELOG.md](../CHANGELOG.md)
 
@@ -51,6 +52,17 @@ cd dist/v4.0.0 && sha256sum -c SHA256SUMS.txt
 | `chaos-control-tool-schemas-v4.0.0.tar.gz` | Deterministic `gemini.json`, `openapi-3.1.json`, `mcp.json`, and `openai.json` exported from `core/tool_registry.py`. |
 | `SHA256SUMS.txt` | Sorted SHA-256 digests covering all 4 release tarballs. |
 
+Published checksums from a clean clone of tag `v4.0.0` (`SOURCE_DATE_EPOCH=315532800`):
+
+```
+af442b2c02bdb4aa229af5f29e1819ec405870bae388d1238e525323f8ff4062  chaos-control-android-source-v4.0.0.tar.gz
+39588df1c61974df9e3c341a3f6d918fb236056cec860beb39eedbb75314db52  chaos-control-desktop-v4.0.0.tar.gz
+56fd98043160577526f03e0f61ac007b25dcdd11b0a6f15ed774e5ce98cb1a9d  chaos-control-relay-v4.0.0.tar.gz
+24c8b5ef1241ac3a95a2a016cebf7bc1c67f289640834a2b3763ae80ee5af8a4  chaos-control-tool-schemas-v4.0.0.tar.gz
+```
+
+The release builder records each source file as `0755` when the user-executable bit is set and `0644` otherwise. Rebuild from a POSIX clone of the tag so the published checksums match.
+
 ## One-Line Zero-Default Bootstrap
 
 ### Option A — Coding Agent Prompt
@@ -61,7 +73,7 @@ Clone https://github.com/AutomatestHQ/chaos-control at tag v4.0.0, verify SHA256
 
 ### Option B — Deterministic Shell Bootstrap
 
-*(Test on a fresh Linux runner before publishing `v4.0.0`.)*
+*(A fresh clone of tag `v4.0.0` was verified with `check_zero_pii.py`, a rebuild of the published `SHA256SUMS.txt`, and `./chaos-control doctor --skip-systemd --json`. Interactive seal and enroll still require the owner's own secrets.)*
 
 ```bash
 git clone --depth 1 --branch v4.0.0 https://github.com/AutomatestHQ/chaos-control.git && cd chaos-control && \
@@ -109,8 +121,8 @@ mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control
 
 ### Owner Actions Remaining Before / After `v4.0.0`
 
-- [ ] **`#44` (public `v4.0.0` release tag):** Run fresh-clone test of Option B, generate release tarballs + `SHA256SUMS.txt`, record owner sign-off, create tag `v4.0.0`, and publish GitHub Release with assets.
-- [ ] **`#46` (launch epic):** Confirm intended public repository visibility state and retention status (`MohabMohie/chaos-control-relay` archived and kept intact per owner decision 2026-12-20). Tagging still waits for an explicit publish instruction.
+- [x] **`#44` (public `v4.0.0` release tag):** Owner instructed publish. Signed tag `v4.0.0`, GitHub Release assets, `SHA256SUMS.txt`, and a fresh-clone rebuild check landed on 2026-12-21.
+- [ ] **`#46` (launch epic):** Confirm intended public repository visibility state and retention status (`MohabMohie/chaos-control-relay` archived and kept intact per owner decision 2026-12-20). The repository is already public. Legacy repository deletion stays owner-gated.
 
 ### Previously Tracked Hardening Follow-Ups (Resolved)
 

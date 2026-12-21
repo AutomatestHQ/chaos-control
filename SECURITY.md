@@ -4,7 +4,7 @@
 
 | Version | Status | Notes |
 | :--- | :--- | :--- |
-| `4.0.x` | Supported (active) | Prepared release branch (`v4.0.0`, Android `versionCode=35`). Receives all security and bug fixes. |
+| `4.0.x` | Supported (active) | Published release (`v4.0.0`, Android `versionCode=35`). Receives all security and bug fixes. |
 | `3.2.x` | Security fixes only | Supported with critical security fixes until owners migrate to `v4.0.0`. |
 | `< 3.2` | End of life | No longer receives updates. Legacy `cloudflare-worker/` relay returns `HTTP 410 Gone` (`DEPRECATED_RELAY`). |
 
