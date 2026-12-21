@@ -44,6 +44,24 @@ _GUESSED_CODENAMES = frozenset({"", "unknown", "generic", "guess", "guessed", "d
 _PROCESS_ARBITER = None
 
 
+def _note_mobile_bridge(**flags: bool) -> None:
+    try:
+        from core.terminal_hud_status import note_mobile_bridge
+
+        note_mobile_bridge(**flags)
+    except Exception:
+        return
+
+
+def _clear_lease_status() -> None:
+    try:
+        from core.streaming_lease_status import clear
+
+        clear()
+    except Exception:
+        return
+
+
 def process_mobile_arbiter() -> "MobileSlotArbiter":
     """One process-wide mobile slot holder for live campaign and desktop paths."""
     global _PROCESS_ARBITER
@@ -226,6 +244,7 @@ class MobileStreamingSession:
         self._kill = kill
         self._clock_ms = clock_ms
         self.expires_at_ms = 0
+        self.denial_layer = ""
         self.frames = 0
         self.log_lines = 0
         self.teardown: dict[str, Any] | None = None
@@ -238,12 +257,30 @@ class MobileStreamingSession:
         self.arbiter.acquire(self.mode, self.run_id)
         self._acquired = True
         self.expires_at_ms = _lease_expires_ms(self.lease)
+        self._publish_lease()
+        if self.mode == MODE_INTERACTIVE:
+            _note_mobile_bridge(vd_active=True)
         return self
 
     def renew(self, requested_ttl_ms: int) -> dict[str, Any]:
         out = renew_ttl(self.lease, requested_ttl_ms, now_ms=self._clock_ms())
         self.expires_at_ms = out["expires_at_ms"]
+        self._publish_lease()
         return out
+
+    def note_denial(self, layer: object) -> None:
+        from core.streaming_lease_status import normalize_denial
+
+        self.denial_layer = normalize_denial(layer)
+        self._publish_lease()
+
+    def _publish_lease(self) -> None:
+        try:
+            from core.streaming_lease_status import publish
+
+            publish(self.expires_at_ms, self.denial_layer, now_ms=self._clock_ms())
+        except Exception:
+            return
 
     def register_forwarder(self, pid: int, label: str = "adb-forward") -> None:
         self.registry.register(pid, label)
@@ -270,6 +307,9 @@ class MobileStreamingSession:
                 stop_ok = False
             finally:
                 released = self.arbiter.release(self.run_id) if self._acquired else False
+                _clear_lease_status()
+                if self.mode == MODE_INTERACTIVE:
+                    _note_mobile_bridge(vd_active=False)
         self.teardown = {
             "teardown_stop_bg_verified": bool(stop_ok and all(terminated.values())),
             "stop_bg_ok": stop_ok,

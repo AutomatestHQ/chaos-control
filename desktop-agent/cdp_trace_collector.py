@@ -23,6 +23,19 @@ DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 ACTIVE_ASYNC_DEPTH = 32
 
 
+def _cwv_number(item: dict[str, Any], key: str) -> float | None:
+    args = item.get("args")
+    data = args.get("data") if isinstance(args, dict) else None
+    for source in (data, args, item):
+        if not isinstance(source, dict) or key not in source:
+            continue
+        raw = source[key]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        return float(raw)
+    return None
+
+
 class TraceCollectorError(RuntimeError):
     def __init__(self, code: str, detail: str = "") -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
@@ -60,6 +73,9 @@ class CdpTraceCollector:
         self.events_written = 0
         self.truncated = False
         self.async_depth = 0
+        self._cls_milli = 0
+        self._lcp_ms = 0
+        self._cwv_seen = False
 
     @property
     def active(self) -> bool:
@@ -111,6 +127,7 @@ class CdpTraceCollector:
             while data:
                 n = os.write(self._fd, data)
                 data = data[n:]
+        self._observe_cwv(values)
 
     def stop(self) -> dict[str, Any]:
         if not self.active:
@@ -119,6 +136,8 @@ class CdpTraceCollector:
             self._send("Tracing.end", {})
         finally:
             self._teardown(error=False)
+        if self._cwv_seen:
+            self._publish_cwv()
         return {
             "ok": True,
             "path": str(self.path),
@@ -127,6 +146,38 @@ class CdpTraceCollector:
             "truncated": self.truncated,
             "async_depth": self.async_depth,
         }
+
+    def _observe_cwv(self, values: list[Any]) -> None:
+        for item in values:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if name in ("LayoutShift", "layoutShift"):
+                score = _cwv_number(item, "score")
+                if score is not None:
+                    self._cls_milli += int(round(score * 1000))
+                    self._cwv_seen = True
+            elif name in ("largestContentfulPaint", "LargestContentfulPaint"):
+                ms = _cwv_number(item, "lcp_ms")
+                if ms is None:
+                    ms = _cwv_number(item, "duration")
+                if ms is not None:
+                    self._lcp_ms = max(self._lcp_ms, int(ms))
+                    self._cwv_seen = True
+
+    def _publish_cwv(self) -> None:
+        try:
+            import importlib.util
+
+            path = Path(__file__).resolve().parents[1] / "core" / "terminal_hud_status.py"
+            spec = importlib.util.spec_from_file_location("_chaos_terminal_hud_status", path)
+            if spec is None or spec.loader is None or not path.is_file():
+                return
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mod.note_cwv(cls_milli=self._cls_milli, lcp_ms=self._lcp_ms)
+        except Exception:
+            return
 
     def close(self) -> None:
         if self.active:

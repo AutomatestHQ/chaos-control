@@ -290,10 +290,32 @@ class KernelSandboxRunner(SandboxProfileRunner):
                     env[key] = f"http://127.0.0.1:{BRIDGE_PORT}"
                 env["NO_PROXY"] = env["no_proxy"] = ""
                 kwargs["env"] = env
-            return super().spawn(cmd, **kwargs)
+            proc = super().spawn(cmd, **kwargs)
+            _hud_call("note_kernel_ready")
+            return proc
+        except SandboxError:
+            _hud_call("note_sandbox_violation")
+            raise
         finally:
             self._seccomp_fd = None
             os.close(rfd)
+
+
+def _hud_call(name: str) -> None:
+    try:
+        import importlib.util
+
+        path = Path(__file__).resolve().parents[1] / "core" / "terminal_hud_status.py"
+        spec = importlib.util.spec_from_file_location("_chaos_terminal_hud_status", path)
+        if spec is None or spec.loader is None or not path.is_file():
+            return
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, name, None)
+        if callable(fn):
+            fn()
+    except Exception:
+        return
 
 
 def kernel_sandbox_available(which: Callable[[str], str | None] = shutil.which) -> bool:
