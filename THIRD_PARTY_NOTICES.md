@@ -9,5 +9,9 @@ ChaosControl clean-room implementations studied public references and copied zer
 | NVIDIA/skills and NVIDIA/SkillSpector | Apache-2.0 | Bundle resource drift, archive ceilings, LP/TP gates, GPU readiness |
 | cloudspannerecosystem/spannercg | MIT | Workstation graph serving, blast radius, graph_revision fencing |
 | pierridotite/web-agent-testers, explore-compile-replay, mobile-agent-testers | MIT / Apache-2.0 | Vault slots, known-defect checkpoints, bounded playbook healing |
+| RFC 9449 DPoP, google/skills | IETF / Apache-2.0 | Sender-constrained proofs, CSPRNG jti replay cache |
+| openai/codex, google-gemini/gemini-cli, OpenCode ACP | Apache-2.0 | Kernel sandbox carveouts, stdio worker multiplexer |
+| microsoft/playwright-mcp, browserbase/stagehand, mobile-dev-inc/Maestro | Apache-2.0 / MIT | Playbook actCache, spatial selectors, loopback Host guard |
+| TensorZero, Promptfoo | Apache-2.0 | MCP redirect reject, AIMD 429 backoff, PAC/cred hardening |
 
 Approved local model identifiers remain allowlisted in `desktop-agent/local_gpu_workers.py`. Rejected SPDX identifiers stay blocked: `OmAI-1.0`, `qwen-research`, `lfm1.0`, `AGPL-3.0`.

@@ -15,6 +15,7 @@ Clean-room implementation enforcing:
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -238,6 +239,7 @@ class CampaignAuditLog:
         self.max_backups = max_backups
         self._lit_re = _compile_literal_pattern(literal_secrets)
         self._lock = threading.Lock()
+        self._prev_record_sha256 = "0" * 64
 
     def _open_parent_dirfd(self) -> int:
         parent = self.path.parent
@@ -331,19 +333,33 @@ class CampaignAuditLog:
             record_ts = ts_ms
 
         sanitized = _sanitize_audit_value(fields or {}, self._lit_re)
-        record: dict[str, Any] = {
-            "event": event,
-            "ts_ms": record_ts,
-            "data": sanitized,
-        }
-        line = (
-            json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-            + "\n"
-        ).encode("utf-8")
-        if len(line) > self.max_bytes:
-            raise ValueError(f"Audit record ({len(line)} bytes) exceeds max_bytes ({self.max_bytes})")
+        denial_layer = None
+        if isinstance(fields, dict):
+            raw_layer = fields.get("denial_layer")
+            if raw_layer in {"PERIMETER_TRANSPORT", "LEASE_POLICY", "CONTENT_SCANNER"}:
+                denial_layer = raw_layer
 
         with self._lock:
+            record: dict[str, Any] = {
+                "event": event,
+                "ts_ms": record_ts,
+                "data": sanitized,
+                "prev_record_sha256": self._prev_record_sha256,
+            }
+            if denial_layer is not None:
+                record["denial_layer"] = denial_layer
+            digest = hashlib.sha256(
+                json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            record["record_sha256"] = digest
+            line = (
+                json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+                + "\n"
+            ).encode("utf-8")
+            if len(line) > self.max_bytes:
+                raise ValueError(f"Audit record ({len(line)} bytes) exceeds max_bytes ({self.max_bytes})")
             if _supports_posix_dirfd():
                 dfd = self._open_parent_dirfd()
                 fd = -1
@@ -361,6 +377,7 @@ class CampaignAuditLog:
                     if fd >= 0:
                         os.close(fd)
                     os.close(dfd)
+                self._prev_record_sha256 = digest
                 return record
 
             # Non-POSIX fallback (mirrors dirfd symlink/non-regular checks via lstat)
@@ -411,4 +428,5 @@ class CampaignAuditLog:
             finally:
                 if fd >= 0:
                     os.close(fd)
+            self._prev_record_sha256 = digest
         return record

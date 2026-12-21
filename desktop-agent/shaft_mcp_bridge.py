@@ -3054,6 +3054,28 @@ class ScopedCliRunner:
         clean_env["NO_COLOR"] = "1"
         return clean_env
 
+    @staticmethod
+    def apply_env_overlay(base: dict[str, str], overlay: dict[str, Any] | None, allowed_roots: list[Path]) -> dict[str, str]:
+        """Allowlisted workspace env_overlay for interactive and background cli.exec_scoped."""
+        out = dict(base)
+        if not overlay:
+            return out
+        blocked = {"LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PYTHONPATH", "NODE_OPTIONS", "BASH_ENV"}
+        allowed = {"JAVA_HOME", "MAVEN_OPTS", "VIRTUAL_ENV", "PATH"}
+        for key, val in overlay.items():
+            ku = str(key).upper()
+            if ku in blocked or not (ku in allowed or ku.startswith("CHAOS_")):
+                continue
+            if ku in {"JAVA_HOME", "VIRTUAL_ENV"}:
+                resolved = Path(str(val)).expanduser().resolve()
+                if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+                    continue
+            if ku == "PATH":
+                out["PATH"] = f"{val}{os.pathsep}{out.get('PATH', '')}"
+                continue
+            out[str(key)] = str(val)
+        return out
+
     def run_scoped(
         self,
         step: dict[str, Any],
@@ -3068,7 +3090,11 @@ class ScopedCliRunner:
         proc = subprocess.run(
             argv,
             cwd=str(cwd),
-            env=self._sanitized_env(extra_scrub_env=self._extra_scrub_env),
+            env=self.apply_env_overlay(
+                self._sanitized_env(extra_scrub_env=self._extra_scrub_env),
+                step.get("env_overlay") if isinstance(step.get("env_overlay"), dict) else None,
+                self.allowed_roots,
+            ),
             shell=False,
             capture_output=True,
             text=True,

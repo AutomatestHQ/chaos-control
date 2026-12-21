@@ -147,8 +147,18 @@ class CaptureDriver:
         }
 
     def _capture_live(self) -> bytes:
-        if self.backend == "x11-mit-shm" or (platform.system().lower() == "linux" and os.environ.get("DISPLAY")):
-            return capture_x11_root()
+        if self.backend in {"x11-mit-shm", "x11"} or (
+            self.backend not in {"win32-dib", "screencapturekit", "wayland-pipewire"}
+            and platform.system().lower() == "linux"
+            and os.environ.get("DISPLAY")
+        ):
+            return capture_x11_mit_shm()
+        if self.backend == "win32-dib":
+            return capture_win32_dib()
+        if self.backend == "screencapturekit":
+            return capture_screencapturekit()
+        if self.backend == "wayland-pipewire":
+            return capture_wayland_pipewire()
         raise RuntimeError(f"live capture is unavailable for backend {self.backend}")
 
 
@@ -167,3 +177,156 @@ def _default_backend() -> str:
 
 def os_wayland() -> bool:
     return bool(os.environ.get("WAYLAND_DISPLAY"))
+
+
+def capture_x11_mit_shm() -> bytes:
+    """Prefer MIT-SHM when libXext is present; fall back to XGetImage."""
+    try:
+        frame = _capture_x11_shm()
+        if frame:
+            return frame
+    except Exception:
+        pass
+    return capture_x11_root()
+
+
+def _capture_x11_shm() -> bytes:
+    if not os.environ.get("DISPLAY"):
+        raise RuntimeError("DISPLAY is unset")
+    x11_name = ctypes.util.find_library("X11")
+    xext_name = ctypes.util.find_library("Xext")
+    if not x11_name or not xext_name:
+        raise RuntimeError("MIT-SHM libraries unavailable")
+    x11 = ctypes.cdll.LoadLibrary(x11_name)
+    xext = ctypes.cdll.LoadLibrary(xext_name)
+    libc_name = ctypes.util.find_library("c")
+    if not libc_name:
+        raise RuntimeError("libc unavailable")
+    libc = ctypes.cdll.LoadLibrary(libc_name)
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    display = x11.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("XOpenDisplay failed")
+    shmaddr = None
+    shmid = -1
+    image = None
+    try:
+        xext.XShmQueryExtension.argtypes = [ctypes.c_void_p]
+        xext.XShmQueryExtension.restype = ctypes.c_int
+        if not xext.XShmQueryExtension(display):
+            raise RuntimeError("MIT-SHM extension missing")
+        screen = int(x11.XDefaultScreen(display))
+        root = int(x11.XRootWindow(display, screen))
+        width = int(x11.XDisplayWidth(display, screen))
+        height = int(x11.XDisplayHeight(display, screen))
+        if width <= 0 or height <= 0:
+            raise RuntimeError("X11 display has no pixels")
+        depth = int(x11.XDefaultDepth(display, screen))
+        visual = x11.XDefaultVisual(display, screen)
+        xext.XShmCreateImage.restype = ctypes.POINTER(_XImage)
+        image = xext.XShmCreateImage(display, visual, depth, 2, None, None, width, height)
+        if not image:
+            raise RuntimeError("XShmCreateImage failed")
+        frame = image.contents
+        nbytes = int(frame.bytes_per_line) * int(frame.height)
+        IPC_PRIVATE = 0
+        IPC_CREAT = 0o1000
+        shmid = int(libc.shmget(IPC_PRIVATE, nbytes, IPC_CREAT | 0o600))
+        if shmid < 0:
+            raise RuntimeError("shmget failed")
+        shmaddr = libc.shmat(shmid, None, 0)
+        if shmaddr in (None, ctypes.c_void_p(-1).value, -1):
+            raise RuntimeError("shmat failed")
+        frame.data = shmaddr
+        class _ShmSeg(ctypes.Structure):
+            _fields_ = [
+                ("shmseg", ctypes.c_ulong),
+                ("shmid", ctypes.c_int),
+                ("shmaddr", ctypes.c_void_p),
+                ("readOnly", ctypes.c_int),
+            ]
+        seg = _ShmSeg(0, shmid, shmaddr, 0)
+        xext.XShmAttach.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ShmSeg)]
+        if not xext.XShmAttach(display, ctypes.byref(seg)):
+            raise RuntimeError("XShmAttach failed")
+        xext.XShmGetImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XImage),
+            ctypes.c_int, ctypes.c_int, ctypes.c_ulong,
+        ]
+        if not xext.XShmGetImage(display, root, image, 0, 0, ctypes.c_ulong(-1).value):
+            raise RuntimeError("XShmGetImage failed")
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XSync(display, 0)
+        blob = ctypes.string_at(shmaddr, nbytes)
+        xext.XShmDetach.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ShmSeg)]
+        xext.XShmDetach(display, ctypes.byref(seg))
+        return blob
+    finally:
+        if shmaddr not in (None, -1):
+            libc.shmdt(shmaddr)
+        if shmid >= 0:
+            libc.shmctl(shmid, 0, None)  # IPC_RMID
+        if image:
+            x11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+            try:
+                image.contents.data = None
+            except Exception:
+                pass
+            x11.XDestroyImage(image)
+        x11.XCloseDisplay(display)
+
+
+def capture_win32_dib() -> bytes:
+    if platform.system().lower() != "windows":
+        raise RuntimeError("Win32 DIB capture is unavailable on this OS")
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+    hwnd = user32.GetDesktopWindow()
+    hdc = user32.GetWindowDC(hwnd)
+    if not hdc:
+        raise RuntimeError("GetWindowDC failed")
+    mem = None
+    bmp = None
+    try:
+        width = int(user32.GetSystemMetrics(0))
+        height = int(user32.GetSystemMetrics(1))
+        if width <= 0 or height <= 0:
+            raise RuntimeError("Win32 desktop has no pixels")
+        mem = gdi32.CreateCompatibleDC(hdc)
+        bmp = gdi32.CreateCompatibleBitmap(hdc, width, height)
+        gdi32.SelectObject(mem, bmp)
+        if not gdi32.BitBlt(mem, 0, 0, width, height, hdc, 0, 0, 0x00CC0020):
+            raise RuntimeError("BitBlt failed")
+        buf = (ctypes.c_char * (width * height * 4))()
+        class _BMI(ctypes.Structure):
+            _fields_ = [
+                ("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
+                ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32),
+                ("biClrImportant", ctypes.c_uint32),
+            ]
+        info = _BMI(40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
+        got = gdi32.GetDIBits(mem, bmp, 0, height, buf, ctypes.byref(info), 0)
+        if got == 0:
+            raise RuntimeError("GetDIBits failed")
+        return bytes(buf)
+    finally:
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        if mem:
+            gdi32.DeleteDC(mem)
+        user32.ReleaseDC(hwnd, hdc)
+
+
+def capture_screencapturekit() -> bytes:
+    if platform.system().lower() != "darwin":
+        raise RuntimeError("ScreenCaptureKit capture is unavailable on this OS")
+    raise RuntimeError("ScreenCaptureKit live grab requires a verified HUD exclusion filter")
+
+
+def capture_wayland_pipewire() -> bytes:
+    if not os_wayland():
+        raise RuntimeError("WAYLAND_DISPLAY is unset")
+    raise RuntimeError("Wayland PipeWire live grab requires a warm ScreenCast session")

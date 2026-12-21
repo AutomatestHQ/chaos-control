@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from core.rfc8785 import canonicalize
+from core.session_lock import SessionLockTable
 
 DEFAULT_TTL_S = 30.0
 _MAX_RING = 64
@@ -92,3 +93,6 @@ class ObservationStore:
             if rec is None:
                 raise KeyError(digest)
             rec["result"] = dict(result)
+
+
+SESSION_LOCKS = SessionLockTable()

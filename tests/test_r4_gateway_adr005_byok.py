@@ -957,7 +957,7 @@ class Round4McpServerTests(unittest.TestCase):
             ):
                 self.assertFalse(mcp_server._is_valid_loopback_host_header(bad_hdr, port), msg=bad_hdr)
                 c_bh, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": bad_hdr, "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
-                self.assertEqual(c_bh, 400, msg=bad_hdr)
+                self.assertEqual(c_bh, 403, msg=bad_hdr)
             for bad_val_host in (
                 "[127.0.0.1]",
                 "[::1%25eth0]",
@@ -974,9 +974,9 @@ class Round4McpServerTests(unittest.TestCase):
             self.assertEqual(mcp_server.validate_loopback_host("[::1]"), "::1")
 
             c_host, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": "evil.example.com", "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
-            self.assertEqual(c_host, 400)
+            self.assertEqual(c_host, 403)
             c_port, _ = _http_raw_request("127.0.0.1", port, "/mcp", body_bytes, {"Host": "127.0.0.1:1", "Authorization": f"Bearer {token}", "Content-Length": str(len(body_bytes))})
-            self.assertEqual(c_port, 400)
+            self.assertEqual(c_port, 403)
             c_te, _ = _http_raw_request("127.0.0.1", port, "/mcp", b"0\r\n\r\n", {"Host": f"127.0.0.1:{port}", "Transfer-Encoding": "chunked", "Authorization": f"Bearer {token}"})
             self.assertEqual(c_te, 400)
             c_dup_auth, _ = _http_raw_request(

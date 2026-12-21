@@ -1338,7 +1338,16 @@ class StandaloneDesktopDaemon:
                 processed_results.append(result_doc)
                 continue
             task_id = _sanitize_task_id(raw_doc.get("task_id"), fallback=task_file.stem.replace("task-", "", 1))
+            locked = False
             try:
+                from core.session_lock import SessionLockError
+                from core.state_store import SESSION_LOCKS
+
+                try:
+                    SESSION_LOCKS.acquire(task_id, device_id=self.nickname)
+                    locked = True
+                except SessionLockError as exc:
+                    raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
                 self.executor.reload_blocked_apps()
                 exec_res = self.executor.execute_verified_envelope_v3(
                     raw_doc,
@@ -1391,6 +1400,11 @@ class StandaloneDesktopDaemon:
                     "steps_executed": 0,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }
+            finally:
+                if locked:
+                    from core.state_store import SESSION_LOCKS
+
+                    SESSION_LOCKS.release(task_id)
 
             out_file = _result_file_path(self.results_dir, task_id)
             _write_0600(out_file, json.dumps(result_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
@@ -1538,7 +1552,28 @@ def build_status_json(
         "shaft_mcp_loopback_healthy": _shaft_loopback_healthy(),
         "simulate_mobile_peer": bool(simulate_mobile_peer),
         "credential_fields_present": False,
+        "is_busy": False,
+        "attached_clients": 0,
     }
+    try:
+        from core.state_store import SESSION_LOCKS
+
+        payload.update(SESSION_LOCKS.telemetry("desktop"))
+    except Exception:
+        pass
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "sandbox_runner", Path(__file__).resolve().parent / "sandbox_runner.py"
+        )
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            roots = [str(Path.cwd())]
+            payload["sandbox"] = mod.SandboxProfileRunner(roots).doctor()
+    except Exception as exc:
+        payload["sandbox"] = {"ok": False, "code": type(exc).__name__}
     cleaned = scrub_sensitive_telemetry(payload)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     cleaned["elapsed_ms"] = elapsed_ms

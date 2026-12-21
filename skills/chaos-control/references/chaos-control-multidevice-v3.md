@@ -85,7 +85,15 @@ Stored strictly outside git (`0600` atomic writes via `core/safe_fs.py`) and PII
 
 When a verified recovery run supersedes a previous `primary_strategy`, the failed primary is demoted into `demoted_strategies[]` (capped and deduplicated by fingerprint, `demoted_reason: "failed_during_recovery"`) and summarized in `known_antipatterns[]`.
 
-## 7. Relay, Handoff & Security Checklist
+## 7. Five-hop diagnostic tree (`Low Risk`, read-only)
+
+1. Loopback Bearer / Relay DPoP `401`/`403` and `jti` replay or nonce retry.
+2. TLS 1.3 `spkiPin` mismatch.
+3. `Entitlement`/`Grant` TTL and `MAX_APPROVALS = 1` epoch (`USER_STOPPED_GUIDE`).
+4. Android `DISPLAY_GROUP_0_ASLEEP` vs VirtualDisplay readiness.
+5. Workstation GPU VRAM (`<= 4,740 MiB`) and thermal (`90 C` / `95 C`) gate.
+
+## 8. Relay, Handoff & Security Checklist
 
 - Active relay: `relay-server/chaos_control_relay.py` (`v1.3.0+`, `render.yaml` with `sync: false` secrets, `CHAOS_REQUIRE_E2EE_V2`).
 - Legacy `cloudflare-worker/` is deprecated (`HTTP 410 DEPRECATED_RELAY`, `deploy.sh` exits `1`).

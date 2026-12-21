@@ -435,6 +435,7 @@ final class ShizukuBridgeManager {
         long tStartNs = System.nanoTime();
         String cmd = req.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
         CommandQueueGate.Ticket ticket = null;
+        boolean hudHidden = false;
         try {
             String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
             boolean isTeardown = isTeardownCmd(cmd, surface);
@@ -487,6 +488,14 @@ final class ShizukuBridgeManager {
 
             if (!isTeardown && !userStopRequested.get()) {
                 touchBatchLease();
+            }
+
+            boolean hudObserve = wantsMain && (
+                    "tree".equals(cmd) || "ui.observe_state".equals(cmd)
+                            || "screenshot".equals(cmd) || "ui.screenshot".equals(cmd));
+            if (hudObserve) {
+                ChaosGuideOverlayManager.get(appCtx).hideAroundObserve();
+                hudHidden = true;
             }
 
             // Fallback to opt-in AccessibilityService when Shizuku (uid 2000) is unavailable.
@@ -553,6 +562,9 @@ final class ShizukuBridgeManager {
                 return new JSONObject();
             }
         } finally {
+            if (hudHidden) {
+                ChaosGuideOverlayManager.get(appCtx).restoreAfterObserve();
+            }
             if (ticket != null) {
                 queueGate.release(ticket);
             }

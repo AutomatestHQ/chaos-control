@@ -387,6 +387,50 @@ class CampaignRunner:
                 "blast_radius_summary": compact_blast_radius(blast),
             }
             plan_digest = hashlib.sha256(canonicalize(wrapped)).hexdigest()
+        from core.risk_gate import flush_annotation_cache, reject_caller_storage_overrides, scan_content_arguments
+        from scripts.ci.derive_envelope_capabilities import CapabilityScanError, derive_capabilities
+
+        reject_caller_storage_overrides(plan)
+        flush_annotation_cache()
+        scan = scan_content_arguments(plan)
+        if not scan["ok"]:
+            raise cc.ChaosSecurityError("CONTENT_SCANNER", ",".join(scan["hits"]))
+        try:
+            derive_capabilities(plan)
+        except CapabilityScanError as exc:
+            raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
+        entitlement = plan.get("entitlement")
+        if isinstance(entitlement, dict):
+            from core.entitlements import EntitlementError, EntitlementProfile, mint_grant
+
+            try:
+                profile = EntitlementProfile(
+                    str(entitlement.get("entitlement_id") or ""),
+                    list(entitlement.get("allowed_slots") or [target_slot]),
+                    list(entitlement.get("allowed_command_prefixes") or []),
+                    int(entitlement.get("max_request_duration_ms") or ttl_ms),
+                )
+                mint_grant(profile, ttl_ms=min(int(ttl_ms), profile.max_request_duration_ms), now_ms=now_ms)
+            except (EntitlementError, TypeError, ValueError) as exc:
+                code = getattr(exc, "code", "ENTITLEMENT_INVALID")
+                raise cc.ChaosSecurityError(str(code), str(exc)) from exc
+        recipe = plan.get("recipe")
+        if isinstance(recipe, dict):
+            from core.recipe_verifier import RecipeVerifierError, recipe_steps_sha256, verify_recipe_before_spawn
+
+            digest = str(plan.get("recipe_steps_sha256") or recipe_steps_sha256(recipe))
+            try:
+                verify_recipe_before_spawn(recipe, approved_steps_sha256=digest)
+            except RecipeVerifierError as exc:
+                raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
+        if plan.get("streaming_mode") or isinstance(plan.get("device_pin"), dict) or plan.get("device_model_codename"):
+            from core.mobile_streaming import MobileStreamingError, pin_device, require_pin_before_seal
+
+            observed = plan.get("device_pin") if isinstance(plan.get("device_pin"), dict) else plan
+            try:
+                require_pin_before_seal(pin_device(observed if isinstance(observed, dict) else None))
+            except MobileStreamingError as exc:
+                raise cc.ChaosSecurityError(exc.error_code, str(exc)) from exc
         self.budget_guard.consume_single_upfront_approval(cid, plan_digest)
 
         curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
@@ -571,6 +615,24 @@ class CampaignRunner:
                 ).hexdigest()
                 if cand not in allowed_step_digests:
                     raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "Step not present in CampaignApprovalLease")
+            from core.risk_gate import evaluate_action_policy, scan_content_arguments
+
+            scan = scan_content_arguments(step)
+            if not scan["ok"]:
+                raise cc.ChaosSecurityError("CONTENT_SCANNER", ",".join(scan["hits"]))
+            rules = plan.get("policy_rules")
+            if isinstance(rules, list):
+                decision = evaluate_action_policy(
+                    rules,
+                    {
+                        "tool.name": str(step.get("cmd") or ""),
+                        "surface": str(step.get("execution_surface") or "background"),
+                        "initiator.kind": "agent",
+                    },
+                    step=step,
+                )
+                if not decision.get("ok"):
+                    raise cc.ChaosSecurityError(str(decision.get("reason") or "LEASE_POLICY"), "action policy denied")
             return step_executor(step, w_idx, s_idx)
 
         if len(waves) > lease.max_waves:
@@ -585,6 +647,14 @@ class CampaignRunner:
         stop_bg_calls = 0
         transport_aborted = False
         completed_normally = False
+
+        from core.session_lock import SessionLockError
+        from core.state_store import SESSION_LOCKS
+
+        try:
+            SESSION_LOCKS.acquire(lease.campaign_id, device_id=lease.target_nickname or "")
+        except SessionLockError as exc:
+            raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
 
         try:
             _safe_audit(
@@ -716,6 +786,7 @@ class CampaignRunner:
                 stop_bg_fn()
                 stop_bg_calls += 1
             finally:
+                SESSION_LOCKS.release(lease.campaign_id)
                 for act in executed_actions:
                     _safe_audit(
                         "action",

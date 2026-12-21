@@ -415,7 +415,7 @@ class CampaignAuditLogTests(unittest.TestCase):
             target = td_p / "outside.txt"
             target.write_text("keep", encoding="utf-8")
             (rot_dir / "a.jsonl.1").symlink_to(target)
-            audit = CampaignAuditLog(rot_log, max_bytes=120, max_backups=2)
+            audit = CampaignAuditLog(rot_log, max_bytes=320, max_backups=2)
             audit.append("action", {"cmd": "op.0", "ok": True}, ts_ms=1)
             with self.assertRaises(OSError):
                 audit.append("action", {"cmd": "op.1", "ok": True}, ts_ms=2)

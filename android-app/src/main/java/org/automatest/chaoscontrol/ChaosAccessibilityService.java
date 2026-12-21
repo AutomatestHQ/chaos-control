@@ -364,7 +364,24 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         List<int[]> appWindowBounds = new ArrayList<>();
         int[] visited = {0};
         boolean keyboardVisible = false;
-        for (AccessibilityWindowInfo w : windows) {
+        List<AccessibilityWindowInfo> orderedWindows = new ArrayList<>(windows);
+        orderedWindows.sort((a, b) -> {
+            if (a == null && b == null) return 0;
+            if (a == null) return 1;
+            if (b == null) return -1;
+            android.graphics.Rect ba = new android.graphics.Rect();
+            android.graphics.Rect bb = new android.graphics.Rect();
+            a.getBoundsInScreen(ba);
+            b.getBoundsInScreen(bb);
+            AccessibilityNodeInfo ra = a.getRoot();
+            AccessibilityNodeInfo rb = b.getRoot();
+            String pa = (ra != null && ra.getPackageName() != null) ? ra.getPackageName().toString() : "";
+            String pb = (rb != null && rb.getPackageName() != null) ? rb.getPackageName().toString() : "";
+            return AndroidTreeCompact.compareWindowRoot(
+                    a.getLayer(), a.getType(), pa, ba.left, ba.top, ba.right, ba.bottom,
+                    b.getLayer(), b.getType(), pb, bb.left, bb.top, bb.right, bb.bottom);
+        });
+        for (AccessibilityWindowInfo w : orderedWindows) {
             if (w == null) continue;
             if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                 keyboardVisible = true;

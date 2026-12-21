@@ -19,7 +19,9 @@ import json
 import os
 import re
 import shlex
+import threading
 import unicodedata
+from pathlib import Path
 from typing import Any
 
 RISK_TIERS: tuple[str, ...] = ("none", "low", "high", "critical")
@@ -1159,3 +1161,153 @@ class ReviewGateStateMachine:
 
     def overlay_blocked(self) -> bool:
         return self.state == SessionControlState.REVIEWING
+
+
+# --- Cedar-style action policy + content scanner (CC-W1) ---------------------
+
+_POLICY_EFFECTS = frozenset({"forbid", "permit", "require_seal"})
+_OVERRIDE_KEYS = frozenset({
+    "storage_path",
+    "bucket",
+    "bucket_url",
+    "proxy",
+    "proxy_url",
+    "endpoint",
+    "endpoint_url",
+    "object_root",
+})
+_CONTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("PAN", re.compile(r"\b(?:\d[ -]*?){13,19}\b")),
+    ("SSN", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    ("BEARER", re.compile(r"(?i)\bbearer\s+[a-z0-9._\-]{16,}")),
+    ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("SQLI", re.compile(r"(?i)\b(union\s+select|drop\s+table|or\s+1=1)\b")),
+    ("INJECT", re.compile(r"(?i)(ignore previous|system prompt|exfiltrate)")),
+)
+_ANNOTATION_CACHE: dict[str, dict[str, Any]] = {}
+_ANNOTATION_LOCK = threading.Lock()
+_SESSION_MODE = "MANUAL"
+
+
+def flush_annotation_cache(*, mode: str | None = None) -> dict[str, Any]:
+    """Drop cached MCP readOnlyHint/classifier annotations on any mode or lease change."""
+    global _SESSION_MODE
+    with _ANNOTATION_LOCK:
+        cleared = len(_ANNOTATION_CACHE)
+        _ANNOTATION_CACHE.clear()
+        if mode is not None:
+            _SESSION_MODE = str(mode)
+        return {"ok": True, "cleared": cleared, "mode": _SESSION_MODE}
+
+
+def cache_tool_annotation(tool: str, annotation: dict[str, Any]) -> None:
+    with _ANNOTATION_LOCK:
+        _ANNOTATION_CACHE[str(tool)] = dict(annotation)
+
+
+def cached_tool_annotation(tool: str) -> dict[str, Any] | None:
+    with _ANNOTATION_LOCK:
+        hit = _ANNOTATION_CACHE.get(str(tool))
+        return None if hit is None else dict(hit)
+
+
+def reject_caller_storage_overrides(payload: dict[str, Any] | None) -> None:
+    """CVE-2026-54457: caller-supplied storage/endpoint overrides are denied."""
+    if not isinstance(payload, dict):
+        return
+    stack: list[Any] = [payload]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, val in node.items():
+                if str(key) in _OVERRIDE_KEYS:
+                    raise ValueError("CONFIG_OVERRIDE_DENIED")
+                stack.append(val)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+
+
+def scan_content_arguments(payload: Any) -> dict[str, Any]:
+    hits: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("tainted") is True or node.get("content_origin"):
+                text = json.dumps(node, ensure_ascii=False)
+                if re.search(r"(?i)(ignore previous|exfiltrate|system prompt)", text):
+                    hits.append("TAINTED_IMPERATIVE")
+            for val in node.values():
+                walk(val)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                walk(item)
+        elif isinstance(node, str):
+            for name, cre in _CONTENT_PATTERNS:
+                if cre.search(node):
+                    hits.append(name)
+
+    walk(payload)
+    return {"ok": not hits, "hits": sorted(set(hits)), "denial_layer": "CONTENT_SCANNER" if hits else None}
+
+
+def _match_rule_list(rule_vals: Any, actual: str) -> bool:
+    if not rule_vals:
+        return True
+    if isinstance(rule_vals, str):
+        rule_vals = [rule_vals]
+    actual_l = actual.strip().lower()
+    for item in rule_vals:
+        token = str(item).strip().lower()
+        if token in {"*", actual_l}:
+            return True
+        if token.endswith("*") and actual_l.startswith(token[:-1]):
+            return True
+    return False
+
+
+def evaluate_action_policy(
+    rules: list[dict[str, Any]] | None,
+    context: dict[str, Any],
+    *,
+    step: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed Cedar-style evaluator: forbid > require_seal > permit; empty policy forbids."""
+    if not rules:
+        return {"ok": False, "effect": "forbid", "reason": "EMPTY_POLICY", "denial_layer": "LEASE_POLICY"}
+    ctx = {str(k): ("" if v is None else str(v)).strip().lower() for k, v in dict(context or {}).items()}
+    matched_permit = False
+    matched_seal = False
+    for rule in rules:
+        if not isinstance(rule, dict):
+            return {"ok": False, "effect": "forbid", "reason": "CORRUPT_POLICY", "denial_layer": "LEASE_POLICY"}
+        effect = str(rule.get("effect") or "").strip().lower()
+        if effect not in _POLICY_EFFECTS:
+            return {"ok": False, "effect": "forbid", "reason": "CORRUPT_POLICY", "denial_layer": "LEASE_POLICY"}
+        if not (
+            _match_rule_list(rule.get("principals"), ctx.get("initiator.kind", ""))
+            and _match_rule_list(rule.get("actions"), ctx.get("tool.name", ""))
+            and _match_rule_list(rule.get("surfaces"), ctx.get("surface", ""))
+        ):
+            continue
+        if effect == "forbid":
+            return {"ok": False, "effect": "forbid", "reason": "EXPLICIT_FORBID", "denial_layer": "LEASE_POLICY"}
+        if effect == "require_seal":
+            matched_seal = True
+        if effect == "permit":
+            matched_permit = True
+    scan = scan_content_arguments(step if step is not None else context)
+    if not scan["ok"]:
+        return {"ok": False, "effect": "forbid", "reason": "CONTENT_SCANNER", "hits": scan["hits"], "denial_layer": "CONTENT_SCANNER"}
+    if matched_seal:
+        return {"ok": False, "effect": "require_seal", "reason": "REQUIRE_SEAL", "denial_layer": "LEASE_POLICY"}
+    if matched_permit:
+        return {"ok": True, "effect": "permit"}
+    return {"ok": False, "effect": "forbid", "reason": "DEFAULT_FORBID", "denial_layer": "LEASE_POLICY"}
+
+
+def confine_path(workspace_root: str, candidate: str) -> str:
+    root = Path(workspace_root).resolve()
+    target = Path(candidate).resolve()
+    target.relative_to(root)
+    return str(target)
+
