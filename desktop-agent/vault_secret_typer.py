@@ -8,13 +8,27 @@ from urllib.parse import quote, urlsplit
 SECRET_ORIGIN_MISMATCH = "SECRET_ORIGIN_MISMATCH"
 
 
+def _default_port(scheme: str) -> int | None:
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
 def _origin_ok(focused: str, allowed: str) -> bool:
     a = urlsplit(str(focused or "").strip())
     b = urlsplit(str(allowed or "").strip())
+    a_scheme = (a.scheme or "").lower()
+    b_scheme = (b.scheme or "").lower()
+    a_port = a.port if a.port is not None else _default_port(a_scheme)
+    b_port = b.port if b.port is not None else _default_port(b_scheme)
     return (
-        (a.scheme or "").lower() == (b.scheme or "").lower()
+        a_scheme == b_scheme
         and (a.hostname or "").lower().rstrip(".") == (b.hostname or "").lower().rstrip(".")
         and bool(a.hostname)
+        and a_port is not None
+        and a_port == b_port
     )
 
 

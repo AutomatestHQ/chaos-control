@@ -6346,6 +6346,54 @@ async def _handle_devices_disconnect(
     )
 
 
+def _parse_ws_host_header(host_header: str) -> tuple[str, int | None]:
+    """Return hostname and optional port from a Host header. Empty host is invalid."""
+    text = str(host_header or "").strip().lower()
+    if not text or any(ch in text for ch in ("/", "\\", " ", "@")):
+        return "", None
+    if text.startswith("["):
+        end = text.find("]")
+        if end <= 1:
+            return "", None
+        host = text[1:end]
+        rest = text[end + 1 :]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        if rest:
+            return "", None
+        return host, None
+    if text.count(":") == 1:
+        host, port_s = text.split(":", 1)
+        if host and port_s.isdigit():
+            return host, int(port_s)
+        return "", None
+    if ":" in text:
+        return "", None
+    return text, None
+
+
+def _ws_origin_matches_host(origin: str, host_header: str) -> bool:
+    """Browser Origin must match Host hostname and port. Native clients omit Origin."""
+    host_name, host_port = _parse_ws_host_header(host_header)
+    if not host_name:
+        return False
+    parts = urllib.parse.urlsplit(str(origin or "").strip())
+    scheme = (parts.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return False
+    if parts.username or parts.password or "@" in (parts.netloc or ""):
+        return False
+    origin_host = (parts.hostname or "").lower().rstrip(".")
+    if not origin_host or origin_host != host_name.rstrip("."):
+        return False
+    origin_port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
+    if host_port is None:
+        expected_host_port = 443 if scheme == "https" else 80
+    else:
+        expected_host_port = host_port
+    return origin_port == expected_host_port
+
+
 async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     cur_task = asyncio.current_task()
     if cur_task is not None:
@@ -6512,27 +6560,26 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             return
 
         if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
-            ws_host = str(headers.get("host") or "").strip().lower()
-            ws_host_name = ws_host[1:ws_host.find("]")] if ws_host.startswith("[") and "]" in ws_host else ws_host.split(":", 1)[0]
-            if ws_host_name not in {"127.0.0.1", "localhost", "::1"}:
+            # Public relay clients send a DNS Host. Loopback-only Host belongs on local MCP.
+            ws_host = str(headers.get("host") or "").strip()
+            ws_host_name, _ws_host_port = _parse_ws_host_header(ws_host)
+            if not ws_host_name:
                 await _send_http_json(
                     writer,
                     403,
                     "Forbidden",
-                    {"ok": False, "error": "Valid loopback Host header required"},
+                    {"ok": False, "error": "Valid Host header required"},
                 )
                 return
             ws_origin = str(headers.get("origin") or "").strip()
-            if ws_origin:
-                origin_host = (urllib.parse.urlsplit(ws_origin).hostname or "").lower()
-                if origin_host not in {"127.0.0.1", "localhost", "::1"}:
-                    await _send_http_json(
-                        writer,
-                        403,
-                        "Forbidden",
-                        {"ok": False, "error": "Cross-origin WebSocket upgrade denied"},
-                    )
-                    return
+            if ws_origin and not _ws_origin_matches_host(ws_origin, ws_host):
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error": "Cross-origin WebSocket upgrade denied"},
+                )
+                return
             require_dpop = os.environ.get("CHAOS_REQUIRE_DPOP", "").strip().lower() in ("1", "true", "yes")
             dpop_proof = headers.get("dpop", "")
             if require_dpop or dpop_proof:

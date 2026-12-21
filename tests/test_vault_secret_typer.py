@@ -46,6 +46,31 @@ class VaultSecretTyperTests(unittest.TestCase):
         self.assertFalse(denied["ok"])
         self.assertEqual(typed, ["s3cret"])
 
+    def test_port_mismatch_denied_default_port_allowed(self) -> None:
+        typed: list[str] = []
+        default_ok = typer.type_vault_secret(
+            secret="s3cret",
+            focused_origin="https://bank.example:443/login",
+            allowed_origin="https://bank.example/",
+            typer=typed.append,
+        )
+        self.assertTrue(default_ok["ok"])
+        mismatch = typer.type_vault_secret(
+            secret="s3cret",
+            focused_origin="https://bank.example:9999/login",
+            allowed_origin="https://bank.example/",
+            typer=typed.append,
+        )
+        self.assertFalse(mismatch["ok"])
+        local = typer.type_vault_secret(
+            secret="s3cret",
+            focused_origin="http://localhost:4000/app",
+            allowed_origin="http://localhost:3000/",
+            typer=typed.append,
+        )
+        self.assertFalse(local["ok"])
+        self.assertEqual(typed, ["s3cret"])
+
     def test_six_encodings_redacted(self) -> None:
         secret = "p@ss word"
         blob = secret.encode("utf-8")

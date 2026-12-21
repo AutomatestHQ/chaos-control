@@ -421,6 +421,33 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         resp_ws400 = await _raw_http_send("127.0.0.1", self.port, bad_ws_req)
         self.assertTrue(resp_ws400.startswith(b"HTTP/1.1 400"))
 
+        public_key = base64.b64encode(b"public-host-ws!!").decode("ascii")
+        public_ws_req = (
+            f"GET /ws HTTP/1.1\r\nHost: relay.example.com\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {public_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        resp_public = await _raw_http_send("127.0.0.1", self.port, public_ws_req)
+        self.assertTrue(resp_public.startswith(b"HTTP/1.1 101"), resp_public[:80])
+
+        evil_origin_req = (
+            f"GET /ws HTTP/1.1\r\nHost: relay.example.com\r\n"
+            f"Origin: https://evil.example\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {public_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        resp_evil = await _raw_http_send("127.0.0.1", self.port, evil_origin_req)
+        self.assertTrue(resp_evil.startswith(b"HTTP/1.1 403"), resp_evil[:80])
+
+        same_origin_req = (
+            f"GET /ws HTTP/1.1\r\nHost: relay.example.com\r\n"
+            f"Origin: https://relay.example.com\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {public_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        resp_same = await _raw_http_send("127.0.0.1", self.port, same_origin_req)
+        self.assertTrue(resp_same.startswith(b"HTTP/1.1 101"), resp_same[:80])
+
         chunked_req = (
             f"POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_SECRET}\r\n"
             "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
