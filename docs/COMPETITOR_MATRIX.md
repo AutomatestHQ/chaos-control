@@ -1,6 +1,6 @@
 # AI Device-Control Competitor Matrix & Roadmap Alignment
 
-Distilled from tracking issue `#45` (research baseline `2026-12-19`) and updated to reflect the live shipped state on `main` @ `1da34aa` (`v4.0.0` prepared).
+Distilled from tracking issue `#45` (research baseline `2026-12-19`) and updated to reflect the live shipped state on `main` after PR `#136` (`v4.0.0` prepared, tag unpublished).
 
 ## Live Capability Matrix
 
@@ -33,7 +33,7 @@ Distilled from tracking issue `#45` (research baseline `2026-12-19`) and updated
 4. **Permissive MIT license + zero SaaS tax + client-side BYOK:** Pure stdlib `relay-server/` and `core/planner_adapter.py` keep API keys strictly client-side.
 5. **Single-source multi-assistant tool registry:** `core/tool_registry.py` exports deterministic Gemini, OpenAPI 3.1, MCP, and OpenAI schemas verified 1:1 against `security/chaos_crypto.py`.
 
-## Delivery Status Against Live `main` (`1da34aa` + Round 5 Prep)
+## Delivery Status Against Live `main` (after PR `#136`)
 
 | Priority | Capability | Issues | Status |
 | :--- | :--- | :--- | :--- |

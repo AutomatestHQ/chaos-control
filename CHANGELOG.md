@@ -61,7 +61,7 @@ Prepared on `main` ahead of owner-gated tagging and GitHub Release publication (
 ### Security
 
 - Closed Round 1–4 adversarial review findings across `PR #61`, `PR #63`, `PR #67`, and `PR #69`.
-- Follow-up non-blocking hardening remains tracked in `#62`, `#64`, `#68`, and `#70`.
+- Follow-up non-blocking hardening for `#62`, `#64`, `#68`, and `#70` landed in PR `#73` and those issues are closed.
 
 ## [3.2.0] - 2026-12-19
 
