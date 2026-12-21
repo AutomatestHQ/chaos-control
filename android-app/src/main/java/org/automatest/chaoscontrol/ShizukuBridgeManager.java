@@ -534,7 +534,8 @@ final class ShizukuBridgeManager {
             forwarded.put("owner_paused", paused);
             forwarded.put("owner_allow_main_display", allowMain);
             forwarded.put("owner_blocked_packages", new org.json.JSONArray(policy.blockedPackages()));
-            String raw = svc.executeJson(forwarded.toString());
+            forwarded.put("client_pid", android.os.Process.myPid());
+            String raw = reassembleChunked(svc, svc.executeJson(forwarded.toString()));
             if (!isTeardown && isBatchCancelled(entryEpoch)) {
                 final long stopEpoch = generationEpoch.get();
                 stopCleanupExec.execute(() -> {
@@ -569,6 +570,34 @@ final class ShizukuBridgeManager {
                 queueGate.release(ticket);
             }
         }
+    }
+
+    /** #150: fetch and verify 256 KiB Binder frames for responses the service chunked. */
+    private static String reassembleChunked(IChaosBgService svc, String raw) throws Exception {
+        JSONObject head = new JSONObject(raw);
+        if (!head.optBoolean("chunked", false)) {
+            return raw;
+        }
+        int id = head.getInt("msg_id");
+        int total = head.getInt("total");
+        if (total < 1 || total > ShizukuBinderTransport.MAX_FRAMES) {
+            throw new IllegalStateException("bad chunk count " + total);
+        }
+        ShizukuBinderTransport.Reassembler r = new ShizukuBinderTransport.Reassembler(id);
+        byte[] payload = null;
+        for (int seq = 0; seq < total; seq++) {
+            JSONObject c = new JSONObject(svc.executeJson(new JSONObject()
+                    .put("cmd", "fetch_chunk").put("msg_id", id).put("seq", seq)
+                    .put("client_pid", android.os.Process.myPid()).toString()));
+            if (!c.optBoolean("ok", false)) {
+                throw new IllegalStateException("chunk fetch failed: " + c.optString("error_code"));
+            }
+            payload = r.accept(android.util.Base64.decode(c.getString("frame_b64"), android.util.Base64.NO_WRAP));
+        }
+        if (payload == null) {
+            throw new IllegalStateException("incomplete chunked payload");
+        }
+        return new String(payload, java.nio.charset.StandardCharsets.UTF_8);
     }
 
     private void recordTrace(String cmd, boolean ok, String errorCode, long startNs) {

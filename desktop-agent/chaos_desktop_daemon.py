@@ -215,7 +215,7 @@ def resolve_desktop_relay_ws_url(
     desk_cfg = secrets_dir / "desktop_relay_config.json"
     if not cand and os.path.lexists(desk_cfg):
         try:
-            desk_cfg_doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
+            desk_cfg_doc = _read_settings_safe(desk_cfg, _MAX_CONFIG_BYTES)
             if desk_cfg_doc is not None:
                 cand = str(desk_cfg_doc.get("relay_ws_url") or "").strip()
         except (OSError, ValueError, TypeError) as exc:
@@ -223,7 +223,7 @@ def resolve_desktop_relay_ws_url(
     vault_cfg = secrets_dir / "mobile_pairing_vault_v2.json"
     if not cand and os.path.lexists(vault_cfg):
         try:
-            doc = _read_json_safe(vault_cfg, _MAX_CONFIG_BYTES)
+            doc = _read_settings_safe(vault_cfg, _MAX_CONFIG_BYTES)
             if doc is not None and (desk_cfg_doc is not None or explicit_relay_url or os.environ.get("CHAOS_RELAY_URL")):
                 cand = str(doc.get("relay_ws_url") or "").strip()
         except (OSError, ValueError, TypeError) as exc:
@@ -273,7 +273,7 @@ def resolve_desktop_spki_pins(secrets_dir: Path) -> tuple[str, ...]:
 
     desk_cfg = secrets_dir / "desktop_relay_config.json"
     if os.path.lexists(desk_cfg):
-        doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
+        doc = _read_settings_safe(desk_cfg, _MAX_CONFIG_BYTES)
         if not isinstance(doc, dict):
             raise cc.ChaosSecurityError("RELAY_PIN_INVALID", "desktop_relay_config.json must be a regular JSON object")
         if "relay_spki_pins" in doc and doc["relay_spki_pins"] is not None:
@@ -287,7 +287,7 @@ def resolve_desktop_spki_pins(secrets_dir: Path) -> tuple[str, ...]:
     pins_file = secrets_dir / "relay_spki_pins.json"
     if os.path.lexists(pins_file):
         force_env = os.environ.get("CHAOS_ENFORCE_RELAY_SPKI_PIN", "").strip().lower() in ("1", "true", "yes")
-        doc = _read_json_safe(pins_file, _MAX_CONFIG_BYTES)
+        doc = _read_settings_safe(pins_file, _MAX_CONFIG_BYTES)
         if not isinstance(doc, dict):
             raise cc.ChaosSecurityError("RELAY_PIN_INVALID", "relay_spki_pins.json must be a JSON object")
         enforce = force_env or bool(doc.get("enforce"))
@@ -931,6 +931,13 @@ def _read_json_safe(path: Path, limit: int) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
+def _read_settings_safe(path: Path, limit: int) -> dict[str, Any] | None:
+    """Owner-UID + 0600 + O_NOFOLLOW settings read (CVE-2026-138167, #152)."""
+    from core.safe_settings_store import load_owner_settings
+
+    return load_owner_settings(path, limit)
+
+
 def _write_0600(path: Path, text: str) -> None:
     atomic_write_regular_file(path, text.encode("utf-8"), mode=0o600)
 
@@ -966,7 +973,7 @@ def resolve_desktop_relay_credentials(
     desk_cfg_doc: dict[str, Any] | None = None
     if os.path.lexists(desk_cfg):
         try:
-            desk_cfg_doc = _read_json_safe(desk_cfg, _MAX_CONFIG_BYTES)
+            desk_cfg_doc = _read_settings_safe(desk_cfg, _MAX_CONFIG_BYTES)
             if desk_cfg_doc is not None and not relay_url:
                 relay_url = str(desk_cfg_doc.get("relay_http_url") or "").strip()
         except (OSError, ValueError, TypeError) as exc:
@@ -975,7 +982,7 @@ def resolve_desktop_relay_credentials(
     vault_cfg = secrets_dir / "mobile_pairing_vault_v2.json"
     if os.path.lexists(vault_cfg):
         try:
-            doc = _read_json_safe(vault_cfg, _MAX_CONFIG_BYTES)
+            doc = _read_settings_safe(vault_cfg, _MAX_CONFIG_BYTES)
             if doc is not None:
                 if not relay_url and explicit_relay_url != "__DISABLE__":
                     # Only auto-load vault URL if relay_secret or desktop_relay_config is present
@@ -1458,6 +1465,7 @@ class StandaloneDesktopDaemon:
                         cwd=str(Path.cwd()),
                         env_profile_id="default",
                         runtime_dir=runtime_dir,
+                        isolation_tier="kernel_sandbox" if sys.platform.startswith("linux") else "sandbox",
                     )
                 except Exception as res_exc:
                     _log_diag("session_resurrection", res_exc)

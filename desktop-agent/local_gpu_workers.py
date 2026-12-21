@@ -13,8 +13,14 @@ THERMAL_ABORT_C = 95
 APPROVED_MODELS = {
     "SteelmanLabs/Dexter-1-0.8B": {"vram_mib": 3082, "license": "Apache-2.0"},
     "Qwen/Qwen3-VL-2B-Instruct": {"vram_mib": 2560, "license": "Apache-2.0"},
+    # #153 CTC forced alignment (gpusched_ctc_runner): fp16 30 s windows, <= 2048 MiB peak.
+    "jonatasgrosman/wav2vec2-large-xlsr-53-arabic": {"vram_mib": 2048, "license": "Apache-2.0"},
+    "facebook/wav2vec2-large-xlsr-53": {"vram_mib": 2048, "license": "Apache-2.0"},
 }
 REJECTED_LICENSES = frozenset({"OmAI-1.0", "qwen-research", "lfm1.0", "AGPL-3.0"})
+
+# #153: non-commercial checkpoints (default ctc-forced-aligner MMS) are never admitted.
+REJECTED_LICENSES = REJECTED_LICENSES | frozenset({"CC-BY-NC-4.0"})
 
 
 def _import_gpu_readiness():

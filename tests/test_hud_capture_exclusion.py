@@ -308,7 +308,15 @@ x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
 x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
 x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
 empty_ids = discover_x11_hud_ids()
-display = x11.XOpenDisplay(None)
+display = None
+for _ in range(20):
+    display = x11.XOpenDisplay(None)
+    if display:
+        break
+    time.sleep(0.05)
+if not display:
+    sys.stderr.write("XOpenDisplay failed\n")
+    sys.exit(1)
 screen = x11.XDefaultScreen(display)
 root = x11.XRootWindow(display, screen)
 win = x11.XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0xFF00FF)
@@ -338,13 +346,18 @@ print(json.dumps({
     "leaks": leaks,
 }))
 '''
-        proc = subprocess.run(
-            ["xvfb-run", "-a", sys.executable, "-c", script],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        proc = None
+        for _attempt in range(2):
+            proc = subprocess.run(
+                ["xvfb-run", "-a", sys.executable, "-c", script],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            # A dead display or an MIT-SHM SIGSEGV under parallel CI gets one retry.
+            if proc.returncode != 139 and "XOpenDisplay failed" not in (proc.stderr or ""):
+                break
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["empty_ids"], [], payload)

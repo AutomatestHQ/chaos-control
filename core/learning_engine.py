@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.safe_fs import atomic_write_regular_file, read_regular_file
+from core.linear_jwt_scrubber import scrub_jwts_linear
 
 _SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset({
     "password",
@@ -68,7 +69,6 @@ _INLINE_SECRET_RE = re.compile(
     r"|AIza[0-9A-Za-z_-]{35}"
     r"|GOCSPX-[A-Za-z0-9_-]{10,}"
     r"|ya29\.[0-9A-Za-z_-]{20,}"
-    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -153,6 +153,7 @@ def _write_0600(path: Path, text: str) -> None:
 
 def _scrub_string(val: str, *, parent_key: str = "") -> str:
     out = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", val)
+    out = scrub_jwts_linear(out)
     out = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", out)
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
     out = _OTP_CONTEXT_RE.sub(lambda m: m.group(0)[: len(m.group(0)) - len(m.group(2))] + "[REDACTED_OTP]", out)
@@ -162,7 +163,7 @@ def _scrub_string(val: str, *, parent_key: str = "") -> str:
 
         decoded = unquote(out)
         if decoded != out:
-            decoded_scrubbed = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", decoded)
+            decoded_scrubbed = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", scrub_jwts_linear(decoded))
             decoded_scrubbed = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", decoded_scrubbed)
             if decoded_scrubbed != decoded:
                 return "[REDACTED]"

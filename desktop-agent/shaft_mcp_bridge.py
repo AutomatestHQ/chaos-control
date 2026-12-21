@@ -2446,6 +2446,8 @@ class BrowserSessionManager:
         self._owns_page: bool = False
         self._watchdog: Any = None
         self.vault_dir: Path | None = None
+        self.worker_guard_events: list[dict[str, Any]] = []
+        self._worker_guard_cdp: Any = None
 
     def _resolve_shaft_cli(self) -> str | None:
         if self.shaft_cli_path and _is_executable_file(Path(self.shaft_cli_path)):
@@ -2492,6 +2494,13 @@ class BrowserSessionManager:
             return {"ok": True, "raw": stdout[:4096]}
 
     def _teardown_playwright(self) -> None:
+        trace = getattr(self, "_trace", None)
+        if trace is not None:
+            try:
+                trace.close()
+            except Exception:
+                pass
+            self._trace = None
         for obj, owns, method in (
             (self._page, self._owns_page, "close"),
             (self._context, self._owns_context, "close"),
@@ -2567,6 +2576,80 @@ class BrowserSessionManager:
             except Exception:
                 pass
         return self.current_url or "about:blank"
+
+    def _domain_policy(self) -> dict[str, Any]:
+        return {
+            "allowed_domains": getattr(self, "allowed_domains", None),
+            "prohibited_domains": getattr(self, "prohibited_domains", None),
+        }
+
+    def _domain_policy_active(self) -> bool:
+        from browser_domain_guard import has_domain_policy
+
+        return has_domain_policy(**self._domain_policy())
+
+    def _install_worker_domain_guard(self) -> None:
+        """#149: enforce allowed_domains on page, iframe, service/shared/dedicated worker targets."""
+        if not self._domain_policy_active() or self._context is None:
+            return
+        import browser_domain_guard as bdg
+
+        policy = self._domain_policy()
+
+        def _route(route: Any) -> None:
+            if bdg.route_decision(str(route.request.url or ""), **policy).get("ok"):
+                route.continue_()
+            else:
+                route.abort("blockedbyclient")
+
+        def _on_target(event: Any) -> None:
+            info = (event or {}).get("targetInfo") if isinstance(event, dict) else None
+            verdict = bdg.authorize_target(info, **policy)
+            if verdict.get("action") == "close" and verdict.get("target_id"):
+                try:
+                    cdp.send("Target.closeTarget", {"targetId": verdict["target_id"]})
+                except Exception as exc:
+                    verdict = dict(verdict, close_error=type(exc).__name__)
+            self.worker_guard_events.append(verdict)
+
+        try:
+            self._context.route("**/*", _route)
+            cdp = self._context.new_cdp_session(self._page)
+            cdp.on("Target.attachedToTarget", _on_target)
+            cdp.on("Target.targetCreated", _on_target)
+            cdp.on("Target.targetInfoChanged", _on_target)
+            cdp.send("Target.setAutoAttach", bdg.auto_attach_params())
+            cdp.send("Target.setDiscoverTargets", bdg.discover_targets_params())
+        except Exception as exc:
+            raise cc.ChaosSecurityError(
+                "BROWSER_WORKER_GUARD_UNAVAILABLE",
+                f"service/shared worker domain guard could not be installed: {type(exc).__name__}",
+            ) from exc
+        self._worker_guard_cdp = cdp
+
+    def trace_start(self, out_dir: str | Path, name: str = "trace") -> dict[str, Any]:
+        """#149: bounded CDP trace into a 0700 dir; async stacks only while tracing."""
+        if self._backend_kind != "playwright" or self._context is None or self._page is None:
+            raise cc.ChaosSecurityError("UNSUPPORTED_BACKEND", "CDP tracing requires the playwright backend")
+        from cdp_trace_collector import CdpTraceCollector
+
+        if getattr(self, "_trace", None) is not None and self._trace.active:
+            raise cc.ChaosSecurityError("TRACE_ALREADY_ACTIVE", "a trace window is already open")
+        cdp = self._context.new_cdp_session(self._page)
+        collector = CdpTraceCollector(lambda m, p: cdp.send(m, p), out_dir)
+        cdp.on("Tracing.dataCollected", collector.on_data_collected)
+        path = collector.start(name)
+        self._trace = collector
+        return {"ok": True, "cmd": "browser.trace_start", "path": str(path)}
+
+    def trace_stop(self) -> dict[str, Any]:
+        collector = getattr(self, "_trace", None)
+        if collector is None or not collector.active:
+            raise cc.ChaosSecurityError("TRACE_NOT_ACTIVE", "no trace window is open")
+        try:
+            return dict(collector.stop(), cmd="browser.trace_stop")
+        finally:
+            self._trace = None
 
     def _reauthorize_live_url(self, live_url: str, requested: str) -> str:
         from browser_domain_guard import intercept_redirect
@@ -2681,10 +2764,13 @@ class BrowserSessionManager:
                     ctx_kwargs: dict[str, Any] = {"viewport": {"width": 1440, "height": 900}}
                     if loaded_state is not None:
                         ctx_kwargs["storage_state"] = loaded_state
+                    if self._domain_policy_active():
+                        ctx_kwargs["service_workers"] = "block"
                     self._context = self._browser.new_context(**ctx_kwargs)
                     self._owns_context = True
                     self._page = self._context.new_page()
                     self._owns_page = True
+                self._install_worker_domain_guard()
                 self.current_url = str(self._page.url or "about:blank")
                 self._backend_kind = "playwright"
                 self.active = True
@@ -3065,8 +3151,13 @@ class BrowserSessionManager:
         if typed_secret:
             from vault_secret_typer import redact_secret_encodings
 
+            from core.tool_cred_isolation import CredentialSlots
+
+            slots = CredentialSlots()
+            slots.put("vault_secret", typed_secret)
             result["secret_typed"] = True
             result["selector"] = redact_secret_encodings(str(selector), typed_secret)
+            result = slots.redact(result)
         return scrub_sensitive_telemetry(result)
 
     def storage_save(self, path: str | Path) -> dict[str, Any]:
@@ -3286,10 +3377,35 @@ class ScopedCliRunner:
             step.get("env_overlay") if isinstance(step.get("env_overlay"), dict) else None,
             self.allowed_roots,
         )
+        egress = None
+        egress_dir = None
         try:
             from sandbox_runner import SandboxError, SandboxProfileRunner
 
-            sandboxed = SandboxProfileRunner(self.allowed_roots, network=bool(step.get("network")))
+            want_net = bool(step.get("network"))
+            raw_domains = step.get("allowed_domains") or []
+            if not isinstance(raw_domains, list) or len(raw_domains) > 64 or not all(
+                isinstance(d, str) and 0 < len(d) <= 253 for d in raw_domains
+            ):
+                raise cc.ChaosSecurityError("PAYLOAD_INVALID", "allowed_domains must be a list of <= 64 host names")
+            if sys.platform.startswith("linux"):
+                # #148: full namespaces + always-on seccomp + deny masks; egress only via the
+                # default-deny proxy socket, never a shared host network namespace.
+                from kernel_sandbox_runner import KernelSandboxRunner
+
+                sock = None
+                if want_net and raw_domains:
+                    from sandbox_egress_proxy import EgressProxy
+
+                    egress_dir = tempfile.mkdtemp(prefix="chaos-egress-")
+                    os.chmod(egress_dir, 0o700)
+                    sock = Path(egress_dir) / "proxy.sock"
+                    egress = EgressProxy(raw_domains, unix_path=sock).start()
+                sandboxed = KernelSandboxRunner(
+                    self.allowed_roots, network=want_net, allowed_domains=raw_domains, proxy_socket=sock
+                )
+            else:
+                sandboxed = SandboxProfileRunner(self.allowed_roots, network=want_net)
             proc = sandboxed.spawn(
                 argv,
                 cwd=str(cwd),
@@ -3309,6 +3425,11 @@ class ScopedCliRunner:
             proc = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
         except SandboxError as exc:
             raise cc.ChaosSecurityError(exc.code, exc.detail or str(exc)) from exc
+        finally:
+            if egress is not None:
+                egress.stop()
+            if egress_dir is not None:
+                shutil.rmtree(egress_dir, ignore_errors=True)
         # Scrub BEFORE truncating so a secret straddling the 16,384-char boundary cannot partially leak.
         # total_chars/total_bytes reflect the scrubbed output so exact secret lengths are not leaked.
         max_chars = 16384
@@ -4159,17 +4280,20 @@ class DesktopBatchExecutor:
             if blk is not None:
                 return blk
             if all(k in step for k in ("x1", "y1", "x2", "y2")):
-                return self.ui_adapter.drag(
-                    step["x1"], step["y1"], step["x2"], step["y2"],
-                    duration_ms=step.get("duration_ms", 300),
-                )
+                from dpr_bbox_clamp import maybe_css_point
+
+                x1, y1 = maybe_css_point(step, step["x1"], step["y1"])
+                x2, y2 = maybe_css_point(step, step["x2"], step["y2"])
+                return self.ui_adapter.drag(x1, y1, x2, y2, duration_ms=step.get("duration_ms", 300))
             raise cc.ChaosSecurityError("PAYLOAD_INVALID", "ui.drag requires x1, y1, x2, y2")
         if cmd == "ui.double_tap":
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
             if "x" in step and "y" in step:
-                return self.ui_adapter.double_tap(step["x"], step["y"])
+                from dpr_bbox_clamp import maybe_css_point
+
+                return self.ui_adapter.double_tap(*maybe_css_point(step, step["x"], step["y"]))
             if isinstance(step.get("bounds"), (list, tuple)) and len(step["bounds"]) == 4:
                 l_v, t_v, r_v, b_v = (_strict_finite_number(v, "bounds") for v in step["bounds"])
                 if min(l_v, t_v, r_v, b_v) < 0.0 or r_v < l_v or b_v < t_v:
@@ -4182,7 +4306,9 @@ class DesktopBatchExecutor:
                 return blk
             raw_ms = step.get("long_press_ms", step.get("duration_ms", 500))
             if "x" in step and "y" in step:
-                return self.ui_adapter.long_press(step["x"], step["y"], long_press_ms=raw_ms)
+                from dpr_bbox_clamp import maybe_css_point
+
+                return self.ui_adapter.long_press(*maybe_css_point(step, step["x"], step["y"]), long_press_ms=raw_ms)
             if isinstance(step.get("bounds"), (list, tuple)) and len(step["bounds"]) == 4:
                 l_v, t_v, r_v, b_v = (_strict_finite_number(v, "bounds") for v in step["bounds"])
                 if min(l_v, t_v, r_v, b_v) < 0.0 or r_v < l_v or b_v < t_v:

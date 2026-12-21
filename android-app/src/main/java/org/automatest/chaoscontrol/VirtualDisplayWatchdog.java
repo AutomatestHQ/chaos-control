@@ -1,0 +1,121 @@
+package org.automatest.chaoscontrol;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Detached client-death watchdog for off-screen VirtualDisplays (#150, Android-Dex #220).
+ *
+ * <p>The Shizuku user service outlives the app process. If the app is SIGKILLed mid-batch, the
+ * service would keep its {@code chaos-vd-*} displays and the modified IME policy forever. The
+ * watchdog tracks the client pid sent with each request; when the client is gone (probe says
+ * dead) it runs the cleanup exactly once: restore the IME policy, then release every display.
+ * Startup sweeps report {@code chaos-vd-*} displays this instance does not own.
+ */
+public final class VirtualDisplayWatchdog {
+    public static final String NAME_PREFIX = "chaos-vd-";
+
+    /** Liveness seam: {@code Os.kill(pid, 0)} on device, a fake in tests. */
+    public interface ProcessProbe {
+        boolean alive(int pid);
+    }
+
+    /** Minimal display descriptor (id + name) from {@code DisplayManager.getDisplays()}. */
+    public static final class DisplayInfo {
+        public final int id;
+        public final String name;
+
+        public DisplayInfo(int id, String name) {
+            this.id = id;
+            this.name = name == null ? "" : name;
+        }
+    }
+
+    private final ProcessProbe probe;
+    private final Runnable restoreImePolicy;
+    private final Runnable releaseDisplays;
+    private final AtomicBoolean cleaned = new AtomicBoolean(false);
+    private volatile int clientPid = -1;
+    private volatile int reapCount = 0;
+
+    public VirtualDisplayWatchdog(ProcessProbe probe, Runnable restoreImePolicy, Runnable releaseDisplays) {
+        this.probe = probe;
+        this.restoreImePolicy = restoreImePolicy;
+        this.releaseDisplays = releaseDisplays;
+    }
+
+    public static String displayName(String suffix) {
+        String clean = suffix == null ? "bg" : suffix.replaceAll("[^A-Za-z0-9_-]", "");
+        return NAME_PREFIX + (clean.isEmpty() ? "bg" : clean);
+    }
+
+    public static boolean isOurs(String name) {
+        return name != null && name.startsWith(NAME_PREFIX);
+    }
+
+    /** Displays named {@code chaos-vd-*} that this instance does not own (leaked by a dead peer). */
+    public static List<Integer> orphanSweep(Collection<DisplayInfo> displays, Set<Integer> owned) {
+        List<Integer> out = new ArrayList<>();
+        if (displays == null) {
+            return out;
+        }
+        for (DisplayInfo d : displays) {
+            if (d != null && isOurs(d.name) && (owned == null || !owned.contains(d.id))) {
+                out.add(d.id);
+            }
+        }
+        return out;
+    }
+
+    /** Register the requesting client; a new live client re-arms cleanup. */
+    public void noteClient(int pid) {
+        if (pid <= 0) {
+            return;
+        }
+        clientPid = pid;
+        cleaned.set(false);
+    }
+
+    public int clientPid() {
+        return clientPid;
+    }
+
+    public int reapCount() {
+        return reapCount;
+    }
+
+    /** One watchdog tick: returns true when the client died and cleanup ran on this tick. */
+    public boolean tick(boolean hasDisplays) {
+        int pid = clientPid;
+        if (pid <= 0 || !hasDisplays) {
+            return false;
+        }
+        if (probe.alive(pid)) {
+            return false;
+        }
+        return onClientEof();
+    }
+
+    /** Idempotent cleanup; IME restore runs before display release and never blocks release. */
+    public boolean onClientEof() {
+        if (!cleaned.compareAndSet(false, true)) {
+            return false;
+        }
+        try {
+            restoreImePolicy.run();
+        } catch (Throwable ignored) {
+            // Release must still happen.
+        } finally {
+            try {
+                releaseDisplays.run();
+            } finally {
+                clientPid = -1;
+                reapCount++;
+            }
+        }
+        return true;
+    }
+}

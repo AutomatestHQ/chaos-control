@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 DENY_HOST_GATEWAY = "DENY_HOST_GATEWAY"
+IPV6_ZONE_DENIED = "IPV6_ZONE_DENIED"
 _DENIED_NAMES = frozenset(
     {
         "host.docker.internal",
@@ -23,6 +24,30 @@ _DENIED_NETS = (
 )
 
 
+def has_ipv6_zone(target: str) -> bool:
+    """True for RFC-4007 ``%zone_id`` / ``%25zone_id`` on an IPv6 literal (CVE-2026-107289)."""
+    text = str(target or "")
+    if "%" not in text:
+        return False
+    start = text.find("[")
+    while start != -1:
+        end = text.find("]", start + 1)
+        if end == -1:
+            return "%" in text[start + 1 :]
+        if "%" in text[start + 1 : end]:
+            return True
+        start = text.find("[", end + 1)
+    if "://" in text:
+        return False
+    head = text.split("%", 1)[0].strip()
+    if ":" not in head:
+        return False
+    try:
+        return ipaddress.ip_address(head).version == 6
+    except ValueError:
+        return False
+
+
 def _host_of(target: str) -> str:
     text = str(target or "").strip()
     if "://" in text:
@@ -31,6 +56,8 @@ def _host_of(target: str) -> str:
 
 
 def deny_host_gateway_egress(target: str) -> dict[str, Any]:
+    if has_ipv6_zone(target):
+        return {"ok": False, "error_code": IPV6_ZONE_DENIED, "reason": "ipv6_zone"}
     host = _host_of(target)
     if not host:
         return {"ok": False, "error_code": DENY_HOST_GATEWAY, "reason": "empty_host"}

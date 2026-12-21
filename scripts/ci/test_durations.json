@@ -1,0 +1,138 @@
+{
+ "_comment": "Measured per-test seconds (2026-12-21, 4 workers). Tests >= 1.5 s run as their own CI units; regenerate when tests change materially.",
+ "modules": {
+  "tests.test_action_policy_and_content_gate": 0.4,
+  "tests.test_adr007_hardware_confirm_gate": 0.4,
+  "tests.test_agui_interrupt_bridge": 0.4,
+  "tests.test_agui_reach_and_unswallowed_hold": 0.4,
+  "tests.test_android_vd_negotiator": 0.69,
+  "tests.test_appfunctions_contract": 0.62,
+  "tests.test_atomic_patch_applier": 0.4,
+  "tests.test_bench_and_doctor_json": 1.46,
+  "tests.test_blast_radius_plan_digest_and_reviewing_badge": 0.43,
+  "tests.test_browser_domain_guard": 0.4,
+  "tests.test_browser_watchdog": 0.4,
+  "tests.test_bundle_resource_drift_and_archive_bounds": 0.4,
+  "tests.test_cc_w3_live_path_wiring": 0.47,
+  "tests.test_cdp_trace_collector": 7.02,
+  "tests.test_cedar_mcp_args_and_lsp_lifecycle": 0.45,
+  "tests.test_cswsh_origin_gate": 0.4,
+  "tests.test_cwe1327_bind_guard": 0.43,
+  "tests.test_derived_node_tokens_and_takeover": 0.4,
+  "tests.test_desktop_gpu_readiness_and_vram_sizer": 0.46,
+  "tests.test_desktop_nle_confinement_and_thermal_vram_guard": 0.4,
+  "tests.test_dpop_rfc9449_p1363_and_jti_replay": 0.41,
+  "tests.test_dpr_bbox_clamp": 0.4,
+  "tests.test_ephemeral_token_broker": 0.4,
+  "tests.test_generation_epoch_single_source": 5.49,
+  "tests.test_gpusched_ctc_runner": 0.44,
+  "tests.test_graph_revision_scene_revision_cofencing": 0.42,
+  "tests.test_hud_capture_exclusion": 1.63,
+  "tests.test_ignore_guard": 0.4,
+  "tests.test_ipv6_zone_ssrf": 0.4,
+  "tests.test_jws_bundle_manifest_and_surface_scopes": 0.55,
+  "tests.test_kernel_sandbox_runner": 0.58,
+  "tests.test_l6_playbook_self_healing_and_block_hosts": 0.41,
+  "tests.test_launcher_icon_subbadge": 0.4,
+  "tests.test_learning_vault_slots_and_known_defects": 0.4,
+  "tests.test_linear_jwt_scrubber": 0.43,
+  "tests.test_live_mcp_six_tools": 0.41,
+  "tests.test_live_open_issue_wiring": 0.41,
+  "tests.test_manifest_lp_parity_and_risk_gate_homoglyphs": 0.41,
+  "tests.test_mcp_manifest_pin": 0.4,
+  "tests.test_mobile_streaming_ttl_and_forwarder_teardown": 0.4,
+  "tests.test_multidevice_live_attach_e2e": 2.62,
+  "tests.test_obs_loopback_capture_and_teardown": 0.41,
+  "tests.test_offline_sealer_ast": 0.41,
+  "tests.test_os_predicates_and_gpu_worker_gate": 0.47,
+  "tests.test_pairing_mesh_status_json": 0.85,
+  "tests.test_pam_entitlement_grant_etag_and_cap_scanner": 0.41,
+  "tests.test_physical_takeover_and_loop_guard": 0.4,
+  "tests.test_playbook_cache_and_browser_bridge": 0.42,
+  "tests.test_protocol_replay_and_fuzz": 1.29,
+  "tests.test_r1_build_security_hardening": 7.18,
+  "tests.test_r2_android_control_policy": 2.84,
+  "tests.test_r3_desktop_pairing_doctor": 1.83,
+  "tests.test_r4_gateway_adr005_byok": 12.03,
+  "tests.test_r5_docs_and_release_prep": 14.87,
+  "tests.test_recipe_verifier_and_transport_guards": 0.4,
+  "tests.test_redaction_redos_bounds": 0.86,
+  "tests.test_render_worker_supervisor": 0.52,
+  "tests.test_risk_gate_and_audit": 0.8,
+  "tests.test_safe_fs": 0.83,
+  "tests.test_safe_settings_store": 0.45,
+  "tests.test_sandbox_acp_and_session_resurrection": 0.59,
+  "tests.test_sandbox_egress_proxy": 2.22,
+  "tests.test_sandbox_session_ownership": 0.54,
+  "tests.test_scene_revision_fencing": 0.4,
+  "tests.test_session_lock_and_env_parity": 0.54,
+  "tests.test_single_approval_law": 12.35,
+  "tests.test_skill_package": 0.6,
+  "tests.test_stdlib_crypto_parity": 1.05,
+  "tests.test_sw_domain_guard": 0.4,
+  "tests.test_sync_protocol_manifest": 5.24,
+  "tests.test_three_d_lease_and_mcp_exec_guard": 0.42,
+  "tests.test_timeout_fingerprint_reconciliation_and_pgid_reap": 0.6,
+  "tests.test_tool_cred_isolation": 0.4,
+  "tests.test_v3_1_device_management": 21.29,
+  "tests.test_v3_1_ops_upgrader_doctor": 12.72,
+  "tests.test_v3_2_autonomy_program": 2.44,
+  "tests.test_v3_2_desktop_ws_bridge": 1.97,
+  "tests.test_v3_multidevice": 13.79,
+  "tests.test_vault_secret_typer": 0.4,
+  "tests.test_visual_preflight_occlusion_and_rfc8785_idempotency": 0.4,
+  "tests.test_voice_duplex_and_quota_guard": 0.4,
+  "tests.test_wave1_protocol_shaft_gateway": 2.62,
+  "tests.test_workstation_codegraph_phase0_and_hot_reload": 0.43,
+  "tests.test_worm_access_audit_and_denial_layers": 0.51,
+  "tests.test_zero_trust_v2": 13.32
+ },
+ "split": {
+  "tests.test_cdp_trace_collector": {
+   "test_repeated_large_traces_keep_memory_flat": 6.61
+  },
+  "tests.test_generation_epoch_single_source": {
+   "test_ast_lock_rejects_duplicate_and_custom_epoch_guard_in_temp_tree": 3.26,
+   "test_repo_wide_ast_uniqueness": 1.69
+  },
+  "tests.test_r1_build_security_hardening": {
+   "test_verify_only_happy_path_verified_staging_epoch_and_path_warn": 3.75
+  },
+  "tests.test_r2_android_control_policy": {
+   "test_compile_and_run_bg_display_and_config_store_pkg_helpers": 1.8
+  },
+  "tests.test_r4_gateway_adr005_byok": {
+   "test_ci_gate_catches_f13_and_adr005_drift": 3.91,
+   "test_f3_redirect_blocked_without_forwarding_auth": 3.0
+  },
+  "tests.test_r5_docs_and_release_prep": {
+   "test_04_deterministic_release_assets_and_unsealed_safety": 2.48,
+   "test_05_release_builder_and_bundle_negative_security_gates": 11.94
+  },
+  "tests.test_single_approval_law": {
+   "test_desktop_only_bundle_gate_and_missing_java_guard": 6.97,
+   "test_java_phase0_budget_and_item_group_skip_parity": 2.21,
+   "test_static_ci_gate_passes": 1.57
+  },
+  "tests.test_sync_protocol_manifest": {
+   "test_06_upgrade_desktop_stale_android_app_warnings_and_silence": 2.67
+  },
+  "tests.test_v3_1_device_management": {
+   "test_06_full_api35_binary_apk_compilation_dex_zipalign_and_apksigner_v2_v3": 14.09,
+   "test_07_chaos_config_store_inplace_upgrade_auto_syncs_e2ee_and_spki_preserving_prefs": 5.13
+  },
+  "tests.test_v3_1_ops_upgrader_doctor": {
+   "test_01_bundle_desktop_cli_and_verify_temp": 2.54,
+   "test_02_upgrade_desktop_clean_idempotent_failures_and_preservation": 2.99,
+   "test_08_upgrader_rejects_symlink_intermediates_and_non_regular_targets": 2.29
+  },
+  "tests.test_v3_multidevice": {
+   "test_04_pure_jdk17_zero_pc_pairing_mobile_adapter_and_v3_envelope_verifier": 4.42,
+   "test_06_self_learning_pii_scrubber_failure_to_recovery_promotion_and_existing_p12_cli": 8.43
+  },
+  "tests.test_zero_trust_v2": {
+   "test_08_init_and_seal_verify_only_end_to_end_and_zero_pii_gate": 9.2,
+   "test_09_java_jca_cross_language_envelope_verification": 1.52
+  }
+ }
+}
