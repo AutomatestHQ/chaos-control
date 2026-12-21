@@ -103,6 +103,15 @@ jobs:
           wait "$pid_blocked" || rc=1
           exit "$rc"
 
+      - name: Enable bubblewrap user namespaces for sandboxed CLI tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          fi
+          bwrap --unshare-user --ro-bind / / -- true
+
       - name: Run ChaosControl v4.x + API 35 APK tests
         run: |
           python3 -W error::SyntaxWarning -m unittest discover -s tests -v

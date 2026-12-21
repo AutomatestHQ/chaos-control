@@ -55,6 +55,21 @@ def _default_read_text(path: str) -> str | None:
         return None
 
 
+def _default_userns_probe(bwrap: str) -> bool:
+    """True when bwrap can create a user namespace on this host."""
+    try:
+        proc = subprocess.run(
+            [bwrap, "--unshare-user", "--ro-bind", "/", "/", "--", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 def _inside(path: Path, roots: Iterable[Path]) -> bool:
     return any(path == r or r in path.parents for r in roots)
 
@@ -77,6 +92,7 @@ class SandboxProfileRunner:
         which: Callable[[str], str | None] = shutil.which,
         read_text: Callable[[str], str | None] = _default_read_text,
         popen: Callable[..., Any] = subprocess.Popen,
+        userns_probe: Callable[[str], bool] = _default_userns_probe,
         spawn_timeout_s: float = 10.0,
     ) -> None:
         if not allowed_roots:
@@ -93,6 +109,7 @@ class SandboxProfileRunner:
         self._which = which
         self._read_text = read_text
         self._popen = popen
+        self._userns_probe = userns_probe
         self.spawn_timeout_s = float(spawn_timeout_s)
 
     # ---- carveouts -------------------------------------------------------------------------
@@ -148,7 +165,7 @@ class SandboxProfileRunner:
                 "Install bubblewrap (e.g. 'sudo apt install bubblewrap'); workers never run unsandboxed.",
             )
         flag = (self._read_text(USERNS_SYSCTL) or "").strip()
-        if flag == "1":
+        if flag == "1" and not self._userns_probe(bwrap):
             raise SandboxError(SANDBOX_USERNS_RESTRICTED, "unprivileged userns restricted by AppArmor", USERNS_REMEDIATION)
         return bwrap
 

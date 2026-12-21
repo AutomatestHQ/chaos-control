@@ -110,10 +110,20 @@ class Wave2Tests(unittest.TestCase):
                 platform="linux",
                 which=lambda name: "/usr/bin/bwrap",
                 read_text=lambda path: "1\n",
+                userns_probe=lambda _bwrap: False,
             )
             diag = restricted.doctor()
             self.assertFalse(diag["ok"])
             self.assertEqual(diag["code"], sandbox_runner.SANDBOX_USERNS_RESTRICTED)
+            allowed = sandbox_runner.SandboxProfileRunner(
+                [root],
+                platform="linux",
+                which=lambda name: "/usr/bin/bwrap",
+                read_text=lambda path: "1\n",
+                userns_probe=lambda _bwrap: True,
+            )
+            allowed_diag = allowed.doctor()
+            self.assertTrue(allowed_diag["ok"])
             outside = Path(td).parent / "escape-target"
             link = root / ".codex"
             try:
