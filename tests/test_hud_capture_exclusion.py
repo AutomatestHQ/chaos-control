@@ -292,19 +292,20 @@ print(json.dumps({
         def grab() -> bytes:
             return frames.pop(0) if frames else after
 
-        self.assertTrue(
+        self.assertEqual(
             capture_driver.wait_x11_hud_rects_changed(
                 [(0, 0, 2, 2)],
                 before,
                 timeout_s=0.2,
                 grab=grab,
                 screen_size=(2, 2),
-            )
+            ),
+            after,
         )
 
     def test_compositor_lag_fails_closed_when_hud_rect_never_changes(self) -> None:
         stuck = bytes([0xFF, 0x00, 0xFF, 0x00] * 4)
-        self.assertFalse(
+        self.assertIsNone(
             capture_driver.wait_x11_hud_rects_changed(
                 [(0, 0, 2, 2)],
                 stuck,
@@ -313,6 +314,34 @@ print(json.dumps({
                 screen_size=(2, 2),
             )
         )
+
+    def test_capture_returns_settled_frame_not_a_later_regressed_grab(self) -> None:
+        from unittest import mock
+
+        before = bytes([0xFF, 0x00, 0xFF, 0x00] * 4)
+        cleared = bytes([0x10, 0x20, 0x30, 0x00] * 4)
+        grabs = [before, cleared, before]
+
+        def grab() -> bytes:
+            return grabs.pop(0) if grabs else before
+
+        with mock.patch.dict("os.environ", {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver.platform, "system", return_value="Linux"
+        ), mock.patch.object(capture_driver, "discover_x11_hud_ids", return_value=["11"]), mock.patch.object(
+            capture_driver, "capture_x11_mit_shm", side_effect=grab
+        ), mock.patch.object(
+            capture_driver, "x11_hud_root_rects", return_value=[(0, 0, 2, 2)]
+        ), mock.patch.object(
+            capture_driver, "unmap_x11_hud_windows", return_value=["11"]
+        ), mock.patch.object(
+            capture_driver, "map_x11_hud_windows"
+        ), mock.patch.object(
+            capture_driver, "_x11_screen_size", return_value=(2, 2)
+        ):
+            report = capture_driver.CaptureDriver(backend="x11-mit-shm").capture()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["frame_sha256"], __import__("hashlib").sha256(cleared).hexdigest())
+        self.assertEqual(grabs, [before])
 
     @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
     def test_xvfb_hud_mapped_after_empty_discover_cannot_return_verified_leak(self) -> None:

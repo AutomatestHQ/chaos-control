@@ -295,20 +295,21 @@ def wait_x11_hud_rects_changed(
     timeout_s: float = 0.45,
     grab: Callable[[], bytes] | None = None,
     screen_size: tuple[int, int] | None = None,
-) -> bool:
-    """Wait until compositor pixels in each HUD rect differ from the pre-unmap sample."""
+) -> bytes | None:
+    """Return the first frame whose HUD rects differ from the pre-unmap sample."""
     grabber = grab or capture_x11_mit_shm
     width, height = screen_size or _x11_screen_size()
     previous = _sample_hud_rects(before, rects, width, height)
     if not previous:
-        return False
+        return None
     deadline = time.monotonic() + max(0.0, timeout_s)
     while True:
-        current = _sample_hud_rects(grabber(), rects, width, height)
+        frame = grabber()
+        current = _sample_hud_rects(frame, rects, width, height)
         if len(current) == len(previous) and all(now != old for now, old in zip(current, previous)):
-            return True
+            return frame
         if time.monotonic() >= deadline:
-            return False
+            return None
         time.sleep(0.01)
 
 
@@ -385,6 +386,9 @@ class CaptureDriver:
     def capture(self) -> dict[str, Any]:
         live = self.frame_provider is None
         unmapped_hud: list[str] = []
+        settled_frame: bytes | None = None
+        before_unmap = b""
+        hud_rects: list[tuple[int, int, int, int]] = []
         live_x11 = live and platform.system().lower() == "linux" and bool(os.environ.get("DISPLAY"))
         if live_x11:
             try:
@@ -402,10 +406,12 @@ class CaptureDriver:
                     before_unmap = capture_x11_mit_shm()
                     hud_rects = x11_hud_root_rects(discovered)
                     unmapped_hud = unmap_x11_hud_windows(discovered)
-                    if unmapped_hud and not wait_x11_hud_rects_changed(hud_rects, before_unmap):
-                        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+                    if unmapped_hud:
+                        settled_frame = wait_x11_hud_rects_changed(hud_rects, before_unmap)
+                        if not settled_frame:
+                            raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
                 except Exception:
-                    map_x11_hud_windows(discovered)
+                    map_x11_hud_windows(unmapped_hud)
                     return {
                         "ok": False,
                         "error_code": HUD_EXCLUSION_INCOMPLETE,
@@ -426,7 +432,10 @@ class CaptureDriver:
                 "backend": self.backend,
             }
         try:
-            frame = self.frame_provider() if self.frame_provider else self._capture_live()
+            if settled_frame is not None:
+                frame = settled_frame
+            else:
+                frame = self.frame_provider() if self.frame_provider else self._capture_live()
         except Exception as exc:
             map_x11_hud_windows(unmapped_hud)
             return {
@@ -443,6 +452,20 @@ class CaptureDriver:
                 "error_code": CAPTURE_UNAVAILABLE,
                 "backend": self.backend,
             }
+        if settled_frame is not None:
+            width, height = _x11_screen_size()
+            before_samples = _sample_hud_rects(before_unmap, hud_rects, width, height)
+            frame_samples = _sample_hud_rects(frame, hud_rects, width, height)
+            if (
+                not before_samples
+                or len(frame_samples) != len(before_samples)
+                or any(now == old for now, old in zip(frame_samples, before_samples))
+            ):
+                return {
+                    "ok": False,
+                    "error_code": HUD_EXCLUSION_INCOMPLETE,
+                    "backend": self.backend,
+                }
         leak = 0
         if self.hud_pixels and self.hud_pixels in frame:
             leak = frame.count(self.hud_pixels)
