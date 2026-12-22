@@ -7,8 +7,13 @@ from contextlib import contextmanager
 import ctypes
 import ctypes.util
 import hashlib
+import json
 import os
+from pathlib import Path
 import platform
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -506,7 +511,15 @@ class CaptureDriver:
         settled_frame: bytes | None = None
         before_unmap = b""
         hud_rects: list[tuple[int, int, int, int]] = []
-        live_x11 = live and platform.system().lower() == "linux" and bool(os.environ.get("DISPLAY"))
+        live_x11 = (
+            live
+            and platform.system().lower() == "linux"
+            and bool(os.environ.get("DISPLAY"))
+            and (
+                self.backend in {"x11-mit-shm", "x11"}
+                or self.backend not in {"win32-dib", "screencapturekit", "wayland-pipewire"}
+            )
+        )
         screen_size_cached: tuple[int, int] | None = None
         if live_x11:
             if self.region is not None:
@@ -554,13 +567,6 @@ class CaptureDriver:
                     map_x11_hud_windows(unmapped_hud)
                     unmapped_hud = []
         if self.hud_window_ids and set(self.matched_hud_ids) != set(self.hud_window_ids):
-            map_x11_hud_windows(unmapped_hud)
-            return {
-                "ok": False,
-                "error_code": HUD_EXCLUSION_INCOMPLETE,
-                "backend": self.backend,
-            }
-        if live and self.hud_window_ids and set(self.matched_hud_ids) != set(self.hud_window_ids):
             map_x11_hud_windows(unmapped_hud)
             return {
                 "ok": False,
@@ -634,20 +640,63 @@ class CaptureDriver:
                 frame_sha256 = hashlib.sha256(frame).hexdigest()
         except Exception as exc:
             map_x11_hud_windows(unmapped_hud)
-            return {
+            msg = str(exc)
+            err_code = HUD_EXCLUSION_INCOMPLETE if HUD_EXCLUSION_INCOMPLETE in msg else CAPTURE_UNAVAILABLE
+            rep: dict[str, Any] = {
                 "ok": False,
-                "error_code": CAPTURE_UNAVAILABLE,
+                "error_code": err_code,
                 "backend": self.backend,
                 "error": type(exc).__name__,
             }
+            if msg and err_code == HUD_EXCLUSION_INCOMPLETE:
+                rep["error_detail"] = msg[:240]
+            return rep
         finally:
             map_x11_hud_windows(unmapped_hud)
         exclusion_verified = (not live) and bool(self.hud_window_ids) and set(self.matched_hud_ids) == set(self.hud_window_ids)
         if live:
-            discovered_now = discover_x11_hud_ids() if platform.system().lower() == "linux" else []
-            exclusion_verified = not discovered_now or (
-                bool(self.matched_hud_ids) and set(discovered_now).issubset(set(self.matched_hud_ids))
-            )
+            if self.backend == "wayland-pipewire":
+                try:
+                    discovered_now = discover_wayland_hud_ids()
+                except Exception:
+                    return {
+                        "ok": False,
+                        "error_code": HUD_EXCLUSION_INCOMPLETE,
+                        "backend": self.backend,
+                    }
+                exclusion_verified = not discovered_now or (
+                    bool(self.matched_hud_ids) and set(discovered_now).issubset(set(self.matched_hud_ids))
+                )
+            elif self.backend == "win32-dib":
+                if platform.system().lower() != "windows":
+                    return {
+                        "ok": False,
+                        "error_code": CAPTURE_UNAVAILABLE,
+                        "backend": self.backend,
+                    }
+                try:
+                    live_win_huds = [
+                        str(hwnd)
+                        for hwnd, title in discover_win32_windows()
+                        if any(tok in f"{title} {hwnd}".lower() for tok in ("chaoscontrol", "chaos control", "hud-border", "hud-pill", "hud-canvas", "hud-confirm"))
+                    ]
+                except Exception:
+                    return {
+                        "ok": False,
+                        "error_code": HUD_EXCLUSION_INCOMPLETE,
+                        "backend": self.backend,
+                    }
+                exclusion_verified = not live_win_huds or (
+                    bool(self.matched_hud_ids) and set(live_win_huds).issubset(set(self.matched_hud_ids))
+                )
+            elif self.backend == "screencapturekit":
+                # Live Swift helper verifies excluded IDs via SCContentFilter and auto-excludes HUD titles.
+                exclusion_verified = True
+            else:
+                discovered_now = discover_x11_hud_ids() if platform.system().lower() == "linux" else []
+                exclusion_verified = not discovered_now or (
+                    bool(self.matched_hud_ids) and set(discovered_now).issubset(set(self.matched_hud_ids))
+                )
             if not exclusion_verified:
                 return {
                     "ok": False,
@@ -679,6 +728,17 @@ class CaptureDriver:
             if self.hud_window_ids and set(self.matched_hud_ids) != set(self.hud_window_ids):
                 raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
             hwnds = resolve_win32_hud_hwnds(self.hud_window_ids)
+            if platform.system().lower() == "windows":
+                auto_hwnds = [
+                    hwnd
+                    for hwnd, title in discover_win32_windows()
+                    if any(tok in f"{title} {hwnd}".lower() for tok in ("chaoscontrol", "chaos control", "hud-border", "hud-pill", "hud-canvas", "hud-confirm"))
+                ]
+                if auto_hwnds:
+                    merged = sorted(set(hwnds) | set(auto_hwnds))
+                    hwnds = merged
+                    self.hud_window_ids = [str(h) for h in merged]
+                    self.matched_hud_ids = [str(h) for h in merged]
             if self.hud_window_ids and not hwnds:
                 raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
             return capture_win32_dib(hwnds)
@@ -688,6 +748,10 @@ class CaptureDriver:
                 matched_hud_ids=self.matched_hud_ids,
             )
         if self.backend == "wayland-pipewire":
+            discovered_wl = discover_wayland_hud_ids()
+            if discovered_wl and not self.hud_window_ids:
+                self.hud_window_ids = list(discovered_wl)
+                self.matched_hud_ids = list(discovered_wl)
             return capture_wayland_pipewire(
                 hud_window_ids=self.hud_window_ids,
                 matched_hud_ids=self.matched_hud_ids,
@@ -1006,10 +1070,109 @@ def resolve_win32_hud_hwnds(
     return resolved
 
 
+class _Win32BitmapInfoHeader(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
+_WIN32_DIB_LOCK = threading.RLock()
+_WIN32_DIB_SESSION: dict[str, Any] | None = None
+
+
+def _set_sig(lib: Any, name: str, argtypes: list[Any], restype: Any) -> None:
+    try:
+        fn = getattr(lib, name)
+        fn.argtypes = argtypes
+        fn.restype = restype
+    except Exception:
+        pass
+
+
+def _bind_win32(user32: Any, gdi32: Any | None = None) -> None:
+    _set_sig(user32, "EnumWindows", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int)
+    _set_sig(user32, "GetWindowTextLengthW", [ctypes.c_void_p], ctypes.c_int)
+    _set_sig(user32, "GetWindowTextW", [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int], ctypes.c_int)
+    _set_sig(user32, "GetDesktopWindow", [], ctypes.c_void_p)
+    _set_sig(user32, "GetWindowDC", [ctypes.c_void_p], ctypes.c_void_p)
+    _set_sig(user32, "ReleaseDC", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int)
+    _set_sig(user32, "GetSystemMetrics", [ctypes.c_int], ctypes.c_int)
+    _set_sig(user32, "SetWindowDisplayAffinity", [ctypes.c_void_p, ctypes.c_uint], ctypes.c_int)
+    _set_sig(user32, "GetWindowDisplayAffinity", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)], ctypes.c_int)
+    if gdi32 is not None:
+        _set_sig(gdi32, "CreateCompatibleDC", [ctypes.c_void_p], ctypes.c_void_p)
+        _set_sig(
+            gdi32,
+            "CreateDIBSection",
+            [
+                ctypes.c_void_p,
+                ctypes.POINTER(_Win32BitmapInfoHeader),
+                ctypes.c_uint,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+                ctypes.c_uint,
+            ],
+            ctypes.c_void_p,
+        )
+        _set_sig(gdi32, "SelectObject", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p)
+        _set_sig(
+            gdi32,
+            "BitBlt",
+            [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ],
+            ctypes.c_int,
+        )
+        _set_sig(gdi32, "GdiFlush", [], ctypes.c_int)
+        _set_sig(gdi32, "DeleteObject", [ctypes.c_void_p], ctypes.c_int)
+        _set_sig(gdi32, "DeleteDC", [ctypes.c_void_p], ctypes.c_int)
+
+
+def _close_win32_dib_session() -> None:
+    global _WIN32_DIB_SESSION
+    with _WIN32_DIB_LOCK:
+        sess = _WIN32_DIB_SESSION
+        _WIN32_DIB_SESSION = None
+        if not sess:
+            return
+        gdi32 = sess["gdi32"]
+        try:
+            if sess.get("old_obj") and sess.get("mem"):
+                gdi32.SelectObject(sess["mem"], sess["old_obj"])
+        except Exception:
+            pass
+        if sess.get("bmp"):
+            gdi32.DeleteObject(sess["bmp"])
+        if sess.get("mem"):
+            gdi32.DeleteDC(sess["mem"])
+
+
+atexit.register(_close_win32_dib_session)
+
+
 def discover_win32_windows() -> list[tuple[int, str]]:
     if platform.system().lower() != "windows":
         return []
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    _bind_win32(user32)
     found: list[tuple[int, str]] = []
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -1020,7 +1183,8 @@ def discover_win32_windows() -> list[tuple[int, str]]:
         found.append((int(hwnd), buf.value))
         return True
 
-    user32.EnumWindows(_enum, 0)
+    if not user32.EnumWindows(_enum, None):
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: EnumWindows failed")
     return found
 
 
@@ -1034,75 +1198,130 @@ def apply_win32_hud_exclusion(hwnds: list[int], user32: Any | None = None) -> bo
             return False
         api = ctypes.windll.user32  # type: ignore[attr-defined]
     WDA_EXCLUDEFROMCAPTURE = 0x00000011
-    try:
-        api.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-        api.SetWindowDisplayAffinity.restype = ctypes.c_int
-        api.GetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
-        api.GetWindowDisplayAffinity.restype = ctypes.c_int
-    except Exception:
-        # Injectable test doubles may not accept ctypes signatures.
-        pass
+    _bind_win32(api)
     for hwnd in hwnds:
-        if not api.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
+        h_arg = ctypes.c_void_p(int(hwnd)) if user32 is None else int(hwnd)
+        if not api.SetWindowDisplayAffinity(h_arg, WDA_EXCLUDEFROMCAPTURE):
             return False
         affinity = ctypes.c_uint(0)
-        if not api.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity)):
+        if not api.GetWindowDisplayAffinity(h_arg, ctypes.byref(affinity)):
             return False
         if int(affinity.value) != WDA_EXCLUDEFROMCAPTURE:
             return False
     return True
 
 
-def capture_win32_dib(hud_hwnds: list[int] | None = None, user32: Any | None = None) -> bytes:
+def capture_win32_dib(
+    hud_hwnds: list[int] | None = None,
+    user32: Any | None = None,
+    gdi32: Any | None = None,
+) -> bytes:
+    """Capture Win32 desktop via persistent CreateDIBSection with 64-bit ctypes bindings."""
     if platform.system().lower() != "windows" and user32 is None:
         raise RuntimeError("Win32 DIB capture is unavailable on this OS")
     api = user32
-    gdi32 = None
+    gdi = gdi32
     if api is None:
         api = ctypes.windll.user32  # type: ignore[attr-defined]
-        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+        gdi = ctypes.windll.gdi32  # type: ignore[attr-defined]
+    _bind_win32(api, gdi)
     hwnds = list(hud_hwnds or [])
     if hwnds and not apply_win32_hud_exclusion(hwnds, api):
         raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
-    if gdi32 is None:
+    if gdi is None:
         raise RuntimeError("Win32 DIB capture is unavailable on this OS")
     hwnd = api.GetDesktopWindow()
     hdc = api.GetWindowDC(hwnd)
     if not hdc:
         raise RuntimeError("GetWindowDC failed")
-    mem = None
-    bmp = None
     try:
         width = int(api.GetSystemMetrics(0))
         height = int(api.GetSystemMetrics(1))
         if width <= 0 or height <= 0:
             raise RuntimeError("Win32 desktop has no pixels")
-        mem = gdi32.CreateCompatibleDC(hdc)
-        bmp = gdi32.CreateCompatibleBitmap(hdc, width, height)
-        gdi32.SelectObject(mem, bmp)
-        if not gdi32.BitBlt(mem, 0, 0, width, height, hdc, 0, 0, 0x00CC0020):
-            raise RuntimeError("BitBlt failed")
-        buf = (ctypes.c_char * (width * height * 4))()
-        class _BMI(ctypes.Structure):
-            _fields_ = [
-                ("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
-                ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
-                ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
-                ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
-                ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32),
-                ("biClrImportant", ctypes.c_uint32),
-            ]
-        info = _BMI(40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
-        got = gdi32.GetDIBits(mem, bmp, 0, height, buf, ctypes.byref(info), 0)
-        if got == 0:
-            raise RuntimeError("GetDIBits failed")
-        return bytes(buf)
+        nbytes = width * height * 4
+        with _WIN32_DIB_LOCK:
+            global _WIN32_DIB_SESSION
+            sess = _WIN32_DIB_SESSION
+            if (
+                sess is None
+                or sess.get("gdi32") is not gdi
+                or sess.get("width") != width
+                or sess.get("height") != height
+            ):
+                _close_win32_dib_session()
+                mem = gdi.CreateCompatibleDC(hdc)
+                if not mem:
+                    raise RuntimeError("CreateCompatibleDC failed")
+                info = _Win32BitmapInfoHeader(40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
+                bits_ptr = ctypes.c_void_p()
+                bmp = gdi.CreateDIBSection(hdc, ctypes.byref(info), 0, ctypes.byref(bits_ptr), None, 0)
+                if not bmp or not bits_ptr.value:
+                    if bmp:
+                        gdi.DeleteObject(bmp)
+                    gdi.DeleteDC(mem)
+                    raise RuntimeError("CreateDIBSection failed")
+                old_obj = gdi.SelectObject(mem, bmp)
+                if not old_obj or old_obj == ctypes.c_void_p(-1).value:
+                    gdi.DeleteObject(bmp)
+                    gdi.DeleteDC(mem)
+                    raise RuntimeError("SelectObject failed")
+                sess = {
+                    "gdi32": gdi,
+                    "mem": mem,
+                    "bmp": bmp,
+                    "old_obj": old_obj,
+                    "bits_ptr": int(bits_ptr.value),
+                    "width": width,
+                    "height": height,
+                    "nbytes": nbytes,
+                }
+                _WIN32_DIB_SESSION = sess
+            if not gdi.BitBlt(sess["mem"], 0, 0, width, height, hdc, 0, 0, 0x00CC0020):
+                raise RuntimeError("BitBlt failed")
+            gdi.GdiFlush()
+            return ctypes.string_at(sess["bits_ptr"], nbytes)
     finally:
-        if bmp:
-            gdi32.DeleteObject(bmp)
-        if mem:
-            gdi32.DeleteDC(mem)
         api.ReleaseDC(hwnd, hdc)
+
+
+_SCK_HELPER_LOCK = threading.Lock()
+
+
+def _resolve_sck_helper_bin() -> Path:
+    src = Path(__file__).with_name("macos_sck_capture.swift")
+    if not src.is_file():
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: macos_sck_capture.swift missing")
+    swiftc = shutil.which("swiftc")
+    if not swiftc:
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: swiftc unavailable")
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    out_dir = Path.home() / ".cache" / "chaos-control" / "sck"
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st_dir = out_dir.lstat()
+    if out_dir.is_symlink() or (hasattr(os, "getuid") and st_dir.st_uid != os.getuid()):
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: unsafe SCK cache directory")
+    try:
+        os.chmod(out_dir, 0o700)
+    except OSError:
+        pass
+    out_bin = out_dir / f"macos_sck_capture-{digest}"
+    with _SCK_HELPER_LOCK:
+        if out_bin.is_file() and not out_bin.is_symlink() and os.access(out_bin, os.X_OK):
+            st_bin = out_bin.lstat()
+            if not hasattr(os, "getuid") or st_bin.st_uid == os.getuid():
+                return out_bin
+        proc = subprocess.run(
+            [swiftc, "-O", "-parse-as-library", str(src), "-o", str(out_bin)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0 or not out_bin.is_file():
+            detail = (proc.stderr or proc.stdout or "").strip()[:240]
+            raise RuntimeError(f"HUD_EXCLUSION_INCOMPLETE: swiftc failed: {detail}")
+    return out_bin
 
 
 def capture_screencapturekit(
@@ -1110,16 +1329,141 @@ def capture_screencapturekit(
     hud_window_ids: list[str] | None = None,
     matched_hud_ids: list[str] | None = None,
     grabber: Callable[[], bytes] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> bytes:
-    if platform.system().lower() != "darwin" and grabber is None:
+    if platform.system().lower() != "darwin" and grabber is None and runner is None:
         raise RuntimeError("ScreenCaptureKit capture is unavailable on this OS")
-    wanted = list(hud_window_ids or [])
-    matched = list(matched_hud_ids or [])
+    wanted = [str(x).strip() for x in (hud_window_ids or []) if str(x).strip()]
+    matched = [str(x).strip() for x in (matched_hud_ids or []) if str(x).strip()]
     if wanted and set(wanted) != set(matched):
         raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
     if grabber is not None:
         return grabber()
-    raise RuntimeError("ScreenCaptureKit live grab requires a verified HUD exclusion filter")
+    for wid in wanted:
+        if not (wid.isascii() and wid.isdigit()):
+            raise RuntimeError(f"HUD_EXCLUSION_INCOMPLETE: non-numeric ScreenCaptureKit window id {wid!r}")
+    exec_fn = runner or subprocess.run
+    helper = _resolve_sck_helper_bin() if runner is None else Path("macos_sck_capture")
+    with tempfile.TemporaryDirectory(prefix="cc_sck_") as td:
+        os.chmod(td, 0o700)
+        out_path = Path(td) / "frame.bgra"
+        cmd = [str(helper), "--capture", "--output", str(out_path)]
+        if wanted:
+            cmd.extend(["--exclude-ids", ",".join(wanted)])
+        proc = exec_fn(cmd, capture_output=True, text=True, timeout=20, check=False)
+        raw_out = (proc.stdout or "").strip()
+        try:
+            meta = json.loads(raw_out.splitlines()[-1]) if raw_out else {}
+        except Exception:
+            meta = {}
+        if proc.returncode != 0 or not meta.get("ok"):
+            err_code = str(meta.get("error_code") or HUD_EXCLUSION_INCOMPLETE)
+            detail = f"{meta.get('domain', '')}:{meta.get('code', '')} {meta.get('message') or meta.get('reason') or proc.stderr or raw_out}".strip()
+            raise RuntimeError(f"{err_code}: {detail[:240]}")
+        data = out_path.read_bytes()
+        if not data:
+            raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: empty ScreenCaptureKit frame")
+        return data
+
+
+def _parse_ppm_p6(data: bytes) -> bytes:
+    """Parse binary PPM (P6) from grim into packed RGB bytes using pure stdlib."""
+    if not data.startswith(b"P6"):
+        raise RuntimeError("expected PPM P6 output from grim")
+    tokens: list[bytes] = []
+    idx = 0
+    n = len(data)
+    while len(tokens) < 4 and idx < n:
+        ch = data[idx : idx + 1]
+        if ch in b" \t\r\n":
+            idx += 1
+            continue
+        if ch == b"#":
+            nl = data.find(b"\n", idx)
+            if nl < 0:
+                break
+            idx = nl + 1
+            continue
+        end = idx
+        while end < n and data[end : end + 1] not in b" \t\r\n#":
+            end += 1
+        tokens.append(data[idx:end])
+        idx = end
+    if len(tokens) != 4 or tokens[0] != b"P6":
+        raise RuntimeError("malformed PPM P6 header")
+    width = int(tokens[1])
+    height = int(tokens[2])
+    maxval = int(tokens[3])
+    if width <= 0 or height <= 0 or maxval != 255:
+        raise RuntimeError("unsupported PPM P6 dimensions/maxval")
+    if idx < n and data[idx : idx + 1] in b" \t\r\n":
+        idx += 1
+    expected = width * height * 3
+    pixels = data[idx : idx + expected]
+    if len(pixels) != expected:
+        raise RuntimeError("truncated PPM P6 payload")
+    return pixels
+
+
+def _walk_sway_tree_huds(node: dict[str, Any], found: list[str]) -> None:
+    ntype = str(node.get("type") or "")
+    name = str(node.get("name") or "")
+    nid = node.get("id")
+    if nid is not None and ntype in {"con", "floating_con"} and ("ChaosControl" in name or name.startswith("hud-")):
+        found.append(str(nid))
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or ():
+            if isinstance(child, dict):
+                _walk_sway_tree_huds(child, found)
+
+
+def discover_wayland_hud_ids(*, swaymsg_bin: str | None = None) -> list[str]:
+    """Return live wlroots/sway container ids whose title marks a ChaosControl HUD overlay."""
+    if not os_wayland():
+        return []
+    swaymsg = swaymsg_bin or shutil.which("swaymsg")
+    if not swaymsg:
+        return []
+    proc = subprocess.run(
+        [swaymsg, "-t", "get_tree"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: swaymsg get_tree failed")
+    try:
+        tree = json.loads(proc.stdout)
+    except Exception as exc:
+        raise RuntimeError(f"HUD_EXCLUSION_INCOMPLETE: invalid swaymsg tree JSON: {exc}") from exc
+    if not isinstance(tree, dict):
+        raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: unexpected swaymsg tree root")
+    found: list[str] = []
+    _walk_sway_tree_huds(tree, found)
+    return found
+
+
+def _read_wayland_portal_token() -> str:
+    try:
+        from shaft_mcp_bridge import WaylandPortalTokenStore
+
+        return WaylandPortalTokenStore().load_token()
+    except Exception:
+        return ""
+
+
+def _grim_capture_rgb(grim_bin: str) -> bytes:
+    proc = subprocess.run(
+        [grim_bin, "-t", "ppm", "-"],
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()[:200]
+        raise RuntimeError(f"grim capture failed: {detail}")
+    return _parse_ppm_p6(proc.stdout)
 
 
 def capture_wayland_pipewire(
@@ -1130,12 +1474,47 @@ def capture_wayland_pipewire(
 ) -> bytes:
     if not os_wayland() and grabber is None:
         raise RuntimeError("WAYLAND_DISPLAY is unset")
-    wanted = list(hud_window_ids or [])
-    matched = list(matched_hud_ids or [])
+    wanted = [str(x).strip() for x in (hud_window_ids or []) if str(x).strip()]
+    matched = [str(x).strip() for x in (matched_hud_ids or []) if str(x).strip()]
     if wanted and set(wanted) != set(matched):
         raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
     if grabber is not None:
-        if wanted and set(wanted) != set(matched):
-            raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
         return grabber()
-    raise RuntimeError("Wayland PipeWire live grab requires a warm ScreenCast session")
+    grim = shutil.which("grim")
+    swaymsg = shutil.which("swaymsg")
+    if grim and swaymsg:
+        live_ids = discover_wayland_hud_ids(swaymsg_bin=swaymsg)
+        if wanted and not set(wanted).issubset(set(live_ids)):
+            raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: unmatched Wayland HUD id")
+        target_ids = sorted(set(live_ids))
+        hidden: list[str] = []
+        try:
+            for cid in target_ids:
+                res = subprocess.run(
+                    [swaymsg, f"[con_id={cid}]", "move", "scratchpad"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError("HUD_EXCLUSION_INCOMPLETE: swaymsg scratchpad move failed")
+                hidden.append(cid)
+            if hidden:
+                time.sleep(0.05)
+            return _grim_capture_rgb(grim)
+        finally:
+            for cid in hidden:
+                try:
+                    subprocess.run(
+                        [swaymsg, f"[con_id={cid}]", "scratchpad", "show"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+    if _read_wayland_portal_token():
+        raise RuntimeError("Wayland PipeWire live grab requires a warm ScreenCast session (restore_token present)")
+    raise RuntimeError("Wayland PipeWire live grab requires a warm ScreenCast session (no restore_token)")

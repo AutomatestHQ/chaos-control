@@ -553,3 +553,179 @@ print(json.dumps({"pre_ids": pre_ids, "post_ids": post_ids, "raw_hits": raw_hits
         self.assertFalse(data["reg_hud"]["zero_copy"], data)
         self.assertFalse(data["oob_hud"]["ok"], data)
         self.assertEqual(data["oob_hud"]["error_code"], "CAPTURE_UNAVAILABLE", data)
+
+    def test_win32_dib_section_64bit_signatures_and_reuse(self) -> None:
+        import ctypes
+
+        class _Sig:
+            def __init__(self, fn):
+                self._fn = fn
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._fn(*args)
+
+        buf = (ctypes.c_ubyte * 16)(*range(16))
+        calls = {"create_dib": 0, "blt": 0, "flush": 0, "delete_obj": 0, "delete_dc": 0}
+
+        class FakeUser32:
+            def __init__(self) -> None:
+                self.affinity: dict[int, int] = {}
+                self.GetDesktopWindow = _Sig(lambda: 0x100000001)
+                self.GetWindowDC = _Sig(lambda _h: 0x200000002)
+                self.ReleaseDC = _Sig(lambda _h, _dc: 1)
+                self.GetSystemMetrics = _Sig(lambda _i: 2)
+                self.EnumWindows = _Sig(lambda _cb, _lp: 1)
+                self.GetWindowTextLengthW = _Sig(lambda _h: 0)
+                self.GetWindowTextW = _Sig(lambda _h, _b, _n: 0)
+                self.SetWindowDisplayAffinity = _Sig(self._set_aff)
+                self.GetWindowDisplayAffinity = _Sig(self._get_aff)
+
+            def _set_aff(self, hwnd: int, val: int) -> int:
+                self.affinity[int(hwnd)] = int(val)
+                return 1
+
+            def _get_aff(self, hwnd: int, ptr: object) -> int:
+                ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint)).contents.value = self.affinity.get(int(hwnd), 0)
+                return 1
+
+        class FakeGdi32:
+            def __init__(self) -> None:
+                self.CreateCompatibleDC = _Sig(lambda _hdc: 0x300000003)
+                self.CreateDIBSection = _Sig(self._create_dib)
+                self.SelectObject = _Sig(lambda _dc, _obj: 0x400000004)
+                self.BitBlt = _Sig(self._blt)
+                self.GdiFlush = _Sig(self._flush)
+                self.DeleteObject = _Sig(self._del_obj)
+                self.DeleteDC = _Sig(self._del_dc)
+
+            def _create_dib(self, _hdc, _bmi, _usage, bits_out, _sec, _off):
+                calls["create_dib"] += 1
+                ctypes.cast(bits_out, ctypes.POINTER(ctypes.c_void_p)).contents.value = ctypes.addressof(buf)
+                return 0x500000005
+
+            def _blt(self, *_args):
+                calls["blt"] += 1
+                return 1
+
+            def _flush(self):
+                calls["flush"] += 1
+                return 1
+
+            def _del_obj(self, _obj):
+                calls["delete_obj"] += 1
+                return 1
+
+            def _del_dc(self, _dc):
+                calls["delete_dc"] += 1
+                return 1
+
+        u32 = FakeUser32()
+        g32 = FakeGdi32()
+        try:
+            f1 = capture_driver.capture_win32_dib([0x600000006], user32=u32, gdi32=g32)
+            f2 = capture_driver.capture_win32_dib([0x600000006], user32=u32, gdi32=g32)
+        finally:
+            capture_driver._close_win32_dib_session()
+        self.assertEqual(f1, bytes(range(16)))
+        self.assertEqual(f2, bytes(range(16)))
+        self.assertEqual(calls["create_dib"], 1)
+        self.assertEqual(calls["blt"], 2)
+        self.assertEqual(calls["flush"], 2)
+        self.assertEqual(calls["delete_obj"], 1)
+        self.assertEqual(calls["delete_dc"], 1)
+        self.assertEqual(u32.GetDesktopWindow.restype, ctypes.c_void_p)
+        self.assertEqual(g32.CreateDIBSection.restype, ctypes.c_void_p)
+        self.assertEqual(g32.BitBlt.argtypes[0], ctypes.c_void_p)
+
+    def test_sck_wrapper_and_wayland_ppm_helpers(self) -> None:
+        import subprocess
+        from pathlib import Path
+
+        with self.assertRaises(RuntimeError) as non_num:
+            capture_driver.capture_screencapturekit(
+                hud_window_ids=["hud-symbolic"],
+                matched_hud_ids=["hud-symbolic"],
+                runner=lambda *a, **k: subprocess.CompletedProcess(a[0], 0, '{"ok":true}', ""),
+            )
+        self.assertIn("HUD_EXCLUSION_INCOMPLETE", str(non_num.exception))
+
+        def _tcc_denied(cmd, **_kw):
+            return subprocess.CompletedProcess(
+                cmd,
+                2,
+                json.dumps({
+                    "ok": False,
+                    "error_code": "HUD_EXCLUSION_INCOMPLETE",
+                    "domain": "com.apple.ScreenCaptureKit.SCStreamErrorDomain",
+                    "code": -3801,
+                    "message": "TCC denied",
+                }),
+                "",
+            )
+
+        with self.assertRaises(RuntimeError) as tcc_exc:
+            capture_driver.capture_screencapturekit(
+                hud_window_ids=["42"],
+                matched_hud_ids=["42"],
+                runner=_tcc_denied,
+            )
+        self.assertIn("HUD_EXCLUSION_INCOMPLETE", str(tcc_exc.exception))
+        self.assertIn("-3801", str(tcc_exc.exception))
+
+        def _sck_ok(cmd, **_kw):
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_bytes(b"\x01\x02\x03\xff")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "bytes": 4}), "")
+
+        self.assertEqual(
+            capture_driver.capture_screencapturekit(hud_window_ids=["42"], matched_hud_ids=["42"], runner=_sck_ok),
+            b"\x01\x02\x03\xff",
+        )
+
+        # PPM P6 parser + sway tree HUD discovery
+        ppm = b"P6\n# comment\n2 1\n255\n\xff\x00\xff\x00\x00\x00"
+        self.assertEqual(capture_driver._parse_ppm_p6(ppm), b"\xff\x00\xff\x00\x00\x00")
+        with self.assertRaises(RuntimeError):
+            capture_driver._parse_ppm_p6(b"P3\n1 1\n255\n0 0 0")
+        with self.assertRaises(RuntimeError):
+            capture_driver._parse_ppm_p6(b"P6\n2 2\n255\nshort")
+
+        tree = {
+            "id": 1,
+            "type": "root",
+            "name": "root",
+            "nodes": [
+                {"id": 9, "type": "workspace", "name": "ChaosControl", "nodes": []},
+                {"id": 2, "type": "con", "name": "Editor", "nodes": []},
+                {"id": 3, "type": "con", "name": "ChaosControl HUD", "floating_nodes": []},
+            ],
+            "floating_nodes": [{"id": 4, "type": "floating_con", "name": "hud-pill", "nodes": []}],
+        }
+        found: list[str] = []
+        capture_driver._walk_sway_tree_huds(tree, found)
+        self.assertEqual(found, ["3", "4"])
+
+        # Explicit wayland-pipewire backend must NOT be hijacked onto X11 when DISPLAY is set.
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}, clear=False):
+            hijack_check = capture_driver.CaptureDriver(
+                backend="wayland-pipewire",
+                hud_window_ids=["hud-missing"],
+                matched_hud_ids=[],
+            ).capture()
+        self.assertFalse(hijack_check["ok"])
+        self.assertEqual(hijack_check["error_code"], "HUD_EXCLUSION_INCOMPLETE")
+
+        # swaymsg failure must fail closed rather than returning []
+        with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=False), mock.patch.object(
+            capture_driver.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["swaymsg"], 1, "", "IPC failed"),
+        ):
+            with self.assertRaises(RuntimeError) as sw_err:
+                capture_driver.discover_wayland_hud_ids(swaymsg_bin="swaymsg")
+        self.assertIn("HUD_EXCLUSION_INCOMPLETE", str(sw_err.exception))
