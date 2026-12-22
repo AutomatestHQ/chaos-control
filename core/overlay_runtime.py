@@ -44,6 +44,14 @@ def overlay_dir(env: dict[str, str] | None = None) -> Path:
     return Path.home() / ".chaos-control" / "overlay"
 
 
+def _overlay_usable(env: dict[str, str] | None = None) -> bool:
+    root = overlay_dir(env)
+    try:
+        return not root.is_symlink()
+    except OSError:
+        return False
+
+
 def workspace_root(env: dict[str, str] | None = None) -> Path | None:
     source = env if env is not None else os.environ
     raw = str(source.get(ENV_WORKSPACE) or "").strip()
@@ -70,21 +78,41 @@ def _sanitize_id(raw: object) -> str:
     return "".join(out)
 
 
+_PERSONAL_PATH_RE = None
+
+
+def _personal_path_re():
+    global _PERSONAL_PATH_RE
+    if _PERSONAL_PATH_RE is None:
+        import re
+
+        _PERSONAL_PATH_RE = re.compile(r"(?:/home/|/media/|/Users/)[^\s]+")
+    return _PERSONAL_PATH_RE
+
+
 def _redact(text: str) -> str:
     try:
-        from core.learning_engine import scrub_sensitive_telemetry
+        from core.learning_engine import _INLINE_KV_SECRET_RE, scrub_sensitive_telemetry
 
         cleaned = scrub_sensitive_telemetry(text)
         text = cleaned if isinstance(cleaned, str) else ""
-        lowered = text.lower()
-        if "private key" in lowered or "bearer " in lowered or "api_key" in lowered:
-            return "[REDACTED]"
-        return text
+        text = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
     except Exception:
-        lowered = text.lower()
-        if "private key" in lowered or "bearer " in lowered or "api_key" in lowered:
-            return "[REDACTED]"
-        return text
+        pass
+    text = _personal_path_re().sub("[REDACTED_PATH]", text)
+    lowered = text.lower()
+    if (
+        "private key" in lowered
+        or "bearer " in lowered
+        or "api_key" in lowered
+        or "password=" in lowered
+        or "passwd=" in lowered
+        or "/home/" in lowered
+        or "/media/" in lowered
+        or "/users/" in lowered
+    ):
+        return "[REDACTED]"
+    return text
 
 
 def _cap(text: str, limit: int = MAX_PREVIEW_CHARS) -> str:
@@ -123,7 +151,7 @@ def _read_state(env: dict[str, str] | None = None) -> dict[str, Any]:
     path = _state_path(env)
     base = _empty_state()
     try:
-        if path.is_symlink() or not path.is_file():
+        if not _overlay_usable(env) or path.is_symlink() or not path.is_file():
             return base
         size = path.stat().st_size
         if size <= 0 or size > MAX_STATE_BYTES:
@@ -157,7 +185,7 @@ def _write_state(state: dict[str, Any], env: dict[str, str] | None = None) -> bo
     root = overlay_dir(env)
     path = _state_path(env)
     try:
-        if root.is_symlink() or path.is_symlink():
+        if not _overlay_usable(env) or root.is_symlink() or path.is_symlink():
             return False
         root.mkdir(parents=True, mode=0o700, exist_ok=True)
         body = json.dumps(state, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -283,6 +311,8 @@ def _snapshot_dir(snapshot_id: str, env: dict[str, str] | None = None) -> Path:
 
 
 def capture_shadow(env: dict[str, str] | None = None) -> str:
+    if not _overlay_usable(env):
+        return ""
     root = workspace_root(env)
     if root is None:
         return ""
@@ -351,6 +381,9 @@ def hud_fields(*, preview_limit: int = MAX_PREVIEW_CHARS, env: dict[str, str] | 
     live_diff = None if stored_visible else _live_workspace_diff(env)
     if isinstance(live_diff, dict):
         diff = live_diff
+    if not snapshot_id and workspace_root(env) is not None:
+        snapshot_id = _sanitize_id(capture_shadow(env))
+        state = _read_state(env)
     fields: dict[str, Any] = {
         "diff_state": {
             "added": max(0, int(diff.get("added") or 0)),
@@ -483,7 +516,9 @@ def _cancel_child(step: dict[str, Any], env: dict[str, str] | None) -> dict[str,
     pid = int(meta.get("pid") or 0)
     if pid == os.getpid() or pid == os.getppid():
         return {"ok": False, "cmd": "subordinate.cancel", "error_code": "PARENT_STOP_FORBIDDEN"}
-    if pid > 1 and _pid_alive(pid):
+    if pid <= 1:
+        return {"ok": False, "cmd": "subordinate.cancel", "error_code": "CHILD_PID_UNAVAILABLE"}
+    if _pid_alive(pid):
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:

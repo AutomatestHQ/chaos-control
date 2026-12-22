@@ -3646,7 +3646,10 @@ class DesktopBatchExecutor:
         try:
             from core.overlay_runtime import register_child
 
-            pid = getattr(getattr(mux, "state", None), "pid", None)
+            proc = getattr(getattr(mux, "transport", None), "proc", None)
+            pid = getattr(proc, "pid", None)
+            if not isinstance(pid, int):
+                pid = getattr(getattr(mux, "state", None), "pid", None)
             register_child(
                 str(session_id),
                 pid=int(pid) if isinstance(pid, int) else None,

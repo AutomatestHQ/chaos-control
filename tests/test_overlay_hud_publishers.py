@@ -63,7 +63,7 @@ class OverlayHudPublisherTests(unittest.TestCase):
         )
 
     def test_status_json_publishes_redacted_overlay_fields(self) -> None:
-        secret = "BEGIN PRIVATE KEY\n" + ("A" * 80)
+        secret = "BEGIN " + "PRIVATE KEY\n" + ("A" * 80)
         note_diff(
             added=2,
             changed=1,
@@ -200,6 +200,97 @@ class OverlayHudPublisherTests(unittest.TestCase):
             hud = snapshot()
             self.assertTrue(hud["subordinate"]["action_capability"])  # type: ignore[index]
             self.assertEqual(hud["subordinate"]["snapshot_id"], snapshot_id)  # type: ignore[index]
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=3)
+
+    def test_overlay_dir_symlink_fails_closed(self) -> None:
+        real = self.root / "real-overlay"
+        real.mkdir()
+        (real / "state.json").write_text(
+            '{"diff_state":{"added":3,"changed":0,"removed":0,"preview":"FROMREAL","recovery_note":""}}',
+            encoding="utf-8",
+        )
+        link = self.root / "overlay-link"
+        link.symlink_to(real)
+        os.environ["CHAOS_CONTROL_OVERLAY_DIR"] = str(link)
+        snap = snapshot()
+        self.assertEqual(snap["diff_state"]["added"], 0)  # type: ignore[index]
+        self.assertNotIn("FROMREAL", snap["diff_state"]["preview"])  # type: ignore[index]
+
+    def test_hud_redacts_password_and_personal_path(self) -> None:
+        note_diff(preview="password=hunter2 path=/home/example/secret.txt", recovery_note="")
+        snap = snapshot()
+        blob = json.dumps(snap)
+        self.assertNotIn("hunter2", blob)
+        self.assertNotIn("/home/example/secret.txt", blob)
+        published = json.loads(self.hud.read_text(encoding="utf-8"))
+        published_blob = json.dumps(published)
+        self.assertNotIn("hunter2", published_blob)
+        self.assertNotIn("/home/example/secret.txt", published_blob)
+
+    def test_live_status_captures_shadow_for_restore(self) -> None:
+        target = self.workspace / "note.txt"
+        target.write_text("before", encoding="utf-8")
+        hud = snapshot()
+        snapshot_id = hud["subordinate"]["snapshot_id"]  # type: ignore[index]
+        self.assertTrue(snapshot_id)
+        target.write_text("after", encoding="utf-8")
+        restored = self._executor().execute_step(
+            {
+                "cmd": "workspace.shadow_restore",
+                "snapshot_id": snapshot_id,
+                "transport": "mtls-1.3-spki",
+            }
+        )
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(target.read_text(encoding="utf-8"), "before")
+
+    def test_live_acp_cancel_stops_worker_pid(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            class _Proc:
+                pid = child.pid
+
+            class _Transport:
+                proc = _Proc()
+
+            class _State:
+                status = "ACTIVE"
+                pid = child.pid
+
+            class _Mux:
+                transport = _Transport()
+                state = _State()
+
+                def start(self, cwd: str) -> str:
+                    return "sess-live"
+
+            class _Runtime:
+                def open_acp_worker(self, profile, lease, *, transport=None):
+                    return _Mux()
+
+            exe = self._executor()
+            exe.acp_runtime = _Runtime()
+            started = exe._run_acp_worker("opencode", {"cwd": str(self.workspace)})
+            self.assertTrue(started["ok"], started)
+            hud = snapshot()
+            self.assertEqual(hud["subordinate"]["child_id"], "sess-live")  # type: ignore[index]
+            cancelled = exe.execute_step(
+                {
+                    "cmd": "subordinate.cancel",
+                    "child_id": "sess-live",
+                    "parent_session_id": "rog",
+                    "transport": "mtls-1.3-spki",
+                    "parent_stop": False,
+                }
+            )
+            self.assertTrue(cancelled["ok"], cancelled)
+            deadline = time.time() + 3
+            while child.poll() is None and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertIsNotNone(child.poll())
         finally:
             if child.poll() is None:
                 child.kill()
