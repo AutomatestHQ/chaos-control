@@ -2132,9 +2132,12 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "key",
     "keyevent",
     "long_press",
+    "memfs.recompile",
+    "otel.loop_halt",
     "overlay.annotate",
     "shaft.call_tool",
     "shell",
+    "subordinate.cancel",
     "tap",
     "type",
     "ui.double_tap",
@@ -2146,6 +2149,7 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "ui.replace_text",
     "ui.tap",
     "ui.type",
+    "workspace.shadow_restore",
 })
 
 
@@ -2208,7 +2212,17 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
         if not scmd:
             raise ValueError(f"CWE78_CMD_REJECTED: missing 'cmd' in {label}")
         scmd_l = scmd.lower()
-        if scmd_l.startswith(("browser.", "desktop.", "shaft.")) or scmd_l == "cli.exec_scoped":
+        if (
+            scmd_l.startswith(("browser.", "desktop.", "shaft."))
+            or scmd_l
+            in {
+                "cli.exec_scoped",
+                "subordinate.cancel",
+                "workspace.shadow_restore",
+                "memfs.recompile",
+                "otel.loop_halt",
+            }
+        ):
             raise ValueError(f"SLOT_CMD_FORBIDDEN: desktop command '{scmd}' forbidden on mobile slot in {label}")
         if scmd not in _FALLBACK_ALLOWED_MOBILE_V3:
             raise ValueError(f"CWE78_CMD_REJECTED: disallowed command '{scmd}' in {label}")

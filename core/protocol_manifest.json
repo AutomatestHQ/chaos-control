@@ -13,15 +13,15 @@
     "window_list"
   ],
   "totals": {
-    "tool_specs": 71,
+    "tool_specs": 75,
     "shared_v3_commands": 38,
-    "desktop_only_v3_commands": 26,
+    "desktop_only_v3_commands": 30,
     "campaign_tools": 7,
-    "desktop_allowed_v3_commands": 64,
+    "desktop_allowed_v3_commands": 68,
     "mobile_phase0_readonly_ops": 22,
     "desktop_readonly_extra_ops": 13,
     "phase0_readonly_ops": 35,
-    "mutating_ops": 34,
+    "mutating_ops": 38,
     "risk_readonly_cmds": 28,
     "legacy_denied_mutating_ops": 5
   },
@@ -88,11 +88,15 @@
       "desktop.readiness",
       "desktop.reconcile_fingerprint",
       "desktop.window_list",
+      "memfs.recompile",
+      "otel.loop_halt",
       "overlay.annotate",
       "shaft.call_tool",
       "shaft.describe_tool",
       "shaft.find_tools",
-      "shaft.list_toolsets"
+      "shaft.list_toolsets",
+      "subordinate.cancel",
+      "workspace.shadow_restore"
     ],
     "DESKTOP_ALLOWED_V3_COMMANDS": [
       "app.deeplink",
@@ -125,6 +129,8 @@
       "guide.clear",
       "key",
       "launch",
+      "memfs.recompile",
+      "otel.loop_halt",
       "overlay.annotate",
       "ping",
       "screenshot",
@@ -136,6 +142,7 @@
       "shaft.list_toolsets",
       "start_bg",
       "stop_bg",
+      "subordinate.cancel",
       "swipe",
       "tap",
       "tree",
@@ -158,7 +165,8 @@
       "ui.wait_idle",
       "ui.wait_ms",
       "ui.wait_tree_settle",
-      "wait_ms"
+      "wait_ms",
+      "workspace.shadow_restore"
     ],
     "MOBILE_PHASE0_READONLY_OPS": [
       "app.launch",
@@ -257,9 +265,12 @@
       "key",
       "keyevent",
       "long_press",
+      "memfs.recompile",
+      "otel.loop_halt",
       "overlay.annotate",
       "shaft.call_tool",
       "shell",
+      "subordinate.cancel",
       "tap",
       "type",
       "ui.double_tap",
@@ -270,7 +281,8 @@
       "ui.paste_text",
       "ui.replace_text",
       "ui.tap",
-      "ui.type"
+      "ui.type",
+      "workspace.shadow_restore"
     ],
     "RISK_READONLY_CMDS": [
       "browser.dom",
@@ -806,6 +818,32 @@
       "risk_tier": "high"
     },
     {
+      "name": "memfs.recompile",
+      "slot_scope": "desktop",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": true,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "low"
+    },
+    {
+      "name": "otel.loop_halt",
+      "slot_scope": "desktop",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": true,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "high"
+    },
+    {
       "name": "overlay.annotate",
       "slot_scope": "desktop",
       "in_v3_allowlist": true,
@@ -999,6 +1037,19 @@
       "delegates_to_shaft_mcp": false,
       "risk_readonly": true,
       "risk_tier": "none"
+    },
+    {
+      "name": "subordinate.cancel",
+      "slot_scope": "desktop",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": true,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "high"
     },
     {
       "name": "swipe",
@@ -1298,6 +1349,19 @@
       "delegates_to_shaft_mcp": false,
       "risk_readonly": false,
       "risk_tier": "none"
+    },
+    {
+      "name": "workspace.shadow_restore",
+      "slot_scope": "desktop",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": true,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "high"
     }
   ]
 }

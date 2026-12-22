@@ -3643,6 +3643,17 @@ class DesktopBatchExecutor:
         status = getattr(getattr(mux, "state", None), "status", None)
         if not session_id or status != "ACTIVE":
             raise cc.ChaosSecurityError("ACP_SESSION_FAILED", "ACP worker mux did not enter an active session")
+        try:
+            from core.overlay_runtime import register_child
+
+            pid = getattr(getattr(mux, "state", None), "pid", None)
+            register_child(
+                str(session_id),
+                pid=int(pid) if isinstance(pid, int) else None,
+                parent_session_id=str(getattr(self, "nickname", "") or "desktop"),
+            )
+        except Exception:
+            pass
         return {
             "ok": True,
             "cmd": "cli.exec_scoped",
@@ -3962,6 +3973,9 @@ class DesktopBatchExecutor:
         return next_step, meta
 
     def execute_step(self, step: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(step, dict) and not step.get("cmd") and step.get("op"):
+            step = dict(step)
+            step["cmd"] = step.get("op")
         replayed, cache_meta = self._replay_playbook_for_step(step)
         lease = getattr(self, "_active_lease", None)
         allowed_sub = getattr(lease, "allowed_sub_actions", ()) if lease is not None else ()
@@ -3995,10 +4009,41 @@ class DesktopBatchExecutor:
         if cache_meta is not None and isinstance(result, dict):
             result = dict(result)
             result["playbook_cache"] = cache_meta
+        try:
+            from core.overlay_runtime import note_tool
+
+            note_tool(str((result or {}).get("cmd") or replayed.get("cmd") or ""))
+        except Exception:
+            pass
         return result
 
     def _execute_step_uncached(self, step: dict[str, Any]) -> dict[str, Any]:
         self.last_activity_monotonic = time.monotonic()
+        cmd_early = str(step.get("cmd") or step.get("op") or "").strip()
+        try:
+            from core.overlay_runtime import OVERLAY_CMDS, handle_overlay_step, loop_halted
+
+            if loop_halted() and cmd_early not in OVERLAY_CMDS and cmd_early != "ping":
+                return {
+                    "ok": False,
+                    "cmd": cmd_early,
+                    "error_code": "LOOP_HALTED",
+                    "error": "Local OTel loop halt is active",
+                }
+            if cmd_early in OVERLAY_CMDS:
+                overlay_env = dict(os.environ)
+                roots = list(getattr(self, "allowed_workspace_roots", None) or [])
+                if roots and not str(overlay_env.get("CHAOS_CONTROL_OVERLAY_WORKSPACE") or "").strip():
+                    overlay_env["CHAOS_CONTROL_OVERLAY_WORKSPACE"] = str(roots[0])
+                return handle_overlay_step(step, overlay_env)
+        except Exception as exc:
+            if cmd_early in {
+                "subordinate.cancel",
+                "workspace.shadow_restore",
+                "memfs.recompile",
+                "otel.loop_halt",
+            }:
+                return {"ok": False, "cmd": cmd_early, "error_code": type(exc).__name__}
         if self._secrets_dir is not None:
             self.reload_blocked_apps()
         try:

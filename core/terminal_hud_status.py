@@ -1,8 +1,10 @@
 """Secret-free fields ChaosTerminal pills read from Control --status-json.
 
-One-to-one with Terminal issues 141-145. Counts live on a 4 KiB file when
-CHAOS_CONTROL_HUD_STATUS_FILE is set, and in this process either way.
-Missing measurements stay at zero with sampled false. No paths or secrets.
+One-to-one with Terminal issues 141-145 and overlay fields for 147-150.
+Counts live on a 4 KiB file when CHAOS_CONTROL_HUD_STATUS_FILE is set, and
+in this process either way. Missing measurements stay at zero with sampled
+false. Overlay previews stay at or under 2000 chars and the file stays
+within the Terminal 4096-char parser cap. No paths or secrets.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from pathlib import Path
 ENV_STATUS_FILE = "CHAOS_CONTROL_HUD_STATUS_FILE"
 MAX_STATUS_BYTES = 4096
 TIERS = frozenset({"kernel_sandbox", "sandbox", "host"})
+MAX_PREVIEW_CHARS = 2000
 
 _MEMORY: dict[str, object] = {}
 _LOCK = threading.Lock()
@@ -107,6 +110,35 @@ def _store(merged: dict[str, object], env: dict[str, str] | None = None) -> None
         return
 
 
+def _overlay_fields(preview_limit: int, env: dict[str, str] | None = None) -> dict[str, object]:
+    try:
+        from core.overlay_runtime import hud_fields
+
+        fields = hud_fields(preview_limit=preview_limit, env=env)
+        return fields if isinstance(fields, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fit_status(merged: dict[str, object]) -> dict[str, object]:
+    body = json.dumps(merged, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(body) <= MAX_STATUS_BYTES:
+        return merged
+    diff = merged.get("diff_state")
+    if isinstance(diff, dict):
+        preview = str(diff.get("preview") or "")
+        note = str(diff.get("recovery_note") or "")
+        while len(body) > MAX_STATUS_BYTES and (preview or note):
+            if len(preview) >= len(note) and preview:
+                preview = preview[: max(0, len(preview) - 32)]
+            elif note:
+                note = note[: max(0, len(note) - 32)]
+            diff["preview"] = preview
+            diff["recovery_note"] = note
+            body = json.dumps(merged, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return merged
+
+
 def _merged(env: dict[str, str] | None = None) -> dict[str, object]:
     base = _base()
     stored = dict(_MEMORY)
@@ -131,11 +163,17 @@ def _merged(env: dict[str, str] | None = None) -> dict[str, object]:
             count = 0
         kernel["violations"] = count
         base["sandbox_violations"] = count
-    return base
+    overlay = _overlay_fields(MAX_PREVIEW_CHARS, env)
+    for key in ("diff_state", "memfs", "otel", "subordinate"):
+        if key in overlay:
+            base[key] = overlay[key]
+    return _fit_status(base)
 
 
 def snapshot(env: dict[str, str] | None = None) -> dict[str, object]:
-    return _merged(env)
+    merged = _merged(env)
+    _store(merged, env)
+    return merged
 
 
 def _update(mutator, env: dict[str, str] | None = None) -> None:
