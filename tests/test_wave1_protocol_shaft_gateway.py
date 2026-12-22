@@ -104,11 +104,11 @@ class Wave1ProtocolManifestTests(unittest.TestCase):
     def test_manifest_counts_and_codegen_check(self) -> None:
         manifest = json.loads((REPO_ROOT / "core" / "protocol_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], "4.1")
-        self.assertEqual(len(tr.TOOL_SPECS), 75)
-        self.assertEqual(len(cc.SHARED_V3_COMMANDS), 38)
+        self.assertEqual(len(tr.TOOL_SPECS), 76)
+        self.assertEqual(len(cc.SHARED_V3_COMMANDS), 39)
         self.assertEqual(len(cc.DESKTOP_ONLY_V3_COMMANDS), 30)
-        self.assertEqual(len(cc.DESKTOP_ALLOWED_V3_COMMANDS), 68)
-        self.assertEqual(len(cc.MOBILE_PHASE0_READONLY_OPS), 22)
+        self.assertEqual(len(cc.DESKTOP_ALLOWED_V3_COMMANDS), 69)
+        self.assertEqual(len(cc.MOBILE_PHASE0_READONLY_OPS), 23)
         self.assertEqual(len(cc.DESKTOP_READONLY_EXTRA_OPS), 13)
         self.assertEqual(len(cc.MUTATING_OPS), 38)
 
