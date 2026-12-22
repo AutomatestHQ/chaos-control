@@ -324,7 +324,7 @@ public final class ChaosAccessibilityService extends AccessibilityService {
 
                 case "screenshot":
                 case "ui.screenshot":
-                    try:
+                    try {
                         String profileArg = req.isNull("profile") ? "balanced" : req.optString("profile", "balanced");
                         resp = captureScreenshotCompat(profileArg);
                     } catch (IllegalArgumentException iae) {

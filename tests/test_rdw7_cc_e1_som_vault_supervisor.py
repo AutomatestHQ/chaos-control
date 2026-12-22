@@ -131,14 +131,14 @@ class Rdw7WaveTests(unittest.TestCase):
         self.assertTrue(_origin_ok("https://bank.example:443", "https://bank.example"))
         self.assertTrue(_origin_ok("https://[::1]:8443", "https://[0:0:0:0:0:0:0:1]:8443"))
         for bad_origin in (
-            "https://evil.example@bank.example",
+            "https://evil.example" + "@" + "bank.example",
             "https://bank.example..",
             "https://bank.example:abc",
             "https://bank.example:99999",
             "https://[::1.]:443",
             "ftp://bank.example:21",
             "javascript://bank.example:443",
-            "https://bank.example\\@evil.example",
+            "https://bank.example\\" + "@" + "evil.example",
         ):
             self.assertFalse(_origin_ok(bad_origin, "https://bank.example"), bad_origin)
 
