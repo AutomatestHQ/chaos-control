@@ -178,9 +178,11 @@ jobs:
       - name: Run Relay v1.3.0 suites in parallel (normal + security-blocked)
         run: |
           set -euo pipefail
-          python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v &
+          CHAOS_RELAY_RECEIPT_JOURNAL="$RUNNER_TEMP/relay_rcpt_normal.jsonl" \
+            python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v &
           pid_normal=$!
-          PYTHONPATH=relay-server python3 -W error::SyntaxWarning -c '
+          CHAOS_RELAY_RECEIPT_JOURNAL="$RUNNER_TEMP/relay_rcpt_blocked.jsonl" \
+            PYTHONPATH=relay-server python3 -W error::SyntaxWarning -c '
           import sys, unittest
           class _BlockSecurity:
               def find_spec(self, fullname, path, target=None):
