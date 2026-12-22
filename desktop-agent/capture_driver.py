@@ -9,6 +9,7 @@ import hashlib
 import os
 import platform
 import threading
+import time
 from typing import Any, Callable
 
 HUD_EXCLUSION_INCOMPLETE = "HUD_EXCLUSION_INCOMPLETE"
@@ -115,6 +116,17 @@ def _bind_x11(x11: Any) -> None:
         ctypes.POINTER(_XWindowAttributes),
     ]
     x11.XGetWindowAttributes.restype = ctypes.c_int
+    x11.XTranslateCoordinates.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    x11.XTranslateCoordinates.restype = ctypes.c_int
 
 
 def discover_x11_hud_ids() -> list[str]:
@@ -203,6 +215,104 @@ def unmap_x11_hud_windows(window_ids: list[str]) -> list[str]:
         x11.XCloseDisplay(display)
 
 
+def x11_hud_root_rects(window_ids: list[str]) -> list[tuple[int, int, int, int]]:
+    """Return root-relative HUD rectangles as (x, y, width, height)."""
+    if not window_ids or not os.environ.get("DISPLAY"):
+        return []
+    libname = ctypes.util.find_library("X11")
+    if not libname:
+        raise RuntimeError("libX11 is unavailable")
+    x11 = ctypes.cdll.LoadLibrary(libname)
+    _bind_x11(x11)
+    display = x11.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("XOpenDisplay failed")
+    rects: list[tuple[int, int, int, int]] = []
+    try:
+        screen = x11.XDefaultScreen(display)
+        root = x11.XRootWindow(display, screen)
+        for raw in window_ids:
+            win = int(raw)
+            attrs = _XWindowAttributes()
+            if not x11.XGetWindowAttributes(display, win, ctypes.byref(attrs)):
+                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+            dest_x = ctypes.c_int()
+            dest_y = ctypes.c_int()
+            child = ctypes.c_ulong()
+            if not x11.XTranslateCoordinates(
+                display, win, root, 0, 0, ctypes.byref(dest_x), ctypes.byref(dest_y), ctypes.byref(child)
+            ):
+                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+            rects.append((int(dest_x.value), int(dest_y.value), int(attrs.width), int(attrs.height)))
+        return rects
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def _x11_screen_size() -> tuple[int, int]:
+    libname = ctypes.util.find_library("X11")
+    if not libname:
+        raise RuntimeError("libX11 is unavailable")
+    x11 = ctypes.cdll.LoadLibrary(libname)
+    _bind_x11(x11)
+    display = x11.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("XOpenDisplay failed")
+    try:
+        screen = x11.XDefaultScreen(display)
+        return int(x11.XDisplayWidth(display, screen)), int(x11.XDisplayHeight(display, screen))
+    finally:
+        x11.XCloseDisplay(display)
+
+
+def _sample_hud_rects(frame: bytes, rects: list[tuple[int, int, int, int]], width: int, height: int) -> list[bytes]:
+    if width <= 0 or height <= 0 or len(frame) < width * height:
+        return []
+    bpp = len(frame) // (width * height)
+    if bpp < 3 or len(frame) != width * height * bpp:
+        return []
+    samples: list[bytes] = []
+    stride = width * bpp
+    for x, y, rect_w, rect_h in rects:
+        left = max(0, x)
+        top = max(0, y)
+        right = min(width, x + max(0, rect_w))
+        bottom = min(height, y + max(0, rect_h))
+        if right <= left or bottom <= top:
+            continue
+        rows = []
+        for row in range(top, bottom):
+            start = row * stride + left * bpp
+            rows.append(frame[start : start + (right - left) * bpp])
+        samples.append(b"".join(rows))
+    return samples
+
+
+def wait_x11_hud_rects_changed(
+    rects: list[tuple[int, int, int, int]],
+    before: bytes,
+    *,
+    timeout_s: float = 0.45,
+    grab: Callable[[], bytes] | None = None,
+    screen_size: tuple[int, int] | None = None,
+) -> bytes | None:
+    """Return the first frame whose HUD rects differ from the pre-unmap sample."""
+    grabber = grab or capture_x11_mit_shm
+    width, height = screen_size or _x11_screen_size()
+    previous = _sample_hud_rects(before, rects, width, height)
+    if not previous:
+        return None
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        frame = grabber()
+        current = _sample_hud_rects(frame, rects, width, height)
+        if len(current) == len(previous) and all(now != old for now, old in zip(current, previous)):
+            return frame
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.01)
+
+
 def map_x11_hud_windows(window_ids: list[str]) -> None:
     """Restore HUD windows unmapped for a capture."""
     if not window_ids or not os.environ.get("DISPLAY"):
@@ -276,6 +386,9 @@ class CaptureDriver:
     def capture(self) -> dict[str, Any]:
         live = self.frame_provider is None
         unmapped_hud: list[str] = []
+        settled_frame: bytes | None = None
+        before_unmap = b""
+        hud_rects: list[tuple[int, int, int, int]] = []
         live_x11 = live and platform.system().lower() == "linux" and bool(os.environ.get("DISPLAY"))
         if live_x11:
             try:
@@ -290,14 +403,22 @@ class CaptureDriver:
                 self.hud_window_ids = list(discovered)
                 self.matched_hud_ids = list(discovered)
                 try:
+                    hud_rects = x11_hud_root_rects(discovered)
+                    before_unmap = capture_x11_mit_shm()
                     unmapped_hud = unmap_x11_hud_windows(discovered)
+                    if unmapped_hud:
+                        settled_frame = wait_x11_hud_rects_changed(hud_rects, before_unmap)
+                        if not settled_frame:
+                            raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
                 except Exception:
-                    map_x11_hud_windows(discovered)
                     return {
                         "ok": False,
                         "error_code": HUD_EXCLUSION_INCOMPLETE,
                         "backend": self.backend,
                     }
+                finally:
+                    map_x11_hud_windows(unmapped_hud)
+                    unmapped_hud = []
         if self.hud_window_ids and set(self.matched_hud_ids) != set(self.hud_window_ids):
             map_x11_hud_windows(unmapped_hud)
             return {
@@ -313,7 +434,10 @@ class CaptureDriver:
                 "backend": self.backend,
             }
         try:
-            frame = self.frame_provider() if self.frame_provider else self._capture_live()
+            if settled_frame is not None:
+                frame = settled_frame
+            else:
+                frame = self.frame_provider() if self.frame_provider else self._capture_live()
         except Exception as exc:
             map_x11_hud_windows(unmapped_hud)
             return {
