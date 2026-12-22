@@ -9,8 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -56,8 +58,12 @@ def workspace_root(env: dict[str, str] | None = None) -> Path | None:
     source = env if env is not None else os.environ
     raw = str(source.get(ENV_WORKSPACE) or "").strip()
     if not raw:
-        return None
-    path = Path(raw)
+        try:
+            path = Path.cwd()
+        except OSError:
+            return None
+    else:
+        path = Path(raw)
     if path.is_symlink() or not path.is_dir():
         return None
     return path
@@ -86,7 +92,7 @@ def _personal_path_re():
     if _PERSONAL_PATH_RE is None:
         import re
 
-        _PERSONAL_PATH_RE = re.compile(r"(?:/home/|/media/|/Users/)[^\s]+")
+        _PERSONAL_PATH_RE = re.compile(r"(?:/home/|/media/|/Users/|/root/|~/|\$HOME/)[^\s]*")
     return _PERSONAL_PATH_RE
 
 
@@ -107,9 +113,13 @@ def _redact(text: str) -> str:
         or "api_key" in lowered
         or "password=" in lowered
         or "passwd=" in lowered
+        or re.search(r"\b(password|passwd|passcode)\b", lowered)
         or "/home/" in lowered
         or "/media/" in lowered
         or "/users/" in lowered
+        or "/root/" in lowered
+        or "~/" in lowered
+        or "$home/" in lowered
     ):
         return "[REDACTED]"
     return text
@@ -482,7 +492,38 @@ def _pid_alive(pid: int) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rparen = stat.rfind(")")
+        if rparen != -1 and len(stat) > rparen + 2 and stat[rparen + 2] == "Z":
+            return False
+    except OSError:
+        pass
     return True
+
+
+def _stop_pid(pid: int) -> bool:
+    if not _pid_alive(pid):
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return not _pid_alive(pid)
+    deadline = time.monotonic() + 0.4
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        return not _pid_alive(pid)
+    deadline = time.monotonic() + 0.4
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
 
 
 def handle_overlay_step(step: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -490,6 +531,8 @@ def handle_overlay_step(step: dict[str, Any], env: dict[str, str] | None = None)
     denied = _require_transport(step)
     if denied:
         return {"ok": False, "cmd": cmd, "error_code": denied}
+    if not _overlay_usable(env):
+        return {"ok": False, "cmd": cmd, "error_code": "SYMLINK_REFUSED"}
     if cmd == "subordinate.cancel":
         return _cancel_child(step, env)
     if cmd == "workspace.shadow_restore":
@@ -518,11 +561,8 @@ def _cancel_child(step: dict[str, Any], env: dict[str, str] | None) -> dict[str,
         return {"ok": False, "cmd": "subordinate.cancel", "error_code": "PARENT_STOP_FORBIDDEN"}
     if pid <= 1:
         return {"ok": False, "cmd": "subordinate.cancel", "error_code": "CHILD_PID_UNAVAILABLE"}
-    if _pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            return {"ok": False, "cmd": "subordinate.cancel", "error_code": "CHILD_CANCEL_FAILED"}
+    if not _stop_pid(pid):
+        return {"ok": False, "cmd": "subordinate.cancel", "error_code": "CHILD_CANCEL_FAILED"}
 
     def _fn(cur: dict[str, Any]) -> None:
         kids = cur.get("children")
@@ -530,6 +570,8 @@ def _cancel_child(step: dict[str, Any], env: dict[str, str] | None) -> dict[str,
             kids[child_id]["alive"] = False
 
     _mutate(_fn, env)
+    if _pid_alive(pid):
+        return {"ok": False, "cmd": "subordinate.cancel", "error_code": "CHILD_CANCEL_FAILED"}
     return {
         "ok": True,
         "cmd": "subordinate.cancel",
@@ -543,7 +585,10 @@ def _cancel_child(step: dict[str, Any], env: dict[str, str] | None) -> dict[str,
 def _restore_shadow(step: dict[str, Any], env: dict[str, str] | None) -> dict[str, Any]:
     snapshot_id = _sanitize_id(step.get("snapshot_id"))
     root = workspace_root(env)
+    overlay = overlay_dir(env)
     src = _snapshot_dir(snapshot_id, env) if snapshot_id else None
+    if not _overlay_usable(env) or overlay.is_symlink():
+        return {"ok": False, "cmd": "workspace.shadow_restore", "error_code": "SYMLINK_REFUSED"}
     if root is None or src is None or src.is_symlink() or not src.is_dir():
         return {"ok": False, "cmd": "workspace.shadow_restore", "error_code": "SNAPSHOT_UNAVAILABLE"}
     restored = 0
@@ -621,11 +666,16 @@ def _recompile(env: dict[str, str] | None) -> dict[str, Any]:
 
 
 def _halt(env: dict[str, str] | None) -> dict[str, Any]:
+    if not _overlay_usable(env):
+        return {"ok": False, "cmd": "otel.loop_halt", "error_code": "SYMLINK_REFUSED"}
+
     def _fn(state: dict[str, Any]) -> None:
         state["otel"]["halted"] = True
         state["otel"]["loop_warning"] = True
 
     _mutate(_fn, env)
+    if not loop_halted(env):
+        return {"ok": False, "cmd": "otel.loop_halt", "error_code": "HALT_FAILED"}
     return {
         "ok": True,
         "cmd": "otel.loop_halt",

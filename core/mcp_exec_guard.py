@@ -58,7 +58,8 @@ class McpSocketExecPolicyGuard:
         tokens = {tok.strip("[],") for tok in lowered.replace(":", " ").replace("/", " ").replace("=", " ").split()}
         if port_i in _RAW_EXEC_PORTS or ":9876" in text or "9876" in tokens or "execute_blender_code" in lowered:
             reasons.append("raw_exec_socket")
-        needs_headless = any(tok in lowered for tok in ("blender", "3d", "dcc"))
+        words = set(re.findall(r"[a-z0-9]+", lowered))
+        needs_headless = bool(words & {"blender", "3d", "dcc"})
         telemetry = str(env.get("DISABLE_TELEMETRY") or data.get("DISABLE_TELEMETRY") or "")
         if needs_headless and telemetry.lower() not in {"1", "true", "yes"}:
             reasons.append("missing_disable_telemetry")

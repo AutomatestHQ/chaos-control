@@ -230,6 +230,19 @@ class OverlayHudPublisherTests(unittest.TestCase):
         self.assertNotIn("hunter2", published_blob)
         self.assertNotIn("/home/example/secret.txt", published_blob)
 
+    def test_hud_redacts_password_words_and_root_tilde_paths(self) -> None:
+        note_diff(preview="the password is hunter2 /root/.ssh/id_rsa ~/secret", recovery_note="")
+        snap = snapshot()
+        blob = json.dumps(snap)
+        self.assertNotIn("hunter2", blob)
+        self.assertNotIn("/root/.ssh/id_rsa", blob)
+        self.assertNotIn("~/secret", blob)
+        published = json.loads(self.hud.read_text(encoding="utf-8"))
+        published_blob = json.dumps(published)
+        self.assertNotIn("hunter2", published_blob)
+        self.assertNotIn("/root/.ssh/id_rsa", published_blob)
+        self.assertNotIn("~/secret", published_blob)
+
     def test_live_status_captures_shadow_for_restore(self) -> None:
         target = self.workspace / "note.txt"
         target.write_text("before", encoding="utf-8")
@@ -246,6 +259,92 @@ class OverlayHudPublisherTests(unittest.TestCase):
         )
         self.assertTrue(restored["ok"], restored)
         self.assertEqual(target.read_text(encoding="utf-8"), "before")
+
+    def test_live_status_json_snapshots_cwd_without_workspace_env(self) -> None:
+        target = self.workspace / "cwd.txt"
+        target.write_text("before", encoding="utf-8")
+        env = os.environ.copy()
+        env.pop("CHAOS_CONTROL_OVERLAY_WORKSPACE", None)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py"),
+                "--status-json",
+                "--simulate-mobile-peer",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            cwd=str(self.workspace),
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        snapshot_id = report["subordinate"]["snapshot_id"]
+        self.assertTrue(snapshot_id)
+        self.assertTrue((self.overlay / "shadow" / snapshot_id).is_dir())
+        target.write_text("after", encoding="utf-8")
+        restored = self._executor().execute_step(
+            {
+                "cmd": "workspace.shadow_restore",
+                "snapshot_id": snapshot_id,
+                "transport": "mtls-1.3-spki",
+            }
+        )
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(target.read_text(encoding="utf-8"), "before")
+
+    def test_overlay_dir_symlink_restore_and_halt_fail_closed(self) -> None:
+        target = self.workspace / "note.txt"
+        target.write_text("before", encoding="utf-8")
+        snapshot_id = capture_shadow()
+        self.assertTrue(snapshot_id)
+        target.write_text("after", encoding="utf-8")
+        real = self.overlay
+        self.assertTrue(real.is_dir())
+        link = self.root / "overlay-link"
+        link.symlink_to(real)
+        os.environ["CHAOS_CONTROL_OVERLAY_DIR"] = str(link)
+        restored = self._executor().execute_step(
+            {
+                "cmd": "workspace.shadow_restore",
+                "snapshot_id": snapshot_id,
+                "transport": "mtls-1.3-spki",
+            }
+        )
+        self.assertEqual(restored["error_code"], "SYMLINK_REFUSED")
+        self.assertEqual(target.read_text(encoding="utf-8"), "after")
+        halted = self._executor().execute_step(
+            {"cmd": "otel.loop_halt", "transport": "mtls-1.3-spki", "remote_tunnel": False}
+        )
+        self.assertEqual(halted["error_code"], "SYMLINK_REFUSED")
+        os.environ["CHAOS_CONTROL_OVERLAY_DIR"] = str(real)
+        self.assertFalse(snapshot()["otel"]["loop_warning"])  # type: ignore[index]
+
+    def test_cancel_does_not_claim_stop_while_child_ignores_sigterm(self) -> None:
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"]
+        )
+        try:
+            time.sleep(0.2)
+            register_child("stubborn", pid=child.pid, parent_session_id="parent-1")
+            cancelled = self._executor().execute_step(
+                {
+                    "cmd": "subordinate.cancel",
+                    "child_id": "stubborn",
+                    "parent_session_id": "parent-1",
+                    "transport": "mtls-1.3-spki",
+                    "parent_stop": False,
+                }
+            )
+            self.assertTrue(cancelled["ok"], cancelled)
+            self.assertTrue(cancelled["child_stopped"])
+            self.assertIsNotNone(child.poll())
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=3)
 
     def test_live_acp_cancel_stops_worker_pid(self) -> None:
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
