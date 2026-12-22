@@ -537,6 +537,40 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         },
         required=("argv",),
     ),
+    _spec(
+        "subordinate.cancel",
+        "Stop only the named subordinate child and keep the parent session.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="high",
+        properties={
+            "child_id": {"type": "string"},
+            "parent_session_id": {"type": "string"},
+            "transport": {"type": "string"},
+            "parent_stop": {"type": "boolean"},
+        },
+        required=("child_id",),
+    ),
+    _spec(
+        "workspace.shadow_restore",
+        "Restore a named local shadow snapshot and return a readback digest.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="high",
+        properties={
+            "snapshot_id": {"type": "string"},
+            "transport": {"type": "string"},
+        },
+        required=("snapshot_id",),
+    ),
+    _spec(
+        "memfs.recompile",
+        "Recompile the local MemFS projection without uploading a cloud key.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+        properties={"transport": {"type": "string"}, "cloud_key_upload": {"type": "boolean"}},
+    ),
+    _spec(
+        "otel.loop_halt",
+        "Trip the local OTel runaway-loop circuit breaker. No remote tunnel.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="high",
+        properties={"transport": {"type": "string"}, "remote_tunnel": {"type": "boolean"}},
+    ),
 
     # --- Desktop-only SHAFT MCP gateway tools ---
     _spec(

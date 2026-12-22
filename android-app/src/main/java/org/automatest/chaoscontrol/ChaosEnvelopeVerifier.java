@@ -131,11 +131,15 @@ public final class ChaosEnvelopeVerifier {
                     "desktop.readiness",
                     "desktop.reconcile_fingerprint",
                     "desktop.window_list",
+                    "memfs.recompile",
+                    "otel.loop_halt",
                     "overlay.annotate",
                     "shaft.call_tool",
                     "shaft.describe_tool",
                     "shaft.find_tools",
-                    "shaft.list_toolsets"
+                    "shaft.list_toolsets",
+                    "subordinate.cancel",
+                    "workspace.shadow_restore"
             ))
     );
 
@@ -253,9 +257,12 @@ public final class ChaosEnvelopeVerifier {
                     "key",
                     "keyevent",
                     "long_press",
+                    "memfs.recompile",
+                    "otel.loop_halt",
                     "overlay.annotate",
                     "shaft.call_tool",
                     "shell",
+                    "subordinate.cancel",
                     "tap",
                     "type",
                     "ui.double_tap",
@@ -266,7 +273,8 @@ public final class ChaosEnvelopeVerifier {
                     "ui.paste_text",
                     "ui.replace_text",
                     "ui.tap",
-                    "ui.type"
+                    "ui.type",
+                    "workspace.shadow_restore"
             ))
     );
 

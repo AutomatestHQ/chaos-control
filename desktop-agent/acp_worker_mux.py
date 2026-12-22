@@ -232,6 +232,7 @@ class _State:
     session_id: str | None = None
     thread_id: str | None = None
     status: str = "IDLE"
+    pid: int | None = None
     telemetry: list[dict[str, Any]] = field(default_factory=list)
     parked: list[ParkedRequest] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -558,6 +559,9 @@ class AcpWorkerMux:
             self.state.session_id = str(res.get("sessionId") or resume_id or "")
         if not self.state.session_id:
             raise WorkerError(WORKER_PROTOCOL_ERROR, "worker returned no session id")
+        proc = getattr(self.transport, "proc", None)
+        pid = getattr(proc, "pid", None)
+        self.state.pid = int(pid) if isinstance(pid, int) and pid > 1 else None
         self.state.status = "ACTIVE"
         return self.state.session_id
 

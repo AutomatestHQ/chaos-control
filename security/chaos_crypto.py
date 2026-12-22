@@ -1780,9 +1780,12 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "key",
     "keyevent",
     "long_press",
+    "memfs.recompile",
+    "otel.loop_halt",
     "overlay.annotate",
     "shaft.call_tool",
     "shell",
+    "subordinate.cancel",
     "tap",
     "type",
     "ui.double_tap",
@@ -1794,6 +1797,7 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "ui.replace_text",
     "ui.tap",
     "ui.type",
+    "workspace.shadow_restore",
 })
 
 SIG_DOMAIN_PREFIX_V3 = b"ChaosEnvelope-v3-SIG\x00"
@@ -1867,11 +1871,15 @@ DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
     "desktop.readiness",
     "desktop.reconcile_fingerprint",
     "desktop.window_list",
+    "memfs.recompile",
+    "otel.loop_halt",
     "overlay.annotate",
     "shaft.call_tool",
     "shaft.describe_tool",
     "shaft.find_tools",
     "shaft.list_toolsets",
+    "subordinate.cancel",
+    "workspace.shadow_restore",
 })
 
 MOBILE_ALLOWED_V3_COMMANDS: frozenset[str] = SHARED_V3_COMMANDS

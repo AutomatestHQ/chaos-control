@@ -179,6 +179,24 @@ class ThreeDLeaseAndMcpGuardTests(unittest.TestCase):
         blocked_env_int = self.mcp.validate({"command": "echo", "env": {"PORT": 9876}})
         self.assertEqual(blocked_env_int["error_code"], DENY_MCP_RAW_EXEC_SOCKET)
 
+    def test_cli_argv_path_with_3d_or_dcc_substring_is_not_headless(self) -> None:
+        allowed_3d = self.mcp.validate(
+            {"cmd": "cli.exec_scoped", "argv": ["python3", "/tmp/tmp7pbs3d23/fail.py"]}
+        )
+        self.assertTrue(allowed_3d["ok"], allowed_3d)
+        allowed_dcc = self.mcp.validate(
+            {"cmd": "cli.exec_scoped", "argv": ["python3", "/tmp/tmpdccxx/fail.py"]}
+        )
+        self.assertTrue(allowed_dcc["ok"], allowed_dcc)
+        from core.campaign_runner import enforce_upfront_lease_admission
+
+        enforce_upfront_lease_admission(
+            {
+                "task_id": "flat-3d-path",
+                "steps": [{"cmd": "cli.exec_scoped", "argv": ["python3", "/tmp/tmp7pbs3d23/fail.py"]}],
+            }
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
