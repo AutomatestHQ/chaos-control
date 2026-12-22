@@ -17,10 +17,12 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import secrets
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from core.learning_engine import scrub_sensitive_telemetry
@@ -667,6 +669,9 @@ class CampaignRunner:
             mid_run_approval_policy="FORBIDDEN",
             post_run_approval_policy="FORBIDDEN",
             unexpected_policy="SKIP_AND_DEFER_TO_END_REPORT",
+            allowed_sub_actions=tuple(
+                str(x) for x in (plan.get("allowed_sub_actions") or ()) if isinstance(x, str) and x
+            ),
         )
         if sealed_profile is not None and sealed_grant is not None:
             lease._entitlement_profile = sealed_profile
@@ -823,6 +828,8 @@ class CampaignRunner:
                     cc.validate_task_commands_v3({"item_groups": w_groups}, target_slot)
 
         allowed_step_digests = set(getattr(lease, "_step_digests", ()))
+        self._campaign_state = dict(plan.get("state") or {}) if isinstance(plan.get("state"), dict) else {}
+        self._last_state_view = dict(self._campaign_state)
         _live_stream: list[Any] = []
 
         def _note_stream_denial(layer: str) -> None:
@@ -846,6 +853,54 @@ class CampaignRunner:
                 if cand not in allowed_step_digests:
                     raise cc.ChaosSecurityError("STEPS_DIGEST_MISMATCH", "Step not present in CampaignApprovalLease")
             from core.risk_gate import evaluate_action_policy, scan_content_arguments
+            from core.state_slice_guard import declared_reads_writes, project_reads
+            from security.action_permission_matrix import enforce_sub_action
+            from security.attachment_handle_quarantine import (
+                reject_dynamic_tool_source,
+                sanitize_multimodal_field,
+            )
+
+            try:
+                enforce_sub_action(step, getattr(lease, "allowed_sub_actions", ()))
+            except (PermissionError, ValueError) as exc:
+                _safe_audit(
+                    "access",
+                    {
+                        "decision": "DENY",
+                        "denial_layer": "LEASE_POLICY",
+                        "campaign_id": lease.campaign_id,
+                        "cmd": str(step.get("cmd") or ""),
+                    },
+                )
+                raise cc.ChaosSecurityError("SUB_ACTION_NOT_LEASED", str(exc)) from exc
+            try:
+                declared_reads_writes(step)
+                reject_dynamic_tool_source(step)
+                for media_key in ("image", "audio", "file", "attachment", "media", "path", "file_path"):
+                    if media_key in step:
+                        sanitize_multimodal_field(step.get(media_key), field=f"step.{media_key}")
+                from core.safe_fs import read_contained_regular_file
+                from security.attachment_handle_quarantine import assert_safe_upload_path
+
+                for art_key in ("trajectory", "trajectory_path", "result_path", "artifact"):
+                    raw_art = step.get(art_key)
+                    if isinstance(raw_art, str) and raw_art:
+                        base = Path(os.environ.get("CHAOS_TRAJECTORY_DIR") or ".").resolve()
+                        read_contained_regular_file(raw_art, base)
+                upload_items = step.get("input_files")
+                if isinstance(step.get("upload_path"), str) and step.get("upload_path"):
+                    upload_items = [step.get("upload_path")]
+                if isinstance(upload_items, list) and upload_items:
+                    staging = os.environ.get("CHAOS_UPLOAD_STAGING", "").strip()
+                    if not staging:
+                        raise ValueError("UPLOAD_STAGING_REQUIRED:input_files")
+                    for item in upload_items:
+                        assert_safe_upload_path(str(item), staging_root=staging)
+            except ValueError as exc:
+                raise cc.ChaosSecurityError(str(exc).split(":", 1)[0], str(exc)) from exc
+            reads, _writes = declared_reads_writes(step)
+            if reads is not None:
+                self._last_state_view = project_reads(step, getattr(self, "_campaign_state", {}) or {})
 
             scan = scan_content_arguments(step)
             if not scan["ok"]:
@@ -914,7 +969,18 @@ class CampaignRunner:
                 )
                 _note_stream_denial(str(decision.get("denial_layer") or "LEASE_POLICY"))
                 raise cc.ChaosSecurityError(str(decision.get("reason") or "LEASE_POLICY"), "action policy denied")
-            return step_executor(step, w_idx, s_idx)
+            from core.state_slice_guard import enforce_declared_write
+
+            before = dict(getattr(self, "_campaign_state", {}) or {})
+            result = step_executor(step, w_idx, s_idx)
+            if isinstance(result, dict) and isinstance(result.get("state"), dict):
+                after = dict(result["state"])
+                try:
+                    enforce_declared_write(step, before, after)
+                except ValueError as exc:
+                    raise cc.ChaosSecurityError("UNDECLARED_STATE_WRITE", str(exc)) from exc
+                self._campaign_state = after
+            return result
 
         if len(waves) > lease.max_waves:
             raise cc.ChaosSecurityError(

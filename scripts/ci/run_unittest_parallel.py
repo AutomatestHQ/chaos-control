@@ -46,7 +46,11 @@ class Unit:
 
 def _modules(start: Path) -> list[str]:
     prefix = "tests" if start.name == "tests" else start.name
-    return [f"{prefix}.{path.stem}" for path in sorted(start.glob("test_*.py"))]
+    mods = [f"{prefix}.{path.stem}" for path in sorted(start.glob("test_*.py"))]
+    security_dir = start / "security"
+    if start.name == "tests" and security_dir.is_dir():
+        mods.extend(f"{prefix}.security.{path.stem}" for path in sorted(security_dir.glob("test_*.py")))
+    return mods
 
 
 def load_durations(path: Path = DURATIONS) -> dict:

@@ -568,6 +568,22 @@ class ChaosMcpDispatcher:
             )
         if any(str(k).strip().lower() == "cmd" for k in args.keys()):
             raise _JsonRpcInvalidParams("PAYLOAD_INVALID", "Direct tool arguments must not contain 'cmd'")
+        try:
+            from security.attachment_handle_quarantine import (
+                reject_dynamic_tool_source,
+                sanitize_multimodal_field,
+            )
+
+            reject_dynamic_tool_source(args, field="arguments")
+            for media_key in ("image", "audio", "file", "attachment", "media", "path", "file_path"):
+                if media_key in args:
+                    sanitize_multimodal_field(args.get(media_key), field=f"arguments.{media_key}")
+        except ValueError as exc:
+            code = str(exc).split(":", 1)[0]
+            return _tool_result(
+                {"ok": False, "error_code": code, "error": str(exc)},
+                is_error=True,
+            )
 
         pin_mod = _load_mcp_pin_mod()
         secrets_ok = pin_mod.reject_plaintext_mcp_secrets(args)
@@ -1247,6 +1263,26 @@ def create_http_server(
                 if len(auth_vals) != 1 or not verify_bearer_header(auth_vals[0], token):
                     self._send_json(401, {"ok": False, "error_code": "UNAUTHORIZED", "error": "Valid bearer token required"})
                     return
+                try:
+                    desktop_dir = Path(__file__).resolve().parent / "desktop-agent"
+                    if str(desktop_dir) not in sys.path:
+                        sys.path.insert(0, str(desktop_dir))
+                    from mcp_inspect_guard import guard_inspect_request
+                    from security.token_audience_guard import reject_unauthenticated_forwarded_user
+
+                    guard_inspect_request(
+                        {
+                            "host": host_vals[0].strip(),
+                            "origin": origin or "",
+                            "authorization": auth_vals[0],
+                        },
+                        token,
+                    )
+                    fwd_headers = {k: (self.headers.get(k) or "") for k in self.headers.keys()}
+                    reject_unauthenticated_forwarded_user(fwd_headers, mtls_or_hmac=False)
+                except PermissionError as exc:
+                    self._send_json(403, {"ok": False, "error_code": str(exc), "error": "Inspect guard denied"})
+                    return
                 upgrade = authorize_upgrade(
                     host=host_vals[0].strip(),
                     origin=origin,
@@ -1290,6 +1326,15 @@ def create_http_server(
                     sc = res_obj.get("structuredContent") if isinstance(res_obj, dict) else None
                     if isinstance(sc, dict) and sc.get("error_code") == "CAMPAIGN_LEDGER_FULL":
                         status = 503
+                    try:
+                        desktop_dir = Path(__file__).resolve().parent / "desktop-agent"
+                        if str(desktop_dir) not in sys.path:
+                            sys.path.insert(0, str(desktop_dir))
+                        from mcp_inspect_guard import cap_inspect_response
+
+                        resp = cap_inspect_response(resp)
+                    except Exception as exc:
+                        _log_diag("inspect_preview_cap", exc)
                     self._send_json(status, resp)
             finally:
                 req_sem.release()

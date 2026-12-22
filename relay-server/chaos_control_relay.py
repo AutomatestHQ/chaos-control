@@ -154,6 +154,11 @@ _FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = frozenset({
     "raw_cmd",
     "su",
     "command_line",
+    "tool_source",
+    "run_tool_from_source",
+    "source_code",
+    "python_source",
+    "js_source",
 })
 _TASK_ID_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -3566,11 +3571,85 @@ async def _active_run(state: RelayState) -> AsyncIterator[None]:
         state.active_runs = max(0, state.active_runs - 1)
 
 
+def _relay_step_sub_action(step: dict[str, Any]) -> tuple[str, str]:
+    cmd = str(step.get("cmd") or step.get("tool") or "").strip().lower()
+    family = cmd.split(".", 1)[0] if cmd else ""
+    explicit = step.get("sub_action") or step.get("action")
+    if explicit:
+        sub = str(explicit).strip().lower()
+    elif "." in cmd:
+        sub = cmd.split(".", 1)[1]
+    else:
+        sub = cmd
+    if not family or not sub:
+        raise ValueError("SUB_ACTION_SCHEMA")
+    return family, sub
+
+
+def _relay_enforce_sub_action(step: dict[str, Any], allowed_sub_actions: Any) -> None:
+    if not allowed_sub_actions:
+        return
+    if not isinstance(allowed_sub_actions, (list, tuple)):
+        raise ValueError("SUB_ACTION_SCHEMA")
+    allowed: set[tuple[str, str]] = set()
+    for entry in allowed_sub_actions:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        text = entry.strip().lower()
+        if ":" in text:
+            fam, sub = text.split(":", 1)
+        elif "." in text:
+            fam, sub = text.split(".", 1)
+        else:
+            fam, sub = text, text
+        allowed.add((fam, sub))
+    fam, sub = _relay_step_sub_action(step)
+    if (fam, sub) not in allowed and (fam, "*") not in allowed and ("*", sub) not in allowed:
+        raise ValueError(f"SUB_ACTION_NOT_LEASED:{fam}:{sub}")
+
+
+def _relay_reject_unsafe_artifact(step: dict[str, Any]) -> None:
+    for key in ("trajectory", "trajectory_path", "result_path", "artifact", "upload_path"):
+        raw = step.get(key)
+        if not isinstance(raw, str) or not raw:
+            continue
+        lowered = raw.lower()
+        if "\x00" in raw or ".." in Path(raw).parts or "%2e%2e" in lowered or "%2f" in lowered:
+            raise ValueError("PATH_TRAVERSAL")
+        if raw.startswith("/") or raw.startswith("~") or raw.startswith("\\\\"):
+            raise ValueError("PATH_ESCAPE")
+    files = step.get("input_files")
+    if isinstance(files, list):
+        for item in files:
+            if isinstance(item, str):
+                _relay_reject_unsafe_artifact({"upload_path": item})
+
+
+def _relay_enforce_state_slice(step: dict[str, Any], before: dict[str, Any], after: dict[str, Any]) -> None:
+    if "reads" not in step and "writes" not in step:
+        return
+    if "reads" in step:
+        reads = step.get("reads")
+        if not isinstance(reads, list) or not all(isinstance(x, str) and x for x in reads):
+            raise ValueError("STATE_SLICE_SCHEMA:reads")
+    writes = step.get("writes")
+    if writes is None:
+        writes = []
+    if not isinstance(writes, list) or not all(isinstance(x, str) and x for x in writes):
+        raise ValueError("STATE_SLICE_SCHEMA:writes")
+    allowed = set(writes)
+    changed = [k for k in set(before) | set(after) if before.get(k) != after.get(k)]
+    undeclared = [k for k in changed if k not in allowed]
+    if undeclared:
+        raise ValueError("UNDECLARED_STATE_WRITE:" + ",".join(sorted(undeclared)[:8]))
+
+
 async def run_batch_steps(
     state: RelayState,
     steps: list[dict[str, Any]],
     stop_bg_on_complete: bool = True,
     continue_on_error: bool = False,
+    campaign_lease: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a list of phone steps (including wait_ms) sequentially in one pass."""
     async with _active_run(state):
@@ -3578,6 +3657,10 @@ async def run_batch_steps(
         all_ok = True
         error_msg: str | None = None
         stop_bg_invoked = False
+        batch_state: dict[str, Any] = {}
+        allowed_sub = None
+        if isinstance(campaign_lease, dict):
+            allowed_sub = campaign_lease.get("allowed_sub_actions")
 
         try:
             for idx, raw_step in enumerate(steps):
@@ -3589,6 +3672,15 @@ async def run_batch_steps(
                 if not cmd:
                     all_ok = False
                     error_msg = f"Step {idx} is missing 'cmd'."
+                    break
+                try:
+                    _relay_enforce_sub_action(raw_step, allowed_sub)
+                    _relay_reject_unsafe_artifact(raw_step)
+                    if "reads" in raw_step or "writes" in raw_step:
+                        _relay_enforce_state_slice(raw_step, batch_state, batch_state)
+                except ValueError as exc:
+                    all_ok = False
+                    error_msg = str(exc)
                     break
                 try:
                     step_cont = _opt_strict_bool(raw_step, "continue_on_error", False)
@@ -3609,6 +3701,14 @@ async def run_batch_steps(
                 res = await send_phone_action(state, raw_step, timeout_s=20.0)
                 step_record = {"cmd": cmd, **res}
                 results.append(step_record)
+                if isinstance(res, dict) and isinstance(res.get("state"), dict):
+                    try:
+                        _relay_enforce_state_slice(raw_step, batch_state, dict(res["state"]))
+                    except ValueError as exc:
+                        all_ok = False
+                        error_msg = str(exc)
+                        break
+                    batch_state = dict(res["state"])
                 if not res.get("ok", False) and not continue_on_error and not step_cont:
                     all_ok = False
                     error_msg = str(res.get("error") or f"Step {idx} ({cmd}) failed.")
@@ -4962,6 +5062,7 @@ async def _execute_drive_task_payload(
                         steps,
                         stop_bg_on_complete=False,
                         continue_on_error=cont_err_opt,
+                        campaign_lease=lease_doc if isinstance(lease_doc, dict) else None,
                     )
                     last_res = batch_res
                     total_steps += int(batch_res.get("steps_executed", 0))
@@ -6718,6 +6819,15 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 await _deny_unauthorized(writer, "Unauthorized", path)
             return
 
+        if str(headers.get("x-forwarded-user") or "").strip():
+            await _send_http_json(
+                writer,
+                403,
+                "Forbidden",
+                {"ok": False, "error_code": "FORWARDED_USER_UNTRUSTED", "error": "X-Forwarded-User is not trusted"},
+            )
+            return
+
         require_dpop = os.environ.get("CHAOS_REQUIRE_DPOP", "").strip().lower() in ("1", "true", "yes")
         dpop_proof = headers.get("dpop", "")
         if require_dpop or dpop_proof:
@@ -7445,6 +7555,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         steps,
                         stop_bg_on_complete=stop_bg,
                         continue_on_error=cont_err,
+                        campaign_lease=lease_obj if isinstance(lease_obj, dict) else None,
                     )
             except BaseException:
                 if not dispatched:

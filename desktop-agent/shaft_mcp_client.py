@@ -1056,6 +1056,12 @@ class ShaftMcpClient:
         }
         if self._bearer_token:
             headers["Authorization"] = f"Bearer {self._bearer_token}"
+        try:
+            from security.token_audience_guard import strip_ambient_auth_headers
+
+            headers = strip_ambient_auth_headers(headers, audience_bound=True)
+        except ImportError:
+            pass
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
         return headers

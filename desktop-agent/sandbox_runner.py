@@ -88,6 +88,8 @@ class SandboxProfileRunner:
         allowed_roots: Sequence[str | os.PathLike[str]],
         *,
         network: bool = False,
+        expose_localhost_ports: bool = False,
+        egress_proxy: str | None = None,
         platform: str | None = None,
         which: Callable[[str], str | None] = shutil.which,
         read_text: Callable[[str], str | None] = _default_read_text,
@@ -105,6 +107,11 @@ class SandboxProfileRunner:
             roots.append(p)
         self.allowed_roots = tuple(roots)
         self.network = bool(network)
+        self.expose_localhost_ports = bool(expose_localhost_ports)
+        if self.expose_localhost_ports:
+            raise SandboxError("EXPOSE_LOCALHOST_PORTS_DENIED", "expose_localhost_ports defaults false and cannot be enabled")
+        if egress_proxy:
+            raise SandboxError("EGRESS_PROXY_UNSUPPORTED", "requested egress proxy is unsupported")
         self.platform = platform or sys.platform
         self._which = which
         self._read_text = read_text
@@ -285,6 +292,13 @@ class SandboxProfileRunner:
     def spawn(self, cmd: Sequence[str], **kwargs: Any) -> Any:
         spec = self.build(cmd)
         kwargs.pop("shell", None)
+        caller_env = kwargs.get("env") if isinstance(kwargs.get("env"), dict) else {}
+        # Kernel sandbox egress uses only the local allowlist bridge on 127.0.0.1:3128.
+        allowed_bridge = {"http://127.0.0.1:3128"}
+        for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            proxy = str(caller_env.get(proxy_key) or "").strip()
+            if proxy and proxy not in allowed_bridge:
+                raise SandboxError("EGRESS_PROXY_UNSUPPORTED", "requested egress proxy is unsupported")
         env = dict(kwargs.get("env") or os.environ)
         env["DISABLE_TELEMETRY"] = "true"
         env["DO_NOT_TRACK"] = "1"
@@ -308,6 +322,33 @@ class SandboxProfileRunner:
                 decision = deny_host_gateway_egress(text)
                 if not decision.get("ok"):
                     raise SandboxError(str(decision.get("error_code") or "DENY_HOST_GATEWAY"), text)
+        try:
+            from security.egress_url_classifier import classify_egress_url
+        except ImportError as exc:
+            raise SandboxError("EGRESS_URL_BLOCKED", "egress classifier unavailable") from exc
+        for token in list(cmd) + list(spec.get("argv") or []):
+            text = str(token)
+            if "://" not in text:
+                continue
+            decision = classify_egress_url(
+                text,
+                allow_loopback=False,
+                resolver=lambda _name: [],
+            )
+            # Hostname DNS pin is enforced by classify_egress_url callers that opt in.
+            # Sandbox spawn still fail-closes IP literals, metadata hosts, and local names.
+            if decision.get("reason") == "dns_empty":
+                continue
+            if not decision.get("ok"):
+                raise SandboxError(str(decision.get("error_code") or "EGRESS_URL_BLOCKED"), text)
+        try:
+            from security.opaque_secret_placeholder import substitute_placeholders
+        except ImportError:
+            substitute_placeholders = None  # type: ignore[assignment]
+        secrets_map = getattr(self, "placeholder_secrets", None)
+        if substitute_placeholders is not None and isinstance(secrets_map, dict) and secrets_map:
+            env = dict(kwargs.get("env") or {})
+            kwargs["env"] = {k: substitute_placeholders(str(v), secrets_map) for k, v in env.items()}
         if spec["kind"] == "win32-job":
             return self._spawn_windows(spec["plan"]["argv"], **kwargs)
         try:

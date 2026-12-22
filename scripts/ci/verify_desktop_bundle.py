@@ -93,6 +93,13 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/ignore_guard.py",
     "desktop-agent/atomic_patch_applier.py",
     "desktop-agent/mcp_manifest_pin.py",
+    "core/state_slice_guard.py",
+    "desktop-agent/mcp_inspect_guard.py",
+    "security/action_permission_matrix.py",
+    "security/token_audience_guard.py",
+    "security/attachment_handle_quarantine.py",
+    "security/opaque_secret_placeholder.py",
+    "security/egress_url_classifier.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
