@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+from contextlib import contextmanager
 import ctypes
 import ctypes.util
 import hashlib
@@ -10,7 +11,7 @@ import os
 import platform
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 HUD_EXCLUSION_INCOMPLETE = "HUD_EXCLUSION_INCOMPLETE"
 CAPTURE_UNAVAILABLE = "CAPTURE_UNAVAILABLE"
@@ -127,51 +128,149 @@ def _bind_x11(x11: Any) -> None:
         ctypes.POINTER(ctypes.c_ulong),
     ]
     x11.XTranslateCoordinates.restype = ctypes.c_int
+    x11.XInitThreads.argtypes = []
+    x11.XInitThreads.restype = ctypes.c_int
+    x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+    x11.XSetErrorHandler.restype = ctypes.c_void_p
+
+
+_X11_LIB_LOCK = threading.Lock()
+_X11_CONN_LOCK = threading.RLock()
+_X11_LIB: Any | None = None
+_X11_CONN: dict[str, Any] | None = None
+_X_ERROR_BY_DISPLAY: dict[int, int] = {}
+_X_ERROR_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def _on_x_error(display: int, error_event: int) -> int:
+    try:
+        key = int(display or 0)
+        if error_event:
+            # XErrorEvent.error_code is byte offset 32 on LP64, 16 on ILP32.
+            off = 32 if ctypes.sizeof(ctypes.c_void_p) == 8 else 16
+            _X_ERROR_BY_DISPLAY[key] = ctypes.c_ubyte.from_address(int(error_event) + off).value
+        else:
+            _X_ERROR_BY_DISPLAY[key] = -1
+    except Exception:
+        _X_ERROR_BY_DISPLAY[int(display or 0)] = -1
+    return 0
+
+
+_X_ERROR_HANDLER = _X_ERROR_CB_TYPE(_on_x_error)
+
+
+def _load_x11_lib() -> Any:
+    global _X11_LIB
+    with _X11_LIB_LOCK:
+        if _X11_LIB is None:
+            libname = ctypes.util.find_library("X11")
+            if not libname:
+                raise RuntimeError("libX11 is unavailable")
+            lib = ctypes.cdll.LoadLibrary(libname)
+            _bind_x11(lib)
+            lib.XInitThreads()
+            lib.XSetErrorHandler(ctypes.cast(_X_ERROR_HANDLER, ctypes.c_void_p))
+            _X11_LIB = lib
+        return _X11_LIB
+
+
+def _live_root_size(x11: Any, display: Any, root: int) -> tuple[int, int]:
+    attrs = _XWindowAttributes()
+    if not x11.XGetWindowAttributes(display, root, ctypes.byref(attrs)):
+        raise RuntimeError("XGetWindowAttributes(root) failed")
+    return int(attrs.width), int(attrs.height)
+
+
+def _close_x11_conn() -> None:
+    global _X11_CONN
+    with _X11_CONN_LOCK:
+        conn = _X11_CONN
+        _X11_CONN = None
+    if conn and conn.get("display"):
+        try:
+            conn["x11"].XCloseDisplay(conn["display"])
+        except Exception:
+            pass
+
+
+atexit.register(_close_x11_conn)
+
+
+def _get_x11_conn() -> dict[str, Any]:
+    global _X11_CONN
+    display_name = os.environ.get("DISPLAY")
+    if not display_name:
+        raise RuntimeError("DISPLAY is unset")
+    if _X11_CONN is not None and _X11_CONN.get("display_name") == display_name:
+        return _X11_CONN
+    _close_x11_conn()
+    x11 = _load_x11_lib()
+    display = x11.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("XOpenDisplay failed")
+    screen = int(x11.XDefaultScreen(display))
+    root = int(x11.XRootWindow(display, screen))
+    _X11_CONN = {
+        "x11": x11,
+        "display": display,
+        "screen": screen,
+        "root": root,
+        "display_name": display_name,
+    }
+    return _X11_CONN
 
 
 def discover_x11_hud_ids() -> list[str]:
     """Return live X11 window ids whose title marks a ChaosControl HUD overlay."""
     if not os.environ.get("DISPLAY"):
         return []
-    libname = ctypes.util.find_library("X11")
-    if not libname:
-        raise RuntimeError("libX11 is unavailable")
-    x11 = ctypes.cdll.LoadLibrary(libname)
-    _bind_x11(x11)
-    display = x11.XOpenDisplay(None)
-    if not display:
-        raise RuntimeError("XOpenDisplay failed")
-    found: list[str] = []
-    try:
-        screen = x11.XDefaultScreen(display)
-        root = x11.XRootWindow(display, screen)
-        stack = [int(root)]
-        seen: set[int] = set()
-        while stack and len(seen) < 4096:
-            win = stack.pop()
-            if win in seen:
-                continue
-            seen.add(win)
-            name = ctypes.c_char_p()
-            if x11.XFetchName(display, win, ctypes.byref(name)) and name.value:
-                title = name.value.decode("utf-8", errors="replace")
-                x11.XFree(name)
-                if "ChaosControl" in title or title.startswith("hud-"):
-                    found.append(str(win))
-            root_ret = ctypes.c_ulong()
-            parent_ret = ctypes.c_ulong()
-            children = ctypes.POINTER(ctypes.c_ulong)()
-            nchildren = ctypes.c_uint()
-            if x11.XQueryTree(
-                display, win, ctypes.byref(root_ret), ctypes.byref(parent_ret), ctypes.byref(children), ctypes.byref(nchildren)
-            ):
-                for idx in range(int(nchildren.value)):
-                    stack.append(int(children[idx]))
-                if children:
-                    x11.XFree(children)
-    finally:
-        x11.XCloseDisplay(display)
-    return found
+    with _X11_CONN_LOCK:
+        for attempt in range(2):
+            try:
+                conn = _get_x11_conn()
+                x11 = conn["x11"]
+                display = conn["display"]
+                root = conn["root"]
+                found: list[str] = []
+                stack = [int(root)]
+                seen: set[int] = set()
+                while stack and len(seen) < 4096:
+                    win = stack.pop()
+                    if win in seen:
+                        continue
+                    seen.add(win)
+                    name = ctypes.c_char_p()
+                    if x11.XFetchName(display, win, ctypes.byref(name)):
+                        try:
+                            if name.value:
+                                title = name.value.decode("utf-8", errors="replace")
+                                if "ChaosControl" in title or title.startswith("hud-"):
+                                    found.append(str(win))
+                        finally:
+                            if name.value is not None:
+                                x11.XFree(name)
+                    root_ret = ctypes.c_ulong()
+                    parent_ret = ctypes.c_ulong()
+                    children = ctypes.POINTER(ctypes.c_ulong)()
+                    nchildren = ctypes.c_uint()
+                    if x11.XQueryTree(
+                        display,
+                        win,
+                        ctypes.byref(root_ret),
+                        ctypes.byref(parent_ret),
+                        ctypes.byref(children),
+                        ctypes.byref(nchildren),
+                    ):
+                        for idx in range(int(nchildren.value)):
+                            stack.append(int(children[idx]))
+                        if children:
+                            x11.XFree(children)
+                return found
+            except Exception:
+                _close_x11_conn()
+                if attempt == 1:
+                    raise
+    return []
 
 
 _IS_VIEWABLE = 2
@@ -183,54 +282,53 @@ def unmap_x11_hud_windows(window_ids: list[str]) -> list[str]:
         return []
     if not os.environ.get("DISPLAY"):
         raise RuntimeError("DISPLAY is unset")
-    libname = ctypes.util.find_library("X11")
-    if not libname:
-        raise RuntimeError("libX11 is unavailable")
-    x11 = ctypes.cdll.LoadLibrary(libname)
-    _bind_x11(x11)
-    display = x11.XOpenDisplay(None)
-    if not display:
-        raise RuntimeError("XOpenDisplay failed")
     unmapped: list[str] = []
-    try:
-        for raw in window_ids:
-            win = int(raw)
-            attrs = _XWindowAttributes()
-            if not x11.XGetWindowAttributes(display, win, ctypes.byref(attrs)):
-                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
-            if int(attrs.map_state) != _IS_VIEWABLE:
-                continue
-            if not x11.XUnmapWindow(display, win):
-                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
-            unmapped.append(str(win))
-        x11.XSync(display, 0)
-        for raw in unmapped:
-            attrs = _XWindowAttributes()
-            if not x11.XGetWindowAttributes(display, int(raw), ctypes.byref(attrs)):
-                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
-            if int(attrs.map_state) == _IS_VIEWABLE:
-                raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
-        return unmapped
-    finally:
-        x11.XCloseDisplay(display)
+    with _X11_CONN_LOCK:
+        conn = _get_x11_conn()
+        x11 = conn["x11"]
+        display = conn["display"]
+        try:
+            for raw in window_ids:
+                win = int(raw)
+                attrs = _XWindowAttributes()
+                if not x11.XGetWindowAttributes(display, win, ctypes.byref(attrs)):
+                    raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+                if int(attrs.map_state) != _IS_VIEWABLE:
+                    continue
+                if not x11.XUnmapWindow(display, win):
+                    raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+                unmapped.append(str(win))
+            x11.XSync(display, 0)
+            for raw in unmapped:
+                attrs = _XWindowAttributes()
+                if not x11.XGetWindowAttributes(display, int(raw), ctypes.byref(attrs)):
+                    raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+                if int(attrs.map_state) == _IS_VIEWABLE:
+                    raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+            return unmapped
+        except Exception:
+            for raw in unmapped:
+                try:
+                    x11.XMapWindow(display, int(raw))
+                except Exception:
+                    pass
+            try:
+                x11.XSync(display, 0)
+            except Exception:
+                pass
+            raise
 
 
 def x11_hud_root_rects(window_ids: list[str]) -> list[tuple[int, int, int, int]]:
     """Return root-relative HUD rectangles as (x, y, width, height)."""
     if not window_ids or not os.environ.get("DISPLAY"):
         return []
-    libname = ctypes.util.find_library("X11")
-    if not libname:
-        raise RuntimeError("libX11 is unavailable")
-    x11 = ctypes.cdll.LoadLibrary(libname)
-    _bind_x11(x11)
-    display = x11.XOpenDisplay(None)
-    if not display:
-        raise RuntimeError("XOpenDisplay failed")
     rects: list[tuple[int, int, int, int]] = []
-    try:
-        screen = x11.XDefaultScreen(display)
-        root = x11.XRootWindow(display, screen)
+    with _X11_CONN_LOCK:
+        conn = _get_x11_conn()
+        x11 = conn["x11"]
+        display = conn["display"]
+        root = conn["root"]
         for raw in window_ids:
             win = int(raw)
             attrs = _XWindowAttributes()
@@ -244,25 +342,13 @@ def x11_hud_root_rects(window_ids: list[str]) -> list[tuple[int, int, int, int]]
             ):
                 raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
             rects.append((int(dest_x.value), int(dest_y.value), int(attrs.width), int(attrs.height)))
-        return rects
-    finally:
-        x11.XCloseDisplay(display)
+    return rects
 
 
 def _x11_screen_size() -> tuple[int, int]:
-    libname = ctypes.util.find_library("X11")
-    if not libname:
-        raise RuntimeError("libX11 is unavailable")
-    x11 = ctypes.cdll.LoadLibrary(libname)
-    _bind_x11(x11)
-    display = x11.XOpenDisplay(None)
-    if not display:
-        raise RuntimeError("XOpenDisplay failed")
-    try:
-        screen = x11.XDefaultScreen(display)
-        return int(x11.XDisplayWidth(display, screen)), int(x11.XDisplayHeight(display, screen))
-    finally:
-        x11.XCloseDisplay(display)
+    with _X11_CONN_LOCK:
+        conn = _get_x11_conn()
+        return _live_root_size(conn["x11"], conn["display"], conn["root"])
 
 
 def _sample_hud_rects(frame: bytes, rects: list[tuple[int, int, int, int]], width: int, height: int) -> list[bytes]:
@@ -317,54 +403,83 @@ def map_x11_hud_windows(window_ids: list[str]) -> None:
     """Restore HUD windows unmapped for a capture."""
     if not window_ids or not os.environ.get("DISPLAY"):
         return
-    libname = ctypes.util.find_library("X11")
-    if not libname:
-        return
-    x11 = ctypes.cdll.LoadLibrary(libname)
-    _bind_x11(x11)
-    display = x11.XOpenDisplay(None)
-    if not display:
-        return
     try:
-        for raw in window_ids:
-            x11.XMapWindow(display, int(raw))
-        x11.XSync(display, 0)
-    finally:
-        x11.XCloseDisplay(display)
+        with _X11_CONN_LOCK:
+            conn = _get_x11_conn()
+            x11 = conn["x11"]
+            display = conn["display"]
+            for raw in window_ids:
+                x11.XMapWindow(display, int(raw))
+            x11.XSync(display, 0)
+    except Exception:
+        return
 
 
-def capture_x11_root() -> bytes:
-    """Capture the X11 root window. Raises RuntimeError when the display cannot be read."""
+def _crop_frame_region(
+    frame: bytes,
+    screen_w: int,
+    screen_h: int,
+    region: tuple[int, int, int, int],
+) -> bytes:
+    rx, ry, rw, rh = _normalize_region(region, screen_w, screen_h)
+    if screen_w <= 0 or screen_h <= 0:
+        raise RuntimeError("display has no pixels")
+    bpp = len(frame) // (screen_w * screen_h)
+    if bpp < 3 or len(frame) != screen_w * screen_h * bpp:
+        raise RuntimeError("unexpected root frame stride")
+    stride = screen_w * bpp
+    row_bytes = rw * bpp
+    out = bytearray(row_bytes * rh)
+    for row in range(rh):
+        src_start = (ry + row) * stride + rx * bpp
+        dst_start = row * row_bytes
+        out[dst_start : dst_start + row_bytes] = frame[src_start : src_start + row_bytes]
+    return bytes(out)
+
+
+def _normalize_region(
+    region: tuple[int, int, int, int] | None,
+    screen_w: int,
+    screen_h: int,
+) -> tuple[int, int, int, int]:
+    if region is None:
+        return 0, 0, screen_w, screen_h
+    if len(region) != 4:
+        raise RuntimeError("region must be (x, y, width, height)")
+    rx, ry, rw, rh = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+    if rx < 0 or ry < 0 or rw <= 0 or rh <= 0 or rx + rw > screen_w or ry + rh > screen_h:
+        raise RuntimeError("capture region out of display bounds")
+    return rx, ry, rw, rh
+
+
+def capture_x11_root(region: tuple[int, int, int, int] | None = None) -> bytes:
+    """Capture the X11 root window or sub-region. Raises RuntimeError when unavailable."""
     if not os.environ.get("DISPLAY"):
         raise RuntimeError("DISPLAY is unset")
-    libname = ctypes.util.find_library("X11")
-    if not libname:
-        raise RuntimeError("libX11 is unavailable")
-    x11 = ctypes.cdll.LoadLibrary(libname)
-    _bind_x11(x11)
-    display = x11.XOpenDisplay(None)
-    if not display:
-        raise RuntimeError("XOpenDisplay failed")
-    image = None
-    try:
-        screen = x11.XDefaultScreen(display)
-        root = x11.XRootWindow(display, screen)
-        width = int(x11.XDisplayWidth(display, screen))
-        height = int(x11.XDisplayHeight(display, screen))
-        if width <= 0 or height <= 0:
+    with _X11_CONN_LOCK:
+        conn = _get_x11_conn()
+        x11 = conn["x11"]
+        display = conn["display"]
+        root = conn["root"]
+        screen_w, screen_h = _live_root_size(x11, display, root)
+        if screen_w <= 0 or screen_h <= 0:
             raise RuntimeError("X11 display has no pixels")
-        image = x11.XGetImage(display, root, 0, 0, width, height, ctypes.c_ulong(-1).value, 2)
-        if not image:
+        rx, ry, rw, rh = _normalize_region(region, screen_w, screen_h)
+        dpy_key = int(display)
+        _X_ERROR_BY_DISPLAY.pop(dpy_key, None)
+        image = x11.XGetImage(display, root, rx, ry, rw, rh, ctypes.c_ulong(-1).value, 2)
+        if not image or _X_ERROR_BY_DISPLAY.pop(dpy_key, 0):
+            if image:
+                x11.XDestroyImage(image)
             raise RuntimeError("XGetImage failed")
-        frame = image.contents
-        if not frame.data or frame.bytes_per_line <= 0 or frame.height <= 0:
-            raise RuntimeError("XGetImage returned an empty frame")
-        nbytes = int(frame.bytes_per_line) * int(frame.height)
-        return ctypes.string_at(frame.data, nbytes)
-    finally:
-        if image:
+        try:
+            frame = image.contents
+            if not frame.data or frame.bytes_per_line <= 0 or frame.height <= 0:
+                raise RuntimeError("XGetImage returned an empty frame")
+            nbytes = int(frame.bytes_per_line) * int(frame.height)
+            return ctypes.string_at(frame.data, nbytes)
+        finally:
             x11.XDestroyImage(image)
-        x11.XCloseDisplay(display)
 
 
 class CaptureDriver:
@@ -374,14 +489,16 @@ class CaptureDriver:
         backend: str | None = None,
         hud_window_ids: list[str] | None = None,
         matched_hud_ids: list[str] | None = None,
-        frame_provider: Callable[[], bytes] | None = None,
+        frame_provider: Callable[[], bytes | memoryview] | None = None,
         hud_pixels: bytes | None = None,
+        region: tuple[int, int, int, int] | None = None,
     ) -> None:
         self.backend = backend or _default_backend()
         self.hud_window_ids = list(hud_window_ids or [])
         self.matched_hud_ids = list(matched_hud_ids or [])
         self.frame_provider = frame_provider
         self.hud_pixels = hud_pixels or b""
+        self.region = tuple(int(v) for v in region) if region is not None else None
 
     def capture(self) -> dict[str, Any]:
         live = self.frame_provider is None
@@ -390,7 +507,19 @@ class CaptureDriver:
         before_unmap = b""
         hud_rects: list[tuple[int, int, int, int]] = []
         live_x11 = live and platform.system().lower() == "linux" and bool(os.environ.get("DISPLAY"))
+        screen_size_cached: tuple[int, int] | None = None
         if live_x11:
+            if self.region is not None:
+                try:
+                    screen_size_cached = _x11_screen_size()
+                    _normalize_region(self.region, screen_size_cached[0], screen_size_cached[1])
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "error_code": CAPTURE_UNAVAILABLE,
+                        "backend": self.backend,
+                        "error": type(exc).__name__,
+                    }
             try:
                 discovered = discover_x11_hud_ids()
             except Exception:
@@ -407,9 +536,14 @@ class CaptureDriver:
                     before_unmap = capture_x11_mit_shm()
                     unmapped_hud = unmap_x11_hud_windows(discovered)
                     if unmapped_hud:
-                        settled_frame = wait_x11_hud_rects_changed(hud_rects, before_unmap)
+                        settled_frame = wait_x11_hud_rects_changed(
+                            hud_rects, before_unmap, screen_size=screen_size_cached
+                        )
                         if not settled_frame:
                             raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
+                        if self.region is not None:
+                            sw, sh = screen_size_cached or _x11_screen_size()
+                            settled_frame = _crop_frame_region(settled_frame, sw, sh, self.region)
                 except Exception:
                     return {
                         "ok": False,
@@ -433,11 +567,71 @@ class CaptureDriver:
                 "error_code": HUD_EXCLUSION_INCOMPLETE,
                 "backend": self.backend,
             }
+        use_zero_copy_shm = (
+            settled_frame is None
+            and live_x11
+            and not self.hud_pixels
+            and capture_x11_mit_shm is _DEFAULT_CAPTURE_X11_MIT_SHM
+            and (
+                self.backend in {"x11-mit-shm", "x11"}
+                or self.backend not in {"win32-dib", "screencapturekit", "wayland-pipewire"}
+            )
+        )
+        zero_copy = False
+        frame_sha256 = ""
+        frame_bytes = 0
+        leak = 0
         try:
-            if settled_frame is not None:
-                frame = settled_frame
+            if use_zero_copy_shm:
+                try:
+                    with capture_x11_mit_shm_view(region=self.region) as mv:
+                        frame_bytes = mv.nbytes
+                        if frame_bytes <= 0:
+                            raise RuntimeError("empty SHM frame")
+                        frame_sha256 = hashlib.sha256(mv).hexdigest()
+                        zero_copy = True
+                except Exception:
+                    frame = capture_x11_root(region=self.region)
+                    if not frame:
+                        return {
+                            "ok": False,
+                            "error_code": CAPTURE_UNAVAILABLE,
+                            "backend": self.backend,
+                        }
+                    frame_bytes = len(frame)
+                    frame_sha256 = hashlib.sha256(frame).hexdigest()
             else:
-                frame = self.frame_provider() if self.frame_provider else self._capture_live()
+                if settled_frame is not None:
+                    frame = settled_frame
+                elif self.frame_provider is not None:
+                    frame = self.frame_provider()
+                else:
+                    frame = self._capture_live()
+                if not frame:
+                    return {
+                        "ok": False,
+                        "error_code": CAPTURE_UNAVAILABLE,
+                        "backend": self.backend,
+                    }
+                if isinstance(frame, memoryview):
+                    if self.hud_pixels:
+                        raw = frame.tobytes()
+                        leak = raw.count(self.hud_pixels)
+                        zero_copy = False
+                    else:
+                        zero_copy = True
+                    frame_bytes = frame.nbytes
+                else:
+                    if self.hud_pixels and self.hud_pixels in frame:
+                        leak = frame.count(self.hud_pixels)
+                    frame_bytes = len(frame)
+                if leak:
+                    return {
+                        "ok": False,
+                        "error_code": "HUD_PIXEL_LEAK",
+                        "hud_exclusion_pixel_leak_count": leak,
+                    }
+                frame_sha256 = hashlib.sha256(frame).hexdigest()
         except Exception as exc:
             map_x11_hud_windows(unmapped_hud)
             return {
@@ -448,21 +642,6 @@ class CaptureDriver:
             }
         finally:
             map_x11_hud_windows(unmapped_hud)
-        if not frame:
-            return {
-                "ok": False,
-                "error_code": CAPTURE_UNAVAILABLE,
-                "backend": self.backend,
-            }
-        leak = 0
-        if self.hud_pixels and self.hud_pixels in frame:
-            leak = frame.count(self.hud_pixels)
-        if leak:
-            return {
-                "ok": False,
-                "error_code": "HUD_PIXEL_LEAK",
-                "hud_exclusion_pixel_leak_count": leak,
-            }
         exclusion_verified = (not live) and bool(self.hud_window_ids) and set(self.matched_hud_ids) == set(self.hud_window_ids)
         if live:
             discovered_now = discover_x11_hud_ids() if platform.system().lower() == "linux" else []
@@ -481,9 +660,9 @@ class CaptureDriver:
             "backend": self.backend,
             "hud_exclusion_pixel_leak_count": 0 if leak_checked else None,
             "hud_exclusion_verified": exclusion_verified,
-            "frame_sha256": hashlib.sha256(frame).hexdigest(),
-            "frame_bytes": len(frame),
-            "zero_copy": False,
+            "frame_sha256": frame_sha256,
+            "frame_bytes": frame_bytes,
+            "zero_copy": zero_copy,
             "synthetic": self.frame_provider is not None,
         }
 
@@ -493,6 +672,8 @@ class CaptureDriver:
             and platform.system().lower() == "linux"
             and os.environ.get("DISPLAY")
         ):
+            if self.region is not None:
+                return capture_x11_mit_shm(region=self.region)
             return capture_x11_mit_shm()
         if self.backend == "win32-dib":
             if self.hud_window_ids and set(self.matched_hud_ids) != set(self.hud_window_ids):
@@ -531,69 +712,70 @@ def os_wayland() -> bool:
     return bool(os.environ.get("WAYLAND_DISPLAY"))
 
 
-_X11_SHM_LOCK = threading.Lock()
+_X11_SHM_LOCK = threading.RLock()
 _X11_SHM_SESSION: dict[str, Any] | None = None
 
 
-def capture_x11_mit_shm() -> bytes:
+def capture_x11_mit_shm(region: tuple[int, int, int, int] | None = None) -> bytes:
     """Prefer MIT-SHM when libXext is present; fall back to XGetImage."""
     try:
-        frame = _capture_x11_shm()
-        if frame:
-            return frame
+        with capture_x11_mit_shm_view(region=region) as mv:
+            if mv.nbytes > 0:
+                return mv.tobytes()
     except Exception:
         pass
-    return capture_x11_root()
+    return capture_x11_root(region=region)
+
+
+_DEFAULT_CAPTURE_X11_MIT_SHM = capture_x11_mit_shm
 
 
 def _close_x11_shm_session() -> None:
     global _X11_SHM_SESSION
-    sess = _X11_SHM_SESSION
-    _X11_SHM_SESSION = None
-    if not sess:
-        return
-    x11 = sess["x11"]
-    xext = sess["xext"]
-    libc = sess["libc"]
-    display = sess["display"]
-    try:
-        xext.XShmDetach(display, ctypes.byref(sess["seg"]))
-    except Exception:
-        pass
-    shmaddr = sess.get("shmaddr")
-    if shmaddr not in (None, ctypes.c_void_p(-1).value) and shmaddr != -1:
-        libc.shmdt(shmaddr)
-    shmid = int(sess.get("shmid") or -1)
-    if shmid >= 0:
-        libc.shmctl(shmid, 0, None)
-    image = sess.get("image")
-    if image:
+    with _X11_SHM_LOCK:
+        sess = _X11_SHM_SESSION
+        _X11_SHM_SESSION = None
+        if not sess:
+            return
+        x11 = sess["x11"]
+        xext = sess["xext"]
+        libc = sess["libc"]
+        display = sess["display"]
         try:
-            image.contents.data = None
+            xext.XShmDetach(display, ctypes.byref(sess["seg"]))
+            x11.XSync(display, 0)
         except Exception:
             pass
-        x11.XDestroyImage(image)
-    if display:
-        x11.XCloseDisplay(display)
+        shmaddr = sess.get("shmaddr")
+        if shmaddr not in (None, ctypes.c_void_p(-1).value) and shmaddr != -1:
+            libc.shmdt(shmaddr)
+        shmid_raw = sess.get("shmid")
+        if shmid_raw is not None and int(shmid_raw) >= 0:
+            libc.shmctl(int(shmid_raw), 0, None)
+        image = sess.get("image")
+        if image:
+            try:
+                image.contents.data = None
+            except Exception:
+                pass
+            x11.XDestroyImage(image)
+        if display:
+            x11.XCloseDisplay(display)
 
 
 atexit.register(_close_x11_shm_session)
 
 
-def _open_x11_shm_session() -> dict[str, Any]:
+def _open_x11_shm_session(region: tuple[int, int, int, int] | None = None) -> dict[str, Any]:
     if not os.environ.get("DISPLAY"):
         raise RuntimeError("DISPLAY is unset")
-    x11_name = ctypes.util.find_library("X11")
+    x11 = _load_x11_lib()
     xext_name = ctypes.util.find_library("Xext")
-    if not x11_name or not xext_name:
-        raise RuntimeError("MIT-SHM libraries unavailable")
-    x11 = ctypes.cdll.LoadLibrary(x11_name)
-    xext = ctypes.cdll.LoadLibrary(xext_name)
     libc_name = ctypes.util.find_library("c")
-    if not libc_name:
-        raise RuntimeError("libc unavailable")
+    if not xext_name or not libc_name:
+        raise RuntimeError("MIT-SHM libraries unavailable")
+    xext = ctypes.cdll.LoadLibrary(xext_name)
     libc = ctypes.cdll.LoadLibrary(libc_name)
-    _bind_x11(x11)
     libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
     libc.shmget.restype = ctypes.c_int
     libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
@@ -636,11 +818,14 @@ def _open_x11_shm_session() -> dict[str, Any]:
         raise RuntimeError("MIT-SHM extension missing")
     screen = int(x11.XDefaultScreen(display))
     root = int(x11.XRootWindow(display, screen))
-    width = int(x11.XDisplayWidth(display, screen))
-    height = int(x11.XDisplayHeight(display, screen))
-    if width <= 0 or height <= 0:
+    try:
+        screen_w, screen_h = _live_root_size(x11, display, root)
+        if screen_w <= 0 or screen_h <= 0:
+            raise RuntimeError("X11 display has no pixels")
+        rx, ry, width, height = _normalize_region(region, screen_w, screen_h)
+    except Exception:
         x11.XCloseDisplay(display)
-        raise RuntimeError("X11 display has no pixels")
+        raise
     depth = int(x11.XDefaultDepth(display, screen))
     visual = x11.XDefaultVisual(display, screen)
     if not visual:
@@ -661,6 +846,10 @@ def _open_x11_shm_session() -> dict[str, Any]:
         x11.XCloseDisplay(display)
         raise RuntimeError("XShmCreateImage failed")
     frame = image.contents
+    if int(frame.bytes_per_line) <= 0 or int(frame.height) <= 0:
+        x11.XDestroyImage(image)
+        x11.XCloseDisplay(display)
+        raise RuntimeError("XShmCreateImage returned empty geometry")
     nbytes = int(frame.bytes_per_line) * int(frame.height)
     shmid = int(libc.shmget(0, nbytes, 0o1000 | 0o600))
     if shmid < 0:
@@ -679,12 +868,50 @@ def _open_x11_shm_session() -> dict[str, Any]:
     seg.shmid = shmid
     seg.shmaddr = shmaddr
     seg.readOnly = 0
+    dpy_key = int(display)
+    _X_ERROR_BY_DISPLAY.pop(dpy_key, None)
     if not xext.XShmAttach(display, ctypes.byref(seg)):
         libc.shmdt(shmaddr)
         libc.shmctl(shmid, 0, None)
+        try:
+            image.contents.data = None
+        except Exception:
+            pass
         x11.XDestroyImage(image)
         x11.XCloseDisplay(display)
         raise RuntimeError("XShmAttach failed")
+    x11.XSync(display, 0)
+    if _X_ERROR_BY_DISPLAY.pop(dpy_key, 0):
+        libc.shmdt(shmaddr)
+        libc.shmctl(shmid, 0, None)
+        try:
+            image.contents.data = None
+        except Exception:
+            pass
+        x11.XDestroyImage(image)
+        x11.XCloseDisplay(display)
+        raise RuntimeError("XShmAttach X error")
+    # Mark segment for kernel auto-reclaim once client and X server detach or exit.
+    if libc.shmctl(shmid, 0, None) == 0:
+        shmid = -1
+    try:
+        shm_array_type = ctypes.c_ubyte * nbytes
+    except Exception:
+        try:
+            xext.XShmDetach(display, ctypes.byref(seg))
+            x11.XSync(display, 0)
+        except Exception:
+            pass
+        libc.shmdt(shmaddr)
+        if shmid >= 0:
+            libc.shmctl(shmid, 0, None)
+        try:
+            image.contents.data = None
+        except Exception:
+            pass
+        x11.XDestroyImage(image)
+        x11.XCloseDisplay(display)
+        raise
     return {
         "x11": x11,
         "xext": xext,
@@ -694,30 +921,61 @@ def _open_x11_shm_session() -> dict[str, Any]:
         "image": image,
         "seg": seg,
         "shmaddr": shmaddr,
+        "shm_array_type": shm_array_type,
         "shmid": shmid,
         "nbytes": nbytes,
         "display_name": os.environ.get("DISPLAY"),
         "width": width,
         "height": height,
+        "x": rx,
+        "y": ry,
     }
 
 
-def _capture_x11_shm() -> bytes:
+@contextmanager
+def capture_x11_mit_shm_view(region: tuple[int, int, int, int] | None = None) -> Iterator[memoryview]:
+    """Yield a scoped read-only zero-copy memoryview over the persistent MIT-SHM segment."""
     global _X11_SHM_SESSION
     with _X11_SHM_LOCK:
         sess = _X11_SHM_SESSION
         display_name = os.environ.get("DISPLAY")
         if sess is None or sess.get("display_name") != display_name:
             _close_x11_shm_session()
-            sess = _open_x11_shm_session()
+            sess = _open_x11_shm_session(region=region)
             _X11_SHM_SESSION = sess
-        if not sess["xext"].XShmGetImage(
-            sess["display"], sess["root"], sess["image"], 0, 0, ctypes.c_ulong(-1).value
-        ):
+        else:
+            screen_w, screen_h = _live_root_size(sess["x11"], sess["display"], sess["root"])
+            rx, ry, rw, rh = _normalize_region(region, screen_w, screen_h)
+            if rw != int(sess["width"]) or rh != int(sess["height"]):
+                _close_x11_shm_session()
+                sess = _open_x11_shm_session(region=(rx, ry, rw, rh))
+                _X11_SHM_SESSION = sess
+            else:
+                sess["x"] = rx
+                sess["y"] = ry
+        dpy_key = int(sess["display"])
+        _X_ERROR_BY_DISPLAY.pop(dpy_key, None)
+        ok = sess["xext"].XShmGetImage(
+            sess["display"],
+            sess["root"],
+            sess["image"],
+            int(sess["x"]),
+            int(sess["y"]),
+            ctypes.c_ulong(-1).value,
+        )
+        if not ok or _X_ERROR_BY_DISPLAY.pop(dpy_key, 0):
             _close_x11_shm_session()
             raise RuntimeError("XShmGetImage failed")
-        sess["x11"].XSync(sess["display"], 0)
-        return ctypes.string_at(sess["shmaddr"], int(sess["nbytes"]))
+        mv = memoryview(sess["shm_array_type"].from_address(int(sess["shmaddr"]))).toreadonly()
+        try:
+            yield mv
+        finally:
+            mv.release()
+
+
+def _capture_x11_shm(region: tuple[int, int, int, int] | None = None) -> bytes:
+    with capture_x11_mit_shm_view(region=region) as mv:
+        return mv.tobytes()
 
 
 def resolve_win32_hud_hwnds(

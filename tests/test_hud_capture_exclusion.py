@@ -431,3 +431,125 @@ print(json.dumps({
             if report.get("ok"):
                 self.assertEqual(hits, 0, payload)
                 self.assertTrue(report.get("hud_exclusion_verified"), payload)
+
+    def test_zero_copy_truthfulness_and_region_bounds(self) -> None:
+        buf = bytearray(b"abcd" * 8)
+        mv_ok = capture_driver.CaptureDriver(
+            hud_window_ids=["hud-border"],
+            matched_hud_ids=["hud-border"],
+            frame_provider=lambda: memoryview(buf),
+        ).capture()
+        self.assertTrue(mv_ok["ok"])
+        self.assertTrue(mv_ok["zero_copy"])
+
+        mv_copy = capture_driver.CaptureDriver(
+            hud_window_ids=["hud-border"],
+            matched_hud_ids=["hud-border"],
+            frame_provider=lambda: memoryview(buf),
+            hud_pixels=b"ZZZZ",
+        ).capture()
+        self.assertTrue(mv_copy["ok"])
+        self.assertFalse(mv_copy["zero_copy"])
+
+        bytes_rep = capture_driver.CaptureDriver(
+            frame_provider=lambda: b"clean-bytes",
+        ).capture()
+        self.assertTrue(bytes_rep["ok"])
+        self.assertFalse(bytes_rep["zero_copy"])
+
+        with self.assertRaises(RuntimeError):
+            capture_driver._normalize_region((10, 0, 20, 10), 25, 25)
+        with self.assertRaises(RuntimeError):
+            capture_driver._normalize_region((-1, 0, 10, 10), 25, 25)
+        with self.assertRaises(RuntimeError):
+            capture_driver._normalize_region((0, 0, 0, 10), 25, 25)
+
+    @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
+    def test_xvfb_region_shm_capture_and_zero_copy(self) -> None:
+        script = (
+            "import json,sys; sys.path.insert(0, 'desktop-agent');"
+            "from capture_driver import CaptureDriver;"
+            "r=CaptureDriver(region=(0,0,320,240)).capture();"
+            "oob=CaptureDriver(region=(1900,0,100,100)).capture();"
+            "print(json.dumps({'r':r,'oob':oob}))"
+        )
+        proc = subprocess.run(
+            ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["r"]["ok"], data)
+        self.assertTrue(data["r"]["zero_copy"], data)
+        self.assertEqual(data["r"]["frame_bytes"], 320 * 240 * 4, data)
+        self.assertFalse(data["oob"]["ok"], data)
+        self.assertEqual(data["oob"]["error_code"], "CAPTURE_UNAVAILABLE", data)
+
+    @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
+    def test_xvfb_hud_renamed_after_map_and_region_with_hud(self) -> None:
+        script = r'''
+import ctypes, ctypes.util, json, sys, time
+sys.path.insert(0, "desktop-agent")
+import capture_driver
+from capture_driver import CaptureDriver, capture_x11_mit_shm, discover_x11_hud_ids
+
+x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11"))
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XDefaultScreen.restype = ctypes.c_int
+x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+x11.XRootWindow.restype = ctypes.c_ulong
+x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+x11.XCreateSimpleWindow.restype = ctypes.c_ulong
+x11.XCreateSimpleWindow.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+    ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong,
+]
+x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+dpy = x11.XOpenDisplay(None)
+root = x11.XRootWindow(dpy, x11.XDefaultScreen(dpy))
+win = x11.XCreateSimpleWindow(dpy, root, 0, 0, 64, 64, 0, 0, 0xFF00FF)
+x11.XStoreName(dpy, win, b"Generic Title")
+x11.XMapRaised(dpy, win)
+x11.XSync(dpy, 0)
+pre_ids = discover_x11_hud_ids()
+x11.XStoreName(dpy, win, b"ChaosControl HUD")
+x11.XSync(dpy, 0)
+post_ids = discover_x11_hud_ids()
+raw_hits = capture_x11_mit_shm(region=(0, 0, 128, 128)).count(b"\xff\x00\xff")
+frames = []
+orig_crop = capture_driver._crop_frame_region
+def _wrap_crop(*args):
+    out = orig_crop(*args)
+    frames.append(out)
+    return out
+capture_driver._crop_frame_region = _wrap_crop
+reg_hud = CaptureDriver(region=(0, 0, 128, 128)).capture()
+reg_hits = frames[-1].count(b"\xff\x00\xff") if frames else -1
+oob_hud = CaptureDriver(region=(1900, 0, 100, 100)).capture()
+print(json.dumps({"pre_ids": pre_ids, "post_ids": post_ids, "raw_hits": raw_hits, "reg_hits": reg_hits, "reg_hud": reg_hud, "oob_hud": oob_hud}))
+'''
+        proc = subprocess.run(
+            ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["pre_ids"], [], data)
+        self.assertTrue(data["post_ids"], data)
+        self.assertGreater(data["raw_hits"], 0, data)
+        self.assertEqual(data["reg_hits"], 0, data)
+        self.assertTrue(data["reg_hud"]["ok"], data)
+        self.assertTrue(data["reg_hud"]["hud_exclusion_verified"], data)
+        self.assertEqual(data["reg_hud"]["frame_bytes"], 128 * 128 * 4, data)
+        self.assertFalse(data["reg_hud"]["zero_copy"], data)
+        self.assertFalse(data["oob_hud"]["ok"], data)
+        self.assertEqual(data["oob_hud"]["error_code"], "CAPTURE_UNAVAILABLE", data)

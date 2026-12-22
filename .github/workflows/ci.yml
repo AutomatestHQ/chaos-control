@@ -140,6 +140,41 @@ jobs:
           python3 scripts/release/build_v4_release_assets.py --output-dir "$RUNNER_TEMP/v4-check"
           (cd "$RUNNER_TEMP/v4-check" && sha256sum -c SHA256SUMS.txt)
 
+      - name: Benchmark Xvfb 1920x1080 capture p50 (< 6 ms)
+        run: |
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y xvfb libxext6
+          fi
+          xvfb-run -a -s "-screen 0 1920x1080x24" python3 - <<'PY'
+          import statistics, sys, time
+          sys.path.insert(0, "desktop-agent")
+          from capture_driver import CaptureDriver, capture_x11_mit_shm_view, discover_x11_hud_ids
+          driver = CaptureDriver()
+          warm = driver.capture()
+          assert warm["ok"] and warm["zero_copy"] is True, warm
+          grab_samples = []
+          for _ in range(30):
+              t0 = time.perf_counter()
+              pre = discover_x11_hud_ids()
+              with capture_x11_mit_shm_view() as mv:
+                  nbytes = mv.nbytes
+              post = discover_x11_hud_ids()
+              grab_samples.append((time.perf_counter() - t0) * 1000.0)
+              assert nbytes == 1920 * 1080 * 4 and not pre and not post, (nbytes, pre, post)
+          full_samples = []
+          for _ in range(30):
+              t0 = time.perf_counter()
+              rep = driver.capture()
+              full_samples.append((time.perf_counter() - t0) * 1000.0)
+              assert rep["ok"] and rep["zero_copy"] is True, rep
+          p50 = statistics.median(grab_samples)
+          p95 = sorted(grab_samples)[min(len(grab_samples) - 1, int(len(grab_samples) * 0.95))]
+          full_p50 = statistics.median(full_samples)
+          print(f"xvfb_1080p_grab_plus_hud p50={p50:.3f}ms p95={p95:.3f}ms min={min(grab_samples):.3f}ms full_with_sha256_p50={full_p50:.3f}ms zero_copy=True")
+          assert p50 < 6.0, f"1080p grab+hud p50 {p50:.3f}ms >= 6.0ms"
+          PY
+
       - name: Run Relay v1.3.0 suites in parallel (normal + security-blocked)
         run: |
           set -euo pipefail
