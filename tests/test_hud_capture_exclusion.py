@@ -208,7 +208,7 @@ class HudCaptureExclusionTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
     def test_xvfb_live_hud_pixels_are_excluded_from_root_grab(self) -> None:
         script = r'''
-import ctypes, ctypes.util, json, os, sys, time
+import ctypes, ctypes.util, hashlib, json, os, sys, time
 sys.path.insert(0, "desktop-agent")
 import capture_driver
 from capture_driver import CaptureDriver, capture_x11_mit_shm, discover_x11_hud_ids
@@ -255,6 +255,7 @@ print(json.dumps({
     "raw_hits": raw_hits,
     "driver_hits": driver_hits,
     "driver": report,
+    "driver_sha": hashlib.sha256(driver_frame).hexdigest(),
     "remapped_ids": discover_x11_hud_ids(),
 }))
 '''
@@ -272,6 +273,7 @@ print(json.dumps({
         self.assertEqual(payload["driver_hits"], 0, payload)
         self.assertTrue(payload["driver"]["ok"], payload)
         self.assertTrue(payload["driver"]["hud_exclusion_verified"], payload)
+        self.assertEqual(payload["driver"]["frame_sha256"], payload["driver_sha"], payload)
         self.assertTrue(payload["remapped_ids"], payload)
         overlay = (REPO_ROOT / "desktop-agent/guide_hud.py").read_text(encoding="utf-8")
         self.assertIn('root.title("ChaosControl HUD")', overlay)

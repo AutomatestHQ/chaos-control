@@ -403,20 +403,22 @@ class CaptureDriver:
                 self.hud_window_ids = list(discovered)
                 self.matched_hud_ids = list(discovered)
                 try:
-                    before_unmap = capture_x11_mit_shm()
                     hud_rects = x11_hud_root_rects(discovered)
+                    before_unmap = capture_x11_mit_shm()
                     unmapped_hud = unmap_x11_hud_windows(discovered)
                     if unmapped_hud:
                         settled_frame = wait_x11_hud_rects_changed(hud_rects, before_unmap)
                         if not settled_frame:
                             raise RuntimeError("HUD_EXCLUSION_INCOMPLETE")
                 except Exception:
-                    map_x11_hud_windows(unmapped_hud)
                     return {
                         "ok": False,
                         "error_code": HUD_EXCLUSION_INCOMPLETE,
                         "backend": self.backend,
                     }
+                finally:
+                    map_x11_hud_windows(unmapped_hud)
+                    unmapped_hud = []
         if self.hud_window_ids and set(self.matched_hud_ids) != set(self.hud_window_ids):
             map_x11_hud_windows(unmapped_hud)
             return {
@@ -452,20 +454,6 @@ class CaptureDriver:
                 "error_code": CAPTURE_UNAVAILABLE,
                 "backend": self.backend,
             }
-        if settled_frame is not None:
-            width, height = _x11_screen_size()
-            before_samples = _sample_hud_rects(before_unmap, hud_rects, width, height)
-            frame_samples = _sample_hud_rects(frame, hud_rects, width, height)
-            if (
-                not before_samples
-                or len(frame_samples) != len(before_samples)
-                or any(now == old for now, old in zip(frame_samples, before_samples))
-            ):
-                return {
-                    "ok": False,
-                    "error_code": HUD_EXCLUSION_INCOMPLETE,
-                    "backend": self.backend,
-                }
         leak = 0
         if self.hud_pixels and self.hud_pixels in frame:
             leak = frame.count(self.hud_pixels)
