@@ -60,6 +60,8 @@ public final class ShaftMcpMobileAdapter {
                     "memfs.recompile",
                     "otel.loop_halt",
                     "subordinate.cancel",
+                    "vault.enter_pin",
+                    "vault.fill",
                     "workspace.shadow_restore",
                     "shaft.list_toolsets",
                     "shaft.find_tools",

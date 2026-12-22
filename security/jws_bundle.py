@@ -5,9 +5,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from typing import Any
 
 from security import chaos_crypto as cc
+
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]*$")
 
 
 def _b64url(data: bytes) -> str:
@@ -15,8 +18,13 @@ def _b64url(data: bytes) -> str:
 
 
 def _b64url_decode(text: str) -> bytes:
+    if not isinstance(text, str) or len(text) % 4 == 1 or _B64URL_RE.fullmatch(text) is None:
+        raise ValueError("invalid base64url encoding")
     pad = "=" * ((4 - len(text) % 4) % 4)
-    return base64.urlsafe_b64decode(text + pad)
+    raw = base64.urlsafe_b64decode(text + pad)
+    if _b64url(raw) != text:
+        raise ValueError("non-canonical base64url encoding")
+    return raw
 
 
 def _der_to_raw(sig_der: bytes) -> bytes:

@@ -485,3 +485,43 @@ def encode_observation_delta(
     delta_doc["delta_compression_ratio"] = round(inline_bytes / max(1, full_bytes), 4)
     delta_doc["tokens_saved_estimate"] = max(0, (full_bytes - inline_bytes) // 4)
     return delta_doc
+
+
+class ShownElementRegistry:
+    """Tracks exact element IDs shown per (slot, scene_revision) to reject hallucinated IDs."""
+
+    def __init__(self, *, max_revisions: int = 64) -> None:
+        self._max_revisions = max(4, int(max_revisions))
+        self._lock = threading.Lock()
+        self._shown: OrderedDict[tuple[str, int], frozenset[str]] = OrderedDict()
+
+    def record_shown(self, slot: str, scene_revision: int, element_ids: list[str] | set[str] | tuple[str, ...]) -> None:
+        if isinstance(scene_revision, bool) or not isinstance(scene_revision, int) or scene_revision < 0:
+            return
+        key = (str(slot or "desktop").strip().lower(), scene_revision)
+        clean_ids = frozenset(str(eid).strip() for eid in element_ids if str(eid).strip())
+        with self._lock:
+            self._shown[key] = clean_ids
+            self._shown.move_to_end(key)
+            while len(self._shown) > self._max_revisions:
+                self._shown.popitem(last=False)
+
+    def validate_element_id(self, slot: str, scene_revision: int, element_id: str) -> dict[str, Any]:
+        eid = str(element_id or "").strip()
+        if not eid or isinstance(scene_revision, bool) or not isinstance(scene_revision, int):
+            return {"ok": False, "error_code": "INVALID_ELEMENT_ID", "element_id": eid}
+        key = (str(slot or "desktop").strip().lower(), scene_revision)
+        with self._lock:
+            shown = self._shown.get(key)
+        if shown is None or eid not in shown:
+            return {
+                "ok": False,
+                "error_code": "INVALID_ELEMENT_ID",
+                "slot": key[0],
+                "scene_revision": scene_revision,
+                "element_id": eid,
+            }
+        return {"ok": True, "element_id": eid, "slot": key[0], "scene_revision": scene_revision}
+
+
+DEFAULT_SHOWN_REGISTRY = ShownElementRegistry()

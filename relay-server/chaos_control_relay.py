@@ -2352,6 +2352,8 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "ui.replace_text",
     "ui.tap",
     "ui.type",
+    "vault.enter_pin",
+    "vault.fill",
     "workspace.shadow_restore",
 })
 

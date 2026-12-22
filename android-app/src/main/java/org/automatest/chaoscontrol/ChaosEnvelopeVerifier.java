@@ -139,6 +139,8 @@ public final class ChaosEnvelopeVerifier {
                     "shaft.find_tools",
                     "shaft.list_toolsets",
                     "subordinate.cancel",
+                    "vault.enter_pin",
+                    "vault.fill",
                     "workspace.shadow_restore"
             ))
     );
@@ -276,6 +278,8 @@ public final class ChaosEnvelopeVerifier {
                     "ui.replace_text",
                     "ui.tap",
                     "ui.type",
+                    "vault.enter_pin",
+                    "vault.fill",
                     "workspace.shadow_restore"
             ))
     );
