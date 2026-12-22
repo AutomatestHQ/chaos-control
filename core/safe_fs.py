@@ -96,6 +96,36 @@ def _read_fd_bounded(fd: int, limit: int) -> bytes | None:
     return b"".join(chunks)
 
 
+def read_contained_regular_file(
+    path: str | Path,
+    base_dir: str | Path,
+    *,
+    limit: int = 65536,
+    require_json: bool = False,
+) -> bytes:
+    """Read a regular file only when it stays inside `base_dir` without following symlinks."""
+    raw = str(path)
+    if "\x00" in raw or "%2e%2e" in raw.lower() or "%2f" in raw.lower():
+        raise ValueError("PATH_TRAVERSAL")
+    base = Path(base_dir).resolve()
+    target = Path(raw)
+    if not target.is_absolute():
+        target = base / target
+    if ".." in Path(raw).parts:
+        raise ValueError("PATH_TRAVERSAL")
+    if target.is_symlink() or Path(raw).is_symlink():
+        raise ValueError("PATH_SYMLINK")
+    resolved = target.resolve()
+    if base not in resolved.parents and resolved != base:
+        raise ValueError("PATH_ESCAPE")
+    data = read_regular_file(resolved, limit=limit)
+    if data is None:
+        raise ValueError("PATH_NOT_REGULAR")
+    if require_json:
+        json.loads(data.decode("utf-8"))
+    return data
+
+
 def read_regular_file(path: str | Path, limit: int = 65536) -> bytes | None:
     """Read up to `limit` bytes from a regular file without following symlinks or blocking.
 

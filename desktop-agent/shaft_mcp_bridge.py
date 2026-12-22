@@ -2863,6 +2863,14 @@ class BrowserSessionManager:
                 str(guarded.get("error_code") or "BROWSER_DOMAIN_DENIED"),
                 str(guarded.get("reason") or "browser domain denied"),
             )
+        from security.egress_url_classifier import classify_egress_url
+
+        egress = classify_egress_url(clean, allow_loopback=True)
+        if not egress.get("ok") and urllib.parse.urlparse(clean).scheme.lower() != "about":
+            raise cc.ChaosSecurityError(
+                str(egress.get("error_code") or "EGRESS_URL_BLOCKED"),
+                str(egress.get("reason") or "browser egress denied"),
+            )
         if not self.active:
             self.open_session(headless=self.headless)
 
@@ -3377,6 +3385,23 @@ class ScopedCliRunner:
             step.get("env_overlay") if isinstance(step.get("env_overlay"), dict) else None,
             self.allowed_roots,
         )
+        placeholder_map: dict[str, str] = {}
+        secret_values: dict[str, str] = {}
+        try:
+            from security.opaque_secret_placeholder import build_placeholder_map, scrub_placeholders_and_secrets
+
+            secret_env = {
+                k: v
+                for k, v in env.items()
+                if v and any(tok in k.lower() for tok in ("secret", "token", "password", "passwd", "api_key", "bearer"))
+            }
+            if secret_env:
+                name_to_ph, placeholder_map = build_placeholder_map(secret_env)
+                secret_values = dict(secret_env)
+                for name, ph in name_to_ph.items():
+                    env[name] = ph
+        except ImportError:
+            scrub_placeholders_and_secrets = None  # type: ignore[assignment]
         egress = None
         egress_dir = None
         try:
@@ -3406,6 +3431,8 @@ class ScopedCliRunner:
                 )
             else:
                 sandboxed = SandboxProfileRunner(self.allowed_roots, network=want_net)
+            if placeholder_map:
+                sandboxed.placeholder_secrets = placeholder_map
             proc = sandboxed.spawn(
                 argv,
                 cwd=str(cwd),
@@ -3435,6 +3462,9 @@ class ScopedCliRunner:
         max_chars = 16384
         scrubbed_out = scrub_sensitive_telemetry(proc.stdout)
         scrubbed_err = scrub_sensitive_telemetry(proc.stderr)
+        if scrub_placeholders_and_secrets is not None:
+            scrubbed_out = scrub_placeholders_and_secrets(scrubbed_out, secrets_to_scrub=secret_values)
+            scrubbed_err = scrub_placeholders_and_secrets(scrubbed_err, secrets_to_scrub=secret_values)
         out_total_chars = len(scrubbed_out)
         err_total_chars = len(scrubbed_err)
         out_total_bytes = len(scrubbed_out.encode("utf-8"))
@@ -3552,6 +3582,7 @@ class DesktopBatchExecutor:
         self.allowed_workspace_roots = list(self.cli_runner.allowed_roots)
         self.acp_runtime = None
         self._active_lease = None
+        self._desktop_batch_state: dict[str, Any] = {}
         self.budget_guard = cc.ApprovalBudgetGuard()
         hud_guard = getattr(guide_hud, "epoch_guard", None) if guide_hud is not None else None
         if epoch_guard is not None:
@@ -3822,6 +3853,13 @@ class DesktopBatchExecutor:
         if clean_phase == "INVESTIGATE":
             cc.validate_phase0_investigate_steps([step], slot="desktop")
             return self.execute_step(step)
+        if campaign_lease is not None and getattr(campaign_lease, "allowed_sub_actions", ()):
+            from security.action_permission_matrix import enforce_sub_action
+
+            try:
+                enforce_sub_action(step, campaign_lease.allowed_sub_actions)
+            except (PermissionError, ValueError) as exc:
+                raise cc.ChaosSecurityError("SUB_ACTION_NOT_LEASED", str(exc)) from exc
         is_leased = False
         if cc.is_mutating_step(step):
             if campaign_lease is None:
@@ -3925,7 +3963,35 @@ class DesktopBatchExecutor:
 
     def execute_step(self, step: dict[str, Any]) -> dict[str, Any]:
         replayed, cache_meta = self._replay_playbook_for_step(step)
+        lease = getattr(self, "_active_lease", None)
+        allowed_sub = getattr(lease, "allowed_sub_actions", ()) if lease is not None else ()
+        if allowed_sub:
+            from security.action_permission_matrix import enforce_sub_action
+
+            try:
+                enforce_sub_action(replayed, allowed_sub)
+            except (PermissionError, ValueError) as exc:
+                return {
+                    "ok": False,
+                    "cmd": str(replayed.get("cmd") or ""),
+                    "error_code": "SUB_ACTION_NOT_LEASED",
+                    "error": str(exc),
+                }
+        before = dict(getattr(self, "_desktop_batch_state", {}) or {})
         result = self._execute_step_uncached(replayed)
+        if isinstance(result, dict) and isinstance(result.get("state"), dict):
+            from core.state_slice_guard import enforce_declared_write
+
+            try:
+                enforce_declared_write(replayed, before, dict(result["state"]))
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "cmd": str(replayed.get("cmd") or ""),
+                    "error_code": str(exc).split(":", 1)[0],
+                    "error": str(exc),
+                }
+            self._desktop_batch_state = dict(result["state"])
         if cache_meta is not None and isinstance(result, dict):
             result = dict(result)
             result["playbook_cache"] = cache_meta
@@ -3935,6 +4001,34 @@ class DesktopBatchExecutor:
         self.last_activity_monotonic = time.monotonic()
         if self._secrets_dir is not None:
             self.reload_blocked_apps()
+        try:
+            from security.attachment_handle_quarantine import (
+                reject_dynamic_tool_source,
+                sanitize_multimodal_field,
+            )
+            from core.safe_fs import read_contained_regular_file
+            from core.state_slice_guard import declared_reads_writes
+
+            reject_dynamic_tool_source(step)
+            declared_reads_writes(step)
+            for media_key in ("image", "audio", "file", "attachment", "media", "path", "file_path"):
+                if media_key in step:
+                    sanitize_multimodal_field(step.get(media_key), field=f"step.{media_key}")
+            for art_key in ("trajectory", "trajectory_path", "result_path", "artifact"):
+                raw_art = step.get(art_key)
+                if isinstance(raw_art, str) and raw_art:
+                    roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+                    base = Path(os.environ.get("CHAOS_TRAJECTORY_DIR") or roots[0]).resolve()
+                    read_contained_regular_file(raw_art, base)
+        except (ValueError, ImportError) as exc:
+            if isinstance(exc, ImportError):
+                raise
+            return {
+                "ok": False,
+                "cmd": str(step.get("cmd") or ""),
+                "error_code": str(exc).split(":", 1)[0],
+                "error": str(exc),
+            }
         cmd = str(step.get("cmd") or "").strip().lower()
         if cmd not in _TAKEOVER_EXEMPT_CMDS:
             revoked = self._check_takeover_epoch(cmd, step)

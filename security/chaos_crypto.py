@@ -2440,6 +2440,7 @@ class CampaignApprovalLease:
     mid_run_approval_policy: str = "FORBIDDEN"
     post_run_approval_policy: str = "FORBIDDEN"
     unexpected_policy: str = "SKIP_AND_DEFER_TO_END_REPORT"
+    allowed_sub_actions: tuple[str, ...] = ()
     steps: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
@@ -2517,7 +2518,7 @@ class CampaignApprovalLease:
         return True
 
     def to_wire_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "approvals_consumed": self.approvals_consumed,
             "campaign_id": self.campaign_id,
             "expires_at_ms": self.expires_at_ms,
@@ -2532,6 +2533,9 @@ class CampaignApprovalLease:
             "unexpected_policy": self.unexpected_policy,
             "wave_index": self.wave_index,
         }
+        if self.allowed_sub_actions:
+            out["allowed_sub_actions"] = list(self.allowed_sub_actions)
+        return out
 
     @classmethod
     def from_dict(
@@ -2565,6 +2569,11 @@ class CampaignApprovalLease:
 
         if "schema_version" in raw and (not isinstance(raw["schema_version"], str) or not raw["schema_version"].strip()):
             raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "schema_version must be a non-empty string")
+        raw_allowed = raw.get("allowed_sub_actions", ())
+        if raw_allowed is None:
+            raw_allowed = ()
+        if not isinstance(raw_allowed, (list, tuple)) or not all(isinstance(x, str) and x for x in raw_allowed):
+            raise ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "allowed_sub_actions must be a list of strings")
         return cls(
             campaign_id=_strict_str("campaign_id"),
             plan_digest_sha256=_strict_str("plan_digest_sha256"),
@@ -2585,6 +2594,7 @@ class CampaignApprovalLease:
             mid_run_approval_policy=_strict_str("mid_run_approval_policy"),
             post_run_approval_policy=_strict_str("post_run_approval_policy"),
             unexpected_policy=_strict_str("unexpected_policy"),
+            allowed_sub_actions=tuple(raw_allowed),
             steps=tuple(dict(s) for s in steps),
         )
 
