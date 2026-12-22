@@ -3628,6 +3628,10 @@ def _relay_reject_unsafe_artifact(step: dict[str, Any]) -> None:
 def _relay_enforce_state_slice(step: dict[str, Any], before: dict[str, Any], after: dict[str, Any]) -> None:
     if "reads" not in step and "writes" not in step:
         return
+    if "reads" in step:
+        reads = step.get("reads")
+        if not isinstance(reads, list) or not all(isinstance(x, str) and x for x in reads):
+            raise ValueError("STATE_SLICE_SCHEMA:reads")
     writes = step.get("writes")
     if writes is None:
         writes = []

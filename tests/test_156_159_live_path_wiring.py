@@ -136,6 +136,60 @@ class LiveGuardWiringTests(unittest.TestCase):
             with self.assertRaises(SandboxError) as ctx:
                 runner.spawn(["true"], env={"HTTP_PROXY": "http://evil.example:8080"})
             self.assertEqual(ctx.exception.code, "EGRESS_PROXY_UNSUPPORTED")
+            with self.assertRaises(SandboxError) as localhost_ctx:
+                runner.spawn(["true"], env={"HTTP_PROXY": "http://localhost:3128"})
+            self.assertEqual(localhost_ctx.exception.code, "EGRESS_PROXY_UNSUPPORTED")
+            with self.assertRaises(SandboxError) as meta_ctx:
+                runner.spawn(["curl", "http://168.63.129.16/metadata"])
+            self.assertEqual(meta_ctx.exception.code, "EGRESS_URL_BLOCKED")
+
+    def test_sandbox_fails_closed_when_egress_classifier_missing(self) -> None:
+        import builtins
+        import tempfile
+        from sandbox_runner import SandboxError, SandboxProfileRunner
+
+        real_import = builtins.__import__
+
+        def _blocked(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "security.egress_url_classifier" or name.startswith("security.egress_url_classifier"):
+                raise ImportError("forced missing classifier")
+            return real_import(name, globals, locals, fromlist, level)
+
+        with tempfile.TemporaryDirectory() as td:
+            def fake_popen(argv, **kwargs):
+                class _P:
+                    returncode = 0
+                    pid = 1
+                return _P()
+
+            runner = SandboxProfileRunner(
+                [td],
+                platform="linux",
+                which=lambda name: "/usr/bin/bwrap" if name == "bwrap" else None,
+                read_text=lambda path: "0\n",
+                popen=fake_popen,
+                userns_probe=lambda _b: True,
+            )
+            saved = sys.modules.pop("security.egress_url_classifier", None)
+            builtins.__import__ = _blocked
+            try:
+                with self.assertRaises(SandboxError) as ctx:
+                    runner.spawn(["curl", "http://168.63.129.16/metadata"])
+                self.assertEqual(ctx.exception.code, "EGRESS_URL_BLOCKED")
+            finally:
+                builtins.__import__ = real_import
+                if saved is not None:
+                    sys.modules["security.egress_url_classifier"] = saved
+
+    def test_relay_rejects_malformed_reads_schema(self) -> None:
+        relay_dir = REPO_ROOT / "relay-server"
+        if str(relay_dir) not in sys.path:
+            sys.path.insert(0, str(relay_dir))
+        import chaos_control_relay as relay
+
+        with self.assertRaises(ValueError) as ctx:
+            relay._relay_enforce_state_slice({"reads": "secret"}, {}, {})
+        self.assertIn("STATE_SLICE_SCHEMA:reads", str(ctx.exception))
 
 
 if __name__ == "__main__":

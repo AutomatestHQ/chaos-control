@@ -294,7 +294,7 @@ class SandboxProfileRunner:
         kwargs.pop("shell", None)
         caller_env = kwargs.get("env") if isinstance(kwargs.get("env"), dict) else {}
         # Kernel sandbox egress uses only the local allowlist bridge on 127.0.0.1:3128.
-        allowed_bridge = {"http://127.0.0.1:3128", "http://localhost:3128"}
+        allowed_bridge = {"http://127.0.0.1:3128"}
         for proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             proxy = str(caller_env.get(proxy_key) or "").strip()
             if proxy and proxy not in allowed_bridge:
@@ -324,24 +324,23 @@ class SandboxProfileRunner:
                     raise SandboxError(str(decision.get("error_code") or "DENY_HOST_GATEWAY"), text)
         try:
             from security.egress_url_classifier import classify_egress_url
-        except ImportError:
-            classify_egress_url = None  # type: ignore[assignment]
-        if classify_egress_url is not None:
-            for token in list(cmd) + list(spec.get("argv") or []):
-                text = str(token)
-                if "://" not in text:
-                    continue
-                decision = classify_egress_url(
-                    text,
-                    allow_loopback=False,
-                    resolver=lambda _name: [],
-                )
-                # Hostname DNS pin is enforced by classify_egress_url callers that opt in.
-                # Sandbox spawn still fail-closes IP literals, metadata hosts, and local names.
-                if decision.get("reason") == "dns_empty":
-                    continue
-                if not decision.get("ok"):
-                    raise SandboxError(str(decision.get("error_code") or "EGRESS_URL_BLOCKED"), text)
+        except ImportError as exc:
+            raise SandboxError("EGRESS_URL_BLOCKED", "egress classifier unavailable") from exc
+        for token in list(cmd) + list(spec.get("argv") or []):
+            text = str(token)
+            if "://" not in text:
+                continue
+            decision = classify_egress_url(
+                text,
+                allow_loopback=False,
+                resolver=lambda _name: [],
+            )
+            # Hostname DNS pin is enforced by classify_egress_url callers that opt in.
+            # Sandbox spawn still fail-closes IP literals, metadata hosts, and local names.
+            if decision.get("reason") == "dns_empty":
+                continue
+            if not decision.get("ok"):
+                raise SandboxError(str(decision.get("error_code") or "EGRESS_URL_BLOCKED"), text)
         try:
             from security.opaque_secret_placeholder import substitute_placeholders
         except ImportError:
