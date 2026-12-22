@@ -748,6 +748,30 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         required=("binary",),
     ),
     _spec(
+        "vault.fill",
+        "Blind origin-bound credential fill from 0600 vault store (runtime derives focused origin; cache_policy=NEVER; logs redacted to [vault]).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=10_000, queue_limit_ms=30_000,
+        properties={
+            "key": {"type": "string", "description": "Vault entry key name only (never raw secret)."},
+            "selector": {"type": "string", "description": "Target input selector."},
+            "window_title": {"type": "string", "description": "Target window title hint for blocked-app check."},
+        },
+        required=("key",),
+    ),
+    _spec(
+        "vault.enter_pin",
+        "Blind origin-bound numeric PIN entry from 0600 vault store (runtime derives focused origin; cache_policy=NEVER; logs redacted to [vault]).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=10_000, queue_limit_ms=30_000,
+        properties={
+            "key": {"type": "string", "description": "Vault PIN entry key name only (never raw PIN)."},
+            "selector": {"type": "string", "description": "Target input selector."},
+            "window_title": {"type": "string", "description": "Target window title hint for blocked-app check."},
+        },
+        required=("key",),
+    ),
+    _spec(
         "overlay.annotate",
         "Live overlay annotation. Blocked during ADR-007 REVIEWING to prevent Confirm-sheet spoofing.",
         slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",

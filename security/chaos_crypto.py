@@ -1798,6 +1798,8 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "ui.replace_text",
     "ui.tap",
     "ui.type",
+    "vault.enter_pin",
+    "vault.fill",
     "workspace.shadow_restore",
 })
 
@@ -1881,6 +1883,8 @@ DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
     "shaft.find_tools",
     "shaft.list_toolsets",
     "subordinate.cancel",
+    "vault.enter_pin",
+    "vault.fill",
     "workspace.shadow_restore",
 })
 

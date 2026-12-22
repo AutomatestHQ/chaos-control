@@ -13,5 +13,7 @@ ChaosControl clean-room implementations studied public references and copied zer
 | openai/codex, google-gemini/gemini-cli, OpenCode ACP | Apache-2.0 | Kernel sandbox carveouts, stdio worker multiplexer |
 | microsoft/playwright-mcp, browserbase/stagehand, mobile-dev-inc/Maestro | Apache-2.0 / MIT | Playbook actCache, spatial selectors, loopback Host guard |
 | TensorZero, Promptfoo | Apache-2.0 | MCP redirect reject, AIMD 429 backoff, PAC/cred hardening |
+| ComputerUseAgent/AutoCua (`0e6e1b3260648177be4c4ac11a12bcbd281dc892`) | MIT | Unshown-ID rejection, zero-DOM-mutation screenshot SoM, blind `[vault]` injector, no-scrcpy Android screenshot profiles |
+| Zen-Labs-Corp/hatamoto (`fec6fdf0bc373d9ea3eef5359c4df920cadf7d6c`) | Apache-2.0 (`NOTICE` + `TRADEMARKS.md`) | Signed auto-update supervisor with maintenance window and health-probe auto-rollback |
 
 Approved local model identifiers remain allowlisted in `desktop-agent/local_gpu_workers.py`. Rejected SPDX identifiers stay blocked: `OmAI-1.0`, `qwen-research`, `lfm1.0`, `AGPL-3.0`.

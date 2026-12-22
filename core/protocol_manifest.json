@@ -13,15 +13,15 @@
     "window_list"
   ],
   "totals": {
-    "tool_specs": 76,
+    "tool_specs": 78,
     "shared_v3_commands": 39,
-    "desktop_only_v3_commands": 30,
+    "desktop_only_v3_commands": 32,
     "campaign_tools": 7,
-    "desktop_allowed_v3_commands": 69,
+    "desktop_allowed_v3_commands": 71,
     "mobile_phase0_readonly_ops": 23,
     "desktop_readonly_extra_ops": 13,
     "phase0_readonly_ops": 36,
-    "mutating_ops": 38,
+    "mutating_ops": 40,
     "risk_readonly_cmds": 29,
     "legacy_denied_mutating_ops": 5
   },
@@ -97,6 +97,8 @@
       "shaft.find_tools",
       "shaft.list_toolsets",
       "subordinate.cancel",
+      "vault.enter_pin",
+      "vault.fill",
       "workspace.shadow_restore"
     ],
     "DESKTOP_ALLOWED_V3_COMMANDS": [
@@ -167,6 +169,8 @@
       "ui.wait_idle",
       "ui.wait_ms",
       "ui.wait_tree_settle",
+      "vault.enter_pin",
+      "vault.fill",
       "wait_ms",
       "workspace.shadow_restore"
     ],
@@ -286,6 +290,8 @@
       "ui.replace_text",
       "ui.tap",
       "ui.type",
+      "vault.enter_pin",
+      "vault.fill",
       "workspace.shadow_restore"
     ],
     "RISK_READONLY_CMDS": [
@@ -1354,6 +1360,32 @@
       "delegates_to_shaft_mcp": false,
       "risk_readonly": true,
       "risk_tier": "none"
+    },
+    {
+      "name": "vault.enter_pin",
+      "slot_scope": "desktop",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": false,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "high"
+    },
+    {
+      "name": "vault.fill",
+      "slot_scope": "desktop",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": false,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "high"
     },
     {
       "name": "wait_ms",
