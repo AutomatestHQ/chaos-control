@@ -100,6 +100,19 @@ RUNTIME_PYTHON_FILES = (
     "security/attachment_handle_quarantine.py",
     "security/opaque_secret_placeholder.py",
     "security/egress_url_classifier.py",
+    "core/bind_guard.py",
+    "core/linear_jwt_scrubber.py",
+    "core/overlay_runtime.py",
+    "core/safe_settings_store.py",
+    "core/streaming_lease_status.py",
+    "core/terminal_hud_status.py",
+    "core/tool_cred_isolation.py",
+    "desktop-agent/cdp_trace_collector.py",
+    "desktop-agent/dpr_bbox_clamp.py",
+    "desktop-agent/gpusched_ctc_runner.py",
+    "desktop-agent/kernel_sandbox_runner.py",
+    "desktop-agent/sandbox_egress_proxy.py",
+    "desktop-agent/sandbox_netns_bridge.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

@@ -39,10 +39,12 @@ final class TextInsertPolicy {
                     + "|\\bgithub_pat_[A-Za-z0-9_]{16,}"
                     + "|\\bAIza[0-9A-Za-z_-]{20,}"
                     + "|\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]*"
-                    + "|-----BEGIN[ \\t]++(?:[A-Z0-9-]{1,32}[ \\t]++){0,4}PRIVATE[ \\t]++KEY(?:[ \\t]++BLOCK)?-----[\\s\\S]*?(?:-----END[ \\t]++(?:[A-Z0-9-]{1,32}[ \\t]++){0,4}PRIVATE[ \\t]++KEY(?:[ \\t]++BLOCK)?-----|$)"
                     + "|\\b[a-fA-F0-9]{64}\\b"
                     + ")"
     );
+    private static final String PEM_BEGIN_PREFIX = "-----BEGIN";
+    private static final String PEM_END_PREFIX = "-----END";
+    private static final String PEM_DASHES = "-----";
     private static final Pattern PAN_CANDIDATE_RE = Pattern.compile("(?<!\\d)(?:\\d[ -]?){12,18}\\d(?!\\d)");
     private static final Pattern OTP_TOKEN_RE = Pattern.compile("(?<!\\d)\\d{4,8}(?!\\d)");
     private static final Pattern CAMEL_SPLIT_RE = Pattern.compile("([a-z0-9])([A-Z])");
@@ -139,6 +141,9 @@ final class TextInsertPolicy {
         if (text == null || text.isEmpty()) {
             return false;
         }
+        if (findPemMarker(text, 0, PEM_BEGIN_PREFIX, false) >= 0) {
+            return true;
+        }
         if (SECRET_TOKEN_RE.matcher(text).find()) {
             return true;
         }
@@ -170,10 +175,151 @@ final class TextInsertPolicy {
         if (text == null || text.isEmpty()) {
             return "";
         }
-        String out = SECRET_TOKEN_RE.matcher(text).replaceAll("[REDACTED_SECRET]");
+        String out = redactPemBlocks(text);
+        out = SECRET_TOKEN_RE.matcher(out).replaceAll("[REDACTED_SECRET]");
         out = redactLuhnPans(out);
         out = OTP_TOKEN_RE.matcher(out).replaceAll("[REDACTED_OTP]");
         return out;
+    }
+
+    private static boolean isHorizSpace(char ch) {
+        return ch == ' ' || ch == '\t';
+    }
+
+    private static boolean isPemLabelChar(char ch) {
+        return (ch >= 'A' && ch <= 'Z')
+                || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9')
+                || ch == '-';
+    }
+
+    private static boolean matchesAsciiIgnoreCase(String text, int start, String target) {
+        int tLen = target.length();
+        if (start + tLen > text.length()) {
+            return false;
+        }
+        for (int i = 0; i < tLen; i++) {
+            char a = text.charAt(start + i);
+            char b = target.charAt(i);
+            if (a != b && Character.toUpperCase(a) != Character.toUpperCase(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Linear-time matcher for:
+     * prefix + [ \t]+ + ([A-Z0-9-]{1,32}[ \t]+){0,4} + PRIVATE[ \t]+KEY([ \t]+BLOCK)? + -----
+     * Returns index right after the marker (exclusive) if matched at {@code pos}, else -1.
+     */
+    private static int matchPemMarkerAt(String text, int pos, String prefix) {
+        int n = text.length();
+        if (!matchesAsciiIgnoreCase(text, pos, prefix)) {
+            return -1;
+        }
+        int i = pos + prefix.length();
+        int spStart = i;
+        while (i < n && isHorizSpace(text.charAt(i))) {
+            i++;
+        }
+        if (i == spStart) {
+            return -1;
+        }
+        int wordCount = 0;
+        String[] words = new String[7];
+        int afterLastWord = i;
+        while (i < n && !text.startsWith(PEM_DASHES, i)) {
+            int wStart = i;
+            while (i < n && isPemLabelChar(text.charAt(i)) && !text.startsWith(PEM_DASHES, i)) {
+                i++;
+            }
+            int wLen = i - wStart;
+            if (wLen == 0 || wLen > 32 || wordCount >= 7) {
+                return -1;
+            }
+            words[wordCount++] = text.substring(wStart, i);
+            afterLastWord = i;
+            if (text.startsWith(PEM_DASHES, i)) {
+                break;
+            }
+            int gapStart = i;
+            while (i < n && isHorizSpace(text.charAt(i))) {
+                i++;
+            }
+            if (i == gapStart) {
+                return -1;
+            }
+        }
+        if (afterLastWord + PEM_DASHES.length() > n || !text.startsWith(PEM_DASHES, afterLastWord)) {
+            return -1;
+        }
+        if (wordCount < 2) {
+            return -1;
+        }
+        int keyIdx;
+        if ("BLOCK".equalsIgnoreCase(words[wordCount - 1])) {
+            if (wordCount < 3) {
+                return -1;
+            }
+            keyIdx = wordCount - 2;
+        } else {
+            keyIdx = wordCount - 1;
+        }
+        if (!"KEY".equalsIgnoreCase(words[keyIdx]) || !"PRIVATE".equalsIgnoreCase(words[keyIdx - 1])) {
+            return -1;
+        }
+        int prefixWords = keyIdx - 1;
+        if (prefixWords < 0 || prefixWords > 4) {
+            return -1;
+        }
+        return afterLastWord + PEM_DASHES.length();
+    }
+
+    private static int findPemMarker(String text, int from, String prefix, boolean returnEnd) {
+        int n = text.length();
+        int idx = from;
+        while (idx < n) {
+            int hit = text.indexOf(PEM_DASHES, idx);
+            if (hit < 0) {
+                return -1;
+            }
+            int end = matchPemMarkerAt(text, hit, prefix);
+            if (end >= 0) {
+                return returnEnd ? end : hit;
+            }
+            if (matchesAsciiIgnoreCase(text, hit, prefix)) {
+                idx = hit + prefix.length();
+                while (idx < n && isHorizSpace(text.charAt(idx))) {
+                    idx++;
+                }
+            } else {
+                idx = hit + 1;
+            }
+        }
+        return -1;
+    }
+
+    private static String redactPemBlocks(String text) {
+        int start = findPemMarker(text, 0, PEM_BEGIN_PREFIX, false);
+        if (start < 0) {
+            return text;
+        }
+        StringBuilder sb = new StringBuilder(text.length());
+        int cursor = 0;
+        while (start >= 0) {
+            sb.append(text, cursor, start);
+            sb.append("[REDACTED_SECRET]");
+            int headerEnd = matchPemMarkerAt(text, start, PEM_BEGIN_PREFIX);
+            int endFooter = findPemMarker(text, headerEnd, PEM_END_PREFIX, true);
+            if (endFooter < 0) {
+                return sb.toString();
+            }
+            cursor = endFooter;
+            start = findPemMarker(text, cursor, PEM_BEGIN_PREFIX, false);
+        }
+        sb.append(text, cursor, text.length());
+        return sb.toString();
     }
 
     private static String redactLuhnPans(String input) {
