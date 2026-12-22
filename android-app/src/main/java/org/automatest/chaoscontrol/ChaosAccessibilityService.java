@@ -228,6 +228,16 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                             .put("display_id", Display.DEFAULT_DISPLAY);
                     break;
 
+                case "ui.rehydrate_observation": {
+                    String spillSha = req.optString("spill_sha256", "").trim();
+                    if (!spillSha.matches("^[0-9a-f]{64}$")) {
+                        resp = errJson("INVALID_SPILL_ID", "spill_sha256 must be 64 lowercase hex chars");
+                    } else {
+                        resp = errJson("SPILL_EVICTED", "No local spill entry on device for " + spillSha);
+                    }
+                    break;
+                }
+
                 case "tree":
                 case "ui.tree":
                 case "ui.observe_state": {

@@ -693,6 +693,7 @@ class CampaignRunner:
         now_ms: int | None = None,
         epoch_guard: cc.GenerationEpochGuard | None = None,
         audit_log: CampaignAuditLog | None = None,
+        receipt_journal: Any | None = None,
     ) -> dict[str, Any]:
         """
         Phase 2 + Phase 3 single-process multi-wave executor.
@@ -751,7 +752,6 @@ class CampaignRunner:
             raise cc.ChaosSecurityError("TTL_EXPIRED", "CampaignApprovalLease has expired")
 
         enforce_upfront_lease_admission(plan)
-        self._lease_start_token_mint(plan, lease)
 
         waves = plan.get("waves")
         if not isinstance(waves, list):
@@ -839,7 +839,13 @@ class CampaignRunner:
             if callable(note):
                 note(layer)
 
+        roi_tokens_saved = 0
+        roi_ratios: list[float] = []
+        roi_tier1_hits = 0
+        roi_tier_total = 0
+
         def _checked_step_executor(step: dict[str, Any], w_idx: int, s_idx: int) -> dict[str, Any]:
+            nonlocal roi_tokens_saved, roi_tier1_hits, roi_tier_total
             step_now = int(now_ms if now_ms is not None else round(time.time() * 1000))
             if step_now > lease.expires_at_ms:
                 _note_stream_denial("LEASE_POLICY")
@@ -973,6 +979,18 @@ class CampaignRunner:
 
             before = dict(getattr(self, "_campaign_state", {}) or {})
             result = step_executor(step, w_idx, s_idx)
+            if isinstance(result, dict):
+                raw_saved = result.get("tokens_saved_estimate")
+                if isinstance(raw_saved, int) and not isinstance(raw_saved, bool) and raw_saved > 0:
+                    roi_tokens_saved += raw_saved
+                raw_ratio = result.get("delta_compression_ratio")
+                if isinstance(raw_ratio, (int, float)) and not isinstance(raw_ratio, bool) and math.isfinite(float(raw_ratio)) and 0.0 <= float(raw_ratio) <= 10.0:
+                    roi_ratios.append(float(raw_ratio))
+                raw_tier = result.get("act_cache_tier")
+                if raw_tier is not None:
+                    roi_tier_total += 1
+                    if str(raw_tier) in {"tier1_a11y", "tier1", "1"}:
+                        roi_tier1_hits += 1
             if isinstance(result, dict) and isinstance(result.get("state"), dict):
                 after = dict(result["state"])
                 try:
@@ -997,16 +1015,64 @@ class CampaignRunner:
         mobile_session = None
         mobile_teardown: dict[str, Any] | None = None
 
+        from core.receipt_journal import ReceiptJournal, compute_result_digest
         from core.session_lock import SessionLockError, session_lock_id
         from core.state_store import SESSION_LOCKS
 
+        journal = receipt_journal
+        if journal is None and isinstance(plan.get("receipt_journal_path"), (str, Path)):
+            journal = ReceiptJournal(plan["receipt_journal_path"])
+        current_epoch = int(epoch_guard.current_epoch) if epoch_guard is not None else int(getattr(lease, "generation_epoch", 1) or 1)
         lock_id = session_lock_id(lease.target_slot, lease.target_nickname)
         try:
             SESSION_LOCKS.acquire(lock_id, device_id=lease.target_nickname or "")
         except SessionLockError as exc:
             raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
 
+        token_minted = False
+        in_flight_recorded = False
         try:
+            if journal is not None:
+                replay_decision = journal.check_replay(lease.campaign_id, lease.steps_sha256, current_epoch)
+                if replay_decision["action"] == "revoked":
+                    raise cc.ChaosSecurityError(
+                        "USER_TAKEOVER_EPOCH_REVOKED",
+                        "Takeover epoch advanced; idempotent receipt replay forbidden",
+                    )
+                if replay_decision["action"] == "conflict_in_flight":
+                    raise cc.ChaosSecurityError(
+                        "RECEIPT_IN_FLIGHT_NO_REPLAY",
+                        "Identical mutation batch is already in_flight; refusing duplicate replay",
+                    )
+                if replay_decision["action"] == "replay":
+                    rec = replay_decision["receipt"]
+                    summary = dict(rec.get("receipt_summary") or {})
+                    SESSION_LOCKS.release(lock_id)
+                    return {
+                        "ok": True,
+                        "campaign_id": lease.campaign_id,
+                        "phase": "REPORT_ALL",
+                        "status": str(summary.get("status") or "COMPLETED"),
+                        "idempotent_replay": True,
+                        "result_digest": str(rec.get("result_digest") or ""),
+                        "approvals_before_execution": lease.approvals_consumed,
+                        "approvals_during_execution": 0,
+                        "approvals_after_execution": 0,
+                        "teardown_stop_bg_verified": bool(summary.get("teardown_stop_bg_verified", True)),
+                        "executed_actions": [],
+                        "unexpected_findings": list(summary.get("unexpected_findings") or []),
+                        "telemetry": dict(summary.get("telemetry") or {}),
+                    }
+                journal.record_in_flight(
+                    campaign_lease_id=lease.campaign_id,
+                    task_id=str(plan.get("task_id") or ""),
+                    steps_sha256=lease.steps_sha256,
+                    plan_digest_sha256=lease.plan_digest_sha256,
+                    generation_epoch=current_epoch,
+                )
+                in_flight_recorded = True
+            self._lease_start_token_mint(plan, lease)
+            token_minted = True
             if self._mobile_streaming_requested(plan, lease):
                 mobile_session = self._open_mobile_streaming_session(plan, lease, stop_bg_fn)
                 _live_stream.append(mobile_session)
@@ -1119,7 +1185,16 @@ class CampaignRunner:
                     break
             if not transport_aborted:
                 completed_normally = True
-        except cc.ChaosSecurityError:
+        except cc.ChaosSecurityError as exc:
+            if journal is not None and in_flight_recorded:
+                journal.record_aborted(
+                    campaign_lease_id=lease.campaign_id,
+                    task_id=str(plan.get("task_id") or ""),
+                    steps_sha256=lease.steps_sha256,
+                    plan_digest_sha256=lease.plan_digest_sha256,
+                    generation_epoch=current_epoch,
+                    reason=exc.code,
+                )
             raise
         except Exception as exc:
             _log_diag("campaign_transport", exc)
@@ -1151,7 +1226,8 @@ class CampaignRunner:
                     stop_bg_fn()
                     stop_bg_calls += 1
             finally:
-                self._lease_exit_billing_stop()
+                if token_minted:
+                    self._lease_exit_billing_stop()
                 SESSION_LOCKS.release(lock_id)
                 for act in executed_actions:
                     _safe_audit(
@@ -1192,11 +1268,17 @@ class CampaignRunner:
                 )
 
         status = "COMPLETED_WITH_SKIPS" if (unexpected_findings or transport_aborted) else "COMPLETED"
-        return {
+        telemetry = {
+            "tokens_saved_estimate": roi_tokens_saved,
+            "delta_compression_ratio": round(sum(roi_ratios) / len(roi_ratios), 4) if roi_ratios else 1.0,
+            "tier1_act_cache_hit_rate": round(roi_tier1_hits / roi_tier_total, 4) if roi_tier_total else 0.0,
+        }
+        report = {
             "ok": not transport_aborted,
             "campaign_id": lease.campaign_id,
             "phase": "REPORT_ALL",
             "status": status,
+            "idempotent_replay": False,
             "risk_preview": risk_preview,
             "approvals_before_execution": lease.approvals_consumed,
             "approvals_during_execution": 0,
@@ -1205,4 +1287,33 @@ class CampaignRunner:
             "executed_actions": executed_actions,
             "unexpected_findings": unexpected_findings,
             "mobile_streaming": mobile_teardown,
+            "telemetry": telemetry,
         }
+        if journal is not None and in_flight_recorded:
+            end_epoch = int(epoch_guard.current_epoch) if epoch_guard is not None else current_epoch
+            if completed_normally and not transport_aborted and end_epoch == current_epoch:
+                scrubbed_findings = scrub_sensitive_telemetry(unexpected_findings[:16])
+                journal.record_completed(
+                    campaign_lease_id=lease.campaign_id,
+                    task_id=str(plan.get("task_id") or ""),
+                    steps_sha256=lease.steps_sha256,
+                    plan_digest_sha256=lease.plan_digest_sha256,
+                    generation_epoch=current_epoch,
+                    result_digest=compute_result_digest({"status": status, "executed": len(executed_actions), "findings": len(unexpected_findings)}),
+                    receipt_summary={
+                        "status": status,
+                        "teardown_stop_bg_verified": stop_bg_calls == 1,
+                        "unexpected_findings": scrubbed_findings if isinstance(scrubbed_findings, list) else [],
+                        "telemetry": telemetry,
+                    },
+                )
+            else:
+                journal.record_aborted(
+                    campaign_lease_id=lease.campaign_id,
+                    task_id=str(plan.get("task_id") or ""),
+                    steps_sha256=lease.steps_sha256,
+                    plan_digest_sha256=lease.plan_digest_sha256,
+                    generation_epoch=current_epoch,
+                    reason="USER_TAKEOVER_EPOCH_REVOKED" if end_epoch != current_epoch else status,
+                )
+        return report

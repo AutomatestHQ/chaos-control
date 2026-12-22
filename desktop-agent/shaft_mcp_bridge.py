@@ -4366,6 +4366,19 @@ class DesktopBatchExecutor:
                         "execution_surface": str(step.get("execution_surface") or "background"),
                     }
                 time.sleep(min(poll_ms / 1000.0, max(0.0, deadline - time.monotonic())))
+        if cmd == "ui.rehydrate_observation":
+            from core.observation_delta import DEFAULT_SPILL_RING
+
+            raw_depth = step.get("max_depth", 3)
+            try:
+                safe_depth = 3 if isinstance(raw_depth, bool) or raw_depth is None else int(raw_depth)
+            except (TypeError, ValueError):
+                safe_depth = 3
+            return DEFAULT_SPILL_RING.rehydrate_observation(
+                str(step.get("spill_sha256") or ""),
+                subtree_root_id=str(step.get("subtree_root_id") or "") or None,
+                max_depth=safe_depth,
+            )
         if cmd == "ui.observe_state":
             blk = self._blocked_app_response(cmd, step, target_hint=str(step.get("window_title") or ""))
             if blk is not None:
@@ -4383,7 +4396,7 @@ class DesktopBatchExecutor:
                 n for n in list(tree.get("nodes") or [])
                 if not (isinstance(n, dict) and self.blocked_apps and is_blocked_desktop_app(n, self.blocked_apps))
             ]
-            return cc.build_three_layer_observation(
+            obs = cc.build_three_layer_observation(
                 device_state={"slot": "desktop", "nickname": self.nickname, "platform": self.platform_name, "driver": self.ui_adapter.backend_driver},
                 nodes=raw_nodes,
                 prev_nodes=step.get("prev_nodes") if isinstance(step.get("prev_nodes"), list) else None,
@@ -4391,6 +4404,26 @@ class DesktopBatchExecutor:
                 exclude_packages=sorted(merged_excl) if merged_excl else None,
                 som_boxes=step.get("som_boxes") if isinstance(step.get("som_boxes"), list) else None,
             )
+            if step.get("since_tree_sha256") or step.get("max_inline_bytes") or step.get("prev_nodes"):
+                from core.observation_delta import DEFAULT_MAX_INLINE_BYTES, encode_observation_delta
+
+                masked_nodes = list((obs.get("layers") or {}).get("tree") or raw_nodes)
+                if merged_excl:
+                    excl_low = {e.lower() for e in merged_excl}
+                    masked_nodes = [
+                        n for n in masked_nodes
+                        if not (isinstance(n, dict) and str(n.get("package") or "").lower() in excl_low)
+                    ]
+                delta = encode_observation_delta(
+                    scrub_sensitive_telemetry(masked_nodes),
+                    prev_nodes=scrub_sensitive_telemetry(step["prev_nodes"]) if isinstance(step.get("prev_nodes"), list) else None,
+                    since_tree_sha256=str(step.get("since_tree_sha256") or "") or None,
+                    window_id=str(step.get("window_id") or step.get("window_title") or ""),
+                    max_inline_bytes=int(step.get("max_inline_bytes") or DEFAULT_MAX_INLINE_BYTES),
+                )
+                obs["observation_delta"] = scrub_sensitive_telemetry(delta)
+                obs["tree_sha256"] = delta["tree_sha256"]
+            return obs
         if cmd in ("tree", "ui.tree"):
             blk = self._blocked_app_response(cmd, step, target_hint=str(step.get("window_title") or ""))
             if blk is not None:
@@ -4402,6 +4435,19 @@ class DesktopBatchExecutor:
                     n for n in list(raw_tree.get("nodes") or [])
                     if not (isinstance(n, dict) and is_blocked_desktop_app(n, self.blocked_apps))
                 ]
+            if raw_tree.get("ok") is True and (step.get("since_tree_sha256") or step.get("max_inline_bytes")):
+                from core.observation_delta import DEFAULT_MAX_INLINE_BYTES, encode_observation_delta
+
+                raw_tree = dict(raw_tree)
+                safe_nodes = scrub_sensitive_telemetry(list(raw_tree.get("nodes") or []))
+                delta = encode_observation_delta(
+                    safe_nodes if isinstance(safe_nodes, list) else [],
+                    since_tree_sha256=str(step.get("since_tree_sha256") or "") or None,
+                    window_id=str(step.get("window_id") or step.get("window_title") or ""),
+                    max_inline_bytes=int(step.get("max_inline_bytes") or DEFAULT_MAX_INLINE_BYTES),
+                )
+                raw_tree["observation_delta"] = scrub_sensitive_telemetry(delta)
+                raw_tree["tree_sha256"] = delta["tree_sha256"]
             wrapped = wrap_untrusted_screen_content(
                 raw_tree,
                 content_origin="desktop_ui_tree",
@@ -4754,6 +4800,30 @@ class DesktopBatchExecutor:
                 hud.restore_after_capture()
             captured["cmd"] = cmd
             captured["phase0_readonly"] = True
+            if step.get("since_tree_sha256") or step.get("max_inline_bytes"):
+                from core.observation_delta import DEFAULT_MAX_INLINE_BYTES, encode_observation_delta
+
+                tree = self.ui_adapter.ui_tree(int(step.get("max_nodes", 80)))
+                if tree.get("ok") is True:
+                    obs_nodes = [
+                        n for n in list(tree.get("nodes") or [])
+                        if not (isinstance(n, dict) and self.blocked_apps and is_blocked_desktop_app(n, self.blocked_apps))
+                    ]
+                    raw_excl = step.get("exclude_packages")
+                    if isinstance(raw_excl, (list, tuple, set)):
+                        excl_low = {str(x).lower() for x in raw_excl if isinstance(x, str)}
+                        obs_nodes = [
+                            n for n in obs_nodes
+                            if not (isinstance(n, dict) and str(n.get("package") or "").lower() in excl_low)
+                        ]
+                    delta = encode_observation_delta(
+                        scrub_sensitive_telemetry(obs_nodes),
+                        since_tree_sha256=str(step.get("since_tree_sha256") or "") or None,
+                        window_id=str(step.get("window_id") or ""),
+                        max_inline_bytes=int(step.get("max_inline_bytes") or DEFAULT_MAX_INLINE_BYTES),
+                    )
+                    captured["observation_delta"] = scrub_sensitive_telemetry(delta)
+                    captured["tree_sha256"] = delta["tree_sha256"]
             return captured
         if cmd == "desktop.reconcile_fingerprint":
             from core.timeout_reconcile import fingerprint_desktop, reconcile_after_timeout
