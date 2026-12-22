@@ -282,6 +282,37 @@ print(json.dumps({
         self.assertIn("if not x11.XUnmapWindow(display, win):", driver_src)
         self.assertIn("if int(attrs.map_state) == _IS_VIEWABLE:", driver_src)
         self.assertNotIn("_HUD_ID_CACHE", driver_src)
+        self.assertIn("wait_x11_hud_rects_changed", driver_src)
+
+    def test_compositor_lag_waits_until_hud_rect_changes(self) -> None:
+        before = bytes([0xFF, 0x00, 0xFF, 0x00] * 4)
+        after = bytes([0x10, 0x20, 0x30, 0x00] * 4)
+        frames = [before, before, after]
+
+        def grab() -> bytes:
+            return frames.pop(0) if frames else after
+
+        self.assertTrue(
+            capture_driver.wait_x11_hud_rects_changed(
+                [(0, 0, 2, 2)],
+                before,
+                timeout_s=0.2,
+                grab=grab,
+                screen_size=(2, 2),
+            )
+        )
+
+    def test_compositor_lag_fails_closed_when_hud_rect_never_changes(self) -> None:
+        stuck = bytes([0xFF, 0x00, 0xFF, 0x00] * 4)
+        self.assertFalse(
+            capture_driver.wait_x11_hud_rects_changed(
+                [(0, 0, 2, 2)],
+                stuck,
+                timeout_s=0.05,
+                grab=lambda: stuck,
+                screen_size=(2, 2),
+            )
+        )
 
     @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
     def test_xvfb_hud_mapped_after_empty_discover_cannot_return_verified_leak(self) -> None:
