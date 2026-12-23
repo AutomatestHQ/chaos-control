@@ -2,6 +2,8 @@
 """WORM hash-chained audit records and denial-layer separation."""
 from __future__ import annotations
 
+import asyncio
+from unittest import mock
 import json
 import os
 import stat
@@ -110,6 +112,57 @@ class WormAccessAuditTests(unittest.TestCase):
                 else:
                     os.environ["CHAOS_RELAY_AUDIT_PATH"] = previous
 
+
+
+    def test_ephemeral_relay_401_isolates_audit_from_global_tmpdir(self) -> None:
+        import chaos_control_relay as relay
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                global_audit = Path(td) / "chaos-control-relay" / "access.jsonl"
+                env_backup = os.environ.pop("CHAOS_RELAY_AUDIT_PATH", None)
+                try:
+                    with mock.patch.object(relay.tempfile, "gettempdir", return_value=td):
+                        state = relay.RelayState("a" * 64)
+                        self.assertIsNotNone(state.access_audit_path)
+                        audit_path = Path(state.access_audit_path)
+                        self.assertNotEqual(audit_path, global_audit)
+                        server = await asyncio.start_server(
+                            lambda r, w: relay.handle_client(state, r, w),
+                            "127.0.0.1",
+                            0,
+                        )
+                        try:
+                            port = server.sockets[0].getsockname()[1]
+                            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                            writer.write(
+                                b"GET /devices HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                            )
+                            await writer.drain()
+                            resp = await reader.read()
+                            writer.close()
+                            await writer.wait_closed()
+                            self.assertIn(b"HTTP/1.1 401", resp)
+                        finally:
+                            server.close()
+                            await server.wait_closed()
+
+                        self.assertFalse(global_audit.exists())
+                        self.assertTrue(audit_path.exists())
+                        lines = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                        self.assertTrue(lines)
+                        rec = json.loads(lines[-1])
+                        self.assertEqual(rec.get("event"), "access")
+                        self.assertEqual(rec.get("data", {}).get("decision"), "DENY")
+                        self.assertEqual(rec.get("denial_layer"), "PERIMETER_TRANSPORT")
+
+                        await relay._shutdown_relay_state(state)
+                        self.assertFalse(audit_path.exists())
+                finally:
+                    if env_backup is not None:
+                        os.environ["CHAOS_RELAY_AUDIT_PATH"] = env_backup
+
+        asyncio.run(_run())
 
 if __name__ == "__main__":
     unittest.main()

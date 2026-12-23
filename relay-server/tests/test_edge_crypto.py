@@ -709,6 +709,7 @@ class EdgeCryptoHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(time_patch.stop)
 
         self._td = tempfile.TemporaryDirectory()
+        os.environ["CHAOS_RELAY_AUDIT_PATH"] = str(Path(self._td.name) / "access.jsonl")
         self.state = relay.RelayState(
             TEST_SECRET,
             devices_state_path=Path(self._td.name) / "devices.json",
