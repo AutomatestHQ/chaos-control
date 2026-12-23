@@ -89,7 +89,22 @@ def _access_audit_path() -> Path:
     return Path(tempfile.gettempdir()) / "chaos-control-relay" / "access.jsonl"
 
 
-def _audit_access_deny(*, error: str, path: str, denial_layer: str = "PERIMETER_TRANSPORT") -> None:
+def _resolve_audit_dest(audit_path: Path | None = None) -> Path:
+    raw = os.environ.get("CHAOS_RELAY_AUDIT_PATH", "").strip()
+    if raw:
+        return Path(raw)
+    if audit_path is not None:
+        return Path(audit_path)
+    return _access_audit_path()
+
+
+def _audit_access_deny(
+    *,
+    error: str,
+    path: str,
+    denial_layer: str = "PERIMETER_TRANSPORT",
+    audit_path: Path | None = None,
+) -> None:
     """Append a 0600 hash-chained DENY record. Never swallow the typed 401."""
     global _ACCESS_AUDIT_PREV
     record = {
@@ -99,7 +114,7 @@ def _audit_access_deny(*, error: str, path: str, denial_layer: str = "PERIMETER_
         "path": path,
         "blast_radius": "PHASE0_READ",
     }
-    dest = _access_audit_path()
+    dest = _resolve_audit_dest(audit_path)
     try:
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if _CampaignAuditLog is not None:
@@ -123,10 +138,12 @@ def _audit_access_deny(*, error: str, path: str, denial_layer: str = "PERIMETER_
         raise
 
 
-async def _deny_unauthorized(writer: Any, error: str, path: str) -> None:
+async def _deny_unauthorized(
+    writer: Any, error: str, path: str, *, audit_path: Path | None = None
+) -> None:
     audit_exc: BaseException | None = None
     try:
-        _audit_access_deny(error=error, path=path, denial_layer="PERIMETER_TRANSPORT")
+        _audit_access_deny(error=error, path=path, denial_layer="PERIMETER_TRANSPORT", audit_path=audit_path)
     except (OSError, ValueError, TypeError) as exc:
         audit_exc = exc
     await _send_http_json(writer, 401, "Unauthorized", {"ok": False, "error": error})
@@ -3026,6 +3043,8 @@ class RelayState:
         devices_state_path: str | Path | None = None,
         load_persisted_state: bool = False,
         clock_ms: Callable[[], int] | None = None,
+    
+        access_audit_path: str | Path | None = None,
     ) -> None:
         self.secret = secret_hex
         self.phone_writer: asyncio.StreamWriter | None = None
@@ -3074,6 +3093,16 @@ class RelayState:
         self.devices_state_path: Path = (
             Path(devices_state_path) if devices_state_path is not None else _default_devices_state_path()
         )
+        self._ephemeral_audit_dir: tempfile.TemporaryDirectory[str] | None = None
+        if access_audit_path is not None:
+            self.access_audit_path: Path | None = Path(access_audit_path)
+        elif devices_state_path is not None:
+            self.access_audit_path = Path(devices_state_path).parent / "access.jsonl"
+        elif not load_persisted_state:
+            self._ephemeral_audit_dir = tempfile.TemporaryDirectory(prefix="chaos-relay-audit-")
+            self.access_audit_path = Path(self._ephemeral_audit_dir.name) / "access.jsonl"
+        else:
+            self.access_audit_path = None
 
         default_mobile_nick = os.environ.get("CHAOS_DEFAULT_MOBILE_NICKNAME", "phone").strip().lower()
         if not DEVICE_NICKNAME_RE.fullmatch(default_mobile_nick):
@@ -6723,7 +6752,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             dpop_proof = headers.get("dpop", "")
             if require_dpop or dpop_proof:
                 if _dpop is None or _DPOP_REPLAY is None:
-                    await _deny_unauthorized(writer, "DPOP_UNAVAILABLE", path)
+                    await _deny_unauthorized(writer, "DPOP_UNAVAILABLE", path, audit_path=state.access_audit_path)
                     return
                 try:
                     host = headers.get("host", "127.0.0.1")
@@ -6743,7 +6772,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     )
                 except Exception as exc:
                     code = getattr(exc, "code", "DPOP_INVALID")
-                    await _deny_unauthorized(writer, str(code), path)
+                    await _deny_unauthorized(writer, str(code), path, audit_path=state.access_audit_path)
                     return
             sec_key = headers.get("sec-websocket-key", "").strip()
             try:
@@ -6830,7 +6859,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     drain_timeout_s=0.25,
                 )
             else:
-                await _deny_unauthorized(writer, "Unauthorized", path)
+                await _deny_unauthorized(writer, "Unauthorized", path, audit_path=state.access_audit_path)
             return
 
         if str(headers.get("x-forwarded-user") or "").strip():
@@ -6846,7 +6875,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
         dpop_proof = headers.get("dpop", "")
         if require_dpop or dpop_proof:
             if _dpop is None or _DPOP_REPLAY is None:
-                await _deny_unauthorized(writer, "DPOP_UNAVAILABLE", path)
+                await _deny_unauthorized(writer, "DPOP_UNAVAILABLE", path, audit_path=state.access_audit_path)
                 return
             try:
                 host = headers.get("host", "127.0.0.1")
@@ -6860,7 +6889,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 )
             except Exception as exc:
                 code = getattr(exc, "code", "DPOP_INVALID")
-                await _deny_unauthorized(writer, str(code), path)
+                await _deny_unauthorized(writer, str(code), path, audit_path=state.access_audit_path)
                 return
 
         if path == "/health" and method == "GET":
@@ -7835,6 +7864,13 @@ async def _shutdown_relay_state(state: RelayState) -> None:
             pass
 
     await asyncio.to_thread(_drain_save_lock)
+    ephemeral_dir = getattr(state, "_ephemeral_audit_dir", None)
+    if ephemeral_dir is not None:
+        try:
+            ephemeral_dir.cleanup()
+        except OSError:
+            pass
+        state._ephemeral_audit_dir = None
 
 
 def _refuse_unauthenticated_bind(host: str, secret: str) -> None:

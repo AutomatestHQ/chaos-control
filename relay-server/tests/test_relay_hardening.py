@@ -90,6 +90,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._saved_env = dict(os.environ)
         self._td = tempfile.TemporaryDirectory()
+        os.environ["CHAOS_RELAY_AUDIT_PATH"] = str(Path(self._td.name) / "access.jsonl")
         self.state_file = Path(self._td.name) / "devices.json"
         self.fake_now_ms = 1_800_000_000_000
         self.state = relay.RelayState(

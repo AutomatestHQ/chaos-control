@@ -310,6 +310,8 @@ class MockGoogleApisServer:
 
 class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        os.environ["CHAOS_RELAY_AUDIT_PATH"] = str(Path(self._td.name) / "access.jsonl")
         self.mock_api = MockGoogleApisServer()
         self.mock_api.start()
         self._saved_env = dict(os.environ)
@@ -323,7 +325,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         os.environ["GEMINI_API_KEY"] = "test-gemini-api-key"
         os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
 
-        self.state = relay.RelayState(TEST_SECRET)
+        self.state = relay.RelayState(TEST_SECRET, devices_state_path=Path(self._td.name) / "devices.json")
         self.server = await asyncio.start_server(
             lambda r, w: relay.handle_client(self.state, r, w),
             "127.0.0.1",
@@ -336,6 +338,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         self.phone_task: asyncio.Task[None] | None = None
 
     async def asyncTearDown(self) -> None:
+        await relay._shutdown_relay_state(self.state)
         if self.phone_task:
             self.phone_task.cancel()
             try:
@@ -347,6 +350,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         await asyncio.to_thread(self.mock_api.stop)
         os.environ.clear()
         os.environ.update(self._saved_env)
+        self._td.cleanup()
 
     async def _attach_phone(self) -> None:
         self.phone_task = await _connect_mock_phone(
