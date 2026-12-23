@@ -113,6 +113,9 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/kernel_sandbox_runner.py",
     "desktop-agent/sandbox_egress_proxy.py",
     "desktop-agent/sandbox_netns_bridge.py",
+    "core/observation_delta.py",
+    "core/receipt_journal.py",
+    "desktop-agent/update_supervisor.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

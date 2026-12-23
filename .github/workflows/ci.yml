@@ -178,9 +178,11 @@ jobs:
       - name: Run Relay v1.3.0 suites in parallel (normal + security-blocked)
         run: |
           set -euo pipefail
-          python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v &
+          CHAOS_RELAY_RECEIPT_JOURNAL="$RUNNER_TEMP/relay_rcpt_normal.jsonl" \
+            python3 -W error::SyntaxWarning -m unittest discover -s relay-server/tests -v &
           pid_normal=$!
-          PYTHONPATH=relay-server python3 -W error::SyntaxWarning -c '
+          CHAOS_RELAY_RECEIPT_JOURNAL="$RUNNER_TEMP/relay_rcpt_blocked.jsonl" \
+            PYTHONPATH=relay-server python3 -W error::SyntaxWarning -c '
           import sys, unittest
           class _BlockSecurity:
               def find_spec(self, fullname, path, target=None):
@@ -215,3 +217,242 @@ jobs:
           res = unittest.TextTestRunner(verbosity=2).run(suite)
           raise SystemExit(0 if res.wasSuccessful() and res.skipped == [] else 1)
           '
+
+  hud-proof-wayland:
+    name: Wayland Headless HUD-Exclusion Proof (#164)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install headless sway, grim, and python3-tk
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y sway grim python3-tk xwayland
+
+      - name: Prove live Wayland HUD exclusion under WLR_BACKENDS=headless
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 0700 "$XDG_RUNTIME_DIR"
+          cat > "$XDG_RUNTIME_DIR/sway.conf" <<'EOF'
+          output HEADLESS-1 resolution 1280x720
+          xwayland enable
+          default_border none
+          EOF
+          WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_NO_HARDWARE_CURSORS=1 \
+            sway -c "$XDG_RUNTIME_DIR/sway.conf" >"$XDG_RUNTIME_DIR/sway.log" 2>&1 &
+          sway_pid=$!
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ] && [ -f "$XDG_RUNTIME_DIR/sway.log" ]; then
+              echo "=== sway.log ==="
+              cat "$XDG_RUNTIME_DIR/sway.log" || true
+            fi
+            kill "$sway_pid" 2>/dev/null || true
+            rm -rf "$XDG_RUNTIME_DIR"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 40); do
+            sock=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'sway-ipc.*.sock' | head -n 1 || true)
+            wdisp=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'wayland-*' ! -name '*.lock' | head -n 1 || true)
+            if [ -n "$sock" ] && [ -n "$wdisp" ]; then
+              export SWAYSOCK="$sock"
+              export WAYLAND_DISPLAY="$(basename "$wdisp")"
+              break
+            fi
+            sleep 0.25
+          done
+          test -n "${SWAYSOCK:-}" && test -n "${WAYLAND_DISPLAY:-}"
+          for _ in $(seq 1 40); do
+            xdisp=$(ls -1 /tmp/.X11-unix/ 2>/dev/null | sed -n 's/^X\([0-9][0-9]*\)$/:\1/p' | head -n 1 || true)
+            if [ -n "$xdisp" ]; then
+              export DISPLAY="$xdisp"
+              break
+            fi
+            sleep 0.25
+          done
+          test -n "${DISPLAY:-}"
+          /usr/bin/python3 - <<'PY'
+          import json, os, subprocess, sys, time
+          sys.path.insert(0, "desktop-agent")
+          import capture_driver
+          tk_code = (
+              "import tkinter as tk;"
+              "r=tk.Tk(); r.title('ChaosControl HUD'); r.geometry('128x128+100+100');"
+              "r.configure(bg='#ff00ff'); r.mainloop()"
+          )
+          proc = subprocess.Popen(["/usr/bin/python3", "-c", tk_code])
+          try:
+              ids = []
+              for _ in range(30):
+                  ids = capture_driver.discover_wayland_hud_ids()
+                  if ids:
+                      break
+                  time.sleep(0.2)
+              assert ids, "no ChaosControl HUD window discovered in sway tree"
+              time.sleep(0.3)
+              raw = capture_driver._grim_capture_rgb("grim")
+              raw_hits = sum(1 for i in range(0, len(raw) - 2, 3) if raw[i:i+3] == b"\xff\x00\xff")
+              assert raw_hits > 0, f"expected aligned magenta hits pre-exclusion, got {raw_hits}"
+              captured = capture_driver.capture_wayland_pipewire(hud_window_ids=ids, matched_hud_ids=ids)
+              returned_hits = sum(1 for i in range(0, len(captured) - 2, 3) if captured[i:i+3] == b"\xff\x00\xff")
+              rep = capture_driver.CaptureDriver(
+                  backend="wayland-pipewire",
+                  hud_window_ids=ids,
+                  matched_hud_ids=ids,
+              ).capture()
+              print(json.dumps({"ids": ids, "raw_hits": raw_hits, "returned_hits": returned_hits, "driver": rep}))
+              assert returned_hits == 0, f"HUD pixels leaked: {returned_hits}"
+              assert rep["ok"] and rep["hud_exclusion_verified"], rep
+              closed = capture_driver.CaptureDriver(
+                  backend="wayland-pipewire",
+                  hud_window_ids=["hud-missing"],
+                  matched_hud_ids=[],
+              ).capture()
+              assert not closed["ok"] and closed["error_code"] == "HUD_EXCLUSION_INCOMPLETE", closed
+          finally:
+              proc.terminate()
+              proc.wait(timeout=5)
+          PY
+
+  hud-proof-win32:
+    name: Win32 Live HUD-Exclusion Proof (#162)
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run live Win32 CreateDIBSection + WDA_EXCLUDEFROMCAPTURE proof
+        shell: bash
+        run: |
+          python - <<'PY'
+          import ctypes, json, sys, threading, time, tkinter as tk
+          sys.path.insert(0, "desktop-agent")
+          import capture_driver
+          u32 = ctypes.windll.user32
+          u32.GetParent.argtypes = [ctypes.c_void_p]
+          u32.GetParent.restype = ctypes.c_void_p
+          ready = threading.Event()
+          hwnd_box = []
+          root_box = []
+          def _ui():
+              r = tk.Tk()
+              r.title("ChaosControl HUD")
+              r.geometry("160x160+120+120")
+              r.configure(bg="#ff00ff")
+              r.attributes("-topmost", True)
+              r.update()
+              wid = int(r.winfo_id())
+              hwnd = u32.GetParent(ctypes.c_void_p(wid)) or wid
+              hwnd_box.append(int(hwnd))
+              root_box.append(r)
+              ready.set()
+              r.mainloop()
+          t = threading.Thread(target=_ui, daemon=True)
+          t.start()
+          assert ready.wait(10), "Tk HUD failed to start"
+          time.sleep(0.5)
+          hwnd = hwnd_box[0]
+          try:
+              raw = capture_driver.capture_win32_dib([])
+              raw_hits = sum(1 for i in range(0, len(raw) - 3, 4) if raw[i:i+3] == b"\xff\x00\xff")
+              rep = capture_driver.CaptureDriver(
+                  backend="win32-dib",
+                  hud_window_ids=[str(hwnd)],
+                  matched_hud_ids=[str(hwnd)],
+              ).capture()
+              after = capture_driver.capture_win32_dib([hwnd])
+              returned_hits = sum(1 for i in range(0, len(after) - 3, 4) if after[i:i+3] == b"\xff\x00\xff")
+              affinity = ctypes.c_uint(0)
+              get_ok = bool(u32.GetWindowDisplayAffinity(ctypes.c_void_p(hwnd), ctypes.byref(affinity)))
+              print(json.dumps({
+                  "hwnd": hwnd,
+                  "raw_hits": raw_hits,
+                  "returned_hits": returned_hits,
+                  "affinity_readback": int(affinity.value),
+                  "affinity_ok": get_ok,
+                  "driver": rep,
+              }))
+              assert raw_hits > 0, f"DWM/desktop did not show magenta HUD (raw_hits={raw_hits})"
+              assert get_ok and int(affinity.value) == 0x11, f"WDA_EXCLUDEFROMCAPTURE readback failed ({get_ok}, {hex(affinity.value)})"
+              assert returned_hits == 0, f"HUD pixels leaked post-affinity: {returned_hits}"
+              assert rep["ok"] and rep["hud_exclusion_verified"], rep
+          finally:
+              if root_box:
+                  try:
+                      root_box[0].after(0, root_box[0].destroy)
+                  except Exception:
+                      pass
+          PY
+
+  hud-proof-macos:
+    name: macOS 14+ ScreenCaptureKit HUD-Exclusion Proof (#163)
+    runs-on: macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compile and run real ScreenCaptureKit HUD-exclusion proof (no mock!)
+        run: |
+          sw_vers
+          swiftc -O -parse-as-library desktop-agent/macos_sck_capture.swift -o desktop-agent/macos_sck_capture
+          python3 - <<'PY'
+          import json, subprocess, sys, time
+          sys.path.insert(0, "desktop-agent")
+          import capture_driver
+          p_list = subprocess.run(["desktop-agent/macos_sck_capture", "--list-hud"], capture_output=True, text=True)
+          print("list_hud rc=", p_list.returncode, "stdout=", p_list.stdout.strip(), "stderr=", p_list.stderr.strip())
+          if p_list.returncode != 0:
+              raise SystemExit(p_list.returncode)
+          win_code = (
+              "import tkinter as tk;"
+              "r=tk.Tk(); r.title('ChaosControl HUD'); r.geometry('160x160+120+120');"
+              "r.configure(bg='#ff00ff'); r.lift(); r.attributes('-topmost', True); r.mainloop()"
+          )
+          proc = subprocess.Popen([sys.executable, "-c", win_code])
+          try:
+              hud_ids = []
+              for _ in range(25):
+                  p = subprocess.run(["desktop-agent/macos_sck_capture", "--list-hud"], capture_output=True, text=True)
+                  if p.returncode == 0:
+                      wins = json.loads(p.stdout).get("windows") or []
+                      hud_ids = [str(w["id"]) for w in wins if w.get("id")]
+                      if hud_ids:
+                          break
+                  time.sleep(0.2)
+              print("discovered_hud_ids:", hud_ids)
+              frame = capture_driver.capture_screencapturekit(hud_window_ids=hud_ids, matched_hud_ids=hud_ids)
+              hits = sum(1 for i in range(0, len(frame) - 3, 4) if frame[i:i+3] == b"\xff\x00\xff")
+              print(json.dumps({"ok": True, "bytes": len(frame), "excluded_ids": hud_ids, "magenta_hits": hits}))
+              assert len(frame) > 0
+              if hud_ids:
+                  assert hits == 0, f"HUD pixels leaked: {hits}"
+              try:
+                  capture_driver.capture_screencapturekit(hud_window_ids=["999999999"], matched_hud_ids=["999999999"])
+                  raise AssertionError("unmatched ID should have failed closed")
+              except RuntimeError as exc:
+                  assert "HUD_EXCLUSION_INCOMPLETE" in str(exc), exc
+                  print("unmatched_id_fail_closed:", str(exc))
+          finally:
+              proc.terminate()
+              proc.wait(timeout=5)
+          PY

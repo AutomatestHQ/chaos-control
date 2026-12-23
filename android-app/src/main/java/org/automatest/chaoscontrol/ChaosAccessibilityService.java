@@ -228,6 +228,16 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                             .put("display_id", Display.DEFAULT_DISPLAY);
                     break;
 
+                case "ui.rehydrate_observation": {
+                    String spillSha = req.optString("spill_sha256", "").trim();
+                    if (!spillSha.matches("^[0-9a-f]{64}$")) {
+                        resp = errJson("INVALID_SPILL_ID", "spill_sha256 must be 64 lowercase hex chars");
+                    } else {
+                        resp = errJson("SPILL_EVICTED", "No local spill entry on device for " + spillSha);
+                    }
+                    break;
+                }
+
                 case "tree":
                 case "ui.tree":
                 case "ui.observe_state": {
@@ -314,7 +324,16 @@ public final class ChaosAccessibilityService extends AccessibilityService {
 
                 case "screenshot":
                 case "ui.screenshot":
-                    resp = captureScreenshotCompat();
+                    try {
+                        String profileArg = req.isNull("profile") ? "balanced" : req.optString("profile", "balanced");
+                        resp = captureScreenshotCompat(profileArg);
+                    } catch (IllegalArgumentException iae) {
+                        String msg = iae.getMessage() == null ? "" : iae.getMessage();
+                        String errCode = msg.startsWith("INVALID_DIMENSIONS")
+                                ? "INVALID_DIMENSIONS"
+                                : "INVALID_SCREENSHOT_PROFILE";
+                        resp = errJson(errCode, msg);
+                    }
                     break;
 
                 default:
@@ -780,7 +799,8 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         return completed.get();
     }
 
-    private JSONObject captureScreenshotCompat() throws Exception {
+    private JSONObject captureScreenshotCompat(String profileName) throws Exception {
+        ScreenshotProfile profile = ScreenshotProfile.resolve(profileName);
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<Bitmap> bmpRef = new AtomicReference<>();
         AtomicInteger errRef = new AtomicInteger(0);
@@ -825,15 +845,34 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         if (bmp == null) {
             return errJson("SCREENSHOT_FAILED", "takeScreenshot returned null bitmap.");
         }
+        Bitmap encodedBmp = bmp;
+        int w;
+        int h;
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        bmp.compress(Bitmap.CompressFormat.JPEG, 80, bos);
-        int w = bmp.getWidth();
-        int h = bmp.getHeight();
-        bmp.recycle();
+        try {
+            int origW = bmp.getWidth();
+            int origH = bmp.getHeight();
+            int[] dims = profile.computeScaledDimensions(origW, origH);
+            if (dims[0] != origW || dims[1] != origH) {
+                encodedBmp = Bitmap.createScaledBitmap(bmp, dims[0], dims[1], true);
+            }
+            encodedBmp.compress(Bitmap.CompressFormat.JPEG, profile.jpegQuality, bos);
+            w = encodedBmp.getWidth();
+            h = encodedBmp.getHeight();
+        } finally {
+            if (encodedBmp != null && encodedBmp != bmp && !encodedBmp.isRecycled()) {
+                encodedBmp.recycle();
+            }
+            if (!bmp.isRecycled()) {
+                bmp.recycle();
+            }
+        }
         return new JSONObject()
                 .put("ok", true)
                 .put("backend", "accessibility_fallback")
                 .put("display_id", Display.DEFAULT_DISPLAY)
+                .put("profile", profile.name)
+                .put("jpeg_quality", profile.jpegQuality)
                 .put("width", w)
                 .put("height", h)
                 .put("jpeg_base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));

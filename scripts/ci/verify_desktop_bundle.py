@@ -113,6 +113,9 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/kernel_sandbox_runner.py",
     "desktop-agent/sandbox_egress_proxy.py",
     "desktop-agent/sandbox_netns_bridge.py",
+    "core/observation_delta.py",
+    "core/receipt_journal.py",
+    "desktop-agent/update_supervisor.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (

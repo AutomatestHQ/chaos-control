@@ -157,6 +157,9 @@ _SWIPE_PROPS: dict[str, Any] = {
 
 _TREE_PROPS: dict[str, Any] = {
     "max_nodes": {"type": "integer", "minimum": 10, "maximum": 250, "description": "Maximum compact nodes to return."},
+    "since_tree_sha256": {"type": "string", "description": "Optional prior canonical tree_sha256 for structural delta diffing."},
+    "max_inline_bytes": {"type": "integer", "minimum": 256, "maximum": 65536, "description": "Inline payload threshold before spilling to 0600 ring."},
+    "window_id": {"type": "string", "description": "Optional active window/activity identifier for cache-miss fallback."},
     "exclude_packages": {
         "type": "array",
         "items": {"type": "string"},
@@ -283,6 +286,18 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
             "prev_nodes": {"type": "array", "items": {"type": "object"}},
             "som_nodes": {"type": "array", "items": {"type": "object"}},
         },
+    ),
+    _spec(
+        "ui.rehydrate_observation",
+        "Phase 0 read-only lookup of a scrubbed spilled observation slice by 64-hex spill_sha256.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+        properties={
+            "spill_sha256": {"type": "string", "description": "64-char lowercase hex spill identifier."},
+            "subtree_root_id": {"type": "string", "description": "Optional node_id to slice subtree."},
+            "max_depth": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Subtree traversal depth."},
+        },
+        required=("spill_sha256",),
     ),
     _spec(
         "ui.assert_header",
@@ -686,7 +701,13 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         "Low-latency live desktop observation with HUD exclusion and optional scene_revision.",
         slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
         timeout_ms=5_000, queue_limit_ms=10_000,
-        properties={"if_changed": {"type": "boolean"}, "scene_revision": {"type": "integer"}},
+        properties={
+            "if_changed": {"type": "boolean"},
+            "scene_revision": {"type": "integer"},
+            "since_tree_sha256": {"type": "string"},
+            "max_inline_bytes": {"type": "integer", "minimum": 256, "maximum": 65536},
+            "window_id": {"type": "string"},
+        },
     ),
     _spec(
         "desktop.reconcile_fingerprint",
@@ -725,6 +746,30 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         timeout_ms=60_000, queue_limit_ms=120_000,
         properties={"binary": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}},
         required=("binary",),
+    ),
+    _spec(
+        "vault.fill",
+        "Blind origin-bound credential fill from 0600 vault store (runtime derives focused origin; cache_policy=NEVER; logs redacted to [vault]).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=10_000, queue_limit_ms=30_000,
+        properties={
+            "key": {"type": "string", "description": "Vault entry key name only (never raw secret)."},
+            "selector": {"type": "string", "description": "Target input selector."},
+            "window_title": {"type": "string", "description": "Target window title hint for blocked-app check."},
+        },
+        required=("key",),
+    ),
+    _spec(
+        "vault.enter_pin",
+        "Blind origin-bound numeric PIN entry from 0600 vault store (runtime derives focused origin; cache_policy=NEVER; logs redacted to [vault]).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=10_000, queue_limit_ms=30_000,
+        properties={
+            "key": {"type": "string", "description": "Vault PIN entry key name only (never raw PIN)."},
+            "selector": {"type": "string", "description": "Target input selector."},
+            "window_title": {"type": "string", "description": "Target window title hint for blocked-app check."},
+        },
+        required=("key",),
     ),
     _spec(
         "overlay.annotate",

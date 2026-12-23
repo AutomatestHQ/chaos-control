@@ -35,6 +35,7 @@ import re
 import secrets
 import signal
 import ssl
+import stat
 import struct
 import sys
 import tempfile
@@ -1662,6 +1663,177 @@ def _snapshot_lease_rec(rec: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+class _RelayReceiptJournal:
+    """Pure-stdlib append-only 0600 idempotency receipt journal for /batch."""
+
+    def __init__(self, path: Path | str | None = None, *, max_bytes: int = 2 * 1024 * 1024, max_entries: int = 1024) -> None:
+        env_p = os.environ.get("CHAOS_RELAY_RECEIPT_JOURNAL", "").strip()
+        self.path = Path(path) if path is not None else (Path(env_p) if env_p else Path.home() / ".chaos-control" / "state" / "relay_lease_receipts.jsonl")
+        self.max_bytes = max(4096, int(max_bytes))
+        self.max_entries = max(16, int(max_entries))
+        self._lock = threading.Lock()
+
+    def _read_entries_unlocked(self) -> list[dict[str, Any]]:
+        o_nf = getattr(os, "O_NOFOLLOW", 0)
+        o_nb = getattr(os, "O_NONBLOCK", 0)
+        o_ce = getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(self.path, os.O_RDONLY | o_nf | o_nb | o_ce)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise RuntimeError(f"RECEIPT_JOURNAL_UNREADABLE: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("REFUSED_NON_REGULAR_RECEIPT_JOURNAL")
+            if st.st_size > self.max_bytes * 2:
+                raise RuntimeError("RECEIPT_JOURNAL_OVERSIZED")
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+        out: list[dict[str, Any]] = []
+        for line in raw.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                doc = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(doc, dict):
+                out.append(doc)
+        return out
+
+    def _append_unlocked(self, entry: dict[str, Any]) -> None:
+        o_nf = getattr(os, "O_NOFOLLOW", 0)
+        o_nb = getattr(os, "O_NONBLOCK", 0)
+        o_ce = getattr(os, "O_CLOEXEC", 0)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        line = (json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        try:
+            st = self.path.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("REFUSED_NON_REGULAR_RECEIPT_JOURNAL")
+            need_compact = st.st_size + len(line) > self.max_bytes
+        except FileNotFoundError:
+            need_compact = False
+        if need_compact:
+            kept = self._read_entries_unlocked() + [entry]
+            kept = kept[-self.max_entries :]
+            data = "".join(json.dumps(e, separators=(",", ":"), sort_keys=True) + "\n" for e in kept).encode("utf-8")
+            tmp_path = self.path.with_name(f".tmp-relay-rcpt-{secrets.token_hex(12)}")
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nf | o_nb | o_ce, 0o600)
+            try:
+                if os.name == "posix":
+                    os.fchmod(fd, 0o600)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write compacting relay receipt journal")
+                    written += n
+                os.fsync(fd)
+                os.close(fd)
+                fd = -1
+                os.replace(tmp_path, self.path)
+                if os.name == "posix":
+                    dfd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | o_nf | o_ce)
+                    try:
+                        os.fsync(dfd)
+                    finally:
+                        os.close(dfd)
+            except BaseException:
+                if fd >= 0:
+                    os.close(fd)
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            return
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | o_nf | o_nb | o_ce, 0o600)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise RuntimeError("REFUSED_NON_REGULAR_RECEIPT_JOURNAL")
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            view = memoryview(line)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write appending relay receipt journal")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def check_replay(self, campaign_lease_id: str, steps_sha256: str, current_epoch: int) -> dict[str, Any]:
+        cid = str(campaign_lease_id or "").strip()
+        sha = str(steps_sha256 or "").strip().lower()
+        if not cid or not _HEX64_RE.fullmatch(sha):
+            return {"action": "proceed"}
+        with self._lock:
+            entries = self._read_entries_unlocked()
+        latest: dict[str, Any] | None = None
+        for entry in entries:
+            if entry.get("campaign_lease_id") == cid and entry.get("steps_sha256") == sha:
+                latest = entry
+        if latest is None:
+            return {"action": "proceed"}
+        rec_epoch = latest.get("generation_epoch")
+        if isinstance(rec_epoch, bool) or not isinstance(rec_epoch, int):
+            return {"action": "proceed"}
+        if current_epoch != rec_epoch:
+            return {"action": "revoked", "error_code": "USER_TAKEOVER_EPOCH_REVOKED"}
+        status = str(latest.get("status") or "")
+        if status == "in_flight":
+            return {"action": "conflict_in_flight", "error_code": "RECEIPT_IN_FLIGHT_NO_REPLAY"}
+        if status == "completed" and current_epoch == rec_epoch:
+            return {"action": "replay", "idempotent_replay": True, "receipt": latest}
+        return {"action": "proceed"}
+
+    def record(
+        self,
+        *,
+        campaign_lease_id: str,
+        steps_sha256: str,
+        plan_digest_sha256: str,
+        generation_epoch: int,
+        status: str,
+        task_id: str = "",
+        result_digest: str = "",
+        receipt_summary: dict[str, Any] | None = None,
+    ) -> None:
+        sha = str(steps_sha256 or "").strip().lower()
+        if not campaign_lease_id or not _HEX64_RE.fullmatch(sha):
+            return
+        entry: dict[str, Any] = {
+            "campaign_lease_id": str(campaign_lease_id),
+            "task_id": str(task_id or ""),
+            "steps_sha256": sha,
+            "plan_digest_sha256": str(plan_digest_sha256 or "").strip().lower(),
+            "generation_epoch": int(generation_epoch),
+            "status": str(status),
+            "ts_ms": int(time.time() * 1000),
+        }
+        if result_digest:
+            entry["result_digest"] = str(result_digest)
+        if receipt_summary is not None:
+            entry["receipt_summary"] = dict(receipt_summary)
+        with self._lock:
+            self._append_unlocked(entry)
+
+
 class CampaignLeaseLedger:
     """
     In-memory TTL-bounded ledger tracking active CampaignApprovalLease entries keyed by
@@ -2097,11 +2269,29 @@ class CampaignLeaseLedger:
 
 
 _FALLBACK_READONLY_OPS: frozenset[str] = frozenset({
-    "ping", "start_bg", "session.open", "launch", "app.launch",
-    "wait_ms", "ui.wait_ms", "ui.wait_idle", "tree", "ui.tree", "swipe", "ui.swipe", "screenshot", "ui.screenshot",
-    "stop_bg", "session.close",
-    "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state",
-    "device.capabilities", "device.guide",
+    "app.launch",
+    "device.capabilities",
+    "device.guide",
+    "launch",
+    "ping",
+    "screenshot",
+    "session.close",
+    "session.open",
+    "start_bg",
+    "stop_bg",
+    "swipe",
+    "tree",
+    "ui.assert_header",
+    "ui.observe_state",
+    "ui.rehydrate_observation",
+    "ui.screenshot",
+    "ui.scroll_until_visible",
+    "ui.swipe",
+    "ui.tree",
+    "ui.wait_idle",
+    "ui.wait_ms",
+    "ui.wait_tree_settle",
+    "wait_ms",
 })
 
 _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
@@ -2121,9 +2311,22 @@ _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
 })
 
 _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset({
-    "tap", "ui.tap", "ui.double_tap", "ui.long_press", "ui.drag",
-    "type", "ui.type", "ui.replace_text", "ui.paste_text", "deeplink", "app.deeplink",
-    "key", "ui.key", "ui.if_present_tap", "guide.annotate", "guide.clear",
+    "app.deeplink",
+    "deeplink",
+    "guide.annotate",
+    "guide.clear",
+    "key",
+    "tap",
+    "type",
+    "ui.double_tap",
+    "ui.drag",
+    "ui.if_present_tap",
+    "ui.key",
+    "ui.long_press",
+    "ui.paste_text",
+    "ui.replace_text",
+    "ui.tap",
+    "ui.type",
 })
 
 _FALLBACK_MOBILE_READONLY_OPS: frozenset[str] = _FALLBACK_READONLY_OPS
@@ -2166,6 +2369,8 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "ui.replace_text",
     "ui.tap",
     "ui.type",
+    "vault.enter_pin",
+    "vault.fill",
     "workspace.shadow_restore",
 })
 
@@ -3069,6 +3274,7 @@ class RelayState:
         )
         self.campaign_ledger = CampaignLeaseLedger()
         self.passthrough_campaign_ledger = CampaignLeaseLedger()
+        self._takeover_epoch: int = 1
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._active_client_tasks: set[asyncio.Task[Any]] = set()
         self._state_save_futures: set[asyncio.Future[Any]] = set()
@@ -3092,6 +3298,11 @@ class RelayState:
         self._clock_ms: Callable[[], int] = clock_ms or (lambda: int(round(time.time() * 1000)))
         self.devices_state_path: Path = (
             Path(devices_state_path) if devices_state_path is not None else _default_devices_state_path()
+        )
+        self.receipt_journal = _RelayReceiptJournal(
+            (self.devices_state_path.parent / "relay_lease_receipts.jsonl")
+            if devices_state_path is not None and not os.environ.get("CHAOS_RELAY_RECEIPT_JOURNAL", "").strip()
+            else None
         )
         self._ephemeral_audit_dir: tempfile.TemporaryDirectory[str] | None = None
         if access_audit_path is not None:
@@ -7437,6 +7648,28 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
                     )
                     return
+                ig_cid = str(lease_obj.get("campaign_id") or "")
+                ig_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
+                ig_pdig = str(lease_obj.get("plan_digest_sha256") or "").strip().lower()
+                raw_ig_epoch = lease_obj.get("generation_epoch", state._takeover_epoch)
+                if isinstance(raw_ig_epoch, bool) or not isinstance(raw_ig_epoch, int) or raw_ig_epoch < 1:
+                    await _send_http_json(writer, 403, "Forbidden", {"ok": False, "error_code": "CAMPAIGN_LEASE_INVALID", "error": "generation_epoch must be positive int"})
+                    return
+                if raw_ig_epoch < state._takeover_epoch:
+                    await _send_http_json(writer, 409, "Conflict", {"ok": False, "error_code": "USER_TAKEOVER_EPOCH_REVOKED", "error": "Stale generation_epoch"})
+                    return
+                ig_epoch = raw_ig_epoch
+                ig_replay = state.receipt_journal.check_replay(ig_cid, ig_sha, ig_epoch)
+                if ig_replay["action"] == "revoked":
+                    await _send_http_json(writer, 409, "Conflict", {"ok": False, "error_code": "USER_TAKEOVER_EPOCH_REVOKED", "error": "Takeover epoch advanced"})
+                    return
+                if ig_replay["action"] == "conflict_in_flight":
+                    await _send_http_json(writer, 409, "Conflict", {"ok": False, "error_code": "RECEIPT_IN_FLIGHT_NO_REPLAY", "error": "Identical mutation batch is already in_flight"})
+                    return
+                if ig_replay["action"] == "replay" and body.get("idempotent_retry") is True:
+                    rec = ig_replay["receipt"]
+                    await _send_http_json(writer, 200, "OK", {"ok": True, "idempotent_replay": True, "result_digest": rec.get("result_digest", ""), "campaign_id": ig_cid, "approvals_during_execution": 0, "approvals_after_execution": 0, **dict(rec.get("receipt_summary") or {})})
+                    return
                 if not state.is_mobile_online():
                     await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                     return
@@ -7465,16 +7698,25 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 dispatched = False
                 pre_dispatch_exc = False
                 try:
+                    state.receipt_journal.record(
+                        campaign_lease_id=ig_cid,
+                        steps_sha256=ig_sha,
+                        plan_digest_sha256=ig_pdig,
+                        generation_epoch=ig_epoch,
+                        status="in_flight",
+                        task_id=str(body.get("task_id") or ""),
+                    )
                     async with state.task_lock:
                         dispatched = True
                         result = await _execute_campaign_item_groups_async(
                             state,
                             body["item_groups"],
-                            campaign_id=str(lease_obj.get("campaign_id") or ""),
+                            campaign_id=ig_cid,
                             approvals_before=approvals_before,
                             stop_bg_on_complete=stop_bg,
                         )
                 except Phase0MutationForbiddenError as exc:
+                    state.receipt_journal.record(campaign_lease_id=ig_cid, steps_sha256=ig_sha, plan_digest_sha256=ig_pdig, generation_epoch=ig_epoch, status="aborted", task_id=str(body.get("task_id") or ""))
                     await _send_http_json(
                         writer,
                         403,
@@ -7483,11 +7725,26 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     )
                     return
                 except BaseException:
+                    state.receipt_journal.record(campaign_lease_id=ig_cid, steps_sha256=ig_sha, plan_digest_sha256=ig_pdig, generation_epoch=ig_epoch, status="aborted", task_id=str(body.get("task_id") or ""))
                     if not dispatched:
                         pre_dispatch_exc = True
                     raise
                 finally:
                     _release_registered_lease(ig_reg, result, pre_dispatch_failure=pre_dispatch_exc)
+                if isinstance(result, dict) and result.get("ok"):
+                    rdig = hashlib.sha256(json.dumps(result, separators=(",", ":"), sort_keys=True, default=str).encode("utf-8")).hexdigest()
+                    state.receipt_journal.record(
+                        campaign_lease_id=ig_cid,
+                        steps_sha256=ig_sha,
+                        plan_digest_sha256=ig_pdig,
+                        generation_epoch=ig_epoch,
+                        status="completed",
+                        task_id=str(body.get("task_id") or ""),
+                        result_digest=rdig,
+                        receipt_summary={"status": result.get("status", "COMPLETED"), "executed_count": len(result.get("executed_actions") or [])},
+                    )
+                else:
+                    state.receipt_journal.record(campaign_lease_id=ig_cid, steps_sha256=ig_sha, plan_digest_sha256=ig_pdig, generation_epoch=ig_epoch, status="aborted", task_id=str(body.get("task_id") or ""))
                 await _send_http_json(writer, 200, "OK", result)
                 return
 
@@ -7561,6 +7818,31 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
                     )
                     return
+            st_cid = str(lease_obj.get("campaign_id") or "") if isinstance(lease_obj, dict) else ""
+            st_sha = str(lease_obj.get("steps_sha256") or "").strip().lower() if isinstance(lease_obj, dict) else ""
+            st_pdig = str(lease_obj.get("plan_digest_sha256") or "").strip().lower() if isinstance(lease_obj, dict) else ""
+            st_epoch = state._takeover_epoch
+            if isinstance(lease_obj, dict):
+                raw_st_epoch = lease_obj.get("generation_epoch", state._takeover_epoch)
+                if isinstance(raw_st_epoch, bool) or not isinstance(raw_st_epoch, int) or raw_st_epoch < 1:
+                    await _send_http_json(writer, 403, "Forbidden", {"ok": False, "error_code": "CAMPAIGN_LEASE_INVALID", "error": "generation_epoch must be positive int"})
+                    return
+                if raw_st_epoch < state._takeover_epoch:
+                    await _send_http_json(writer, 409, "Conflict", {"ok": False, "error_code": "USER_TAKEOVER_EPOCH_REVOKED", "error": "Stale generation_epoch"})
+                    return
+                st_epoch = raw_st_epoch
+            if st_cid and st_sha:
+                st_replay = state.receipt_journal.check_replay(st_cid, st_sha, st_epoch)
+                if st_replay["action"] == "revoked":
+                    await _send_http_json(writer, 409, "Conflict", {"ok": False, "error_code": "USER_TAKEOVER_EPOCH_REVOKED", "error": "Takeover epoch advanced"})
+                    return
+                if st_replay["action"] == "conflict_in_flight":
+                    await _send_http_json(writer, 409, "Conflict", {"ok": False, "error_code": "RECEIPT_IN_FLIGHT_NO_REPLAY", "error": "Identical mutation batch is already in_flight"})
+                    return
+                if st_replay["action"] == "replay" and body.get("idempotent_retry") is True:
+                    rec = st_replay["receipt"]
+                    await _send_http_json(writer, 200, "OK", {"ok": True, "idempotent_replay": True, "result_digest": rec.get("result_digest", ""), "campaign_id": st_cid, **dict(rec.get("receipt_summary") or {})})
+                    return
             if not state.is_mobile_online():
                 await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
                 return
@@ -7591,6 +7873,15 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             dispatched = False
             pre_dispatch_exc = False
             try:
+                if st_cid and st_sha:
+                    state.receipt_journal.record(
+                        campaign_lease_id=st_cid,
+                        steps_sha256=st_sha,
+                        plan_digest_sha256=st_pdig,
+                        generation_epoch=st_epoch,
+                        status="in_flight",
+                        task_id=str(body.get("task_id") or ""),
+                    )
                 async with state.task_lock:
                     dispatched = True
                     result = await run_batch_steps(
@@ -7601,11 +7892,28 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         campaign_lease=lease_obj if isinstance(lease_obj, dict) else None,
                     )
             except BaseException:
+                if st_cid and st_sha:
+                    state.receipt_journal.record(campaign_lease_id=st_cid, steps_sha256=st_sha, plan_digest_sha256=st_pdig, generation_epoch=st_epoch, status="aborted", task_id=str(body.get("task_id") or ""))
                 if not dispatched:
                     pre_dispatch_exc = True
                 raise
             finally:
                 _release_registered_lease(steps_reg, result, pre_dispatch_failure=pre_dispatch_exc)
+            if st_cid and st_sha:
+                if isinstance(result, dict) and result.get("ok"):
+                    rdig = hashlib.sha256(json.dumps(result, separators=(",", ":"), sort_keys=True, default=str).encode("utf-8")).hexdigest()
+                    state.receipt_journal.record(
+                        campaign_lease_id=st_cid,
+                        steps_sha256=st_sha,
+                        plan_digest_sha256=st_pdig,
+                        generation_epoch=st_epoch,
+                        status="completed",
+                        task_id=str(body.get("task_id") or ""),
+                        result_digest=rdig,
+                        receipt_summary={"status": result.get("status", "COMPLETED")},
+                    )
+                else:
+                    state.receipt_journal.record(campaign_lease_id=st_cid, steps_sha256=st_sha, plan_digest_sha256=st_pdig, generation_epoch=st_epoch, status="aborted", task_id=str(body.get("task_id") or ""))
             await _send_http_json(writer, 200, "OK", result)
             return
 

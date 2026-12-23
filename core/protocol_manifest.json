@@ -13,16 +13,16 @@
     "window_list"
   ],
   "totals": {
-    "tool_specs": 75,
-    "shared_v3_commands": 38,
-    "desktop_only_v3_commands": 30,
+    "tool_specs": 78,
+    "shared_v3_commands": 39,
+    "desktop_only_v3_commands": 32,
     "campaign_tools": 7,
-    "desktop_allowed_v3_commands": 68,
-    "mobile_phase0_readonly_ops": 22,
+    "desktop_allowed_v3_commands": 71,
+    "mobile_phase0_readonly_ops": 23,
     "desktop_readonly_extra_ops": 13,
-    "phase0_readonly_ops": 35,
-    "mutating_ops": 38,
-    "risk_readonly_cmds": 28,
+    "phase0_readonly_ops": 36,
+    "mutating_ops": 40,
+    "risk_readonly_cmds": 29,
     "legacy_denied_mutating_ops": 5
   },
   "sets": {
@@ -54,6 +54,7 @@
       "ui.long_press",
       "ui.observe_state",
       "ui.paste_text",
+      "ui.rehydrate_observation",
       "ui.replace_text",
       "ui.screenshot",
       "ui.scroll_until_visible",
@@ -96,6 +97,8 @@
       "shaft.find_tools",
       "shaft.list_toolsets",
       "subordinate.cancel",
+      "vault.enter_pin",
+      "vault.fill",
       "workspace.shadow_restore"
     ],
     "DESKTOP_ALLOWED_V3_COMMANDS": [
@@ -155,6 +158,7 @@
       "ui.long_press",
       "ui.observe_state",
       "ui.paste_text",
+      "ui.rehydrate_observation",
       "ui.replace_text",
       "ui.screenshot",
       "ui.scroll_until_visible",
@@ -165,6 +169,8 @@
       "ui.wait_idle",
       "ui.wait_ms",
       "ui.wait_tree_settle",
+      "vault.enter_pin",
+      "vault.fill",
       "wait_ms",
       "workspace.shadow_restore"
     ],
@@ -183,6 +189,7 @@
       "tree",
       "ui.assert_header",
       "ui.observe_state",
+      "ui.rehydrate_observation",
       "ui.screenshot",
       "ui.scroll_until_visible",
       "ui.swipe",
@@ -235,6 +242,7 @@
       "tree",
       "ui.assert_header",
       "ui.observe_state",
+      "ui.rehydrate_observation",
       "ui.screenshot",
       "ui.scroll_until_visible",
       "ui.swipe",
@@ -282,6 +290,8 @@
       "ui.replace_text",
       "ui.tap",
       "ui.type",
+      "vault.enter_pin",
+      "vault.fill",
       "workspace.shadow_restore"
     ],
     "RISK_READONLY_CMDS": [
@@ -307,6 +317,7 @@
       "tree",
       "ui.assert_header",
       "ui.observe_state",
+      "ui.rehydrate_observation",
       "ui.screenshot",
       "ui.tree",
       "ui.wait_idle",
@@ -1208,6 +1219,19 @@
       "risk_tier": "low"
     },
     {
+      "name": "ui.rehydrate_observation",
+      "slot_scope": "shared",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": true,
+      "conditional_readonly_gateway": false,
+      "mutating": false,
+      "idempotent_default": true,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": true,
+      "risk_tier": "none"
+    },
+    {
       "name": "ui.replace_text",
       "slot_scope": "shared",
       "in_v3_allowlist": true,
@@ -1336,6 +1360,32 @@
       "delegates_to_shaft_mcp": false,
       "risk_readonly": true,
       "risk_tier": "none"
+    },
+    {
+      "name": "vault.enter_pin",
+      "slot_scope": "desktop",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": false,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "high"
+    },
+    {
+      "name": "vault.fill",
+      "slot_scope": "desktop",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": false,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "high"
     },
     {
       "name": "wait_ms",

@@ -325,7 +325,11 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         os.environ["GEMINI_API_KEY"] = "test-gemini-api-key"
         os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
 
-        self.state = relay.RelayState(TEST_SECRET, devices_state_path=Path(self._td.name) / "devices.json")
+        self._rcpt_tmp = tempfile.TemporaryDirectory()
+        self.state = relay.RelayState(
+            TEST_SECRET,
+            devices_state_path=os.path.join(self._rcpt_tmp.name, "devices.json"),
+        )
         self.server = await asyncio.start_server(
             lambda r, w: relay.handle_client(self.state, r, w),
             "127.0.0.1",
@@ -350,6 +354,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         await asyncio.to_thread(self.mock_api.stop)
         os.environ.clear()
         os.environ.update(self._saved_env)
+        self._rcpt_tmp.cleanup()
         self._td.cleanup()
 
     async def _attach_phone(self) -> None:

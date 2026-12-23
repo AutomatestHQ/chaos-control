@@ -60,6 +60,8 @@ public final class ShaftMcpMobileAdapter {
                     "memfs.recompile",
                     "otel.loop_halt",
                     "subordinate.cancel",
+                    "vault.enter_pin",
+                    "vault.fill",
                     "workspace.shadow_restore",
                     "shaft.list_toolsets",
                     "shaft.find_tools",
@@ -106,6 +108,7 @@ public final class ShaftMcpMobileAdapter {
                     "ui.if_present_tap",
                     "ui.wait_tree_settle",
                     "ui.observe_state",
+                    "ui.rehydrate_observation",
                     "guide.annotate",
                     "guide.clear",
                     "device.capabilities",
@@ -434,6 +437,7 @@ public final class ShaftMcpMobileAdapter {
             case "ui.if_present_tap":
             case "ui.wait_tree_settle":
             case "ui.observe_state":
+            case "ui.rehydrate_observation":
                 out.put("cmd", cmd);
                 if (!out.containsKey("execution_surface")) {
                     out.put("execution_surface", "background");
@@ -974,6 +978,7 @@ public final class ShaftMcpMobileAdapter {
                     "swipe", "ui.swipe", "screenshot", "ui.screenshot",
                     "stop_bg", "session.close",
                     "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state",
+                    "ui.rehydrate_observation",
                     "device.capabilities", "device.guide"
             ))
     );

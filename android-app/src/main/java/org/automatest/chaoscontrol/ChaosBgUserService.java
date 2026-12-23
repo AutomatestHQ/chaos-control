@@ -1027,6 +1027,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         .put("matched_node", nodeMapToJson(matched));
             }
 
+            case "ui.rehydrate_observation": {
+                String spillSha = req.optString("spill_sha256", "").trim();
+                if (!spillSha.matches("^[0-9a-f]{64}$")) {
+                    return errWithCode(cmd, "INVALID_SPILL_ID", "spill_sha256 must be 64 lowercase hex chars");
+                }
+                return errWithCode(cmd, "SPILL_EVICTED", "No local spill entry on device for " + spillSha);
+            }
+
             case "ui.observe_state": {
                 long tStart = System.nanoTime();
                 final Set<String> excludedPkgs;

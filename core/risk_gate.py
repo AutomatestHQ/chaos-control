@@ -59,6 +59,7 @@ _READONLY_CMDS: frozenset[str] = frozenset({
     "tree",
     "ui.assert_header",
     "ui.observe_state",
+    "ui.rehydrate_observation",
     "ui.screenshot",
     "ui.tree",
     "ui.wait_idle",
