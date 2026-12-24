@@ -167,9 +167,14 @@ def _bwrap_usable() -> bool:
     exe = shutil.which("bwrap")
     if not exe or not shutil.which("prlimit") or not sys.platform.startswith("linux"):
         return False
+    from sandbox_runner import linux_userns_probe_mount_args
+
     try:
-        return subprocess.run([exe, "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "--", "true"],
-                              capture_output=True, timeout=10).returncode == 0
+        return subprocess.run(
+            [exe, "--unshare-user", "--unshare-net", *linux_userns_probe_mount_args(), "--", "true"],
+            capture_output=True,
+            timeout=10,
+        ).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
