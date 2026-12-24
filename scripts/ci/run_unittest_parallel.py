@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -122,7 +123,12 @@ def _run_unit(unit: Unit, verbosity: int) -> tuple[Unit, int, str]:
     env = os.environ.copy()
     extra = os.pathsep.join([str(REPO), str(REPO / "relay-server"), str(REPO / "desktop-agent")])
     env["PYTHONPATH"] = extra + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False, cwd=str(REPO))
+    with tempfile.TemporaryDirectory(prefix="cc-unit-state-") as state_dir:
+        state_root = Path(state_dir)
+        env["CHAOS_SESSION_LOCK_DIR"] = str(state_root / "session-locks")
+        env["CHAOS_CONTROL_OVERLAY_DIR"] = str(state_root / "overlay")
+        env["CHAOS_CONTROL_HUD_STATUS_FILE"] = str(state_root / "terminal-hud.json")
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False, cwd=str(REPO))
     return unit, proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
