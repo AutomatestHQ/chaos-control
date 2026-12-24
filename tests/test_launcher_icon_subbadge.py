@@ -37,10 +37,8 @@ class LauncherIconSubBadgeTests(unittest.TestCase):
         version_code = int(root.attrib.get(f"{ANDROID_NS}versionCode", "0"))
         version_name = root.attrib.get(f"{ANDROID_NS}versionName", "")
         self.assertEqual(version_code, APP_VERSION_CODE)
-        self.assertEqual(version_code, 35)
-        self.assertGreater(version_code, 20)
+        self.assertGreaterEqual(version_code, 36)
         self.assertEqual(version_name, APP_VERSION)
-        self.assertEqual(version_name, "4.0.0")
 
         app_el = root.find("application")
         self.assertIsNotNone(app_el)

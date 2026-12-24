@@ -1073,6 +1073,16 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             else:
                 env.pop("SIGNING_KS_ALIAS", None)
             env["OUTPUT_APK_PATH"] = str(output_apk)
+            _manifest_path = scratch_android / "src" / "main" / "AndroidManifest.xml"
+            if _manifest_path.is_file():
+                _m_text = _manifest_path.read_text(encoding="utf-8")
+                _vn = re.search(r'android:versionName="([^"]+)"', _m_text)
+                _vc = re.search(r'android:versionCode="([^"]+)"', _m_text)
+                if not _vn or _vn.group(1) != APP_VERSION or not _vc or _vc.group(1) != str(APP_VERSION_CODE):
+                    raise RuntimeError(
+                        f"AndroidManifest.xml version drift: got {_vn.group(1) if _vn else None}/"
+                        f"{_vc.group(1) if _vc else None}, expected {APP_VERSION}/{APP_VERSION_CODE}"
+                    )
             subprocess.run(
                 ["bash", str(scratch_android / "build-apk.sh")],
                 cwd=str(scratch_android),
@@ -1656,7 +1666,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {
-                    "version": "3.2",
+                    "version": APP_VERSION,
                     "active_count": len(enriched),
                     "devices": enriched,
                     "revoked_spki_count": len(registry.revoked_spkis),
