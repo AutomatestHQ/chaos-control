@@ -447,7 +447,23 @@ def _count_bytes_in_view(frame: memoryview, needle: bytes) -> int:
     """Count non-overlapping occurrences of needle in a memoryview without copying it."""
     if not needle or frame.nbytes < len(needle):
         return 0
-    return sum(1 for _ in re.finditer(re.escape(needle), frame))
+    if not frame.c_contiguous:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: frame buffer must be C-contiguous")
+    try:
+        return sum(1 for _ in re.finditer(re.escape(needle), frame))
+    except TypeError as exc:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: frame buffer must be C-contiguous") from exc
+
+
+def _select_mask_fill_byte(hud_pixels: bytes) -> int:
+    """Pick a mask fill byte not appearing in hud_pixels; fail closed if all 256 values appear."""
+    if not hud_pixels:
+        return 0
+    present = set(hud_pixels)
+    for candidate in range(256):
+        if candidate not in present:
+            return candidate
+    raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: no safe mask fill byte disjoint from hud_pixels")
 
 
 def mask_hud_rects_in_place(
@@ -464,17 +480,29 @@ def mask_hud_rects_in_place(
     """Mask HUD rectangles directly inside a mutable frame memoryview without full-frame copy."""
     if not isinstance(frame, memoryview) or frame.readonly:
         raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: frame buffer is not a mutable memoryview")
+    if not frame.c_contiguous:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: frame buffer must be C-contiguous")
     if width <= 0 or height <= 0 or frame.nbytes <= 0:
         raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: invalid frame geometry")
-    view = frame if (frame.format == "B" and frame.ndim == 1) else frame.cast("B")
+    try:
+        view = frame if (frame.format == "B" and frame.ndim == 1) else frame.cast("B")
+    except TypeError as exc:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: frame buffer must be C-contiguous") from exc
     try:
         if bytes_per_line is not None:
             stride = int(bytes_per_line)
             if stride < width * 3 or stride * height != view.nbytes:
                 raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: unexpected frame stride")
-            bpp = int(bytes_per_pixel) if bytes_per_pixel is not None else (stride // width)
-            if bpp < 3 or width * bpp > stride:
-                raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: unsupported bytes-per-pixel")
+            if bytes_per_pixel is not None:
+                bpp = int(bytes_per_pixel)
+                if bpp < 3 or width * bpp > stride:
+                    raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: unsupported bytes-per-pixel")
+            else:
+                bpp = stride // width
+                if bpp < 3 or width * bpp != stride:
+                    raise RuntimeError(
+                        f"{HUD_EXCLUSION_INCOMPLETE}: padded stride requires explicit bytes_per_pixel"
+                    )
         else:
             pixels = width * height
             if view.nbytes < pixels or view.nbytes % pixels != 0:
@@ -522,8 +550,10 @@ def _normalize_region(
     return rx, ry, rw, rh
 
 
-def capture_x11_root(region: tuple[int, int, int, int] | None = None) -> bytes:
-    """Capture the X11 root window or sub-region. Raises RuntimeError when unavailable."""
+def _capture_x11_root_with_meta(
+    region: tuple[int, int, int, int] | None = None,
+) -> tuple[bytes, int, int | None]:
+    """Capture the X11 root window or sub-region with (bytes, bytes_per_line, bytes_per_pixel)."""
     if not os.environ.get("DISPLAY"):
         raise RuntimeError("DISPLAY is unset")
     with _X11_CONN_LOCK:
@@ -546,10 +576,20 @@ def capture_x11_root(region: tuple[int, int, int, int] | None = None) -> bytes:
             frame = image.contents
             if not frame.data or frame.bytes_per_line <= 0 or frame.height <= 0:
                 raise RuntimeError("XGetImage returned an empty frame")
-            nbytes = int(frame.bytes_per_line) * int(frame.height)
-            return ctypes.string_at(frame.data, nbytes)
+            bpl = int(frame.bytes_per_line)
+            bpp = int(frame.bits_per_pixel) // 8 if int(frame.bits_per_pixel) in (24, 32) else None
+            nbytes = bpl * int(frame.height)
+            return ctypes.string_at(frame.data, nbytes), bpl, bpp
         finally:
             x11.XDestroyImage(image)
+
+
+def capture_x11_root(region: tuple[int, int, int, int] | None = None) -> bytes:
+    """Capture the X11 root window or sub-region. Raises RuntimeError when unavailable."""
+    return _capture_x11_root_with_meta(region=region)[0]
+
+
+_DEFAULT_CAPTURE_X11_ROOT = capture_x11_root
 
 
 class CaptureDriver:
@@ -571,7 +611,12 @@ class CaptureDriver:
         self.frame_provider = frame_provider
         self.hud_pixels = hud_pixels or b""
         self.region = tuple(int(v) for v in region) if region is not None else None
-        self.hud_rects = [(int(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in (hud_rects or [])]
+        parsed_rects: list[tuple[int, int, int, int]] = []
+        for rect in hud_rects or []:
+            if len(rect) != 4:
+                raise ValueError("each hud_rect must be (x, y, width, height)")
+            parsed_rects.append((int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])))
+        self.hud_rects = parsed_rects
         self.frame_size = (int(frame_size[0]), int(frame_size[1])) if frame_size is not None else None
 
     def capture(self) -> dict[str, Any]:
@@ -687,6 +732,7 @@ class CaptureDriver:
                                 ox, oy = 0, 0
                                 bpl = None
                                 bpp_val = None
+                            fill_byte = _select_mask_fill_byte(self.hud_pixels)
                             mask_hud_rects_in_place(
                                 mv,
                                 mask_rects,
@@ -695,6 +741,7 @@ class CaptureDriver:
                                 origin=(ox, oy),
                                 bytes_per_line=bpl,
                                 bytes_per_pixel=bpp_val,
+                                fill_byte=fill_byte,
                             )
                         if self.hud_pixels:
                             leak = _count_bytes_in_view(mv, self.hud_pixels)
@@ -709,7 +756,11 @@ class CaptureDriver:
                 except Exception as shm_exc:
                     if HUD_EXCLUSION_INCOMPLETE in str(shm_exc):
                         raise
-                    frame = capture_x11_root(region=self.region)
+                    if capture_x11_root is _DEFAULT_CAPTURE_X11_ROOT:
+                        frame, fb_bpl, fb_bpp = _capture_x11_root_with_meta(region=self.region)
+                    else:
+                        frame = capture_x11_root(region=self.region)
+                        fb_bpl, fb_bpp = None, None
                     if not frame:
                         return {
                             "ok": False,
@@ -724,10 +775,20 @@ class CaptureDriver:
                         else:
                             fw, fh = screen_size_cached or _x11_screen_size()
                         ox, oy = (self.region[0], self.region[1]) if self.region is not None else (0, 0)
+                        fill_byte = _select_mask_fill_byte(self.hud_pixels)
                         ba = bytearray(frame)
                         mv_fb = memoryview(ba)
                         try:
-                            mask_hud_rects_in_place(mv_fb, mask_rects, fw, fh, origin=(ox, oy))
+                            mask_hud_rects_in_place(
+                                mv_fb,
+                                mask_rects,
+                                fw,
+                                fh,
+                                origin=(ox, oy),
+                                bytes_per_line=fb_bpl,
+                                bytes_per_pixel=fb_bpp,
+                                fill_byte=fill_byte,
+                            )
                         finally:
                             mv_fb.release()
                         frame = bytes(ba)
@@ -759,12 +820,15 @@ class CaptureDriver:
                             fw, fh = self.frame_size
                         elif self.region is not None:
                             fw, fh = self.region[2], self.region[3]
+                        elif settled_frame is not None or live_x11:
+                            fw, fh = screen_size_cached or _x11_screen_size()
                         else:
                             raise RuntimeError(
                                 f"{HUD_EXCLUSION_INCOMPLETE}: frame_size required for in-place HUD rect masking"
                             )
                         ox, oy = (self.region[0], self.region[1]) if self.region is not None else (0, 0)
-                        mask_hud_rects_in_place(frame, mask_rects, fw, fh, origin=(ox, oy))
+                        fill_byte = _select_mask_fill_byte(self.hud_pixels)
+                        mask_hud_rects_in_place(frame, mask_rects, fw, fh, origin=(ox, oy), fill_byte=fill_byte)
                         if self.hud_pixels:
                             leak = _count_bytes_in_view(frame, self.hud_pixels)
                         zero_copy = True
@@ -781,15 +845,18 @@ class CaptureDriver:
                             fw, fh = self.frame_size
                         elif self.region is not None:
                             fw, fh = self.region[2], self.region[3]
+                        elif settled_frame is not None or live_x11:
+                            fw, fh = screen_size_cached or _x11_screen_size()
                         else:
                             raise RuntimeError(
                                 f"{HUD_EXCLUSION_INCOMPLETE}: frame_size required for HUD rect masking"
                             )
                         ox, oy = (self.region[0], self.region[1]) if self.region is not None else (0, 0)
+                        fill_byte = _select_mask_fill_byte(self.hud_pixels)
                         ba = bytearray(frame)
                         mv_tmp = memoryview(ba)
                         try:
-                            mask_hud_rects_in_place(mv_tmp, mask_rects, fw, fh, origin=(ox, oy))
+                            mask_hud_rects_in_place(mv_tmp, mask_rects, fw, fh, origin=(ox, oy), fill_byte=fill_byte)
                         finally:
                             mv_tmp.release()
                         frame = bytes(ba)
@@ -802,7 +869,12 @@ class CaptureDriver:
                         "error_code": "HUD_PIXEL_LEAK",
                         "hud_exclusion_pixel_leak_count": leak,
                     }
-                frame_sha256 = hashlib.sha256(frame).hexdigest()
+                try:
+                    frame_sha256 = hashlib.sha256(frame).hexdigest()
+                except TypeError as exc:
+                    raise RuntimeError(
+                        f"{HUD_EXCLUSION_INCOMPLETE}: frame buffer must be C-contiguous"
+                    ) from exc
         except Exception as exc:
             map_x11_hud_windows(unmapped_hud)
             msg = str(exc)
@@ -943,6 +1015,7 @@ def os_wayland() -> bool:
 
 _X11_SHM_LOCK = threading.RLock()
 _X11_SHM_SESSION: dict[str, Any] | None = None
+_X11_SHM_VIEW_ACTIVE = False
 
 
 def capture_x11_mit_shm(region: tuple[int, int, int, int] | None = None) -> bytes:
@@ -1169,9 +1242,15 @@ def capture_x11_mit_shm_view(
     *,
     writable: bool = False,
 ) -> Iterator[memoryview]:
-    """Yield a scoped zero-copy memoryview over the persistent MIT-SHM segment."""
-    global _X11_SHM_SESSION
+    """Yield a scoped zero-copy memoryview over the persistent MIT-SHM segment.
+
+    Single-scope non-escaping lifetime: callers must not retain the yielded memoryview past
+    context exit or re-enter capture_x11_mit_shm_view while a view is active on the same thread.
+    """
+    global _X11_SHM_SESSION, _X11_SHM_VIEW_ACTIVE
     with _X11_SHM_LOCK:
+        if _X11_SHM_VIEW_ACTIVE:
+            raise RuntimeError("capture_x11_mit_shm_view is already active on this thread")
         sess = _X11_SHM_SESSION
         display_name = os.environ.get("DISPLAY")
         if sess is None or sess.get("display_name") != display_name:
@@ -1207,9 +1286,11 @@ def capture_x11_mit_shm_view(
         else:
             mv = raw_mv.toreadonly()
             raw_mv.release()
+        _X11_SHM_VIEW_ACTIVE = True
         try:
             yield mv
         finally:
+            _X11_SHM_VIEW_ACTIVE = False
             mv.release()
 
 
