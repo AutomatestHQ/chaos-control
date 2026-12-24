@@ -470,8 +470,9 @@ print(json.dumps({
             "import json,sys; sys.path.insert(0, 'desktop-agent');"
             "from capture_driver import CaptureDriver;"
             "r=CaptureDriver(region=(0,0,320,240)).capture();"
+            "m=CaptureDriver(region=(0,0,320,240), hud_rects=[(8,8,32,32)], hud_pixels=b'\\xff\\x00\\xff\\x00').capture();"
             "oob=CaptureDriver(region=(1900,0,100,100)).capture();"
-            "print(json.dumps({'r':r,'oob':oob}))"
+            "print(json.dumps({'r':r,'m':m,'oob':oob}))"
         )
         proc = subprocess.run(
             ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", sys.executable, "-c", script],
@@ -485,6 +486,11 @@ print(json.dumps({
         self.assertTrue(data["r"]["ok"], data)
         self.assertTrue(data["r"]["zero_copy"], data)
         self.assertEqual(data["r"]["frame_bytes"], 320 * 240 * 4, data)
+        self.assertTrue(data["m"]["ok"], data)
+        self.assertTrue(data["m"]["zero_copy"], data)
+        self.assertTrue(data["m"]["hud_exclusion_verified"], data)
+        self.assertEqual(data["m"]["hud_exclusion_pixel_leak_count"], 0, data)
+        self.assertEqual(data["m"]["frame_bytes"], 320 * 240 * 4, data)
         self.assertFalse(data["oob"]["ok"], data)
         self.assertEqual(data["oob"]["error_code"], "CAPTURE_UNAVAILABLE", data)
 
@@ -729,3 +735,266 @@ print(json.dumps({"pre_ids": pre_ids, "post_ids": post_ids, "raw_hits": raw_hits
             with self.assertRaises(RuntimeError) as sw_err:
                 capture_driver.discover_wayland_hud_ids(swaymsg_bin="swaymsg")
         self.assertIn("HUD_EXCLUSION_INCOMPLETE", str(sw_err.exception))
+
+    def test_in_place_hud_masking_preserves_zero_copy_and_only_mutates_hud_rect(self) -> None:
+        from contextlib import contextmanager
+        import hashlib
+        import os
+        from unittest import mock
+
+        # 4x4 BGRA frame: desktop pixels are 0x11223344, HUD rect (1, 1, 2, 2) has 0xFF00FF00.
+        desktop_px = b"\x11\x22\x33\x44"
+        hud_px = b"\xff\x00\xff\x00"
+        width, height = 4, 4
+
+        def _make_frame() -> bytearray:
+            buf = bytearray(desktop_px * (width * height))
+            for row in (1, 2):
+                for col in (1, 2):
+                    off = (row * width + col) * 4
+                    buf[off : off + 4] = hud_px
+            return buf
+
+        # 1. Synthetic mutable memoryview with hud_rects keeps zero_copy=True and mutates ONLY HUD rect pixels.
+        buf = _make_frame()
+        rep = capture_driver.CaptureDriver(
+            hud_window_ids=["hud-border"],
+            matched_hud_ids=["hud-border"],
+            frame_provider=lambda: memoryview(buf),
+            hud_pixels=hud_px,
+            hud_rects=[(1, 1, 2, 2)],
+            frame_size=(width, height),
+        ).capture()
+        self.assertTrue(rep["ok"], rep)
+        self.assertTrue(rep["zero_copy"], rep)
+        self.assertTrue(rep["hud_exclusion_verified"], rep)
+        self.assertEqual(rep["hud_exclusion_pixel_leak_count"], 0, rep)
+        self.assertEqual(rep["frame_sha256"], hashlib.sha256(buf).hexdigest())
+        mask_px = bytes([capture_driver._select_mask_fill_byte(hud_px)]) * 4
+        for row in range(height):
+            for col in range(width):
+                off = (row * width + col) * 4
+                expected = mask_px if (1 <= row <= 2 and 1 <= col <= 2) else desktop_px
+                self.assertEqual(bytes(buf[off : off + 4]), expected, (row, col))
+
+        # 2. Read-only memoryview fails closed with HUD_EXCLUSION_INCOMPLETE when masking is required.
+        ro_buf = _make_frame()
+        ro_rep = capture_driver.CaptureDriver(
+            hud_window_ids=["hud-border"],
+            matched_hud_ids=["hud-border"],
+            frame_provider=lambda: memoryview(ro_buf).toreadonly(),
+            hud_pixels=hud_px,
+            hud_rects=[(1, 1, 2, 2)],
+            frame_size=(width, height),
+        ).capture()
+        self.assertFalse(ro_rep["ok"], ro_rep)
+        self.assertEqual(ro_rep["error_code"], "HUD_EXCLUSION_INCOMPLETE", ro_rep)
+
+        # 3. Live X11 SHM path stays zero_copy=True with hud_pixels + hud_rects (and catches leaks outside rect).
+        shm_buf = _make_frame()
+        writable_flags: list[bool] = []
+
+        @contextmanager
+        def _fake_shm_view(region=None, *, writable=False):
+            writable_flags.append(bool(writable))
+            mv = memoryview(shm_buf) if writable else memoryview(shm_buf).toreadonly()
+            try:
+                yield mv
+            finally:
+                mv.release()
+
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver.platform, "system", return_value="Linux"
+        ), mock.patch.object(capture_driver, "discover_x11_hud_ids", return_value=[]), mock.patch.object(
+            capture_driver, "_x11_screen_size", return_value=(width, height)
+        ), mock.patch.object(
+            capture_driver, "capture_x11_mit_shm_view", side_effect=_fake_shm_view
+        ), mock.patch.object(
+            capture_driver, "_X11_SHM_SESSION", None
+        ):
+            live_rep = capture_driver.CaptureDriver(
+                backend="x11-mit-shm",
+                hud_pixels=hud_px,
+                hud_rects=[(1, 1, 2, 2)],
+                frame_size=(width, height),
+            ).capture()
+        self.assertTrue(live_rep["ok"], live_rep)
+        self.assertTrue(live_rep["zero_copy"], live_rep)
+        self.assertTrue(live_rep["hud_exclusion_verified"], live_rep)
+        self.assertEqual(live_rep["hud_exclusion_pixel_leak_count"], 0, live_rep)
+        self.assertEqual(writable_flags, [True])
+        self.assertEqual(live_rep["frame_sha256"], hashlib.sha256(shm_buf).hexdigest())
+        for row in range(height):
+            for col in range(width):
+                off = (row * width + col) * 4
+                expected = mask_px if (1 <= row <= 2 and 1 <= col <= 2) else desktop_px
+                self.assertEqual(bytes(shm_buf[off : off + 4]), expected, (row, col))
+
+        # Leak outside HUD rect must still fail closed with HUD_PIXEL_LEAK on the zero-copy SHM path.
+        leak_buf = _make_frame()
+        leak_buf[0:4] = hud_px
+
+        @contextmanager
+        def _fake_leaky_shm_view(region=None, *, writable=False):
+            mv = memoryview(leak_buf) if writable else memoryview(leak_buf).toreadonly()
+            try:
+                yield mv
+            finally:
+                mv.release()
+
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver.platform, "system", return_value="Linux"
+        ), mock.patch.object(capture_driver, "discover_x11_hud_ids", return_value=[]), mock.patch.object(
+            capture_driver, "_x11_screen_size", return_value=(width, height)
+        ), mock.patch.object(
+            capture_driver, "capture_x11_mit_shm_view", side_effect=_fake_leaky_shm_view
+        ), mock.patch.object(
+            capture_driver, "_X11_SHM_SESSION", None
+        ):
+            leak_rep = capture_driver.CaptureDriver(
+                backend="x11-mit-shm",
+                hud_pixels=hud_px,
+                hud_rects=[(1, 1, 2, 2)],
+                frame_size=(width, height),
+            ).capture()
+        self.assertFalse(leak_rep["ok"], leak_rep)
+        self.assertEqual(leak_rep["error_code"], "HUD_PIXEL_LEAK", leak_rep)
+        self.assertEqual(leak_rep["hud_exclusion_pixel_leak_count"], 1, leak_rep)
+
+    def test_settled_live_root_hud_rects_and_padded_24bit_and_guards(self) -> None:
+        import hashlib
+        import os
+        from unittest import mock
+
+        # P1-1: live_x11 settled_frame with hud_rects and region=None, frame_size=None resolves root size.
+        before = bytes([0xFF, 0x00, 0xFF, 0x00] * 4)
+        cleared = bytes([0x10, 0x20, 0x30, 0x40] * 4)
+        grabs = [before, cleared]
+
+        def _grab() -> bytes:
+            return grabs.pop(0) if grabs else cleared
+
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver.platform, "system", return_value="Linux"
+        ), mock.patch.object(capture_driver, "discover_x11_hud_ids", return_value=["11"]), mock.patch.object(
+            capture_driver, "capture_x11_mit_shm", side_effect=_grab
+        ), mock.patch.object(
+            capture_driver, "x11_hud_root_rects", return_value=[(0, 0, 2, 2)]
+        ), mock.patch.object(
+            capture_driver, "unmap_x11_hud_windows", return_value=["11"]
+        ), mock.patch.object(
+            capture_driver, "map_x11_hud_windows"
+        ), mock.patch.object(
+            capture_driver, "_x11_screen_size", return_value=(2, 2)
+        ):
+            settled_rep = capture_driver.CaptureDriver(
+                backend="x11-mit-shm",
+                hud_rects=[(0, 0, 1, 1)],
+            ).capture()
+        expected_settled = bytearray(cleared)
+        expected_settled[0:4] = b"\x00\x00\x00\x00"
+        self.assertTrue(settled_rep["ok"], settled_rep)
+        self.assertTrue(settled_rep["hud_exclusion_verified"], settled_rep)
+        self.assertEqual(settled_rep["frame_sha256"], hashlib.sha256(expected_settled).hexdigest())
+
+        # P1-2: Padded 24-bit frames: (3x2, bpp=3, stride=12) and (5x2, bpp=3, stride=16).
+        # Case A: width=3, height=2, bpp=3, stride=12 (3 bytes row padding per row).
+        row_3x2 = bytearray(b"\xaa\xbb\xcc" * 3 + b"\xee\xee\xee")
+        buf_3x2 = bytearray(row_3x2 * 2)
+        mv_3x2 = memoryview(buf_3x2)
+        try:
+            masked_a = capture_driver.mask_hud_rects_in_place(
+                mv_3x2, [(1, 0, 1, 2)], 3, 2, bytes_per_line=12, bytes_per_pixel=3
+            )
+        finally:
+            mv_3x2.release()
+        self.assertEqual(masked_a, 6)
+        for r in range(2):
+            base = r * 12
+            self.assertEqual(bytes(buf_3x2[base : base + 3]), b"\xaa\xbb\xcc")
+            self.assertEqual(bytes(buf_3x2[base + 3 : base + 6]), b"\x00\x00\x00")
+            self.assertEqual(bytes(buf_3x2[base + 6 : base + 9]), b"\xaa\xbb\xcc")
+            self.assertEqual(bytes(buf_3x2[base + 9 : base + 12]), b"\xee\xee\xee")
+
+        # Case B: width=5, height=2, bpp=3, stride=16 (1 byte row padding per row).
+        row_5x2 = bytearray(b"\x11\x22\x33" * 5 + b"\xdd")
+        buf_5x2 = bytearray(row_5x2 * 2)
+        mv_5x2 = memoryview(buf_5x2)
+        try:
+            # Without explicit bytes_per_pixel, padded stride 16 != 5 * (16 // 5) must fail closed.
+            with self.assertRaises(RuntimeError) as pad_err:
+                capture_driver.mask_hud_rects_in_place(mv_5x2, [(0, 0, 2, 1)], 5, 2, bytes_per_line=16)
+            self.assertIn("HUD_EXCLUSION_INCOMPLETE", str(pad_err.exception))
+            masked_b = capture_driver.mask_hud_rects_in_place(
+                mv_5x2, [(0, 0, 2, 1)], 5, 2, bytes_per_line=16, bytes_per_pixel=3
+            )
+        finally:
+            mv_5x2.release()
+        self.assertEqual(masked_b, 6)
+        self.assertEqual(bytes(buf_5x2[0:6]), b"\x00" * 6)
+        self.assertEqual(bytes(buf_5x2[6:15]), b"\x11\x22\x33" * 3)
+        self.assertEqual(bytes(buf_5x2[15:16]), b"\xdd")
+        self.assertEqual(bytes(buf_5x2[16:32]), bytes(row_5x2))
+
+        # Case C: XGetImage fallback passes exact bytes_per_line + bytes_per_pixel for padded 24-bit.
+        raw_pad = bytes(row_3x2 * 2)
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver.platform, "system", return_value="Linux"
+        ), mock.patch.object(capture_driver, "discover_x11_hud_ids", return_value=[]), mock.patch.object(
+            capture_driver, "_x11_screen_size", return_value=(3, 2)
+        ), mock.patch.object(
+            capture_driver, "capture_x11_mit_shm_view", side_effect=RuntimeError("SHM unavailable")
+        ), mock.patch.object(
+            capture_driver, "_capture_x11_root_with_meta", return_value=(raw_pad, 12, 3)
+        ):
+            fb_rep = capture_driver.CaptureDriver(
+                backend="x11-mit-shm",
+                hud_rects=[(1, 0, 1, 2)],
+            ).capture()
+        self.assertTrue(fb_rep["ok"], fb_rep)
+        self.assertFalse(fb_rep["zero_copy"], fb_rep)
+        self.assertEqual(fb_rep["frame_sha256"], hashlib.sha256(buf_3x2).hexdigest())
+
+        # P2-1: Re-entry guard on capture_x11_mit_shm_view refuses same-thread nested entry cleanly.
+        prev_active = capture_driver._X11_SHM_VIEW_ACTIVE
+        try:
+            capture_driver._X11_SHM_VIEW_ACTIVE = True
+            with self.assertRaises(RuntimeError) as reenter_err:
+                with capture_driver.capture_x11_mit_shm_view():
+                    pass
+            self.assertIn("already active", str(reenter_err.exception))
+        finally:
+            capture_driver._X11_SHM_VIEW_ACTIVE = prev_active
+
+        # P2-2: fill_byte avoids colliding with hud_pixels (e.g., all-zero sentinel) and fails closed if all 256 used.
+        zero_hud = b"\x00\x00\x00\x00"
+        zbuf = bytearray(b"\x55\x66\x77\x88" * 4)
+        zbuf[0:4] = zero_hud
+        zrep = capture_driver.CaptureDriver(
+            hud_window_ids=["hud-border"],
+            matched_hud_ids=["hud-border"],
+            frame_provider=lambda: memoryview(zbuf),
+            hud_pixels=zero_hud,
+            hud_rects=[(0, 0, 1, 1)],
+            frame_size=(2, 2),
+        ).capture()
+        self.assertTrue(zrep["ok"], zrep)
+        self.assertTrue(zrep["zero_copy"], zrep)
+        self.assertEqual(bytes(zbuf[0:4]), b"\x01\x01\x01\x01")
+        with self.assertRaises(RuntimeError) as all256_err:
+            capture_driver._select_mask_fill_byte(bytes(range(256)))
+        self.assertIn("HUD_EXCLUSION_INCOMPLETE", str(all256_err.exception))
+
+        # P2-3: Non-C-contiguous memoryview fails closed with HUD_EXCLUSION_INCOMPLETE, and bad hud_rects raise ValueError.
+        raw_stride = bytearray(64)
+        non_contig_rep = capture_driver.CaptureDriver(
+            hud_window_ids=["hud-border"],
+            matched_hud_ids=["hud-border"],
+            frame_provider=lambda: memoryview(raw_stride)[::2],
+            hud_rects=[(0, 0, 1, 1)],
+            frame_size=(2, 2),
+        ).capture()
+        self.assertFalse(non_contig_rep["ok"], non_contig_rep)
+        self.assertEqual(non_contig_rep["error_code"], "HUD_EXCLUSION_INCOMPLETE", non_contig_rep)
+        with self.assertRaises(ValueError):
+            capture_driver.CaptureDriver(hud_rects=[(0, 0, 10)])  # type: ignore[list-item]

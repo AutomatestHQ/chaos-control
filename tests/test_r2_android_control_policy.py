@@ -288,13 +288,19 @@ public final class R2HelpersHarness {
         check(redUnterm.contains("lead") && !redUnterm.contains("UNTERMSECRET") && !redUnterm.contains("MORE"),
                 "unterminated PEM redacted to EOF");
 
-        // ReDoS latency guard
+        // ReDoS latency guard (warm up JIT before timing; keep strict < 200 ms budget)
         String redosSpaces = "-----BEG" + "IN" + " ".repeat(65536);
+        String redosWords = "-----BEG" + "IN " + "A ".repeat(65536);
+        String warmupSpaces = "-----BEG" + "IN" + " ".repeat(4096);
+        String warmupWords = "-----BEG" + "IN " + "A ".repeat(4096);
+        for (int w = 0; w < 3; w++) {
+            TextInsertPolicy.redactEcho(warmupSpaces, false);
+            TextInsertPolicy.redactEcho(warmupWords, false);
+        }
         long tRe0 = System.nanoTime();
         String rSpace = TextInsertPolicy.redactEcho(redosSpaces, false);
         long reMs1 = (System.nanoTime() - tRe0) / 1_000_000L;
         check(reMs1 < 200L && rSpace.length() == redosSpaces.length(), "PEM spaces ReDoS took " + reMs1 + "ms");
-        String redosWords = "-----BEG" + "IN " + "A ".repeat(65536);
         long tRe1 = System.nanoTime();
         TextInsertPolicy.redactEcho(redosWords, false);
         long reMs2 = (System.nanoTime() - tRe1) / 1_000_000L;
@@ -508,6 +514,10 @@ public final class R2HelpersHarness {
         check(redPgpUnterm.contains("pre") && !redPgpUnterm.contains("PGPUNTERMSECRET"),
                 "unterminated PGP block redacted to EOF");
         String pgpRedos = "-----BEG" + "IN PGP " + "PRIVATE KEY " + " ".repeat(32768);
+        String pgpWarmup = "-----BEG" + "IN PGP " + "PRIVATE KEY " + " ".repeat(4096);
+        for (int w = 0; w < 3; w++) {
+            TextInsertPolicy.redactEcho(pgpWarmup, false);
+        }
         long tPgp0 = System.nanoTime();
         TextInsertPolicy.redactEcho(pgpRedos, false);
         check(((System.nanoTime() - tPgp0) / 1_000_000L) < 200L, "PGP ReDoS guard");
