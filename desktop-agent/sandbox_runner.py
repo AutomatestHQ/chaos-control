@@ -11,6 +11,7 @@ OS calls (``which``, sysctl reads, ``popen``) are injectable seams so tests run 
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -56,6 +57,7 @@ HAZARDOUS_FSTYPES = frozenset({
     "fuse.s3fs", "fuse.gocryptfs", "fuse.encfs", "fuse.cryfs",
 })
 _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+_LEADING_SLASHES_RE = re.compile(r"^/+")
 
 
 class SandboxError(Exception):
@@ -87,14 +89,35 @@ def _unescape_mountinfo(path: str) -> str:
 
 
 def _norm_abs(path: str) -> str:
-    p = os.path.normpath(path)
-    return p if p.startswith("/") else f"/{p}"
+    p = posixpath.normpath(path)
+    if not p.startswith("/"):
+        p = posixpath.normpath(f"/{p}")
+    return _LEADING_SLASHES_RE.sub("/", p)
 
 
 def _is_under(path: str, prefix: str) -> bool:
     if prefix == "/":
         return path.startswith("/")
     return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+
+
+def _is_under_host(path: str, prefix: str) -> bool:
+    sep = os.sep
+    return path == prefix or path.startswith(prefix.rstrip(sep) + sep)
+
+
+def _is_hazardous_fstype(fstype: str) -> bool:
+    return fstype in HAZARDOUS_FSTYPES or fstype in ("fuse", "fuseblk") or fstype.startswith("fuse.")
+
+
+def _prune_nested_ro(paths: Iterable[str]) -> list[str]:
+    ordered = sorted(set(paths), key=lambda p: (p.count("/"), len(p), p))
+    kept: list[str] = []
+    for p in ordered:
+        if any(_is_under(p, anc) for anc in kept):
+            continue
+        kept.append(p)
+    return kept
 
 
 def parse_hazardous_mounts(mountinfo_text: str, extra_isolate: Iterable[str] = ()) -> list[str]:
@@ -109,18 +132,21 @@ def parse_hazardous_mounts(mountinfo_text: str, extra_isolate: Iterable[str] = (
         if len(pre_fields) < 5 or not post_fields:
             continue
         fstype = post_fields[0].lower()
-        if fstype not in HAZARDOUS_FSTYPES:
+        if not _is_hazardous_fstype(fstype):
             continue
-        mp = _norm_abs(_unescape_mountinfo(pre_fields[4]))
-        if mp == "/" or mp in PROTECTED_SYSTEM_ROOTS:
+        raw_mp = _unescape_mountinfo(pre_fields[4])
+        if "\x00" in raw_mp:
+            continue
+        mp = _norm_abs(raw_mp)
+        if mp == "/" or mp in PROTECTED_SYSTEM_ROOTS or _is_under(mp, "/proc") or _is_under(mp, "/dev"):
             continue
         found.add(mp)
     for raw in extra_isolate:
         text = str(raw).strip()
-        if not text:
+        if not text or "\x00" in text:
             continue
         mp = _norm_abs(text)
-        if mp == "/" or mp in PROTECTED_SYSTEM_ROOTS:
+        if mp == "/" or mp in PROTECTED_SYSTEM_ROOTS or _is_under(mp, "/proc") or _is_under(mp, "/dev"):
             continue
         found.add(mp)
     return sorted(found)
@@ -135,15 +161,24 @@ def linux_userns_probe_mount_args() -> list[str]:
             "--symlink", "usr/lib64", "/lib64",
             "--symlink", "usr/sbin", "/sbin",
             "--ro-bind", "/etc", "/etc",
+            "--ro-bind", "/opt", "/opt",
             "--ro-bind", "/usr", "/usr",
             "--proc", "/proc",
             "--dev", "/dev",
         ]
+    hazardous = parse_hazardous_mounts(_default_read_mountinfo())
     args: list[str] = []
-    for entry in ("bin", "etc", "lib", "lib32", "lib64", "libx32", "sbin", "usr"):
+    for entry in ("bin", "etc", "lib", "lib32", "lib64", "libx32", "opt", "sbin", "usr"):
         p = f"/{entry}"
+        if entry == "opt" and any(_is_under(h, "/opt") for h in hazardous):
+            continue
         if os.path.islink(p):
-            args += ["--symlink", os.readlink(p), p]
+            try:
+                target = os.readlink(p)
+            except OSError:
+                continue
+            if target:
+                args += ["--symlink", target, p]
         elif os.path.isdir(p):
             args += ["--ro-bind", p, p]
     args += ["--proc", "/proc", "--dev", "/dev"]
@@ -158,35 +193,41 @@ def linux_root_mount_plan(
     host_root: str | os.PathLike[str] = "/",
     extra_isolate: Iterable[str] = (),
 ) -> tuple[list[str], list[str]]:
-    """Build bwrap root mount args and deferred deepest-first ``--remount-ro`` args.
+    """Build bwrap root mount args and deferred ``--remount-ro`` args (locking ``/`` RO last).
 
     Never emits ``--ro-bind / /`` and never calls ``lstat``/``listdir`` on isolated
     mountpoints (such as stale autofs, nfs, or fuse.sshfs mounts).
     """
-    hr = os.path.normpath(str(host_root))
-    is_fake = hr != "/"
+    raw_hr = str(host_root)
+    is_fake = raw_hr not in ("/", "")
+    hr = os.path.realpath(raw_hr) if is_fake else "/"
     raw_mountinfo = _default_read_mountinfo() if mountinfo_text is None else mountinfo_text
     env_extra = [x for x in os.environ.get(ISOLATE_MOUNTS_ENV, "").split(os.pathsep) if x.strip()]
-    isolated_set: set[str] = set(ALWAYS_ISOLATED_MOUNTS) | set(
-        parse_hazardous_mounts(raw_mountinfo, (*extra_isolate, *env_extra))
-    )
+    hazardous_set: set[str] = set(parse_hazardous_mounts(raw_mountinfo, (*extra_isolate, *env_extra)))
+    isolated_set: set[str] = set(ALWAYS_ISOLATED_MOUNTS) | hazardous_set
 
     def to_host(vpath: str) -> str:
         if not is_fake:
             return vpath
         if vpath == "/":
             return hr
-        return os.path.join(hr, vpath.lstrip("/"))
+        return os.path.join(hr, *vpath.lstrip("/").split("/"))
 
     def to_vpath(path: str | os.PathLike[str]) -> str:
-        p = os.path.normpath(str(path))
-        if is_fake and _is_under(p, hr):
-            rel = os.path.relpath(p, hr)
-            return "/" if rel == "." else f"/{rel}"
-        return _norm_abs(p)
+        raw_p = str(path)
+        if is_fake:
+            p = os.path.normpath(raw_p)
+            if not _is_under_host(p, hr):
+                p = os.path.realpath(raw_p)
+            if _is_under_host(p, hr):
+                rel = os.path.relpath(p, hr)
+                return "/" if rel == "." else _norm_abs(rel.replace(os.sep, "/"))
+        return _norm_abs(raw_p.replace("\\", "/") if os.name == "nt" else raw_p)
 
     keep_vpaths = sorted({to_vpath(p) for p in keep_paths if to_vpath(p) != "/"})
-    writable_vset = {to_vpath(p) for p in writable_paths if to_vpath(p) != "/"}
+    all_writable_vset = {to_vpath(p) for p in writable_paths}
+    root_writable = "/" in all_writable_vset
+    writable_vset = all_writable_vset - {"/"}
 
     if not sys.platform.startswith("linux") and not is_fake:
         mount_args = [
@@ -207,13 +248,20 @@ def linux_root_mount_plan(
             "--proc", "/proc",
             "--dev", "/dev",
         ]
-        nested_ro = sorted(
-            {iso for iso in isolated_set for wr in writable_vset if iso != wr and _is_under(iso, wr)},
-            key=lambda p: (-p.count("/"), -len(p), p),
+        nested_ro = _prune_nested_ro(
+            iso for iso in isolated_set if iso not in writable_vset
+            for wr in writable_vset if iso != wr and _is_under(iso, wr)
         )
-        base_ro = [p for p in ("/run", "/mnt", "/media") if p not in writable_vset]
-        remount_ro_args = [tok for p in nested_ro for tok in ("--tmpfs", p, "--remount-ro", p)]
+        static_haz = _prune_nested_ro(
+            h for h in hazardous_set
+            if not any(_is_under(h, b) for b in ("/media", "/mnt", "/run"))
+            and not any(_is_under(h, wr) for wr in writable_vset)
+        )
+        base_ro = [p for p in ("/run", "/mnt", "/media") if not any(_is_under(p, wr) for wr in writable_vset)]
+        remount_ro_args = [tok for p in (*nested_ro, *static_haz) for tok in ("--tmpfs", p, "--remount-ro", p)]
         remount_ro_args += [tok for p in base_ro for tok in ("--remount-ro", p)]
+        if not root_writable:
+            remount_ro_args.extend(["--remount-ro", "/"])
         return mount_args, remount_ro_args
 
     def has_isolated_descendant(vpath: str) -> bool:
@@ -231,6 +279,9 @@ def linux_root_mount_plan(
 
     def emit_dir(vpath: str, depth: int) -> None:
         if vpath in isolated_set:
+            isolate(vpath)
+            return
+        if vpath in writable_vset:
             isolate(vpath)
             return
         if not has_isolated_descendant(vpath):
@@ -294,7 +345,7 @@ def linux_root_mount_plan(
         elif stat.S_ISREG(st.st_mode):
             mount_args.extend(["--ro-bind", to_host(vpath), vpath])
 
-    # Preserve /etc/resolv.conf symlink target if it points into an isolated mount (e.g. /run).
+    # Preserve /etc/resolv.conf symlink target only under /run and never into a hazardous mount.
     resolv_host = to_host("/etc/resolv.conf")
     try:
         if os.path.islink(resolv_host):
@@ -302,25 +353,31 @@ def linux_root_mount_plan(
             vtarget = (
                 _norm_abs(raw_target)
                 if raw_target.startswith("/")
-                else _norm_abs(os.path.join("/etc", raw_target))
+                else _norm_abs(posixpath.join("/etc", raw_target))
             )
-            if any(_is_under(vtarget, iso) for iso in isolated_set):
+            if _is_under(vtarget, "/run") and not any(_is_under(vtarget, h) for h in hazardous_set):
                 mount_args.extend(["--ro-bind-try", to_host(vtarget), vtarget])
     except OSError:
         pass
 
     mount_args.extend(["--proc", "/proc", "--dev", "/dev"])
-    nested_ro = sorted(
-        {iso for iso in isolated_set for wr in writable_vset if iso != wr and _is_under(iso, wr)},
-        key=lambda p: (-p.count("/"), -len(p), p),
+    nested_ro = _prune_nested_ro(
+        iso for iso in isolated_set if iso not in writable_vset
+        for wr in writable_vset if iso != wr and _is_under(iso, wr)
     )
     nested_ro_set = set(nested_ro)
     unique_ro = sorted(
-        {p for p in remount_ro_paths if p not in writable_vset and p not in nested_ro_set},
+        {
+            p for p in remount_ro_paths
+            if not any(_is_under(p, wr) for wr in writable_vset)
+            and p not in nested_ro_set
+        },
         key=lambda p: (-p.count("/"), -len(p), p),
     )
     remount_ro_args = [tok for p in nested_ro for tok in ("--tmpfs", p, "--remount-ro", p)]
     remount_ro_args += [tok for p in unique_ro for tok in ("--remount-ro", p)]
+    if not root_writable:
+        remount_ro_args.extend(["--remount-ro", "/"])
     return mount_args, remount_ro_args
 
 
@@ -389,7 +446,8 @@ class SandboxProfileRunner:
         self._popen = popen
         self._userns_probe = userns_probe
         self._read_mountinfo = read_mountinfo
-        self._host_root = os.path.normpath(str(host_root))
+        raw_hr = str(host_root)
+        self._host_root = os.path.realpath(raw_hr) if raw_hr not in ("/", "") else "/"
         self.spawn_timeout_s = float(spawn_timeout_s)
         from core.render_worker_supervisor import RenderWorkerGroupSupervisor
 
@@ -453,11 +511,15 @@ class SandboxProfileRunner:
         return bwrap
 
     def _to_virtual_path(self, path: str | os.PathLike[str]) -> str:
-        p = os.path.normpath(str(path))
-        if self._host_root != "/" and _is_under(p, self._host_root):
-            rel = os.path.relpath(p, self._host_root)
-            return "/" if rel == "." else f"/{rel}"
-        return str(path)
+        raw_p = str(path)
+        if self._host_root != "/":
+            p = os.path.normpath(raw_p)
+            if not _is_under_host(p, self._host_root):
+                p = os.path.realpath(raw_p)
+            if _is_under_host(p, self._host_root):
+                rel = os.path.relpath(p, self._host_root)
+                return "/" if rel == "." else _norm_abs(rel.replace(os.sep, "/"))
+        return raw_p
 
     def bwrap_argv(self, cmd: Sequence[str], *, bwrap: str = "bwrap") -> list[str]:
         if not cmd:

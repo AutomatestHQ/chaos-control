@@ -16,10 +16,13 @@ for p in (REPO_ROOT, REPO_ROOT / "desktop-agent"):
         sys.path.insert(0, str(p))
 
 import kernel_sandbox_runner as ksr  # noqa: E402
+import sandbox_runner as sr_mod  # noqa: E402
 from sandbox_runner import (  # noqa: E402
     SandboxError,
     SandboxProfileRunner,
     _default_userns_probe,
+    _norm_abs,
+    linux_root_mount_plan,
     linux_userns_probe_mount_args,
     parse_hazardous_mounts,
 )
@@ -251,6 +254,72 @@ class KernelSandboxLiveTests(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "nameserver 127.0.0.53")
 
 
+    def test_live_root_ro_while_tmp_and_workspace_rw_and_opt_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as ws:
+            r = ksr.KernelSandboxRunner([ws], home=ws)
+            opt_exists = os.path.isdir("/opt")
+            probe = (
+                "import errno, os, pathlib\n"
+                "st = os.statvfs('/')\n"
+                "print('ROOT_RDONLY', bool(st.f_flag & os.ST_RDONLY))\n"
+                "for label, fn in (\n"
+                "    ('WRITE_ROOT', lambda: open('/pwned', 'w').write('x')),\n"
+                "    ('UNLINK_BIN', lambda: os.unlink('/bin')),\n"
+                "):\n"
+                "    try:\n"
+                "        fn(); print(label, 'OK')\n"
+                "    except OSError as e:\n"
+                "        print(label, errno.errorcode.get(e.errno, str(e.errno)))\n"
+                "pathlib.Path('/tmp/probe_rw.txt').write_text('tmp_ok')\n"
+                "print('TMP_RW', pathlib.Path('/tmp/probe_rw.txt').read_text())\n"
+                f"pathlib.Path({ws!r}, 'ws_rw.txt').write_text('ws_ok')\n"
+                f"print('WS_RW', pathlib.Path({ws!r}, 'ws_rw.txt').read_text())\n"
+                "print('OPT_DIR', os.path.isdir('/opt'))\n"
+            )
+            proc = r.spawn([sys.executable, "-c", probe], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=subprocess.DEVNULL, text=True)
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("ROOT_RDONLY True", out)
+            self.assertIn("WRITE_ROOT EROFS", out)
+            self.assertIn("UNLINK_BIN EROFS", out)
+            self.assertIn("TMP_RW tmp_ok", out)
+            self.assertIn("WS_RW ws_ok", out)
+            self.assertIn(f"OPT_DIR {opt_exists}", out)
+            self.assertEqual((Path(ws) / "ws_rw.txt").read_text(), "ws_ok")
+
+    def test_live_two_level_hazardous_submount_under_allowed_root(self) -> None:
+        # Must live outside /tmp so private /tmp tmpfs does not shadow the bound workspace.
+        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as ws:
+            stale = Path(ws) / "sub" / "stale"
+            stale.mkdir(parents=True)
+            (stale / "secret.txt").write_text("HIDDEN\n", encoding="utf-8")
+            mi = f"99 1 0:99 / {stale.resolve()} rw - fuse.sshfs remote:/ rw\n"
+            r = ksr.KernelSandboxRunner([ws], home=ws, read_mountinfo=lambda: mi)
+            probe = (
+                "import errno, os, pathlib\n"
+                f"sub = pathlib.Path({str((Path(ws) / 'sub').resolve())!r})\n"
+                f"stale = pathlib.Path({str(stale.resolve())!r})\n"
+                "(sub / 'ok.txt').write_text('sub_rw')\n"
+                "print('SUB_RW', (sub / 'ok.txt').read_text())\n"
+                "print('STALE_EMPTY', os.listdir(stale))\n"
+                "try:\n"
+                "    (stale / 'x').write_text('no'); print('STALE_WRITE OK')\n"
+                "except OSError as e:\n"
+                "    print('STALE_WRITE', errno.errorcode.get(e.errno))\n"
+                "print('ROOT_RDONLY', bool(os.statvfs('/').f_flag & os.ST_RDONLY))\n"
+            )
+            proc = r.spawn([sys.executable, "-c", probe], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=subprocess.DEVNULL, text=True)
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("SUB_RW sub_rw", out)
+            self.assertIn("STALE_EMPTY []", out)
+            self.assertIn("STALE_WRITE EROFS", out)
+            self.assertIn("ROOT_RDONLY True", out)
+            self.assertEqual((Path(ws) / "sub" / "ok.txt").read_text(), "sub_rw")
+
+
 class RootMountIsolationTests(unittest.TestCase):
     def test_parse_hazardous_mounts_escapes_and_system_roots(self) -> None:
         mi = "\n".join([
@@ -261,26 +330,57 @@ class RootMountIsolationTests(unittest.TestCase):
             "5 1 0:5 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw",
             "6 1 0:6 / /home/user/remote_sshfs rw - fuse.sshfs user@host:/ rw",
             "7 1 0:7 / /data rw - autofs systemd-1 rw",
+            "8 1 0:8 / /mnt/tab\\011name rw - nfs4 server:/t rw",
+            "9 1 0:9 / /mnt/nl\\012name rw - nfs4 server:/n rw",
+            "10 1 0:10 / /mnt/bs\\134name rw - nfs4 server:/b rw",
+            "11 1 0:11 / /mnt/lit\\134040space rw - nfs4 server:/l rw",
+            "12 1 0:12 / //usr rw - autofs evil rw",
+            "13 1 0:13 / /mnt/nul\\000bad rw - nfs4 server:/z rw",
+            "14 1 0:14 / /mnt/raw_fuse rw - fuse myfs rw",
+            "15 1 0:15 / /mnt/ntfs_blk rw - fuseblk /dev/sdb1 rw",
+            "16 1 0:16 / /mnt/custom_fuse rw - fuse.customfs custom rw",
+            "17 1 0:17 / /proc/sys/fs/binfmt_misc rw - autofs systemd-1 rw",
+            "18 1 0:18 / /dev/mqueue rw - autofs systemd-1 rw",
         ])
-        got = parse_hazardous_mounts(mi, extra_isolate=["/custom/stale"])
+        got = parse_hazardous_mounts(mi, extra_isolate=["/custom/stale", "/bad\x00extra", "//usr"])
         self.assertNotIn("/", got)
         self.assertNotIn("/usr", got)
+        self.assertNotIn("//usr", got)
+        self.assertNotIn("/proc/sys/fs/binfmt_misc", got)
+        self.assertNotIn("/dev/mqueue", got)
+        self.assertFalse(any("\x00" in p for p in got))
         self.assertIn("/media/user/Data", got)
         self.assertIn("/mnt/offline nas", got)
         self.assertIn("/run/user/1000/gvfs", got)
         self.assertIn("/home/user/remote_sshfs", got)
         self.assertIn("/data", got)
+        self.assertIn("/mnt/tab\tname", got)
+        self.assertIn("/mnt/nl\nname", got)
+        self.assertIn("/mnt/bs\\name", got)
+        self.assertIn("/mnt/lit\\040space", got)
+        self.assertIn("/mnt/raw_fuse", got)
+        self.assertIn("/mnt/ntfs_blk", got)
+        self.assertIn("/mnt/custom_fuse", got)
         self.assertIn("/custom/stale", got)
+
+    def test_norm_abs_posix_neutrality_and_leading_slashes(self) -> None:
+        self.assertEqual(_norm_abs("//usr"), "/usr")
+        self.assertEqual(_norm_abs("///a//b/../c"), "/a/c")
+        self.assertEqual(_norm_abs("//"), "/")
+        self.assertEqual(_norm_abs("/mnt/a\\b"), "/mnt/a\\b")
+        self.assertEqual(_norm_abs("rel/path"), "/rel/path")
 
     def test_fakeroot_mount_plan_avoids_ro_bind_root_and_skips_broken_mounts(self) -> None:
         from unittest import mock
 
         with tempfile.TemporaryDirectory() as td:
             fr = Path(td)
-            for d in ("usr", "etc", "var", "media/user/Data", "media/user/OS/workspace",
+            for d in ("usr", "etc", "var", "opt/hostedtoolcache/Python/3.12.16/x64/bin", "opt/stale_nfs",
+                      "media/user/Data", "media/user/OS/workspace",
                       "mnt/offline_nas", "run/systemd/resolve", "boot/efi", "data",
                       "home/user/workspace", "home/user/remote_sshfs"):
                 (fr / d).mkdir(parents=True, exist_ok=True)
+            (fr / "opt/hostedtoolcache/Python/3.12.16/x64/bin/python3").write_text("#!/bin/sh\n", encoding="utf-8")
             (fr / "bin").symlink_to("usr/bin")
             (fr / "run/systemd/resolve/stub-resolv.conf").write_text("nameserver 127.0.0.53\n", encoding="utf-8")
             (fr / "etc/resolv.conf").symlink_to("../run/systemd/resolve/stub-resolv.conf")
@@ -291,12 +391,17 @@ class RootMountIsolationTests(unittest.TestCase):
                 "13 1 0:13 / /boot/efi rw - vfat /dev/nvme0n1p1 rw",
                 "14 1 0:14 / /data rw - autofs systemd-1 rw",
                 "15 1 0:15 / /home/user/remote_sshfs rw - fuse.sshfs remote:/ rw",
+                "16 1 0:16 / /opt/stale_nfs rw - nfs4 server:/opt rw",
             ])
             ws_media = fr / "media/user/OS/workspace"
             ws_home = fr / "home/user/workspace"
+            fr_resolved = fr.resolve()
             bad_targets = {
-                os.path.normpath(str(fr / p))
-                for p in ("media", "media/user/Data", "mnt", "mnt/offline_nas", "boot", "data", "home/user/remote_sshfs")
+                os.path.normpath(str(fr_resolved / p))
+                for p in (
+                    "media", "media/user/Data", "mnt", "mnt/offline_nas",
+                    "boot", "data", "home/user/remote_sshfs", "opt/stale_nfs",
+                )
             }
             real_lstat = os.lstat
             real_listdir = os.listdir
@@ -322,8 +427,8 @@ class RootMountIsolationTests(unittest.TestCase):
             )
             kr._seccomp_fd = 7
 
-            with mock.patch("sandbox_runner.os.lstat", side_effect=guarded_lstat), \
-                    mock.patch("sandbox_runner.os.listdir", side_effect=guarded_listdir):
+            with mock.patch.object(sr_mod.os, "lstat", side_effect=guarded_lstat), \
+                    mock.patch.object(sr_mod.os, "listdir", side_effect=guarded_listdir):
                 s_argv = sr.bwrap_argv(["true"])
                 k_argv = kr.bwrap_argv(["true"])
 
@@ -335,11 +440,56 @@ class RootMountIsolationTests(unittest.TestCase):
                 self.assertIn("--tmpfs /mnt", joined)
                 self.assertIn("--tmpfs /data", joined)
                 self.assertIn("--tmpfs /home/user/remote_sshfs", joined)
+                self.assertIn("--tmpfs /opt/stale_nfs", joined)
+                self.assertIn(f"--ro-bind {fr_resolved / 'opt/hostedtoolcache'} /opt/hostedtoolcache", joined)
                 self.assertIn(f"--bind {ws_media.resolve()} /media/user/OS/workspace", joined)
                 self.assertIn(f"--bind {ws_home.resolve()} /home/user/workspace", joined)
                 self.assertIn("--ro-bind-try", joined)
                 self.assertIn("/run/systemd/resolve/stub-resolv.conf", joined)
                 self.assertGreater(argv.index("--remount-ro"), argv.index("--bind"))
+                sep_idx = argv.index("--")
+                remount_tail = argv[sep_idx - 2:sep_idx] if "--seccomp" not in argv else argv[argv.index("--seccomp") - 2:argv.index("--seccomp")]
+                self.assertEqual(remount_tail, ["--remount-ro", "/"])
+
+    def test_symlinked_fakeroot_resolves_like_macos_var_private_var(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            real_fr = Path(td) / "real"
+            link_fr = Path(td) / "link"
+            for d in ("usr", "etc", "home/user/ws"):
+                (real_fr / d).mkdir(parents=True, exist_ok=True)
+            try:
+                link_fr.symlink_to(real_fr, target_is_directory=True)
+            except OSError:
+                self.skipTest("directory symlinks unavailable on this host")
+            sr = SandboxProfileRunner(
+                [link_fr / "home/user/ws"], platform="linux", which=lambda n: f"/usr/bin/{n}",
+                read_text=lambda _p: "0", read_mountinfo=lambda: "", host_root=link_fr,
+            )
+            argv = sr.bwrap_argv(["true"])
+            joined = " ".join(argv)
+            self.assertIn(f"--bind {(real_fr / 'home/user/ws').resolve()} /home/user/ws", joined)
+            self.assertEqual(argv[argv.index("--") - 2:argv.index("--")], ["--remount-ro", "/"])
+
+    def test_resolv_conf_into_hazardous_mount_skips_ro_bind_try(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fr = Path(td)
+            for d in ("usr", "etc", "run/user/1000/gvfs", "mnt/offline_nas", "home/user/ws"):
+                (fr / d).mkdir(parents=True, exist_ok=True)
+            (fr / "etc/resolv.conf").symlink_to("/run/user/1000/gvfs/resolv.conf")
+            mi = "12 1 0:12 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw\n"
+            mount_args, _ = linux_root_mount_plan(
+                [fr / "home/user/ws"], writable_paths=[fr / "home/user/ws"],
+                mountinfo_text=mi, host_root=fr,
+            )
+            self.assertNotIn("--ro-bind-try", mount_args)
+
+            (fr / "etc/resolv.conf").unlink()
+            (fr / "etc/resolv.conf").symlink_to("/mnt/offline_nas/resolv.conf")
+            mount_args2, _ = linux_root_mount_plan(
+                [fr / "home/user/ws"], writable_paths=[fr / "home/user/ws"],
+                mountinfo_text=mi, host_root=fr,
+            )
+            self.assertNotIn("--ro-bind-try", mount_args2)
 
     def test_userns_probe_and_doctor_never_use_ro_bind_root(self) -> None:
         from unittest import mock
@@ -353,11 +503,28 @@ class RootMountIsolationTests(unittest.TestCase):
             seen.append(list(argv))
             return FakeProc()
 
-        with mock.patch("sandbox_runner.subprocess.run", side_effect=fake_run):
+        with mock.patch.object(sr_mod.subprocess, "run", side_effect=fake_run):
             self.assertTrue(_default_userns_probe("/usr/bin/bwrap"))
         self.assertEqual(len(seen), 1)
         self.assertNotIn("--ro-bind / /", " ".join(seen[0]))
         self.assertNotIn("/media", seen[0])
+
+        with mock.patch.object(sr_mod.sys, "platform", "linux"), \
+                mock.patch.object(sr_mod, "_default_read_mountinfo", return_value="9 1 0:9 / /opt/stale rw - nfs4 s:/ rw\n"), \
+                mock.patch.object(sr_mod.os.path, "islink", return_value=False), \
+                mock.patch.object(sr_mod.os.path, "isdir", return_value=True):
+            probe_args = linux_userns_probe_mount_args()
+            self.assertNotIn("/opt", probe_args)
+            self.assertIn("/usr", probe_args)
+
+        with mock.patch.object(sr_mod.sys, "platform", "linux"), \
+                mock.patch.object(sr_mod, "_default_read_mountinfo", return_value=""), \
+                mock.patch.object(sr_mod.os.path, "islink", side_effect=lambda p: p == "/bin"), \
+                mock.patch.object(sr_mod.os.path, "isdir", return_value=True), \
+                mock.patch.object(sr_mod.os, "readlink", side_effect=OSError("race")):
+            probe_args2 = linux_userns_probe_mount_args()
+            self.assertNotIn("/bin", probe_args2)
+            self.assertIn("/opt", probe_args2)
 
         with tempfile.TemporaryDirectory() as td:
             r = SandboxProfileRunner(
@@ -369,9 +536,15 @@ class RootMountIsolationTests(unittest.TestCase):
     def test_allowed_root_containing_hazardous_submount_stays_writable(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fr = Path(td)
-            for d in ("usr", "etc", "home/user/remote_sshfs", "home/user/proj"):
+            for d in ("usr", "etc", "home/user/remote_sshfs", "home/user/sub/deep_stale",
+                      "home/user/a/b", "home/user/proj"):
                 (fr / d).mkdir(parents=True, exist_ok=True)
-            mi = "15 1 0:15 / /home/user/remote_sshfs rw - fuse.sshfs remote:/ rw\n"
+            mi = "\n".join([
+                "15 1 0:15 / /home/user/remote_sshfs rw - fuse.sshfs remote:/ rw",
+                "16 1 0:16 / /home/user/sub/deep_stale rw - nfs4 server:/d rw",
+                "17 1 0:17 / /home/user/a rw - autofs systemd-1 rw",
+                "18 1 0:18 / /home/user/a/b rw - nfs4 server:/b rw",
+            ])
             home_dir = fr / "home/user"
             sr = SandboxProfileRunner(
                 [home_dir], platform="linux", which=lambda n: f"/usr/bin/{n}",
@@ -389,11 +562,42 @@ class RootMountIsolationTests(unittest.TestCase):
             for argv in (s_argv, k_argv):
                 joined = " ".join(argv)
                 self.assertNotIn("--remount-ro /home/user ", joined + " ")
+                self.assertNotIn("--remount-ro /home/user/sub ", joined + " ")
                 bind_str = f"--bind {home_dir.resolve()} /home/user"
-                mask_str = "--tmpfs /home/user/remote_sshfs --remount-ro /home/user/remote_sshfs"
+                mask_sshfs = "--tmpfs /home/user/remote_sshfs --remount-ro /home/user/remote_sshfs"
+                mask_deep = "--tmpfs /home/user/sub/deep_stale --remount-ro /home/user/sub/deep_stale"
+                mask_parent = "--tmpfs /home/user/a --remount-ro /home/user/a"
                 self.assertIn(bind_str, joined)
-                self.assertIn(mask_str, joined)
-                self.assertGreater(joined.index(mask_str), joined.index(bind_str))
+                self.assertIn(mask_sshfs, joined)
+                self.assertIn(mask_deep, joined)
+                self.assertIn(mask_parent, joined)
+                # Child hazardous mount under /home/user/a must be pruned (never traversed).
+                self.assertNotIn("/home/user/a/b", joined)
+                self.assertGreater(joined.index(mask_sshfs), joined.index(bind_str))
+                self.assertGreater(joined.index(mask_deep), joined.index(bind_str))
+                self.assertGreater(joined.index(mask_parent), joined.index(bind_str))
+                # Shallowest-first ordering: /home/user/a precedes deeper /home/user/sub/deep_stale.
+                self.assertLess(joined.index(mask_parent), joined.index(mask_deep))
+                self.assertIn("--remount-ro /", joined)
+
+    def test_non_linux_fallback_remounts_root_ro_and_masks_home_hazardous_mounts(self) -> None:
+        from unittest import mock
+
+        mi = "\n".join([
+            "15 1 0:15 / /home/user/remote_sshfs rw - fuse.sshfs remote:/ rw",
+            "16 1 0:16 / /ws/a rw - autofs systemd-1 rw",
+            "17 1 0:17 / /ws/a/b rw - nfs4 server:/b rw",
+        ])
+        with mock.patch.object(sr_mod.sys, "platform", "darwin"):
+            mount_args, remount_ro = linux_root_mount_plan(
+                ["/ws"], writable_paths=["/ws"], mountinfo_text=mi, host_root="/",
+            )
+        joined = " ".join(remount_ro)
+        self.assertIn("--ro-bind /opt /opt", " ".join(mount_args))
+        self.assertIn("--tmpfs /ws/a --remount-ro /ws/a", joined)
+        self.assertNotIn("/ws/a/b", joined)
+        self.assertIn("--tmpfs /home/user/remote_sshfs --remount-ro /home/user/remote_sshfs", joined)
+        self.assertEqual(remount_ro[-2:], ["--remount-ro", "/"])
 
 
 if __name__ == "__main__":
