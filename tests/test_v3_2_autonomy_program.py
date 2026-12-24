@@ -60,8 +60,8 @@ sealer_cli = _load_module("chaos_v32_cli", REPO_ROOT / "scripts/chaos_control.py
 
 class Wave2AndroidV32ContractTests(unittest.TestCase):
     def test_01_version_4_0_0_and_code_35_alignment(self) -> None:
-        self.assertEqual(APP_VERSION, "4.0.0")
-        self.assertEqual(APP_VERSION_CODE, 35)
+        self.assertGreaterEqual(tuple(int(x) for x in APP_VERSION.split(".")), (4, 0, 1))
+        self.assertGreaterEqual(APP_VERSION_CODE, 36)
 
         manifest = ET.parse(REPO_ROOT / "android-app/src/main/AndroidManifest.xml").getroot()
         self.assertEqual(int(manifest.attrib.get(f"{ANDROID_NS}versionCode", "0")), APP_VERSION_CODE)
@@ -232,7 +232,7 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
                 rc = sealer_cli.main(["devices", "--secrets-dir", str(secrets_dir), "--json"])
             self.assertEqual(rc, 0)
             payload = json.loads(buf.getvalue())
-            self.assertEqual(payload["version"], "3.2")
+            self.assertEqual(payload["version"], APP_VERSION)
             self.assertEqual(payload["active_count"], 1)
             self.assertIn("readiness", payload["devices"][0])
             self.assertIsInstance(payload["devices"][0]["readiness"]["background_ready"], bool)

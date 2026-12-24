@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -115,8 +116,12 @@ jobs:
             (cd /tmp/shizuku-libs && sha256sum -c "$GITHUB_WORKSPACE/android-app/shizuku-13.1.5.sha256")
           fi
 
-      - name: CWE-798 Zero-PII & 40-char SHA supply-chain gate
+      - name: CWE-798 Zero-PII, monotonic release version & 40-char SHA supply-chain gate
         run: |
+          python3 scripts/release/bump_version.py --check
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+            python3 -c 'import os; from core.version import APP_VERSION; ref = os.environ["GITHUB_REF_NAME"]; assert ref == f"v{APP_VERSION}", f"Tag {ref} != v{APP_VERSION}"'
+          fi
           python3 scripts/ci/check_zero_pii.py
           python3 scripts/ci/check_single_approval_law.py
           python3 scripts/ci/check_manifest_lp_parity.py

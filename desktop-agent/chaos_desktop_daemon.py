@@ -501,7 +501,12 @@ class DesktopRelayWsClient:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise asyncio.TimeoutError("WebSocket message read deadline exceeded")
-            fin, opcode, payload = await asyncio.wait_for(_ws_read_server_frame(reader), timeout=remaining)
+            try:
+                fin, opcode, payload = await asyncio.wait_for(_ws_read_server_frame(reader), timeout=remaining)
+            except asyncio.IncompleteReadError as exc:
+                if not exc.partial and frag_opcode == 0:
+                    return None
+                raise
             self._last_rx_mono = time.monotonic()
             if opcode >= 0x8:
                 if opcode == 0x8:
@@ -774,6 +779,8 @@ class DesktopRelayWsClient:
                 self.daemon._pending_reconnect = False
                 self.connected = True
                 self.daemon._ws_connected = True
+                if self.daemon._last_heartbeat_mono == 0.0:
+                    self.daemon._last_heartbeat_mono = time.monotonic()
             await asyncio.to_thread(self.daemon._touch_heartbeat_safe)
 
             ping_task = asyncio.create_task(self._ping_loop(writer))
@@ -839,8 +846,11 @@ class DesktopRelayWsClient:
                 writer.close()
                 await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
             except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
-                _log_diag("ws_writer_close", exc)
-
+                tr = getattr(writer, "transport", None)
+                if tr is not None and hasattr(tr, "abort"):
+                    tr.abort()
+                if not isinstance(exc, (asyncio.TimeoutError, OSError)):
+                    _log_diag("ws_writer_close", exc)
     async def close(self) -> None:
         w = self._writer
         if w is not None and not w.is_closing():
@@ -1013,6 +1023,9 @@ def resolve_desktop_relay_credentials(
     return relay_url, relay_secret
 
 
+WS_HTTP_KEEPALIVE_INTERVAL_S = 600.0
+COLD_WAKE_HEARTBEAT_TIMEOUT_S = 35.0
+
 class StandaloneDesktopDaemon:
     """Standalone desktop task-bus worker (`queue/<nickname>/` -> `results/<nickname>/`)."""
 
@@ -1131,6 +1144,8 @@ class StandaloneDesktopDaemon:
         self._pending_reconnect: bool = bool(reconnect_on_start)
         self._disconnect_epoch: int = 0
         self._last_heartbeat_mono: float = 0.0
+        self.ws_http_keepalive_s: float = WS_HTTP_KEEPALIVE_INTERVAL_S
+        self.heartbeat_timeout_s: float = 10.0
         self._ws_connected: bool = False
         self._state_lock = threading.RLock()
         self._exec_pool = concurrent.futures.ThreadPoolExecutor(
@@ -1278,7 +1293,12 @@ class StandaloneDesktopDaemon:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as resp:
+            eff_timeout = (
+                self.heartbeat_timeout_s
+                if self.heartbeat_timeout_s != 10.0
+                else (10.0 if self._ws_connected else COLD_WAKE_HEARTBEAT_TIMEOUT_S)
+            )
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as he:
             raw = he.read().decode("utf-8", errors="replace") if he.fp is not None else ""
@@ -1354,6 +1374,13 @@ class StandaloneDesktopDaemon:
                 probed_this_tick = True
                 heartbeat_ok = self._probe_relay_heartbeat()
 
+        elif has_relay and self._ws_connected:
+            now_mono = time.monotonic()
+            if self._last_heartbeat_mono == 0.0:
+                self._last_heartbeat_mono = now_mono
+            elif (now_mono - self._last_heartbeat_mono) >= self.ws_http_keepalive_s:
+                probed_this_tick = True
+                heartbeat_ok = self._probe_relay_heartbeat(reap_browser=False)
         with self._state_lock:
             disconnected = self.disconnected_by_user or self._pending_reconnect
         if disconnected:

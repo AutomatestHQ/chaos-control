@@ -52,10 +52,10 @@ REFRESHED_PYTHON_FILES: tuple[str, ...] = (
 )
 
 EXPECTED_ARCHIVES: tuple[str, ...] = (
-    "chaos-control-android-source-v4.0.0.tar.gz",
-    "chaos-control-desktop-v4.0.0.tar.gz",
-    "chaos-control-relay-v4.0.0.tar.gz",
-    "chaos-control-tool-schemas-v4.0.0.tar.gz",
+    f"chaos-control-android-source-v{APP_VERSION}.tar.gz",
+    f"chaos-control-desktop-v{APP_VERSION}.tar.gz",
+    f"chaos-control-relay-v{APP_VERSION}.tar.gz",
+    f"chaos-control-tool-schemas-v{APP_VERSION}.tar.gz",
 )
 
 FORBIDDEN_TAR_SUFFIXES: tuple[str, ...] = (
@@ -151,8 +151,8 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
         self.assertIn("sealed_defaults_sha256", preceding)
 
     def test_03_version_4_0_0_and_manifest_35_alignment(self) -> None:
-        self.assertEqual(APP_VERSION, "4.0.0")
-        self.assertEqual(APP_VERSION_CODE, 35)
+        self.assertGreaterEqual(tuple(int(x) for x in APP_VERSION.split(".")), (4, 0, 1))
+        self.assertGreaterEqual(APP_VERSION_CODE, 36)
 
         manifest = ET.parse(REPO_ROOT / "android-app/src/main/AndroidManifest.xml").getroot()
         self.assertEqual(int(manifest.attrib.get(f"{ANDROID_NS}versionCode", "0")), APP_VERSION_CODE)
@@ -231,13 +231,13 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                                 dst.write_bytes(ef.read())
                                 dst.chmod(m.mode)
                         verified = verify_desktop_bundle.verify_bundle_manifest(
-                            extract_root / "chaos-control-desktop-v4.0.0"
+                            extract_root / f"chaos-control-desktop-v{APP_VERSION}"
                         )
                         self.assertTrue(verified["ok"])
                         self.assertGreater(verified["verified_count"], 0)
                     elif "tool-schemas" in arc_name:
                         expected_json = {
-                            f"chaos-control-tool-schemas-v4.0.0/{fn}"
+                            f"chaos-control-tool-schemas-v{APP_VERSION}/{fn}"
                             for fn in ("gemini.json", "mcp.json", "openai.json", "openapi-3.1.json")
                         }
                         self.assertTrue(expected_json.issubset(set(member_names)))

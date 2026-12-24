@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: MIT -->
 # ChaosControl v4.1 Multi-Device Protocol & Action Reference
 
-Reference for `ChaosControl v4.1` skill contract targeting core `APP_VERSION="4.0.0"`, `APP_VERSION_CODE=35`, and `MAX_APPROVALS=1`.
+Reference for `ChaosControl v4.1` skill contract targeting core `APP_VERSION="4.0.1"`, `APP_VERSION_CODE=36`, and `MAX_APPROVALS=1`.
 
 ## 1. Dual-Slot Multi-Device Registry (`mobile-android` / `mobile-ios` + `desktop-*`)
 
 - Local signed registry path: `registry.json` (`0600`, inside `0700` secrets dir), managed by `core/device_registry.py` via `core/safe_fs.py`.
 - Wire slot names inside `ChaosEnvelope v3` stay `"mobile"` and `"desktop"`, mapping to logical device profiles:
-  - `mobile` (`mobile-android` active, `mobile-ios` planned): Android (`versionCode=35`), outbound TLS WSS to `relay-server/chaos_control_relay.py` (`?role=phone&slot=mobile&nickname=...&platform=android`, optional `&reconnect=1` on explicit user start only).
+  - `mobile` (`mobile-android` active, `mobile-ios` planned): Android (`versionCode=36`), outbound TLS WSS to `relay-server/chaos_control_relay.py` (`?role=phone&slot=mobile&nickname=...&platform=android`, optional `&reconnect=1` on explicit user start only).
   - `desktop` (`desktop-*`): Linux (`AT-SPI2` + Wayland Portal `restore_token` / `libei`), Windows (user-token `.NET UIAutomation`), or macOS (`AXUIElement` / `osascript`).
 - Execution surfaces: `"background"` (VirtualDisplay / non-focus-stealing default), `"foreground"` (explicitly authorized live Display-0), and `"guide"` (click-through HUD overlay).
 - Live desktop adapters run static scripts (`shell=False`, bounded timeout, `python3 -I` on Linux) receiving request JSON through `stdin` — never interpolated into script text or environment variables — and return `UNSUPPORTED_BACKEND` / `BACKEND_EXEC_FAILED` when unavailable instead of synthetic `ok: true` stubs.
@@ -26,7 +26,7 @@ Reference for `ChaosControl v4.1` skill contract targeting core `APP_VERSION="4.
 
 Wayland Portal `restore_token` is stored in `0600` via `WaylandPortalTokenStore` (`core/safe_fs.py`) and never exposed raw in readiness snapshots.
 
-## 3. Android v4.0.0 Primitives (`versionCode=35`)
+## 3. Android v4.0.1 Primitives (`versionCode=36`)
 
 - **Warm Shizuku `IBinder` `UserService` lease:** Fast-path RPC dispatch with `generation_epoch` gating and `Stop Guide` cancellation (`ChaosGuideOverlayManager.setOnUserStopCallback`).
 - **Display-0 Guide HUD:** Two-window click-through overlay + **Stop Pill**; tapping Stop Guide bumps `generation_epoch`, cancels active scroll/batch loops (`USER_STOPPED_GUIDE`), clears overlay, and tears down background displays off the main thread.
@@ -98,4 +98,6 @@ When a verified recovery run supersedes a previous `primary_strategy`, the faile
 - Active relay: `relay-server/chaos_control_relay.py` (`v1.3.0+`, `render.yaml` with `sync: false` secrets, `CHAOS_REQUIRE_E2EE_V2`).
 - Legacy `cloudflare-worker/` is deprecated (`HTTP 410 DEPRECATED_RELAY`, `deploy.sh` exits `1`).
 - ChaosTerminal handoff boundary (`docs/ADR-006-chaos-terminal-handoff.md`): non-destructive detach preserves `systemd` services and revokes active UI epochs with `USER_TAKEOVER_EPOCH_REVOKED`.
-- Keep `APP_VERSION="4.0.0"`, `APP_VERSION_CODE=35`, zero-PII (`scripts/ci/check_zero_pii.py`), and `MAX_APPROVALS=1` (`scripts/ci/check_single_approval_law.py`).
+- Keep `APP_VERSION="4.0.1"`, `APP_VERSION_CODE=36`, zero-PII (`scripts/ci/check_zero_pii.py`), and `MAX_APPROVALS=1` (`scripts/ci/check_single_approval_law.py`).
+
+> Release versioning: every release monotonically bumps `core/version.py` and `android-app/src/main/AndroidManifest.xml` via `scripts/release/bump_version.py` (current baseline: `4.0.1` / `versionCode=36`).

@@ -830,9 +830,9 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
         manifest_path = REPO_ROOT / "android-app" / "src" / "main" / "AndroidManifest.xml"
         root = ET.parse(manifest_path).getroot()
         self.assertEqual(int(root.attrib.get(f"{ANDROID_NS}versionCode", "0")), APP_VERSION_CODE)
-        self.assertEqual(APP_VERSION_CODE, 35)
+        self.assertGreaterEqual(APP_VERSION_CODE, 36)
         self.assertEqual(root.attrib.get(f"{ANDROID_NS}versionName", ""), APP_VERSION)
-        self.assertEqual(APP_VERSION, "4.0.0")
+        self.assertGreaterEqual(tuple(int(x) for x in APP_VERSION.split(".")), (4, 0, 1))
 
         queries_el = root.find("queries")
         self.assertIsNotNone(queries_el, "Missing top-level <queries> in AndroidManifest.xml")

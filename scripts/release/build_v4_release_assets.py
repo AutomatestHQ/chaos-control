@@ -607,10 +607,27 @@ def build_release_assets(
     *,
     version: str = APP_VERSION,
     epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
+    require_unreleased: bool = False,
 ) -> dict[str, Any]:
     """Build all 4 deterministic release tarballs and sorted SHA256SUMS.txt."""
     src_root = Path(repo_root).expanduser().resolve()
     out_root = _validate_output_dir(src_root, output_dir)
+    if (
+        (src_root / "core" / "version.py").is_file()
+        and (src_root / "android-app" / "src" / "main" / "AndroidManifest.xml").is_file()
+        and version == APP_VERSION
+    ):
+        _rel_dir = str(Path(__file__).resolve().parent)
+        if _rel_dir not in sys.path:
+            sys.path.insert(0, _rel_dir)
+        import bump_version as _bump_version
+        _ver_errors = _bump_version.check_version_parity(
+            src_root,
+            require_unreleased=require_unreleased,
+            check_git_tags=require_unreleased,
+        )
+        if _ver_errors:
+            raise ValueError("Version parity check failed: " + "; ".join(_ver_errors))
 
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
         raise ValueError(f"Invalid release version string: {version!r}")
@@ -705,6 +722,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=f"Override SOURCE_DATE_EPOCH timestamp (default: {DEFAULT_SOURCE_DATE_EPOCH})",
     )
+    ap.add_argument(
+        "--require-unreleased",
+        action="store_true",
+        help="Fail closed if tag v<version> already exists or RELEASE_HISTORY is not bumped",
+    )
     args = ap.parse_args(argv)
 
     epoch = _parse_epoch(args.source_date_epoch)
@@ -713,6 +735,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.output_dir),
         version=args.version,
         epoch=epoch,
+        require_unreleased=bool(args.require_unreleased),
     )
     print(
         f"[PASS] Built {len(result['archives'])} deterministic release tarballs for "

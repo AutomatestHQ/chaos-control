@@ -1,6 +1,7 @@
 """Per-session exclusive coordinator lock (CC-W1, Crush#3785)."""
 from __future__ import annotations
 
+from core.version import APP_VERSION
 import json
 import os
 import threading
@@ -54,7 +55,7 @@ class SessionLockTable:
         pid: int | None = None,
         device_id: str = "",
         attach_mode: str = "exclusive",
-        version: str = "4.0.0",
+        version: str = APP_VERSION,
     ) -> dict[str, Any]:
         sid = str(session_id or "").strip()
         if not sid:

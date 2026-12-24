@@ -29,7 +29,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Pure-JDK-17 PC-Free Android Onboarding & OAuth 2.0 PKCE (`S256`) Handshake Manager (`v4.0.0`).
+ * Pure-JDK-17 PC-Free Android Onboarding & OAuth 2.0 PKCE (`S256`) Handshake Manager (`v4.0.1`).
  *
  * Zero `android.*` or `org.json.*` compile-time imports — uses reflection exclusively for optional
  * `AndroidKeyStore` StrongBox -> TEE hardware key provisioning, falling back cleanly to standard
