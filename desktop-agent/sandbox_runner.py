@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -38,6 +39,24 @@ SANDBOX_BAD_ROOT = "SANDBOX_BAD_ROOT"
 SANDBOX_SPAWN_TIMEOUT = "SANDBOX_SPAWN_TIMEOUT"
 BROWSER_URL_REJECTED = "BROWSER_URL_REJECTED"
 
+MOUNTINFO_PATH = "/proc/self/mountinfo"
+ISOLATE_MOUNTS_ENV = "CHAOS_SANDBOX_ISOLATE_MOUNTS"
+SKIPPED_ROOT_ENTRIES = frozenset({"proc", "dev", "tmp", "lost+found", "swapfile", "swap.img"})
+PROTECTED_SYSTEM_ROOTS = frozenset({
+    "/usr", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/sbin",
+    "/etc", "/var", "/opt", "/sys", "/proc", "/dev",
+})
+ALWAYS_ISOLATED_MOUNTS = (
+    "/media", "/mnt", "/run", "/boot", "/efi", "/cdrom", "/afs", "/net", "/misc",
+)
+HAZARDOUS_FSTYPES = frozenset({
+    "autofs", "nfs", "nfs4", "cifs", "smb3", "smbfs", "afs", "ncpfs", "9p",
+    "glusterfs", "ceph", "lustre",
+    "fuse.sshfs", "fuse.gvfsd-fuse", "fuse.portal", "fuse.rclone",
+    "fuse.s3fs", "fuse.gocryptfs", "fuse.encfs", "fuse.cryfs",
+})
+_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+
 
 class SandboxError(Exception):
     def __init__(self, code: str, detail: str = "", remediation: str = "") -> None:
@@ -55,11 +74,261 @@ def _default_read_text(path: str) -> str | None:
         return None
 
 
+def _default_read_mountinfo() -> str:
+    try:
+        with open(MOUNTINFO_PATH, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _unescape_mountinfo(path: str) -> str:
+    return _OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), path)
+
+
+def _norm_abs(path: str) -> str:
+    p = os.path.normpath(path)
+    return p if p.startswith("/") else f"/{p}"
+
+
+def _is_under(path: str, prefix: str) -> bool:
+    if prefix == "/":
+        return path.startswith("/")
+    return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+
+
+def parse_hazardous_mounts(mountinfo_text: str, extra_isolate: Iterable[str] = ()) -> list[str]:
+    """Return sorted hazardous mountpoint paths from /proc/self/mountinfo plus extras."""
+    found: set[str] = set()
+    for line in (mountinfo_text or "").splitlines():
+        if " - " not in line:
+            continue
+        pre, post = line.split(" - ", 1)
+        pre_fields = pre.split()
+        post_fields = post.split()
+        if len(pre_fields) < 5 or not post_fields:
+            continue
+        fstype = post_fields[0].lower()
+        if fstype not in HAZARDOUS_FSTYPES:
+            continue
+        mp = _norm_abs(_unescape_mountinfo(pre_fields[4]))
+        if mp == "/" or mp in PROTECTED_SYSTEM_ROOTS:
+            continue
+        found.add(mp)
+    for raw in extra_isolate:
+        text = str(raw).strip()
+        if not text:
+            continue
+        mp = _norm_abs(text)
+        if mp == "/" or mp in PROTECTED_SYSTEM_ROOTS:
+            continue
+        found.add(mp)
+    return sorted(found)
+
+
+def linux_userns_probe_mount_args() -> list[str]:
+    """Minimal bwrap root mounts for userns probing; never touches /media, /mnt, or /home."""
+    if not sys.platform.startswith("linux"):
+        return [
+            "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/sbin", "/sbin",
+            "--ro-bind", "/etc", "/etc",
+            "--ro-bind", "/usr", "/usr",
+            "--proc", "/proc",
+            "--dev", "/dev",
+        ]
+    args: list[str] = []
+    for entry in ("bin", "etc", "lib", "lib32", "lib64", "libx32", "sbin", "usr"):
+        p = f"/{entry}"
+        if os.path.islink(p):
+            args += ["--symlink", os.readlink(p), p]
+        elif os.path.isdir(p):
+            args += ["--ro-bind", p, p]
+    args += ["--proc", "/proc", "--dev", "/dev"]
+    return args
+
+
+def linux_root_mount_plan(
+    keep_paths: Iterable[str | os.PathLike[str]] = (),
+    *,
+    writable_paths: Iterable[str | os.PathLike[str]] = (),
+    mountinfo_text: str | None = None,
+    host_root: str | os.PathLike[str] = "/",
+    extra_isolate: Iterable[str] = (),
+) -> tuple[list[str], list[str]]:
+    """Build bwrap root mount args and deferred deepest-first ``--remount-ro`` args.
+
+    Never emits ``--ro-bind / /`` and never calls ``lstat``/``listdir`` on isolated
+    mountpoints (such as stale autofs, nfs, or fuse.sshfs mounts).
+    """
+    hr = os.path.normpath(str(host_root))
+    is_fake = hr != "/"
+    raw_mountinfo = _default_read_mountinfo() if mountinfo_text is None else mountinfo_text
+    env_extra = [x for x in os.environ.get(ISOLATE_MOUNTS_ENV, "").split(os.pathsep) if x.strip()]
+    isolated_set: set[str] = set(ALWAYS_ISOLATED_MOUNTS) | set(
+        parse_hazardous_mounts(raw_mountinfo, (*extra_isolate, *env_extra))
+    )
+
+    def to_host(vpath: str) -> str:
+        if not is_fake:
+            return vpath
+        if vpath == "/":
+            return hr
+        return os.path.join(hr, vpath.lstrip("/"))
+
+    def to_vpath(path: str | os.PathLike[str]) -> str:
+        p = os.path.normpath(str(path))
+        if is_fake and _is_under(p, hr):
+            rel = os.path.relpath(p, hr)
+            return "/" if rel == "." else f"/{rel}"
+        return _norm_abs(p)
+
+    keep_vpaths = sorted({to_vpath(p) for p in keep_paths if to_vpath(p) != "/"})
+    writable_vset = {to_vpath(p) for p in writable_paths if to_vpath(p) != "/"}
+
+    if not sys.platform.startswith("linux") and not is_fake:
+        mount_args = [
+            "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/sbin", "/sbin",
+            "--ro-bind", "/etc", "/etc",
+            "--ro-bind", "/home", "/home",
+            "--ro-bind", "/opt", "/opt",
+            "--ro-bind", "/srv", "/srv",
+            "--ro-bind", "/sys", "/sys",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind", "/var", "/var",
+            "--tmpfs", "/media",
+            "--tmpfs", "/mnt",
+            "--tmpfs", "/run",
+            "--proc", "/proc",
+            "--dev", "/dev",
+        ]
+        nested_ro = sorted(
+            {iso for iso in isolated_set for wr in writable_vset if iso != wr and _is_under(iso, wr)},
+            key=lambda p: (-p.count("/"), -len(p), p),
+        )
+        base_ro = [p for p in ("/run", "/mnt", "/media") if p not in writable_vset]
+        remount_ro_args = [tok for p in nested_ro for tok in ("--tmpfs", p, "--remount-ro", p)]
+        remount_ro_args += [tok for p in base_ro for tok in ("--remount-ro", p)]
+        return mount_args, remount_ro_args
+
+    def has_isolated_descendant(vpath: str) -> bool:
+        return any(iso != vpath and _is_under(iso, vpath) for iso in isolated_set)
+
+    def is_keep_ancestor(vpath: str) -> bool:
+        return any(kp != vpath and _is_under(kp, vpath) for kp in keep_vpaths)
+
+    mount_args: list[str] = []
+    remount_ro_paths: list[str] = []
+
+    def isolate(vpath: str) -> None:
+        mount_args.extend(["--tmpfs", vpath])
+        remount_ro_paths.append(vpath)
+
+    def emit_dir(vpath: str, depth: int) -> None:
+        if vpath in isolated_set:
+            isolate(vpath)
+            return
+        if not has_isolated_descendant(vpath):
+            mount_args.extend(["--ro-bind", to_host(vpath), vpath])
+            return
+        max_depth = 8 if is_keep_ancestor(vpath) else 3
+        if depth >= max_depth:
+            isolate(vpath)
+            return
+        isolate(vpath)
+        try:
+            entries = sorted(os.listdir(to_host(vpath)))
+        except OSError:
+            return
+        for name in entries:
+            cv = f"{vpath.rstrip('/')}/{name}"
+            if cv in isolated_set:
+                isolate(cv)
+                continue
+            try:
+                st = os.lstat(to_host(cv))
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.readlink(to_host(cv))
+                except OSError:
+                    continue
+                if target:
+                    mount_args.extend(["--symlink", target, cv])
+            elif stat.S_ISDIR(st.st_mode):
+                emit_dir(cv, depth + 1)
+            elif stat.S_ISREG(st.st_mode):
+                mount_args.extend(["--ro-bind", to_host(cv), cv])
+
+    try:
+        top_entries = sorted(os.listdir(to_host("/")))
+    except OSError as exc:
+        raise SandboxError(SANDBOX_BAD_ROOT, f"cannot list root directory: {exc}") from None
+
+    for entry in top_entries:
+        if entry in SKIPPED_ROOT_ENTRIES:
+            continue
+        vpath = f"/{entry}"
+        if vpath in isolated_set:
+            isolate(vpath)
+            continue
+        try:
+            st = os.lstat(to_host(vpath))
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                target = os.readlink(to_host(vpath))
+            except OSError:
+                continue
+            if target:
+                mount_args.extend(["--symlink", target, vpath])
+        elif stat.S_ISDIR(st.st_mode):
+            emit_dir(vpath, 0)
+        elif stat.S_ISREG(st.st_mode):
+            mount_args.extend(["--ro-bind", to_host(vpath), vpath])
+
+    # Preserve /etc/resolv.conf symlink target if it points into an isolated mount (e.g. /run).
+    resolv_host = to_host("/etc/resolv.conf")
+    try:
+        if os.path.islink(resolv_host):
+            raw_target = os.readlink(resolv_host)
+            vtarget = (
+                _norm_abs(raw_target)
+                if raw_target.startswith("/")
+                else _norm_abs(os.path.join("/etc", raw_target))
+            )
+            if any(_is_under(vtarget, iso) for iso in isolated_set):
+                mount_args.extend(["--ro-bind-try", to_host(vtarget), vtarget])
+    except OSError:
+        pass
+
+    mount_args.extend(["--proc", "/proc", "--dev", "/dev"])
+    nested_ro = sorted(
+        {iso for iso in isolated_set for wr in writable_vset if iso != wr and _is_under(iso, wr)},
+        key=lambda p: (-p.count("/"), -len(p), p),
+    )
+    nested_ro_set = set(nested_ro)
+    unique_ro = sorted(
+        {p for p in remount_ro_paths if p not in writable_vset and p not in nested_ro_set},
+        key=lambda p: (-p.count("/"), -len(p), p),
+    )
+    remount_ro_args = [tok for p in nested_ro for tok in ("--tmpfs", p, "--remount-ro", p)]
+    remount_ro_args += [tok for p in unique_ro for tok in ("--remount-ro", p)]
+    return mount_args, remount_ro_args
+
+
 def _default_userns_probe(bwrap: str) -> bool:
     """True when bwrap can create a user namespace on this host."""
     try:
         proc = subprocess.run(
-            [bwrap, "--unshare-user", "--ro-bind", "/", "/", "--", "true"],
+            [bwrap, "--unshare-user", *linux_userns_probe_mount_args(), "--", "true"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -95,6 +364,8 @@ class SandboxProfileRunner:
         read_text: Callable[[str], str | None] = _default_read_text,
         popen: Callable[..., Any] = subprocess.Popen,
         userns_probe: Callable[[str], bool] = _default_userns_probe,
+        read_mountinfo: Callable[[], str] = _default_read_mountinfo,
+        host_root: str | os.PathLike[str] = "/",
         spawn_timeout_s: float = 10.0,
     ) -> None:
         if not allowed_roots:
@@ -117,6 +388,8 @@ class SandboxProfileRunner:
         self._read_text = read_text
         self._popen = popen
         self._userns_probe = userns_probe
+        self._read_mountinfo = read_mountinfo
+        self._host_root = os.path.normpath(str(host_root))
         self.spawn_timeout_s = float(spawn_timeout_s)
         from core.render_worker_supervisor import RenderWorkerGroupSupervisor
 
@@ -179,24 +452,37 @@ class SandboxProfileRunner:
             raise SandboxError(SANDBOX_USERNS_RESTRICTED, "unprivileged userns restricted by AppArmor", USERNS_REMEDIATION)
         return bwrap
 
+    def _to_virtual_path(self, path: str | os.PathLike[str]) -> str:
+        p = os.path.normpath(str(path))
+        if self._host_root != "/" and _is_under(p, self._host_root):
+            rel = os.path.relpath(p, self._host_root)
+            return "/" if rel == "." else f"/{rel}"
+        return str(path)
+
     def bwrap_argv(self, cmd: Sequence[str], *, bwrap: str = "bwrap") -> list[str]:
         if not cmd:
             raise SandboxError(SANDBOX_BAD_ROOT, "empty command")
+        mount_args, remount_ro_args = linux_root_mount_plan(
+            self.allowed_roots,
+            writable_paths=self.allowed_roots,
+            mountinfo_text=self._read_mountinfo(),
+            host_root=self._host_root,
+        )
         argv = [
             bwrap,
             "--die-with-parent",
             "--unshare-pid",
             "--new-session",
-            "--ro-bind", "/", "/",
-            "--proc", "/proc",
-            "--dev", "/dev",
+            *mount_args,
+            "--tmpfs", "/tmp",
         ]
         if not self.network:
             argv.append("--unshare-net")
         for root in self.allowed_roots:
-            argv += ["--bind", str(root), str(root)]
+            argv += ["--bind", str(root), self._to_virtual_path(root)]
         for carve in self.carveouts():
-            argv += ["--ro-bind", str(carve), str(carve)]
+            argv += ["--ro-bind", str(carve), self._to_virtual_path(carve)]
+        argv += remount_ro_args
         return argv + ["--", *[str(c) for c in cmd]]
 
     # ---- macOS -----------------------------------------------------------------------------

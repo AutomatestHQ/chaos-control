@@ -16,7 +16,13 @@ for p in (REPO_ROOT, REPO_ROOT / "desktop-agent"):
         sys.path.insert(0, str(p))
 
 import kernel_sandbox_runner as ksr  # noqa: E402
-from sandbox_runner import SandboxError  # noqa: E402
+from sandbox_runner import (  # noqa: E402
+    SandboxError,
+    SandboxProfileRunner,
+    _default_userns_probe,
+    linux_userns_probe_mount_args,
+    parse_hazardous_mounts,
+)
 
 
 def _bwrap_usable() -> bool:
@@ -24,8 +30,11 @@ def _bwrap_usable() -> bool:
     if not exe or not shutil.which("prlimit") or not sys.platform.startswith("linux"):
         return False
     try:
-        return subprocess.run([exe, "--unshare-user", "--ro-bind", "/", "/", "--", "true"],
-                              capture_output=True, timeout=10).returncode == 0
+        return subprocess.run(
+            [exe, "--unshare-user", *linux_userns_probe_mount_args(), "--", "true"],
+            capture_output=True,
+            timeout=10,
+        ).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -197,6 +206,194 @@ class KernelSandboxLiveTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, err)
             self.assertNotIn("SECRET_MARKER", out)
             self.assertEqual((Path(ws) / "out.txt").read_text(), "ok")
+
+    def test_live_isolated_media_mnt_run_and_leased_media_subpath(self) -> None:
+        with tempfile.TemporaryDirectory() as ws:
+            r = ksr.KernelSandboxRunner([ws], home=ws)
+            probe = (
+                "import errno, os\n"
+                "for d in ('/media', '/mnt'):\n"
+                "    print(d, 'EMPTY', os.listdir(d))\n"
+                "    try:\n"
+                "        open(d + '/evil.txt', 'w').write('x')\n"
+                "        print(d, 'WRITE_OK')\n"
+                "    except OSError as e:\n"
+                "        print(d, 'ERR', errno.errorcode.get(e.errno))\n"
+            )
+            proc = r.spawn([sys.executable, "-c", probe], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=subprocess.DEVNULL, text=True)
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("/media EMPTY []", out)
+            self.assertIn("/mnt EMPTY []", out)
+            self.assertIn("/media ERR EROFS", out)
+            self.assertIn("/mnt ERR EROFS", out)
+
+        with tempfile.TemporaryDirectory() as td:
+            stub = Path(td) / "stub-resolv.conf"
+            stub.write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+            cmd = [
+                shutil.which("bwrap"),
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-net",
+                "--die-with-parent",
+                *linux_userns_probe_mount_args(),
+                "--tmpfs", "/run",
+                "--ro-bind-try", str(stub), "/run/systemd/resolve/stub-resolv.conf",
+                "--remount-ro", "/run",
+                "--",
+                sys.executable, "-c",
+                "import os; print(open('/run/systemd/resolve/stub-resolv.conf').read().strip())",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "nameserver 127.0.0.53")
+
+
+class RootMountIsolationTests(unittest.TestCase):
+    def test_parse_hazardous_mounts_escapes_and_system_roots(self) -> None:
+        mi = "\n".join([
+            "1 0 0:1 / / rw - overlay overlay rw",
+            "2 1 0:2 / /usr rw - ext4 /dev/sda1 rw",
+            "3 1 0:3 / /media/user/Data rw - autofs systemd-1 rw",
+            "4 1 0:4 / /mnt/offline\\040nas rw - nfs4 server:/export rw",
+            "5 1 0:5 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw",
+            "6 1 0:6 / /home/user/remote_sshfs rw - fuse.sshfs user@host:/ rw",
+            "7 1 0:7 / /data rw - autofs systemd-1 rw",
+        ])
+        got = parse_hazardous_mounts(mi, extra_isolate=["/custom/stale"])
+        self.assertNotIn("/", got)
+        self.assertNotIn("/usr", got)
+        self.assertIn("/media/user/Data", got)
+        self.assertIn("/mnt/offline nas", got)
+        self.assertIn("/run/user/1000/gvfs", got)
+        self.assertIn("/home/user/remote_sshfs", got)
+        self.assertIn("/data", got)
+        self.assertIn("/custom/stale", got)
+
+    def test_fakeroot_mount_plan_avoids_ro_bind_root_and_skips_broken_mounts(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            fr = Path(td)
+            for d in ("usr", "etc", "var", "media/user/Data", "media/user/OS/workspace",
+                      "mnt/offline_nas", "run/systemd/resolve", "boot/efi", "data",
+                      "home/user/workspace", "home/user/remote_sshfs"):
+                (fr / d).mkdir(parents=True, exist_ok=True)
+            (fr / "bin").symlink_to("usr/bin")
+            (fr / "run/systemd/resolve/stub-resolv.conf").write_text("nameserver 127.0.0.53\n", encoding="utf-8")
+            (fr / "etc/resolv.conf").symlink_to("../run/systemd/resolve/stub-resolv.conf")
+            mi = "\n".join([
+                "10 1 0:10 / /media/user/Data rw - autofs systemd-1 rw",
+                "11 1 0:11 / /mnt/offline_nas rw - nfs4 server:/share rw",
+                "12 1 0:12 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw",
+                "13 1 0:13 / /boot/efi rw - vfat /dev/nvme0n1p1 rw",
+                "14 1 0:14 / /data rw - autofs systemd-1 rw",
+                "15 1 0:15 / /home/user/remote_sshfs rw - fuse.sshfs remote:/ rw",
+            ])
+            ws_media = fr / "media/user/OS/workspace"
+            ws_home = fr / "home/user/workspace"
+            bad_targets = {
+                os.path.normpath(str(fr / p))
+                for p in ("media", "media/user/Data", "mnt", "mnt/offline_nas", "boot", "data", "home/user/remote_sshfs")
+            }
+            real_lstat = os.lstat
+            real_listdir = os.listdir
+
+            def guarded_lstat(path, *a, **kw):
+                if os.path.normpath(str(path)) in bad_targets:
+                    raise AssertionError(f"must not lstat isolated mount: {path}")
+                return real_lstat(path, *a, **kw)
+
+            def guarded_listdir(path="."):
+                if os.path.normpath(str(path)) in bad_targets:
+                    raise AssertionError(f"must not listdir isolated mount: {path}")
+                return real_listdir(path)
+
+            sr = SandboxProfileRunner(
+                [ws_media, ws_home], platform="linux", which=lambda n: f"/usr/bin/{n}",
+                read_text=lambda _p: "0", read_mountinfo=lambda: mi, host_root=fr,
+            )
+            kr = ksr.KernelSandboxRunner(
+                [ws_media, ws_home], platform="linux", which=lambda n: f"/usr/bin/{n}",
+                read_text=lambda _p: "0", read_mountinfo=lambda: mi, host_root=fr,
+                home=fr / "home/user",
+            )
+            kr._seccomp_fd = 7
+
+            with mock.patch("sandbox_runner.os.lstat", side_effect=guarded_lstat), \
+                    mock.patch("sandbox_runner.os.listdir", side_effect=guarded_listdir):
+                s_argv = sr.bwrap_argv(["true"])
+                k_argv = kr.bwrap_argv(["true"])
+
+            for argv in (s_argv, k_argv):
+                joined = " ".join(argv)
+                self.assertNotIn("--ro-bind / /", joined)
+                self.assertIn("--symlink usr/bin /bin", joined)
+                self.assertIn("--tmpfs /media", joined)
+                self.assertIn("--tmpfs /mnt", joined)
+                self.assertIn("--tmpfs /data", joined)
+                self.assertIn("--tmpfs /home/user/remote_sshfs", joined)
+                self.assertIn(f"--bind {ws_media.resolve()} /media/user/OS/workspace", joined)
+                self.assertIn(f"--bind {ws_home.resolve()} /home/user/workspace", joined)
+                self.assertIn("--ro-bind-try", joined)
+                self.assertIn("/run/systemd/resolve/stub-resolv.conf", joined)
+                self.assertGreater(argv.index("--remount-ro"), argv.index("--bind"))
+
+    def test_userns_probe_and_doctor_never_use_ro_bind_root(self) -> None:
+        from unittest import mock
+
+        seen: list[list[str]] = []
+
+        class FakeProc:
+            returncode = 0
+
+        def fake_run(argv, **_kw):
+            seen.append(list(argv))
+            return FakeProc()
+
+        with mock.patch("sandbox_runner.subprocess.run", side_effect=fake_run):
+            self.assertTrue(_default_userns_probe("/usr/bin/bwrap"))
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("--ro-bind / /", " ".join(seen[0]))
+        self.assertNotIn("/media", seen[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            r = SandboxProfileRunner(
+                [td], platform="linux", which=lambda n: f"/usr/bin/{n}",
+                read_text=lambda _p: "1", userns_probe=lambda _b: True,
+            )
+            self.assertTrue(r.doctor()["ok"])
+
+    def test_allowed_root_containing_hazardous_submount_stays_writable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fr = Path(td)
+            for d in ("usr", "etc", "home/user/remote_sshfs", "home/user/proj"):
+                (fr / d).mkdir(parents=True, exist_ok=True)
+            mi = "15 1 0:15 / /home/user/remote_sshfs rw - fuse.sshfs remote:/ rw\n"
+            home_dir = fr / "home/user"
+            sr = SandboxProfileRunner(
+                [home_dir], platform="linux", which=lambda n: f"/usr/bin/{n}",
+                read_text=lambda _p: "0", read_mountinfo=lambda: mi, host_root=fr,
+            )
+            s_argv = sr.bwrap_argv(["true"])
+            kr = ksr.KernelSandboxRunner(
+                [home_dir], platform="linux", which=lambda n: f"/usr/bin/{n}",
+                read_text=lambda _p: "0", read_mountinfo=lambda: mi, host_root=fr,
+                home=home_dir,
+            )
+            kr._seccomp_fd = 7
+            k_argv = kr.bwrap_argv(["true"])
+
+            for argv in (s_argv, k_argv):
+                joined = " ".join(argv)
+                self.assertNotIn("--remount-ro /home/user ", joined + " ")
+                bind_str = f"--bind {home_dir.resolve()} /home/user"
+                mask_str = "--tmpfs /home/user/remote_sshfs --remount-ro /home/user/remote_sshfs"
+                self.assertIn(bind_str, joined)
+                self.assertIn(mask_str, joined)
+                self.assertGreater(joined.index(mask_str), joined.index(bind_str))
 
 
 if __name__ == "__main__":

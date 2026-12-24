@@ -3,7 +3,7 @@
 Linux only. Builds on :class:`sandbox_runner.SandboxProfileRunner` (never runs unsandboxed):
 
 * full namespace set: user, pid, ipc, uts, cgroup (when supported) and net, ``--die-with-parent``,
-  ``--new-session``, read-only ``/``, private ``/tmp`` tmpfs, read-write binds only on leased roots;
+  ``--new-session``, read-only root with hazardous/volatile mounts isolated, private ``/tmp`` tmpfs, read-write binds only on leased roots;
 * dangerous dotfiles and ``~/.chaos-control/secrets`` masked after a leaf ``os.lstat``: a symlinked
   leaf masks its resolved target too, so a dotfile that is a link is never left readable (srt #185);
 * a classic-BPF seccomp filter passed by FD is loaded for **every** spawn, including when the
@@ -36,6 +36,7 @@ from sandbox_runner import (
     SandboxError,
     SandboxProfileRunner,
     _inside,
+    linux_root_mount_plan,
 )
 
 SECCOMP_UNSUPPORTED_ARCH = "SECCOMP_UNSUPPORTED_ARCH"
@@ -233,6 +234,15 @@ class KernelSandboxRunner(SandboxProfileRunner):
     def bwrap_argv(self, cmd: Sequence[str], *, bwrap: str = "bwrap") -> list[str]:
         if not cmd:
             raise SandboxError(SANDBOX_BAD_ROOT, "empty command")
+        extra_keep: list[Path] = []
+        if self.egress_enabled and self.proxy_socket is not None:
+            extra_keep.append(self.proxy_socket.parent)
+        mount_args, remount_ro_args = linux_root_mount_plan(
+            (*self.allowed_roots, *extra_keep),
+            writable_paths=self.allowed_roots,
+            mountinfo_text=self._read_mountinfo(),
+            host_root=self._host_root,
+        )
         argv = [
             bwrap,
             "--die-with-parent",
@@ -242,24 +252,24 @@ class KernelSandboxRunner(SandboxProfileRunner):
             "--unshare-ipc",
             "--unshare-uts",
             "--unshare-cgroup",
-            "--ro-bind", "/", "/",
-            "--proc", "/proc",
-            "--dev", "/dev",
+            *mount_args,
             "--tmpfs", "/tmp",
         ]
         argv.append("--unshare-net")
         for root in self.allowed_roots:
-            argv += ["--bind", str(root), str(root)]
+            argv += ["--bind", str(root), self._to_virtual_path(root)]
         if self.egress_enabled and self.proxy_socket is not None:
             sock_dir = str(self.proxy_socket.parent)
-            argv += ["--ro-bind", sock_dir, sock_dir]
+            argv += ["--ro-bind", sock_dir, self._to_virtual_path(sock_dir)]
         for carve in self.carveouts():
-            argv += ["--ro-bind", str(carve), str(carve)]
+            argv += ["--ro-bind", str(carve), self._to_virtual_path(carve)]
         for kind, path in self.deny_masks():
+            vp = self._to_virtual_path(path)
             if kind == "dir":
-                argv += ["--tmpfs", str(path), "--remount-ro", str(path)]
+                argv += ["--tmpfs", vp, "--remount-ro", vp]
             else:
-                argv += ["--ro-bind", "/dev/null", str(path)]
+                argv += ["--ro-bind", "/dev/null", vp]
+        argv += remount_ro_args
         if self._seccomp_fd is None:
             raise SandboxError(SANDBOX_UNAVAILABLE, "seccomp filter FD missing; refusing to launch without seccomp")
         argv += ["--seccomp", str(self._seccomp_fd)]
