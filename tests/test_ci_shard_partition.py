@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNNER = REPO_ROOT / "scripts" / "ci" / "run_unittest_parallel.py"
@@ -76,6 +78,36 @@ class CiShardPartitionTests(unittest.TestCase):
         self.assertIn("shard: [1, 2, 3, 4]", wf)
         self.assertIn("name: CWE-798 Zero-PII, Py ${{ matrix.python-version }}, Relay, Zero-Trust & API 35 APK Tests", wf)
         self.assertIn("timeout-minutes", wf)
+
+    def test_parallel_units_isolate_session_lock_overlay_and_hud_state(self) -> None:
+        captured_envs: list[dict[str, str]] = []
+
+        def fake_run(_cmd, **kwargs):
+            captured_envs.append(dict(kwargs["env"]))
+            return subprocess.CompletedProcess(_cmd, 0, stdout="Ran 1 test in 0.001s\n\nOK\n", stderr="")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CHAOS_SESSION_LOCK_DIR": "/tmp/shared-locks",
+                "CHAOS_CONTROL_OVERLAY_DIR": "/tmp/shared-overlay",
+                "CHAOS_CONTROL_HUD_STATUS_FILE": "/tmp/shared-hud.json",
+            },
+            clear=False,
+        ), mock.patch.object(rup.subprocess, "run", side_effect=fake_run):
+            _, rc1, _ = rup._run_unit(rup.Unit("tests.test_a"), 1)
+            _, rc2, _ = rup._run_unit(rup.Unit("tests.test_b"), 1)
+
+        self.assertEqual((rc1, rc2), (0, 0))
+        self.assertEqual(len(captured_envs), 2)
+        for key, forbidden in (
+            ("CHAOS_SESSION_LOCK_DIR", "/tmp/shared-locks"),
+            ("CHAOS_CONTROL_OVERLAY_DIR", "/tmp/shared-overlay"),
+            ("CHAOS_CONTROL_HUD_STATUS_FILE", "/tmp/shared-hud.json"),
+        ):
+            self.assertNotEqual(captured_envs[0][key], forbidden)
+            self.assertNotEqual(captured_envs[1][key], forbidden)
+            self.assertNotEqual(captured_envs[0][key], captured_envs[1][key])
 
 
 if __name__ == "__main__":
