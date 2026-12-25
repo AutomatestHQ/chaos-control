@@ -7,12 +7,14 @@ import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -22,6 +24,7 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
+import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -919,28 +922,57 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
     }
 
+    private ContextThemeWrapper themedDialogContext(ThemePalette p) {
+        int themeRes = p.dark
+                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        return new ContextThemeWrapper(this, themeRes);
+    }
+
+    private AlertDialog.Builder newThemedDialogBuilder(ThemePalette p) {
+        int themeRes = p.dark
+                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        return new AlertDialog.Builder(themedDialogContext(p), themeRes);
+    }
+
     private void showRenameDeviceDialog(final String slot, final String currentNickname) {
-        final EditText input = makeInput(currentNickname == null ? "" : currentNickname, false);
+        ThemePalette p = currentPalette();
+        Context dialogCtx = themedDialogContext(p);
+        final EditText input = makeInput(dialogCtx, currentNickname == null ? "" : currentNickname, false);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setHint("e.g. phone or desktop");
-        styleInput(input, currentPalette());
+        styleInput(input, p);
         if (input.getText() != null) {
             input.setSelection(input.getText().length());
         }
 
-        LinearLayout container = new LinearLayout(this);
+        String titleLabel = "mobile".equals(slot) ? "Rename This Phone" : "Rename Paired Computer";
+        TextView titleView = new TextView(dialogCtx);
+        titleView.setText(titleLabel);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextColor(p.textPrimary);
+        titleView.setPadding(dp(20), dp(18), dp(20), dp(6));
+
+        TextView msgView = new TextView(dialogCtx);
+        msgView.setText("Use 2-24 lowercase letters, digits, underscores, or hyphens.");
+        msgView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        msgView.setTextColor(p.textSecondary);
+        msgView.setPadding(0, 0, 0, dp(8));
+
+        LinearLayout container = new LinearLayout(dialogCtx);
         container.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(18);
-        container.setPadding(pad, dp(10), pad, dp(4));
+        int pad = dp(20);
+        container.setPadding(pad, dp(4), pad, dp(4));
+        container.addView(msgView);
         container.addView(input);
 
-        String titleLabel = "mobile".equals(slot) ? "Rename This Phone" : "Rename Paired Computer";
-        new AlertDialog.Builder(this)
-                .setTitle(titleLabel)
-                .setMessage("Use 2-24 lowercase letters, digits, underscores, or hyphens.")
+        AlertDialog dialog = newThemedDialogBuilder(p)
+                .setCustomTitle(titleView)
                 .setView(container)
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Rename", (dialog, which) -> {
+                .setPositiveButton("Rename", (d, which) -> {
                     String candidate = input.getText() == null
                             ? ""
                             : input.getText().toString().trim().toLowerCase(Locale.ROOT);
@@ -954,6 +986,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     performDeviceRenameAsync(slot, candidate);
                 })
                 .show();
+        Window dw = dialog.getWindow();
+        if (dw != null) {
+            GradientDrawable dialogBg = new GradientDrawable();
+            dialogBg.setColor(p.bgCard);
+            dialogBg.setCornerRadius(dp(16));
+            dialogBg.setStroke(dp(1), p.border);
+            dw.setBackgroundDrawable(new InsetDrawable(dialogBg, dp(16)));
+        }
+        Button negBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        if (negBtn != null) negBtn.setTextColor(p.textSecondary);
+        Button posBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (posBtn != null) posBtn.setTextColor(p.textPrimary);
     }
 
     private void performDeviceRenameAsync(final String slot, final String newNickname) {
@@ -1431,7 +1475,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private EditText makeInput(String value, boolean secret) {
-        EditText et = new EditText(this);
+        return makeInput(this, value, secret);
+    }
+
+    private EditText makeInput(Context ctx, String value, boolean secret) {
+        EditText et = new EditText(ctx);
         et.setText(value);
         et.setSingleLine(true);
         et.setTypeface(Typeface.MONOSPACE);

@@ -31,6 +31,7 @@ final class ChaosConfigStore {
     static final String THEME_LIGHT = "light";
     static final String THEME_DARK = "dark";
     private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
+    private static final Object WRITE_LOCK = new Object();
     private static volatile ChaosConfigStore instance;
 
     private final SharedPreferences prefs;
@@ -96,7 +97,10 @@ final class ChaosConfigStore {
                 if (!compiledDefaultsSha.isEmpty()) {
                     editor.putString(KEY_SEALED_DEFAULTS_SHA256, compiledDefaultsSha);
                 }
-                editor.apply();
+                final SharedPreferences.Editor migrationEditor = editor;
+                synchronized (WRITE_LOCK) {
+                    IO_EXEC.execute(migrationEditor::apply);
+                }
             }
         }
 
@@ -202,14 +206,18 @@ final class ChaosConfigStore {
 
     void setBlockedPackages(Collection<String> packages) {
         Set<String> normalized = normalizeBlockedPackages(packages);
-        this.blockedPackages = normalized;
         final String serialized = String.join(",", normalized);
-        IO_EXEC.execute(() -> prefs.edit().putString(KEY_BLOCKED_PACKAGES, serialized).apply());
+        synchronized (WRITE_LOCK) {
+            this.blockedPackages = normalized;
+            IO_EXEC.execute(() -> prefs.edit().putString(KEY_BLOCKED_PACKAGES, serialized).apply());
+        }
     }
 
     void setPaused(boolean isPaused) {
-        this.paused = isPaused;
-        IO_EXEC.execute(() -> prefs.edit().putBoolean(KEY_PAUSED, isPaused).apply());
+        synchronized (WRITE_LOCK) {
+            this.paused = isPaused;
+            IO_EXEC.execute(() -> prefs.edit().putBoolean(KEY_PAUSED, isPaused).apply());
+        }
     }
 
     private static Set<String> parseBlockedPackages(String raw) {
@@ -296,57 +304,81 @@ final class ChaosConfigStore {
     }
 
     void updateConnection(String newWsUrl, String newSecretHex, boolean allowMain) {
-        updateConnection(newWsUrl, newSecretHex, this.e2eeKeyHex, allowMain);
+        final String cleanUrl = newWsUrl == null ? "" : newWsUrl.trim();
+        final String cleanSec = newSecretHex == null ? "" : newSecretHex.trim();
+        synchronized (WRITE_LOCK) {
+            final String cleanE2ee = safeTrim(this.e2eeKeyHex);
+            this.wsUrl = cleanUrl;
+            this.secretHex = cleanSec;
+            this.e2eeKeyHex = cleanE2ee;
+            this.allowMainDisplay = allowMain;
+            IO_EXEC.execute(() -> prefs.edit()
+                    .putString("ws_url", cleanUrl)
+                    .putString("secret_hex", cleanSec)
+                    .putString("e2ee_key_hex", cleanE2ee)
+                    .putBoolean("allow_main_display", allowMain)
+                    .apply());
+        }
     }
 
     void updateConnection(String newWsUrl, String newSecretHex, String newE2eeHex, boolean allowMain) {
         final String cleanUrl = newWsUrl == null ? "" : newWsUrl.trim();
         final String cleanSec = newSecretHex == null ? "" : newSecretHex.trim();
         final String cleanE2ee = newE2eeHex == null ? "" : newE2eeHex.trim();
-        this.wsUrl = cleanUrl;
-        this.secretHex = cleanSec;
-        this.e2eeKeyHex = cleanE2ee;
-        this.allowMainDisplay = allowMain;
-        IO_EXEC.execute(() -> prefs.edit()
-                .putString("ws_url", cleanUrl)
-                .putString("secret_hex", cleanSec)
-                .putString("e2ee_key_hex", cleanE2ee)
-                .putBoolean("allow_main_display", allowMain)
-                .apply());
+        synchronized (WRITE_LOCK) {
+            this.wsUrl = cleanUrl;
+            this.secretHex = cleanSec;
+            this.e2eeKeyHex = cleanE2ee;
+            this.allowMainDisplay = allowMain;
+            IO_EXEC.execute(() -> prefs.edit()
+                    .putString("ws_url", cleanUrl)
+                    .putString("secret_hex", cleanSec)
+                    .putString("e2ee_key_hex", cleanE2ee)
+                    .putBoolean("allow_main_display", allowMain)
+                    .apply());
+        }
     }
 
     void setDeviceNickname(String nickname) {
         final String cleanNick = nickname == null ? "" : nickname.trim().toLowerCase(Locale.ROOT);
         if (cleanNick.isEmpty()) return;
-        this.deviceNickname = cleanNick;
-        IO_EXEC.execute(() -> prefs.edit()
-                .putString("device_nickname", cleanNick)
-                .apply());
+        synchronized (WRITE_LOCK) {
+            this.deviceNickname = cleanNick;
+            IO_EXEC.execute(() -> prefs.edit()
+                    .putString("device_nickname", cleanNick)
+                    .apply());
+        }
     }
 
     void updateV3DeviceIdentity(String nickname, String spkiSha256) {
         final String cleanNick = nickname == null ? "" : nickname.trim().toLowerCase(Locale.ROOT);
         final String cleanSpki = spkiSha256 == null ? "" : spkiSha256.trim().toLowerCase(Locale.ROOT);
-        if (!cleanNick.isEmpty()) {
-            this.deviceNickname = cleanNick;
+        synchronized (WRITE_LOCK) {
+            if (!cleanNick.isEmpty()) {
+                this.deviceNickname = cleanNick;
+            }
+            this.deviceSpkiSha256 = cleanSpki;
+            final String persistedNick = this.deviceNickname;
+            IO_EXEC.execute(() -> prefs.edit()
+                    .putString("device_nickname", persistedNick)
+                    .putString("device_spki_sha256", cleanSpki)
+                    .apply());
         }
-        this.deviceSpkiSha256 = cleanSpki;
-        final String persistedNick = this.deviceNickname;
-        IO_EXEC.execute(() -> prefs.edit()
-                .putString("device_nickname", persistedNick)
-                .putString("device_spki_sha256", cleanSpki)
-                .apply());
     }
 
     void setNotificationsEnabled(boolean enabled) {
-        this.notificationsEnabled = enabled;
-        IO_EXEC.execute(() -> prefs.edit().putBoolean("notifications_enabled", enabled).apply());
+        synchronized (WRITE_LOCK) {
+            this.notificationsEnabled = enabled;
+            IO_EXEC.execute(() -> prefs.edit().putBoolean("notifications_enabled", enabled).apply());
+        }
     }
 
     void setThemeMode(String mode) {
         final String m = normalizeThemeMode(mode);
-        this.themeMode = m;
-        IO_EXEC.execute(() -> prefs.edit().putString("theme_mode", m).apply());
+        synchronized (WRITE_LOCK) {
+            this.themeMode = m;
+            IO_EXEC.execute(() -> prefs.edit().putString("theme_mode", m).apply());
+        }
     }
 
     boolean importVaultJson(String rawJson) {
@@ -363,13 +395,42 @@ final class ChaosConfigStore {
             if (url.isEmpty() || sec.length() < 32) {
                 return false;
             }
-            String e2ee = obj.optString("e2ee_master_key_hex", this.e2eeKeyHex).trim();
-            boolean allowMain = obj.optBoolean("allow_main_display_default", false);
-            updateConnection(url, sec, e2ee, allowMain);
-            String nick = obj.optString("device_nickname", "").trim();
-            String devSpki = obj.optString("device_spki_sha256", "").trim();
-            if (!nick.isEmpty() || !devSpki.isEmpty()) {
-                updateV3DeviceIdentity(nick, devSpki);
+            final boolean keyPresent = obj.has("e2ee_master_key_hex");
+            final String rawE2ee = keyPresent ? obj.optString("e2ee_master_key_hex", "") : "";
+            final String trimmedE2ee = rawE2ee == null ? "" : rawE2ee.trim();
+            final boolean hasE2ee = keyPresent && !trimmedE2ee.isEmpty() && !"null".equalsIgnoreCase(trimmedE2ee);
+            final String jsonE2ee = hasE2ee ? trimmedE2ee : "";
+            final boolean allowMain = obj.optBoolean("allow_main_display_default", false);
+            final String cleanNick = obj.optString("device_nickname", "").trim().toLowerCase(Locale.ROOT);
+            final String cleanSpki = obj.optString("device_spki_sha256", "").trim().toLowerCase(Locale.ROOT);
+            final boolean hasIdentity = !cleanNick.isEmpty() || !cleanSpki.isEmpty();
+            final String cleanUrl = url;
+            final String cleanSec = sec;
+            synchronized (WRITE_LOCK) {
+                final String effE2ee = hasE2ee ? jsonE2ee : safeTrim(this.e2eeKeyHex);
+                this.wsUrl = cleanUrl;
+                this.secretHex = cleanSec;
+                this.e2eeKeyHex = effE2ee;
+                this.allowMainDisplay = allowMain;
+                if (hasIdentity) {
+                    if (!cleanNick.isEmpty()) {
+                        this.deviceNickname = cleanNick;
+                    }
+                    this.deviceSpkiSha256 = cleanSpki;
+                }
+                final String persistedNick = this.deviceNickname;
+                IO_EXEC.execute(() -> {
+                    SharedPreferences.Editor ed = prefs.edit()
+                            .putString("ws_url", cleanUrl)
+                            .putString("secret_hex", cleanSec)
+                            .putString("e2ee_key_hex", effE2ee)
+                            .putBoolean("allow_main_display", allowMain);
+                    if (hasIdentity) {
+                        ed.putString("device_nickname", persistedNick)
+                                .putString("device_spki_sha256", cleanSpki);
+                    }
+                    ed.apply();
+                });
             }
             return true;
         } catch (Exception e) {

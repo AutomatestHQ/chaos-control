@@ -98,6 +98,7 @@ public interface SharedPreferences {
         """package org.json;
 public class JSONObject {
     public JSONObject(String s) {}
+    public boolean has(String k) { return false; }
     public String optString(String k, String d) { return d; }
     public boolean optBoolean(String k, boolean d) { return d; }
 }
@@ -234,6 +235,46 @@ public final class ThemeHarness {
         legacyBad.data.put("theme_mode", "sepia");
         eq(new ChaosConfigStore(legacyBad).themeMode(), "system", "corrupt pref normalizes to system");
 
+        // Rapid concurrent setter toggles must persist in the same total order as in-memory state.
+        MemPrefs racePrefs = new MemPrefs();
+        ChaosConfigStore raceCfg = new ChaosConfigStore(racePrefs);
+        String[] modes = { "light", "dark", "system" };
+        java.util.List<String> pkgA = java.util.Arrays.asList("com.example.alpha", "com.example.beta");
+        java.util.List<String> pkgB = java.util.Collections.singletonList("com.example.gamma");
+        Thread t1 = new Thread(() -> {
+            for (int i = 0; i < 60; i++) {
+                raceCfg.setThemeMode(modes[i % 3]);
+                raceCfg.setPaused((i & 1) == 0);
+                raceCfg.setNotificationsEnabled((i & 1) == 1);
+                raceCfg.setBlockedPackages((i & 1) == 0 ? pkgA : pkgB);
+                raceCfg.updateConnection("wss://relay.example/" + i, "0123456789abcdef0123456789abcdef", (i & 1) == 0);
+            }
+        });
+        Thread t2 = new Thread(() -> {
+            for (int i = 0; i < 60; i++) {
+                raceCfg.setThemeMode(modes[(i + 1) % 3]);
+                raceCfg.setDeviceNickname("nick" + (i % 5));
+                raceCfg.updateV3DeviceIdentity("dev" + (i % 4), "spki" + i);
+                raceCfg.updateConnection("wss://relay.example/b/" + i, "fedcba9876543210fedcba9876543210", "k" + i, (i & 1) == 1);
+            }
+        });
+        t1.start();
+        t2.start();
+        t1.join();
+        t2.join();
+        // Flush single-thread FIFO executor using a strictly unique sentinel never produced by workers.
+        String flushSentinel = "flush-sentinel-unique-99999";
+        raceCfg.updateV3DeviceIdentity("flush", flushSentinel);
+        awaitPref(racePrefs, "device_spki_sha256", flushSentinel);
+        eq(racePrefs.data.get("theme_mode"), raceCfg.themeMode(), "persisted themeMode matches memory");
+        eq(racePrefs.data.get("owner_paused"), raceCfg.isPaused(), "persisted paused matches memory");
+        eq(racePrefs.data.get("notifications_enabled"), raceCfg.notificationsEnabled(), "persisted notifications matches memory");
+        eq(racePrefs.data.get("blocked_packages_csv"), String.join(",", raceCfg.blockedPackages()), "persisted blockedPackages matches memory");
+        eq(racePrefs.data.get("ws_url"), raceCfg.wsUrl(), "persisted wsUrl matches memory");
+        eq(racePrefs.data.get("e2ee_key_hex"), raceCfg.e2eeKeyHex(), "persisted e2eeKeyHex matches memory");
+        eq(racePrefs.data.get("device_nickname"), raceCfg.deviceNickname(), "persisted nickname matches memory");
+        eq(racePrefs.data.get("device_spki_sha256"), raceCfg.deviceSpkiSha256(), "persisted spki matches memory");
+
         eq(ThemePalette.normalizeMode(""), "system", "normalize empty");
         eq(ThemePalette.normalizeMode("   "), "system", "normalize blank");
         eq(ThemePalette.normalizeMode("  DARK "), "dark", "normalize dark");
@@ -297,7 +338,7 @@ public final class ThemeHarness {
                     k, v = line.split("=", 1)
                     parsed[k] = [_argb_to_hex(int(x)) for x in v.split(",")]
             for name in ("DARK", "LIGHT"):
-                bg_page, bg_card, bg_input, bg_console, _border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg = parsed[name]
+                bg_page, bg_card, bg_input, bg_console, border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg = parsed[name]
                 for pair_name, fg, bg in (
                     (f"{name}.textPrimary/bgPage", text_p, bg_page),
                     (f"{name}.textPrimary/bgCard", text_p, bg_card),
@@ -311,6 +352,14 @@ public final class ThemeHarness {
                     (f"{name}.pillErr", err_fg, err_bg),
                 ):
                     self.assertGreaterEqual(_contrast_ratio(fg, bg), 4.5, f"Low WCAG contrast for {pair_name}: {fg} on {bg}")
+                # WCAG 2.2 SC 1.4.11 non-text border contrast >= 3.0:1 across page, card, input, and console surfaces.
+                for b_name, bg in (
+                    (f"{name}.border/bgPage", bg_page),
+                    (f"{name}.border/bgCard", bg_card),
+                    (f"{name}.border/bgInput", bg_input),
+                    (f"{name}.border/bgConsole", bg_console),
+                ):
+                    self.assertGreaterEqual(_contrast_ratio(border, bg), 3.0, f"Low WCAG SC 1.4.11 border contrast for {b_name}: {border} on {bg}")
                 self.assertNotIn("#005596", parsed[name])
 
     def test_android_manifest_styles_and_main_activity_contracts(self) -> None:
@@ -357,6 +406,12 @@ public final class ThemeHarness {
             "ThemePalette.resolve(",
             "setStateDescription(",
             "setContentDescription(",
+            "ContextThemeWrapper",
+            "Theme_DeviceDefault_Dialog_Alert",
+            "Theme_DeviceDefault_Light_Dialog_Alert",
+            "newThemedDialogBuilder(",
+            "setCustomTitle(",
+            "InsetDrawable",
         ):
             self.assertIn(token, main_src)
 
