@@ -1000,12 +1000,13 @@ print(json.dumps({"pre_ids": pre_ids, "post_ids": post_ids, "raw_hits": raw_hits
             capture_driver.CaptureDriver(hud_rects=[(0, 0, 10)])  # type: ignore[list-item]
 
     @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
-    def test_xvfb_batched_xcb_discovery_ewmh_and_nested_and_fallback(self) -> None:
+    def test_xvfb_batched_xcb_discovery_ewmh_omitted_nested_hud_and_fallback(self) -> None:
+        """P0-1 regression: reparented depth>=2 HUD omitted from _NET_CLIENT_LIST must still be found & excluded."""
         script = r'''
 import ctypes, ctypes.util, json, sys
 sys.path.insert(0, "desktop-agent")
 import capture_driver
-from capture_driver import discover_x11_hud_ids
+from capture_driver import CaptureDriver, capture_x11_mit_shm, discover_x11_hud_ids
 
 x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11"))
 x11.XOpenDisplay.restype = ctypes.c_void_p
@@ -1032,32 +1033,46 @@ x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
 dpy = x11.XOpenDisplay(None)
 root = x11.XRootWindow(dpy, x11.XDefaultScreen(dpy))
 
-# 1. Create a reparented-style depth-2 HUD window inside a WM frame + a direct root HUD window.
+# Simulate EWMH desktop where _NET_CLIENT_LIST only lists other_app, while a reparented
+# depth-2 magenta ChaosControl HUD sits inside frame and is OMITTED from _NET_CLIENT_LIST.
+other_app = x11.XCreateSimpleWindow(dpy, root, 220, 0, 64, 64, 0, 0, 0x112233)
+x11.XStoreName(dpy, other_app, b"Other App")
 frame = x11.XCreateSimpleWindow(dpy, root, 0, 0, 128, 128, 0, 0, 0)
 nested_hud = x11.XCreateSimpleWindow(dpy, frame, 0, 0, 64, 64, 0, 0, 0xFF00FF)
 direct_hud = x11.XCreateSimpleWindow(dpy, root, 140, 0, 64, 64, 0, 0, 0xFF00FF)
 x11.XStoreName(dpy, nested_hud, b"ChaosControl HUD")
 x11.XStoreName(dpy, direct_hud, b"hud-pill")
+x11.XMapRaised(dpy, other_app)
 x11.XMapRaised(dpy, frame)
 x11.XMapRaised(dpy, nested_hud)
 x11.XMapRaised(dpy, direct_hud)
+
+atom_cl = x11.XInternAtom(dpy, b"_NET_CLIENT_LIST", 0)
+arr = (ctypes.c_ulong * 1)(other_app)
+x11.XChangeProperty(dpy, root, atom_cl, 33, 32, 0, arr, 1)
 x11.XSync(dpy, 0)
 
-# Non-EWMH path (pipelined XCB full-tree BFS) must find both nested and direct HUDs.
-bfs_ids = sorted(discover_x11_hud_ids())
+raw = capture_x11_mit_shm()
+raw_hits_before = raw.count(b"\xff\x00\xff") + raw.count(b"\xff\x00\xff\x00")
+
+xcb_ids = sorted(discover_x11_hud_ids())
 conn = capture_driver._get_x11_conn()
 used_xcb = conn.get("xcb_conn") is not None
 
-# 2. Populate _NET_CLIENT_LIST on root with nested_hud (simulating EWMH WM reparenting).
-# Batched EWMH + direct root children path must still find BOTH nested_hud and direct_hud.
-atom_cl = x11.XInternAtom(dpy, b"_NET_CLIENT_LIST", 0)
-xa_window = 33
-arr = (ctypes.c_ulong * 1)(nested_hud)
-x11.XChangeProperty(dpy, root, atom_cl, xa_window, 32, 0, arr, 1)
-x11.XSync(dpy, 0)
-ewmh_ids = sorted(discover_x11_hud_ids())
+# Capture must unmap & exclude nested_hud + direct_hud with 0 leaked magenta pixels.
+frames = []
+orig = capture_driver.capture_x11_mit_shm
+def _wrap():
+    f = orig()
+    frames.append(f)
+    return f
+capture_driver.capture_x11_mit_shm = _wrap
+rep = CaptureDriver(hud_pixels=b"\xff\x00\xff\x00").capture()
+capture_driver.capture_x11_mit_shm = orig
+captured_frame = frames[-1] if frames else b""
+captured_hits = captured_frame.count(b"\xff\x00\xff") + captured_frame.count(b"\xff\x00\xff\x00")
 
-# 3. Verify Xlib fallback matches when xcb_conn is absent.
+# Verify Xlib fallback matches when xcb_conn is absent.
 saved_xcb = conn["xcb_conn"]
 conn["xcb_conn"] = None
 try:
@@ -1068,9 +1083,11 @@ finally:
 print(json.dumps({
     "used_xcb": used_xcb,
     "expected": sorted([str(nested_hud), str(direct_hud)]),
-    "bfs_ids": bfs_ids,
-    "ewmh_ids": ewmh_ids,
+    "xcb_ids": xcb_ids,
     "xlib_ids": xlib_ids,
+    "raw_hits_before": raw_hits_before,
+    "captured_hits": captured_hits,
+    "rep": rep,
 }))
 '''
         proc = subprocess.run(
@@ -1083,40 +1100,70 @@ print(json.dumps({
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         data = json.loads(proc.stdout)
         self.assertTrue(data["used_xcb"], data)
-        self.assertEqual(data["bfs_ids"], data["expected"], data)
-        self.assertEqual(data["ewmh_ids"], data["expected"], data)
+        self.assertEqual(data["xcb_ids"], data["expected"], data)
         self.assertEqual(data["xlib_ids"], data["expected"], data)
+        self.assertGreater(data["raw_hits_before"], 0, data)
+        self.assertEqual(data["captured_hits"], 0, data)
+        self.assertTrue(data["rep"]["ok"], data)
+        self.assertTrue(data["rep"]["hud_exclusion_verified"], data)
+        self.assertEqual(data["rep"]["hud_exclusion_pixel_leak_count"], 0, data)
 
-    def test_xcb_connection_error_fails_closed(self) -> None:
+    def test_xcb_connection_error_malformed_replies_scan_limit_and_init_cleanup(self) -> None:
+        """P0-2, P1-1, P2-1 regressions: OOB/NULL XCB replies, >4096 scan limit, Display* cleanup."""
         import ctypes
         import os
         from unittest import mock
 
-        class _BrokenXcb:
-            def __init__(self, *, root_reply: object = None, conn_err: int = 1) -> None:
-                self._root_reply = root_reply
+        class _FakeXcb:
+            def __init__(
+                self,
+                *,
+                tree_replies: dict[int, object] | None = None,
+                prop_replies: dict[int, object] | None = None,
+                children_ptrs: dict[int, object] | None = None,
+                children_lens: dict[int, int] | None = None,
+                prop_ptrs: dict[int, object] | None = None,
+                prop_lens: dict[int, int] | None = None,
+                conn_err: int = 0,
+            ) -> None:
+                self._tree_replies = tree_replies or {}
+                self._prop_replies = prop_replies or {}
+                self._children_ptrs = children_ptrs or {}
+                self._children_lens = children_lens or {}
+                self._prop_ptrs = prop_ptrs or {}
+                self._prop_lens = prop_lens or {}
                 self._conn_err = conn_err
 
-            def xcb_get_property(self, *_a):
-                return capture_driver._XcbCookie(1)
+            def xcb_get_property(self, _c, _d, win, *_a):
+                return capture_driver._XcbCookie(int(win))
 
-            def xcb_query_tree(self, *_a):
-                return capture_driver._XcbCookie(2)
+            def xcb_query_tree(self, _c, win):
+                return capture_driver._XcbCookie(int(win))
 
             def xcb_flush(self, *_a):
                 return 0
 
-            def xcb_get_property_reply(self, *_a):
-                return None
+            def xcb_get_property_reply(self, _c, cookie, _e):
+                return self._prop_replies.get(int(cookie.sequence))
 
-            def xcb_get_property_value(self, *_a):
-                return None
+            def xcb_get_property_value(self, rep):
+                return self._prop_ptrs.get(id(rep))
 
-            def xcb_query_tree_reply(self, *_a):
-                return self._root_reply
+            def xcb_get_property_value_length(self, rep):
+                if id(rep) in self._prop_lens:
+                    return self._prop_lens[id(rep)]
+                return int(rep.contents.value_len)
 
-            def xcb_query_tree_children(self, *_a):
-                return None
+            def xcb_query_tree_reply(self, _c, cookie, _e):
+                return self._tree_replies.get(int(cookie.sequence))
+
+            def xcb_query_tree_children(self, rep):
+                return self._children_ptrs.get(id(rep))
+
+            def xcb_query_tree_children_length(self, rep):
+                if id(rep) in self._children_lens:
+                    return self._children_lens[id(rep)]
+                return int(rep.contents.children_len)
 
             def xcb_connection_has_error(self, *_a):
                 return self._conn_err
@@ -1128,21 +1175,21 @@ print(json.dumps({
             def free(self, *_a):
                 return None
 
+        def _make_conn(fake_xcb: _FakeXcb) -> dict[str, object]:
+            return {
+                "x11": mock.MagicMock(),
+                "display": 1,
+                "screen": 0,
+                "root": 1,
+                "display_name": ":99",
+                "xcb": fake_xcb,
+                "libc": _FakeLibc(),
+                "xcb_conn": 12345,
+            }
+
         # Case 1: NULL root xcb_query_tree_reply fails closed.
-        broken_null_root = {
-            "x11": mock.MagicMock(),
-            "display": 1,
-            "screen": 0,
-            "root": 1,
-            "display_name": ":99",
-            "xcb": _BrokenXcb(root_reply=None, conn_err=0),
-            "libc": _FakeLibc(),
-            "xcb_conn": 12345,
-            "atom_net_client_list": 556,
-            "atom_net_client_list_stacking": 557,
-        }
         with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
-            capture_driver, "_get_x11_conn", return_value=broken_null_root
+            capture_driver, "_get_x11_conn", return_value=_make_conn(_FakeXcb(tree_replies={}, conn_err=0))
         ), mock.patch.object(capture_driver, "_close_x11_conn"):
             with self.assertRaises(RuntimeError) as null_err:
                 capture_driver.discover_x11_hud_ids()
@@ -1152,13 +1199,9 @@ print(json.dumps({
         self.assertEqual(rep["error_code"], "HUD_EXCLUSION_INCOMPLETE", rep)
 
         # Case 2: Non-NULL root reply with xcb_connection_has_error() != 0 fails closed.
-        empty_root_reply = ctypes.pointer(capture_driver._XcbQueryTreeReply(children_len=0))
-        broken_conn_err = {
-            **broken_null_root,
-            "xcb": _BrokenXcb(root_reply=empty_root_reply, conn_err=1),
-        }
+        empty_root = ctypes.pointer(capture_driver._XcbQueryTreeReply(length=0, children_len=0))
         with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
-            capture_driver, "_get_x11_conn", return_value=broken_conn_err
+            capture_driver, "_get_x11_conn", return_value=_make_conn(_FakeXcb(tree_replies={1: empty_root}, conn_err=1))
         ), mock.patch.object(capture_driver, "_close_x11_conn"):
             with self.assertRaises(RuntimeError) as conn_err:
                 capture_driver.discover_x11_hud_ids()
@@ -1166,3 +1209,131 @@ print(json.dumps({
             rep2 = capture_driver.CaptureDriver(backend="x11-mit-shm").capture()
         self.assertFalse(rep2["ok"], rep2)
         self.assertEqual(rep2["error_code"], "HUD_EXCLUSION_INCOMPLETE", rep2)
+
+        # Case 3 (P0-2a): Malformed query_tree reply (length=0, children_len=5) + NULL children ptr fails closed.
+        bad_tree_oob = ctypes.pointer(capture_driver._XcbQueryTreeReply(length=0, children_len=5))
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver, "_get_x11_conn", return_value=_make_conn(_FakeXcb(tree_replies={1: bad_tree_oob}))
+        ), mock.patch.object(capture_driver, "_close_x11_conn"):
+            with self.assertRaises(RuntimeError) as oob_tree_err:
+                capture_driver.discover_x11_hud_ids()
+            self.assertIn("malformed XCB query_tree reply length", str(oob_tree_err.exception))
+
+        bad_tree_null = ctypes.pointer(capture_driver._XcbQueryTreeReply(length=5, children_len=5))
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver,
+            "_get_x11_conn",
+            return_value=_make_conn(_FakeXcb(tree_replies={1: bad_tree_null}, children_ptrs={id(bad_tree_null): None})),
+        ), mock.patch.object(capture_driver, "_close_x11_conn"):
+            with self.assertRaises(RuntimeError) as null_ch_err:
+                capture_driver.discover_x11_hud_ids()
+            self.assertIn("NULL XCB query_tree children pointer", str(null_ch_err.exception))
+
+        # Case 4 (P0-2b): Malformed get_property reply (format=8, length=0, value_len=16) + NULL value ptr fails closed.
+        bad_prop_oob = ctypes.pointer(capture_driver._XcbGetPropertyReply(format=8, length=0, value_len=16))
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver,
+            "_get_x11_conn",
+            return_value=_make_conn(_FakeXcb(tree_replies={1: empty_root}, prop_replies={1: bad_prop_oob})),
+        ), mock.patch.object(capture_driver, "_close_x11_conn"):
+            with self.assertRaises(RuntimeError) as oob_prop_err:
+                capture_driver.discover_x11_hud_ids()
+            self.assertIn("malformed XCB get_property reply length", str(oob_prop_err.exception))
+
+        bad_prop_null = ctypes.pointer(capture_driver._XcbGetPropertyReply(format=8, length=4, value_len=16))
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver,
+            "_get_x11_conn",
+            return_value=_make_conn(
+                _FakeXcb(tree_replies={1: empty_root}, prop_replies={1: bad_prop_null}, prop_ptrs={id(bad_prop_null): None})
+            ),
+        ), mock.patch.object(capture_driver, "_close_x11_conn"):
+            with self.assertRaises(RuntimeError) as null_val_err:
+                capture_driver.discover_x11_hud_ids()
+            self.assertIn("NULL XCB get_property value pointer", str(null_val_err.exception))
+
+        # Case 5 (P1-1): Window tree exceeding _MAX_X11_SCAN_WINDOWS fails closed in BOTH XCB and Xlib paths.
+        child_arr = (ctypes.c_uint32 * 3)(2, 3, 4)
+        big_root = ctypes.pointer(capture_driver._XcbQueryTreeReply(length=3, children_len=3))
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver, "_MAX_X11_SCAN_WINDOWS", 3
+        ), mock.patch.object(
+            capture_driver,
+            "_get_x11_conn",
+            return_value=_make_conn(
+                _FakeXcb(tree_replies={1: big_root}, children_ptrs={id(big_root): child_arr})
+            ),
+        ), mock.patch.object(capture_driver, "_close_x11_conn"):
+            with self.assertRaises(RuntimeError) as xcb_cap_err:
+                capture_driver.discover_x11_hud_ids()
+            self.assertIn("exceeded scan limit", str(xcb_cap_err.exception))
+
+        class _FakeXlibCap:
+            def __init__(self) -> None:
+                self._arr = (ctypes.c_ulong * 3)(2, 3, 4)
+
+            def XFetchName(self, *_a):
+                return 0
+
+            def XFree(self, *_a):
+                return 0
+
+            def XQueryTree(self, _d, win, _r, _p, ch_ptr, nch_ptr):
+                if int(win) == 1:
+                    ctypes.cast(ch_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = ctypes.addressof(self._arr)
+                    ctypes.cast(nch_ptr, ctypes.POINTER(ctypes.c_uint)).contents.value = 3
+                    return 1
+                ctypes.cast(nch_ptr, ctypes.POINTER(ctypes.c_uint)).contents.value = 0
+                return 1
+
+        xlib_cap_conn = {
+            "x11": _FakeXlibCap(),
+            "display": 1,
+            "screen": 0,
+            "root": 1,
+            "display_name": ":99",
+            "xcb": None,
+            "libc": None,
+            "xcb_conn": None,
+        }
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver, "_MAX_X11_SCAN_WINDOWS", 3
+        ), mock.patch.object(
+            capture_driver, "_get_x11_conn", return_value=xlib_cap_conn
+        ), mock.patch.object(capture_driver, "_close_x11_conn"):
+            with self.assertRaises(RuntimeError) as xlib_cap_err:
+                capture_driver.discover_x11_hud_ids()
+            self.assertIn("exceeded scan limit", str(xlib_cap_err.exception))
+
+        # Case 6 (P2-1): Exception during XCB init closes Display* and rejects embedded NUL in DISPLAY.
+        closed_displays: list[int] = []
+
+        class _FakeX11Init:
+            def XOpenDisplay(self, _b):
+                return 0xDEAD
+
+            def XDefaultScreen(self, _d):
+                return 0
+
+            def XRootWindow(self, _d, _s):
+                return 1
+
+            def XCloseDisplay(self, d):
+                closed_displays.append(int(d))
+                return 0
+
+        capture_driver._close_x11_conn()
+        with mock.patch.object(capture_driver.os, "environ", {"DISPLAY": ":99\x00evil"}):
+            with self.assertRaises(RuntimeError) as nul_err:
+                capture_driver._get_x11_conn()
+            self.assertIn("invalid", str(nul_err.exception))
+
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver, "_load_x11_lib", return_value=_FakeX11Init()
+        ), mock.patch.object(
+            capture_driver, "_load_xcb_libs", side_effect=RuntimeError("boom during xcb init")
+        ):
+            with self.assertRaises(RuntimeError) as init_err:
+                capture_driver._get_x11_conn()
+            self.assertIn("boom during xcb init", str(init_err.exception))
+        self.assertEqual(closed_displays, [0xDEAD])

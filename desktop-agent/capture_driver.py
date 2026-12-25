@@ -170,19 +170,10 @@ class _XcbGetPropertyReply(ctypes.Structure):
     ]
 
 
-class _XcbInternAtomReply(ctypes.Structure):
-    _fields_ = [
-        ("response_type", ctypes.c_uint8),
-        ("pad0", ctypes.c_uint8),
-        ("sequence", ctypes.c_uint16),
-        ("length", ctypes.c_uint32),
-        ("atom", ctypes.c_uint32),
-        ("pad1", ctypes.c_uint8 * 20),
-    ]
-
-
 _XA_WM_NAME = 39
 _XCB_PROP_TYPE_ANY = 0
+_MAX_X11_SCAN_WINDOWS = 4096
+_MAX_WM_NAME_BYTES = 4096
 
 
 def _bind_xcb(xcb: Any, libc: Any) -> None:
@@ -192,16 +183,14 @@ def _bind_xcb(xcb: Any, libc: Any) -> None:
     xcb.xcb_disconnect.restype = None
     xcb.xcb_connection_has_error.argtypes = [ctypes.c_void_p]
     xcb.xcb_connection_has_error.restype = ctypes.c_int
-    xcb.xcb_intern_atom.argtypes = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint16, ctypes.c_char_p]
-    xcb.xcb_intern_atom.restype = _XcbCookie
-    xcb.xcb_intern_atom_reply.argtypes = [ctypes.c_void_p, _XcbCookie, ctypes.c_void_p]
-    xcb.xcb_intern_atom_reply.restype = ctypes.POINTER(_XcbInternAtomReply)
     xcb.xcb_query_tree.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     xcb.xcb_query_tree.restype = _XcbCookie
     xcb.xcb_query_tree_reply.argtypes = [ctypes.c_void_p, _XcbCookie, ctypes.c_void_p]
     xcb.xcb_query_tree_reply.restype = ctypes.POINTER(_XcbQueryTreeReply)
     xcb.xcb_query_tree_children.argtypes = [ctypes.POINTER(_XcbQueryTreeReply)]
     xcb.xcb_query_tree_children.restype = ctypes.POINTER(ctypes.c_uint32)
+    xcb.xcb_query_tree_children_length.argtypes = [ctypes.POINTER(_XcbQueryTreeReply)]
+    xcb.xcb_query_tree_children_length.restype = ctypes.c_int
     xcb.xcb_get_property.argtypes = [
         ctypes.c_void_p,
         ctypes.c_uint8,
@@ -216,6 +205,8 @@ def _bind_xcb(xcb: Any, libc: Any) -> None:
     xcb.xcb_get_property_reply.restype = ctypes.POINTER(_XcbGetPropertyReply)
     xcb.xcb_get_property_value.argtypes = [ctypes.POINTER(_XcbGetPropertyReply)]
     xcb.xcb_get_property_value.restype = ctypes.c_void_p
+    xcb.xcb_get_property_value_length.argtypes = [ctypes.POINTER(_XcbGetPropertyReply)]
+    xcb.xcb_get_property_value_length.restype = ctypes.c_int
     xcb.xcb_flush.argtypes = [ctypes.c_void_p]
     xcb.xcb_flush.restype = ctypes.c_int
     libc.free.argtypes = [ctypes.c_void_p]
@@ -281,17 +272,6 @@ def _load_xcb_libs() -> tuple[Any, Any] | None:
         return _XCB_LIBS
 
 
-def _intern_xcb_atom(xcb: Any, libc: Any, xconn: Any, name: bytes) -> int:
-    cookie = xcb.xcb_intern_atom(xconn, 0, len(name), name)
-    reply = xcb.xcb_intern_atom_reply(xconn, cookie, None)
-    if not reply:
-        return 0
-    try:
-        return int(reply.contents.atom)
-    finally:
-        libc.free(reply)
-
-
 def _live_root_size(x11: Any, display: Any, root: int) -> tuple[int, int]:
     attrs = _XWindowAttributes()
     if not x11.XGetWindowAttributes(display, root, ctypes.byref(attrs)):
@@ -323,191 +303,162 @@ atexit.register(_close_x11_conn)
 def _get_x11_conn() -> dict[str, Any]:
     global _X11_CONN
     display_name = os.environ.get("DISPLAY")
-    if not display_name:
-        raise RuntimeError("DISPLAY is unset")
+    if not display_name or "\x00" in display_name:
+        raise RuntimeError("DISPLAY is unset or invalid")
     if _X11_CONN is not None and _X11_CONN.get("display_name") == display_name:
         return _X11_CONN
     _close_x11_conn()
     x11 = _load_x11_lib()
-    display = x11.XOpenDisplay(None)
+    display_bytes = display_name.encode("utf-8", errors="surrogateescape")
+    display = x11.XOpenDisplay(display_bytes)
     if not display:
         raise RuntimeError("XOpenDisplay failed")
-    screen = int(x11.XDefaultScreen(display))
-    root = int(x11.XRootWindow(display, screen))
-    xcb_entry: dict[str, Any] = {
-        "xcb": None,
-        "libc": None,
-        "xcb_conn": None,
-        "atom_net_client_list": 0,
-        "atom_net_client_list_stacking": 0,
-    }
-    xcb_libs = _load_xcb_libs()
-    if xcb_libs is not None:
-        xcb, libc = xcb_libs
-        screen_num = ctypes.c_int(0)
-        xconn = xcb.xcb_connect(display_name.encode("utf-8", errors="surrogateescape"), ctypes.byref(screen_num))
-        if xconn and xcb.xcb_connection_has_error(xconn) == 0:
-            atom_cl = _intern_xcb_atom(xcb, libc, xconn, b"_NET_CLIENT_LIST")
-            atom_cls = _intern_xcb_atom(xcb, libc, xconn, b"_NET_CLIENT_LIST_STACKING")
-            if xcb.xcb_connection_has_error(xconn) == 0:
+    xcb_ref: Any | None = None
+    xconn: Any | None = None
+    try:
+        screen = int(x11.XDefaultScreen(display))
+        root = int(x11.XRootWindow(display, screen))
+        xcb_entry: dict[str, Any] = {
+            "xcb": None,
+            "libc": None,
+            "xcb_conn": None,
+        }
+        xcb_libs = _load_xcb_libs()
+        if xcb_libs is not None:
+            xcb, libc = xcb_libs
+            xcb_ref = xcb
+            screen_num = ctypes.c_int(0)
+            xconn = xcb.xcb_connect(display_bytes, ctypes.byref(screen_num))
+            if xconn and xcb.xcb_connection_has_error(xconn) == 0:
                 xcb_entry = {
                     "xcb": xcb,
                     "libc": libc,
                     "xcb_conn": xconn,
-                    "atom_net_client_list": atom_cl,
-                    "atom_net_client_list_stacking": atom_cls,
                 }
-            else:
+            elif xconn:
                 xcb.xcb_disconnect(xconn)
-        elif xconn:
-            xcb.xcb_disconnect(xconn)
-    _X11_CONN = {
-        "x11": x11,
-        "display": display,
-        "screen": screen,
-        "root": root,
-        "display_name": display_name,
-        **xcb_entry,
-    }
-    return _X11_CONN
+                xconn = None
+        _X11_CONN = {
+            "x11": x11,
+            "display": display,
+            "screen": screen,
+            "root": root,
+            "display_name": display_name,
+            **xcb_entry,
+        }
+        return _X11_CONN
+    except Exception:
+        if xconn and xcb_ref is not None:
+            try:
+                xcb_ref.xcb_disconnect(xconn)
+            except Exception:
+                pass
+        try:
+            x11.XCloseDisplay(display)
+        except Exception:
+            pass
+        raise
 
 
 def _is_hud_title_bytes(raw: bytes) -> bool:
     return b"ChaosControl" in raw or raw.startswith(b"hud-")
 
 
-def _discover_x11_hud_ids_xcb(conn: dict[str, Any]) -> list[str]:
-    """Live uncached X11 HUD discovery using pipelined XCB batches.
+def _read_xcb_query_tree_children(tr: Any, qtree_ch: Any, qtree_ch_len: Any) -> tuple[Any, int]:
+    hdr = tr.contents
+    nchildren = int(qtree_ch_len(tr))
+    if nchildren < 0 or nchildren > hdr.length or nchildren != hdr.children_len:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: malformed XCB query_tree reply length")
+    if nchildren == 0:
+        return None, 0
+    ch = qtree_ch(tr)
+    if not ch:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: NULL XCB query_tree children pointer")
+    return ch, nchildren
 
-    When an EWMH window manager populates _NET_CLIENT_LIST/_NET_CLIENT_LIST_STACKING,
-    checks all managed clients plus all direct root children (covering override-redirect
-    HUD overlays) in two pipelined XCB round-trips. Otherwise walks the full window tree
-    via level-pipelined BFS (up to 4096 windows).
+
+def _read_xcb_wm_name_bytes(nr: Any, gprop_val: Any, gprop_val_len: Any) -> bytes:
+    hdr = nr.contents
+    if hdr.format != 8:
+        return b""
+    byte_len = int(gprop_val_len(nr))
+    if byte_len < 0 or byte_len > hdr.length * 4 or byte_len != hdr.value_len or byte_len > _MAX_WM_NAME_BYTES:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: malformed XCB get_property reply length")
+    if byte_len == 0:
+        return b""
+    ptr = gprop_val(nr)
+    if not ptr:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: NULL XCB get_property value pointer")
+    return ctypes.string_at(ptr, byte_len)
+
+
+def _discover_x11_hud_ids_xcb(conn: dict[str, Any]) -> list[str]:
+    """Live uncached X11 HUD discovery via full-tree level-pipelined XCB BFS.
+
+    Batches QueryTree + WM_NAME GetProperty for every window at each BFS level into
+    a single XCB flush (1 RTT per tree depth), guaranteeing 100% parity with full-tree
+    Xlib traversal and failing closed if the tree exceeds _MAX_X11_SCAN_WINDOWS or
+    returns malformed/error replies.
     """
     xcb = conn["xcb"]
     libc = conn["libc"]
     xconn = conn["xcb_conn"]
     root = int(conn["root"]) & 0xFFFFFFFF
-    atom_cl = int(conn.get("atom_net_client_list") or 0)
-    atom_cls = int(conn.get("atom_net_client_list_stacking") or 0)
 
     gprop = xcb.xcb_get_property
     gprop_rep = xcb.xcb_get_property_reply
     gprop_val = xcb.xcb_get_property_value
+    gprop_val_len = xcb.xcb_get_property_value_length
     qtree = xcb.xcb_query_tree
     qtree_rep = xcb.xcb_query_tree_reply
     qtree_ch = xcb.xcb_query_tree_children
+    qtree_ch_len = xcb.xcb_query_tree_children_length
     flush = xcb.xcb_flush
     free = libc.free
-    str_at = ctypes.string_at
-
-    # Round-trip 1: pipeline EWMH client lists, root WM_NAME, and direct root children.
-    c_cl = gprop(xconn, 0, root, atom_cl, _XCB_PROP_TYPE_ANY, 0, 4096) if atom_cl else None
-    c_cls = gprop(xconn, 0, root, atom_cls, _XCB_PROP_TYPE_ANY, 0, 4096) if atom_cls else None
-    c_rn = gprop(xconn, 0, root, _XA_WM_NAME, _XCB_PROP_TYPE_ANY, 0, 1024)
-    c_rt = qtree(xconn, root)
-    flush(xconn)
+    max_wins = _MAX_X11_SCAN_WINDOWS
+    max_name_words = _MAX_WM_NAME_BYTES // 4
 
     found: list[str] = []
     seen: set[int] = {root}
-    candidates: list[int] = []
-    has_ewmh_clients = False
+    frontier: list[int] = [root]
+    is_root_pass = True
 
-    for c_list in (c_cl, c_cls):
-        if c_list is None:
-            continue
-        rl = gprop_rep(xconn, c_list, None)
-        if rl:
-            try:
-                vlen = int(rl.contents.value_len)
-                if vlen > 0 and int(rl.contents.format) == 32:
-                    has_ewmh_clients = True
-                    arr = ctypes.cast(gprop_val(rl), ctypes.POINTER(ctypes.c_uint32))
-                    for i in range(min(vlen, 4096)):
-                        win = int(arr[i])
-                        if win not in seen and len(seen) < 4096:
-                            seen.add(win)
-                            candidates.append(win)
-            finally:
-                free(rl)
-
-    rn = gprop_rep(xconn, c_rn, None)
-    if rn:
-        try:
-            vlen = int(rn.contents.value_len)
-            if vlen > 0 and int(rn.contents.format) == 8:
-                if _is_hud_title_bytes(str_at(gprop_val(rn), vlen)):
-                    found.append(str(root))
-        finally:
-            free(rn)
-
-    rt = qtree_rep(xconn, c_rt, None)
-    if not rt:
-        raise RuntimeError("xcb_query_tree(root) failed")
-    root_children: list[int] = []
-    try:
-        nchildren = int(rt.contents.children_len)
-        if nchildren > 0:
-            ch = qtree_ch(rt)
-            for i in range(nchildren):
-                win = int(ch[i])
-                if win not in seen and len(seen) < 4096:
-                    seen.add(win)
-                    root_children.append(win)
-                    candidates.append(win)
-    finally:
-        free(rt)
-
-    if has_ewmh_clients:
-        # Round-trip 2: single pipelined WM_NAME batch over EWMH clients + direct root children.
-        ncs = [gprop(xconn, 0, win, _XA_WM_NAME, _XCB_PROP_TYPE_ANY, 0, 1024) for win in candidates]
+    while frontier:
+        tcs = [qtree(xconn, win) for win in frontier]
+        ncs = [gprop(xconn, 0, win, _XA_WM_NAME, _XCB_PROP_TYPE_ANY, 0, max_name_words) for win in frontier]
         flush(xconn)
-        for win, nc in zip(candidates, ncs):
+        nxt: list[int] = []
+        for win, tc, nc in zip(frontier, tcs, ncs):
+            tr = qtree_rep(xconn, tc, None)
+            if tr:
+                try:
+                    ch, nchildren = _read_xcb_query_tree_children(tr, qtree_ch, qtree_ch_len)
+                    for i in range(nchildren):
+                        cw = int(ch[i])
+                        if cw not in seen:
+                            if len(seen) >= max_wins:
+                                raise RuntimeError(
+                                    f"{HUD_EXCLUSION_INCOMPLETE}: X11 window tree exceeded scan limit"
+                                )
+                            seen.add(cw)
+                            nxt.append(cw)
+                finally:
+                    free(tr)
+            elif is_root_pass:
+                raise RuntimeError("xcb_query_tree(root) failed")
             nr = gprop_rep(xconn, nc, None)
             if nr:
                 try:
-                    vlen = int(nr.contents.value_len)
-                    if vlen > 0 and int(nr.contents.format) == 8:
-                        if _is_hud_title_bytes(str_at(gprop_val(nr), vlen)):
-                            found.append(str(win))
+                    raw = _read_xcb_wm_name_bytes(nr, gprop_val, gprop_val_len)
+                    if raw and _is_hud_title_bytes(raw):
+                        found.append(str(win))
                 finally:
                     free(nr)
-    else:
-        # Non-EWMH display (e.g. Xvfb): level-pipelined full-tree BFS.
-        frontier = root_children
-        while frontier:
-            tcs = [qtree(xconn, win) for win in frontier] if len(seen) < 4096 else [None] * len(frontier)
-            ncs = [gprop(xconn, 0, win, _XA_WM_NAME, _XCB_PROP_TYPE_ANY, 0, 1024) for win in frontier]
-            flush(xconn)
-            nxt: list[int] = []
-            for win, tc, nc in zip(frontier, tcs, ncs):
-                if tc is not None:
-                    tr = qtree_rep(xconn, tc, None)
-                    if tr:
-                        try:
-                            nchildren = int(tr.contents.children_len)
-                            if nchildren > 0:
-                                ch = qtree_ch(tr)
-                                for i in range(nchildren):
-                                    cw = int(ch[i])
-                                    if cw not in seen and len(seen) < 4096:
-                                        seen.add(cw)
-                                        nxt.append(cw)
-                        finally:
-                            free(tr)
-                nr = gprop_rep(xconn, nc, None)
-                if nr:
-                    try:
-                        vlen = int(nr.contents.value_len)
-                        if vlen > 0 and int(nr.contents.format) == 8:
-                            if _is_hud_title_bytes(str_at(gprop_val(nr), vlen)):
-                                found.append(str(win))
-                    finally:
-                        free(nr)
-            frontier = nxt
+        if xcb.xcb_connection_has_error(xconn):
+            raise RuntimeError("XCB connection error during HUD discovery")
+        is_root_pass = False
+        frontier = nxt
 
-    if xcb.xcb_connection_has_error(xconn):
-        raise RuntimeError("XCB connection error during HUD discovery")
     return found
 
 
@@ -527,10 +478,14 @@ def discover_x11_hud_ids() -> list[str]:
                 found: list[str] = []
                 stack = [int(root)]
                 seen: set[int] = set()
-                while stack and len(seen) < 4096:
+                while stack:
                     win = stack.pop()
                     if win in seen:
                         continue
+                    if len(seen) >= _MAX_X11_SCAN_WINDOWS:
+                        raise RuntimeError(
+                            f"{HUD_EXCLUSION_INCOMPLETE}: X11 window tree exceeded scan limit"
+                        )
                     seen.add(win)
                     name = ctypes.c_char_p()
                     if x11.XFetchName(display, win, ctypes.byref(name)):
@@ -559,9 +514,9 @@ def discover_x11_hud_ids() -> list[str]:
                         if children:
                             x11.XFree(children)
                 return found
-            except Exception:
+            except Exception as exc:
                 _close_x11_conn()
-                if attempt == 1:
+                if attempt == 1 or "exceeded scan limit" in str(exc):
                     raise
     return []
 
