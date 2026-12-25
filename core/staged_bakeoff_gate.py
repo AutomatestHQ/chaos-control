@@ -6,22 +6,43 @@ Clean-room implementation (0 upstream lines copied; MAX_APPROVALS = 1 invariant)
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
-from core.safe_fs import atomic_write_regular_file, read_regular_file
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+from core.safe_fs import atomic_write_regular_file, open_regular_write
 
 MAX_APPROVALS: int = 1
 MID_RUN_APPROVALS_ALLOWED: int = 0
 POST_RUN_APPROVALS_ALLOWED: int = 0
 
 _MAX_LEDGER_BYTES: int = 512 * 1024
-_DESTRUCTIVE_GIT_FLAGS = frozenset({"--hard", "--force", "-f", "-D", "clean"})
+_MAX_COST_CENTS: int = (1 << 63) - 1
+_DESTRUCTIVE_GIT_FLAGS = frozenset(
+    {"--hard", "--force", "-f", "-D", "clean", "--force-with-lease", "--force-if-includes"}
+)
 _ACTIVE_JOB_STATES = frozenset({"pending", "processing", "queued", "running"})
+_EXEC_WRAPPERS = frozenset({"env", "command", "nice", "nohup", "timeout", "sudo", "stdbuf", "ionice", "builtin"})
+_SHELL_LAUNCHERS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "ash", "csh", "tcsh", "fish"})
+_WORKSPACE_ENV_VARS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "HOME", "PWD"})
+
+
+def _current_euid() -> int | None:
+    if hasattr(os, "geteuid"):
+        return os.geteuid()
+    if hasattr(os, "getuid"):
+        return os.getuid()
+    return None
 
 
 @dataclass(frozen=True)
@@ -61,7 +82,14 @@ def compile_two_gate_bakeoff_plan(
     clean_id = str(campaign_id or "").strip()
     if not clean_id:
         raise ValueError("CAMPAIGN_ID_EMPTY")
-    if isinstance(max_list_cost_cents, bool) or not isinstance(max_list_cost_cents, int) or max_list_cost_cents <= 0:
+    if isinstance(requested_stages, (str, bytes)):
+        raise ValueError("REQUESTED_STAGES_MUST_BE_SEQUENCE")
+    if (
+        isinstance(max_list_cost_cents, bool)
+        or not isinstance(max_list_cost_cents, int)
+        or max_list_cost_cents <= 0
+        or max_list_cost_cents > _MAX_COST_CENTS
+    ):
         raise ValueError("MAX_LIST_COST_CENTS_MUST_BE_POSITIVE_INT")
     if isinstance(requested_human_gates, bool) or not isinstance(requested_human_gates, int) or requested_human_gates < 0:
         raise ValueError("INVALID_REQUESTED_HUMAN_GATES")
@@ -95,42 +123,123 @@ class IdempotentJobLedger:
     while an existing prediction_id is pending/processing and enforcing integer-cent caps."""
 
     def __init__(self, ledger_path: Path, *, max_list_cost_cents: int) -> None:
-        if isinstance(max_list_cost_cents, bool) or not isinstance(max_list_cost_cents, int) or max_list_cost_cents <= 0:
+        if (
+            isinstance(max_list_cost_cents, bool)
+            or not isinstance(max_list_cost_cents, int)
+            or max_list_cost_cents <= 0
+            or max_list_cost_cents > _MAX_COST_CENTS
+        ):
             raise ValueError("MAX_LIST_COST_CENTS_MUST_BE_POSITIVE_INT")
         self._path = Path(ledger_path)
+        self._lock_path = self._path.with_name(f".{self._path.name}.lock")
         self._max_cost = max_list_cost_cents
         self._state = self._load()
 
-    def _load(self) -> dict[str, Any]:
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        if fcntl is None or os.name != "posix":
+            yield
+            return
+        parent = self._lock_path.parent
+        if not os.path.lexists(parent):
+            parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        else:
+            pst = os.lstat(parent)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                raise ValueError("LEDGER_PARENT_INVALID")
+        lfd = open_regular_write(self._lock_path, mode=0o600)
         try:
-            st = os.lstat(self._path)
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+
+    def _load(self) -> dict[str, Any]:
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open(self._path, flags)
         except FileNotFoundError:
             return {"spent_cents": 0, "jobs": {}}
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError("LEDGER_SYMLINK_FORBIDDEN")
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("LEDGER_NOT_REGULAR")
-        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
-            raise ValueError("LEDGER_PERMISSIONS_TOO_LOOSE")
-        raw = read_regular_file(self._path, limit=_MAX_LEDGER_BYTES)
-        if raw is None:
-            raise ValueError("LEDGER_UNREADABLE_OR_TOO_LARGE")
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+                raise ValueError("LEDGER_SYMLINK_FORBIDDEN") from exc
+            if exc.errno in (errno.EISDIR, errno.ENXIO, errno.ENOTDIR):
+                raise ValueError("LEDGER_NOT_REGULAR") from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("LEDGER_NOT_REGULAR")
+            uid = _current_euid()
+            if uid is not None and st.st_uid != uid:
+                raise ValueError("LEDGER_OWNER_MISMATCH")
+            if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o600:
+                raise ValueError("LEDGER_PERMISSIONS_TOO_LOOSE")
+            if st.st_size > _MAX_LEDGER_BYTES:
+                raise ValueError("LEDGER_UNREADABLE_OR_TOO_LARGE")
+            chunks: list[bytes] = []
+            total = 0
+            while total <= _MAX_LEDGER_BYTES:
+                chunk = os.read(fd, min(65536, _MAX_LEDGER_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > _MAX_LEDGER_BYTES:
+                raise ValueError("LEDGER_UNREADABLE_OR_TOO_LARGE")
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("LEDGER_CORRUPT")
         spent = data.get("spent_cents", 0)
         jobs = data.get("jobs", {})
-        if isinstance(spent, bool) or not isinstance(spent, int) or spent < 0:
+        if isinstance(spent, bool) or not isinstance(spent, int) or spent < 0 or spent > _MAX_COST_CENTS:
             raise ValueError("LEDGER_CORRUPT")
         if not isinstance(jobs, dict):
             raise ValueError("LEDGER_CORRUPT")
+        validated_jobs: dict[str, dict[str, Any]] = {}
+        for k, v in jobs.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, dict):
+                raise ValueError("LEDGER_CORRUPT")
+            j_cost = v.get("cost_cents")
+            j_status = v.get("status")
+            j_pred = v.get("prediction_id")
+            if (
+                isinstance(j_cost, bool)
+                or not isinstance(j_cost, int)
+                or j_cost < 0
+                or j_cost > _MAX_COST_CENTS
+                or not isinstance(j_status, str)
+                or not j_status.strip()
+                or not isinstance(j_pred, str)
+                or not j_pred.strip()
+            ):
+                raise ValueError("LEDGER_CORRUPT")
+            validated_jobs[k.strip()] = {
+                "prediction_id": j_pred.strip(),
+                "status": j_status.strip(),
+                "cost_cents": j_cost,
+            }
         return {
             "spent_cents": spent,
-            "jobs": dict(jobs),
+            "jobs": validated_jobs,
         }
 
     def _save_atomic_0600(self) -> None:
         payload = json.dumps(self._state, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+        if len(payload) > _MAX_LEDGER_BYTES:
+            raise ValueError("LEDGER_TOO_LARGE")
         atomic_write_regular_file(self._path, payload, mode=0o600, parent_mode=0o700)
 
     def authorize_submission(self, job_key: str, prediction_id: str, estimated_cost_cents: int) -> dict[str, Any]:
@@ -138,46 +247,60 @@ class IdempotentJobLedger:
             raise ValueError("INVALID_JOB_KEY")
         if not isinstance(prediction_id, str) or not prediction_id.strip():
             raise ValueError("INVALID_PREDICTION_ID")
-        if isinstance(estimated_cost_cents, bool) or not isinstance(estimated_cost_cents, int) or estimated_cost_cents < 0:
+        if (
+            isinstance(estimated_cost_cents, bool)
+            or not isinstance(estimated_cost_cents, int)
+            or estimated_cost_cents < 0
+            or estimated_cost_cents > _MAX_COST_CENTS
+        ):
             raise ValueError("INVALID_ESTIMATED_COST_CENTS")
-        existing = self._state["jobs"].get(job_key)
-        if isinstance(existing, dict) and str(existing.get("status", "")).lower() in _ACTIVE_JOB_STATES:
-            return {
-                "allowed": False,
-                "reason": "DUPLICATE_INFLIGHT_JOB_BLOCKED",
-                "existing_prediction_id": existing.get("prediction_id"),
-                "spent_cents": self._state["spent_cents"],
+        clean_key = job_key.strip()
+        clean_pred = prediction_id.strip()
+        with self._locked():
+            self._state = self._load()
+            existing = self._state["jobs"].get(clean_key)
+            if isinstance(existing, dict) and str(existing.get("status", "")).lower() in _ACTIVE_JOB_STATES:
+                return {
+                    "allowed": False,
+                    "reason": "DUPLICATE_INFLIGHT_JOB_BLOCKED",
+                    "existing_prediction_id": existing.get("prediction_id"),
+                    "spent_cents": self._state["spent_cents"],
+                }
+            projected = int(self._state["spent_cents"]) + estimated_cost_cents
+            if projected > self._max_cost or projected > _MAX_COST_CENTS:
+                return {
+                    "allowed": False,
+                    "reason": "BUDGET_CAP_EXCEEDED",
+                    "projected_cents": projected,
+                    "max_list_cost_cents": self._max_cost,
+                }
+            self._state["spent_cents"] = projected
+            self._state["jobs"][clean_key] = {
+                "prediction_id": clean_pred,
+                "status": "processing",
+                "cost_cents": estimated_cost_cents,
             }
-        projected = int(self._state["spent_cents"]) + estimated_cost_cents
-        if projected > self._max_cost:
+            self._save_atomic_0600()
             return {
-                "allowed": False,
-                "reason": "BUDGET_CAP_EXCEEDED",
-                "projected_cents": projected,
-                "max_list_cost_cents": self._max_cost,
+                "allowed": True,
+                "reason": "AUTHORIZED",
+                "prediction_id": clean_pred,
+                "spent_cents": projected,
             }
-        self._state["spent_cents"] = projected
-        self._state["jobs"][job_key] = {
-            "prediction_id": prediction_id,
-            "status": "processing",
-            "cost_cents": estimated_cost_cents,
-        }
-        self._save_atomic_0600()
-        return {
-            "allowed": True,
-            "reason": "AUTHORIZED",
-            "prediction_id": prediction_id,
-            "spent_cents": projected,
-        }
 
     def mark_terminal(self, job_key: str, status: str) -> None:
-        if job_key not in self._state["jobs"]:
-            raise KeyError(job_key)
+        if not isinstance(job_key, str) or not job_key.strip():
+            raise ValueError("INVALID_JOB_KEY")
+        clean_key = job_key.strip()
         norm = str(status).strip().lower()
         if not norm or norm in _ACTIVE_JOB_STATES:
             raise ValueError("EXPECTED_TERMINAL_STATUS")
-        self._state["jobs"][job_key]["status"] = norm
-        self._save_atomic_0600()
+        with self._locked():
+            self._state = self._load()
+            if clean_key not in self._state["jobs"]:
+                raise KeyError(clean_key)
+            self._state["jobs"][clean_key]["status"] = norm
+            self._save_atomic_0600()
 
 
 def _is_within_workspace(candidate: Path, base: Path) -> bool:
@@ -188,6 +311,250 @@ def _is_within_workspace(candidate: Path, base: Path) -> bool:
         return False
 
 
+def _resolve_path_token(raw_tok: str, current_dir: Path) -> Path:
+    expanded = os.path.expanduser(raw_tok)
+    p = Path(expanded)
+    return p.resolve() if p.is_absolute() else (current_dir / p).resolve()
+
+
+def _check_env_assignment(token: str, effective_dir: Path, base: Path) -> bool:
+    """Return True if a workspace-sensitive env assignment escapes workspace."""
+    key, _, val = token.partition("=")
+    if key not in _WORKSPACE_ENV_VARS:
+        return False
+    if not val.strip():
+        return True
+    resolved = _resolve_path_token(val, effective_dir)
+    return not _is_within_workspace(resolved, base)
+
+
+def _unwrap_exec_wrappers(
+    argv: list[str],
+    effective_dir: Path,
+    base: Path,
+) -> tuple[list[str], Path, bool, bool]:
+    """Unwrap env/command/nice/nohup/timeout/sudo/stdbuf/ionice/builtin wrappers.
+
+    Returns (inner_argv, effective_dir, escaped_workspace, wrapper_shell_risk).
+    """
+    rem = list(argv)
+    escaped = False
+    shell_risk = False
+    max_hops = 16
+    hops = 0
+
+    while rem and hops < max_hops:
+        hops += 1
+        # Leading KEY=VALUE assignments
+        if "=" in rem[0] and rem[0].split("=", 1)[0].isidentifier():
+            if _check_env_assignment(rem[0], effective_dir, base):
+                escaped = True
+            rem = rem[1:]
+            continue
+
+        head = Path(rem[0]).name
+        if head not in _EXEC_WRAPPERS:
+            break
+
+        if head == "env":
+            j = 1
+            while j < len(rem):
+                tok = rem[j]
+                if tok == "--":
+                    j += 1
+                    break
+                if tok in ("-C", "--chdir"):
+                    if j + 1 >= len(rem) or not rem[j + 1].strip():
+                        escaped = True
+                        j += 1
+                    else:
+                        effective_dir = _resolve_path_token(rem[j + 1], effective_dir)
+                        if not _is_within_workspace(effective_dir, base):
+                            escaped = True
+                        j += 2
+                    continue
+                if tok.startswith("-C") and len(tok) > 2:
+                    val = tok[2:]
+                    if not val.strip():
+                        escaped = True
+                    else:
+                        effective_dir = _resolve_path_token(val, effective_dir)
+                        if not _is_within_workspace(effective_dir, base):
+                            escaped = True
+                    j += 1
+                    continue
+                if tok.startswith("--chdir="):
+                    val = tok.split("=", 1)[1]
+                    if not val.strip():
+                        escaped = True
+                    else:
+                        effective_dir = _resolve_path_token(val, effective_dir)
+                        if not _is_within_workspace(effective_dir, base):
+                            escaped = True
+                    j += 1
+                    continue
+                if tok in ("-S", "--split-string") or tok.startswith("--split-string="):
+                    shell_risk = True
+                    j += 2 if tok in ("-S", "--split-string") else 1
+                    continue
+                if tok in ("-u", "--unset"):
+                    j += 2
+                    continue
+                if tok.startswith("-"):
+                    j += 1
+                    continue
+                if "=" in tok and tok.split("=", 1)[0].isidentifier():
+                    if _check_env_assignment(tok, effective_dir, base):
+                        escaped = True
+                    j += 1
+                    continue
+                break
+            rem = rem[j:]
+            continue
+
+        if head == "sudo":
+            j = 1
+            while j < len(rem):
+                tok = rem[j]
+                if tok == "--":
+                    j += 1
+                    break
+                if tok in ("-D", "--chdir"):
+                    if j + 1 >= len(rem) or not rem[j + 1].strip():
+                        escaped = True
+                        j += 1
+                    else:
+                        effective_dir = _resolve_path_token(rem[j + 1], effective_dir)
+                        if not _is_within_workspace(effective_dir, base):
+                            escaped = True
+                        j += 2
+                    continue
+                if tok.startswith("--chdir="):
+                    val = tok.split("=", 1)[1]
+                    if not val.strip():
+                        escaped = True
+                    else:
+                        effective_dir = _resolve_path_token(val, effective_dir)
+                        if not _is_within_workspace(effective_dir, base):
+                            escaped = True
+                    j += 1
+                    continue
+                if tok in ("-u", "-g", "-h", "-p", "-r", "-t", "-C", "-T", "-R"):
+                    j += 2
+                    continue
+                if tok.startswith("-"):
+                    j += 1
+                    continue
+                if "=" in tok and tok.split("=", 1)[0].isidentifier():
+                    if _check_env_assignment(tok, effective_dir, base):
+                        escaped = True
+                    j += 1
+                    continue
+                break
+            rem = rem[j:]
+            continue
+
+        if head == "timeout":
+            j = 1
+            while j < len(rem):
+                tok = rem[j]
+                if tok == "--":
+                    j += 1
+                    break
+                if tok in ("-k", "--kill-after", "-s", "--signal"):
+                    j += 2
+                    continue
+                if tok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            if j < len(rem):
+                j += 1  # skip DURATION positional argument
+            rem = rem[j:]
+            continue
+
+        if head == "nice":
+            j = 1
+            while j < len(rem):
+                tok = rem[j]
+                if tok == "--":
+                    j += 1
+                    break
+                if tok in ("-n", "--adjustment"):
+                    j += 2
+                    continue
+                if tok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            rem = rem[j:]
+            continue
+
+        if head == "stdbuf":
+            j = 1
+            while j < len(rem):
+                tok = rem[j]
+                if tok == "--":
+                    j += 1
+                    break
+                if tok in ("-i", "-o", "-e", "--input", "--output", "--error"):
+                    j += 2
+                    continue
+                if tok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            rem = rem[j:]
+            continue
+
+        if head == "ionice":
+            j = 1
+            while j < len(rem):
+                tok = rem[j]
+                if tok == "--":
+                    j += 1
+                    break
+                if tok in ("-c", "-n", "-p", "-P", "-u", "--class", "--classdata"):
+                    j += 2
+                    continue
+                if tok.startswith("-"):
+                    j += 1
+                    continue
+                break
+            rem = rem[j:]
+            continue
+
+        # command, builtin, nohup
+        j = 1
+        while j < len(rem):
+            tok = rem[j]
+            if tok == "--":
+                j += 1
+                break
+            if tok.startswith("-"):
+                j += 1
+                continue
+            break
+        rem = rem[j:]
+
+    return rem, effective_dir, escaped, shell_risk
+
+
+def _is_shell_c_invocation(rem: list[str]) -> bool:
+    if not rem:
+        return False
+    if Path(rem[0]).name not in _SHELL_LAUNCHERS:
+        return False
+    for tok in rem[1:]:
+        if tok == "--":
+            break
+        if tok in ("-c", "--command"):
+            return True
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            return True
+    return False
+
+
 def preview_blast_radius(
     argv_steps: Sequence[Sequence[str]],
     workspace_root: Path,
@@ -196,6 +563,7 @@ def preview_blast_radius(
     APPROVE_ONCE digests (clean-room adaptation of blast-radius CWD/git -C tracking)."""
     base = Path(workspace_root).resolve()
     cwd = base
+    cwd_unknown = False
     risk_flags: list[str] = []
     resolved_steps: list[dict[str, Any]] = []
 
@@ -203,60 +571,163 @@ def preview_blast_radius(
         argv = [str(tok) for tok in raw_argv]
         if not argv:
             continue
-        cmd_name = Path(argv[0]).name
-        effective_dir = cwd
-        outside_workspace = False
 
-        if argv[0] == "cd":
-            if len(argv) < 2 or argv[1].startswith("~"):
-                target_dir = Path(os.path.expanduser(argv[1] if len(argv) >= 2 else "~")).resolve()
-            else:
-                target_dir = (cwd / argv[1]).resolve()
-            cwd = target_dir
-            effective_dir = cwd
-            if not _is_within_workspace(effective_dir, base):
-                outside_workspace = True
-        elif cmd_name == "git":
-            i = 1
-            while i < len(argv):
-                tok = argv[i]
-                if tok == "--":
+        rem, effective_dir, wrapper_escaped, wrapper_shell_risk = _unwrap_exec_wrappers(argv, cwd, base)
+        outside_workspace = cwd_unknown or wrapper_escaped or not _is_within_workspace(effective_dir, base)
+        destructive_git = False
+        unsafe_git_config = False
+        shell_launcher = wrapper_shell_risk or _is_shell_c_invocation(rem)
+
+        if rem:
+            cmd_name = Path(rem[0]).name
+            if cmd_name == "cd":
+                j = 1
+                while j < len(rem):
+                    tok = rem[j]
+                    if tok == "--":
+                        j += 1
+                        break
+                    if tok != "-" and tok.startswith("-") and not tok.startswith("--") and set(tok[1:]).issubset({"L", "P", "e", "@"}):
+                        j += 1
+                        continue
                     break
-                if tok == "-C" and i + 1 < len(argv):
-                    effective_dir = (effective_dir / argv[i + 1]).resolve()
+                pos = rem[j:]
+                if not pos:
+                    target_dir = Path(os.path.expanduser("~")).resolve()
+                    cwd = target_dir
+                    effective_dir = cwd
+                    cwd_unknown = False
                     if not _is_within_workspace(effective_dir, base):
                         outside_workspace = True
-                    i += 2
-                    continue
-                if tok.startswith("-C") and len(tok) > 2:
-                    effective_dir = (effective_dir / tok[2:]).resolve()
+                elif pos[0] == "-":
+                    cwd_unknown = True
+                    outside_workspace = True
+                else:
+                    target_dir = _resolve_path_token(pos[0], effective_dir)
+                    cwd = target_dir
+                    effective_dir = cwd
+                    cwd_unknown = False
                     if not _is_within_workspace(effective_dir, base):
                         outside_workspace = True
+            elif cmd_name == "git":
+                subcmd: str | None = None
+                subcmd_args: list[str] = []
+                i = 1
+                while i < len(rem):
+                    tok = rem[i]
+                    if subcmd is not None:
+                        subcmd_args.append(tok)
+                        i += 1
+                        continue
+                    if tok == "--":
+                        i += 1
+                        continue
+                    if tok == "-C":
+                        if i + 1 >= len(rem) or not rem[i + 1].strip():
+                            outside_workspace = True
+                            i += 1
+                        else:
+                            effective_dir = _resolve_path_token(rem[i + 1], effective_dir)
+                            if not _is_within_workspace(effective_dir, base):
+                                outside_workspace = True
+                            i += 2
+                        continue
+                    if tok.startswith("-C") and len(tok) > 2:
+                        val = tok[2:]
+                        if not val.strip():
+                            outside_workspace = True
+                        else:
+                            effective_dir = _resolve_path_token(val, effective_dir)
+                            if not _is_within_workspace(effective_dir, base):
+                                outside_workspace = True
+                        i += 1
+                        continue
+                    if tok in ("--git-dir", "--work-tree"):
+                        if i + 1 >= len(rem) or not rem[i + 1].strip():
+                            outside_workspace = True
+                            i += 1
+                        else:
+                            extra_dir = _resolve_path_token(rem[i + 1], effective_dir)
+                            if not _is_within_workspace(extra_dir, base):
+                                outside_workspace = True
+                            i += 2
+                        continue
+                    if tok.startswith(("--git-dir=", "--work-tree=")):
+                        extra_val = tok.split("=", 1)[1]
+                        if not extra_val.strip():
+                            outside_workspace = True
+                        else:
+                            extra_dir = _resolve_path_token(extra_val, effective_dir)
+                            if not _is_within_workspace(extra_dir, base):
+                                outside_workspace = True
+                        i += 1
+                        continue
+                    if tok in ("-c", "--config") or tok.startswith("-c") and len(tok) > 2 or tok.startswith("--config="):
+                        if tok in ("-c", "--config"):
+                            if i + 1 >= len(rem):
+                                unsafe_git_config = True
+                                i += 1
+                                continue
+                            kv = rem[i + 1]
+                            i += 2
+                        elif tok.startswith("--config="):
+                            kv = tok.split("=", 1)[1]
+                            i += 1
+                        else:
+                            kv = tok[2:]
+                            i += 1
+                        cfg_key, has_eq, cfg_val = kv.partition("=")
+                        cfg_key_low = cfg_key.strip().lower()
+                        if not cfg_key_low:
+                            unsafe_git_config = True
+                        elif cfg_key_low == "core.worktree":
+                            if not has_eq or not cfg_val.strip():
+                                outside_workspace = True
+                            else:
+                                wt_dir = _resolve_path_token(cfg_val, effective_dir)
+                                if not _is_within_workspace(wt_dir, base):
+                                    outside_workspace = True
+                        elif cfg_key_low.startswith("alias."):
+                            unsafe_git_config = True
+                            if cfg_val.lstrip().startswith("!"):
+                                destructive_git = True
+                        elif cfg_key_low in ("core.sshcommand", "core.fsmonitor"):
+                            unsafe_git_config = True
+                        continue
+                    if tok.startswith("-"):
+                        i += 1
+                        continue
+                    subcmd = tok.lower()
                     i += 1
-                    continue
-                if tok in ("--git-dir", "--work-tree") and i + 1 < len(argv):
-                    extra_dir = (effective_dir / argv[i + 1]).resolve()
-                    if not _is_within_workspace(extra_dir, base):
-                        outside_workspace = True
-                    i += 2
-                    continue
-                if tok.startswith(("--git-dir=", "--work-tree=")):
-                    extra_val = tok.split("=", 1)[1]
-                    extra_dir = (effective_dir / extra_val).resolve()
-                    if not _is_within_workspace(extra_dir, base):
-                        outside_workspace = True
-                i += 1
-            if not _is_within_workspace(effective_dir, base):
-                outside_workspace = True
-        else:
-            if not _is_within_workspace(effective_dir, base):
-                outside_workspace = True
+
+                if subcmd == "clean":
+                    destructive_git = True
+
+                after_dd = False
+                for tok in subcmd_args:
+                    if tok == "--":
+                        after_dd = True
+                        continue
+                    if after_dd:
+                        continue
+                    if tok in _DESTRUCTIVE_GIT_FLAGS or tok.startswith("--force-with-lease="):
+                        destructive_git = True
+                    elif subcmd in ("push", "branch") and tok == "--delete":
+                        destructive_git = True
+                    elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                        if "f" in tok[1:] or "D" in tok[1:]:
+                            destructive_git = True
+                    elif subcmd == "push" and not tok.startswith("-") and (tok.startswith("+") or tok.startswith(":")):
+                        destructive_git = True
 
         if outside_workspace:
             risk_flags.append(f"STEP_{idx}_ESCAPES_WORKSPACE")
-
-        if cmd_name == "git" and any(tok in _DESTRUCTIVE_GIT_FLAGS for tok in argv[1:]):
+        if destructive_git:
             risk_flags.append(f"STEP_{idx}_DESTRUCTIVE_GIT")
+        if unsafe_git_config:
+            risk_flags.append(f"STEP_{idx}_UNSAFE_GIT_CONFIG")
+        if shell_launcher:
+            risk_flags.append(f"STEP_{idx}_SHELL_LAUNCHER")
 
         resolved_steps.append(
             {
@@ -283,11 +754,13 @@ def classify_virtual_display_secure_transition(
     (SECURE_SURFACE_PROTECTED / empty_or_canvas while main_display_state == 2) without
     waking physical Display 0."""
     for idx, step in enumerate(step_results):
-        err = str(step.get("error_code") or step.get("status") or "")
+        err_code = str(step.get("error_code") or "")
+        status_val = str(step.get("status") or "")
         tree_state = str(step.get("tree_state") or "")
         main_disp = step.get("main_display_state")
         if (
-            "SECURE_SURFACE_PROTECTED" in err
+            "SECURE_SURFACE_PROTECTED" in err_code
+            or "SECURE_SURFACE_PROTECTED" in status_val
             or (
                 tree_state == "empty_or_canvas"
                 and not isinstance(main_disp, bool)

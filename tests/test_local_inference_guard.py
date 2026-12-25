@@ -29,6 +29,8 @@ class LocalInferenceGuardTest(unittest.TestCase):
             write_seqlock_snapshot(p, snap)
             self.assertEqual(0o600, os.stat(p).st_mode & 0o777)
             self.assertEqual(snap, read_seqlock_snapshot(p))
+            # P1-2: max_loads=1 cannot verify seq1==seq2 stability -> returns None
+            self.assertIsNone(read_seqlock_snapshot(p, max_loads=1))
             p.write_text(json.dumps({**snap.to_payload(), "seq": 3}), encoding="utf-8")
             os.chmod(p, 0o600)
             self.assertIsNone(read_seqlock_snapshot(p))
@@ -37,20 +39,42 @@ class LocalInferenceGuardTest(unittest.TestCase):
             self.assertIsNone(read_seqlock_snapshot(p))
             with self.assertRaises(ValueError):
                 write_seqlock_snapshot(p, CompositorSnapshot(False, 4100, 72, True, "deadbeef", "native"))  # type: ignore[arg-type]
+            # P1-2: non-bool native_mtp, non-str prefix_slot_sha256, oversized payload rejected
+            with self.assertRaises(ValueError):
+                write_seqlock_snapshot(p, CompositorSnapshot(2, 4100, 72, 1, "deadbeef", "native"))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                write_seqlock_snapshot(p, CompositorSnapshot(2, 4100, 72, True, 12345, "native"))  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                write_seqlock_snapshot(p, CompositorSnapshot(2, 4100, 72, True, "x" * 20000, "native"))
 
     def test_unsafe_shm_channel_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             real = Path(tmp, "real")
             real.write_text("{}", encoding="utf-8")
-            os.chmod(real, 0o644)
-            with self.assertRaises(LocalInferenceGuardError) as ctx:
-                check_shm_channel_safe(real)
-            self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx.exception.code)
+            for bad_mode in (0o644, 0o700, 0o400):
+                os.chmod(real, bad_mode)
+                with self.assertRaises(LocalInferenceGuardError) as ctx:
+                    check_shm_channel_safe(real)
+                self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx.exception.code)
+            os.chmod(real, 0o600)
             link = Path(tmp, "link")
             link.symlink_to(real)
             with self.assertRaises(LocalInferenceGuardError) as ctx2:
                 check_shm_channel_safe(link)
             self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx2.exception.code)
+
+            # P1-2: parent dir checked when leaf absent (loose parent or symlink parent rejected)
+            loose_dir = Path(tmp, "loose_dir")
+            loose_dir.mkdir()
+            os.chmod(loose_dir, 0o755)
+            with self.assertRaises(LocalInferenceGuardError) as ctx3:
+                check_shm_channel_safe(loose_dir / "absent.seq")
+            self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx3.exception.code)
+            sym_dir = Path(tmp, "sym_dir")
+            sym_dir.symlink_to(loose_dir)
+            with self.assertRaises(LocalInferenceGuardError) as ctx4:
+                check_shm_channel_safe(sym_dir / "absent.seq")
+            self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx4.exception.code)
 
     def test_four_fail_closed_launch_guards(self) -> None:
         self.assertEqual(
@@ -89,6 +113,55 @@ class LocalInferenceGuardTest(unittest.TestCase):
         with self.assertRaises(LocalInferenceGuardError) as c6:
             validate_inference_launch(["llama-server", "-ngl", "99"], port=True, vram_estimate_mib=4000)  # type: ignore[arg-type]
         self.assertEqual(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, c6.exception.code)
+
+    def test_argv_host_port_ngl_and_mtp_bypasses_rejected(self) -> None:
+        # P0-1: argv --host / --port / -p bypasses
+        for bad_argv in (
+            ["llama-server", "-ngl", "99", "--host", "0.0.0.0"],
+            ["llama-server", "-ngl", "99", "--host=[::]"],
+            ["llama-server", "-ngl", "99", "--port", "18092"],
+            ["llama-server", "-ngl", "99", "--port=18092"],
+            ["llama-server", "-ngl", "99", "-p", "18092"],
+            ["llama-server", "-ngl", "99", "--port", "notaport"],
+            ["llama-server", "-ngl", "99", "--port"],
+            ["llama-server", "-ngl", "99", "--host"],
+            ["llama-server", "-ngl", "99", "\uff0d\uff0dhost", "0.0.0.0"],
+        ):
+            with self.assertRaises(LocalInferenceGuardError) as ctx:
+                validate_inference_launch(bad_argv, vram_estimate_mib=4000)
+            self.assertEqual(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, ctx.exception.code, f"failed on {bad_argv}")
+
+        # P0-2: last -ngl wins and -- stops flag parsing
+        for bad_ngl in (
+            ["llama-server", "-ngl", "99", "-ngl", "0"],
+            ["llama-server", "--n-gpu-layers=99", "--n-gpu-layers=0"],
+            ["llama-server", "--", "-ngl", "99"],
+            ["llama-server", "-ngl", "99", "-ngl", "bad"],
+            ["llama-server", "-ngl"],
+        ):
+            with self.assertRaises(LocalInferenceGuardError) as ctx:
+                validate_inference_launch(bad_ngl, vram_estimate_mib=4000)
+            self.assertEqual(MISSING_GPU_OFFLOAD_CAP_FORBIDDEN, ctx.exception.code, f"failed on {bad_ngl}")
+
+        # P1-1: expanded external draft flags with MTP
+        for draft_args in (
+            ["-md", "draft.gguf"],
+            ["--draft-max", "8"],
+            ["--draft-min", "2"],
+            ["--draft-p-min", "0.5"],
+            ["--n-gpu-layers-draft", "10"],
+            ["-ngld", "10"],
+            ["--draft-custom-opt", "1"],
+        ):
+            with self.assertRaises(LocalInferenceGuardError) as ctx:
+                validate_inference_launch(["llama-server", "-ngl", "99", "--mtp", *draft_args], vram_estimate_mib=4000)
+            self.assertEqual(DOUBLE_SPECULATION_MTP_FORBIDDEN, ctx.exception.code, f"failed on {draft_args}")
+
+        # Native --draft-mtp alone remains allowed
+        self.assertEqual(
+            "native",
+            validate_inference_launch(["llama-server", "-ngl", "99", "--draft-mtp"], vram_estimate_mib=4000),
+        )
 
 
 if __name__ == "__main__":

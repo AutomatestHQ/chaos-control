@@ -8,6 +8,7 @@ Clean-room implementation enforcing ADR-003/ADR-005 (MAX_APPROVALS = 1, 0 mid-ru
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
@@ -18,11 +19,20 @@ from pathlib import Path
 import stat
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from core.learning_engine import scrub_sensitive_telemetry
-from core.safe_fs import atomic_write_regular_file, read_regular_file
+from core.learning_engine import _scrub_locator_text, scrub_portfolio_payload
+from core.safe_fs import atomic_write_regular_file
 
 MAX_PORTFOLIO_VARIANTS = 4
 _MAX_STATE_BYTES = 512 * 1024
+_MAX_FROZEN_KEYS = 4096
+
+
+def _current_euid() -> int | None:
+    if hasattr(os, "geteuid"):
+        return os.geteuid()
+    if hasattr(os, "getuid"):
+        return os.getuid()
+    return None
 
 
 class SieveEvalMode(str, Enum):
@@ -45,7 +55,7 @@ class RecoveryVariant:
     hit_count: int = 0
 
     def __post_init__(self) -> None:
-        if not self.variant_id or not isinstance(self.variant_id, str):
+        if not isinstance(self.variant_id, str) or not self.variant_id.strip():
             raise ValueError("variant_id must be a non-empty string")
         if isinstance(self.cost_tier, bool) or not isinstance(self.cost_tier, int) or self.cost_tier < 0:
             raise ValueError("cost_tier must be a non-negative int")
@@ -61,14 +71,20 @@ class OrderedRecoveryPortfolio:
     def __init__(self, variants: Iterable[RecoveryVariant] = ()) -> None:
         by_id: dict[str, RecoveryVariant] = {}
         for v in variants:
-            clean_strat = scrub_sensitive_telemetry(dict(v.strategy))
-            by_id[v.variant_id] = RecoveryVariant(v.variant_id, v.cost_tier, clean_strat, v.hit_count)
+            clean_vid = _scrub_locator_text(v.variant_id.strip()).strip()
+            if not clean_vid:
+                raise ValueError("variant_id must be a non-empty string")
+            clean_strat = scrub_portfolio_payload(dict(v.strategy))
+            by_id[clean_vid] = RecoveryVariant(clean_vid, v.cost_tier, clean_strat, v.hit_count)
         ordered = sorted(by_id.values(), key=lambda x: (x.cost_tier, -x.hit_count, x.variant_id))
         self._variants: list[RecoveryVariant] = ordered[:MAX_PORTFOLIO_VARIANTS]
 
     @property
     def variants(self) -> list[RecoveryVariant]:
-        return list(self._variants)
+        return [
+            RecoveryVariant(v.variant_id, v.cost_tier, copy.deepcopy(v.strategy), v.hit_count)
+            for v in self._variants
+        ]
 
     def to_list(self) -> list[dict[str, Any]]:
         return [
@@ -76,7 +92,7 @@ class OrderedRecoveryPortfolio:
                 "variant_id": v.variant_id,
                 "cost_tier": v.cost_tier,
                 "hit_count": v.hit_count,
-                "strategy": v.strategy,
+                "strategy": copy.deepcopy(v.strategy),
             }
             for v in self._variants
         ]
@@ -92,8 +108,8 @@ class ResidualIntentSieve:
 
     @property
     def witness_set_sha256(self) -> str:
-        joined = "\n".join(sorted(self.frozen_keys))
-        return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+        canonical = json.dumps(sorted(self.frozen_keys), separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def choose_intents(self, all_keys: Sequence[str], mode: SieveEvalMode) -> list[str]:
         keys = [str(k) for k in all_keys]
@@ -104,12 +120,22 @@ class ResidualIntentSieve:
         return keys
 
     def record_outcomes(self, outcomes: Mapping[str, bool], *, mode: SieveEvalMode) -> dict[str, Any]:
+        for k, ok in outcomes.items():
+            if not isinstance(k, str):
+                raise ValueError("outcome key must be a string")
+            if not isinstance(ok, bool):
+                raise ValueError(f"outcome for {k!r} must be a bool")
         self.evals_run += len(outcomes)
         if mode is SieveEvalMode.PROMOTION_GATE:
-            self.frozen_keys = {k for k, ok in outcomes.items() if ok}
+            next_frozen = {k for k, ok in outcomes.items() if ok}
+            if len(next_frozen) > _MAX_FROZEN_KEYS:
+                raise ValueError(f"frozen_keys cap exceeded ({len(next_frozen)} > {_MAX_FROZEN_KEYS})")
+            self.frozen_keys = next_frozen
         else:
             for k, ok in outcomes.items():
                 if ok:
+                    if k not in self.frozen_keys and len(self.frozen_keys) >= _MAX_FROZEN_KEYS:
+                        raise ValueError(f"frozen_keys cap exceeded ({_MAX_FROZEN_KEYS})")
                     self.frozen_keys.add(k)
                 else:
                     self.frozen_keys.discard(k)
@@ -124,29 +150,65 @@ class ResidualIntentSieve:
         }
 
     def save_0600(self, path: str | Path) -> None:
-        doc = {"frozen_keys": sorted(self.frozen_keys), "evals_run": self.evals_run, "evals_saved": self.evals_saved}
+        if len(self.frozen_keys) > _MAX_FROZEN_KEYS:
+            raise ValueError(f"frozen_keys cap exceeded ({len(self.frozen_keys)} > {_MAX_FROZEN_KEYS})")
+        doc = {
+            "frozen_keys": sorted(self.frozen_keys),
+            "evals_run": self.evals_run,
+            "evals_saved": self.evals_saved,
+        }
         raw = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        if len(raw) > _MAX_STATE_BYTES:
+            raise ValueError(f"Sieve state exceeds {_MAX_STATE_BYTES} bytes")
         atomic_write_regular_file(Path(path), raw, mode=0o600, parent_mode=0o700)
 
     @classmethod
     def load_0600(cls, path: str | Path) -> "ResidualIntentSieve":
         target = Path(path)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         try:
-            st = os.lstat(target)
+            fd = os.open(target, flags)
         except OSError as exc:
             raise ValueError(f"Invalid or unreadable sieve state: {target}") from exc
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Non-regular sieve state rejected: {target}")
-        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
-            raise ValueError(f"Sieve state permissions looser than 0600: {target}")
-        raw = read_regular_file(target, limit=_MAX_STATE_BYTES)
-        if raw is None:
-            raise ValueError(f"Invalid or unreadable sieve state: {target}")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Non-regular sieve state rejected: {target}")
+            uid = _current_euid()
+            if uid is not None and st.st_uid != uid:
+                raise ValueError(f"Sieve state owner mismatch: {target}")
+            if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o600:
+                raise ValueError(f"Sieve state permissions must be 0600: {target}")
+            if st.st_size > _MAX_STATE_BYTES:
+                raise ValueError(f"Sieve state exceeds size limit: {target}")
+            chunks: list[bytes] = []
+            total = 0
+            while total <= _MAX_STATE_BYTES:
+                chunk = os.read(fd, min(65536, _MAX_STATE_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > _MAX_STATE_BYTES:
+                raise ValueError(f"Sieve state exceeds size limit: {target}")
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+
         doc = json.loads(raw.decode("utf-8"))
         if not isinstance(doc, dict):
             raise ValueError(f"Corrupt sieve state object: {target}")
         raw_keys = doc.get("frozen_keys", [])
-        if not isinstance(raw_keys, list) or not all(isinstance(k, str) for k in raw_keys):
+        if (
+            not isinstance(raw_keys, list)
+            or len(raw_keys) > _MAX_FROZEN_KEYS
+            or not all(isinstance(k, str) for k in raw_keys)
+        ):
             raise ValueError(f"Corrupt frozen_keys in sieve state: {target}")
         evals_run = doc.get("evals_run", 0)
         evals_saved = doc.get("evals_saved", 0)
@@ -172,17 +234,30 @@ class CoarseToFineStageCascade:
         for variant in portfolio.variants:
             tried.append(variant.variant_id)
             res = probe(variant)
+            if not isinstance(res, Mapping):
+                continue
             score = res.get("confidence", 1.0)
-            if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+            if isinstance(score, bool) or not isinstance(score, (int, float)):
                 continue
-            if not res.get("a11y_or_coarse_ok", False):
+            score_f = float(score)
+            if not math.isfinite(score_f) or score_f < 0.0 or score_f > 1.0:
                 continue
-            if not res.get("saddle_refined_ok", True):
+            if res.get("a11y_or_coarse_ok") is not True:
                 continue
-            pre_sha = str(res.get("pre_tree_sha256") or "")
-            post_sha = str(res.get("post_tree_sha256") or "")
-            causal_ok = allow_idempotent_noop or (bool(pre_sha) and bool(post_sha) and pre_sha != post_sha)
-            if res.get("target_witness_ok", False) and causal_ok:
+            if res.get("saddle_refined_ok", True) is not True:
+                continue
+            if allow_idempotent_noop:
+                causal_ok = True
+            else:
+                pre_raw = res.get("pre_tree_sha256")
+                post_raw = res.get("post_tree_sha256")
+                if isinstance(pre_raw, str) and isinstance(post_raw, str):
+                    pre_sha = pre_raw.strip().lower()
+                    post_sha = post_raw.strip().lower()
+                    causal_ok = bool(pre_sha) and bool(post_sha) and pre_sha != post_sha
+                else:
+                    causal_ok = False
+            if res.get("target_witness_ok") is True and causal_ok:
                 return {
                     "ok": True,
                     "winning_variant": variant.variant_id,
@@ -192,7 +267,7 @@ class CoarseToFineStageCascade:
                 }
             if res.get("intermediate_screen_sig"):
                 unexpected_findings.append(
-                    scrub_sensitive_telemetry(
+                    scrub_portfolio_payload(
                         {
                             "status": "SKIPPED_LEFT_UNTOUCHED",
                             "variant_id": variant.variant_id,

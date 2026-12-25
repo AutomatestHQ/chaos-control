@@ -10,10 +10,12 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import stat
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from core.bind_guard import is_wildcard_or_public
 from core.safe_fs import atomic_write_regular_file
@@ -24,10 +26,25 @@ THERMAL_CRIT_C = 95
 DEFAULT_MAX_SEQLOCK_LOADS = 5
 _MAX_SNAPSHOT_BYTES = 16384
 _FORBIDDEN_UNAUTH_DOOR_PORTS = frozenset({18092})
-_NATIVE_MTP_FLAGS = ("--mtp", "--draft-mtp")
-_EXTERNAL_DRAFT_FLAGS = ("--model-draft", "--draft-model", "--draft", "--spec-type")
-_GPU_LAYER_FLAGS = ("--n-gpu-layers", "-ngl")
+_NATIVE_MTP_FLAGS = frozenset({"--mtp", "--draft-mtp"})
+_EXTERNAL_DRAFT_FLAGS = frozenset(
+    {
+        "--model-draft",
+        "--draft-model",
+        "--draft",
+        "--spec-type",
+        "-md",
+        "--draft-max",
+        "--draft-min",
+        "--draft-p-min",
+        "--n-gpu-layers-draft",
+        "-ngld",
+    }
+)
+_GPU_LAYER_FLAGS = frozenset({"--n-gpu-layers", "-ngl"})
 _VALID_MODES = frozenset({"native", "reflex", "managed"})
+_ASCII_INT_RE = re.compile(r"^[+-]?\d+$")
+_PORT_INT_RE = re.compile(r"^\d+$")
 
 UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN = "UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN"
 MISSING_GPU_OFFLOAD_CAP_FORBIDDEN = "MISSING_GPU_OFFLOAD_CAP_FORBIDDEN"
@@ -35,6 +52,14 @@ DOUBLE_SPECULATION_MTP_FORBIDDEN = "DOUBLE_SPECULATION_MTP_FORBIDDEN"
 UNSAFE_SHM_CHANNEL_FORBIDDEN = "UNSAFE_SHM_CHANNEL_FORBIDDEN"
 
 CompositorMode = Literal["native", "reflex", "managed"]
+
+
+def _current_euid() -> int | None:
+    if hasattr(os, "geteuid"):
+        return os.geteuid()
+    if hasattr(os, "getuid"):
+        return os.getuid()
+    return None
 
 
 class LocalInferenceGuardError(PermissionError):
@@ -67,21 +92,51 @@ class CompositorSnapshot:
 
 
 def check_shm_channel_safe(path: str | Path) -> Path:
-    """Reject symlinks, non-owner UIDs, or permissions looser than 0600/0700."""
+    """Reject symlinks, non-owner UIDs, or permissions other than strict 0600 (file) / 0700 (dir)."""
     target = Path(path)
+    uid = _current_euid()
     try:
         st = os.lstat(target)
     except FileNotFoundError:
+        parent = target.parent
+        try:
+            pst = os.lstat(parent)
+        except FileNotFoundError:
+            return target
+        if stat.S_ISLNK(pst.st_mode):
+            raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"symlink parent rejected: {parent.name}")
+        if not stat.S_ISDIR(pst.st_mode):
+            raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"non-directory parent: {parent.name}")
+        if uid is not None and pst.st_uid != uid:
+            raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"parent owner UID mismatch: {parent.name}")
+        if os.name == "posix" and (stat.S_IMODE(pst.st_mode) & 0o077):
+            raise LocalInferenceGuardError(
+                UNSAFE_SHM_CHANNEL_FORBIDDEN,
+                f"parent mode looser than 0700: {oct(stat.S_IMODE(pst.st_mode))}",
+            )
         return target
+
     if stat.S_ISLNK(st.st_mode):
         raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"symlink rejected: {target.name}")
-    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
-        raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"non-regular IPC node: {target.name}")
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"owner UID mismatch: {target.name}")
-    if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
-        raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"mode looser than 0600/0700: {oct(st.st_mode)}")
-    return target
+    if stat.S_ISREG(st.st_mode):
+        if uid is not None and st.st_uid != uid:
+            raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"owner UID mismatch: {target.name}")
+        if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o600:
+            raise LocalInferenceGuardError(
+                UNSAFE_SHM_CHANNEL_FORBIDDEN,
+                f"regular file mode must be 0600: {oct(stat.S_IMODE(st.st_mode))}",
+            )
+        return target
+    if stat.S_ISDIR(st.st_mode):
+        if uid is not None and st.st_uid != uid:
+            raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"owner UID mismatch: {target.name}")
+        if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o700:
+            raise LocalInferenceGuardError(
+                UNSAFE_SHM_CHANNEL_FORBIDDEN,
+                f"directory mode must be 0700: {oct(stat.S_IMODE(st.st_mode))}",
+            )
+        return target
+    raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"non-regular IPC node: {target.name}")
 
 
 def write_seqlock_snapshot(path: str | Path, snap: CompositorSnapshot) -> None:
@@ -100,6 +155,10 @@ def write_seqlock_snapshot(path: str | Path, snap: CompositorSnapshot) -> None:
         )
     if isinstance(snap.temp_c, bool) or not isinstance(snap.temp_c, int):
         raise ValueError("snapshot temp_c must be an int")
+    if not isinstance(snap.native_mtp, bool):
+        raise ValueError("snapshot native_mtp must be a bool")
+    if not isinstance(snap.prefix_slot_sha256, str):
+        raise ValueError("snapshot prefix_slot_sha256 must be a str")
     if snap.mode not in _VALID_MODES:
         raise ValueError(f"invalid compositor mode: {snap.mode!r}")
     target = check_shm_channel_safe(path)
@@ -110,6 +169,8 @@ def write_seqlock_snapshot(path: str | Path, snap: CompositorSnapshot) -> None:
     if st is not None and stat.S_ISDIR(st.st_mode):
         raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"directory snapshot target: {target.name}")
     raw = json.dumps(snap.to_payload(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(raw) > _MAX_SNAPSHOT_BYTES:
+        raise ValueError(f"snapshot payload exceeds {_MAX_SNAPSHOT_BYTES} bytes")
     atomic_write_regular_file(target, raw, mode=0o600, parent_mode=0o700)
 
 
@@ -127,15 +188,55 @@ def _read_bounded_fd(fd: int, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _parse_snapshot_bytes(data: bytes) -> CompositorSnapshot | None:
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    seq = obj.get("seq", -1)
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0 or seq % 2 != 0:
+        return None
+    vram = obj.get("vram_used_mib")
+    temp = obj.get("temp_c")
+    native_mtp = obj.get("native_mtp")
+    prefix_sha = obj.get("prefix_slot_sha256")
+    mode = obj.get("mode")
+    if (
+        isinstance(vram, bool)
+        or not isinstance(vram, int)
+        or vram < 0
+        or vram > MAX_VRAM_MIB
+        or isinstance(temp, bool)
+        or not isinstance(temp, int)
+        or not isinstance(native_mtp, bool)
+        or not isinstance(prefix_sha, str)
+        or mode not in _VALID_MODES
+    ):
+        return None
+    return CompositorSnapshot(
+        seq=seq,
+        vram_used_mib=vram,
+        temp_c=temp,
+        native_mtp=native_mtp,
+        prefix_slot_sha256=prefix_sha,
+        mode=mode,
+    )
+
+
 def read_seqlock_snapshot(path: str | Path, *, max_loads: int = DEFAULT_MAX_SEQLOCK_LOADS) -> CompositorSnapshot | None:
-    """Non-blocking seqlock reader capped at <= 5 loads (Seqlock.lean contract)."""
+    """Non-blocking seqlock reader capped at <= 5 loads with inode/mtime + seq1 == seq2 verification."""
     if isinstance(max_loads, bool) or not isinstance(max_loads, int) or max_loads < 1:
         raise ValueError("max_loads must be a positive integer")
     target = check_shm_channel_safe(path)
     if not os.path.lexists(target):
         return None
+    uid = _current_euid()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-    for _ in range(min(max_loads, DEFAULT_MAX_SEQLOCK_LOADS)):
+    budget = min(max_loads, DEFAULT_MAX_SEQLOCK_LOADS)
+    prev: tuple[tuple[int, int, int, int], CompositorSnapshot] | None = None
+    for _ in range(budget):
         try:
             fd = os.open(target, flags)
         except FileNotFoundError:
@@ -148,74 +249,139 @@ def read_seqlock_snapshot(path: str | Path, *, max_loads: int = DEFAULT_MAX_SEQL
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SNAPSHOT_BYTES:
                 raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, "invalid snapshot file")
-            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            if uid is not None and st.st_uid != uid:
                 raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, "snapshot owner mismatch")
-            if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
-                raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, "snapshot mode too loose")
+            if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o600:
+                raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, "snapshot mode must be 0600")
+            meta = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
             data = _read_bounded_fd(fd, _MAX_SNAPSHOT_BYTES)
         finally:
             os.close(fd)
-        try:
-            obj = json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        snap = _parse_snapshot_bytes(data)
+        if snap is None:
+            prev = None
             continue
-        if not isinstance(obj, dict):
-            continue
-        seq = obj.get("seq", -1)
-        if isinstance(seq, bool) or not isinstance(seq, int):
-            continue
-        if seq >= 0 and seq % 2 == 0:
-            vram = obj.get("vram_used_mib")
-            temp = obj.get("temp_c")
-            native_mtp = obj.get("native_mtp")
-            prefix_sha = obj.get("prefix_slot_sha256")
-            mode = obj.get("mode")
-            if (
-                isinstance(vram, bool)
-                or not isinstance(vram, int)
-                or vram < 0
-                or vram > MAX_VRAM_MIB
-                or isinstance(temp, bool)
-                or not isinstance(temp, int)
-                or not isinstance(native_mtp, bool)
-                or not isinstance(prefix_sha, str)
-                or mode not in _VALID_MODES
-            ):
-                continue
-            return CompositorSnapshot(
-                seq=seq,
-                vram_used_mib=vram,
-                temp_c=temp,
-                native_mtp=native_mtp,
-                prefix_slot_sha256=prefix_sha,
-                mode=mode,
-            )
+        if prev is not None:
+            prev_meta, prev_snap = prev
+            if prev_meta == meta and prev_snap.seq == snap.seq and prev_snap == snap:
+                return snap
+        prev = (meta, snap)
     return None
 
 
-def _has_positive_gpu_offload(argv: list[str]) -> bool:
-    for idx, arg in enumerate(argv):
-        if "=" in arg:
-            flag, val = arg.split("=", 1)
+def _nfkc_flag(token: str) -> str:
+    return unicodedata.normalize("NFKC", token)
+
+
+def _iter_pre_dd_tokens(argv: Sequence[str]) -> list[str]:
+    if isinstance(argv, (str, bytes)):
+        raise ValueError("argv must be a sequence of strings")
+    out: list[str] = []
+    for raw in argv:
+        tok = str(raw)
+        if _nfkc_flag(tok) == "--":
+            break
+        out.append(tok)
+    return out
+
+
+def _has_positive_gpu_offload(argv: Sequence[str]) -> bool:
+    tokens = _iter_pre_dd_tokens(argv)
+    effective_ok: bool | None = None
+    idx = 0
+    while idx < len(tokens):
+        raw = tokens[idx]
+        norm = _nfkc_flag(raw)
+        if "=" in norm:
+            flag, val = norm.split("=", 1)
             if flag in _GPU_LAYER_FLAGS:
                 val = val.strip()
-                if val.lower() == "all":
-                    return True
-                try:
-                    return int(val) > 0
-                except ValueError:
+                if not val:
                     return False
-        elif arg in _GPU_LAYER_FLAGS:
-            if idx + 1 >= len(argv):
+                if val.lower() == "all":
+                    effective_ok = True
+                elif _ASCII_INT_RE.fullmatch(val):
+                    effective_ok = int(val) > 0
+                else:
+                    return False
+            idx += 1
+            continue
+        if norm in _GPU_LAYER_FLAGS:
+            if idx + 1 >= len(tokens):
                 return False
-            val = argv[idx + 1].strip()
+            val = _nfkc_flag(tokens[idx + 1]).strip()
+            if not val:
+                return False
             if val.lower() == "all":
-                return True
-            try:
-                return int(val) > 0
-            except ValueError:
+                effective_ok = True
+            elif _ASCII_INT_RE.fullmatch(val):
+                effective_ok = int(val) > 0
+            else:
                 return False
-    return False
+            idx += 2
+            continue
+        idx += 1
+    return effective_ok is True
+
+
+def _parse_port_str(raw: str) -> int:
+    val = _nfkc_flag(raw).strip()
+    if not _PORT_INT_RE.fullmatch(val):
+        raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, f"invalid argv port: {raw!r}")
+    parsed = int(val)
+    if parsed <= 0 or parsed > 65535:
+        raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, f"out-of-range argv port: {raw!r}")
+    return parsed
+
+
+def _extract_argv_hosts_and_ports(tokens: Sequence[str]) -> tuple[list[str], list[int]]:
+    hosts: list[str] = []
+    ports: list[int] = []
+    idx = 0
+    while idx < len(tokens):
+        norm = _nfkc_flag(tokens[idx])
+        if "=" in norm:
+            flag, val = norm.split("=", 1)
+            if flag == "--host":
+                if not val.strip():
+                    raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, "empty --host value")
+                hosts.append(val.strip())
+            elif flag == "--port":
+                ports.append(_parse_port_str(val))
+            elif flag == "-p":
+                stripped = val.strip()
+                if not stripped or _ASCII_INT_RE.fullmatch(stripped):
+                    ports.append(_parse_port_str(stripped))
+            idx += 1
+            continue
+        if norm == "--host":
+            if idx + 1 >= len(tokens) or not _nfkc_flag(tokens[idx + 1]).strip():
+                raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, "missing --host value")
+            hosts.append(_nfkc_flag(tokens[idx + 1]).strip())
+            idx += 2
+            continue
+        if norm == "--port":
+            if idx + 1 >= len(tokens):
+                raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, "missing --port value")
+            ports.append(_parse_port_str(tokens[idx + 1]))
+            idx += 2
+            continue
+        if norm == "-p":
+            if idx + 1 >= len(tokens):
+                raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, "missing -p value")
+            nxt = _nfkc_flag(tokens[idx + 1]).strip()
+            if not nxt or _ASCII_INT_RE.fullmatch(nxt):
+                ports.append(_parse_port_str(nxt))
+            idx += 2
+            continue
+        idx += 1
+    return hosts, ports
+
+
+def _is_external_draft_flag(flag: str) -> bool:
+    if flag in _EXTERNAL_DRAFT_FLAGS:
+        return True
+    return flag.startswith("--draft-") and flag not in _NATIVE_MTP_FLAGS
 
 
 def validate_inference_launch(
@@ -235,13 +401,28 @@ def validate_inference_launch(
         raise ValueError(f"invalid temp_c: {temp_c!r}")
     if ipc_path is not None:
         check_shm_channel_safe(ipc_path)
+
+    tokens = _iter_pre_dd_tokens(argv)
+    argv_hosts, argv_ports = _extract_argv_hosts_and_ports(tokens)
     authenticated = has_bearer_or_mtls_pin is True
-    if (port in _FORBIDDEN_UNAUTH_DOOR_PORTS or is_wildcard_or_public(bind_host)) and not authenticated:
-        raise LocalInferenceGuardError(
-            UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN,
-            f"unauthenticated bind {bind_host}:{port}",
-        )
-    has_ngl = _has_positive_gpu_offload(argv)
+
+    all_hosts = [bind_host, *argv_hosts]
+    all_ports = [port, *argv_ports]
+    if not authenticated:
+        for h in all_hosts:
+            if is_wildcard_or_public(h):
+                raise LocalInferenceGuardError(
+                    UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN,
+                    f"unauthenticated bind host {h!r}",
+                )
+        for p in all_ports:
+            if p in _FORBIDDEN_UNAUTH_DOOR_PORTS:
+                raise LocalInferenceGuardError(
+                    UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN,
+                    f"unauthenticated bind port {p}",
+                )
+
+    has_ngl = _has_positive_gpu_offload(tokens)
     if (
         not has_ngl
         or isinstance(vram_estimate_mib, bool)
@@ -253,9 +434,10 @@ def validate_inference_launch(
             MISSING_GPU_OFFLOAD_CAP_FORBIDDEN,
             f"has_ngl={has_ngl} vram_estimate_mib={vram_estimate_mib!r} cap={MAX_VRAM_MIB}",
         )
-    tokens = [a.split("=", 1)[0] for a in argv]
-    has_mtp = any(t in _NATIVE_MTP_FLAGS for t in tokens)
-    if has_mtp and any(t in _EXTERNAL_DRAFT_FLAGS for t in tokens):
+
+    flags = [_nfkc_flag(a).split("=", 1)[0] for a in tokens]
+    has_mtp = any(t in _NATIVE_MTP_FLAGS for t in flags)
+    if has_mtp and any(_is_external_draft_flag(t) for t in flags):
         raise LocalInferenceGuardError(
             DOUBLE_SPECULATION_MTP_FORBIDDEN,
             "external speculative drafter combined with native --mtp/--draft-mtp",
