@@ -768,6 +768,57 @@ class LearningEngine:
             return doc.get("goals", {}).get(goal_key)
         return doc
 
+    def record_portfolio_variant(
+        self,
+        *,
+        nickname: str,
+        app_or_domain: str,
+        goal_key: str,
+        variant_id: str,
+        cost_tier: int,
+        strategy: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Append or refresh a bounded (<= 4) cost-ordered recovery variant without overwriting primary_strategy."""
+        if not isinstance(variant_id, str) or not variant_id.strip():
+            raise ValueError("variant_id must be a non-empty string")
+        if not isinstance(goal_key, str) or not goal_key.strip():
+            raise ValueError("goal_key must be a non-empty string")
+        if isinstance(cost_tier, bool) or not isinstance(cost_tier, int) or cost_tier < 0:
+            raise ValueError("cost_tier must be a non-negative int")
+        pb_path = self._playbook_path(nickname, app_or_domain)
+        raw = read_regular_file(pb_path, limit=_MAX_LEARNING_BYTES)
+        loaded = json.loads(raw.decode("utf-8")) if raw is not None else None
+        doc: dict[str, Any] = loaded if isinstance(loaded, dict) else {
+            "nickname": _slugify_app(nickname),
+            "app_or_domain": _slugify_app(app_or_domain),
+            "goals": {},
+        }
+        goals = doc.setdefault("goals", {})
+        g_entry = goals.setdefault(str(goal_key), {"verified_runs": 0, "recovery_portfolio": []})
+        existing = {
+            item["variant_id"]: item
+            for item in g_entry.get("recovery_portfolio", [])
+            if isinstance(item, dict) and "variant_id" in item
+        }
+        prev_hits = int(existing.get(variant_id, {}).get("hit_count", 0))
+        existing[variant_id] = {
+            "variant_id": str(variant_id),
+            "cost_tier": int(cost_tier),
+            "hit_count": prev_hits + 1,
+            "strategy": scrub_sensitive_telemetry(dict(strategy)),
+        }
+        ordered = sorted(
+            existing.values(),
+            key=lambda x: (int(x["cost_tier"]), -int(x["hit_count"]), str(x["variant_id"])),
+        )[:4]
+        g_entry["recovery_portfolio"] = ordered
+        _write_0600(pb_path, json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        return ordered
+
+    def lookup_portfolio_variants(self, nickname: str, app_or_domain: str, goal_key: str) -> list[dict[str, Any]]:
+        g_entry = self.lookup_playbook(nickname, app_or_domain, goal_key)
+        return list(g_entry.get("recovery_portfolio", [])) if isinstance(g_entry, dict) else []
+
     def render_memory_digest(self) -> str:
         """Render a compact, zero-PII Markdown digest of learned device preferences and playbooks."""
         prefs_map = self.get_preferred_device_map()
