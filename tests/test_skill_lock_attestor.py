@@ -126,6 +126,9 @@ class SkillLockAttestorTests(unittest.TestCase):
             self.assertTrue(dot_ok["ok"], dot_ok)
             for bad_cmd in (
                 "python3 .agents/skills/../skills/demo-skill/scripts/run.py",
+                "python3 .agents/skills/demo-skill/scripts/../../../../tmp/evil.py",
+                "python3 .agents/skills/demo-skill/scripts/../../evil-unpinned/scripts/pwn.py",
+                "python3 .agents/skills/demo-skill/../../.claude/skills/demo-skill/scripts/run.py",
                 "python3 .Claude/skills/demo-skill/scripts/run.py",
                 "python3 .agents/Skills/demo-skill/scripts/run.py",
                 "python3 .agents/skills/demo-skill/Scripts/run.py",

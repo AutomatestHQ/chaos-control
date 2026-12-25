@@ -124,16 +124,23 @@ def verify_skill_script_invocation(command_text: str, workspace_root: Path | Non
     raw_matches = _SKILL_SCRIPT_PATH_RE.findall(normalized_cmd)
     harness_refs = _HARNESS_DIR_REF_RE.findall(normalized_cmd)
     for ref in harness_refs:
+        if ".." in ref.split("/"):
+            return {
+                "ok": False,
+                "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
+                "reason": f"traversal_in_skill_path:{ref}",
+                "checked_skills": [],
+                "max_approvals": 1,
+            }
         low_ref = ref.lower()
-        if ".." in ref.split("/") or "/scripts/" in low_ref:
-            if not _SKILL_SCRIPT_PATH_RE.search(f" {ref}"):
-                return {
-                    "ok": False,
-                    "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
-                    "reason": f"malformed_or_traversal_skill_script_path:{ref}",
-                    "checked_skills": [],
-                    "max_approvals": 1,
-                }
+        if "/scripts/" in low_ref and not _SKILL_SCRIPT_PATH_RE.match(f" {ref}"):
+            return {
+                "ok": False,
+                "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
+                "reason": f"malformed_or_traversal_skill_script_path:{ref}",
+                "checked_skills": [],
+                "max_approvals": 1,
+            }
     if not raw_matches:
         return {"ok": True, "checked_skills": [], "max_approvals": 1}
 
