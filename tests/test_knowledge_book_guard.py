@@ -354,16 +354,34 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             self.assertIn(VAULT_SECRET_REDACTED, isolated, msg=single_secret[:16])
             self.assertNotIn(single_secret, isolated)
 
-        # P0-3: full-array scan past 4096B, quoted ']', multiline \s*, headerless 7-tab Netscape rows
+        # P0-3 (R2): inline quoted headers & idempotency on already-redacted Authorization marker
+        inline_quoted = scrub_captured_markdown(
+            'note Cookie: "sid=quoted_cookie_777" and x-api-key: "quoted_key_888" and x-auth-token: `bt_tok_999`'
+        )
+        for leak in ("quoted_cookie_777", "quoted_key_888", "bt_tok_999"):
+            self.assertNotIn(leak, inline_quoted)
+        self.assertIn(VAULT_SECRET_REDACTED, inline_quoted)
+        already = f"prefix Authorization: [{VAULT_SECRET_REDACTED}]"
+        self.assertEqual(scrub_captured_markdown(already), already)
+
+        # P2-1 (R2): my_eval(x) must NOT false-positive as JS eval(
+        self.assertEqual(scrub_captured_markdown("result = my_eval(x)"), "result = my_eval(x)")
+
+        # P0-3 + P0-2 (R2) + P1-2 (R2): full-array scan past 4096B, escaped JSON \\\", multiline \s*, headerless + #HttpOnly_ Netscape rows
         padded_cookie_arr = '{"cookies":\n[\n  {"name": "p", "pad": "' + ("a" * 5000) + ']still_in_str", "value": "secret"}\n]}'
+        escaped_cookie_with_bs_quote = (
+            r'{\"cookies\": [{\"name\": \"a\\\"b]c\", \"value\": \"secret\"}]}'
+        )
         for cookie_payload in (
             '{"cookies": [{"name": "sid", "value": "secret"}]}',
             '{"cookies": [{"name": "sid", "flags": ["x"], "value": "secret"}]}',
             padded_cookie_arr,
+            escaped_cookie_with_bs_quote,
             '{\\"storageState\\": {}}',
             '{"origins":\n[\n  {"origin": "https://a.example", "localStorage": []}\n]}',
             "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\tval",
             ".example.com\tTRUE\t/\tTRUE\t1999999999\tsession_id\tabcdef123456",
+            "#HttpOnly_.example.com\tTRUE\t/\tTRUE\t1999999999\tsession_id\tabcdef123456",
         ):
             with self.assertRaises(BookGuardError, msg=cookie_payload[:80]) as ctx:
                 scrub_captured_markdown(cookie_payload)
@@ -404,6 +422,13 @@ class TestKnowledgeBookGuard(unittest.TestCase):
         scrub_captured_markdown(repro_40k)
         repro_ms = (time.perf_counter() - t_repro) * 1000.0
         self.assertLess(repro_ms, 10.0, f"40k whitespace ReDoS repro took {repro_ms:.2f} ms")
+
+        # P0-1 (R2) exact repro: 2000 unclosed BEGIN + 2000 non-matching END PEM headers must finish in < 15 ms
+        pem_2000 = (("-----BEGIN " + "PRIVATE KEY-----\n") * 2000) + (("-----END " + "CERTIFICATE-----\n") * 2000)
+        t_pem = time.perf_counter()
+        scrub_captured_markdown(pem_2000)
+        pem_ms = (time.perf_counter() - t_pem) * 1000.0
+        self.assertLess(pem_ms, 15.0, f"2000-header PEM DoS repro took {pem_ms:.2f} ms")
 
         adversarial = (
             '"cookies": [{' * 2000
@@ -576,14 +601,18 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             breaker.record_outcome("https://date.example.com", retry_after_sec=far_date)
         self.assertEqual(ctx_dt_trip.exception.code, ORIGIN_COURTESY_TRIPPED)
 
-        # +inf trips the breaker (ORIGIN_COURTESY_TRIPPED) and stays tripped
-        breaker_inf = OriginCourtesyBreaker()
-        with self.assertRaises(BookGuardError) as ctx_inf:
-            breaker_inf.record_outcome("https://inf.example.com", retry_after_sec=float("inf"))
-        self.assertEqual(ctx_inf.exception.code, ORIGIN_COURTESY_TRIPPED)
-        with self.assertRaises(BookGuardError) as ctx_inf2:
-            breaker_inf.check_before_fetch("https://inf.example.com")
-        self.assertEqual(ctx_inf2.exception.code, ORIGIN_COURTESY_TRIPPED)
+        # +inf and huge numeric Retry-After strings (P1-1 R2) trip cleanly with ORIGIN_COURTESY_TRIPPED
+        for huge_retry in (float("inf"), "9" * 400, "9" * 5000):
+            breaker_huge = OriginCourtesyBreaker()
+            with self.assertRaises(BookGuardError, msg=repr(huge_retry)[:24]) as ctx_inf:
+                breaker_huge.record_outcome("https://inf.example.com", retry_after_sec=huge_retry)
+            self.assertEqual(ctx_inf.exception.code, ORIGIN_COURTESY_TRIPPED)
+            with self.assertRaises(BookGuardError) as ctx_inf2:
+                breaker_huge.check_before_fetch("https://inf.example.com")
+            self.assertEqual(ctx_inf2.exception.code, ORIGIN_COURTESY_TRIPPED)
+        # Leading-zero small numeric Retry-After does not false-trip
+        breaker_zeros = OriginCourtesyBreaker(clock=lambda: 100.0)
+        breaker_zeros.record_outcome("https://zeros.example.com", retry_after_sec=("0" * 30) + "5")
 
         # Caller errors (bool, NaN, negative) raise BOOK_LEASE_INVALID without tripping
         for bad_retry in (float("nan"), float("-inf"), -1.0, True, "not-a-date"):
@@ -629,6 +658,16 @@ class TestKnowledgeBookGuard(unittest.TestCase):
         self.assertTrue(ok["ok"])
         ok_mv = validate_mcp_bridge_frame(memoryview(b'{"method":"ping"}'))
         self.assertTrue(ok_mv["ok"])
+        ok_res = validate_mcp_bridge_frame(
+            b'{"result":{"collection":"Docs","hits":[]}}',
+            is_query=False,
+            expected_collection="Docs",
+            echoed_collection="Docs",
+        )
+        self.assertTrue(ok_res["ok"])
+
+        released_mv = memoryview(b'{"method":"ping"}')
+        released_mv.release()
 
         for bad_frame_kwargs in (
             {"payload_bytes": b"x" * (MAX_MCP_QUERY_BYTES + 1), "is_query": True},
@@ -637,11 +676,13 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             {"payload_bytes": b"", "is_query": True},
             {"payload_bytes": b"{}", "is_query": 1},
             {"payload_bytes": memoryview(b'{"a":1}')[::2]},
+            {"payload_bytes": released_mv},
             {"payload_bytes": b"\xff\xfe"},
             {"payload_bytes": b"[]"},
             {"payload_bytes": b'{"a":' * 70 + b"1" + b"}" * 70},
             {"payload_bytes": b'{"collection":"Evil"}', "expected_collection": "Docs", "echoed_collection": "Docs"},
             {"payload_bytes": b'{"params":{"collection":"Evil"}}', "expected_collection": "Docs", "echoed_collection": "Docs"},
+            {"payload_bytes": b'{"result":{"collection":"Evil"}}', "is_query": False, "expected_collection": "Docs", "echoed_collection": "Docs"},
             {"payload_bytes": b"{}", "expected_collection": " Docs ", "echoed_collection": " Docs "},
             {"payload_bytes": b"{}", "expected_collection": "Docs\ud800", "echoed_collection": "Docs\ud800"},
             {"payload_bytes": b"{}", "expected_collection": "Docs\n", "echoed_collection": "Docs\n"},

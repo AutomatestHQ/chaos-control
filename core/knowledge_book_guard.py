@@ -135,7 +135,8 @@ _HEADER_SECRET_NAMES = (
 _HEADER_START_RE = re.compile(rf"(?i)^((?:{_HEADER_SECRET_NAMES})[ \t]*:[ \t]*)([^\r\n]+)$")
 _INLINE_HEADER_SECRET_RE = re.compile(
     rf"(?i)((?<![A-Za-z0-9-])(?:{_HEADER_SECRET_NAMES})[ \t]*:[ \t]*)"
-    rf"(?!\[{VAULT_SECRET_REDACTED}\])([^\r\n\"'`<>]+)"
+    rf"(?!\[{VAULT_SECRET_REDACTED}\])"
+    rf"(?:\"(?:[^\"\\\r\n]|\\[^\r\n])+\"|'(?:[^'\\\r\n]|\\[^\r\n])+'|`[^`\r\n]+`|[^\s\"'`<>][^\r\n\"'`<>]*)"
 )
 _HEADER_TRIGGER_STEMS = (
     "authorization",
@@ -220,7 +221,7 @@ _NETSCAPE_COOKIE_RE = re.compile(
     r"(?im)^[ \t]*(?:#[ \t]*)?(?:Netscape[ \t]+)?HTTP[ \t]+Cookie[ \t]+File\b"
 )
 _NETSCAPE_COOKIE_ROW_RE = re.compile(
-    r"(?im)^[ \t]*(?:\.[a-z0-9]|[a-z0-9])[a-z0-9.-]*\t(?:TRUE|FALSE)\t/\S*\t(?:TRUE|FALSE)\t[0-9]+\t[^\t\r\n]+\t[^\t\r\n]+"
+    r"(?im)^[ \t]*(?:#HttpOnly_)?(?:\.[a-z0-9]|[a-z0-9])[a-z0-9.-]*\t(?:TRUE|FALSE)\t/\S*\t(?:TRUE|FALSE)\t[0-9]+\t[^\t\r\n]+\t[^\t\r\n]+"
 )
 
 _JS_PLUGIN_RE = re.compile(
@@ -231,7 +232,7 @@ _JS_PLUGIN_RE = re.compile(
     r"|(?<![A-Za-z0-9])require[ \t]*\([ \t]*['\"`](?:node:)?(?:fs|child_process|http|https|net|vm)['\"`][ \t]*\)"
     r"|(?<![A-Za-z0-9])import[ \t]+[^\r\n;]{1,120}[ \t]+from[ \t]+['\"](?:node:)?(?:fs|child_process|http|https|net|vm)['\"]"
     r"|(?<![A-Za-z0-9])new[ \t]+Function[ \t]*\("
-    r"|(?<![A-Za-z0-9.])eval[ \t]*\("
+    r"|(?<![A-Za-z0-9_.])eval[ \t]*\("
     r"|(?:```|~~~)(?:js|javascript|mjs|cjs)[ \t]+plugin(?![A-Za-z0-9])"
     r"|\]\([ \t]*javascript:)"
 )
@@ -702,16 +703,16 @@ def _find_array_slice_end(text: str, start: int, *, escaped_json: bool = False) 
         while i < n and depth > 0:
             ch = text[i]
             if ch == "\\":
-                if i + 1 < n:
-                    nxt = text[i + 1]
-                    if nxt == '"':
+                j = i
+                while j < n and text[j] == "\\":
+                    j += 1
+                k = j - i
+                if j < n and text[j] == '"':
+                    if k % 4 == 1:
                         in_str = not in_str
-                        i += 2
-                        continue
-                    if nxt == "\\":
-                        i += 2
-                        continue
-                i += 1
+                    i = j + 1
+                else:
+                    i = j
                 continue
             if not in_str:
                 if ch == "[":
@@ -817,6 +818,26 @@ def _scrub_pem_blocks_linear(text: str, marker: str) -> str:
     end_len = len(_PEM_END_PREFIX)
     suf_len = len(_PEM_PRIVATE_SUFFIX)
 
+    # Pre-scan all valid END markers once in O(N) so the main loop advances monotonically.
+    end_spans: list[tuple[int, int]] = []
+    scan = 0
+    while scan < n:
+        eidx = text.find(_PEM_END_PREFIX, scan)
+        if eidx == -1:
+            break
+        e_line_end = text.find("\n", eidx)
+        if e_line_end == -1:
+            e_line_end = n
+        e_suf = text.find(_PEM_PRIVATE_SUFFIX, eidx + end_len, min(e_line_end, eidx + end_len + 48))
+        if e_suf != -1 and _PEM_LABEL_RE.fullmatch(text[eidx + end_len : e_suf]):
+            end_spans.append((eidx, e_suf + suf_len))
+            scan = e_suf + suf_len
+        else:
+            scan = eidx + end_len
+
+    end_ptr = 0
+    num_ends = len(end_spans)
+
     while pos < n:
         idx = text.find(_PEM_BEGIN_PREFIX, pos)
         if idx == -1:
@@ -838,21 +859,13 @@ def _scrub_pem_blocks_linear(text: str, marker: str) -> str:
 
         out.append(text[pos:idx])
         body_start = header_end + suf_len
-        end_idx = text.find(_PEM_END_PREFIX, body_start)
-        matched_end = -1
-        while end_idx != -1:
-            e_line_end = text.find("\n", end_idx)
-            if e_line_end == -1:
-                e_line_end = n
-            e_suf = text.find(_PEM_PRIVATE_SUFFIX, end_idx + end_len, min(e_line_end, end_idx + end_len + 48))
-            if e_suf != -1 and _PEM_LABEL_RE.fullmatch(text[end_idx + end_len : e_suf]):
-                matched_end = e_suf + suf_len
-                break
-            end_idx = text.find(_PEM_END_PREFIX, end_idx + end_len)
+        while end_ptr < num_ends and end_spans[end_ptr][0] < body_start:
+            end_ptr += 1
 
         out.append(marker)
-        if matched_end != -1:
-            pos = matched_end
+        if end_ptr < num_ends:
+            pos = end_spans[end_ptr][1]
+            end_ptr += 1
         else:
             # Unclosed PEM block: consume contiguous base64 body lines in O(remaining).
             cur = line_end + 1 if line_end < n else n
@@ -1480,7 +1493,10 @@ class OriginCourtesyBreaker:
             if not text:
                 raise BookGuardError(BOOK_LEASE_INVALID, "empty Retry-After value")
             if _ASCII_DIGITS_RE.fullmatch(text):
-                return float(int(text))
+                stripped = text.lstrip("0") or "0"
+                if len(stripped) > 19:
+                    return float("inf")
+                return float(int(stripped))
             try:
                 dt = parsedate_to_datetime(text)
             except (TypeError, ValueError, OverflowError) as exc:
@@ -1623,14 +1639,19 @@ def validate_mcp_bridge_frame(
 
     limit = MAX_MCP_QUERY_BYTES if is_query else MAX_MCP_RESPONSE_BYTES
     if isinstance(payload_bytes, memoryview):
-        if not payload_bytes.c_contiguous:
-            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "non-contiguous memoryview payload forbidden")
-        byte_len = payload_bytes.nbytes
-        if byte_len == 0:
-            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "MCP frame payload cannot be empty")
-        if byte_len > limit:
-            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"MCP frame {byte_len} B exceeds {limit} B")
-        raw = payload_bytes.tobytes()
+        try:
+            if not payload_bytes.c_contiguous:
+                raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "non-contiguous memoryview payload forbidden")
+            byte_len = payload_bytes.nbytes
+            if byte_len == 0:
+                raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "MCP frame payload cannot be empty")
+            if byte_len > limit:
+                raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"MCP frame {byte_len} B exceeds {limit} B")
+            raw = payload_bytes.tobytes()
+        except BookGuardError:
+            raise
+        except ValueError as exc:
+            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"invalid or released memoryview payload: {exc}") from exc
     elif isinstance(payload_bytes, (bytes, bytearray)):
         byte_len = len(payload_bytes)
         if byte_len == 0:
@@ -1666,5 +1687,8 @@ def validate_mcp_bridge_frame(
     params = obj.get("params")
     if isinstance(params, dict):
         _check_embedded_collection(params, expected_collection=exp, label="payload.params.collection")
+    result = obj.get("result")
+    if isinstance(result, dict):
+        _check_embedded_collection(result, expected_collection=exp, label="payload.result.collection")
 
     return {"ok": True, "bytes": byte_len, "collection": echo}
