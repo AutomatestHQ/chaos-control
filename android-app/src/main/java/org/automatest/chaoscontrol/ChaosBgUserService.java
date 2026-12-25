@@ -616,7 +616,19 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return errWithCode(cmd, "INVALID_COORD_SPACE", iae.getMessage());
                 }
                 int[] metrics = queryDisplayMetrics(displayId);
+                int settleRetryMs = Math.max(0, Math.min(350, req.optInt("settle_retry_ms", 0)));
                 JSONObject tree = buildCompactTree(displayId, maxNodes, null, coordSpace);
+                if (settleRetryMs > 0) {
+                    for (int attempt = 0; attempt < 2 && tree.optInt("total_xml_nodes", 0) == 0; attempt++) {
+                        try {
+                            Thread.sleep(settleRetryMs);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        tree = buildCompactTree(displayId, maxNodes, null, coordSpace);
+                    }
+                }
                 tree.put("ok", true);
                 tree.put("display_id", displayId);
                 tree.put("viewport", new JSONArray().put(metrics[0]).put(metrics[1]));
@@ -731,7 +743,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         || req.optBoolean("clear_first", false);
                 boolean preferPaste = "ui.paste_text".equals(cmd);
                 boolean submit = req.optBoolean("press_enter", false) || req.optBoolean("submit", false);
-                JSONObject res = injectFocusedUnicodeText(displayId, text, replaceAll, preferPaste, submit);
+                String focusResourceId = req.optString("resource_id", "").trim();
+                boolean autoFocusSingle = req.optBoolean("auto_focus_single_editable", false);
+                JSONArray focusXy = req.optJSONArray("focus_xy");
+                JSONObject res = injectFocusedUnicodeText(
+                        displayId, text, replaceAll, preferPaste, submit,
+                        focusResourceId, autoFocusSingle, focusXy);
                 return attachPostStateIfRequested(res, req, displayId, ownerPolicy);
             }
 
@@ -2248,6 +2265,58 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
+    private static void collectVisibleEditables(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> out) {
+        if (node == null || out.size() >= 16) {
+            return;
+        }
+        if (node.isVisibleToUser() && node.isEnabled() && isEditableNode(node)) {
+            out.add(node);
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && out.size() < 16; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                collectVisibleEditables(child, out);
+            }
+        }
+    }
+
+    private static AccessibilityNodeInfo tryResolveFallbackEditable(
+            List<AccessibilityWindowInfo> windows,
+            String focusResourceId,
+            boolean autoFocusSingle
+    ) {
+        if (windows == null || windows.isEmpty()) {
+            return null;
+        }
+        List<AccessibilityNodeInfo> editables = new ArrayList<>();
+        for (AccessibilityWindowInfo win : canonicalWindowRoots(windows)) {
+            if (win == null || win.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                continue;
+            }
+            AccessibilityNodeInfo root = win.getRoot();
+            if (root != null) {
+                collectVisibleEditables(root, editables);
+            }
+        }
+        AccessibilityNodeInfo chosen = null;
+        if (focusResourceId != null && !focusResourceId.isEmpty()) {
+            for (AccessibilityNodeInfo cand : editables) {
+                String rid = cand.getViewIdResourceName();
+                if (rid != null && (rid.equals(focusResourceId) || rid.endsWith(":id/" + focusResourceId))) {
+                    chosen = cand;
+                    break;
+                }
+            }
+        } else if (autoFocusSingle && editables.size() == 1) {
+            chosen = editables.get(0);
+        }
+        if (chosen != null) {
+            chosen.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+        }
+        return chosen;
+    }
+
     private JSONObject injectFocusedUnicodeText(
             int displayId,
             String text,
@@ -2255,9 +2324,36 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             boolean preferPaste,
             boolean submit
     ) throws Exception {
+        return injectFocusedUnicodeText(displayId, text, replaceAll, preferPaste, submit, "", false, null);
+    }
+
+    private JSONObject injectFocusedUnicodeText(
+            int displayId,
+            String text,
+            boolean replaceAll,
+            boolean preferPaste,
+            boolean submit,
+            String focusResourceId,
+            boolean autoFocusSingle,
+            JSONArray focusXy
+    ) throws Exception {
+        if (focusXy != null && focusXy.length() == 2) {
+            boolean hasFocus = Boolean.TRUE.equals(withDisplayWindows(displayId, w -> findFocusedEditableExpanded(w) != null));
+            if (!hasFocus) {
+                execTap(displayId, focusXy.optInt(0, 0), focusXy.optInt(1, 0));
+                try {
+                    Thread.sleep(120L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
         return withDisplayWindows(displayId, windows -> {
             JSONObject res = new JSONObject().put("display_id", displayId);
             AccessibilityNodeInfo target = findFocusedEditableExpanded(windows);
+            if (target == null && ((focusResourceId != null && !focusResourceId.isEmpty()) || autoFocusSingle)) {
+                target = tryResolveFallbackEditable(windows, focusResourceId, autoFocusSingle);
+            }
             if (target == null) {
                 return res.put("ok", false)
                         .put("typed", false)

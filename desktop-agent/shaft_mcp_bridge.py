@@ -4849,10 +4849,12 @@ class DesktopBatchExecutor:
 
     def _execute_live_desktop_cmd(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
         if cmd == "desktop.gpu_readiness":
-            from gpu_readiness import gpu_readiness, size_local_model
+            from gpu_readiness import gpu_readiness, probe_ffmpeg_hw_encoders, size_local_model
 
             telemetry = step.get("telemetry") if isinstance(step.get("telemetry"), dict) else None
             ready = gpu_readiness(telemetry=telemetry)
+            if step.get("include_ffmpeg_probe"):
+                ready["ffmpeg_hw"] = probe_ffmpeg_hw_encoders()
             if step.get("weights_mib") is not None:
                 ready["sizer"] = size_local_model(
                     weights_mib=int(step.get("weights_mib") or 0),
@@ -4861,6 +4863,37 @@ class DesktopBatchExecutor:
                     telemetry=telemetry,
                 )
             return ready
+        if cmd == "desktop.capture_look":
+            from capture_evidence import capture_look
+
+            allowed = list(step.get("allowed_roots") or [str(Path.home() / ".chaos-control")])
+            return capture_look(
+                str(step.get("input_path") or ""),
+                allowed_roots=allowed,
+                tiles=str(step.get("tiles") or "3x2"),
+                width=int(step.get("width") or 1280),
+                no_timecode=bool(step.get("no_timecode", False)),
+                step_timeout_s=float(step.get("step_timeout_s") or 15.0),
+                extra_params=step,
+            )
+        if cmd == "desktop.capture_trim":
+            from capture_evidence import capture_trim
+
+            allowed = list(step.get("allowed_roots") or [str(Path.home() / ".chaos-control")])
+            return capture_trim(
+                str(step.get("input_path") or ""),
+                str(step.get("output_path") or ""),
+                start_s=float(step.get("start_s") or 0.0),
+                end_s=float(step["end_s"]) if step.get("end_s") is not None else None,
+                duration_s=float(step["duration_s"]) if step.get("duration_s") is not None else None,
+                allowed_roots=allowed,
+                mode=str(step.get("mode") or "lossless"),
+                overwrite=bool(step.get("overwrite", False)),
+                prefer_hw=bool(step.get("prefer_hw", True)),
+                pixel_transfer=str(step.get("pixel_transfer") or "sdr_8bit"),
+                step_timeout_s=float(step.get("step_timeout_s") or 30.0),
+                extra_params=step,
+            )
         if cmd == "desktop.observe":
             from capture_driver import CaptureDriver
             from guide_hud import GuideHudController

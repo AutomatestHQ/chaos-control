@@ -1813,6 +1813,10 @@ class _RelayReceiptJournal:
         task_id: str = "",
         result_digest: str = "",
         receipt_summary: dict[str, Any] | None = None,
+        output_identity: str = "",
+        output_sha256_head_tail: str = "",
+        input_fingerprints: dict[str, str] | None = None,
+        vdc_verification: list[dict[str, Any]] | None = None,
     ) -> None:
         sha = str(steps_sha256 or "").strip().lower()
         if not campaign_lease_id or not _HEX64_RE.fullmatch(sha):
@@ -1830,6 +1834,14 @@ class _RelayReceiptJournal:
             entry["result_digest"] = str(result_digest)
         if receipt_summary is not None:
             entry["receipt_summary"] = dict(receipt_summary)
+        if output_identity:
+            entry["output_identity"] = str(output_identity)
+        if output_sha256_head_tail:
+            entry["output_sha256_head_tail"] = str(output_sha256_head_tail).strip().lower()
+        if input_fingerprints:
+            entry["input_fingerprints"] = {str(k): str(v) for k, v in input_fingerprints.items()}
+        if vdc_verification is not None:
+            entry["vdc_verification"] = list(vdc_verification)
         with self._lock:
             self._append_unlocked(entry)
 
@@ -2299,6 +2311,7 @@ _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
     "browser.dom",
     "browser.open",
     "codegraph.explore",
+    "desktop.capture_look",
     "desktop.capture_status",
     "desktop.gpu_readiness",
     "desktop.observe",
@@ -2343,6 +2356,7 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "desktop.capture_mark",
     "desktop.capture_start",
     "desktop.capture_stop",
+    "desktop.capture_trim",
     "desktop.focus_window",
     "desktop.guide_annotate",
     "desktop.nle_batch",
@@ -3767,7 +3781,26 @@ async def send_slot_action(
             state.last_phone_activity = time.monotonic()
         elif not is_mobile and state.desktop_writer is target_writer:
             state.last_desktop_activity = time.monotonic()
-        res = await asyncio.wait_for(fut, timeout=eff_timeout)
+        start_mono = time.monotonic()
+        hard_deadline = start_mono + max(eff_timeout, min(MAX_BLIND_BATCH_TIMEOUT_S, float(max_timeout_s)))
+        deadline = start_mono + eff_timeout
+        last_hb_seen = state._pending_heartbeats.get(req_id)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise asyncio.TimeoutError()
+            try:
+                res = await asyncio.wait_for(asyncio.shield(fut), timeout=remaining)
+                break
+            except asyncio.TimeoutError:
+                latest_hb = state._pending_heartbeats.get(req_id)
+                now_mono = time.monotonic()
+                if latest_hb is not None and latest_hb != last_hb_seen and now_mono < hard_deadline:
+                    last_hb_seen = latest_hb
+                    ext = min(eff_timeout, max(DRIVE_TASK_HEARTBEAT_INTERVAL_S * 3.0, 15.0))
+                    deadline = min(hard_deadline, now_mono + ext)
+                    continue
+                raise
         cur_writer = state.phone_writer if is_mobile else state.desktop_writer
         if cur_writer is target_writer:
             state.devices[slot]["last_seen_ms"] = state.now_ms()
@@ -5400,6 +5433,7 @@ def _is_eligible_drive_file(
     *,
     mobile_online: bool = True,
     desktop_online: bool = True,
+    online_spkis_by_slot: dict[str, str] | None = None,
 ) -> bool:
     if not isinstance(f, dict):
         return False
@@ -5413,6 +5447,16 @@ def _is_eligible_drive_file(
         return False
     if hinted_slot == "mobile" and not mobile_online:
         return False
+    hinted_spki = str(app_props.get("target_device_spki_sha256") or "").strip().lower()
+    if hinted_spki and online_spkis_by_slot is not None:
+        if hinted_slot in online_spkis_by_slot:
+            slot_spki = str(online_spkis_by_slot.get(hinted_slot) or "").strip().lower()
+            if slot_spki and slot_spki != hinted_spki:
+                return False
+        else:
+            known_spkis = {v.strip().lower() for v in online_spkis_by_slot.values() if v and v.strip()}
+            if known_spkis and hinted_spki not in known_spkis:
+                return False
     return True
 
 
@@ -5573,13 +5617,28 @@ async def process_drive_queue_once(
             processed += 1
             continue
 
-        # After firewall passes, leave files hinted for an offline slot unclaimed.
+        # After firewall passes, leave files hinted for an offline slot or mismatched SPKI unclaimed.
         app_props = fmeta.get("appProperties") if isinstance(fmeta.get("appProperties"), dict) else {}
         hinted_slot = str(app_props.get("target_slot") or "").strip().lower()
         if hinted_slot == "desktop" and not state.is_desktop_ws_online():
             continue
         if hinted_slot == "mobile" and not state.is_mobile_online():
             continue
+        hinted_spki = str(app_props.get("target_device_spki_sha256") or "").strip().lower()
+        if hinted_spki:
+            online_spkis: dict[str, str] = {}
+            if state.is_mobile_online():
+                mob_spki = str(state.devices["mobile"].get("device_spki_sha256") or "").strip().lower()
+                if mob_spki:
+                    online_spkis["mobile"] = mob_spki
+            if state.is_desktop_ws_online():
+                desk_spki = str(state.devices["desktop"].get("device_spki_sha256") or "").strip().lower()
+                if desk_spki:
+                    online_spkis["desktop"] = desk_spki
+            if hinted_slot in online_spkis and online_spkis[hinted_slot] != hinted_spki:
+                continue
+            if not hinted_slot and online_spkis and hinted_spki not in online_spkis.values():
+                continue
 
         # Single-claim guarantee: rename to DONE_<name> BEFORE downloading or executing.
         await asyncio.to_thread(client.claim_file, access_token, file_id, file_name)
@@ -6297,10 +6356,12 @@ async def _handle_ws(
                     else:
                         fut.set_result({"ok": False, "error": "invalid result" if raw_res is not None else "empty result"})
             elif (
-                mtype == "progress"
+                mtype in ("progress", "step_progress")
                 and authed
-                and ws_slot == "desktop"
-                and state.desktop_writer is writer
+                and (
+                    (ws_slot == "desktop" and state.desktop_writer is writer)
+                    or (ws_slot == "mobile" and state.phone_writer is writer)
+                )
             ):
                 req_id = str(msg.get("id", ""))
                 owner = state._pending_owners.get(req_id)
@@ -6310,8 +6371,11 @@ async def _handle_ws(
                 if fut is None or fut.done():
                     continue
                 hb_ms = state.now_ms()
-                state.devices["desktop"]["last_seen_ms"] = hb_ms
-                state.last_desktop_activity = time.monotonic()
+                state.devices[ws_slot]["last_seen_ms"] = hb_ms
+                if ws_slot == "desktop":
+                    state.last_desktop_activity = time.monotonic()
+                else:
+                    state.last_phone_activity = time.monotonic()
                 state._pending_heartbeats[req_id] = hb_ms
     except _WsProtocolError:
         try:
@@ -7229,6 +7293,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid timeout_ms"})
                 return
 
+            rpc_max_timeout_s = 30.0
             target_slot = "mobile"
             env_v2 = extract_chaos_envelope_v2(payload)
             if env_v2 is not None:
@@ -7254,7 +7319,11 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 try:
                     _opt_strict_bool(payload, "contains_mutations", False)
                     _opt_strict_bool(env_v2, "contains_mutations", False)
-                    timeout_s = min(30.0, max(3.0, _parse_blind_batch_timeout_s(payload, env_v2, default_s=15.0, max_s=30.0)))
+                    rpc_max_timeout_s = MAX_BLIND_BATCH_TIMEOUT_S
+                    timeout_s = min(
+                        MAX_BLIND_BATCH_TIMEOUT_S,
+                        max(3.0, _parse_blind_batch_timeout_s(payload, env_v2, default_s=15.0, max_s=MAX_BLIND_BATCH_TIMEOUT_S)),
+                    )
                 except ValueError as exc:
                     await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
                     return
@@ -7408,7 +7477,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     return
                 action_payload = payload
 
-            result = await send_slot_action(state, target_slot, action_payload, timeout_s=timeout_s, max_timeout_s=30.0)
+            result = await send_slot_action(state, target_slot, action_payload, timeout_s=timeout_s, max_timeout_s=rpc_max_timeout_s)
             await _send_http_json(writer, 200, "OK", result)
             return
 

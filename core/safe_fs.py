@@ -485,3 +485,146 @@ def consume_control_marker(
             return False
 
     return True
+
+
+MEDIA_PLAYLIST_EXTENSIONS: frozenset[str] = frozenset({".m3u", ".m3u8", ".pls", ".asx", ".xspf"})
+
+
+class MediaIoGuardError(ValueError):
+    """Fail-closed media I/O path validation error with deterministic machine code."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+
+
+def _validate_media_path_syntax(raw_path: str | Path) -> Path:
+    text = str(raw_path).strip()
+    if not text or "\x00" in text or text.startswith("-"):
+        raise MediaIoGuardError("media_path_invalid_option", f"Invalid media path: {raw_path!r}")
+    if "://" in text:
+        raise MediaIoGuardError("media_path_is_url", f"URL media path refused: {text!r}")
+    p = Path(text)
+    if p.suffix.lower() in MEDIA_PLAYLIST_EXTENSIONS:
+        raise MediaIoGuardError("media_path_is_playlist", f"Playlist media path refused: {p.name!r}")
+    return p
+
+
+def _is_within_any_root(candidate: Path, resolved_roots: tuple[Path, ...]) -> bool:
+    for root in resolved_roots:
+        if candidate == root or root in candidate.parents:
+            return True
+    return False
+
+
+def assert_safe_distinct_media_io(
+    declared_inputs: list[str | Path] | tuple[str | Path, ...],
+    output_path: str | Path,
+    *,
+    allowed_roots: list[str | Path] | tuple[str | Path, ...],
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Validate media inputs and output against symlink/hardlink collisions, FIFOs, URLs, and root escapes.
+
+    Enforces:
+      - Rejects leading '-', '://' URLs (`media_path_is_url`), and playlists (`media_path_is_playlist`).
+      - Opens each declared input via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies
+        `S_ISREG` (`media_path_not_a_file`), and requires containment within `allowed_roots`.
+      - Opens destination parent with `O_DIRECTORY | O_NOFOLLOW`, checks containment, refuses any
+        destination sharing `(st_dev, st_ino)` or resolved realpath with any input (`output_is_input`),
+        and refuses overwriting an existing output unless `overwrite=True` (`output_exists`).
+    """
+    if not declared_inputs:
+        raise MediaIoGuardError("media_path_not_a_file", "At least one declared input is required")
+    if not allowed_roots:
+        raise MediaIoGuardError("path_outside_roots", "allowed_roots must be non-empty")
+
+    resolved_roots = tuple(Path(r).resolve(strict=False) for r in allowed_roots)
+    input_identities: set[tuple[int, int]] = set()
+    input_realpaths: set[Path] = set()
+    resolved_inputs: list[str] = []
+
+    for raw_inp in declared_inputs:
+        inp = _validate_media_path_syntax(raw_inp)
+        if inp.is_symlink():
+            raise MediaIoGuardError("media_path_not_a_file", f"Symlink input refused: {inp.name}")
+        try:
+            fd = os.open(inp, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+        except OSError as exc:
+            raise MediaIoGuardError("media_path_not_a_file", f"Input unreadable or non-regular: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise MediaIoGuardError("media_path_not_a_file", f"Input is not a regular file: {inp.name}")
+            ident = (int(st.st_dev), int(st.st_ino))
+        finally:
+            os.close(fd)
+        real_inp = inp.parent.resolve(strict=True) / inp.name
+        if not _is_within_any_root(real_inp, resolved_roots):
+            raise MediaIoGuardError("path_outside_roots", f"Input outside allowed_roots: {inp.name}")
+        input_identities.add(ident)
+        input_realpaths.add(real_inp)
+        resolved_inputs.append(str(real_inp))
+
+    dst = _validate_media_path_syntax(output_path)
+    if not dst.name or dst.name in (".", ".."):
+        raise MediaIoGuardError("media_path_invalid_option", f"Invalid output filename: {dst.name!r}")
+
+    parent = dst.parent
+    if os.name == "posix":
+        try:
+            dfd = os.open(parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        except OSError as exc:
+            raise MediaIoGuardError("media_path_not_a_file", f"Output parent invalid or symlinked: {exc}") from exc
+        os.close(dfd)
+    elif parent.is_symlink() or not parent.is_dir():
+        raise MediaIoGuardError("media_path_not_a_file", "Output parent invalid or symlinked")
+
+    real_parent = parent.resolve(strict=True)
+    real_dst = real_parent / dst.name
+    if not _is_within_any_root(real_dst, resolved_roots):
+        raise MediaIoGuardError("path_outside_roots", f"Output outside allowed_roots: {dst.name}")
+
+    try:
+        dst_lstat = os.lstat(dst)
+    except FileNotFoundError:
+        dst_lstat = None
+
+    if dst_lstat is not None:
+        if stat.S_ISLNK(dst_lstat.st_mode):
+            try:
+                target_st = os.stat(dst)
+                if (int(target_st.st_dev), int(target_st.st_ino)) in input_identities:
+                    raise MediaIoGuardError("output_is_input", "Symlink output resolves to a declared input")
+            except MediaIoGuardError:
+                raise
+            except OSError:
+                pass
+            raise MediaIoGuardError("media_path_not_a_file", f"Symlink output refused: {dst.name}")
+        if not stat.S_ISREG(dst_lstat.st_mode):
+            raise MediaIoGuardError("media_path_not_a_file", f"Non-regular output refused: {dst.name}")
+        try:
+            dfd_out = os.open(dst, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+        except OSError as exc:
+            raise MediaIoGuardError("media_path_not_a_file", f"Output unreadable or non-regular: {exc}") from exc
+        try:
+            dst_st = os.fstat(dfd_out)
+            if not stat.S_ISREG(dst_st.st_mode):
+                raise MediaIoGuardError("media_path_not_a_file", f"Non-regular output refused: {dst.name}")
+            dst_ident = (int(dst_st.st_dev), int(dst_st.st_ino))
+        finally:
+            os.close(dfd_out)
+        if dst_ident in input_identities:
+            raise MediaIoGuardError("output_is_input", "Output shares inode/device with a declared input")
+        if not overwrite:
+            raise MediaIoGuardError("output_exists", f"Output already exists and overwrite=False: {dst.name}")
+
+    if real_dst in input_realpaths:
+        raise MediaIoGuardError("output_is_input", "Output realpath collides with a declared input")
+
+    return {
+        "ok": True,
+        "inputs": resolved_inputs,
+        "output": str(real_dst),
+        "input_identities": sorted(input_identities),
+    }

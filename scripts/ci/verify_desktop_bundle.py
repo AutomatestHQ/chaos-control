@@ -115,6 +115,9 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/sandbox_netns_bridge.py",
     "core/observation_delta.py",
     "core/receipt_journal.py",
+    "core/earcon_sync_contract.py",
+    "core/verification_harness_guard.py",
+    "desktop-agent/capture_evidence.py",
     "desktop-agent/update_supervisor.py",
 )
 
