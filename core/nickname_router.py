@@ -197,7 +197,7 @@ def _infer_required_slot_and_profile(
     cmds = _extract_commands(task)
     needs_desktop = any(
         c in cc.DESKTOP_ONLY_V3_COMMANDS
-        or c.startswith(("browser.", "desktop.", "cli.", "shaft."))
+        or c.startswith(("browser.", "desktop.", "cli.", "shaft.", "github."))
         for c in cmds
     )
     needs_ios = any(c.startswith(("wda.", "xcuitest.", "ios.")) for c in cmds)

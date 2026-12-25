@@ -587,6 +587,46 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         properties={"transport": {"type": "string"}, "remote_tunnel": {"type": "boolean"}},
     ),
 
+    # --- Desktop-only host-brokered GitHub RPC tools (outside #148 bwrap) ---
+    _spec(
+        "github.repo_metadata",
+        "Read-only host-brokered GitHub repo, issues, pulls, labels, and GraphQL issueTypes/blockedBy lookup over IPv4 keep-alive (raw token never enters bwrap).",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=15_000, queue_limit_ms=30_000,
+        properties={
+            "owner": {"type": "string", "description": "GitHub repository owner/org slug."},
+            "repo": {"type": "string", "description": "GitHub repository name slug."},
+            "include": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["repo", "issues", "pulls", "labels", "issue_types", "blocked_by"]},
+                "description": "Read-only metadata sections to fetch.",
+            },
+            "state": {"type": "string", "enum": ["open", "closed", "all"]},
+            "per_page": {"type": "integer", "minimum": 1, "maximum": 100},
+            "issue_number": {"type": "integer", "minimum": 1},
+        },
+        required=("owner", "repo"),
+    ),
+    _spec(
+        "github.issue_batch",
+        "Lease-gated host-brokered GitHub issue-tracker batch (requires signed CampaignApprovalLease pinning allowed_repos & operation counts; forbids /git/*, /contents/*, merges, actions, hooks).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        timeout_ms=30_000, queue_limit_ms=60_000,
+        properties={
+            "owner": {"type": "string", "description": "GitHub repository owner/org slug."},
+            "repo": {"type": "string", "description": "GitHub repository name slug."},
+            "operations": {
+                "type": "array",
+                "items": {"type": "object", "additionalProperties": True},
+                "minItems": 1,
+                "maxItems": 50,
+                "description": "Allowlisted issue-tracker operations only (create_issue, update_issue, set_labels, graphql_issue_op).",
+            },
+            "dry_run": {"type": "boolean"},
+        },
+        required=("owner", "repo", "operations"),
+    ),
+
     # --- Desktop-only SHAFT MCP gateway tools ---
     _spec(
         "shaft.list_toolsets",
@@ -1049,3 +1089,14 @@ def verify_registry_parity() -> list[str]:
     if all_ro & mut_names:
         errors.append(f"Registry readonly/mutating overlap: {sorted(all_ro & mut_names)}")
     return errors
+
+
+def validate_mcp_tool_schema_name(
+    tool_name: str,
+    *,
+    leased_broker_action: bool = False,
+) -> dict[str, Any]:
+    """Reject arbitrary code-eval MCP tool names unless wrapped in a leased typed broker action."""
+    from core.mcp_socket_firewall import validate_mcp_tool_name
+
+    return validate_mcp_tool_name(tool_name, leased_broker_action=leased_broker_action)

@@ -46,7 +46,52 @@ DANGEROUS_HOME_ENTRIES = (
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc",
     ".git-credentials", ".gitconfig", ".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile",
     ".config/gh", ".config/gcloud", ".chaos-control/secrets", ".chaos-control/vault",
+    ".codex", ".claude", ".gemini", ".config/watch", ".apify", ".notebooklm",
 )
+MANDATORY_ABSENT_DIR_MASKS = (
+    ".config/gh",
+    ".config/gcloud",
+    ".chaos-control/secrets",
+    ".chaos-control/vault",
+    ".codex",
+    ".claude",
+    ".gemini",
+    ".config/watch",
+    ".apify",
+    ".notebooklm",
+)
+HAZARDOUS_ENV_KEYS = frozenset({
+    "PAGER",
+    "GIT_PAGER",
+    "LESSOPEN",
+    "GIT_SSH_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "PROMPT_COMMAND",
+    "BASH_ENV",
+    "ENV",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+})
+_FORBIDDEN_GIT_CONFIG_KEYS = frozenset({
+    "core.fsmonitor",
+    "core.sshcommand",
+    "core.hookspath",
+    "core.pager",
+    "core.editor",
+    "credential.helper",
+})
+_VALID_ENV_KEY_RE = __import__("re").compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+DAST_PRIVILEGE_ESCALATION_FORBIDDEN = "DAST_PRIVILEGE_ESCALATION_FORBIDDEN"
+DAST_NON_LOOPBACK_FORBIDDEN = "DAST_NON_LOOPBACK_FORBIDDEN"
+SANDBOX_INVALID_ENV_KEY = "SANDBOX_INVALID_ENV_KEY"
+SANDBOX_DOTENV_FORBIDDEN = "SANDBOX_DOTENV_FORBIDDEN"
+SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN = "SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN"
 BRIDGE_PORT = 3128
 BRIDGE_SCRIPT = Path(__file__).resolve().parent / "sandbox_netns_bridge.py"
 DEFAULT_RLIMITS = {"core": "0:0", "nofile": "4096:4096", "fsize": "4294967296:4294967296"}
@@ -144,6 +189,153 @@ def seccomp_program(machine: str | None = None) -> bytes:
     return b"".join(prog)
 
 
+def sanitize_sandbox_env(env: dict[str, str] | None) -> dict[str, str]:
+    """Scrub 19-GHSA hazardous env vars (CVE-2026-44461/44463) and disable implicit cwd/.env loading (GHSA-48cx)."""
+    cleaned: dict[str, str] = {}
+    for raw_k, raw_v in (env or {}).items():
+        key = str(raw_k)
+        if not _VALID_ENV_KEY_RE.fullmatch(key):
+            raise SandboxError(SANDBOX_INVALID_ENV_KEY, f"Invalid environment variable key: {key!r}")
+        upper = key.upper()
+        if upper in HAZARDOUS_ENV_KEYS or upper.startswith("DYLD_"):
+            continue
+        cleaned[key] = str(raw_v)
+    cleaned["DOTENV_CONFIG_PATH"] = "/dev/null"
+    cleaned["PYTHON_DOTENV_DISABLED"] = "1"
+    cleaned["CHAOS_BLOCK_CWD_DOTENV"] = "1"
+    return cleaned
+
+
+def _is_dotenv_path(raw: str) -> bool:
+    name = Path(str(raw or "").strip().strip("'\"")).name.lower()
+    return name == ".env" or name.startswith(".env.")
+
+
+def _check_git_config_spec(spec: str, *, allow_canonical_fsmonitor_false: bool = False) -> None:
+    raw = str(spec or "").strip()
+    key = raw.split("=", 1)[0].strip().lower()
+    is_credential_helper = key.startswith("credential.") and key.endswith(".helper")
+    if key in _FORBIDDEN_GIT_CONFIG_KEYS or is_credential_helper:
+        if allow_canonical_fsmonitor_false and raw.lower() == "core.fsmonitor=false":
+            return
+        raise SandboxError(
+            SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN,
+            f"Forbidden git config override: {raw!r}",
+        )
+
+
+def harden_sandbox_argv(cmd: Sequence[str]) -> list[str]:
+    """Force `git -c core.fsmonitor=false` at args[1:3] (CVE-2026-72718) and block git/dotenv bypasses."""
+    args = [str(c) for c in cmd]
+    if not args:
+        return args
+    for i, tok in enumerate(args[1:], start=1):
+        low = tok.strip().lower()
+        for flag in ("--env-file=", "--env-file-if-exists="):
+            if low.startswith(flag):
+                val = tok.split("=", 1)[1]
+                if _is_dotenv_path(val):
+                    raise SandboxError(SANDBOX_DOTENV_FORBIDDEN, f"Implicit cwd/.env loading flag refused: {tok!r}")
+        if low in ("--env-file", "--env-file-if-exists") and i + 1 < len(args):
+            if _is_dotenv_path(args[i + 1]):
+                raise SandboxError(SANDBOX_DOTENV_FORBIDDEN, f"Implicit cwd/.env loading flag refused: {args[i + 1]!r}")
+
+    base = Path(args[0]).name.lower()
+    if base in ("git", "git.exe"):
+        already_pinned = len(args) >= 3 and args[1] == "-c" and args[2].lower() == "core.fsmonitor=false"
+        i = 1
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                break
+            if tok == "-c":
+                if i + 1 >= len(args):
+                    raise SandboxError(SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN, "Dangling git -c flag")
+                _check_git_config_spec(
+                    args[i + 1],
+                    allow_canonical_fsmonitor_false=(already_pinned and i == 1),
+                )
+                i += 2
+                continue
+            if tok.startswith("-c") and len(tok) > 2:
+                _check_git_config_spec(tok[2:], allow_canonical_fsmonitor_false=False)
+                i += 1
+                continue
+            if tok == "--config":
+                if i + 1 >= len(args):
+                    raise SandboxError(SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN, "Dangling git --config flag")
+                _check_git_config_spec(args[i + 1], allow_canonical_fsmonitor_false=False)
+                i += 2
+                continue
+            if tok.startswith("--config="):
+                _check_git_config_spec(tok.split("=", 1)[1], allow_canonical_fsmonitor_false=False)
+                i += 1
+                continue
+            if tok == "--config-env":
+                if i + 1 >= len(args):
+                    raise SandboxError(SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN, "Dangling git --config-env flag")
+                _check_git_config_spec(args[i + 1], allow_canonical_fsmonitor_false=False)
+                i += 2
+                continue
+            if tok.startswith("--config-env="):
+                _check_git_config_spec(tok.split("=", 1)[1], allow_canonical_fsmonitor_false=False)
+                i += 1
+                continue
+            i += 1
+        if not already_pinned:
+            return [args[0], "-c", "core.fsmonitor=false", *args[1:]]
+        return [args[0], "-c", "core.fsmonitor=false", *args[3:]]
+    return args
+
+
+def build_ephemeral_dast_profile(
+    allowed_roots: Sequence[str | os.PathLike[str]],
+    *,
+    leased_loopback_port: int,
+    proxy_socket: str | os.PathLike[str],
+    cmd: Sequence[str],
+    target_host: str = "127.0.0.1",
+    home: str | os.PathLike[str] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """CC-6 loopback-only ephemeral DAST sandbox profile (Strix clean-room pattern).
+
+    Allows leased AppSec verification probes to reach ONLY explicitly leased `127.0.0.1:<port>`
+    while keeping `--unshare-net` intact and strictly forbidding sudo/root escalation.
+    """
+    host = str(target_host or "").strip().lower()
+    if host != "127.0.0.1":
+        raise SandboxError(DAST_NON_LOOPBACK_FORBIDDEN, f"DAST target host must be 127.0.0.1, got {target_host!r}")
+    if isinstance(leased_loopback_port, bool) or not isinstance(leased_loopback_port, int) or not (1024 <= leased_loopback_port <= 65535):
+        raise SandboxError(DAST_NON_LOOPBACK_FORBIDDEN, f"Invalid ephemeral loopback port: {leased_loopback_port!r}")
+    args = [str(c) for c in cmd]
+    if not args:
+        raise SandboxError(SANDBOX_BAD_ROOT, "empty DAST command")
+    first = Path(args[0]).name.lower()
+    if first in ("sudo", "su", "doas", "pkexec"):
+        raise SandboxError(DAST_PRIVILEGE_ESCALATION_FORBIDDEN, f"Privileged wrapper forbidden in DAST profile: {first}")
+    lowered = " ".join(args).lower()
+    for bad in ("--privileged", "--user=0", "--user 0", "-u 0", "-u root", "--user=root", "sudo "):
+        if bad in lowered:
+            raise SandboxError(DAST_PRIVILEGE_ESCALATION_FORBIDDEN, f"Root/privileged flag forbidden in DAST profile: {bad}")
+    runner = KernelSandboxRunner(
+        allowed_roots,
+        network=True,
+        allowed_domains=(f"127.0.0.1:{leased_loopback_port}",),
+        proxy_socket=proxy_socket,
+        home=home,
+        **kwargs,
+    )
+    return {
+        "ok": True,
+        "profile": "ephemeral_dast_loopback",
+        "runner": runner,
+        "leased_target": f"127.0.0.1:{leased_loopback_port}",
+        "unshare_net": True,
+        "max_approvals": 1,
+    }
+
+
 def resolve_deny_masks(candidates: Iterable[str | os.PathLike[str]], allowed_roots: Sequence[Path]) -> list[tuple[str, Path]]:
     """Leaf-``lstat`` each candidate. Return ``(kind, path)`` masks; ``kind`` is ``file`` or ``dir``.
 
@@ -223,6 +415,33 @@ class KernelSandboxRunner(SandboxProfileRunner):
         cands += list(self.extra_deny_paths)
         return resolve_deny_masks(cands, self.allowed_roots)
 
+    def absent_sensitive_dir_masks(self, existing_paths: set[Path]) -> list[Path]:
+        """Return absent sensitive directories inside writable sandbox mounts to mask with ro tmpfs (EROFS).
+
+        Fails closed on dangling symlinks at mandatory sensitive paths inside writable mounts.
+        """
+        out: list[Path] = []
+        home_resolved = self.home.expanduser().resolve(strict=False)
+        writable_bases = (*self.allowed_roots, Path("/tmp"))
+        for rel in MANDATORY_ABSENT_DIR_MASKS:
+            cand = home_resolved / rel
+            if cand in existing_paths:
+                continue
+            if any(cand == r or cand in r.parents for r in self.allowed_roots):
+                continue
+            if not any(r in cand.parents for r in writable_bases):
+                continue
+            if cand.is_symlink():
+                # Dangling symlink (not resolved into existing_paths) inside a writable mount fails closed.
+                raise SandboxError(
+                    SANDBOX_CARVEOUT_ESCAPE,
+                    f"Dangling mandatory sensitive symlink refused inside writable mount: {rel}",
+                )
+            if os.path.lexists(cand):
+                continue
+            out.append(cand)
+        return out
+
     def _prlimit_prefix(self) -> list[str]:
         if not self.rlimits:
             return []
@@ -263,12 +482,17 @@ class KernelSandboxRunner(SandboxProfileRunner):
             argv += ["--ro-bind", sock_dir, self._to_virtual_path(sock_dir)]
         for carve in self.carveouts():
             argv += ["--ro-bind", str(carve), self._to_virtual_path(carve)]
-        for kind, path in self.deny_masks():
+        existing_masks = self.deny_masks()
+        existing_paths = {path for _kind, path in existing_masks}
+        for kind, path in existing_masks:
             vp = self._to_virtual_path(path)
             if kind == "dir":
                 argv += ["--tmpfs", vp, "--remount-ro", vp]
             else:
                 argv += ["--ro-bind", "/dev/null", vp]
+        for absent_dir in self.absent_sensitive_dir_masks(existing_paths):
+            vp = self._to_virtual_path(absent_dir)
+            argv += ["--tmpfs", vp, "--remount-ro", vp]
         argv += remount_ro_args
         if self._seccomp_fd is None:
             raise SandboxError(SANDBOX_UNAVAILABLE, "seccomp filter FD missing; refusing to launch without seccomp")
@@ -276,7 +500,8 @@ class KernelSandboxRunner(SandboxProfileRunner):
         bridge: list[str] = []
         if self.egress_enabled and self.proxy_socket is not None:
             bridge = [sys.executable, str(BRIDGE_SCRIPT), str(self.proxy_socket), str(BRIDGE_PORT), "--"]
-        return argv + ["--", *self._prlimit_prefix(), *bridge, *[str(c) for c in cmd]]
+        hardened_cmd = harden_sandbox_argv(cmd)
+        return argv + ["--", *self._prlimit_prefix(), *bridge, *hardened_cmd]
 
     def build(self, cmd: Sequence[str]) -> dict[str, Any]:
         if not self.platform.startswith("linux"):
@@ -294,12 +519,12 @@ class KernelSandboxRunner(SandboxProfileRunner):
         try:
             self._seccomp_fd = rfd
             kwargs["pass_fds"] = tuple(sorted(set(kwargs.get("pass_fds") or ()) | {rfd}))
+            env = sanitize_sandbox_env(dict(kwargs.get("env") or os.environ))
             if self.egress_enabled:
-                env = dict(kwargs.get("env") or os.environ)
                 for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                     env[key] = f"http://127.0.0.1:{BRIDGE_PORT}"
                 env["NO_PROXY"] = env["no_proxy"] = ""
-                kwargs["env"] = env
+            kwargs["env"] = env
             proc = super().spawn(cmd, **kwargs)
             _hud_call("note_kernel_ready")
             return proc

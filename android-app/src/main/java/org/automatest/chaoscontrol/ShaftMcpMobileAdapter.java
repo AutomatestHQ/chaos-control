@@ -68,7 +68,9 @@ public final class ShaftMcpMobileAdapter {
                     "shaft.list_toolsets",
                     "shaft.find_tools",
                     "shaft.describe_tool",
-                    "shaft.call_tool"
+                    "shaft.call_tool",
+                    "github.repo_metadata",
+                    "github.issue_batch"
             ))
     );
 

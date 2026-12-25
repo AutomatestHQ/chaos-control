@@ -27,7 +27,12 @@ from security.chaos_crypto import (  # noqa: E402
 
 MIN_BATCH_TIMEOUT_MS = 1_000
 MAX_BATCH_TIMEOUT_MS = 300_000
+MAX_GITHUB_OFFLINE_BODY_CHARS = 62_000
+MAX_GITHUB_OFFLINE_OPS = 50
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SAFE_GH_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_ALLOWED_GH_BATCH_OPS = frozenset({"create_issue", "update_issue", "set_labels", "graphql_issue_op"})
+_ALLOWED_GH_GQL_MUTATIONS = frozenset({"updateIssue", "addBlockedBy", "addSubIssue"})
 
 
 def _validate_batch_timeout_ms(val: Any) -> int:
@@ -116,6 +121,68 @@ def build_live_shaft_batch(
 
     validate_task_commands_v3(batch, clean_slot)
     return batch
+
+
+def build_github_issue_batch(
+    owner: str,
+    repo: str,
+    operations: list[dict[str, Any]],
+    *,
+    target_nickname: str = "",
+    campaign_id: str = "",
+    stop_bg_on_complete: bool = True,
+    batch_timeout_ms: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Build and validate a pure-offline `github.issue_batch` desktop payload (zero network imports)."""
+    clean_owner = str(owner or "").strip()
+    clean_repo = str(repo or "").strip()
+    if (
+        not _SAFE_GH_SLUG_RE.fullmatch(clean_owner)
+        or not _SAFE_GH_SLUG_RE.fullmatch(clean_repo)
+        or ".." in clean_owner
+        or ".." in clean_repo
+    ):
+        raise ValueError(f"Invalid GitHub repository target: {owner!r}/{repo!r}")
+    if not isinstance(operations, list) or not operations or len(operations) > MAX_GITHUB_OFFLINE_OPS:
+        raise ValueError(f"operations must be a non-empty list of 1..{MAX_GITHUB_OFFLINE_OPS} dicts")
+
+    clean_ops: list[dict[str, Any]] = []
+    for idx, op in enumerate(operations):
+        if not isinstance(op, dict):
+            raise ValueError(f"operations[{idx}] must be a dict")
+        if "path" in op:
+            raise ValueError(f"operations[{idx}] forbids raw API path overrides")
+        op_kind = str(op.get("op") or "").strip()
+        if op_kind not in _ALLOWED_GH_BATCH_OPS:
+            raise ValueError(f"operations[{idx}] unsupported op {op_kind!r}")
+        if op_kind in ("create_issue", "update_issue"):
+            body_val = op.get("body")
+            if body_val is not None and len(str(body_val)) > MAX_GITHUB_OFFLINE_BODY_CHARS:
+                raise ValueError(
+                    f"operations[{idx}] body exceeds offline budget of {MAX_GITHUB_OFFLINE_BODY_CHARS} chars"
+                )
+        if op_kind == "graphql_issue_op":
+            mut = str(op.get("mutation") or "").strip()
+            if mut not in _ALLOWED_GH_GQL_MUTATIONS:
+                raise ValueError(f"operations[{idx}] forbidden GraphQL mutation {mut!r}")
+        clean_ops.append(dict(op))
+
+    step: dict[str, Any] = {
+        "cmd": "github.issue_batch",
+        "owner": clean_owner,
+        "repo": clean_repo,
+        "operations": clean_ops,
+        "dry_run": bool(dry_run),
+    }
+    return build_live_shaft_batch(
+        [step],
+        target_slot="desktop",
+        target_nickname=target_nickname,
+        campaign_id=campaign_id,
+        stop_bg_on_complete=stop_bg_on_complete,
+        batch_timeout_ms=batch_timeout_ms,
+    )
 
 
 def seal_drive_queue_task(

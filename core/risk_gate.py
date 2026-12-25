@@ -48,6 +48,7 @@ _READONLY_CMDS: frozenset[str] = frozenset({
     "desktop.window_list",
     "device.capabilities",
     "device.guide",
+    "github.repo_metadata",
     "ping",
     "readiness",
     "screenshot",

@@ -628,3 +628,169 @@ def assert_safe_distinct_media_io(
         "output": str(real_dst),
         "input_identities": sorted(input_identities),
     }
+
+
+WINDOWS_RESERVED_DEVICE_STEMS: frozenset[str] = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+MAX_SAFE_FILENAME_UTF8_BYTES = 240
+_SAFE_FILENAME_FORBIDDEN_CHARS = frozenset('<>:"/\\|?*')
+
+
+class UnsafeFilenameError(ValueError):
+    """Fail-closed cross-OS filename/export-path validation error."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+
+
+def validate_safe_filename(filename: str) -> str:
+    """Validate a single basename across POSIX and Windows (reserved stems, ADS, control chars, <= 240 UTF-8 bytes)."""
+    if not isinstance(filename, str):
+        raise UnsafeFilenameError("FILENAME_NOT_STRING", "Filename must be a string")
+    if not filename or filename in (".", ".."):
+        raise UnsafeFilenameError("FILENAME_EMPTY_OR_DOT", f"Invalid filename: {filename!r}")
+    if "/" in filename or "\\" in filename:
+        raise UnsafeFilenameError("FILENAME_PATH_SEPARATOR", f"Filename must not contain path separators: {filename!r}")
+    if ":" in filename:
+        raise UnsafeFilenameError("FILENAME_ADS_COLON", f"Alternate Data Stream / colon forbidden: {filename!r}")
+    for ch in filename:
+        code_pt = ord(ch)
+        if code_pt < 0x20 or code_pt == 0x7F:
+            raise UnsafeFilenameError("FILENAME_CONTROL_CHAR", f"ASCII control char forbidden in {filename!r}")
+        if ch in _SAFE_FILENAME_FORBIDDEN_CHARS:
+            raise UnsafeFilenameError("FILENAME_FORBIDDEN_CHAR", f"Forbidden character {ch!r} in {filename!r}")
+    if filename.endswith(".") or filename.endswith(" "):
+        raise UnsafeFilenameError("FILENAME_TRAILING_DOT_OR_SPACE", f"Trailing dot or space forbidden: {filename!r}")
+    stem = filename.split(".", 1)[0].strip().upper()
+    if stem in WINDOWS_RESERVED_DEVICE_STEMS:
+        raise UnsafeFilenameError("FILENAME_WINDOWS_RESERVED_DEVICE", f"Windows reserved device stem forbidden: {filename!r}")
+    byte_len = len(filename.encode("utf-8"))
+    if byte_len > MAX_SAFE_FILENAME_UTF8_BYTES:
+        raise UnsafeFilenameError(
+            "FILENAME_TOO_LONG_UTF8",
+            f"Filename exceeds {MAX_SAFE_FILENAME_UTF8_BYTES} UTF-8 bytes ({byte_len} bytes)",
+        )
+    return filename
+
+
+def validate_safe_export_path(path: str | Path, base_dir: str | Path) -> Path:
+    """Validate a cross-OS export path under `base_dir`, walking unresolved components before `.resolve()`."""
+    raw = str(path)
+    if "\x00" in raw:
+        raise UnsafeFilenameError("FILENAME_CONTROL_CHAR", "NUL byte forbidden in export path")
+    base_raw = Path(base_dir)
+    base = base_raw.resolve()
+    target = Path(raw)
+    if ".." in target.parts:
+        raise UnsafeFilenameError("PATH_TRAVERSAL", "Parent traversal '..' forbidden in export path")
+
+    if not target.is_absolute():
+        unresolved = base / target
+        rel_unresolved = target
+    else:
+        if target.is_relative_to(base):
+            unresolved = target
+            rel_unresolved = target.relative_to(base)
+        elif target.is_relative_to(base_raw):
+            unresolved = target
+            rel_unresolved = target.relative_to(base_raw)
+        else:
+            raise UnsafeFilenameError("PATH_ESCAPE", "Export path escapes base_dir")
+
+    if not rel_unresolved.parts:
+        raise UnsafeFilenameError("FILENAME_EMPTY_OR_DOT", "Export path cannot equal base_dir")
+    for part in rel_unresolved.parts:
+        validate_safe_filename(part)
+
+    # Walk unresolved components BEFORE calling .resolve() so intermediate symlinks fail closed.
+    walk_root = base if not target.is_absolute() or target.is_relative_to(base) else base_raw
+    cur = walk_root
+    for part in rel_unresolved.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise UnsafeFilenameError("PATH_SYMLINK", f"Symlink component forbidden in export path: {part!r}")
+
+    resolved_parent = unresolved.parent.resolve()
+    if resolved_parent != base and base not in resolved_parent.parents:
+        raise UnsafeFilenameError("PATH_ESCAPE", "Export path escapes base_dir")
+    return resolved_parent / unresolved.name
+
+
+def verify_private_file_permissions(
+    path: str | Path,
+    *,
+    platform_name: str | None = None,
+    windows_dacl_inspector: Any = None,
+    current_user: str | None = None,
+) -> dict[str, Any]:
+    """Verify private secret/state file permissions on POSIX (0600 + owner UID) and Windows (Owner/Admin DACL only)."""
+    target = Path(path)
+    try:
+        lst = os.lstat(target)
+    except OSError as exc:
+        raise PermissionError(f"PRIVATE_FILE_UNAVAILABLE: {exc}") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise PermissionError("PRIVATE_FILE_NOT_REGULAR")
+
+    plat = (platform_name or os.name).lower()
+    if plat in ("nt", "win32", "windows"):
+        if callable(windows_dacl_inspector):
+            aces = list(windows_dacl_inspector(target))
+        else:
+            aces = _inspect_windows_dacl_best_effort(target)
+        allowed_principals: set[str] = {
+            "OWNER",
+            "SYSTEM",
+            "ADMINISTRATORS",
+            "BUILTIN\\ADMINISTRATORS",
+            "NT AUTHORITY\\SYSTEM",
+        }
+        win_user = (current_user if current_user is not None else os.environ.get("USERNAME", "")).strip()
+        win_domain = os.environ.get("USERDOMAIN", "").strip()
+        if win_user:
+            allowed_principals.add(win_user.upper())
+            if "\\" not in win_user and win_domain:
+                allowed_principals.add(f"{win_domain}\\{win_user}".upper())
+        disallowed = [
+            ace for ace in aces
+            if str(ace.get("principal") or "").strip().upper() not in allowed_principals
+        ]
+        if not aces or disallowed:
+            raise PermissionError(f"WINDOWS_DACL_TOO_PERMISSIVE: {disallowed or 'empty_dacl'}")
+        return {"ok": True, "platform": "windows", "aces": len(aces)}
+
+    mode = stat.S_IMODE(lst.st_mode)
+    if mode != 0o600:
+        raise PermissionError(f"POSIX_MODE_NOT_0600: {oct(mode)}")
+    if hasattr(os, "geteuid") and lst.st_uid != os.geteuid():
+        raise PermissionError(f"POSIX_OWNER_UID_MISMATCH: {lst.st_uid} != {os.geteuid()}")
+    return {"ok": True, "platform": "posix", "mode": oct(mode)}
+
+
+def _inspect_windows_dacl_best_effort(path: Path) -> list[dict[str, str]]:
+    """Query Windows file DACL principals via icacls when running natively on Windows."""
+    if os.name != "nt":
+        return []
+    import subprocess
+
+    proc = subprocess.run(["icacls", str(path)], capture_output=True, text=True, timeout=5, check=False)
+    if proc.returncode != 0:
+        return []
+    aces: list[dict[str, str]] = []
+    for line in proc.stdout.splitlines():
+        text = line.strip()
+        if not text or text.lower().startswith("successfully processed"):
+            continue
+        if str(path) in text:
+            text = text.replace(str(path), "", 1).strip()
+        if ":" in text:
+            principal, perms = text.split(":", 1)
+            aces.append({"principal": principal.strip(), "perms": perms.strip()})
+    return aces

@@ -104,13 +104,17 @@ class Wave1ProtocolManifestTests(unittest.TestCase):
     def test_manifest_counts_and_codegen_check(self) -> None:
         manifest = json.loads((REPO_ROOT / "core" / "protocol_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema_version"], "4.1")
-        self.assertEqual(len(tr.TOOL_SPECS), 80)
+        self.assertEqual(len(tr.TOOL_SPECS), 82)
         self.assertEqual(len(cc.SHARED_V3_COMMANDS), 39)
-        self.assertEqual(len(cc.DESKTOP_ONLY_V3_COMMANDS), 34)
-        self.assertEqual(len(cc.DESKTOP_ALLOWED_V3_COMMANDS), 73)
+        self.assertEqual(len(cc.DESKTOP_ONLY_V3_COMMANDS), 36)
+        self.assertEqual(len(cc.DESKTOP_ALLOWED_V3_COMMANDS), 75)
         self.assertEqual(len(cc.MOBILE_PHASE0_READONLY_OPS), 23)
-        self.assertEqual(len(cc.DESKTOP_READONLY_EXTRA_OPS), 14)
-        self.assertEqual(len(cc.MUTATING_OPS), 41)
+        self.assertEqual(len(cc.DESKTOP_READONLY_EXTRA_OPS), 15)
+        self.assertEqual(len(cc.MUTATING_OPS), 42)
+        self.assertIn("github.repo_metadata", cc.DESKTOP_READONLY_EXTRA_OPS)
+        self.assertIn("github.repo_metadata", rg._READONLY_CMDS)
+        self.assertIn("github.issue_batch", cc.MUTATING_OPS)
+        self.assertNotIn("github.issue_batch", rg._READONLY_CMDS)
 
         for op in ("shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool"):
             self.assertIn(op, cc.DESKTOP_READONLY_EXTRA_OPS)
