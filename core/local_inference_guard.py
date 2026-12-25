@@ -119,15 +119,16 @@ def check_shm_channel_safe(path: str | Path) -> Path:
     """Reject symlinks, non-owner UIDs, or permissions other than strict 0600 (file) / 0700 (dir)."""
     target = Path(path)
     uid = _current_euid()
-    _check_existing_parent_ancestor(target, uid)
     try:
         st = os.lstat(target)
     except FileNotFoundError:
+        _check_existing_parent_ancestor(target, uid)
         return target
 
     if stat.S_ISLNK(st.st_mode):
         raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"symlink rejected: {target.name}")
     if stat.S_ISREG(st.st_mode):
+        _check_existing_parent_ancestor(target, uid)
         if uid is not None and st.st_uid != uid:
             raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"owner UID mismatch: {target.name}")
         if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o600:

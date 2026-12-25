@@ -49,6 +49,13 @@ class LocalInferenceGuardTest(unittest.TestCase):
 
     def test_unsafe_shm_channel_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            # Valid existing 0700 IPC directory under /tmp passes check_shm_channel_safe & validate_inference_launch
+            self.assertEqual(Path(tmp), check_shm_channel_safe(Path(tmp)))
+            self.assertEqual(
+                "managed",
+                validate_inference_launch(["llama-server", "-ngl", "99"], vram_estimate_mib=4000, ipc_path=Path(tmp)),
+            )
+
             real = Path(tmp, "real")
             real.write_text("{}", encoding="utf-8")
             for bad_mode in (0o644, 0o700, 0o400):
