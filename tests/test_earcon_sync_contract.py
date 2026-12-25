@@ -30,8 +30,8 @@ def _make_entry(sync_at_s: float = 0.250, peak_dbtp: float = -4.0, under_vo_db: 
 
 class TestEarconSyncContract(unittest.TestCase):
     def test_version_constants_preserved(self) -> None:
-        self.assertEqual(APP_VERSION, "4.0.2")
-        self.assertEqual(APP_VERSION_CODE, 37)
+        self.assertEqual(APP_VERSION, "4.0.3")
+        self.assertEqual(APP_VERSION_CODE, 38)
 
     def test_background_surface_is_hard_muted(self) -> None:
         res = schedule_earcon(

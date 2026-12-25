@@ -1315,12 +1315,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (btn == null) return;
         GradientDrawable gd = new GradientDrawable();
         if (p.dark) {
-            gd.setColor(0xFF083344);
-            gd.setStroke(dp(1), 0xFF06B6D4);
-            btn.setTextColor(0xFF67E8F9);
+            gd.setColor(0xFF0A2239);
+            gd.setStroke(dp(1), 0xFF526378);
+            btn.setTextColor(0xFFFFFFFF);
         } else {
-            gd.setColor(0xFF0891B2);
-            gd.setStroke(dp(1), 0xFF06B6D4);
+            gd.setColor(0xFF00335C);
+            gd.setStroke(dp(1), 0xFF526378);
             btn.setTextColor(0xFFFFFFFF);
         }
         gd.setCornerRadius(dp(11));
@@ -1424,7 +1424,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         b.setTextColor(0xFFFFFFFF);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable gd = new GradientDrawable();
-        gd.setColor(0xFF0A6FBF);
+        gd.setColor(currentPalette().accentPrimary);
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -1470,9 +1470,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setTextIsSelectable(true);
         tv.setPadding(dp(16), dp(24), dp(16), dp(24));
-        tv.setBackgroundColor(0xFF0B1220);
+        tv.setBackgroundColor(0xFF0F172A);
         tv.setTextColor(0xFFFDA4AF);
-        tv.setText("ChaosControl Diagnostic Fallback (v4.0.2):\n\n" + sw);
+        tv.setText("ChaosControl Diagnostic Fallback (v4.0.3):\n\n" + sw);
         ScrollView sv = new ScrollView(this);
         sv.addView(tv);
         setContentView(sv);

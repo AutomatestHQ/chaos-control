@@ -260,7 +260,11 @@ final class ChaosGuideOverlayManager {
             pill.setTextColor(Color.WHITE);
             pill.setTextSize(13f);
             pill.setPadding(28, 14, 28, 14);
-            pill.setBackgroundColor(0xDD1E293B);
+            android.graphics.drawable.GradientDrawable pillBg = new android.graphics.drawable.GradientDrawable();
+            pillBg.setColor(0xDD0F172A);
+            pillBg.setStroke(2, 0xFFC4162A);
+            pillBg.setCornerRadius(999f);
+            pill.setBackground(pillBg);
             pill.setOnClickListener(v -> {
                 detachWindowsOnMain();
                 Runnable cb = onUserStopCallback;
@@ -345,7 +349,7 @@ final class ChaosGuideOverlayManager {
             super(ctx);
             strokePaint.setStyle(Paint.Style.STROKE);
             strokePaint.setStrokeWidth(6f);
-            strokePaint.setColor(0xFF00E5FF);
+            strokePaint.setColor(0xFFC4162A);
             textPaint.setColor(Color.WHITE);
             textPaint.setTextSize(32f);
         }

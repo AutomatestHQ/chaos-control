@@ -27,6 +27,9 @@ from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
 TAKEOVER_HOTKEY = "Ctrl+Alt+Shift+C"
 TAKEOVER_ERROR_CODE = "USER_TAKEOVER_EPOCH_REVOKED"
 CONSENT_BORDER_COLOR = "#F59E0B"
+HUD_PILL_BG = "#0F172A"
+HUD_STROKE_COLOR = "#C4162A"
+HUD_SECONDARY_STROKE = "#526378"
 _MAX_ANNOTATIONS = 32
 _MAX_LABEL_LEN = 128
 
@@ -124,7 +127,7 @@ class GuideHudController:
                 pill = tk.Label(
                     root,
                     text=label or f"ChaosControl Active ({self.hotkey})",
-                    bg="#111827",
+                    bg=HUD_PILL_BG,
                     fg=self.border_color,
                     padx=8,
                     pady=4,
