@@ -10,9 +10,9 @@ Security invariants:
     `403 UNLEASED_MUTATION_FORBIDDEN`.
   - Hard capability denylist (`403 GITHUB_OPERATION_FORBIDDEN`): forbids `/git/*`, `/contents/*`,
     `/merges`, `/pulls/*/merge`, `/actions/*`, `/hooks/*`, `/keys/*`, `/deployments*`, `/releases*`,
-    `/secrets*`, `/branches*`.
-  - Pre-PATCH body backup + 0600 atomic JSONL audit receipt via `core/safe_fs.py`; raw token is
-    never logged, returned, or forwarded into child processes.
+    `/secrets*`, `/branches*`, URL-encoded variants, and cross-repo GraphQL node IDs.
+  - Pre-PATCH body backup + 0600 atomic JSONL audit receipt (written even on partial failure) via
+    `core/safe_fs.py`; raw token is never logged, returned, or forwarded into child processes.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import socket
 import ssl
 import time
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import unquote
 
 from core.learning_engine import scrub_sensitive_telemetry
 from core.safe_fs import atomic_write_regular_file, read_regular_file, validate_safe_filename
@@ -47,18 +48,34 @@ DEFAULT_ALLOWED_GITHUB_TARGETS: tuple[str, ...] = (
 MAX_ISSUE_BODY_CHARS = 65_536
 MAX_BATCH_OPERATIONS = 50
 _MAX_RECEIPT_FILE_BYTES = 4 * 1024 * 1024
-_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_OWNER_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 _ALLOWED_BATCH_OPS: frozenset[str] = frozenset({
     "create_issue",
     "update_issue",
     "set_labels",
     "graphql_issue_op",
 })
-_ALLOWED_GRAPHQL_MUTATIONS: frozenset[str] = frozenset({
-    "updateIssue",
-    "addBlockedBy",
-    "addSubIssue",
-})
+_GRAPHQL_MUTATION_SCHEMAS: dict[str, dict[str, Any]] = {
+    "updateIssue": {
+        "allowed_keys": frozenset({"id", "issueTypeId"}),
+        "id_keys": ("id",),
+        "query": "mutation($id:ID!,$issueTypeId:ID){updateIssue(input:{id:$id,issueTypeId:$issueTypeId}){issue{id}}}",
+    },
+    "addBlockedBy": {
+        "allowed_keys": frozenset({"issueId", "blockingIssueId"}),
+        "id_keys": ("issueId", "blockingIssueId"),
+        "query": "mutation($issueId:ID!,$blockingIssueId:ID!){addBlockedBy(input:{issueId:$issueId,blockingIssueId:$blockingIssueId}){issue{id}}}",
+    },
+    "addSubIssue": {
+        "allowed_keys": frozenset({"issueId", "subIssueId"}),
+        "id_keys": ("issueId", "subIssueId"),
+        "query": "mutation($issueId:ID!,$subIssueId:ID!){addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){issue{id}}}",
+    },
+}
+_NODE_OWNER_QUERY = (
+    "query($id:ID!){node(id:$id){... on Issue{repository{nameWithOwner isArchived isFork}}}}"
+)
 _FORBIDDEN_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"/git(?:/|$)", re.IGNORECASE),
     re.compile(r"/contents(?:/|$)", re.IGNORECASE),
@@ -115,10 +132,17 @@ class _IPv4HTTPSConnection(http.client.HTTPSConnection):
 
 
 def validate_repo_slug(owner: str, repo: str) -> str:
-    """Validate GitHub owner/repo identifiers strictly against traversal or query injection."""
+    """Validate GitHub owner/repo identifiers strictly against traversal, dot-segments, or injection."""
     o = str(owner or "").strip()
     r = str(repo or "").strip()
-    if not _SLUG_RE.fullmatch(o) or not _SLUG_RE.fullmatch(r) or ".." in o or ".." in r:
+    if (
+        not _OWNER_SLUG_RE.fullmatch(o)
+        or not _REPO_SLUG_RE.fullmatch(r)
+        or r in (".", "..")
+        or ".." in r
+        or r.startswith(".")
+        or r.endswith(".")
+    ):
         raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"Invalid repo slug: {owner!r}/{repo!r}", status_code=400)
     return f"{o}/{r}"
 
@@ -134,18 +158,28 @@ def is_repo_allowlisted(slug: str, allowlist: Sequence[str]) -> bool:
     return False
 
 
-def assert_path_not_forbidden(api_path: str) -> None:
-    """Reject forbidden Git/code/merge/Actions/webhook/secret API paths with 403 GITHUB_OPERATION_FORBIDDEN."""
+def assert_path_not_forbidden(api_path: str, *, allow_query: bool = False) -> None:
+    """Reject forbidden Git/code/merge/Actions/webhook/secret API paths and path smuggling."""
     raw = str(api_path or "").strip()
-    if not raw or "://" in raw or ".." in raw or "\r" in raw or "\n" in raw:
+    if not raw or not raw.startswith("/"):
+        raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"API path must start with '/': {raw!r}", status_code=403)
+    if "://" in raw or "\r" in raw or "\n" in raw or "\x00" in raw or "\\" in raw:
         raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Forbidden API path syntax: {raw!r}", status_code=403)
-    for pat in _FORBIDDEN_PATH_PATTERNS:
-        if pat.search(raw):
-            raise GitHubBrokerError(
-                GITHUB_OPERATION_FORBIDDEN,
-                f"GitHub endpoint forbidden by host broker capability denylist: {raw}",
-                status_code=403,
-            )
+    if "?" in raw and not allow_query:
+        raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Query smuggling forbidden in API path: {raw!r}", status_code=403)
+    path_only = raw.split("?", 1)[0]
+    decoded = unquote(path_only)
+    decoded_full = unquote(raw)
+    for candidate in (path_only, decoded, decoded_full):
+        if "//" in candidate or "\\" in candidate or ".." in candidate or "\x00" in candidate:
+            raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Smuggled API path rejected: {raw!r}", status_code=403)
+        for pat in _FORBIDDEN_PATH_PATTERNS:
+            if pat.search(candidate):
+                raise GitHubBrokerError(
+                    GITHUB_OPERATION_FORBIDDEN,
+                    f"GitHub endpoint forbidden by host broker capability denylist: {raw}",
+                    status_code=403,
+                )
 
 
 def _redact_token(obj: Any, token: str) -> Any:
@@ -159,6 +193,12 @@ def _redact_token(obj: Any, token: str) -> Any:
     if isinstance(scrubbed, dict):
         return {k: _redact_token(v, token) for k, v in scrubbed.items()}
     return scrubbed
+
+
+def _require_pos_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"{label} must be a positive integer", status_code=400)
+    return val
 
 
 class GitHubHostBroker:
@@ -208,8 +248,9 @@ class GitHubHostBroker:
         *,
         body: dict[str, Any] | None = None,
         require_auth: bool = False,
+        allow_query: bool = False,
     ) -> tuple[int, Any]:
-        assert_path_not_forbidden(path)
+        assert_path_not_forbidden(path, allow_query=allow_query)
         token = self._resolve_token()
         if require_auth and not token:
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "Host GitHub token unavailable", status_code=403)
@@ -260,12 +301,13 @@ class GitHubHostBroker:
         return slug
 
     def _append_audit_receipt(self, record: dict[str, Any]) -> Path:
+        if self.state_dir.is_symlink():
+            raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, "Symlinked broker state_dir refused", status_code=403)
         receipt_path = self.state_dir / "github_broker_audit.jsonl"
         existing = read_regular_file(receipt_path, limit=_MAX_RECEIPT_FILE_BYTES)
         line = json.dumps(scrub_sensitive_telemetry(record), sort_keys=True, separators=(",", ":")) + "\n"
         encoded = (existing or b"") + line.encode("utf-8")
         if len(encoded) > _MAX_RECEIPT_FILE_BYTES:
-            # Keep bounded tail of complete lines so receipt file never grows unbounded.
             tail = encoded[-(_MAX_RECEIPT_FILE_BYTES // 2) :]
             nl = tail.find(b"\n")
             encoded = tail[nl + 1 :] if nl != -1 else line.encode("utf-8")
@@ -273,6 +315,8 @@ class GitHubHostBroker:
         return receipt_path
 
     def _write_pre_edit_backup(self, slug: str, issue_number: int, prior_issue: Any) -> Path:
+        if self.state_dir.is_symlink():
+            raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, "Symlinked broker state_dir refused", status_code=403)
         safe_slug = slug.replace("/", "__")
         fname = f"backup-{safe_slug}-issue-{int(issue_number)}-{int(time.time() * 1000)}.json"
         validate_safe_filename(fname)
@@ -290,6 +334,42 @@ class GitHubHostBroker:
         atomic_write_regular_file(backup_path, payload, mode=0o600, parent_mode=0o700)
         return backup_path
 
+    def _assert_graphql_node_in_repo(self, node_id: str, expected_slug: str) -> None:
+        """Pre-query GraphQL issue node ownership to block cross-repo GraphQL mutations."""
+        st, resp = self._request_json(
+            "POST",
+            "/graphql",
+            body={"query": _NODE_OWNER_QUERY, "variables": {"id": node_id}},
+            require_auth=True,
+        )
+        if st != 200 or not isinstance(resp, dict):
+            raise GitHubBrokerError(
+                GITHUB_OPERATION_FORBIDDEN,
+                f"Failed to verify GraphQL node ownership for {node_id!r} (status={st})",
+                status_code=403,
+            )
+        node = ((resp.get("data") or {}).get("node") if isinstance(resp.get("data"), dict) else None)
+        repo_meta = node.get("repository") if isinstance(node, dict) else None
+        if not isinstance(repo_meta, dict):
+            raise GitHubBrokerError(
+                GITHUB_OPERATION_FORBIDDEN,
+                f"GraphQL node {node_id!r} is not an Issue in {expected_slug!r}",
+                status_code=403,
+            )
+        actual_slug = str(repo_meta.get("nameWithOwner") or "").strip().lower()
+        if actual_slug != expected_slug.lower():
+            raise GitHubBrokerError(
+                GITHUB_REPO_NOT_ALLOWLISTED,
+                f"GraphQL node {node_id!r} belongs to {actual_slug!r}, expected {expected_slug!r}",
+                status_code=403,
+            )
+        if repo_meta.get("isArchived") is True or repo_meta.get("isFork") is True:
+            raise GitHubBrokerError(
+                GITHUB_REPO_NOT_WRITABLE,
+                f"GraphQL node {node_id!r} targets archived or fork repo {actual_slug!r}",
+                status_code=403,
+            )
+
     def repo_metadata(
         self,
         *,
@@ -302,10 +382,14 @@ class GitHubHostBroker:
     ) -> dict[str, Any]:
         """Phase-0 READ_ONLY GitHub metadata lookup (0 approvals)."""
         slug = self._assert_repo_allowed(owner, repo)
+        if isinstance(per_page, bool) or not isinstance(per_page, int):
+            raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, "per_page must be an int", status_code=400)
+        if isinstance(include, (str, bytes)) or not isinstance(include, (list, tuple)):
+            raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, "include must be a list/tuple of section names", status_code=400)
         valid_states = {"open", "closed", "all"}
         clean_state = state if state in valid_states else "open"
-        clean_per_page = max(1, min(100, int(per_page)))
-        sections = tuple(include) if include else ("repo",)
+        clean_per_page = max(1, min(100, per_page))
+        sections = tuple(str(s) for s in include) if include else ("repo",)
         out: dict[str, Any] = {"ok": True, "repo": slug, "phase0_readonly": True, "data": {}, "max_approvals": 1}
 
         for section in sections:
@@ -313,13 +397,19 @@ class GitHubHostBroker:
                 st, data = self._request_json("GET", f"/repos/{slug}")
                 out["data"]["repo"] = {"status": st, "body": data}
             elif section == "issues":
-                st, data = self._request_json("GET", f"/repos/{slug}/issues?state={clean_state}&per_page={clean_per_page}")
+                st, data = self._request_json(
+                    "GET", f"/repos/{slug}/issues?state={clean_state}&per_page={clean_per_page}", allow_query=True
+                )
                 out["data"]["issues"] = {"status": st, "body": data}
             elif section == "pulls":
-                st, data = self._request_json("GET", f"/repos/{slug}/pulls?state={clean_state}&per_page={clean_per_page}")
+                st, data = self._request_json(
+                    "GET", f"/repos/{slug}/pulls?state={clean_state}&per_page={clean_per_page}", allow_query=True
+                )
                 out["data"]["pulls"] = {"status": st, "body": data}
             elif section == "labels":
-                st, data = self._request_json("GET", f"/repos/{slug}/labels?per_page={clean_per_page}")
+                st, data = self._request_json(
+                    "GET", f"/repos/{slug}/labels?per_page={clean_per_page}", allow_query=True
+                )
                 out["data"]["labels"] = {"status": st, "body": data}
             elif section in ("issue_types", "blocked_by"):
                 o_slug, r_slug = slug.split("/", 1)
@@ -329,11 +419,10 @@ class GitHubHostBroker:
                         "variables": {"owner": o_slug, "name": r_slug},
                     }
                 else:
-                    if issue_number is None or int(issue_number) <= 0:
-                        raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, "issue_number required for blocked_by", status_code=400)
+                    num = _require_pos_int(issue_number, "issue_number")
                     gql = {
                         "query": "query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){blockedBy(first:50){nodes{number title}}}}}",
-                        "variables": {"owner": o_slug, "name": r_slug, "num": int(issue_number)},
+                        "variables": {"owner": o_slug, "name": r_slug, "num": num},
                     }
                 st, data = self._request_json("POST", "/graphql", body=gql)
                 out["data"][section] = {"status": st, "body": data}
@@ -352,10 +441,10 @@ class GitHubHostBroker:
         if not lease.get("signature_b64") and not lease.get("sig"):
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "CampaignApprovalLease missing ECDSA P-256 signature", status_code=403)
         raw_budget = lease.get("max_approval_budget", 1)
-        if isinstance(raw_budget, bool) or int(raw_budget) != 1:
+        if isinstance(raw_budget, bool) or not isinstance(raw_budget, int) or raw_budget != 1:
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "Lease must enforce MAX_APPROVALS = 1", status_code=403)
         expires_at_ms = lease.get("expires_at_ms")
-        if expires_at_ms is None or isinstance(expires_at_ms, bool) or int(expires_at_ms) < int(time.time() * 1000):
+        if expires_at_ms is None or isinstance(expires_at_ms, bool) or not isinstance(expires_at_ms, int) or expires_at_ms < int(time.time() * 1000):
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "CampaignApprovalLease missing or expired", status_code=403)
         lease_repos = lease.get("allowed_repos")
         if not isinstance(lease_repos, (list, tuple)) or not is_repo_allowlisted(slug, [str(x) for x in lease_repos]):
@@ -365,13 +454,12 @@ class GitHubHostBroker:
                 status_code=403,
             )
         raw_max_ops = lease.get("max_operations", MAX_BATCH_OPERATIONS)
-        if isinstance(raw_max_ops, bool) or int(raw_max_ops) <= 0:
+        if isinstance(raw_max_ops, bool) or not isinstance(raw_max_ops, int) or raw_max_ops <= 0:
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "Invalid lease max_operations", status_code=403)
-        max_ops = int(raw_max_ops)
-        if len(operations) > max_ops or len(operations) > MAX_BATCH_OPERATIONS:
+        if len(operations) > raw_max_ops or len(operations) > MAX_BATCH_OPERATIONS:
             raise GitHubBrokerError(
                 UNLEASED_MUTATION_FORBIDDEN,
-                f"Operation count {len(operations)} exceeds lease cap {min(max_ops, MAX_BATCH_OPERATIONS)}",
+                f"Operation count {len(operations)} exceeds lease cap {min(raw_max_ops, MAX_BATCH_OPERATIONS)}",
                 status_code=403,
             )
         if self._lease_verifier is None:
@@ -383,22 +471,7 @@ class GitHubHostBroker:
         if not self._lease_verifier(lease):
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "CampaignApprovalLease signature invalid", status_code=403)
 
-    def issue_batch(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        operations: Sequence[Mapping[str, Any]],
-        lease: Mapping[str, Any] | None,
-        dry_run: bool = False,
-    ) -> dict[str, Any]:
-        """Phase-2 lease-gated GitHub issue-tracker batch (`MAX_APPROVALS = 1`)."""
-        slug = self._assert_repo_allowed(owner, repo)
-        if not isinstance(operations, Sequence) or isinstance(operations, (str, bytes)) or not operations:
-            raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, "operations must be a non-empty list", status_code=400)
-        self._verify_mutation_lease(slug, operations, lease)
-
-        # Validate every operation upfront before issuing any write (fail-closed).
+    def _validate_operations_upfront(self, operations: Sequence[Mapping[str, Any]]) -> None:
         for idx, op in enumerate(operations):
             if not isinstance(op, Mapping):
                 raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"operations[{idx}] must be a dict", status_code=400)
@@ -416,107 +489,175 @@ class GitHubHostBroker:
                     f"Operation {op_type!r} forbidden (index {idx})",
                     status_code=403,
                 )
+            if op_type == "create_issue":
+                title = op.get("title")
+                if not isinstance(title, str) or not title.strip():
+                    raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"create_issue missing title (index {idx})", status_code=400)
+                if "labels" in op and op["labels"] is not None:
+                    if not isinstance(op["labels"], list) or not all(isinstance(x, str) and x.strip() for x in op["labels"]):
+                        raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"create_issue invalid labels (index {idx})", status_code=400)
             if op_type in ("create_issue", "update_issue"):
                 body_text = op.get("body")
-                if body_text is not None and len(str(body_text)) > MAX_ISSUE_BODY_CHARS:
+                if body_text is not None and (not isinstance(body_text, str) or len(body_text) > MAX_ISSUE_BODY_CHARS):
                     raise GitHubBrokerError(
                         GITHUB_BODY_TOO_LARGE,
-                        f"Issue body exceeds {MAX_ISSUE_BODY_CHARS} chars at index {idx}",
+                        f"Issue body invalid or exceeds {MAX_ISSUE_BODY_CHARS} chars at index {idx}",
                         status_code=400,
                     )
+            if op_type == "update_issue":
+                _require_pos_int(op.get("issue_number"), f"operations[{idx}].issue_number")
+                if "labels" in op and op["labels"] is not None:
+                    if not isinstance(op["labels"], list) or not all(isinstance(x, str) and x.strip() for x in op["labels"]):
+                        raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"update_issue invalid labels (index {idx})", status_code=400)
+            if op_type == "set_labels":
+                _require_pos_int(op.get("issue_number"), f"operations[{idx}].issue_number")
+                labels = op.get("labels")
+                if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
+                    raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"set_labels invalid labels (index {idx})", status_code=400)
             if op_type == "graphql_issue_op":
                 mut_name = str(op.get("mutation") or "").strip()
-                if mut_name not in _ALLOWED_GRAPHQL_MUTATIONS:
+                schema = _GRAPHQL_MUTATION_SCHEMAS.get(mut_name)
+                if schema is None:
                     raise GitHubBrokerError(
                         GITHUB_OPERATION_FORBIDDEN,
                         f"GraphQL mutation {mut_name!r} forbidden (index {idx})",
                         status_code=403,
                     )
+                variables = op.get("variables")
+                if not isinstance(variables, Mapping):
+                    raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"graphql_issue_op variables must be a dict (index {idx})", status_code=400)
+                extra_keys = set(variables.keys()) - schema["allowed_keys"]
+                if extra_keys:
+                    raise GitHubBrokerError(
+                        GITHUB_OPERATION_FORBIDDEN,
+                        f"Unexpected GraphQL variable keys {sorted(extra_keys)} for {mut_name} (index {idx})",
+                        status_code=403,
+                    )
+                for id_key in schema["id_keys"]:
+                    val = variables.get(id_key)
+                    if not isinstance(val, str) or not val.strip():
+                        raise GitHubBrokerError(
+                            GITHUB_BROKER_INVALID_ARG,
+                            f"GraphQL {mut_name} missing required string variable {id_key!r} (index {idx})",
+                            status_code=400,
+                        )
 
-        # Reject writes against archived or fork repositories.
+    def issue_batch(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        operations: Sequence[Mapping[str, Any]],
+        lease: Mapping[str, Any] | None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Phase-2 lease-gated GitHub issue-tracker batch (`MAX_APPROVALS = 1`)."""
+        slug = self._assert_repo_allowed(owner, repo)
+        if not isinstance(operations, Sequence) or isinstance(operations, (str, bytes)) or not operations:
+            raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, "operations must be a non-empty list", status_code=400)
+        self._verify_mutation_lease(slug, operations, lease)
+        self._validate_operations_upfront(operations)
+
+        # Fail closed unless repo metadata confirms HTTP 200 non-archived non-fork repository.
         repo_status, repo_info = self._request_json("GET", f"/repos/{slug}")
-        if repo_status == 200 and isinstance(repo_info, dict):
-            if repo_info.get("archived") is True or repo_info.get("fork") is True:
-                raise GitHubBrokerError(
-                    GITHUB_REPO_NOT_WRITABLE,
-                    f"Refusing writes to archived or fork repo {slug!r}",
-                    status_code=403,
-                )
+        if repo_status != 200 or not isinstance(repo_info, dict):
+            raise GitHubBrokerError(
+                GITHUB_REPO_NOT_WRITABLE,
+                f"Unable to confirm writable status for {slug!r} (status={repo_status})",
+                status_code=403,
+            )
+        if repo_info.get("archived") is True or repo_info.get("fork") is True:
+            raise GitHubBrokerError(
+                GITHUB_REPO_NOT_WRITABLE,
+                f"Refusing writes to archived or fork repo {slug!r}",
+                status_code=403,
+            )
 
         if dry_run:
             return {"ok": True, "repo": slug, "dry_run": True, "validated_ops": len(operations), "max_approvals": 1}
 
         results: list[dict[str, Any]] = []
         backups: list[str] = []
-        for idx, op in enumerate(operations):
-            op_type = str(op["op"]).strip()
-            if op_type == "create_issue":
-                title = str(op.get("title") or "").strip()
-                if not title:
-                    raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"create_issue missing title (index {idx})", status_code=400)
-                payload: dict[str, Any] = {"title": title}
-                if op.get("body") is not None:
-                    payload["body"] = str(op["body"])
-                if isinstance(op.get("labels"), list):
-                    payload["labels"] = [str(x) for x in op["labels"]]
-                st, resp = self._request_json("POST", f"/repos/{slug}/issues", body=payload, require_auth=True)
-                results.append({"index": idx, "op": op_type, "status": st, "response": resp})
-            elif op_type == "update_issue":
-                num = int(op.get("issue_number") or 0)
-                if num <= 0:
-                    raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"update_issue invalid issue_number (index {idx})", status_code=400)
-                _, prior = self._request_json("GET", f"/repos/{slug}/issues/{num}", require_auth=True)
-                backup_path = self._write_pre_edit_backup(slug, num, prior)
-                backups.append(str(backup_path))
-                payload = {}
-                for field in ("title", "body", "state", "labels"):
-                    if field in op and op[field] is not None:
-                        payload[field] = op[field]
-                st, resp = self._request_json("PATCH", f"/repos/{slug}/issues/{num}", body=payload, require_auth=True)
-                results.append({"index": idx, "op": op_type, "issue_number": num, "status": st, "backup": str(backup_path), "response": resp})
-            elif op_type == "set_labels":
-                num = int(op.get("issue_number") or 0)
-                labels = op.get("labels")
-                if num <= 0 or not isinstance(labels, list):
-                    raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, f"set_labels invalid args (index {idx})", status_code=400)
-                st, resp = self._request_json(
-                    "PUT",
-                    f"/repos/{slug}/issues/{num}/labels",
-                    body={"labels": [str(x) for x in labels]},
-                    require_auth=True,
+        error_code: str | None = None
+        receipt_path: Path | None = None
+        try:
+            for idx, op in enumerate(operations):
+                op_type = str(op["op"]).strip()
+                if op_type == "create_issue":
+                    payload: dict[str, Any] = {"title": str(op["title"]).strip()}
+                    if op.get("body") is not None:
+                        payload["body"] = str(op["body"])
+                    if isinstance(op.get("labels"), list):
+                        payload["labels"] = [str(x) for x in op["labels"]]
+                    st, resp = self._request_json("POST", f"/repos/{slug}/issues", body=payload, require_auth=True)
+                    results.append({"index": idx, "op": op_type, "status": st, "response": resp})
+                elif op_type == "update_issue":
+                    num = int(op["issue_number"])
+                    prior_st, prior = self._request_json("GET", f"/repos/{slug}/issues/{num}", require_auth=True)
+                    if prior_st != 200 or not isinstance(prior, dict):
+                        raise GitHubBrokerError(
+                            "GITHUB_PRE_EDIT_FETCH_FAILED",
+                            f"Pre-edit GET failed for {slug}#{num} (status={prior_st})",
+                            status_code=502,
+                        )
+                    backup_path = self._write_pre_edit_backup(slug, num, prior)
+                    backups.append(str(backup_path))
+                    payload = {}
+                    for field in ("title", "body", "state", "labels"):
+                        if field in op and op[field] is not None:
+                            payload[field] = op[field]
+                    st, resp = self._request_json("PATCH", f"/repos/{slug}/issues/{num}", body=payload, require_auth=True)
+                    results.append({"index": idx, "op": op_type, "issue_number": num, "status": st, "backup": str(backup_path), "response": resp})
+                elif op_type == "set_labels":
+                    num = int(op["issue_number"])
+                    labels = [str(x) for x in op["labels"]]
+                    st, resp = self._request_json(
+                        "PUT",
+                        f"/repos/{slug}/issues/{num}/labels",
+                        body={"labels": labels},
+                        require_auth=True,
+                    )
+                    results.append({"index": idx, "op": op_type, "issue_number": num, "status": st, "response": resp})
+                elif op_type == "graphql_issue_op":
+                    mut_name = str(op["mutation"]).strip()
+                    schema = _GRAPHQL_MUTATION_SCHEMAS[mut_name]
+                    variables = {k: op["variables"][k] for k in schema["allowed_keys"] if k in op["variables"]}
+                    for id_key in schema["id_keys"]:
+                        self._assert_graphql_node_in_repo(str(variables[id_key]).strip(), slug)
+                    st, resp = self._request_json(
+                        "POST",
+                        "/graphql",
+                        body={"query": schema["query"], "variables": variables},
+                        require_auth=True,
+                    )
+                    results.append({"index": idx, "op": op_type, "mutation": mut_name, "status": st, "response": resp})
+        except GitHubBrokerError as exc:
+            error_code = exc.code
+            raise
+        except Exception as exc:
+            error_code = type(exc).__name__
+            raise
+        finally:
+            if results or error_code is not None:
+                receipt_path = self._append_audit_receipt(
+                    {
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "repo": slug,
+                        "operations_completed": len(results),
+                        "operations_requested": len(operations),
+                        "ops": [r["op"] for r in results],
+                        "backups_count": len(backups),
+                        "status": "ok" if error_code is None else "partial_or_failed",
+                        "error_code": error_code,
+                        "max_approvals": 1,
+                    }
                 )
-                results.append({"index": idx, "op": op_type, "issue_number": num, "status": st, "response": resp})
-            elif op_type == "graphql_issue_op":
-                mut_name = str(op["mutation"]).strip()
-                variables = dict(op.get("variables") or {})
-                query_map = {
-                    "updateIssue": "mutation($id:ID!,$issueTypeId:ID){updateIssue(input:{id:$id,issueTypeId:$issueTypeId}){issue{id}}}",
-                    "addBlockedBy": "mutation($issueId:ID!,$blockingIssueId:ID!){addBlockedBy(input:{issueId:$issueId,blockingIssueId:$blockingIssueId}){issue{id}}}",
-                    "addSubIssue": "mutation($issueId:ID!,$subIssueId:ID!){addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){issue{id}}}",
-                }
-                st, resp = self._request_json(
-                    "POST",
-                    "/graphql",
-                    body={"query": query_map[mut_name], "variables": variables},
-                    require_auth=True,
-                )
-                results.append({"index": idx, "op": op_type, "mutation": mut_name, "status": st, "response": resp})
 
-        receipt = self._append_audit_receipt(
-            {
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "repo": slug,
-                "operations_count": len(results),
-                "ops": [r["op"] for r in results],
-                "backups_count": len(backups),
-                "max_approvals": 1,
-            }
-        )
         return {
             "ok": True,
             "repo": slug,
             "results": results,
             "backups": backups,
-            "receipt_path": str(receipt),
+            "receipt_path": str(receipt_path) if receipt_path else "",
             "max_approvals": 1,
         }

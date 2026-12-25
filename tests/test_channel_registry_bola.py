@@ -94,6 +94,30 @@ class ChannelRegistryBolaTests(unittest.TestCase):
                 extract_readonly_source_location({"data-oid": "escape.ts:1:1"}, allowed_roots=[td])
             self.assertEqual(sym_esc.exception.code, SOURCE_PATH_ESCAPE)
 
+            # P1-5: intermediate symlink directory walked BEFORE .resolve() fails closed even when target is inside root
+            sub = Path(td) / "real_dir"
+            sub.mkdir()
+            (sub / "ok.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (Path(td) / "link_dir").symlink_to(sub)
+            with self.assertRaises(GuestBridgeError) as inter_sym:
+                extract_readonly_source_location({"data-oid": "link_dir/ok.ts:1:1"}, allowed_roots=[td])
+            self.assertEqual(inter_sym.exception.code, SOURCE_PATH_ESCAPE)
+
+            # P1-5: URL schemes, backslashes, and non-int/bool lineNumber rejected
+            with self.assertRaises(GuestBridgeError):
+                extract_readonly_source_location({"_debugSource": {"fileName": "file:///etc/passwd", "lineNumber": 1}}, allowed_roots=[td])
+            with self.assertRaises(GuestBridgeError):
+                extract_readonly_source_location({"_debugSource": {"fileName": "src\\App.tsx", "lineNumber": 1}}, allowed_roots=[td])
+            with self.assertRaises(GuestBridgeError):
+                extract_readonly_source_location({"_debugSource": {"fileName": "src/App.tsx", "lineNumber": True}}, allowed_roots=[td])
+            with self.assertRaises(GuestBridgeError):
+                extract_readonly_source_location({"_debugSource": {"fileName": "src/App.tsx", "lineNumber": "not-an-int"}}, allowed_roots=[td])
+
+        # P2-2: Mutating ChannelSpec without requires_lease fails closed
+        with self.assertRaises(ChannelRegistryError) as mut_err:
+            ChannelSpec("mediator.unleased_mut", "session_mediator", "daemon_main", readonly=False, requires_lease=False)
+        self.assertEqual(mut_err.exception.code, "UNLEASED_MUTATION_FORBIDDEN")
+
 
 if __name__ == "__main__":
     unittest.main()

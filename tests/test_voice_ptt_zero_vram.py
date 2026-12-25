@@ -89,6 +89,44 @@ class VoicePttZeroVramTests(unittest.TestCase):
             bridge2.on_keydown(HardwareKeyEvent("keydown", "F13", True, 4, "win-editor"))
         self.assertEqual(stale.exception.code, GENERATION_EPOCH_STALE)
 
+    def test_p1_7_and_p2_6_frame_byte_caps_bool_vram_and_keyup_state_cleanup(self) -> None:
+        # P2-6: bool estimated_vram_mib rejected
+        with self.assertRaises(VoicePttError) as bool_vram:
+            validate_ptt_model_manifest(estimated_vram_mib=False)  # type: ignore[arg-type]
+        self.assertEqual(bool_vram.exception.code, GPU_VRAM_FORBIDDEN_FOR_PTT)
+
+        bridge = ZeroVramPttBridge(generation_epoch=1)
+        # P2-6: keyup without active capture rejected
+        with self.assertRaises(VoicePttError) as no_cap:
+            bridge.on_keyup_and_inject(
+                HardwareKeyEvent("keyup", "F13", True, 1, "win-a"),
+                current_focused_window_id="win-a",
+            )
+        self.assertEqual(no_cap.exception.code, PTT_HARDWARE_ORIGIN_REQUIRED)
+
+        # P1-7: per-frame 64 KiB cap & cumulative 16 MiB cap
+        bridge.on_keydown(HardwareKeyEvent("keydown", "F13", True, 1, "win-a"))
+        with self.assertRaises(VoicePttError) as big_frame:
+            bridge.push_audio_frame(b"\x01" * (64 * 1024 + 1))
+        self.assertEqual(big_frame.exception.code, "PTT_AUDIO_FRAME_TOO_LARGE")
+
+        # Cumulative 16 MiB cap (256 * 64 KiB = 16 MiB -> 257th frame denied)
+        chunk = b"\x01" * (64 * 1024)
+        for _ in range(256):
+            bridge.push_audio_frame(chunk)
+        with self.assertRaises(VoicePttError) as total_cap:
+            bridge.push_audio_frame(b"\x01")
+        self.assertEqual(total_cap.exception.code, "PTT_AUDIO_TOTAL_BYTES_CAP")
+
+        # P2-6: _bound_window_id cleared on keyup error
+        with self.assertRaises(VoicePttError):
+            bridge.on_keyup_and_inject(
+                HardwareKeyEvent("keyup", "F13", True, 1, "win-a"),
+                current_focused_window_id="win-other",
+            )
+        self.assertIsNone(bridge._bound_window_id)
+        self.assertFalse(bridge._capturing)
+
 
 if __name__ == "__main__":
     unittest.main()

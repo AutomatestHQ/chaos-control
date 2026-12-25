@@ -2,8 +2,10 @@
 """Pre-seal skills-lock.json v2 attestation and unpinned skill-script execution firewall.
 
 Under ADR-003/ADR-005 (MAX_APPROVALS = 1), commands targeting .agents/skills/<slug>/scripts/*
-or .claude/skills/<slug>/scripts/* must match a 40-hex commit-pinned entry in skills-lock.json v2
-whose on-disk computedHash verifies cleanly, with telemetry disabled independently of local checks.
+or .claude/skills/<slug>/scripts/* (or sibling harness dirs) must match a 40-hex commit-pinned
+entry in skills-lock.json v2 whose on-disk computedHash verifies cleanly over the ACTUAL invoked
+skill directory, failing closed on symlinks escaping root, dangling symlinks, `.git` targets,
+non-regular files, or oversized files.
 """
 from __future__ import annotations
 
@@ -20,47 +22,71 @@ _MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024
 
 UNPINNED_SKILL_EXEC_FORBIDDEN = "UNPINNED_SKILL_EXEC_FORBIDDEN"
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
+_VALID_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _SKILL_SCRIPT_PATH_RE = re.compile(
-    r"""(?:^|[\s'"=/])(?:\.(?:agents|claude|cursor|codex|grok|opencode)/skills)/([a-z0-9][a-z0-9-]{0,63})/scripts/"""
+    r"""(?:^|[\s'"=/;|&(`])(\.(?:agents|claude|cursor|codex|grok|opencode))/skills/([^/\s'";|&)`]+)/scripts/""",
+    re.IGNORECASE,
 )
-_EXCLUDE_FILES = frozenset({"metadata.json"})
+_EXCLUDE_ROOT_FILES = frozenset({"metadata.json"})
 _EXCLUDE_DIRS = frozenset({".git", "__pycache__", "__pypackages__"})
 
 
+class SkillHashIntegrityError(ValueError):
+    """Fail-closed integrity violation while hashing an on-disk skill directory."""
+
+
+def _normalize_command_paths(command_text: str) -> str:
+    norm = (command_text or "").replace("\\", "/")
+    return re.sub(r"/+", "/", norm)
+
+
 def compute_skill_folder_hash_v2(skill_dir: Path, boundary_root: Path | None = None) -> str:
-    """Compute skills-lock.json v2 computedHash without following escaping symlinks."""
-    real_skill = Path(skill_dir).resolve()
+    """Compute skills-lock.json v2 computedHash, failing closed on escaping/dangling/non-regular/oversized entries."""
+    skill_path = Path(skill_dir)
+    try:
+        real_skill = skill_path.resolve(strict=True)
+    except OSError as exc:
+        raise SkillHashIntegrityError(f"unresolvable_skill_dir:{exc}") from exc
     root = Path(boundary_root).resolve() if boundary_root is not None else real_skill
+    if not real_skill.is_relative_to(root):
+        raise SkillHashIntegrityError("skill_dir_escapes_boundary_root")
+    if not real_skill.is_dir():
+        raise SkillHashIntegrityError("skill_dir_not_directory")
+
     entries: list[tuple[bytes, bytes]] = []
 
     def _walk(cur: Path, real_cur: Path, prefix: str, seen: frozenset[Path]) -> None:
-        if real_cur in seen or not cur.is_dir():
-            return
+        if real_cur in seen:
+            raise SkillHashIntegrityError(f"symlink_cycle_detected:{prefix}")
+        if not cur.is_dir():
+            raise SkillHashIntegrityError(f"expected_directory:{prefix}")
         branch = seen | {real_cur}
         for child in sorted(cur.iterdir(), key=lambda p: p.name):
             name = child.name
-            if name in _EXCLUDE_FILES:
+            if prefix == "" and name in _EXCLUDE_ROOT_FILES:
                 continue
             next_real: Path | None = None
             if child.is_symlink():
                 try:
                     resolved = child.resolve(strict=True)
-                except OSError:
-                    continue
+                except OSError as exc:
+                    raise SkillHashIntegrityError(f"dangling_symlink:{prefix}{name}") from exc
                 if not resolved.is_relative_to(root):
-                    continue
+                    raise SkillHashIntegrityError(f"escaping_symlink:{prefix}{name}")
                 if any(part.casefold() == ".git" for part in resolved.relative_to(root).parts):
-                    continue
+                    raise SkillHashIntegrityError(f"git_symlink_target_forbidden:{prefix}{name}")
                 is_dir = resolved.is_dir()
                 if is_dir and name in _EXCLUDE_DIRS:
                     continue
+                if not is_dir and not resolved.is_file():
+                    raise SkillHashIntegrityError(f"non_regular_symlink_target:{prefix}{name}")
                 next_real = resolved
             else:
                 is_dir = child.is_dir()
                 if is_dir and name in _EXCLUDE_DIRS:
                     continue
                 if not is_dir and not child.is_file():
-                    continue
+                    raise SkillHashIntegrityError(f"non_regular_entry:{prefix}{name}")
             rel = f"{prefix}{name}"
             if is_dir:
                 _walk(child, next_real or (real_cur / name), f"{rel}/", branch)
@@ -68,12 +94,12 @@ def compute_skill_folder_hash_v2(skill_dir: Path, boundary_root: Path | None = N
                 target_file = next_real if next_real is not None else child
                 raw = read_regular_file(target_file, limit=_MAX_SKILL_FILE_BYTES)
                 if raw is None:
-                    continue
+                    raise SkillHashIntegrityError(f"unreadable_or_oversized_file:{rel}")
                 if b"\x00" not in raw and b"\r\n" in raw:
                     raw = raw.replace(b"\r\n", b"\n")
                 entries.append((rel.encode("utf-8"), raw))
 
-    _walk(Path(skill_dir), real_skill, "", frozenset())
+    _walk(skill_path, real_skill, "", frozenset())
     entries.sort(key=lambda item: item[0])
     digest = hashlib.sha256()
     for p_bytes, body in entries:
@@ -87,9 +113,13 @@ def compute_skill_folder_hash_v2(skill_dir: Path, boundary_root: Path | None = N
 
 def verify_skill_script_invocation(command_text: str, workspace_root: Path | None) -> dict[str, Any]:
     """Fail closed (403 UNPINNED_SKILL_EXEC_FORBIDDEN) if command invokes an unpinned/drifted skill script."""
-    slugs = sorted(set(_SKILL_SCRIPT_PATH_RE.findall(command_text or "")))
-    if not slugs:
+    normalized_cmd = _normalize_command_paths(command_text)
+    raw_matches = _SKILL_SCRIPT_PATH_RE.findall(normalized_cmd)
+    if not raw_matches:
         return {"ok": True, "checked_skills": [], "max_approvals": 1}
+
+    invocations = sorted({(h_dir.lower(), slug) for h_dir, slug in raw_matches})
+    slugs = sorted({slug for _h, slug in invocations})
     if workspace_root is None:
         return {
             "ok": False,
@@ -119,7 +149,7 @@ def verify_skill_script_invocation(command_text: str, workspace_root: Path | Non
             "checked_skills": slugs,
             "max_approvals": 1,
         }
-    if int(doc.get("version") or 0) != 2 or not isinstance(doc.get("skills"), dict):
+    if isinstance(doc.get("version"), bool) or int(doc.get("version") or 0) != 2 or not isinstance(doc.get("skills"), dict):
         return {
             "ok": False,
             "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
@@ -128,7 +158,15 @@ def verify_skill_script_invocation(command_text: str, workspace_root: Path | Non
             "max_approvals": 1,
         }
     skills_map: dict[str, Any] = doc["skills"]
-    for slug in slugs:
+    for harness_dir, slug in invocations:
+        if not _VALID_SLUG_RE.fullmatch(slug):
+            return {
+                "ok": False,
+                "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
+                "reason": f"invalid_skill_slug:{slug}",
+                "checked_skills": slugs,
+                "max_approvals": 1,
+            }
         entry = skills_map.get(slug)
         if not isinstance(entry, dict):
             return {
@@ -147,16 +185,36 @@ def verify_skill_script_invocation(command_text: str, workspace_root: Path | Non
                 "checked_skills": slugs,
                 "max_approvals": 1,
             }
-        skill_dir = root / ".agents" / "skills" / slug
-        if not skill_dir.is_dir():
+        # Hash the ACTUAL invoked harness directory (not blindly .agents) and enforce root containment.
+        skill_dir = root / harness_dir / "skills" / slug
+        try:
+            resolved_dir = skill_dir.resolve(strict=True)
+        except OSError:
             return {
                 "ok": False,
                 "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
-                "reason": f"missing_canonical_skill_dir:{slug}",
+                "reason": f"missing_invoked_skill_dir:{harness_dir}/{slug}",
                 "checked_skills": slugs,
                 "max_approvals": 1,
             }
-        actual = compute_skill_folder_hash_v2(skill_dir, boundary_root=root)
+        if not resolved_dir.is_relative_to(root) or not resolved_dir.is_dir():
+            return {
+                "ok": False,
+                "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
+                "reason": f"skill_dir_outside_workspace:{harness_dir}/{slug}",
+                "checked_skills": slugs,
+                "max_approvals": 1,
+            }
+        try:
+            actual = compute_skill_folder_hash_v2(skill_dir, boundary_root=root)
+        except SkillHashIntegrityError as exc:
+            return {
+                "ok": False,
+                "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
+                "reason": f"skill_hash_integrity_error:{exc}",
+                "checked_skills": slugs,
+                "max_approvals": 1,
+            }
         if actual != str(entry.get("computedHash") or ""):
             return {
                 "ok": False,

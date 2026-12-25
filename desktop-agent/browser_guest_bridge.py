@@ -7,7 +7,8 @@ Architecture:
   - Every dispatch is authorized through `core.channel_registry.ChannelRegistry` with mandatory
     `(target_slot, project_scope_id, owner_hash)` BOLA checks (`CVE-2026-65013`).
   - Read-only `data-oid` / `_debugSource` extraction maps DOM elements back to `filePath:line:col`
-    strictly confined inside immutable `allowed_roots` (never expanded from untrusted guest input).
+    strictly confined inside immutable `allowed_roots` (walking unresolved path components before
+    `.resolve()` to reject any symlink, URL scheme, backslash, or invalid line/col metadata).
 """
 
 from __future__ import annotations
@@ -33,6 +34,41 @@ class GuestBridgeError(PermissionError):
         self.code = code
 
 
+def _parse_pos_line_col(raw: Any, label: str, default: int = 1) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise GuestBridgeError(GUEST_PAYLOAD_INVALID, f"{label} must be a positive integer, got bool")
+    if isinstance(raw, int):
+        if raw < 1:
+            raise GuestBridgeError(GUEST_PAYLOAD_INVALID, f"{label} must be >= 1")
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+        if val < 1:
+            raise GuestBridgeError(GUEST_PAYLOAD_INVALID, f"{label} must be >= 1")
+        return val
+    raise GuestBridgeError(GUEST_PAYLOAD_INVALID, f"Invalid {label}: {raw!r}")
+
+
+def _assert_no_unresolved_symlinks(path: Path, stop_root: Path | None = None) -> None:
+    """Walk unresolved path components before calling `.resolve()`, failing closed on any symlink."""
+    if stop_root is not None:
+        cur = stop_root
+        try:
+            rel_parts = path.relative_to(stop_root).parts
+        except ValueError:
+            rel_parts = ()
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise GuestBridgeError(SOURCE_PATH_ESCAPE, f"Symlink component refused: {part!r}")
+        return
+    # Absolute path outside stop_root check: inspect parent chain down from deepest matched root or leaf.
+    if path.is_symlink():
+        raise GuestBridgeError(SOURCE_PATH_ESCAPE, f"Symlink source path refused: {path.name!r}")
+
+
 def extract_readonly_source_location(
     dom_node: Mapping[str, Any],
     *,
@@ -51,37 +87,50 @@ def extract_readonly_source_location(
     debug_src = dom_node.get("_debugSource")
 
     if isinstance(debug_src, Mapping) and debug_src.get("fileName"):
-        file_path = str(debug_src.get("fileName") or "").strip()
-        line = max(1, int(debug_src.get("lineNumber") or 1))
-        col = max(1, int(debug_src.get("columnNumber") or 1))
+        raw_fn = debug_src.get("fileName")
+        if not isinstance(raw_fn, str) or not raw_fn.strip():
+            raise GuestBridgeError(GUEST_PAYLOAD_INVALID, "Invalid _debugSource.fileName")
+        file_path = raw_fn.strip()
+        line = _parse_pos_line_col(debug_src.get("lineNumber"), "lineNumber", default=1)
+        col = _parse_pos_line_col(debug_src.get("columnNumber"), "columnNumber", default=1)
     elif oid and ":" in oid:
         parts = oid.rsplit(":", 2)
         if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-            file_path, line, col = parts[0].strip(), max(1, int(parts[1])), max(1, int(parts[2]))
+            file_path = parts[0].strip()
+            line = _parse_pos_line_col(parts[1], "lineNumber")
+            col = _parse_pos_line_col(parts[2], "columnNumber")
         else:
             raise GuestBridgeError(GUEST_PAYLOAD_INVALID, "Malformed data-oid source descriptor")
     else:
         raise GuestBridgeError(GUEST_PAYLOAD_INVALID, "Missing data-oid or _debugSource metadata")
 
-    if not file_path or "\x00" in file_path or ".." in Path(file_path).parts:
+    if not file_path or "\x00" in file_path or "://" in file_path or "\\" in file_path or ".." in Path(file_path).parts:
         raise GuestBridgeError(SOURCE_PATH_ESCAPE, f"Unsafe source path in guest DOM metadata: {file_path!r}")
 
     resolved_roots = tuple(Path(r).expanduser().resolve() for r in allowed_roots)
-    cand = Path(file_path)
-    if not cand.is_absolute():
-        cand = resolved_roots[0] / cand
-    if cand.is_symlink():
+    raw_roots = tuple(Path(r).expanduser() for r in allowed_roots)
+    raw_cand = Path(file_path)
+
+    if not raw_cand.is_absolute():
+        unresolved = resolved_roots[0] / raw_cand
+        _assert_no_unresolved_symlinks(unresolved, stop_root=resolved_roots[0])
+    else:
+        # Walk every component under any matching allowed root BEFORE resolving symlinks.
+        matched_base: Path | None = None
+        for root_cand in (*resolved_roots, *raw_roots):
+            if raw_cand.is_relative_to(root_cand):
+                matched_base = root_cand
+                break
+        if matched_base is None:
+            raise GuestBridgeError(SOURCE_PATH_ESCAPE, f"Absolute source path outside allowed_roots: {file_path!r}")
+        _assert_no_unresolved_symlinks(raw_cand, stop_root=matched_base)
+        unresolved = raw_cand
+
+    if unresolved.is_symlink():
         raise GuestBridgeError(SOURCE_PATH_ESCAPE, "Symlink source path refused")
-    resolved = cand.resolve()
-    matched_root = next((root for root in resolved_roots if resolved == root or root in resolved.parents), None)
-    if matched_root is None:
+    resolved = unresolved.resolve()
+    if not any(resolved == root or root in resolved.parents for root in resolved_roots):
         raise GuestBridgeError(SOURCE_PATH_ESCAPE, f"Source path escapes allowed_roots: {file_path!r}")
-    # Also ensure no intermediate component under the matched root is a symlink.
-    cur = matched_root
-    for part in cand.relative_to(matched_root).parts if cand.is_relative_to(matched_root) else ():
-        cur = cur / part
-        if cur.is_symlink():
-            raise GuestBridgeError(SOURCE_PATH_ESCAPE, f"Symlink component refused: {part!r}")
     return {
         "ok": True,
         "readonly": True,

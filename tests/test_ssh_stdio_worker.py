@@ -37,9 +37,50 @@ class SshStdioWorkerTests(unittest.TestCase):
             worker.read_stdio_frame(io.BytesIO(b"\x00\x00"))
 
     def test_third_party_splice_relay_and_wildcard_tcp_forbidden(self) -> None:
-        for bad in ("wss://relay.onorca.dev/s/123", "onorca.dev", "0.0.0.0:9999", "tcp://127.0.0.1:8080"):
+        for bad in (
+            "wss://relay.onorca.dev/s/123",
+            "wss://relay.onorca.dev./s/123",
+            "onorca.dev",
+            "relay.onorca.dev.",
+            "0.0.0.0:9999",
+            "tcp://127.0.0.1:8080",
+            "127.0.0.1:8080",
+            ":8080",
+            "[::1]:8080",
+        ):
             with self.assertRaises(worker.SshStdioWorkerError, msg=bad):
                 worker.assert_no_third_party_splice_relay(bad)
+
+    def test_p2_6_read_stdio_frame_handles_short_chunked_reads(self) -> None:
+        msg = {"jsonrpc": "2.0", "id": 7, "method": "status", "params": {"chunks": "many"}}
+        raw = worker.encode_stdio_frame(msg)
+
+        class _OneByteStream:
+            def __init__(self, data: bytes) -> None:
+                self._buf = memoryview(data)
+                self._pos = 0
+
+            def read(self, n: int = -1) -> bytes:
+                if self._pos >= len(self._buf):
+                    return b""
+                step = 1 if n > 0 else len(self._buf) - self._pos
+                out = bytes(self._buf[self._pos : self._pos + step])
+                self._pos += len(out)
+                return out
+
+        decoded = worker.read_stdio_frame(_OneByteStream(raw))  # type: ignore[arg-type]
+        self.assertEqual(decoded, msg)
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and os.name == "posix", "POSIX AF_UNIX required")
+    def test_p1_4_symlink_runtime_dir_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ccw-") as td:
+            real_dir = Path(td) / "real"
+            real_dir.mkdir()
+            sym_dir = Path(td) / "link"
+            sym_dir.symlink_to(real_dir)
+            with self.assertRaises(worker.SshStdioWorkerError) as err:
+                worker.bind_private_unix_socket(sym_dir, "session-sym")
+            self.assertEqual(err.exception.code, worker.RUNTIME_DIR_UNSAFE)
 
     @unittest.skipUnless(hasattr(socket, "AF_UNIX") and os.name == "posix", "POSIX AF_UNIX required")
     def test_bind_private_unix_socket_0600_and_restores_umask(self) -> None:

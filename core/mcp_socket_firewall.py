@@ -66,8 +66,8 @@ def get_unix_peer_uid(
     """Return `(uid, pid_or_none)` for a connected UNIX socket via SO_PEERCRED / LOCAL_PEERCRED."""
     plat = (platform_name or sys.platform).lower()
     if plat.startswith("linux"):
-        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("3i"))
-        pid, uid, _gid = struct.unpack("3i", raw)
+        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("iII"))
+        pid, uid, _gid = struct.unpack("iII", raw)
         return int(uid), int(pid)
     if plat == "darwin" or "bsd" in plat:
         # struct xucred: cr_version (u32), cr_uid (u32), cr_ngroups (i16), ...
@@ -107,27 +107,45 @@ def verify_session_capability_token(
     provided_token: str,
     token_file: str | Path,
 ) -> dict[str, Any]:
-    """Verify a per-session capability token against a 0600 regular non-symlink token file."""
+    """Verify a per-session capability token via single O_NOFOLLOW fd open + fstat + bounded read."""
     path = Path(token_file)
+    open_flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
-        lst = os.lstat(path)
+        fd = os.open(path, open_flags)
     except OSError as exc:
         raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, f"Token file unavailable: {exc}") from exc
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-        raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Token file must be a regular non-symlink file")
-    if os.name == "posix":
-        mode = stat.S_IMODE(lst.st_mode)
-        if mode != 0o600:
-            raise McpSocketFirewallError(
-                MCP_CAPABILITY_TOKEN_INVALID,
-                f"Token file permissions must be 0600, got {oct(mode)}",
-            )
-        if hasattr(os, "geteuid") and lst.st_uid != os.geteuid():
-            raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Token file UID mismatch")
-    raw = read_regular_file(path, limit=_MAX_TOKEN_FILE_BYTES)
-    if raw is None:
-        raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Token file unreadable or oversized")
-    expected = raw.decode("utf-8", errors="strict").strip()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Token file must be a regular non-symlink file")
+        if os.name == "posix":
+            mode = stat.S_IMODE(st.st_mode)
+            if mode != 0o600:
+                raise McpSocketFirewallError(
+                    MCP_CAPABILITY_TOKEN_INVALID,
+                    f"Token file permissions must be 0600, got {oct(mode)}",
+                )
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Token file UID mismatch")
+        if st.st_size > _MAX_TOKEN_FILE_BYTES:
+            raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Token file oversized")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _MAX_TOKEN_FILE_BYTES + 1 - total)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_TOKEN_FILE_BYTES:
+                raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Token file oversized")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        expected = raw.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Token file not valid UTF-8") from exc
     provided = str(provided_token or "").strip()
     if len(expected) < _MIN_CAP_TOKEN_LEN or len(provided) < _MIN_CAP_TOKEN_LEN:
         raise McpSocketFirewallError(MCP_CAPABILITY_TOKEN_INVALID, "Capability token too short")
@@ -180,16 +198,25 @@ def validate_stdio_binary_sha256(
     return {"ok": True, "binary": str(path), "sha256": actual_hex, "max_approvals": 1}
 
 
+def _extract_base_mcp_tool_name(tool_name: str) -> str:
+    norm = str(tool_name or "").strip().lower()
+    if not norm:
+        return ""
+    parts = [p for p in __import__("re").split(r"[:./\\]|__", norm) if p]
+    return parts[-1] if parts else norm
+
+
 def validate_mcp_tool_name(
     tool_name: str,
     *,
     leased_broker_action: bool = False,
 ) -> dict[str, Any]:
-    """Reject raw code-eval MCP tool names unless explicitly wrapped in a leased broker action."""
+    """Reject raw code-eval MCP tool names (incl. namespaced variants) unless wrapped in a leased broker action."""
     norm = str(tool_name or "").strip().lower()
     if not norm:
         raise McpSocketFirewallError(MCP_RAW_EVAL_TOOL_FORBIDDEN, "Empty MCP tool name")
-    if norm in FORBIDDEN_RAW_EVAL_MCP_TOOLS and not leased_broker_action:
+    base = _extract_base_mcp_tool_name(norm)
+    if (norm in FORBIDDEN_RAW_EVAL_MCP_TOOLS or base in FORBIDDEN_RAW_EVAL_MCP_TOOLS) and not leased_broker_action:
         raise McpSocketFirewallError(
             MCP_RAW_EVAL_TOOL_FORBIDDEN,
             f"Raw code-eval MCP tool forbidden without leased typed broker wrapper: {tool_name!r}",
@@ -250,12 +277,17 @@ def verify_tmpfs_mask_mountinfo(
     When `baseline_mount_ids` (captured pre-exec) is supplied, also enforces post-exec mount_id
     stability to detect mid-command remount/unmount tampering.
     """
+    required_list = [os.path.normpath(str(p)) for p in required_masked_paths if str(p).strip()]
+    if not required_list:
+        raise McpSocketFirewallError(
+            MCP_MOUNTINFO_MASK_VIOLATION,
+            "required_masked_paths must be non-empty",
+        )
     parsed = parse_mountinfo(mountinfo_text)
     observed_ids: dict[str, str] = {}
     violations: list[str] = []
 
-    for raw_path in required_masked_paths:
-        norm = os.path.normpath(str(raw_path))
+    for norm in required_list:
         entry = parsed.get(norm)
         if entry is None:
             violations.append(f"missing_tmpfs_mask:{norm}")

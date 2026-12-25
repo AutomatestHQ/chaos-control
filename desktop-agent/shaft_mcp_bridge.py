@@ -3915,11 +3915,15 @@ class DesktopBatchExecutor:
                 )
             is_leased = True
         prev_leased = self._batch_preauthorized
+        prev_active_lease = self._active_lease
         self._batch_preauthorized = is_leased
+        if campaign_lease is not None:
+            self._active_lease = campaign_lease
         try:
             return self.execute_step(step)
         finally:
             self._batch_preauthorized = prev_leased
+            self._active_lease = prev_active_lease
 
     def _playbook_learning_dir(self) -> Path | None:
         if self._secrets_dir is not None:
@@ -4894,19 +4898,74 @@ class DesktopBatchExecutor:
             narrowed.append(str(cand))
         return narrowed
 
+    def _build_verified_github_broker_lease(
+        self,
+        step: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, Any]:
+        """Convert active verified envelope/RPC lease into a fail-closed GitHubHostBroker lease + verifier."""
+        active = getattr(self, "_active_lease", None)
+        if active is None:
+            return None, None
+        now_ms = int(round(time.time() * 1000))
+        if isinstance(active, cc.CampaignApprovalLease):
+            if active.expires_at_ms < now_ms or active.max_approval_budget != 1:
+                return None, None
+            if active.target_slot and active.target_slot != "desktop":
+                return None, None
+            allowed_repos = getattr(active, "allowed_repos", None)
+            if not allowed_repos:
+                # Envelope/RPC already bound this step's owner/repo via steps_sha256; pin exact slug only.
+                o = str(step.get("owner") or "").strip()
+                r = str(step.get("repo") or "").strip()
+                allowed_repos = [f"{o}/{r}"] if (o and r) else []
+            lease_dict: dict[str, Any] = {
+                "signature_b64": f"verified-envelope:{active.campaign_id}:{active.steps_sha256}",
+                "steps_sha256": active.steps_sha256,
+                "max_approval_budget": int(active.max_approval_budget),
+                "expires_at_ms": int(active.expires_at_ms),
+                "allowed_repos": list(allowed_repos),
+                "max_operations": len(step.get("operations") or []),
+            }
+
+            def _verify_live(candidate: dict[str, Any]) -> bool:
+                return (
+                    getattr(self, "_active_lease", None) is active
+                    and int(round(time.time() * 1000)) <= active.expires_at_ms
+                    and candidate.get("signature_b64") == lease_dict["signature_b64"]
+                )
+
+            return lease_dict, _verify_live
+        return None, None
+
     def _execute_live_desktop_cmd(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
         if cmd == "github.repo_metadata":
             from github_broker import GitHubBrokerError, GitHubHostBroker
+
+            raw_include = step.get("include")
+            if raw_include is None:
+                include_val: tuple[str, ...] = ("repo",)
+            elif isinstance(raw_include, (list, tuple)) and all(isinstance(x, str) for x in raw_include):
+                include_val = tuple(raw_include)
+            else:
+                raise cc.ChaosSecurityError("GITHUB_BROKER_INVALID_ARG", "include must be a list/tuple of strings")
+
+            raw_per_page = step.get("per_page", 30)
+            if isinstance(raw_per_page, bool) or not isinstance(raw_per_page, int):
+                raise cc.ChaosSecurityError("GITHUB_BROKER_INVALID_ARG", "per_page must be a non-bool integer")
+
+            raw_issue_num = step.get("issue_number")
+            if raw_issue_num is not None and (isinstance(raw_issue_num, bool) or not isinstance(raw_issue_num, int)):
+                raise cc.ChaosSecurityError("GITHUB_BROKER_INVALID_ARG", "issue_number must be a non-bool integer")
 
             broker = GitHubHostBroker()
             try:
                 return broker.repo_metadata(
                     owner=str(step.get("owner") or ""),
                     repo=str(step.get("repo") or ""),
-                    include=tuple(step.get("include") or ("repo",)),
+                    include=include_val,
                     state=str(step.get("state") or "open"),
-                    per_page=int(step.get("per_page") or 30),
-                    issue_number=int(step["issue_number"]) if step.get("issue_number") is not None else None,
+                    per_page=raw_per_page,
+                    issue_number=raw_issue_num,
                 )
             except GitHubBrokerError as exc:
                 raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
@@ -4915,13 +4974,14 @@ class DesktopBatchExecutor:
         if cmd == "github.issue_batch":
             from github_broker import GitHubBrokerError, GitHubHostBroker
 
-            broker = GitHubHostBroker()
+            verified_lease, live_verifier = self._build_verified_github_broker_lease(step)
+            broker = GitHubHostBroker(lease_verifier=live_verifier)
             try:
                 return broker.issue_batch(
                     owner=str(step.get("owner") or ""),
                     repo=str(step.get("repo") or ""),
                     operations=step.get("operations") or [],
-                    lease=step.get("campaign_lease") if isinstance(step.get("campaign_lease"), dict) else None,
+                    lease=verified_lease,
                     dry_run=bool(step.get("dry_run", False)),
                 )
             except GitHubBrokerError as exc:

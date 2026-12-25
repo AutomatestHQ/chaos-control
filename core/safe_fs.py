@@ -681,28 +681,46 @@ def validate_safe_filename(filename: str) -> str:
 
 
 def validate_safe_export_path(path: str | Path, base_dir: str | Path) -> Path:
-    """Validate a cross-OS export path under `base_dir` checking every relative component and symlink boundaries."""
+    """Validate a cross-OS export path under `base_dir`, walking unresolved components before `.resolve()`."""
     raw = str(path)
     if "\x00" in raw:
         raise UnsafeFilenameError("FILENAME_CONTROL_CHAR", "NUL byte forbidden in export path")
-    base = Path(base_dir).resolve()
+    base_raw = Path(base_dir)
+    base = base_raw.resolve()
     target = Path(raw)
-    if not target.is_absolute():
-        target = base / target
-    if ".." in Path(raw).parts:
+    if ".." in target.parts:
         raise UnsafeFilenameError("PATH_TRAVERSAL", "Parent traversal '..' forbidden in export path")
-    resolved_parent = target.parent.resolve()
-    if resolved_parent != base and base not in resolved_parent.parents:
-        raise UnsafeFilenameError("PATH_ESCAPE", "Export path escapes base_dir")
-    rel = (resolved_parent / target.name).relative_to(base)
-    for part in rel.parts:
+
+    if not target.is_absolute():
+        unresolved = base / target
+        rel_unresolved = target
+    else:
+        if target.is_relative_to(base):
+            unresolved = target
+            rel_unresolved = target.relative_to(base)
+        elif target.is_relative_to(base_raw):
+            unresolved = target
+            rel_unresolved = target.relative_to(base_raw)
+        else:
+            raise UnsafeFilenameError("PATH_ESCAPE", "Export path escapes base_dir")
+
+    if not rel_unresolved.parts:
+        raise UnsafeFilenameError("FILENAME_EMPTY_OR_DOT", "Export path cannot equal base_dir")
+    for part in rel_unresolved.parts:
         validate_safe_filename(part)
-    cur = base
-    for part in rel.parts:
+
+    # Walk unresolved components BEFORE calling .resolve() so intermediate symlinks fail closed.
+    walk_root = base if not target.is_absolute() or target.is_relative_to(base) else base_raw
+    cur = walk_root
+    for part in rel_unresolved.parts:
         cur = cur / part
         if cur.is_symlink():
             raise UnsafeFilenameError("PATH_SYMLINK", f"Symlink component forbidden in export path: {part!r}")
-    return resolved_parent / target.name
+
+    resolved_parent = unresolved.parent.resolve()
+    if resolved_parent != base and base not in resolved_parent.parents:
+        raise UnsafeFilenameError("PATH_ESCAPE", "Export path escapes base_dir")
+    return resolved_parent / unresolved.name
 
 
 def verify_private_file_permissions(
@@ -710,6 +728,7 @@ def verify_private_file_permissions(
     *,
     platform_name: str | None = None,
     windows_dacl_inspector: Any = None,
+    current_user: str | None = None,
 ) -> dict[str, Any]:
     """Verify private secret/state file permissions on POSIX (0600 + owner UID) and Windows (Owner/Admin DACL only)."""
     target = Path(path)
@@ -726,7 +745,19 @@ def verify_private_file_permissions(
             aces = list(windows_dacl_inspector(target))
         else:
             aces = _inspect_windows_dacl_best_effort(target)
-        allowed_principals = frozenset({"OWNER", "SYSTEM", "ADMINISTRATORS", "BUILTIN\\ADMINISTRATORS", "NT AUTHORITY\\SYSTEM"})
+        allowed_principals: set[str] = {
+            "OWNER",
+            "SYSTEM",
+            "ADMINISTRATORS",
+            "BUILTIN\\ADMINISTRATORS",
+            "NT AUTHORITY\\SYSTEM",
+        }
+        win_user = (current_user if current_user is not None else os.environ.get("USERNAME", "")).strip()
+        win_domain = os.environ.get("USERDOMAIN", "").strip()
+        if win_user:
+            allowed_principals.add(win_user.upper())
+            if "\\" not in win_user and win_domain:
+                allowed_principals.add(f"{win_domain}\\{win_user}".upper())
         disallowed = [
             ace for ace in aces
             if str(ace.get("principal") or "").strip().upper() not in allowed_principals

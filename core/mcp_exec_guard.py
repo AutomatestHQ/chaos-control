@@ -12,7 +12,20 @@ _UNPINNED_UVX = re.compile(r"(^|\s)uvx\s+(?!.*(@|==))[A-Za-z0-9_.-]+(\s|$)")
 _NPX_YES = re.compile(r"(^|\s)(?:npx\s+(?:--yes|-y)\b|(?:npx|pnpm\s+dlx|yarn\s+dlx|bunx)\s+skills\s+(?:add|update|use|install|sync)\b)")
 _SKILLS_BYPASS = re.compile(r"--bypass-audit\b")
 _RAW_EXEC_PORTS = frozenset({9876})
-_FORBIDDEN_RAW_EVAL_TOOLS = frozenset({"execute_blender_code", "execute_code", "eval_script"})
+_FORBIDDEN_RAW_EVAL_TOOLS = frozenset({
+    "execute_blender_code",
+    "execute_code",
+    "eval_script",
+    "run_python_code",
+    "eval",
+})
+_FORBIDDEN_RAW_EVAL_SUBSTRINGS = frozenset({
+    "execute_blender_code",
+    "execute_code",
+    "eval_script",
+    "run_python_code",
+})
+_TOOL_NS_SPLIT_RE = re.compile(r"[:./\\]|__")
 
 
 def _as_text(descriptor: dict[str, Any] | str | None) -> str:
@@ -65,12 +78,15 @@ class McpSocketExecPolicyGuard:
             port_i = None
         tokens = {tok.strip("[],") for tok in lowered.replace(":", " ").replace("/", " ").replace("=", " ").split()}
         tool_name = str(data.get("tool") or data.get("tool_name") or "").strip().lower()
+        tool_parts = [p for p in _TOOL_NS_SPLIT_RE.split(tool_name) if p] if tool_name else []
+        tool_base = tool_parts[-1] if tool_parts else ""
         if (
             port_i in _RAW_EXEC_PORTS
             or ":9876" in text
             or "9876" in tokens
             or tool_name in _FORBIDDEN_RAW_EVAL_TOOLS
-            or any(bad in lowered for bad in _FORBIDDEN_RAW_EVAL_TOOLS)
+            or tool_base in _FORBIDDEN_RAW_EVAL_TOOLS
+            or any(bad in lowered for bad in _FORBIDDEN_RAW_EVAL_SUBSTRINGS)
         ):
             reasons.append("raw_exec_socket")
         words = set(re.findall(r"[a-z0-9]+", lowered))

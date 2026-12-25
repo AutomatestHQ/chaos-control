@@ -808,6 +808,12 @@ class CrossOsSafeFilenameAndDaclTests(unittest.TestCase):
                 validate_safe_export_path("subdir/NUL.json", td)
             with self.assertRaises(UnsafeFilenameError):
                 validate_safe_export_path("../escape.json", td)
+            # P1-5: intermediate symlink directory pointing INSIDE base_dir still rejected before .resolve()
+            real_sub = Path(td) / "real_sub"
+            real_sub.mkdir()
+            (Path(td) / "link_sub").symlink_to(real_sub)
+            with self.assertRaises(UnsafeFilenameError):
+                validate_safe_export_path("link_sub/result-1.json", td)
 
     def test_verify_private_file_permissions_posix_and_windows_dacl(self) -> None:
         from core.safe_fs import verify_private_file_permissions
@@ -825,12 +831,28 @@ class CrossOsSafeFilenameAndDaclTests(unittest.TestCase):
             ok_win = verify_private_file_permissions(
                 f,
                 platform_name="windows",
+                current_user="alice",
                 windows_dacl_inspector=lambda _p: [
                     {"principal": "OWNER", "perms": "(F)"},
                     {"principal": "BUILTIN\\Administrators", "perms": "(F)"},
+                    {"principal": "ALICE", "perms": "(F)"},
                 ],
             )
             self.assertTrue(ok_win["ok"])
+
+            # P2-5: DOMAIN\USERNAME accepted when matching resolved current user
+            from unittest import mock
+
+            with mock.patch.dict(os.environ, {"USERDOMAIN": "WORKSTATION", "USERNAME": "alice"}, clear=False):
+                ok_dom = verify_private_file_permissions(
+                    f,
+                    platform_name="windows",
+                    windows_dacl_inspector=lambda _p: [
+                        {"principal": "WORKSTATION\\alice", "perms": "(F)"},
+                        {"principal": "NT AUTHORITY\\SYSTEM", "perms": "(F)"},
+                    ],
+                )
+                self.assertTrue(ok_dom["ok"])
 
             with self.assertRaises(PermissionError):
                 verify_private_file_permissions(

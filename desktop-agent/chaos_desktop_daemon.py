@@ -188,20 +188,37 @@ class LoopbackCapabilityGate:
         cap = str(capability or "").strip().lower()
         if cap not in ("consume", "admin"):
             return {"ok": False, "error_code": "LOOPBACK_UNKNOWN_CAPABILITY", "max_approvals": 1}
+        if expected_port is not None:
+            if isinstance(expected_port, bool) or not isinstance(expected_port, int) or not (1 <= expected_port <= 65535):
+                return {"ok": False, "error_code": "LOOPBACK_INVALID_PORT", "max_approvals": 1}
         low_hdrs = {str(k).lower(): str(v).strip() for k, v in (headers or {}).items()}
         host = low_hdrs.get("host", "").lower()
         if expected_port is not None:
             allowed_hosts = {f"127.0.0.1:{expected_port}", f"localhost:{expected_port}", f"[::1]:{expected_port}"}
             if host not in allowed_hosts:
                 return {"ok": False, "error_code": "LOOPBACK_HOST_DENIED", "max_approvals": 1}
+        else:
+            host_match = re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\])(?::([1-9][0-9]{0,4}))?", host)
+            if not host_match or (host_match.group(2) is not None and int(host_match.group(2)) > 65535):
+                return {"ok": False, "error_code": "LOOPBACK_HOST_DENIED", "max_approvals": 1}
         origin = low_hdrs.get("origin", "")
         if origin:
-            parts = urllib.parse.urlsplit(origin)
-            o_host = (parts.hostname or "").lower()
-            if (parts.scheme or "").lower() not in ("http", "https") or o_host not in _LOOPBACK_HOSTS:
-                return {"ok": False, "error_code": "LOOPBACK_ORIGIN_DENIED", "max_approvals": 1}
-            if expected_port is not None and parts.port != expected_port:
-                return {"ok": False, "error_code": "LOOPBACK_ORIGIN_PORT_DENIED", "max_approvals": 1}
+            norm_origin = origin.lower()
+            if expected_port is not None:
+                allowed_origins = {
+                    f"{scheme}://{lb_host}:{expected_port}"
+                    for scheme in ("http", "https")
+                    for lb_host in ("127.0.0.1", "localhost", "[::1]")
+                }
+                if norm_origin not in allowed_origins:
+                    return {"ok": False, "error_code": "LOOPBACK_ORIGIN_DENIED", "max_approvals": 1}
+            else:
+                orig_match = re.fullmatch(
+                    r"https?://(127\.0\.0\.1|localhost|\[::1\])(?::([1-9][0-9]{0,4}))?",
+                    norm_origin,
+                )
+                if not orig_match or (orig_match.group(2) is not None and int(orig_match.group(2)) > 65535):
+                    return {"ok": False, "error_code": "LOOPBACK_ORIGIN_DENIED", "max_approvals": 1}
         if low_hdrs.get("x-chaos-csrf") != "1":
             return {"ok": False, "error_code": "LOOPBACK_CSRF_HEADER_REQUIRED", "max_approvals": 1}
 

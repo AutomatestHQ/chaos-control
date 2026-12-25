@@ -3,8 +3,10 @@
 
 Clean-room defenses:
   - Blocks RFC1918, loopback, link-local/IMDS (169.254.0.0/16, fe80::/10), Azure WireServer
-    (168.63.129.16), RFC6598 CGNAT (100.64.0.0/10), IPv6 ULA, IPv4-mapped IPv6 private ranges,
-    IPv6 zone IDs (%zone), non-https schemes, and untrusted `*.onorca.dev` relays.
+    (168.63.129.16), RFC6598 CGNAT (100.64.0.0/10), IPv6 ULA, NAT64/6to4/Teredo/IPv4-mapped
+    private ranges, IPv6 zone IDs (%zone), non-https schemes, control/whitespace/userinfo/port-0
+    URL smuggling, non-canonical numeric IPv4 literals, internal TLDs, and `*.onorca.dev` relays.
+  - Returns pinned validated IP strings for direct connection without DNS-rebinding TOCTOU.
   - Enforces single-use 0600 cryptographic `state` + S256 PKCE + exact loopback port/origin check
     on local OAuth callbacks (closing Dyad CVE-2026-111988).
 """
@@ -16,6 +18,7 @@ from collections import OrderedDict
 import hashlib
 import hmac
 import ipaddress
+import re
 import secrets
 import socket
 import time
@@ -32,50 +35,126 @@ BLOCKED_NETWORKS: tuple[ipaddress._BaseNetwork, ...] = (
     ipaddress.ip_network("168.63.129.16/32"), # Azure WireServer
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/96"),            # Deprecated IPv4-compatible IPv6
+    ipaddress.ip_network("64:ff9b::/96"),     # RFC6052 NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),   # RFC8215 NAT64 local-use prefix
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
 )
 
-_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_DENIED_EXACT_HOSTS: frozenset[str] = frozenset({
+    "onorca.dev",
+    "localhost",
+    "metadata",
+    "metadata.google.internal",
+})
+_DENIED_HOST_SUFFIXES: tuple[str, ...] = (
+    ".onorca.dev",
+    ".localhost",
+    ".local",
+    ".internal",
+    ".arpa",
+)
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.IGNORECASE)
 _MAX_PENDING_STATES = 256
+
+
+def _is_non_canonical_numeric_ipv4(host: str) -> bool:
+    """Detect decimal-int, hex, octal, or shorthand numeric IPv4 literals (e.g. 2130706433, 0177.0.0.1, 127.1)."""
+    if ":" in host:
+        return False
+    labels = host.split(".")
+    if not labels or not all(_NUMERIC_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False
+    try:
+        canon = str(ipaddress.IPv4Address(host))
+    except ValueError:
+        return True
+    return canon != host
+
+
+def _is_blocked_ip_obj(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_blocked_ip_obj(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_blocked_ip_obj(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            if _is_blocked_ip_obj(server_ip) or _is_blocked_ip_obj(client_ip):
+                return True
+    if any(ip_obj in net for net in BLOCKED_NETWORKS):
+        return True
+    if (
+        ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    ):
+        return True
+    return False
 
 
 def _is_blocked_ip(ip_text: str) -> bool:
     if "%" in ip_text:
         return True
     ip_obj = ipaddress.ip_address(ip_text)
-    resolved = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped else ip_obj
-    if any(resolved in net for net in BLOCKED_NETWORKS):
-        return True
-    return not resolved.is_global
+    return _is_blocked_ip_obj(ip_obj)
 
 
 def assert_public_egress_url(
     raw_url: str,
     *,
     resolver: Callable[..., list[Any]] = socket.getaddrinfo,
-) -> None:
-    """Fail closed with PermissionError if URL scheme, host, or any resolved IP is non-global/blocked."""
-    text = str(raw_url or "").strip()
-    if "%" in text and "[" in text:
-        raise PermissionError(f"SSRF_IPV6_ZONE_DENIED:{text}")
-    parsed = urlparse(text)
+) -> tuple[str, ...]:
+    """Fail closed with PermissionError if URL or any resolved IP is non-global/blocked; return pinned IPs."""
+    if not isinstance(raw_url, str) or not raw_url:
+        raise PermissionError("SSRF_URL_EMPTY")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch == "\u00a0" for ch in raw_url):
+        raise PermissionError("SSRF_URL_CONTROL_OR_WHITESPACE_DENIED")
+    if "\\" in raw_url:
+        raise PermissionError("SSRF_URL_BACKSLASH_DENIED")
+    if "%" in raw_url and "[" in raw_url:
+        raise PermissionError(f"SSRF_IPV6_ZONE_DENIED:{raw_url}")
+    parsed = urlparse(raw_url)
     if (parsed.scheme or "").lower() != "https":
         raise PermissionError(f"SSRF_SCHEME_DENIED:{parsed.scheme}")
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host == "onorca.dev" or host.endswith(".onorca.dev") or "%" in host:
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise PermissionError("SSRF_USERINFO_DENIED")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or "%" in host:
         raise PermissionError(f"SSRF_OR_UNTRUSTED_RELAY_HOST_DENIED:{host}")
+    if host in _DENIED_EXACT_HOSTS or any(host.endswith(suf) for suf in _DENIED_HOST_SUFFIXES):
+        raise PermissionError(f"SSRF_OR_UNTRUSTED_RELAY_HOST_DENIED:{host}")
+    if _is_non_canonical_numeric_ipv4(host):
+        raise PermissionError(f"SSRF_NON_CANONICAL_NUMERIC_HOST_DENIED:{host}")
     try:
-        port = parsed.port or 443
+        explicit_port = parsed.port
     except ValueError as exc:
         raise PermissionError(f"SSRF_INVALID_PORT:{host}") from exc
+    if explicit_port is not None:
+        if explicit_port <= 0 or explicit_port > 65535:
+            raise PermissionError(f"SSRF_INVALID_PORT:{explicit_port}")
+        port = explicit_port
+    else:
+        port = 443
     infos = resolver(host, port, type=socket.SOCK_STREAM)
     if not infos:
         raise PermissionError(f"SSRF_DNS_EMPTY:{host}")
+    pinned_ips: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         ip_str = str(info[4][0])
         if _is_blocked_ip(ip_str):
             raise PermissionError(f"SSRF_NON_GLOBAL_IP_DENIED:{host}->{ip_str}")
+        canon_ip = str(ipaddress.ip_address(ip_str))
+        if canon_ip not in seen:
+            seen.add(canon_ip)
+            pinned_ips.append(canon_ip)
+    return tuple(pinned_ips)
 
 
 def verify_oauth_callback_state(expected_nonce: str, received_state: str) -> None:
@@ -113,8 +192,8 @@ def verify_oauth_loopback_origin(
     origin_header: str | None,
     expected_port: int,
 ) -> None:
-    """Enforce exact loopback Host:port and optional loopback Origin match on local OAuth callbacks."""
-    if expected_port <= 0 or expected_port > 65535:
+    """Enforce exact loopback Host:port and exact loopback Origin allowlist on local OAuth callbacks."""
+    if isinstance(expected_port, bool) or not isinstance(expected_port, int) or expected_port <= 0 or expected_port > 65535:
         raise PermissionError("OAUTH_INVALID_PORT")
     norm_host = (host_header or "").strip().lower()
     allowed_hosts = {
@@ -125,9 +204,13 @@ def verify_oauth_loopback_origin(
     if norm_host not in allowed_hosts:
         raise PermissionError(f"OAUTH_HOST_MISMATCH:{norm_host}")
     if origin_header is not None and str(origin_header).strip():
-        parts = urlparse(str(origin_header).strip())
-        o_host = (parts.hostname or "").strip().lower()
-        if (parts.scheme or "").lower() not in ("http", "https") or o_host not in _LOOPBACK_HOSTS or parts.port != expected_port:
+        norm_origin = str(origin_header).strip().lower()
+        allowed_origins = {
+            f"{scheme}://{host}:{expected_port}"
+            for scheme in ("http", "https")
+            for host in ("127.0.0.1", "localhost", "[::1]")
+        }
+        if norm_origin not in allowed_origins:
             raise PermissionError(f"OAUTH_ORIGIN_MISMATCH:{origin_header}")
 
 
@@ -145,6 +228,8 @@ class OauthCallbackGuard:
             self._pending.pop(k, None)
 
     def issue(self, *, expected_port: int, now: float | None = None) -> dict[str, str]:
+        if isinstance(expected_port, bool) or not isinstance(expected_port, int) or expected_port <= 0 or expected_port > 65535:
+            raise PermissionError("OAUTH_INVALID_PORT")
         ts = time.monotonic() if now is None else float(now)
         self._evict_expired(ts)
         if len(self._pending) >= self.max_pending:
@@ -152,7 +237,7 @@ class OauthCallbackGuard:
         state = secrets.token_urlsafe(24)
         verifier = secrets.token_urlsafe(48)
         challenge = compute_pkce_s256_challenge(verifier)
-        self._pending[state] = (challenge, int(expected_port), ts + self.ttl_s)
+        self._pending[state] = (challenge, expected_port, ts + self.ttl_s)
         return {"state": state, "code_verifier": verifier, "code_challenge": challenge, "method": "S256"}
 
     def consume_and_verify(

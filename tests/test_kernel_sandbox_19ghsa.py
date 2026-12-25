@@ -82,11 +82,33 @@ class KernelSandbox19GhsaTests(unittest.TestCase):
         self.assertTrue(ok["approved"])
 
         digest = compute_mcp_args_digest("browser.click", {"selector": "#submit", "x": 10})
-        lease = {"max_approval_budget": 1, "mcp_arg_digests": [digest]}
-        self.assertTrue(verify_mcp_call_against_lease("browser.click", {"x": 10, "selector": "#submit"}, lease)["ok"])
+        future_ms = 9_999_999_999_999
+        lease = {
+            "max_approval_budget": 1,
+            "expires_at_ms": future_ms,
+            "signature_b64": "valid_sig",
+            "mcp_arg_digests": [digest],
+        }
+        verifier = lambda l: l.get("signature_b64") == "valid_sig"
+        self.assertTrue(
+            verify_mcp_call_against_lease(
+                "browser.click", {"x": 10, "selector": "#submit"}, lease, verify_signature=verifier
+            )["ok"]
+        )
         with self.assertRaises(LeaseVerificationError) as tampered:
-            verify_mcp_call_against_lease("browser.click", {"selector": "#delete"}, lease)
+            verify_mcp_call_against_lease("browser.click", {"selector": "#delete"}, lease, verify_signature=verifier)
         self.assertEqual(tampered.exception.code, MCP_ARG_DIGEST_MISMATCH)
+        # Missing verifier, bool budget, bool expiry, or expired lease fail closed
+        with self.assertRaises(LeaseVerificationError):
+            verify_mcp_call_against_lease("browser.click", {"selector": "#submit", "x": 10}, lease, verify_signature=None)
+        with self.assertRaises(LeaseVerificationError):
+            verify_mcp_call_against_lease(
+                "browser.click", {"selector": "#submit", "x": 10}, {**lease, "max_approval_budget": True}, verify_signature=verifier
+            )
+        with self.assertRaises(LeaseVerificationError):
+            verify_mcp_call_against_lease(
+                "browser.click", {"selector": "#submit", "x": 10}, {**lease, "expires_at_ms": 1}, verify_signature=verifier, now_ms=100
+            )
 
     def test_scripted_shaft_batch_evaluates_each_call_individually(self) -> None:
         tool_index = {
@@ -117,21 +139,44 @@ class KernelSandbox19GhsaTests(unittest.TestCase):
         self.assertEqual(unleased.exception.code, UNLEASED_MUTATION_FORBIDDEN)
         self.assertEqual(unleased.exception.status_code, 403)
 
-        # Mutating SQL on db_query fails closed without lease
-        with self.assertRaises(LeaseVerificationError) as bad_sql:
-            verify_scripted_shaft_batch(
-                [{"tool": "db_query", "args": {"sql": "DROP TABLE users"}}],
-                tool_index=tool_index,
-                lease=None,
-            )
-        self.assertEqual(bad_sql.exception.code, UNLEASED_MUTATION_FORBIDDEN)
+        # Mutating / unsafe SQL on db_query fails closed without lease (P0-3)
+        for bad_sql_q in (
+            "DROP TABLE users",
+            "PRAGMA table_info(users)",
+            "SELECT * INTO evil FROM users",
+            "CALL pwn()",
+            "EXECUTE stmt",
+            "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN DELETE",
+            "VACUUM",
+            "SELECT load_extension('/tmp/x.so')",
+            "EXPLAIN ANALYZE SELECT 1",
+            "SELECT /*!50000 1 */",
+            "SELECT 1; SELECT 2",
+        ):
+            with self.assertRaises(LeaseVerificationError, msg=bad_sql_q) as bad_sql:
+                verify_scripted_shaft_batch(
+                    [{"tool": "db_query", "arguments": {"sql": bad_sql_q}}],
+                    tool_index=tool_index,
+                    lease=None,
+                )
+            self.assertEqual(bad_sql.exception.code, UNLEASED_MUTATION_FORBIDDEN)
 
-        # Leased exact digest succeeds
+        # Non-mapping args rejected fail closed
+        with self.assertRaises(LeaseVerificationError):
+            verify_scripted_shaft_batch([{"tool": "ui_inspect", "args": ["not-a-dict"]}], tool_index=tool_index)
+
+        # Leased exact digest succeeds with live verifier and supports "arguments"
         digest = compute_mcp_args_digest("file_delete", {"path": "/tmp/a"})
         leased_ok = verify_scripted_shaft_batch(
-            [{"tool": "file_delete", "args": {"path": "/tmp/a"}}],
+            [{"tool": "file_delete", "arguments": {"path": "/tmp/a"}}],
             tool_index=tool_index,
-            lease={"max_approval_budget": 1, "mcp_arg_digests": [digest]},
+            lease={
+                "max_approval_budget": 1,
+                "expires_at_ms": 9_999_999_999_999,
+                "signature_b64": "sig_ok",
+                "mcp_arg_digests": [digest],
+            },
+            verify_signature=lambda l: l.get("signature_b64") == "sig_ok",
         )
         self.assertTrue(leased_ok["ok"])
 
@@ -171,6 +216,56 @@ class KernelSandbox19GhsaTests(unittest.TestCase):
                         cmd=bad_cmd,
                     )
                 self.assertEqual(priv.exception.code, ksr.DAST_PRIVILEGE_ESCALATION_FORBIDDEN)
+
+    def test_p1_1_and_p2_4_git_overrides_extra_env_dotenv_egress_port_and_dangling_symlink(self) -> None:
+        import sandbox_egress_proxy as sep
+
+        # Extra hazardous env vars scrubbed
+        cleaned = ksr.sanitize_sandbox_env({
+            "PATH": "/usr/bin",
+            "GIT_CONFIG_PARAMETERS": "'core.fsmonitor=evil'",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_GLOBAL": "/tmp/evil",
+            "LD_AUDIT": "/tmp/evil.so",
+            "LD_LIBRARY_PATH": "/tmp/evil",
+            "NODE_OPTIONS": "--require /tmp/evil.js",
+            "PYTHONSTARTUP": "/tmp/evil.py",
+        })
+        for k in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "LD_AUDIT", "LD_LIBRARY_PATH", "NODE_OPTIONS", "PYTHONSTARTUP"):
+            self.assertNotIn(k, cleaned)
+
+        # Git config override bypasses rejected
+        for bad_git in (
+            ["git", "-c", "core.fsmonitor=true", "status"],
+            ["git", "-ccore.sshcommand=evil", "fetch"],
+            ["git", "--config-env=core.hookspath=EVIL", "commit"],
+            ["git", "-c", "core.fsmonitor=false", "-c", "core.fsmonitor=true", "status"],
+            ["git", "-c", "credential.helper=!evil", "push"],
+            ["node", "--env-file-if-exists=.env.local", "app.js"],
+            ["node", "--env-file", "/tmp/.env.production", "app.js"],
+        ):
+            with self.assertRaises(SandboxError, msg=str(bad_git)):
+                ksr.harden_sandbox_argv(bad_git)
+
+        # EgressPolicy aligns exact host:port allowlist with DAST profile
+        pol = sep.EgressPolicy(["127.0.0.1:18080"])
+        self.assertTrue(pol.check("127.0.0.1", 18080)["ok"])
+        self.assertFalse(pol.check("127.0.0.1", 9999)["ok"])
+
+        # Dangling mandatory sensitive symlink inside writable mount fails closed (P2-4)
+        with tempfile.TemporaryDirectory() as ws:
+            (Path(ws) / ".config").mkdir()
+            (Path(ws) / ".config" / "gh").symlink_to(Path(ws) / "nonexistent_target")
+            r = ksr.KernelSandboxRunner(
+                [ws],
+                platform="linux",
+                which=lambda n: f"/usr/bin/{n}",
+                read_text=lambda _p: "0",
+                home=ws,
+            )
+            r._seccomp_fd = 9
+            with self.assertRaises(SandboxError):
+                r.bwrap_argv(["true"])
 
 
 if __name__ == "__main__":

@@ -53,7 +53,23 @@ class EgressPolicy:
             return {"ok": False, "error_code": EGRESS_DENIED, "reason": "ipv6_zone"}
         bare = host.strip("[]")
         shown = f"[{bare}]" if ":" in bare else bare
-        decision = authorize_browser_url(f"https://{shown}:{int(port)}/", allowed_domains=self.allowed_domains)
+        port_i = int(port)
+        exact_host_port = f"{shown.lower()}:{port_i}"
+        host_port_entries: list[str] = []
+        host_only_entries: list[str] = []
+        for entry in self.allowed_domains:
+            if entry.startswith("[") and "]:" in entry:
+                host_port_entries.append(entry)
+            elif entry.count(":") == 1 and entry.rsplit(":", 1)[1].isdigit():
+                host_port_entries.append(entry)
+            else:
+                host_only_entries.append(entry)
+        if exact_host_port in host_port_entries:
+            decision: dict[str, Any] = {"ok": True}
+        elif host_only_entries:
+            decision = authorize_browser_url(f"https://{shown}:{port_i}/", allowed_domains=host_only_entries)
+        else:
+            decision = {"ok": False, "reason": "host_port_not_allowlisted"}
         if not decision.get("ok"):
             return {"ok": False, "error_code": EGRESS_DENIED, "reason": decision.get("reason")}
         gate = deny_host_gateway_egress(bare)

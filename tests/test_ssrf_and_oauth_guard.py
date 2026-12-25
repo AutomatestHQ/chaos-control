@@ -48,8 +48,62 @@ class SsrfAndOauthGuardTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             guard.assert_public_egress_url("https://[fe80::1%25eth0]/hook", resolver=_fake_resolver("93.184.216.34"))
 
-        # Valid global HTTPS endpoint passes
-        guard.assert_public_egress_url("https://api.example.com/hook", resolver=_fake_resolver("93.184.216.34"))
+        # Valid global HTTPS endpoint passes and returns pinned IPs
+        pinned = guard.assert_public_egress_url("https://api.example.com/hook", resolver=_fake_resolver("93.184.216.34"))
+        self.assertEqual(pinned, ("93.184.216.34",))
+
+    def test_p0_1_blocks_smuggling_non_canonical_numeric_nat64_6to4_teredo_and_internal_tlds(self) -> None:
+        for bad_url in (
+            "https://api.example.com/\r\nX-Inject: 1",
+            "https://api.example.com/with space",
+            "https://api.example.com/\u00a0nbsp",
+            "https://api.example.com\\@evil.example",
+            "https://user:pass@api.example.com/hook",
+            "https://api.example.com:0/hook",
+            "https://relay.onorca.dev./ws",
+            "https://localhost./hook",
+            "https://sub.localhost/hook",
+            "https://printer.local/hook",
+            "https://service.internal/hook",
+            "https://1.0.0.127.in-addr.arpa/hook",
+            "https://metadata/computeMetadata/v1/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://2130706433/hook",
+            "https://0x7f000001/hook",
+            "https://0177.0.0.1/hook",
+            "https://127.1/hook",
+        ):
+            with self.assertRaises(PermissionError, msg=bad_url):
+                guard.assert_public_egress_url(bad_url, resolver=_fake_resolver("93.184.216.34"))
+
+        for bad_ip in (
+            "224.0.0.1",                 # multicast
+            "240.0.0.1",                 # reserved
+            "64:ff9b::10.0.0.1",         # NAT64
+            "64:ff9b:1::192.168.1.1",    # local NAT64
+            "::127.0.0.1",               # deprecated IPv4-compatible ::/96
+            "2002:0a00:0001::1",         # 6to4 embedding 10.0.0.1
+            "2001:0000:4136:e378:8000:63bf:f5ff:fffe",  # Teredo embedding 10.0.0.1
+        ):
+            with self.assertRaises(PermissionError, msg=bad_ip):
+                guard.assert_public_egress_url("https://api.example.com/hook", resolver=_fake_resolver(bad_ip))
+
+    def test_p1_3_oauth_origin_exact_allowlist_and_bool_port_rejected(self) -> None:
+        with self.assertRaises(PermissionError):
+            guard.verify_oauth_loopback_origin(host_header="127.0.0.1:1", origin_header=None, expected_port=True)  # type: ignore[arg-type]
+        for bad_origin in (
+            "http://user@127.0.0.1:43123",
+            "http://127.0.0.1:43123/path",
+            "http://127.0.0.1:43123?q=1",
+            "http://127.0.0.1:43123#frag",
+            "http://127.0.0.1:43123\\",
+        ):
+            with self.assertRaises(PermissionError, msg=bad_origin):
+                guard.verify_oauth_loopback_origin(
+                    host_header="127.0.0.1:43123",
+                    origin_header=bad_origin,
+                    expected_port=43123,
+                )
 
     def test_oauth_callback_state_pkce_and_single_use_replay_denial(self) -> None:
         with self.assertRaises(PermissionError):

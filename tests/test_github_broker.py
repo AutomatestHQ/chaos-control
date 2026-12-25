@@ -167,6 +167,8 @@ class GitHubHostBrokerTests(unittest.TestCase):
                 return 200, {"archived": False, "fork": False}
             if method == "GET" and path.endswith("/issues/178"):
                 return 200, {"number": 178, "body": "original body"}
+            if method == "POST" and path == "/graphql" and isinstance(body, dict) and "node(id:$id)" in str(body.get("query")):
+                return 200, {"data": {"node": {"repository": {"nameWithOwner": "AutomatestHQ/chaos-control", "isArchived": False, "isFork": False}}}}
             return 200, {"ok": True}
 
         with tempfile.TemporaryDirectory() as td:
@@ -259,6 +261,144 @@ class GitHubHostBrokerTests(unittest.TestCase):
             r = ksr.KernelSandboxRunner([ws], platform="linux", which=lambda n: f"/usr/bin/{n}", read_text=lambda _p: "0", home=home)
             masks = {str(p): kind for kind, p in r.deny_masks()}
             self.assertEqual(masks.get(str(gh_dir.resolve())), "dir")
+
+    def test_p0_4_p1_2_p2_1_graphql_cross_repo_smuggling_non200_partial_receipt_and_bridge_wiring(self) -> None:
+        # Path smuggling & dot-slug checks
+        for bad_path in (
+            "repos/AutomatestHQ/chaos-control/issues",
+            "/repos/AutomatestHQ/chaos-control//git/refs",
+            "/repos/AutomatestHQ/chaos-control/%67it/refs",
+            "/repos/AutomatestHQ/chaos-control/issues?a=1",
+            "/repos/AutomatestHQ\\chaos-control/issues",
+        ):
+            with self.assertRaises(gb.GitHubBrokerError, msg=bad_path):
+                gb.assert_path_not_forbidden(bad_path)
+        for bad_owner, bad_repo in ((".", "repo"), ("AutomatestHQ", "."), ("AutomatestHQ", ".hidden"), ("a.b", "repo")):
+            with self.assertRaises(gb.GitHubBrokerError):
+                gb.validate_repo_slug(bad_owner, bad_repo)
+
+        # Cross-repo GraphQL node ownership pre-query rejects foreign repo & unexpected variable keys
+        with tempfile.TemporaryDirectory() as td:
+            def foreign_transport(method, path, body, headers):
+                if method == "GET" and path == "/repos/AutomatestHQ/chaos-control":
+                    return 200, {"archived": False, "fork": False}
+                if method == "POST" and path == "/graphql" and "node(id:$id)" in str((body or {}).get("query")):
+                    return 200, {"data": {"node": {"repository": {"nameWithOwner": "OtherOrg/secret-repo", "isArchived": False, "isFork": False}}}}
+                return 200, {"ok": True}
+
+            broker = gb.GitHubHostBroker(
+                state_dir=td,
+                token_resolver=lambda: "tok_secret_value_123456",
+                transport=foreign_transport,
+                lease_verifier=lambda _l: True,
+            )
+            with self.assertRaises(gb.GitHubBrokerError) as extra_var:
+                broker.issue_batch(
+                    owner="AutomatestHQ",
+                    repo="chaos-control",
+                    operations=[{"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I1", "blockingIssueId": "I2", "extra": "bad"}}],
+                    lease=_valid_lease(),
+                )
+            self.assertEqual(extra_var.exception.code, gb.GITHUB_OPERATION_FORBIDDEN)
+
+            with self.assertRaises(gb.GitHubBrokerError) as cross_repo:
+                broker.issue_batch(
+                    owner="AutomatestHQ",
+                    repo="chaos-control",
+                    operations=[{"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I1", "blockingIssueId": "I_FOREIGN"}}],
+                    lease=_valid_lease(),
+                )
+            self.assertEqual(cross_repo.exception.code, gb.GITHUB_REPO_NOT_ALLOWLISTED)
+            # Audit receipt written even on failure (P2-1)
+            self.assertTrue((Path(td) / "github_broker_audit.jsonl").is_file())
+
+            # Non-200 repo status fails closed (P0-4)
+            broker_404 = gb.GitHubHostBroker(
+                state_dir=td,
+                token_resolver=lambda: "tok_secret_value_123456",
+                transport=lambda m, p, b, h: (404, {"message": "Not Found"}),
+                lease_verifier=lambda _l: True,
+            )
+            with self.assertRaises(gb.GitHubBrokerError) as not_writable:
+                broker_404.issue_batch(
+                    owner="AutomatestHQ",
+                    repo="chaos-control",
+                    operations=[{"op": "create_issue", "title": "hi"}],
+                    lease=_valid_lease(),
+                )
+            self.assertEqual(not_writable.exception.code, gb.GITHUB_REPO_NOT_WRITABLE)
+
+            # Upfront bool issue_number rejected (P2-1)
+            with self.assertRaises(gb.GitHubBrokerError):
+                broker.issue_batch(
+                    owner="AutomatestHQ",
+                    repo="chaos-control",
+                    operations=[{"op": "update_issue", "issue_number": True, "body": "x"}],
+                    lease=_valid_lease(),
+                )
+
+            # Non-200 pre-edit GET fails closed (P2-1)
+            broker_pre_err = gb.GitHubHostBroker(
+                state_dir=td,
+                token_resolver=lambda: "tok_secret_value_123456",
+                transport=lambda m, p, b, h: (200, {"archived": False, "fork": False}) if p == "/repos/AutomatestHQ/chaos-control" else (500, {"error": "boom"}),
+                lease_verifier=lambda _l: True,
+            )
+            with self.assertRaises(gb.GitHubBrokerError) as pre_err:
+                broker_pre_err.issue_batch(
+                    owner="AutomatestHQ",
+                    repo="chaos-control",
+                    operations=[{"op": "update_issue", "issue_number": 42, "body": "new"}],
+                    lease=_valid_lease(),
+                )
+            self.assertEqual(pre_err.exception.code, "GITHUB_PRE_EDIT_FETCH_FAILED")
+
+        # Bridge input type validation & verified lease propagation (P1-2)
+        import shaft_mcp_bridge as bridge
+        from security import chaos_crypto as cc
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            exe = bridge.DesktopBatchExecutor(
+                nickname="rog-1",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                platform_name="linux",
+            )
+            with self.assertRaises(cc.ChaosSecurityError):
+                exe.execute_step({"cmd": "github.repo_metadata", "owner": "AutomatestHQ", "repo": "chaos-control", "include": "repo"})
+            with self.assertRaises(cc.ChaosSecurityError):
+                exe.execute_step({"cmd": "github.repo_metadata", "owner": "AutomatestHQ", "repo": "chaos-control", "per_page": True})
+            with self.assertRaises(cc.ChaosSecurityError):
+                exe.execute_step({"cmd": "github.issue_batch", "owner": "AutomatestHQ", "repo": "chaos-control", "operations": [{"op": "create_issue", "title": "x"}]})
+
+            # Active verified CampaignApprovalLease propagates cleanly into GitHubHostBroker dry_run
+            step = {
+                "cmd": "github.issue_batch",
+                "owner": "AutomatestHQ",
+                "repo": "chaos-control",
+                "operations": [{"op": "create_issue", "title": "leased"}],
+                "dry_run": True,
+            }
+            now_ms = int(time.time() * 1000)
+            lease = cc.CampaignApprovalLease(
+                campaign_id="camp-gh-1",
+                plan_digest_sha256="b" * 64,
+                steps_sha256=cc.compute_steps_sha256([step]),
+                issued_at_ms=now_ms,
+                expires_at_ms=now_ms + 60_000,
+                target_nickname="rog-1",
+                target_slot="desktop",
+                target_device_spki_sha256="a" * 64,
+            )
+            with mock.patch.object(
+                gb.GitHubHostBroker,
+                "_request_json",
+                return_value=(200, {"archived": False, "fork": False}),
+            ):
+                leased_res = exe.execute_rpc_checked(step, campaign_lease=lease, now_ms=now_ms)
+            self.assertTrue(leased_res["ok"])
+            self.assertTrue(leased_res["dry_run"])
 
 
 if __name__ == "__main__":

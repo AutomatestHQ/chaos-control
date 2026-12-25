@@ -48,6 +48,11 @@ class ChannelSpec:
             )
         if self.readonly and self.requires_lease:
             raise ValueError(f"Read-only channel {self.name!r} should not require mutation lease")
+        if not self.readonly and not self.requires_lease:
+            raise ChannelRegistryError(
+                "UNLEASED_MUTATION_FORBIDDEN",
+                f"Mutating channel {self.name!r} must require CampaignApprovalLease (MAX_APPROVALS = 1)",
+            )
 
 
 @dataclass(frozen=True)

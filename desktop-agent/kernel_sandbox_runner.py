@@ -66,16 +66,32 @@ HAZARDOUS_ENV_KEYS = frozenset({
     "LESSOPEN",
     "GIT_SSH_COMMAND",
     "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
     "PROMPT_COMMAND",
     "BASH_ENV",
     "ENV",
     "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+})
+_FORBIDDEN_GIT_CONFIG_KEYS = frozenset({
+    "core.fsmonitor",
+    "core.sshcommand",
+    "core.hookspath",
+    "core.pager",
+    "core.editor",
+    "credential.helper",
 })
 _VALID_ENV_KEY_RE = __import__("re").compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DAST_PRIVILEGE_ESCALATION_FORBIDDEN = "DAST_PRIVILEGE_ESCALATION_FORBIDDEN"
 DAST_NON_LOOPBACK_FORBIDDEN = "DAST_NON_LOOPBACK_FORBIDDEN"
 SANDBOX_INVALID_ENV_KEY = "SANDBOX_INVALID_ENV_KEY"
 SANDBOX_DOTENV_FORBIDDEN = "SANDBOX_DOTENV_FORBIDDEN"
+SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN = "SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN"
 BRIDGE_PORT = 3128
 BRIDGE_SCRIPT = Path(__file__).resolve().parent / "sandbox_netns_bridge.py"
 DEFAULT_RLIMITS = {"core": "0:0", "nofile": "4096:4096", "fsize": "4294967296:4294967296"}
@@ -190,26 +206,74 @@ def sanitize_sandbox_env(env: dict[str, str] | None) -> dict[str, str]:
     return cleaned
 
 
+def _is_dotenv_path(raw: str) -> bool:
+    name = Path(str(raw or "").strip().strip("'\"")).name.lower()
+    return name == ".env" or name.startswith(".env.")
+
+
+def _check_git_config_spec(spec: str, *, allow_canonical_fsmonitor_false: bool = False) -> None:
+    raw = str(spec or "").strip()
+    key = raw.split("=", 1)[0].strip().lower()
+    if key in _FORBIDDEN_GIT_CONFIG_KEYS:
+        if allow_canonical_fsmonitor_false and raw.lower() == "core.fsmonitor=false":
+            return
+        raise SandboxError(
+            SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN,
+            f"Forbidden git config override: {raw!r}",
+        )
+
+
 def harden_sandbox_argv(cmd: Sequence[str]) -> list[str]:
-    """Force `git -c core.fsmonitor=false` (CVE-2026-72718) and block implicit cwd/.env loading flags (GHSA-48cx)."""
+    """Force `git -c core.fsmonitor=false` at args[1:3] (CVE-2026-72718) and block git/dotenv bypasses."""
     args = [str(c) for c in cmd]
     if not args:
         return args
-    for tok in args[1:]:
+    for i, tok in enumerate(args[1:], start=1):
         low = tok.strip().lower()
-        if low in ("--env-file=.env", "--env-file=./.env") or low.endswith("/.env") and low.startswith("--env-file="):
-            raise SandboxError(SANDBOX_DOTENV_FORBIDDEN, f"Implicit cwd/.env loading flag refused: {tok!r}")
-    for i in range(1, len(args) - 1):
-        if args[i] == "--env-file" and Path(args[i + 1]).name == ".env":
-            raise SandboxError(SANDBOX_DOTENV_FORBIDDEN, f"Implicit cwd/.env loading refused: {args[i + 1]!r}")
+        for flag in ("--env-file=", "--env-file-if-exists="):
+            if low.startswith(flag):
+                val = tok.split("=", 1)[1]
+                if _is_dotenv_path(val):
+                    raise SandboxError(SANDBOX_DOTENV_FORBIDDEN, f"Implicit cwd/.env loading flag refused: {tok!r}")
+        if low in ("--env-file", "--env-file-if-exists") and i + 1 < len(args):
+            if _is_dotenv_path(args[i + 1]):
+                raise SandboxError(SANDBOX_DOTENV_FORBIDDEN, f"Implicit cwd/.env loading flag refused: {args[i + 1]!r}")
+
     base = Path(args[0]).name.lower()
     if base in ("git", "git.exe"):
-        has_fsmonitor_off = any(
-            args[i] == "-c" and i + 1 < len(args) and args[i + 1].lower() == "core.fsmonitor=false"
-            for i in range(1, len(args))
-        )
-        if not has_fsmonitor_off:
+        already_pinned = len(args) >= 3 and args[1] == "-c" and args[2].lower() == "core.fsmonitor=false"
+        i = 1
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                break
+            if tok == "-c":
+                if i + 1 >= len(args):
+                    raise SandboxError(SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN, "Dangling git -c flag")
+                _check_git_config_spec(
+                    args[i + 1],
+                    allow_canonical_fsmonitor_false=(already_pinned and i == 1),
+                )
+                i += 2
+                continue
+            if tok.startswith("-c") and len(tok) > 2:
+                _check_git_config_spec(tok[2:], allow_canonical_fsmonitor_false=False)
+                i += 1
+                continue
+            if tok == "--config-env":
+                if i + 1 >= len(args):
+                    raise SandboxError(SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN, "Dangling git --config-env flag")
+                _check_git_config_spec(args[i + 1], allow_canonical_fsmonitor_false=False)
+                i += 2
+                continue
+            if tok.startswith("--config-env="):
+                _check_git_config_spec(tok.split("=", 1)[1], allow_canonical_fsmonitor_false=False)
+                i += 1
+                continue
+            i += 1
+        if not already_pinned:
             return [args[0], "-c", "core.fsmonitor=false", *args[1:]]
+        return [args[0], "-c", "core.fsmonitor=false", *args[3:]]
     return args
 
 
@@ -341,18 +405,30 @@ class KernelSandboxRunner(SandboxProfileRunner):
         return resolve_deny_masks(cands, self.allowed_roots)
 
     def absent_sensitive_dir_masks(self, existing_paths: set[Path]) -> list[Path]:
-        """Return absent sensitive directories inside writable sandbox mounts to mask with ro tmpfs (EROFS)."""
+        """Return absent sensitive directories inside writable sandbox mounts to mask with ro tmpfs (EROFS).
+
+        Fails closed on dangling symlinks at mandatory sensitive paths inside writable mounts.
+        """
         out: list[Path] = []
         home_resolved = self.home.expanduser().resolve(strict=False)
         writable_bases = (*self.allowed_roots, Path("/tmp"))
         for rel in MANDATORY_ABSENT_DIR_MASKS:
             cand = home_resolved / rel
-            if cand in existing_paths or os.path.lexists(cand):
+            if cand in existing_paths:
                 continue
             if any(cand == r or cand in r.parents for r in self.allowed_roots):
                 continue
-            if any(r in cand.parents for r in writable_bases):
-                out.append(cand)
+            if not any(r in cand.parents for r in writable_bases):
+                continue
+            if cand.is_symlink():
+                # Dangling symlink (not resolved into existing_paths) inside a writable mount fails closed.
+                raise SandboxError(
+                    SANDBOX_CARVEOUT_ESCAPE,
+                    f"Dangling mandatory sensitive symlink refused inside writable mount: {rel}",
+                )
+            if os.path.lexists(cand):
+                continue
+            out.append(cand)
         return out
 
     def _prlimit_prefix(self) -> list[str]:

@@ -46,12 +46,17 @@ class _FakeSock:
 
 class McpSocketFirewallTests(unittest.TestCase):
     def test_so_peercred_and_local_peercred_uid_equality(self) -> None:
-        linux_ok = _FakeSock(struct.pack("3i", 1234, 1000, 1000))
+        linux_ok = _FakeSock(struct.pack("iII", 1234, 1000, 1000))
         res = verify_unix_socket_peer_uid(linux_ok, expected_uid=1000, platform_name="linux")
         self.assertTrue(res["ok"])
         self.assertEqual(res["peer_uid"], 1000)
 
-        linux_bad = _FakeSock(struct.pack("3i", 1234, 2000, 2000))
+        # Unsigned UID > 2^31 - 1 unpacked cleanly via iII (P2-3)
+        high_uid = 3_000_000_000
+        linux_hi = _FakeSock(struct.pack("iII", 1234, high_uid, high_uid))
+        self.assertEqual(verify_unix_socket_peer_uid(linux_hi, expected_uid=high_uid, platform_name="linux")["peer_uid"], high_uid)
+
+        linux_bad = _FakeSock(struct.pack("iII", 1234, 2000, 2000))
         with self.assertRaises(McpSocketFirewallError) as err:
             verify_unix_socket_peer_uid(linux_bad, expected_uid=1000, platform_name="linux")
         self.assertEqual(err.exception.code, MCP_PEERCRED_MISMATCH)
@@ -102,14 +107,24 @@ class McpSocketFirewallTests(unittest.TestCase):
 
     def test_raw_eval_mcp_tool_names_denied(self) -> None:
         guard = McpSocketExecPolicyGuard()
-        for name in ("execute_blender_code", "execute_code", "eval_script"):
-            with self.assertRaises(McpSocketFirewallError) as err:
+        for name in (
+            "execute_blender_code",
+            "execute_code",
+            "eval_script",
+            "run_python_code",
+            "eval",
+            "blender:execute_code",
+            "mcp__dcc__run_python_code",
+            "pkg.eval_script",
+            "ns/eval",
+        ):
+            with self.assertRaises(McpSocketFirewallError, msg=name) as err:
                 validate_mcp_tool_name(name)
             self.assertEqual(err.exception.code, MCP_RAW_EVAL_TOOL_FORBIDDEN)
-            with self.assertRaises(McpSocketFirewallError):
+            with self.assertRaises(McpSocketFirewallError, msg=name):
                 validate_mcp_tool_schema_name(name)
             verdict = guard.validate({"tool": name})
-            self.assertFalse(verdict["ok"])
+            self.assertFalse(verdict["ok"], msg=name)
             self.assertEqual(verdict["error_code"], DENY_MCP_RAW_EXEC_SOCKET)
         self.assertTrue(validate_mcp_tool_name("execute_code", leased_broker_action=True)["ok"])
 
@@ -134,6 +149,11 @@ class McpSocketFirewallTests(unittest.TestCase):
         with self.assertRaises(McpSocketFirewallError) as err_rw:
             verify_tmpfs_mask_mountinfo(writable, required)
         self.assertEqual(err_rw.exception.code, MCP_MOUNTINFO_MASK_VIOLATION)
+
+        # Empty required_masked_paths fails closed (P2-3)
+        with self.assertRaises(McpSocketFirewallError) as err_empty:
+            verify_tmpfs_mask_mountinfo(mountinfo, ())
+        self.assertEqual(err_empty.exception.code, MCP_MOUNTINFO_MASK_VIOLATION)
 
     def test_proactor_reset_shield_epipe_and_loopback_capability_split(self) -> None:
         loop = asyncio.new_event_loop()
@@ -185,6 +205,34 @@ class McpSocketFirewallTests(unittest.TestCase):
         )
         self.assertFalse(bad_orig["ok"])
         self.assertEqual(bad_orig["error_code"], "LOOPBACK_ORIGIN_DENIED")
+
+        # P1-3: Host enforced even when expected_port is None; bool port & Origin smuggling rejected
+        no_port_bad_host = gate.authorize(
+            capability="consume",
+            bearer_token="consume_tok_0123456789ab",
+            headers={"Host": "evil.example.com", "x-chaos-csrf": "1"},
+            expected_port=None,
+        )
+        self.assertFalse(no_port_bad_host["ok"])
+        self.assertEqual(no_port_bad_host["error_code"], "LOOPBACK_HOST_DENIED")
+
+        bool_port = gate.authorize(
+            capability="consume",
+            bearer_token="consume_tok_0123456789ab",
+            headers=hdrs,
+            expected_port=True,  # type: ignore[arg-type]
+        )
+        self.assertFalse(bool_port["ok"])
+        self.assertEqual(bool_port["error_code"], "LOOPBACK_INVALID_PORT")
+
+        smuggled_orig = gate.authorize(
+            capability="consume",
+            bearer_token="consume_tok_0123456789ab",
+            headers={"Host": "127.0.0.1:8765", "Origin": "http://user@127.0.0.1:8765/path", "x-chaos-csrf": "1"},
+            expected_port=8765,
+        )
+        self.assertFalse(smuggled_orig["ok"])
+        self.assertEqual(smuggled_orig["error_code"], "LOOPBACK_ORIGIN_DENIED")
 
 
 if __name__ == "__main__":
