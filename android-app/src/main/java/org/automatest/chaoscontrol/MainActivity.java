@@ -211,7 +211,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             lastNightMode = nightMode;
             if (ThemePalette.MODE_SYSTEM.equals(ChaosConfigStore.get(this).themeMode()) && rootScroll != null) {
                 applyThemeInPlace();
-                ChaosGuideOverlayManager.get(this).refreshTheme();
+                ChaosGuideOverlayManager.get(this).refreshTheme(nightMode);
             }
         }
     }
@@ -1559,9 +1559,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setTextIsSelectable(true);
         tv.setPadding(dp(16), dp(24), dp(16), dp(24));
-        ThemePalette p = currentPalette();
-        tv.setBackgroundColor(p.bgPage);
-        tv.setTextColor(p.pillErrFg);
+        int bg = 0xFF0F172A;
+        int fg = 0xFFFDA4AF;
+        try {
+            ThemePalette p = currentPalette();
+            bg = p.bgPage;
+            fg = p.pillErrFg;
+        } catch (Throwable ignored) {}
+        tv.setBackgroundColor(bg);
+        tv.setTextColor(fg);
         tv.setText("ChaosControl Diagnostic Fallback (v4.0.3):\n\n" + sw);
         ScrollView sv = new ScrollView(this);
         sv.addView(tv);

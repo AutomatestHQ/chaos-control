@@ -14,9 +14,24 @@ FORBIDDEN_HEXES = (
     "1B5FD6", "0A6FBF", "0060A8", "006EC0", "0162AB", "00E5FF", "474747", "484848",
     "083344", "06B6D4", "0B1220", "07111F", "102A31", "00263F", "AF0505", "FFB547",
     "FFC46B", "7FD8C4", "4CC2FF", "8CC8FF", "7CC4FA", "F5FDFF", "DFF5F4", "0EA5E9",
-    "14B8A6", "111827",
+    "14B8A6", "111827", "005599",
 )
-_HEX_TOKEN_RE = re.compile(r"(?:#|0x[0-9A-Fa-f]{2})([0-9A-Fa-f]{6})\b")
+_HEX_TOKEN_RE = re.compile(
+    r"(?:#([0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})\b|0[xX](?:[0-9A-Fa-f]{2})?([0-9A-Fa-f]{6})\b)"
+)
+_COLOR_RGB_RE = re.compile(
+    r"Color\.(?:argb\(\s*\d+\s*,\s*|rgb\(\s*)(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)"
+)
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+
+
+def _expand_hex(raw: str) -> str:
+    h = raw.upper()
+    if len(h) == 3:
+        return "".join(ch * 2 for ch in h)
+    if len(h) == 8:
+        return h[2:]
+    return h
 
 
 def _rel_lum(hex_str: str) -> float:
@@ -31,47 +46,115 @@ def _contrast(fg: str, bg: str) -> float:
     return (l1 + 0.05) / (l2 + 0.05)
 
 
+def _scan_forbidden_colors(txt: str, label: str, forbidden_set: set[str], errs: list[str]) -> None:
+    for m in _HEX_TOKEN_RE.finditer(txt):
+        raw = m.group(1) or m.group(2)
+        if not raw:
+            continue
+        hx = _expand_hex(raw)
+        if hx in forbidden_set:
+            errs.append(f"{label}: forbidden hex #{hx}")
+    for m in _COLOR_RGB_RE.finditer(txt):
+        r, g, b = (int(m.group(i)) for i in (1, 2, 3))
+        if all(0 <= c <= 255 for c in (r, g, b)):
+            hx = f"{r:02X}{g:02X}{b:02X}"
+            if hx in forbidden_set:
+                errs.append(f"{label}: forbidden Color.rgb/argb #{hx}")
+
+
 def check_repo(repo_root: Path) -> list[str]:
     errs: list[str] = []
-    java_dir = repo_root / "android-app/src/main/java/org/automatest/chaoscontrol"
-    java_files = sorted(java_dir.glob("*.java")) if java_dir.is_dir() else []
+    java_dir = repo_root / "android-app/src/main/java"
+    java_files = sorted(java_dir.rglob("*.java")) if java_dir.is_dir() else []
+    res_dir = repo_root / "android-app/src/main/res"
+    xml_files = sorted(
+        [
+            *(res_dir.glob("drawable/*.xml") if (res_dir / "drawable").is_dir() else []),
+            *(res_dir.glob("values*/styles.xml") if res_dir.is_dir() else []),
+            *(res_dir.glob("values/strings.xml") if res_dir.is_dir() else []),
+        ]
+    )
+    brand_dir = repo_root / "docs/brand"
+    svg_files = sorted(brand_dir.glob("*.svg")) if brand_dir.is_dir() else []
     targets = [
         *java_files,
-        repo_root / "android-app/src/main/res/values/styles.xml",
-        repo_root / "android-app/src/main/res/values-night/styles.xml",
+        *xml_files,
         repo_root / "desktop-agent/guide_hud.py",
-        repo_root / "docs/brand/bridge-architecture.svg",
-        repo_root / "docs/brand/lockup-dark.svg",
+        *svg_files,
     ]
     forbidden_set = set(FORBIDDEN_HEXES)
     for p in targets:
         if not p.is_file():
             errs.append(f"Missing required UI file: {p.relative_to(repo_root)}")
             continue
-        txt = p.read_text(encoding="utf-8")
-        for m in _HEX_TOKEN_RE.finditer(txt):
-            hx = m.group(1).upper()
-            if hx in forbidden_set:
-                errs.append(f"{p.relative_to(repo_root)}: forbidden hex #{hx}")
+        _scan_forbidden_colors(p.read_text(encoding="utf-8"), str(p.relative_to(repo_root)), forbidden_set, errs)
 
-    tp_path = java_dir / "ThemePalette.java"
+    pkg_dir = repo_root / "android-app/src/main/java/org/automatest/chaoscontrol"
+    tp_path = pkg_dir / "ThemePalette.java"
     if tp_path.is_file():
         tp_txt = tp_path.read_text(encoding="utf-8")
         if "import android." in tp_txt:
             errs.append("ThemePalette.java must remain pure-JDK (zero android.* imports)")
         for req in ("0xFFF2F7FC", "0xFF181D27", "0xFF0F172A", "0xFF64748B"):
-            if req not in tp_txt:
+            if req.upper() not in tp_txt.upper():
                 errs.append(f"ThemePalette.java missing Caliber v2.0 token {req}")
-        if "0xFF0A2239" in tp_txt.upper():
+        if re.search(r"0xFF0A2239\b", tp_txt, re.I):
             errs.append("ThemePalette.java must use Obsidian #1E293B instead of #0A2239 for dark ctBtnBg")
+        # Parse dark() and light() ARGB tuples directly from ThemePalette.java for real WCAG checks
+        for fn_name in ("dark", "light"):
+            fm = re.search(rf"static\s+ThemePalette\s+{fn_name}\(\)\s*\{{[^}}]*?new\s+ThemePalette\s*\((.*?)\);", tp_txt, re.S)
+            if not fm:
+                errs.append(f"ThemePalette.java: could not parse {fn_name}() palette definition")
+                continue
+            hexes = [f"#{h[-6:].upper()}" for h in re.findall(r"0[xX]([0-9A-Fa-f]{8})", fm.group(1))]
+            if len(hexes) != 25:
+                errs.append(f"ThemePalette.java: expected 25 ARGB tokens in {fn_name}(), got {len(hexes)}")
+                continue
+            (
+                bg_page, bg_card, bg_input, bg_console, border,
+                text_p, text_s, accent, on_accent,
+                ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg,
+                console_fg, btn_s_bg, btn_s_st, btn_s_fg,
+                ct_bg, ct_st, ct_fg,
+                hud_bg, hud_fg, hud_st,
+            ) = hexes
+            for label, fg, bg, min_r in (
+                (f"{fn_name}.textPrimary/bgPage", text_p, bg_page, 4.5),
+                (f"{fn_name}.textPrimary/bgCard", text_p, bg_card, 4.5),
+                (f"{fn_name}.textSecondary/bgPage", text_s, bg_page, 4.5),
+                (f"{fn_name}.textSecondary/bgCard", text_s, bg_card, 4.5),
+                (f"{fn_name}.consoleFg/bgConsole", console_fg, bg_console, 4.5),
+                (f"{fn_name}.accentOnPrimary/accent", on_accent, accent, 4.5),
+                (f"{fn_name}.pillOk", ok_fg, ok_bg, 4.5),
+                (f"{fn_name}.pillWarn", warn_fg, warn_bg, 4.5),
+                (f"{fn_name}.pillErr", err_fg, err_bg, 4.5),
+                (f"{fn_name}.btnSecondaryFg/Bg", btn_s_fg, btn_s_bg, 4.5),
+                (f"{fn_name}.ctBtnFg/Bg", ct_fg, ct_bg, 4.5),
+                (f"{fn_name}.hudPillFg/Bg", hud_fg, hud_bg, 4.5),
+                (f"{fn_name}.border/bgPage", border, bg_page, 3.0),
+                (f"{fn_name}.border/bgCard", border, bg_card, 3.0),
+                (f"{fn_name}.border/bgInput", border, bg_input, 3.0),
+                (f"{fn_name}.border/bgConsole", border, bg_console, 3.0),
+                (f"{fn_name}.btnSecondaryStroke/Bg", btn_s_st, btn_s_bg, 3.0),
+                (f"{fn_name}.ctBtnStroke/bgPage", ct_st, bg_page, 3.0),
+                *(
+                    ((f"{fn_name}.ctBtnBg/bgPage", ct_bg, bg_page, 3.0),)
+                    if fn_name == "light"
+                    else ()
+                ),
+                (f"{fn_name}.hudLabelStroke/Bg", hud_st, hud_bg, 3.0),
+            ):
+                ratio = _contrast(fg, bg)
+                if ratio < min_r:
+                    errs.append(f"WCAG contrast fail for {label}: {fg} on {bg} = {ratio:.2f}:1 < {min_r}:1")
 
-    gm_path = java_dir / "ChaosGuideOverlayManager.java"
+    gm_path = pkg_dir / "ChaosGuideOverlayManager.java"
     if gm_path.is_file():
         gm_txt = gm_path.read_text(encoding="utf-8")
         for req in ("public void refreshTheme()", "labelFillPaint", "labelStrokePaint", "hudPillBg", "hudPillFg"):
             if req not in gm_txt:
                 errs.append(f"ChaosGuideOverlayManager.java missing {req!r}")
-        if "0xDD0F172A" in gm_txt.upper():
+        if re.search(r"0xDD0F172A\b", gm_txt, re.I):
             errs.append("ChaosGuideOverlayManager.java still hardcodes 0xDD0F172A Stop Guide pill")
 
     gh_path = repo_root / "desktop-agent/guide_hud.py"
@@ -95,49 +178,32 @@ def check_repo(repo_root: Path) -> list[str]:
             if items.get("android:textColorSecondary") != exp_ts:
                 errs.append(f"{rel}: android:textColorSecondary != {exp_ts}")
 
-    # Dark SVG checks: bridge-architecture.svg must use Obsidian slabs (not #00335C), lockup-dark.svg uses #0F172A canvas
+    # Dark SVG checks: strip CSS comments & verify final rule + inline fill on bridge-architecture.svg
     arch_svg = repo_root / "docs/brand/bridge-architecture.svg"
     if arch_svg.is_file():
-        arch_txt = arch_svg.read_text(encoding="utf-8")
+        arch_txt = _CSS_COMMENT_RE.sub("", arch_svg.read_text(encoding="utf-8"))
         for cls in (".card", ".card-core", ".badge-navy"):
-            m = re.search(rf"{re.escape(cls)}\s*\{{[^}}]*fill:\s*(#[0-9A-Fa-f]{{6}})", arch_txt)
-            if not m or m.group(1).upper() == "#00335C":
+            matches = re.findall(rf"(?<![\w-]){re.escape(cls)}\s*\{{[^}}]*fill\s*:\s*(#[0-9A-Fa-f]{{3,6}})", arch_txt, re.I)
+            if not matches or _expand_hex(matches[-1].lstrip("#")) == "00335C":
                 errs.append(f"docs/brand/bridge-architecture.svg: {cls} must use Obsidian elevation fill, not #00335C")
+        if re.search(r'<rect[^>]*class="(?:card|card-core|badge-navy)"[^>]*fill="#00335C"', arch_txt, re.I):
+            errs.append("docs/brand/bridge-architecture.svg: inline #00335C fill on dark card/badge rect")
     lockup_svg = repo_root / "docs/brand/lockup-dark.svg"
     if lockup_svg.is_file():
-        if 'fill="#0F172A"' not in lockup_svg.read_text(encoding="utf-8"):
-            errs.append("docs/brand/lockup-dark.svg must use #0F172A Stealth Obsidian dark canvas")
+        lockup_txt = lockup_svg.read_text(encoding="utf-8")
+        if not re.search(r'<rect[^>]*width="2400"[^>]*height="1024"[^>]*fill="#0F172A"', lockup_txt, re.I):
+            errs.append("docs/brand/lockup-dark.svg root canvas must be #0F172A Stealth Obsidian")
 
-    # WCAG 2.2 AA text & SC 1.4.11 non-text contrast spot-checks for canonical Caliber v2.0 tokens
-    pairs = [
-        ("Dark primary", "#FFFFFF", "#0F172A", 4.5),
-        ("Dark console", "#F2F5F8", "#0F172A", 4.5),
-        ("Dark secondary", "#94A3B8", "#0F172A", 4.5),
-        ("Dark border/canvas", "#64748B", "#0F172A", 3.0),
-        ("Dark border/card", "#64748B", "#162033", 3.0),
-        ("Dark border/elevated", "#64748B", "#1E293B", 3.0),
-        ("Light border/canvas", "#526378", "#FFFFFF", 3.0),
-        ("Light interactive border/wash", "#64748B", "#F2F7FC", 3.0),
-        ("Light primary/canvas", "#181D27", "#FFFFFF", 4.5),
-        ("Light primary/wash", "#181D27", "#F2F7FC", 4.5),
-        ("Light secondary/wash", "#475569", "#F2F7FC", 4.5),
-        ("Light secondaryBtn", "#00335C", "#FFFFFF", 4.5),
-        ("Garnet CTA", "#FFFFFF", "#C4162A", 4.5),
-    ]
-    for label, fg, bg, min_ratio in pairs:
-        ratio = _contrast(fg, bg)
-        if ratio < min_ratio:
-            errs.append(f"WCAG contrast fail for {label}: {fg} on {bg} = {ratio:.2f}:1 < {min_ratio}:1")
-
-    ma_path = java_dir / "MainActivity.java"
+    ma_path = pkg_dir / "MainActivity.java"
     if ma_path.is_file():
         ma_txt = ma_path.read_text(encoding="utf-8")
-        if re.search(r"consoleView\.setTextColor\(0xFFE2E8F0\)", ma_txt):
-            errs.append("MainActivity.java still hardcodes consoleView.setTextColor(0xFFE2E8F0)")
-        if "0xFF0A2239" in ma_txt.upper() or "0xFF334155" in ma_txt.upper():
+        if re.search(r"(?:consoleView|traceView)\s*\.\s*setTextColor\s*\(\s*0xFFE2E8F0\s*\)", ma_txt, re.I):
+            errs.append("MainActivity.java still hardcodes consoleView/traceView setTextColor(0xFFE2E8F0)")
+        if re.search(r"0xFF(?:0A2239|334155)\b", ma_txt, re.I):
             errs.append("MainActivity.java retains legacy hardcoded button colors")
-        if "ChaosGuideOverlayManager.get(this).refreshTheme()" not in ma_txt:
-            errs.append("MainActivity.java missing ChaosGuideOverlayManager.get(this).refreshTheme()")
+        refresh_calls = len(re.findall(r"ChaosGuideOverlayManager\.get\(this\)\.refreshTheme\(", ma_txt))
+        if refresh_calls < 3:
+            errs.append(f"MainActivity.java expected >=3 refreshTheme() call sites, found {refresh_calls}")
 
     return errs
 

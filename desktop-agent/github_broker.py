@@ -25,9 +25,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import ssl
+import stat
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -242,8 +245,16 @@ class GitHubHostBroker:
         self._token_lock = threading.Lock()
         self._cached_gh_token: str = ""
         self._cached_gh_token_until: float = 0.0
+        self._cached_gh_fail_until: float = 0.0
+
+    def _clear_cached_token(self) -> None:
+        with self._token_lock:
+            self._cached_gh_token = ""
+            self._cached_gh_token_until = 0.0
+            self._cached_gh_fail_until = 0.0
 
     def close(self) -> None:
+        self._clear_cached_token()
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -256,50 +267,95 @@ class GitHubHostBroker:
             return str(self._token_resolver() or "").strip()
         env_tok = str(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
         if env_tok:
-            return env_tok
+            return env_tok if re.fullmatch(r"[\x21-\x7e]{1,512}", env_tok) else ""
         with self._token_lock:
             now = time.monotonic()
             if self._cached_gh_token and now < self._cached_gh_token_until:
                 return self._cached_gh_token
+            if now < self._cached_gh_fail_until:
+                return ""
             gh_bin = shutil.which("gh") or "/usr/bin/gh"
-            if gh_bin and os.path.isfile(gh_bin):
-                clean_env = {
-                    k: os.environ[k]
-                    for k in (
-                        "PATH",
-                        "HOME",
-                        "XDG_CONFIG_HOME",
-                        "GH_CONFIG_DIR",
-                        "USERPROFILE",
-                        "APPDATA",
-                        "LOCALAPPDATA",
-                        "SYSTEMROOT",
-                        "TEMP",
-                        "TMP",
-                    )
-                    if k in os.environ
-                }
-                clean_env["GH_PROMPT_DISABLED"] = "1"
-                clean_env["NO_COLOR"] = "1"
+            if not gh_bin or not os.path.isfile(gh_bin):
+                self._cached_gh_fail_until = now + 10.0
+                return ""
+            if sys.platform == "win32" and gh_bin.lower().endswith((".cmd", ".bat")):
+                self._cached_gh_fail_until = now + 10.0
+                return ""
+            if os.name == "posix":
                 try:
-                    res = subprocess.run(
-                        [gh_bin, "auth", "token", "--hostname", "github.com"],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        env=clean_env,
-                        timeout=3.0,
-                        check=False,
-                    )
-                    if res.returncode == 0 and res.stdout:
-                        lines = res.stdout.strip().splitlines()
-                        tok = lines[0].strip() if len(lines) == 1 else ""
-                        if tok and re.fullmatch(r"[\x21-\x7e]+", tok):
-                            self._cached_gh_token = tok
-                            self._cached_gh_token_until = now + 300.0
-                            return tok
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                    if not os.access(gh_bin, os.X_OK):
+                        self._cached_gh_fail_until = now + 10.0
+                        return ""
+                    b_st = os.lstat(gh_bin)
+                    p_st = os.lstat(os.path.dirname(gh_bin) or ".")
+                    if (stat.S_IMODE(b_st.st_mode) & 0o022) or (stat.S_IMODE(p_st.st_mode) & 0o022):
+                        self._cached_gh_fail_until = now + 10.0
+                        return ""
+                except OSError:
+                    self._cached_gh_fail_until = now + 10.0
+                    return ""
+            clean_env = {
+                k: os.environ[k]
+                for k in (
+                    "PATH",
+                    "HOME",
+                    "XDG_CONFIG_HOME",
+                    "XDG_RUNTIME_DIR",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "GH_CONFIG_DIR",
+                    "USERPROFILE",
+                    "APPDATA",
+                    "LOCALAPPDATA",
+                    "SYSTEMROOT",
+                    "TEMP",
+                    "TMP",
+                )
+                if k in os.environ
+            }
+            clean_env["GH_PROMPT_DISABLED"] = "1"
+            clean_env["NO_COLOR"] = "1"
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    [gh_bin, "auth", "token", "--hostname", "github.com"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    env=clean_env,
+                    start_new_session=(os.name == "posix"),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+                )
+                stdout_str, _stderr_str = proc.communicate(timeout=3.0)
+                if proc.returncode == 0 and stdout_str:
+                    lines = stdout_str.strip().splitlines()
+                    tok = lines[0].strip() if len(lines) == 1 else ""
+                    if tok and re.fullmatch(r"[\x21-\x7e]{1,512}", tok):
+                        self._cached_gh_token = tok
+                        self._cached_gh_token_until = time.monotonic() + 300.0
+                        self._cached_gh_fail_until = 0.0
+                        return tok
+            except subprocess.TimeoutExpired:
+                if proc is not None:
+                    try:
+                        if os.name == "posix":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except Exception:
+                        pass
+            except Exception:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            self._cached_gh_fail_until = time.monotonic() + 10.0
             return ""
 
     def _ensure_conn(self) -> _IPv4HTTPSConnection:
@@ -335,6 +391,8 @@ class GitHubHostBroker:
         try:
             if self._transport is not None:
                 status, payload = self._transport(method, path, body, dict(headers))
+                if int(status) == 401:
+                    self._clear_cached_token()
                 return int(status), _redact_token(payload, token)
 
             raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
@@ -345,6 +403,8 @@ class GitHubHostBroker:
                     resp = conn.getresponse()
                     raw = resp.read(2 * 1024 * 1024)
                     parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                    if int(resp.status) == 401:
+                        self._clear_cached_token()
                     return int(resp.status), _redact_token(parsed, token)
                 except (http.client.HTTPException, OSError):
                     self.close()
