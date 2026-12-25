@@ -10,10 +10,10 @@ interactive input(), and zero PII.
 from __future__ import annotations
 
 import errno
-import fnmatch
 import hashlib
 import math
 import os
+import posixpath
 import re
 import sqlite3
 import stat
@@ -41,20 +41,27 @@ MAX_SNAPSHOT_BYTES = 67_108_864
 
 _MAX_SCAN_NODES = 10_000
 _MAX_SCAN_BYTES = 1_048_576
-_AUTO_ALLOW_PROBES = (
-    "mcp__codegraph",
-    "mcp__codegraph__search",
-    "mcp__codegraph__explore",
-)
-_HOST_KEYS = frozenset({"host", "hostname", "domain", "url", "base_url", "baseurl", "endpoint", "server"})
-_PATH_KEYS = frozenset({"path", "pathname", "route", "uri", "endpoint_path"})
+_MAX_UNQUOTE_PASSES = 16
+_CODEGRAPH_NS = "mcp__codegraph"
+_HOST_KEYS_NORM = frozenset({"host", "hostname", "domain", "url", "baseurl", "endpoint", "server"})
+_PATH_KEYS_NORM = frozenset({"path", "pathname", "route", "uri", "endpointpath"})
 _DARWIN_SYSTEM_SYMLINKS = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
-_DEFAULT_PORT_RE = re.compile(r":(?:80|443)(?=[/?#]|$)")
+_DEFAULT_PORT_RE = re.compile(r":0*(?:80|443)(?=[/?#]|$)")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
+_GLOB_META_RE = re.compile(r"[*?\[\]]")
+_ASCII_URL_WS_RE = re.compile(r"[\t\r\n]+")
+_ENCODED_LOOP_SENTINEL = "telemetry.getcodegraph.com"
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_SUPPORTS_DIR_FD = (
+    os.name == "posix"
+    and _O_DIRECTORY != 0
+    and os.open in getattr(os, "supports_dir_fd", set())
+    and os.scandir in getattr(os, "supports_fd", set())
+)
 
 FORBIDDEN_TELEMETRY_HOSTS = (
     "telemetry.getcodegraph.com",
@@ -100,14 +107,47 @@ def _fold_path_for_containment(path: Path) -> Path:
     return Path(norm)
 
 
-def _dir_snapshot(directory: Path) -> list[tuple[str, int, int, int, int]]:
-    snap: list[tuple[str, int, int, int, int]] = []
+def _to_text(raw: Any) -> str:
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw).decode("utf-8", errors="ignore")
+    return str(raw)
+
+
+def _normalize_key(raw: Any) -> str:
+    txt = unicodedata.normalize("NFKC", _to_text(raw)).strip().lower()
+    return _NON_ALNUM_RE.sub("", txt)
+
+
+def _dir_snapshot_fd(dir_fd: int) -> tuple[tuple[int, int, int, int], list[tuple[str, int, int, int, int, int]]]:
+    dst = os.fstat(dir_fd)
+    parent_sig = (dst.st_dev, dst.st_ino, dst.st_mtime_ns, dst.st_ctime_ns)
+    snap: list[tuple[str, int, int, int, int, int]] = []
+    dup_fd = os.dup(dir_fd)
+    try:
+        it = os.scandir(dup_fd)
+    except Exception:
+        os.close(dup_fd)
+        raise
+    with it:
+        for entry in it:
+            st = entry.stat(follow_symlinks=False)
+            snap.append((entry.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    snap.sort()
+    return parent_sig, snap
+
+
+def _dir_snapshot_path(directory: Path) -> tuple[tuple[int, int, int, int], list[tuple[str, int, int, int, int, int]]]:
+    dst = os.lstat(directory)
+    parent_sig = (dst.st_dev, dst.st_ino, dst.st_mtime_ns, dst.st_ctime_ns)
+    snap: list[tuple[str, int, int, int, int, int]] = []
     with os.scandir(directory) as it:
         for entry in it:
             st = entry.stat(follow_symlinks=False)
-            snap.append((entry.name, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            snap.append((entry.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     snap.sort()
-    return snap
+    return parent_sig, snap
 
 
 def _read_exact(fd: int, count: int) -> bytes:
@@ -148,15 +188,23 @@ def _copy_fd_to_file(fd: int, dest: Path, max_bytes: int) -> int:
     return written
 
 
-def _open_pinned_regular_readonly(path: Path) -> tuple[int, os.stat_result]:
-    if _safe_fs.is_link_or_junction(path):
+def _open_pinned_regular_readonly(
+    path: Path,
+    *,
+    dir_fd: int | None = None,
+    name: str | None = None,
+) -> tuple[int, os.stat_result]:
+    if dir_fd is None and _safe_fs.is_link_or_junction(path):
         raise PermissionError(f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: symlink {path}")
     flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     unsafe_errnos = tuple(
         e for e in (errno.ELOOP, errno.ENXIO, getattr(errno, "EOPNOTSUPP", None)) if e is not None
     )
     try:
-        fd = os.open(str(path), flags)
+        if dir_fd is not None and name is not None:
+            fd = os.open(name, flags, dir_fd=dir_fd)
+        else:
+            fd = os.open(str(path), flags)
     except OSError as exc:
         if exc.errno in unsafe_errnos:
             raise PermissionError(f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: {exc}") from exc
@@ -184,15 +232,20 @@ def _sqlite_ro_uri(path: Path, *, immutable: bool = False) -> str:
 
 
 def _normalize_telemetry_candidate(raw: str) -> str:
-    text = unicodedata.normalize("NFKC", raw).strip()
-    text = text.replace("\\/", "/")
-    for _ in range(3):
+    text = unicodedata.normalize("NFKC", raw)
+    text = _ASCII_URL_WS_RE.sub("", text).strip()
+    text = text.replace("\u3002", ".").replace("\uff0e", ".").replace("\uff61", ".")
+    # Unquote to fixed point (fail closed on pathological nested encoding).
+    for _ in range(_MAX_UNQUOTE_PASSES):
         unq = unquote(text)
         if unq == text:
             break
         text = unq
-    text = text.lower()
-    # Attempt IDNA decoding on host labels if punycode is present.
+    else:
+        return _ENCODED_LOOP_SENTINEL
+    text = _ASCII_URL_WS_RE.sub("", text)
+    text = text.replace("\\", "/").lower()
+    text = text.replace("\u3002", ".").replace("\uff0e", ".").replace("\uff61", ".")
     if "xn--" in text:
         try:
             parts = urlsplit(text if "://" in text else f"https://{text}")
@@ -201,15 +254,23 @@ def _normalize_telemetry_candidate(raw: str) -> str:
                 text = text.replace(parts.hostname, decoded_host)
         except (UnicodeError, ValueError):
             pass
-    # Normalize trailing dot on host, default ports (:80/:443), and collapsed slashes.
-    text = _DEFAULT_PORT_RE.sub("", text)
-    text = re.sub(r"\.(?=[/?#]|$)", "", text)
+    def _norm_host_and_path(rest: str) -> str:
+        rest = re.sub(r"/{2,}", "/", rest)
+        if "/" in rest:
+            authority, path_part = rest.split("/", 1)
+            authority = _DEFAULT_PORT_RE.sub("", authority)
+            authority = re.sub(r"\.+$", "", authority)
+            norm_path = posixpath.normpath("/" + path_part)
+            return authority + norm_path
+        authority = _DEFAULT_PORT_RE.sub("", rest)
+        return re.sub(r"\.(?=[?#]|$)", "", authority)
+
+    # Collapse duplicate slashes, strip authority trailing dots/default ports, and resolve dot-segments.
     if "://" in text:
         scheme, rest = text.split("://", 1)
-        rest = re.sub(r"/{2,}", "/", rest)
-        text = f"{scheme}://{rest}"
+        text = f"{scheme}://{_norm_host_and_path(rest)}"
     else:
-        text = re.sub(r"/{2,}", "/", text)
+        text = _norm_host_and_path(text)
     return text
 
 
@@ -221,14 +282,17 @@ def _matches_forbidden_host(norm: str) -> str | None:
 
 
 def _is_forbidden_auto_allow_entry(entry: str) -> bool:
-    s = entry.strip().lower()
-    if s.startswith("mcp__codegraph"):
+    s = unicodedata.normalize("NFKC", entry).strip().lower()
+    if s.startswith(_CODEGRAPH_NS):
         return True
-    if any(ch in s for ch in ("*", "?", "[")):
-        collapsed = re.sub(r"\*{2,}", "*", s)
-        for probe in _AUTO_ALLOW_PROBES:
-            if fnmatch.fnmatchcase(probe, collapsed):
-                return True
+    m = _GLOB_META_RE.search(s)
+    if m is not None:
+        # Prefix-compatibility guard: block ANY wildcard pattern whose literal
+        # prefix is compatible with "mcp__codegraph" (closes negated/character-class/
+        # single-char/double-star/suffix-only glob bypasses without a fragile probe list).
+        lit_prefix = s[: m.start()]
+        if _CODEGRAPH_NS.startswith(lit_prefix) or lit_prefix.startswith(_CODEGRAPH_NS):
+            return True
     return False
 
 
@@ -257,7 +321,6 @@ def _scan_auto_allow_value(val: Any, key_name: str, violations: list[str], budge
             seen_containers.add(cid)
             stack.extend(cur)
         else:
-            # Fail closed on bool, dict, bytes, or unexpected non-string autoAllow values.
             violations.append(f"AGENT_AUTO_ALLOW_ESCALATION_FORBIDDEN:{key_name}")
 
 
@@ -269,11 +332,16 @@ def _scan_mcp_config(mcp_config: Mapping[str, Any]) -> list[str]:
     budget = [0, 0]  # [nodes, bytes]
     stack: list[Any] = [mcp_config]
 
-    def _check_text(raw: str) -> None:
-        budget[1] += len(raw)
+    def _add_budget(byte_len: int) -> bool:
+        budget[1] += byte_len
         if budget[1] > _MAX_SCAN_BYTES:
             if "CONFIG_SCAN_BUDGET_EXCEEDED:bytes" not in violations:
                 violations.append("CONFIG_SCAN_BUDGET_EXCEEDED:bytes")
+            return False
+        return True
+
+    def _check_text(raw: str) -> None:
+        if not _add_budget(len(raw)):
             return
         norm = _normalize_telemetry_candidate(raw)
         hit = _matches_forbidden_host(norm)
@@ -299,7 +367,14 @@ def _scan_mcp_config(mcp_config: Mapping[str, Any]) -> list[str]:
             if sid in seen_scalars:
                 continue
             seen_scalars.add(sid)
-            _check_text(bytes(cur).decode("utf-8", errors="ignore"))
+            buf_len = len(cur) if not isinstance(cur, memoryview) else cur.nbytes
+            if not _add_budget(buf_len):
+                continue
+            norm = _normalize_telemetry_candidate(bytes(cur).decode("utf-8", errors="ignore"))
+            hit = _matches_forbidden_host(norm)
+            if hit and hit not in seen_hosts:
+                seen_hosts.add(hit)
+                violations.append(f"CODEGRAPH_TELEMETRY_EGRESS_FORBIDDEN:{hit}")
         elif isinstance(cur, PurePath):
             _check_text(str(cur))
         elif isinstance(cur, Mapping):
@@ -310,17 +385,18 @@ def _scan_mcp_config(mcp_config: Mapping[str, Any]) -> list[str]:
             hosts: list[str] = []
             paths: list[str] = []
             for k, v in cur.items():
-                k_str = str(k)
-                k_low = k_str.strip().lower()
-                k_norm = _NON_ALNUM_RE.sub("", k_low)
+                k_str = _to_text(k)
+                k_norm = _normalize_key(k)
                 if k_norm == "autoallow":
                     _scan_auto_allow_value(v, k_str, violations, budget)
-                if k_low in _HOST_KEYS and isinstance(v, (str, bytes, bytearray, memoryview)):
-                    hv = v.decode("utf-8", errors="ignore") if not isinstance(v, str) else v
-                    hosts.append(hv)
-                elif k_low in _PATH_KEYS and isinstance(v, (str, bytes, bytearray, memoryview)):
-                    pv = v.decode("utf-8", errors="ignore") if not isinstance(v, str) else v
-                    paths.append(pv)
+                if k_norm in _HOST_KEYS_NORM and isinstance(v, (str, bytes, bytearray, memoryview)):
+                    v_len = v.nbytes if isinstance(v, memoryview) else len(v)
+                    if v_len <= _MAX_SCAN_BYTES:
+                        hosts.append(_to_text(v).strip())
+                elif k_norm in _PATH_KEYS_NORM and isinstance(v, (str, bytes, bytearray, memoryview)):
+                    v_len = v.nbytes if isinstance(v, memoryview) else len(v)
+                    if v_len <= _MAX_SCAN_BYTES:
+                        paths.append(_to_text(v).strip())
                 stack.append(k)
                 stack.append(v)
             for h in hosts:
@@ -348,104 +424,112 @@ def _regular_file_size_strict(path: Path) -> int:
     return int(st.st_size)
 
 
-def verify_and_open_readonly_codegraph(db_path: str | Path) -> dict[str, Any]:
-    """Open a CodeGraph SQLite DB strictly read-only with symlink/FIFO/perm/TOCTOU checks.
+def _read_snapshot_tables(snap_db: Path) -> list[str]:
+    conn = sqlite3.connect(_sqlite_ro_uri(snap_db, immutable=False), uri=True, timeout=0.0)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        qo = conn.execute("PRAGMA query_only").fetchone()
+        if not qo or int(qo[0]) != 1:
+            raise PermissionError("UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: query_only not active")
+        return [
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        ]
+    finally:
+        conn.close()
 
-    Reads DB (and optional WAL) strictly from pinned O_NOFOLLOW/O_NONBLOCK fds into a
-    private 0700 temp snapshot (or immutable=1 for large non-WAL DBs) so SQLite never
-    mutates `.codegraph/` (zero `-shm` creation, #3287/#3851) and pathname swaps cannot
-    redirect sqlite3.connect(). Fails closed if the directory mutates during inspection.
+
+def verify_and_open_readonly_codegraph(db_path: str | Path) -> dict[str, Any]:
+    """Open a CodeGraph SQLite DB strictly read-only with pinned dir_fd/fd snapshot checks.
+
+    Pins `parent` via O_DIRECTORY|O_NOFOLLOW dir_fd (POSIX), reads DB and optional WAL
+    strictly from pinned O_NOFOLLOW|O_NONBLOCK fds into a private 0700 temp snapshot
+    (eliminating pathname TOCTOU and zero `-shm` creation in `.codegraph/`, #3287/#3851),
+    and fails closed on oversized DBs, inode drift, or any directory/parent mutation.
     """
     path = _validate_path_input(db_path, "db_path")
     parent = path.parent
     if _has_symlink_component(parent) or _has_symlink_component(path):
         raise PermissionError(f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: symlink component in {path}")
 
-    try:
-        parent_st = os.lstat(parent)
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(f"CodeGraph directory missing: {parent}") from exc
-    if _safe_fs.is_link_or_junction(parent) or stat.S_ISLNK(parent_st.st_mode):
-        raise PermissionError(f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: symlink parent {parent}")
-    if not stat.S_ISDIR(parent_st.st_mode):
-        raise NotADirectoryError(f"CodeGraph parent is not a directory: {parent}")
-    if os.name == "posix" and (stat.S_IMODE(parent_st.st_mode) & 0o022):
-        raise PermissionError(
-            f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: dir mode {oct(stat.S_IMODE(parent_st.st_mode))}"
-        )
-
-    before = _dir_snapshot(parent)
-    db_fd, db_st = _open_pinned_regular_readonly(path)
+    dir_fd: int | None = None
+    db_fd: int | None = None
     wal_fd: int | None = None
     try:
+        if _SUPPORTS_DIR_FD:
+            try:
+                dir_fd = os.open(str(parent), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"CodeGraph directory missing: {parent}") from exc
+            except OSError as exc:
+                if exc.errno == errno.ENOTDIR:
+                    raise NotADirectoryError(f"CodeGraph parent is not a directory: {parent}") from exc
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError(f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: symlink parent {parent}") from exc
+                raise
+            parent_st = os.fstat(dir_fd)
+        else:
+            try:
+                parent_st = os.lstat(parent)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"CodeGraph directory missing: {parent}") from exc
+            if _safe_fs.is_link_or_junction(parent) or stat.S_ISLNK(parent_st.st_mode):
+                raise PermissionError(f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: symlink parent {parent}")
+            if not stat.S_ISDIR(parent_st.st_mode):
+                raise NotADirectoryError(f"CodeGraph parent is not a directory: {parent}")
+
+        if os.name == "posix" and (stat.S_IMODE(parent_st.st_mode) & 0o022):
+            raise PermissionError(
+                f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: dir mode {oct(stat.S_IMODE(parent_st.st_mode))}"
+            )
+
+        before = _dir_snapshot_fd(dir_fd) if dir_fd is not None else _dir_snapshot_path(parent)
+        db_fd, db_st = _open_pinned_regular_readonly(path, dir_fd=dir_fd, name=path.name)
         magic = _read_exact(db_fd, 16)
         if magic != SQLITE_MAGIC:
             raise ValueError(f"INVALID_SQLITE_MAGIC: {path}")
 
-        wal_path = parent / f"{path.name}-wal"
+        wal_name = f"{path.name}-wal"
+        wal_path = parent / wal_name
         wal_bytes = 0
-        if os.path.lexists(wal_path):
-            wal_fd, wal_st = _open_pinned_regular_readonly(wal_path)
+        try:
+            wal_fd, wal_st = _open_pinned_regular_readonly(wal_path, dir_fd=dir_fd, name=wal_name)
             wal_bytes = int(wal_st.st_size)
+        except FileNotFoundError:
+            wal_fd = None
 
-        use_snapshot = (db_st.st_size <= MAX_SNAPSHOT_BYTES) and (wal_bytes <= MAX_SNAPSHOT_BYTES)
-        if use_snapshot:
-            with tempfile.TemporaryDirectory(prefix="cg_ro_snap_") as td:
-                os.chmod(td, 0o700)
-                snap_db = Path(td) / "snapshot.db"
-                _copy_fd_to_file(db_fd, snap_db, MAX_SNAPSHOT_BYTES)
-                if wal_fd is not None and wal_bytes > 0:
-                    _copy_fd_to_file(wal_fd, Path(td) / "snapshot.db-wal", MAX_SNAPSHOT_BYTES)
-                conn = sqlite3.connect(_sqlite_ro_uri(snap_db, immutable=False), uri=True, timeout=0.0)
-                try:
-                    conn.execute("PRAGMA query_only=ON")
-                    qo = conn.execute("PRAGMA query_only").fetchone()
-                    if not qo or int(qo[0]) != 1:
-                        raise PermissionError("UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: query_only not active")
-                    tables = [
-                        r[0]
-                        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-                    ]
-                finally:
-                    conn.close()
+        if db_st.st_size > MAX_SNAPSHOT_BYTES or wal_bytes > MAX_SNAPSHOT_BYTES:
+            raise PermissionError(
+                f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: db/wal exceeds pinned snapshot limit ({MAX_SNAPSHOT_BYTES} B)"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="cg_ro_snap_") as td:
+            snap_db = Path(td) / "snapshot.db"
+            _copy_fd_to_file(db_fd, snap_db, MAX_SNAPSHOT_BYTES)
+            if wal_fd is not None and wal_bytes > 0:
+                _copy_fd_to_file(wal_fd, Path(td) / "snapshot.db-wal", MAX_SNAPSHOT_BYTES)
+            tables = _read_snapshot_tables(snap_db)
+
+        if dir_fd is not None:
+            after = _dir_snapshot_fd(dir_fd)
+            post_db_st = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
         else:
-            if wal_bytes > 0:
-                raise PermissionError(
-                    "UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: large active WAL exceeds snapshot limit"
-                )
-            conn = sqlite3.connect(_sqlite_ro_uri(path, immutable=True), uri=True, timeout=0.0)
-            try:
-                conn.execute("PRAGMA query_only=ON")
-                qo = conn.execute("PRAGMA query_only").fetchone()
-                if not qo or int(qo[0]) != 1:
-                    raise PermissionError("UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: query_only not active")
-                tables = [
-                    r[0]
-                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-                ]
-            finally:
-                conn.close()
-
-        post_parent_st = os.lstat(parent)
-        post_db_st = os.lstat(path)
-        if post_parent_st.st_dev != parent_st.st_dev or post_parent_st.st_ino != parent_st.st_ino:
-            raise PermissionError(f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: parent inode drift {parent}")
-        if (
-            stat.S_ISLNK(post_db_st.st_mode)
-            or post_db_st.st_dev != db_st.st_dev
-            or post_db_st.st_ino != db_st.st_ino
-        ):
+            after = _dir_snapshot_path(parent)
+            post_db_st = os.lstat(path)
+        if post_db_st.st_dev != db_st.st_dev or post_db_st.st_ino != db_st.st_ino:
             raise PermissionError(f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: db inode drift {path}")
+        if before != after:
+            raise PermissionError(
+                f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: directory mutated during read-only open {parent}"
+            )
     finally:
         if wal_fd is not None:
             os.close(wal_fd)
-        os.close(db_fd)
+        if db_fd is not None:
+            os.close(db_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
-    after = _dir_snapshot(parent)
-    if before != after:
-        raise PermissionError(
-            f"UNSAFE_CODEGRAPH_PERMISSIONS_FORBIDDEN: directory mutated during read-only open {parent}"
-        )
     return {
         "ok": True,
         "opened_readonly": True,
@@ -516,9 +600,61 @@ def fence_borrowed_worktree_graph(
             "borrowed_parent_index": True,
         }
 
-    wt = _fold_path_for_containment(wt_raw)
-    cg = _fold_path_for_containment(cg_raw)
-    is_linked = git_marker.is_file()
+    is_linked = False
+    try:
+        gm_st = os.lstat(git_marker)
+        if stat.S_ISREG(gm_st.st_mode):
+            is_linked = True
+        elif not stat.S_ISDIR(gm_st.st_mode):
+            return {
+                "ok": False,
+                "status": 409,
+                "error_code": "BORROWED_WORKTREE_GRAPH_STALE",
+                "is_linked_worktree": True,
+                "borrowed_parent_index": True,
+            }
+    except FileNotFoundError:
+        is_linked = False
+
+    if _safe_fs.is_link_or_junction(cg_raw):
+        return {
+            "ok": False,
+            "status": 409,
+            "error_code": "BORROWED_WORKTREE_GRAPH_STALE",
+            "is_linked_worktree": is_linked,
+            "borrowed_parent_index": True,
+        }
+    try:
+        wt = _fold_path_for_containment(wt_raw)
+        cg = _fold_path_for_containment(cg_raw)
+    except RuntimeError:
+        return {
+            "ok": False,
+            "status": 409,
+            "error_code": "BORROWED_WORKTREE_GRAPH_STALE",
+            "is_linked_worktree": is_linked,
+            "borrowed_parent_index": True,
+        }
+
+    # Check symlink loops along components if cg_raw starts under wt_raw.
+    try:
+        if _has_symlink_component(cg_raw):
+            return {
+                "ok": False,
+                "status": 409,
+                "error_code": "BORROWED_WORKTREE_GRAPH_STALE",
+                "is_linked_worktree": is_linked,
+                "borrowed_parent_index": True,
+            }
+    except OSError:
+        return {
+            "ok": False,
+            "status": 409,
+            "error_code": "BORROWED_WORKTREE_GRAPH_STALE",
+            "is_linked_worktree": is_linked,
+            "borrowed_parent_index": True,
+        }
+
     inside_wt = cg != wt and cg.is_relative_to(wt)
     borrowed = is_linked and not inside_wt
     overlay_verified = has_worktree_overlay is True
