@@ -356,8 +356,10 @@ def capture_look(
     if not run_res.get("ok"):
         return run_res
 
-    png_bytes = read_regular_file(tmp_render_dst, limit=MAX_LOOK_PNG_BYTES)
-    _unlink_paths((tmp_render_dst,))
+    try:
+        png_bytes = read_regular_file(tmp_render_dst, limit=MAX_LOOK_PNG_BYTES)
+    finally:
+        _unlink_paths((tmp_render_dst,))
     if png_bytes is None:
         return {
             "ok": False,
@@ -503,8 +505,12 @@ def capture_trim(
         }
 
     # Re-verify distinctness before final atomic replace
-    assert_safe_distinct_media_io([real_input], real_output, allowed_roots=list(allowed_roots), overwrite=overwrite)
-    os.replace(tmp_output, real_output)
+    try:
+        assert_safe_distinct_media_io([real_input], real_output, allowed_roots=list(allowed_roots), overwrite=overwrite)
+        os.replace(tmp_output, real_output)
+    except BaseException:
+        _unlink_paths((tmp_output,))
+        raise
     out_id = compute_output_identity(real_output)
     out_fp = compute_sha256_head_tail(real_output)
     return {

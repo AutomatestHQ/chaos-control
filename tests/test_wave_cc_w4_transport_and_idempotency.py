@@ -177,6 +177,32 @@ class TestWaveCcW4RelayDriveClaimAndHeartbeat(unittest.TestCase):
                 online_spkis_by_slot={"mobile": "c" * 64, "desktop": desk_spki},
             )
         )
+        # When mobile is online without a known SPKI while desktop has an SPKI,
+        # target_slot="mobile" must remain eligible (matching process_drive_queue_once claim guard).
+        self.assertTrue(
+            relay._is_eligible_drive_file(
+                f_mob,
+                {},
+                mobile_online=True,
+                desktop_online=True,
+                online_spkis_by_slot={"desktop": desk_spki},
+            )
+        )
+        # Unhinted slot still filters against known online SPKIs
+        f_unhinted = {
+            "id": "f2",
+            "name": "task-2.json",
+            "appProperties": {"target_device_spki_sha256": mob_spki},
+        }
+        self.assertFalse(
+            relay._is_eligible_drive_file(
+                f_unhinted,
+                {},
+                mobile_online=True,
+                desktop_online=True,
+                online_spkis_by_slot={"desktop": desk_spki},
+            )
+        )
 
     def test_drive_pagination_advances_past_mismatched_spki_page1(self) -> None:
         async def _run() -> list[str | None]:
@@ -363,17 +389,34 @@ public final class GateIdempotencyCheck {
         if (gate.lookupIdempotentReceipt("task-69", "sha-69", t0 + 100) == null) {
             throw new AssertionError("Expected newest entry retained");
         }
-        for (int i = 0; i < 80; i++) {
-            gate.markTaskInFlight("inflight-" + i, "sha-" + i);
+        for (int i = 0; i < CommandQueueGate.MAX_IDEMPOTENCY_ENTRIES; i++) {
+            if (!gate.markTaskInFlight("inflight-" + i, "sha-" + i, t0 + i)) {
+                throw new AssertionError("Expected capacity available for inflight-" + i);
+            }
         }
-        if (gate.inFlightCount() > CommandQueueGate.MAX_IDEMPOTENCY_ENTRIES) {
-            throw new AssertionError("Expected bounded inFlightTasks <= 64, got " + gate.inFlightCount());
+        if (gate.inFlightCount() != CommandQueueGate.MAX_IDEMPOTENCY_ENTRIES) {
+            throw new AssertionError("Expected 64 inFlightTasks, got " + gate.inFlightCount());
         }
-        if (!"unknown".equals(gate.getTaskStatus("inflight-0", t0 + 100).status)) {
-            throw new AssertionError("Expected eldest in-flight entry evicted");
+        // 65th live entry must fail closed without evicting active inflight-0
+        if (gate.markTaskInFlight("inflight-overflow", "sha-overflow", t0 + 100)) {
+            throw new AssertionError("Expected 65th live markTaskInFlight to fail closed");
         }
-        if (!"in_flight".equals(gate.getTaskStatus("inflight-79", t0 + 100).status)) {
-            throw new AssertionError("Expected newest in-flight entry retained");
+        if (!"in_flight".equals(gate.getTaskStatus("inflight-0", t0 + 100).status)) {
+            throw new AssertionError("Live active inflight-0 must NOT be evicted");
+        }
+        if (!"unknown".equals(gate.getTaskStatus("inflight-overflow", t0 + 100).status)) {
+            throw new AssertionError("Rejected overflow task must stay unknown");
+        }
+        // After stale TTL elapses, stale entries prune cleanly and new tasks are admitted
+        long staleNow = t0 + CommandQueueGate.IDEMPOTENCY_TTL_MS + 1000L;
+        if (!gate.markTaskInFlight("inflight-fresh", "sha-fresh", staleNow)) {
+            throw new AssertionError("Expected stale entries pruned and fresh task admitted");
+        }
+        if (!"unknown".equals(gate.getTaskStatus("inflight-0", staleNow).status)) {
+            throw new AssertionError("Expected stale inflight-0 pruned after TTL");
+        }
+        if (!"in_flight".equals(gate.getTaskStatus("inflight-fresh", staleNow).status)) {
+            throw new AssertionError("Expected fresh task in_flight");
         }
         System.out.println("GATE_IDEMPOTENCY_OK");
     }

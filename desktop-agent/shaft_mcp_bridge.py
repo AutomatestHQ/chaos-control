@@ -4849,11 +4849,20 @@ class DesktopBatchExecutor:
 
     def _resolve_capture_allowed_roots(self, step: dict[str, Any]) -> list[str]:
         """Resolve capture allowed_roots with strict narrowing inside executor trusted roots (never ~/.chaos-control)."""
-        base_roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
-        captures_dir = Path.home() / ".chaos-control" / "captures"
+        raw_ws = getattr(self, "allowed_workspace_roots", None)
+        base_roots = list(raw_ws) if raw_ws is not None else [Path.cwd()]
+        cc_dir = Path.home() / ".chaos-control"
+        captures_dir = cc_dir / "captures"
+        candidates: list[Path] = [Path(r) for r in base_roots]
+        if (
+            not cc_dir.is_symlink()
+            and not captures_dir.is_symlink()
+            and captures_dir.resolve(strict=False) == cc_dir.resolve(strict=False) / "captures"
+        ):
+            candidates.append(captures_dir)
         trusted_roots: list[Path] = []
         seen_trusted: set[Path] = set()
-        for raw_root in (*base_roots, captures_dir):
+        for raw_root in candidates:
             resolved = Path(raw_root).expanduser().resolve(strict=False)
             if resolved not in seen_trusted:
                 seen_trusted.add(resolved)

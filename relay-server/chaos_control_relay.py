@@ -5453,7 +5453,7 @@ def _is_eligible_drive_file(
             slot_spki = str(online_spkis_by_slot.get(hinted_slot) or "").strip().lower()
             if slot_spki and slot_spki != hinted_spki:
                 return False
-        else:
+        elif not hinted_slot:
             known_spkis = {v.strip().lower() for v in online_spkis_by_slot.values() if v and v.strip()}
             if known_spkis and hinted_spki not in known_spkis:
                 return False

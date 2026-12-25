@@ -32,6 +32,16 @@ final class CommandQueueGate {
         }
     }
 
+    static final class InFlightEntry {
+        final String stepsSha256;
+        final long markedAtMs;
+
+        InFlightEntry(String stepsSha256, long markedAtMs) {
+            this.stepsSha256 = stepsSha256;
+            this.markedAtMs = markedAtMs;
+        }
+    }
+
     static final class TaskStatusView {
         final String taskId;
         final String status; // "unknown" | "in_flight" | "completed"
@@ -92,13 +102,7 @@ final class CommandQueueGate {
                     return size() > MAX_IDEMPOTENCY_ENTRIES;
                 }
             };
-    private final LinkedHashMap<String, String> inFlightTasks =
-            new LinkedHashMap<String, String>(MAX_IDEMPOTENCY_ENTRIES + 1, 0.75f, false) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
-                    return size() > MAX_IDEMPOTENCY_ENTRIES;
-                }
-            };
+    private final Map<String, InFlightEntry> inFlightTasks = new LinkedHashMap<>();
 
     synchronized Ticket enqueue(String cmd, long deadlineMs, long nowMs) {
         if (nowMs >= deadlineMs) {
@@ -209,11 +213,31 @@ final class CommandQueueGate {
         }
     }
 
-    synchronized void markTaskInFlight(String taskId, String stepsSha256) {
-        if (taskId == null || taskId.trim().isEmpty()) {
-            return;
+    private void pruneExpiredInFlight(long nowMs) {
+        Iterator<Map.Entry<String, InFlightEntry>> it = inFlightTasks.entrySet().iterator();
+        while (it.hasNext()) {
+            InFlightEntry entry = it.next().getValue();
+            if (nowMs - entry.markedAtMs > IDEMPOTENCY_TTL_MS) {
+                it.remove();
+            }
         }
-        inFlightTasks.put(taskId.trim(), stepsSha256 == null ? "" : stepsSha256.trim().toLowerCase());
+    }
+
+    synchronized boolean markTaskInFlight(String taskId, String stepsSha256) {
+        return markTaskInFlight(taskId, stepsSha256, System.currentTimeMillis());
+    }
+
+    synchronized boolean markTaskInFlight(String taskId, String stepsSha256, long nowMs) {
+        if (taskId == null || taskId.trim().isEmpty()) {
+            return false;
+        }
+        pruneExpiredInFlight(nowMs);
+        String tid = taskId.trim();
+        if (inFlightTasks.size() >= MAX_IDEMPOTENCY_ENTRIES && !inFlightTasks.containsKey(tid)) {
+            return false;
+        }
+        inFlightTasks.put(tid, new InFlightEntry(stepsSha256 == null ? "" : stepsSha256.trim().toLowerCase(), nowMs));
+        return true;
     }
 
     synchronized int inFlightCount() {
@@ -252,6 +276,7 @@ final class CommandQueueGate {
             return new TaskStatusView("", "unknown", "");
         }
         pruneExpiredReceipts(nowMs);
+        pruneExpiredInFlight(nowMs);
         if (inFlightTasks.containsKey(tid)) {
             return new TaskStatusView(tid, "in_flight", "");
         }

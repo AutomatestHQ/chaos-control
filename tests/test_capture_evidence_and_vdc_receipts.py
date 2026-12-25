@@ -326,6 +326,51 @@ class TestGpuHwFallbackAndCaptureEvidence(unittest.TestCase):
                 stub._resolve_capture_allowed_roots({"allowed_roots": bad_val})
             self.assertEqual(ctx.exception.code, "PATH_OUTSIDE_ROOTS")
 
+        # Explicit allowed_workspace_roots=[] must NOT fall back to Path.cwd()
+        stub_empty = object.__new__(smb.DesktopBatchExecutor)
+        stub_empty.allowed_workspace_roots = []
+        empty_defaults = stub_empty._resolve_capture_allowed_roots({})
+        self.assertNotIn(str(Path.cwd().resolve()), empty_defaults)
+
+        # Symlinked ~/.chaos-control/captures -> ~/.chaos-control must NOT be added to trusted_roots
+        from unittest import mock
+
+        fake_home = Path(self._tmp.name) / "fake_home"
+        fake_cc = fake_home / ".chaos-control"
+        fake_cc.mkdir(parents=True, mode=0o700)
+        os.symlink(fake_cc, fake_cc / "captures")
+        with mock.patch.object(Path, "home", return_value=fake_home):
+            sym_defaults = stub_empty._resolve_capture_allowed_roots({})
+            self.assertEqual(sym_defaults, [])
+            with self.assertRaises(cc.ChaosSecurityError) as ctx_sym:
+                stub_empty._resolve_capture_allowed_roots({"allowed_roots": [str(fake_cc)]})
+            self.assertEqual(ctx_sym.exception.code, "PATH_OUTSIDE_ROOTS")
+
+    def test_capture_trim_unlinks_tmp_on_replace_failure(self) -> None:
+        from unittest import mock
+
+        out_path = self.root / "fail_replace.mkv"
+        created: list[Path] = []
+
+        def fake_exec(cmd, *, timeout_s, env, allowed_roots):
+            tmp_out = Path(cmd[-1])
+            tmp_out.write_bytes(b"valid-temp-bytes")
+            created.append(tmp_out)
+            return {"ok": True, "stdout": "", "stderr": ""}
+
+        with mock.patch.object(os, "replace", side_effect=OSError("simulated replace failure")):
+            with self.assertRaises(OSError):
+                capture_evidence.capture_trim(
+                    self.clip,
+                    out_path,
+                    start_s=0.0,
+                    duration_s=1.0,
+                    allowed_roots=[self.root],
+                    exec_fn=fake_exec,
+                )
+        self.assertTrue(created)
+        self.assertFalse(created[0].exists())
+
 
 class TestVdcReceiptsAndMcpTiering(unittest.TestCase):
     def setUp(self) -> None:
