@@ -170,7 +170,8 @@ def _scrub_string(val: str, *, parent_key: str = "") -> str:
 
         decoded = unquote(out)
         if decoded != out:
-            decoded_scrubbed = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", scrub_jwts_linear(decoded))
+            decoded_scrubbed = _DEVTOOLS_WS_URL_RE.sub(r"\1[REDACTED]", decoded)
+            decoded_scrubbed = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", scrub_jwts_linear(decoded_scrubbed))
             decoded_scrubbed = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", decoded_scrubbed)
             if decoded_scrubbed != decoded:
                 return "[REDACTED]"

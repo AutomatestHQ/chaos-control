@@ -166,23 +166,22 @@ def route_decision(url: str, **policy: Any) -> dict[str, Any]:
 LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN = "LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN"
 _LIVE_FORBIDDEN_COOKIE_CMDS = frozenset(
     {
-        "browser.storage_save",
-        "browser.storage_load",
-        "browser.storage_state",
-        "browser.getcookies",
-        "browser.get_cookies",
         "browser_storage_save",
         "browser_storage_load",
         "browser_storage_state",
         "browser_get_cookies",
-        "network.getallcookies",
-        "network.getcookies",
+        "browser_getcookies",
+        "browser_get_all_cookies",
+        "browser_export_cookies",
         "network_get_all_cookies",
+        "network_getallcookies",
         "network_get_cookies",
-        "storage.getcookies",
+        "network_getcookies",
         "storage_get_cookies",
-        "page.getcookies",
+        "storage_getcookies",
+        "storage_get_all_cookies",
         "page_get_cookies",
+        "page_getcookies",
     }
 )
 _OAUTH_SENSITIVE_QUERY_KEYS = frozenset(
@@ -226,9 +225,14 @@ _OAUTH_SENSITIVE_QUERY_KEYS = frozenset(
 
 def guard_live_profile_cookie_export(mode: str, command: str) -> dict[str, Any]:
     """Block storage_state export/import and raw CDP/SHAFT cookie dumps in `live_attach` mode."""
+    import re
+
     clean_mode = str(mode or "").strip().lower()
     clean_cmd = str(command or "").strip()
-    if clean_mode == "live_attach" and clean_cmd.lower() in _LIVE_FORBIDDEN_COOKIE_CMDS:
+    norm_cmd = re.sub(r"[.\-\s]+", "_", clean_cmd.lower()).strip("_")
+    if norm_cmd.startswith("shaft_"):
+        norm_cmd = norm_cmd[len("shaft_") :]
+    if clean_mode == "live_attach" and norm_cmd in _LIVE_FORBIDDEN_COOKIE_CMDS:
         return {
             "ok": False,
             "error_code": LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN,
@@ -267,7 +271,7 @@ def _looks_like_nested_url(val: str) -> bool:
     return (
         low.startswith(("http://", "https://", "ws://", "wss://"))
         or ("://" in low and ("?" in low or ";" in low or "#" in low))
-        or (low.startswith("/") and ("?" in low or ";" in low))
+        or (low.startswith("/") and ("?" in low or ";" in low or "#" in low))
     )
 
 

@@ -1081,6 +1081,385 @@ class BrowserLiveAttachTests(unittest.TestCase):
             _chk, flags = self.cli_mod._doctor_check_browser_and_shaft_readiness(home=fake_home, path_env="/usr/bin")
             self.assertFalse(flags["shaft_mcp_connected"])
 
+    # ---- CC-209-R2 Regressions (P0-1..P0-2, P1-1..P1-3, P2-1..P2-3) ----
+
+    def test_r2_p0_1_live_attach_preserves_user_service_worker_and_enforces_agent_attached_child(self) -> None:
+        closed_targets: list[str] = []
+        detached_sessions: list[str] = []
+        cdp_sessions: list[Any] = []
+
+        class _FakePage:
+            def __init__(self, url: str) -> None:
+                self.url = url
+                self.routes: list[str] = []
+                self.handlers: dict[str, list] = {}
+
+            def route(self, pat: str, fn) -> None:
+                self.routes.append(pat)
+
+            def on(self, ev: str, fn) -> None:
+                self.handlers.setdefault(ev, []).append(fn)
+
+            def close(self) -> None:
+                pass
+
+        class _FakeCdp:
+            def __init__(self, label: str) -> None:
+                self.label = label
+                self.handlers: dict[str, list] = {}
+                self.sent: list[tuple[str, dict]] = []
+
+            def on(self, ev: str, fn) -> None:
+                self.handlers.setdefault(ev, []).append(fn)
+
+            def send(self, method: str, params: dict):
+                self.sent.append((method, params))
+                if method == "Target.closeTarget":
+                    closed_targets.append(str(params.get("targetId") or ""))
+                if method == "Target.getTargetInfo":
+                    return {"targetInfo": {"targetId": self.label}}
+                return {}
+
+            def detach(self) -> None:
+                detached_sessions.append(self.label)
+
+            def emit(self, ev: str, payload: dict) -> None:
+                for fn in self.handlers.get(ev, []):
+                    fn(payload)
+
+        agent_pg = _FakePage("about:blank")
+        popup_pg = _FakePage("https://studio.youtube.com/popup")
+        browser_cdp = _FakeCdp("browser")
+
+        class _FakeCtx:
+            pages = [agent_pg]
+
+            def route(self, *_a, **_kw) -> None:
+                raise AssertionError("context.route must NOT be called in live_attach")
+
+            def new_cdp_session(self, pg):
+                s = _FakeCdp("tid-agent" if pg is agent_pg else "tid-popup")
+                cdp_sessions.append(s)
+                return s
+
+        rt = self.worker_mod.PlaywrightWorkerRuntime(mock_mode=False)
+        rt.mode = "live_attach"
+        rt.active = True
+        rt.allowed_domains = ["studio.youtube.com"]
+        rt._context = _FakeCtx()
+        rt._page = agent_pg
+        rt._browser_cdp = browser_cdp
+        rt._guarded_target_ids.add("tid-agent")
+        rt._closeable_target_ids.add("tid-agent")
+        rt._install_domain_guards()
+
+        agent_cdp = cdp_sessions[-1]
+        # 1. Global Target.targetCreated / Target.targetInfoChanged for pre-existing user Gmail SW -> PRESERVED!
+        agent_cdp.emit(
+            "Target.targetCreated",
+            {"targetInfo": {"targetId": "user-gmail-sw", "type": "service_worker", "url": "https://mail.google.com/sw.js"}},
+        )
+        agent_cdp.emit(
+            "Target.targetInfoChanged",
+            {"targetInfo": {"targetId": "user-gmail-iframe", "type": "iframe", "url": "https://mail.google.com/frame"}},
+        )
+        self.assertNotIn("user-gmail-sw", closed_targets)
+        self.assertNotIn("user-gmail-iframe", closed_targets)
+
+        # 2. Target.attachedToTarget on agent-owned page CDP session -> child rogue worker CLOSED!
+        agent_cdp.emit(
+            "Target.attachedToTarget",
+            {"targetInfo": {"targetId": "agent-rogue-sw", "type": "service_worker", "url": "https://evil.example/sw.js"}},
+        )
+        self.assertIn("agent-rogue-sw", closed_targets)
+
+        # 3. Popup spawned from agent page also attaches its own CDP Target.setAutoAttach & enforces its child worker!
+        for pop_fn in agent_pg.handlers.get("popup", []):
+            pop_fn(popup_pg)
+        popup_cdp = cdp_sessions[-1]
+        self.assertTrue(any(m == "Target.setAutoAttach" for m, _ in popup_cdp.sent))
+        popup_cdp.emit(
+            "Target.attachedToTarget",
+            {"targetInfo": {"targetId": "popup-rogue-w", "type": "worker", "url": "https://evil.example/w.js"}},
+        )
+        self.assertIn("popup-rogue-w", closed_targets)
+
+        # 4. Teardown detaches all page CDP sessions
+        rt._teardown_real()
+        self.assertIn("tid-agent", detached_sessions)
+        self.assertIn("tid-popup", detached_sessions)
+
+    def test_r2_p0_2_storage_load_reinstalls_domain_guards_and_blocks_service_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            state_file = ws / "state.json"
+            state_file.write_text(json.dumps({"cookies": [], "origins": []}), encoding="utf-8")
+            os.chmod(state_file, 0o600)
+
+            created_ctx_kwargs: list[dict] = []
+            routed_new_ctx: list[str] = []
+            cdp_auto_attach: list[dict] = []
+
+            class _FakeCdp:
+                def on(self, *_a):
+                    pass
+
+                def send(self, m, p):
+                    if m == "Target.setAutoAttach":
+                        cdp_auto_attach.append(p)
+                    return {}
+
+                def detach(self):
+                    pass
+
+            class _FakePage:
+                closed = False
+
+                def close(self):
+                    self.closed = True
+
+            class _FakeCtx:
+                def __init__(self, label: str) -> None:
+                    self.label = label
+                    self.closed = False
+
+                def new_page(self):
+                    return _FakePage()
+
+                def route(self, pat, _fn):
+                    routed_new_ctx.append(f"{self.label}:{pat}")
+
+                def new_cdp_session(self, _pg):
+                    return _FakeCdp()
+
+                def close(self):
+                    self.closed = True
+
+            class _FakeBrowser:
+                def new_context(self, **kw):
+                    created_ctx_kwargs.append(dict(kw))
+                    return _FakeCtx("new")
+
+            # Verify in BrowserSessionManager.storage_load
+            mgr = self.shaft_bridge.BrowserSessionManager(mock_backend=False, allowed_workspace_roots=[ws])
+            mgr.mode = "isolated"
+            mgr._backend_kind = "playwright"
+            mgr.active = True
+            mgr.allowed_domains = ["allowed.example"]
+            old_ctx = _FakeCtx("old")
+            old_page = _FakePage()
+            mgr._browser = _FakeBrowser()
+            mgr._context = old_ctx
+            mgr._page = old_page
+            mgr._owns_context = True
+            mgr._owns_page = True
+            res = mgr.storage_load(state_file)
+            self.assertTrue(res["ok"])
+            self.assertEqual(created_ctx_kwargs[0].get("service_workers"), "block")
+            self.assertIn("new:**/*", routed_new_ctx)
+            self.assertTrue(cdp_auto_attach)
+            self.assertTrue(old_ctx.closed)
+            self.assertTrue(old_page.closed)
+
+            # Verify in PlaywrightWorkerRuntime.cmd_storage_load
+            created_ctx_kwargs.clear()
+            routed_new_ctx.clear()
+            cdp_auto_attach.clear()
+            rt = self.worker_mod.PlaywrightWorkerRuntime(mock_mode=False)
+            rt.mode = "isolated"
+            rt.active = True
+            rt.allowed_domains = ["allowed.example"]
+            rt.allowed_workspace_roots = [ws]
+            rt._browser = _FakeBrowser()
+            rt._context = _FakeCtx("old2")
+            rt._page = _FakePage()
+            rt._owns_context = True
+            rt._owns_page = True
+            res_w = rt.cmd_storage_load({"path": str(state_file)})
+            self.assertTrue(res_w["ok"])
+            self.assertEqual(created_ctx_kwargs[0].get("service_workers"), "block")
+            self.assertIn("new:**/*", routed_new_ctx)
+            self.assertTrue(cdp_auto_attach)
+
+    def test_r2_p1_1_envelope_v3_ignores_unsigned_outer_batch_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = cc.generate_owner_vault(Path(td) / "sec")
+            env = cc.seal_task_envelope_v3(
+                {"task_id": "t-signed-timeout", "batch_timeout_ms": 90_000, "steps": [{"cmd": "browser.open"}]},
+                vault,
+                target_slot="desktop",
+                target_nickname="rog",
+                target_device_spki_sha256="a" * 64,
+                batch_preauthorized=False,
+                phase="INVESTIGATE",
+            )
+            # Attacker attaches unsigned outer batch_timeout_ms=1000 to DoS/truncate signed 90_000ms task
+            tampered_outer = dict(env)
+            tampered_outer["batch_timeout_ms"] = 1_000
+            tampered_outer["timeout_ms"] = 1_000
+            fake_ws = object.__new__(self.daemon_mod.DesktopRelayWsClient)
+            fake_ws.daemon = SimpleNamespace(
+                vault=vault,
+                nickname="rog",
+                device_entry={"spki_sha256": "a" * 64},
+            )
+            peeked = fake_ws._peek_verified_task_dict_for_timeout(tampered_outer)
+            self.assertIsInstance(peeked, dict)
+            self.assertEqual(self.daemon_mod._resolve_batch_timeout_s(tampered_outer, task_dict=peeked), 90.0)
+            # Even if task_dict is None (unverified envelope), unsigned outer timeout MUST NOT override default
+            self.assertEqual(self.daemon_mod._resolve_batch_timeout_s(tampered_outer, task_dict=None), 20.0)
+
+    def test_r2_p1_2_create_target_fallback_tracks_real_new_page_target_id(self) -> None:
+        from unittest import mock as _mock
+
+        closed_tids: list[str] = []
+
+        class _FakePage:
+            def __init__(self, url: str = "about:blank") -> None:
+                self.url = url
+
+            def route(self, *_a):
+                pass
+
+            def on(self, *_a):
+                pass
+
+        new_pg = _FakePage()
+
+        class _FakeCdp:
+            def __init__(self, tid: str) -> None:
+                self.tid = tid
+
+            def send(self, m, p):
+                if m == "Target.createTarget":
+                    return {"targetId": "T_bg"}
+                if m == "Target.closeTarget":
+                    closed_tids.append(str(p.get("targetId") or ""))
+                if m == "Target.getTargetInfo":
+                    return {"targetInfo": {"targetId": self.tid}}
+                return {}
+
+            def on(self, *_a):
+                pass
+
+            def detach(self):
+                pass
+
+        class _FakeCtx:
+            pages: list[Any] = []
+
+            def new_page(self):
+                return new_pg
+
+            def new_cdp_session(self, pg):
+                return _FakeCdp("T_new" if pg is new_pg else "T_other")
+
+        class _FakeBrowser:
+            contexts = [_FakeCtx()]
+
+            def new_browser_cdp_session(self):
+                return _FakeCdp("T_browser")
+
+        class _FakeChromium:
+            def connect_over_cdp(self, *_a, **_kw):
+                return _FakeBrowser()
+
+        class _FakePw:
+            chromium = _FakeChromium()
+
+            def start(self):
+                return self
+
+            def stop(self):
+                pass
+
+        fake_sync_mod = SimpleNamespace(sync_playwright=lambda: _FakePw())
+        rt = self.worker_mod.PlaywrightWorkerRuntime(mock_mode=False)
+        with (
+            _mock.patch.dict(sys.modules, {"playwright": SimpleNamespace(), "playwright.sync_api": fake_sync_mod}),
+            _mock.patch.object(self.worker_mod.time, "sleep", return_value=None),
+            _mock.patch.object(self.worker_mod.time, "monotonic", side_effect=[0.0, 5.0]),
+        ):
+            res = rt.cmd_open(
+                {
+                    "mode": "live_attach",
+                    "tab_policy": "new_tab",
+                    "ws_url": "ws://127.0.0.1:41923/devtools/browser/abcd1234efgh5678",
+                }
+            )
+        self.assertTrue(res["ok"])
+        self.assertIn("T_bg", closed_tids)
+        self.assertIn("T_new", rt._guarded_target_ids)
+        self.assertIn("T_new", rt._closeable_target_ids)
+        self.assertEqual(rt._page_target_ids[id(new_pg)], "T_new")
+
+    def test_r2_p1_3_navigate_and_dom_snapshot_scrub_oauth_url_params(self) -> None:
+        secret_url = "https://portal.example/cb?code=OAUTH_SECRET&state=S1&token=TOK#frag"
+        mgr = self.shaft_bridge.BrowserSessionManager(mock_backend=True)
+        mgr.open_session(mode="isolated", allowed_domains=["portal.example"])
+        nav = mgr.navigate(secret_url)
+        for leak in ("OAUTH_SECRET", "S1", "TOK", "frag"):
+            self.assertNotIn(leak, nav["url"])
+
+        # In-proc playwright dom_snapshot scrubs URL
+        class _FakePage:
+            url = secret_url
+
+            def evaluate(self, *_a):
+                return []
+
+        mgr_pw = self.shaft_bridge.BrowserSessionManager(mock_backend=False)
+        mgr_pw.active = True
+        mgr_pw._backend_kind = "playwright"
+        mgr_pw._page = _FakePage()
+        dom_pw = mgr_pw.dom_snapshot()
+        for leak in ("OAUTH_SECRET", "S1", "TOK", "frag"):
+            self.assertNotIn(leak, dom_pw["url"])
+
+        # shaft-cli dom_snapshot scrubs URL
+        mgr_cli = self.shaft_bridge.BrowserSessionManager(mock_backend=False, shaft_cli_path=sys.executable)
+        mgr_cli.active = True
+        mgr_cli._backend_kind = "shaft-cli"
+        mgr_cli.current_url = secret_url
+        mgr_cli._run_shaft_cli = lambda args, timeout_s=30.0: {"ok": True}  # type: ignore[method-assign]
+        dom_cli = mgr_cli.dom_snapshot()
+        for leak in ("OAUTH_SECRET", "S1", "TOK", "frag"):
+            self.assertNotIn(leak, dom_cli["url"])
+
+    def test_r2_p2_1_cookie_guard_normalizes_hyphens_prefixes_and_aliases(self) -> None:
+        for alias in (
+            "browser-storage-save",
+            "shaft_browser_storage_save",
+            "browser.get_all_cookies",
+            "browser_getcookies",
+            "storage_get_all_cookies",
+            "browser-export-cookies",
+            "shaft.browser.storage-load",
+        ):
+            res = self.guard.guard_live_profile_cookie_export("live_attach", alias)
+            self.assertFalse(res["ok"], alias)
+            self.assertEqual(res["error_code"], self.guard.LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN, alias)
+
+    def test_r2_p2_2_bridge_normalize_blocked_token_nfkc_fullwidth(self) -> None:
+        mgr = self.shaft_bridge.BrowserSessionManager(mock_backend=True)
+        mgr.blocked_apps = frozenset({"1password"})
+        self.assertTrue(mgr._tab_matches_blocked("https://vault.example", "１password"))
+        self.assertTrue(mgr._tab_matches_blocked("https://vault.example", "1\u200bpassword"))
+
+    def test_r2_p2_3_percent_encoded_ws_uuid_and_relative_fragment_nested_url(self) -> None:
+        from core.learning_engine import scrub_sensitive_telemetry
+
+        uuid = "cafe0123-4567-89ab-cdef-0123456789ab"
+        encoded = f"ws%3A%2F%2F127.0.0.1%3A41923%2Fdevtools%2Fbrowser%2F{uuid}"
+        scrubbed = scrub_sensitive_telemetry(encoded)
+        self.assertNotIn(uuid, scrubbed)
+        self.assertEqual(scrubbed, "[REDACTED]")
+
+        rel_frag = self.guard.scrub_oauth_url_params(
+            "https://app.example/login?next=%2Fcallback%23access_token%3DFRAG_SECRET"
+        )
+        self.assertNotIn("FRAG_SECRET", rel_frag)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -520,6 +520,7 @@ class PlaywrightWorkerRuntime:
         self._page: Any = None
         self._browser_cdp: Any = None
         self._worker_guard_cdp: Any = None
+        self._worker_guard_cdps: list[Any] = []
         self._owns_browser = False
         self._owns_context = False
         self._owns_page = False
@@ -583,7 +584,7 @@ class PlaywrightWorkerRuntime:
             else:
                 route.abort("blockedbyclient")
 
-        def _on_target(event: Any) -> None:
+        def _handle_target_event(event: Any, *, parent_owned: bool) -> None:
             info = (event or {}).get("targetInfo") if isinstance(event, dict) else None
             if self.mode == "live_attach":
                 ttype = str((info or {}).get("type") or "") if isinstance(info, dict) else ""
@@ -591,7 +592,7 @@ class PlaywrightWorkerRuntime:
                 verdict = authorize_live_attach_target(
                     info,
                     owned_target_ids=self._guarded_target_ids | self._closeable_target_ids,
-                    parent_owned=is_child_target,
+                    parent_owned=bool(parent_owned and is_child_target),
                     **policy,
                 )
                 promoted = str(verdict.get("promote_owned_target_id") or "")
@@ -610,6 +611,16 @@ class PlaywrightWorkerRuntime:
                     verdict = dict(verdict, close_error=type(exc).__name__)
             self.worker_guard_events.append(verdict)
 
+        def _attach_page_cdp_guard(pg: Any) -> Any:
+            cdp = self._context.new_cdp_session(pg)
+            self._worker_guard_cdps.append(cdp)
+            cdp.on("Target.attachedToTarget", lambda ev: _handle_target_event(ev, parent_owned=True))
+            cdp.on("Target.targetCreated", lambda ev: _handle_target_event(ev, parent_owned=False))
+            cdp.on("Target.targetInfoChanged", lambda ev: _handle_target_event(ev, parent_owned=False))
+            cdp.send("Target.setAutoAttach", auto_attach_params())
+            cdp.send("Target.setDiscoverTargets", discover_targets_params())
+            return cdp
+
         if self.mode == "live_attach":
             def _on_popup(popup_page: Any) -> None:
                 ptid = self._resolve_page_target_id(popup_page)
@@ -618,6 +629,7 @@ class PlaywrightWorkerRuntime:
                 try:
                     popup_page.route("**/*", _route)
                     popup_page.on("popup", _on_popup)
+                    _attach_page_cdp_guard(popup_page)
                 except Exception:
                     pass
 
@@ -626,13 +638,7 @@ class PlaywrightWorkerRuntime:
                 self._page.on("popup", _on_popup)
         else:
             self._context.route("**/*", _route)
-        cdp = self._context.new_cdp_session(self._page)
-        cdp.on("Target.attachedToTarget", _on_target)
-        cdp.on("Target.targetCreated", _on_target)
-        cdp.on("Target.targetInfoChanged", _on_target)
-        cdp.send("Target.setAutoAttach", auto_attach_params())
-        cdp.send("Target.setDiscoverTargets", discover_targets_params())
-        self._worker_guard_cdp = cdp
+        self._worker_guard_cdp = _attach_page_cdp_guard(self._page)
 
     def _attach_watchdog(self, profile_dir: Path | None = None) -> None:
         if self.mode == "live_attach" or not self._owns_browser:
@@ -731,6 +737,12 @@ class PlaywrightWorkerRuntime:
                 except Exception:
                     pass
                 self._watchdog = None
+        for cdp_sess in list(self._worker_guard_cdps):
+            try:
+                cdp_sess.detach()
+            except Exception:
+                pass
+        self._worker_guard_cdps.clear()
         self._page = None
         self._context = None
         self._browser = None
@@ -970,8 +982,19 @@ class PlaywrightWorkerRuntime:
                                 break
                         if matched_page is None:
                             time.sleep(0.05)
-                    self._page = matched_page or self._context.new_page()
-                    actual_tid = tid or self._resolve_page_target_id(self._page)
+                    if matched_page is not None:
+                        self._page = matched_page
+                        actual_tid = tid or self._resolve_page_target_id(self._page)
+                    else:
+                        if tid and self._browser_cdp is not None:
+                            try:
+                                self._browser_cdp.send("Target.closeTarget", {"targetId": tid})
+                                self._guarded_target_ids.discard(tid)
+                                self._closeable_target_ids.discard(tid)
+                            except Exception:
+                                pass
+                        self._page = self._context.new_page()
+                        actual_tid = self._resolve_page_target_id(self._page)
                     self._page_target_ids[id(self._page)] = actual_tid
                     self._guarded_target_ids.add(actual_tid)
                     self._closeable_target_ids.add(actual_tid)
@@ -1427,18 +1450,56 @@ class PlaywrightWorkerRuntime:
         if not isinstance(state_doc, dict):
             raise WorkerError("STORAGE_STATE_INVALID", "Storage state JSON must be an object")
         if not self.mock_mode and self._browser is not None and self.mode == "isolated":
-            new_ctx = self._browser.new_context(viewport={"width": 1440, "height": 900}, storage_state=state_doc)
+            ctx_kwargs: dict[str, Any] = {
+                "viewport": {"width": 1440, "height": 900},
+                "storage_state": state_doc,
+            }
+            if has_domain_policy(self.allowed_domains, self.prohibited_domains):
+                ctx_kwargs["service_workers"] = "block"
+            new_ctx = self._browser.new_context(**ctx_kwargs)
+            old_ctx = self._context
+            old_page = self._page
+            old_owns_ctx = self._owns_context
+            old_owns_page = self._owns_page
+            old_cdp = self._worker_guard_cdp
+            old_cdps = list(self._worker_guard_cdps)
             try:
                 new_page = new_ctx.new_page()
+                self._context = new_ctx
+                self._page = new_page
+                self._worker_guard_cdp = None
+                self._worker_guard_cdps = []
+                self._install_domain_guards()
             except Exception:
-                new_ctx.close()
+                for cdp_sess in list(self._worker_guard_cdps):
+                    try:
+                        cdp_sess.detach()
+                    except Exception:
+                        pass
+                self._context = old_ctx
+                self._page = old_page
+                self._worker_guard_cdp = old_cdp
+                self._worker_guard_cdps = old_cdps
+                try:
+                    new_ctx.close()
+                except Exception:
+                    pass
                 raise
-            if self._page is not None and self._owns_page:
-                self._page.close()
-            if self._context is not None and self._owns_context:
-                self._context.close()
-            self._context = new_ctx
-            self._page = new_page
+            for cdp_sess in old_cdps:
+                try:
+                    cdp_sess.detach()
+                except Exception:
+                    pass
+            if old_page is not None and old_owns_page:
+                try:
+                    old_page.close()
+                except Exception:
+                    pass
+            if old_ctx is not None and old_owns_ctx:
+                try:
+                    old_ctx.close()
+                except Exception:
+                    pass
             self._owns_context = True
             self._owns_page = True
         return {"ok": True, "cmd": "browser.storage_load", "path": str(target)}

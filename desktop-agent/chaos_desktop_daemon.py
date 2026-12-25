@@ -130,8 +130,11 @@ def _resolve_batch_timeout_s(
     task_dict: Any | None = None,
     default_ms: int | None = None,
 ) -> float:
+    is_v3_env = isinstance(payload, dict) and cc.is_chaos_envelope_v3(payload)
+    # For ChaosEnvelope v3, NEVER trust unsigned outer payload timeout/cmd fields; use verified task_dict only.
+    sources = (task_dict,) if is_v3_env else (task_dict, payload)
     raw: int | None = None
-    for src in (payload, task_dict):
+    for src in sources:
         if isinstance(src, dict):
             cand = _sanitize_positive_timeout_ms(src.get("batch_timeout_ms"))
             if cand is None:
@@ -144,7 +147,7 @@ def _resolve_batch_timeout_s(
     if raw is not None:
         clamped_ms = max(MIN_BATCH_TIMEOUT_MS, min(MAX_BATCH_TIMEOUT_MS, raw))
         return clamped_ms / 1000.0
-    if _payload_has_browser_cmd(payload) or _payload_has_browser_cmd(task_dict):
+    if any(_payload_has_browser_cmd(src) for src in sources):
         return DEFAULT_BROWSER_BATCH_TIMEOUT_S
     return DEFAULT_INTERACTIVE_TIMEOUT_S
 

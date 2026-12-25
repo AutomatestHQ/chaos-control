@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 from collections.abc import Iterable
 from pathlib import Path
@@ -688,7 +689,7 @@ def build_deeplink_argv(uri: str, *, platform_name: str | None = None) -> list[s
 
 
 def _normalize_blocked_token(raw: str) -> str:
-    return _strip_invisible(raw).strip().lower()
+    return _strip_invisible(unicodedata.normalize("NFKC", str(raw or ""))).strip().lower()
 
 
 def _blocked_apps_path(secrets_dir: str | Path) -> Path:
@@ -2629,6 +2630,7 @@ class BrowserSessionManager:
         self.blocked_apps: frozenset[str] = frozenset()
         self.worker_guard_events: list[dict[str, Any]] = []
         self._worker_guard_cdp: Any = None
+        self._worker_guard_cdps: list[Any] = []
         self._trace: Any = None
         self._has_lease: bool = False
 
@@ -2824,6 +2826,12 @@ class BrowserSessionManager:
                 except Exception:
                     pass
                 self._watchdog = None
+        for cdp_sess in list(self._worker_guard_cdps):
+            try:
+                cdp_sess.detach()
+            except Exception:
+                pass
+        self._worker_guard_cdps.clear()
         self._page = None
         self._context = None
         self._browser = None
@@ -2943,7 +2951,7 @@ class BrowserSessionManager:
             else:
                 route.abort("blockedbyclient")
 
-        def _on_target(event: Any) -> None:
+        def _handle_target_event(event: Any, *, parent_owned: bool) -> None:
             info = (event or {}).get("targetInfo") if isinstance(event, dict) else None
             if self.mode == "live_attach":
                 ttype = str((info or {}).get("type") or "") if isinstance(info, dict) else ""
@@ -2951,7 +2959,7 @@ class BrowserSessionManager:
                 verdict = bdg.authorize_live_attach_target(
                     info,
                     owned_target_ids=self._guarded_target_ids | self._closeable_target_ids,
-                    parent_owned=is_child_target,
+                    parent_owned=bool(parent_owned and is_child_target),
                     **policy,
                 )
                 promoted = str(verdict.get("promote_owned_target_id") or "")
@@ -2963,11 +2971,22 @@ class BrowserSessionManager:
                 verdict = bdg.authorize_target(info, **policy)
             if verdict.get("action") == "close" and verdict.get("target_id"):
                 try:
-                    target_cdp = self._browser_cdp or cdp
-                    target_cdp.send("Target.closeTarget", {"targetId": verdict["target_id"]})
+                    target_cdp = self._browser_cdp or self._worker_guard_cdp
+                    if target_cdp is not None:
+                        target_cdp.send("Target.closeTarget", {"targetId": verdict["target_id"]})
                 except Exception as exc:
                     verdict = dict(verdict, close_error=type(exc).__name__)
             self.worker_guard_events.append(verdict)
+
+        def _attach_page_cdp_guard(pg: Any) -> Any:
+            cdp = self._context.new_cdp_session(pg)
+            self._worker_guard_cdps.append(cdp)
+            cdp.on("Target.attachedToTarget", lambda ev: _handle_target_event(ev, parent_owned=True))
+            cdp.on("Target.targetCreated", lambda ev: _handle_target_event(ev, parent_owned=False))
+            cdp.on("Target.targetInfoChanged", lambda ev: _handle_target_event(ev, parent_owned=False))
+            cdp.send("Target.setAutoAttach", bdg.auto_attach_params())
+            cdp.send("Target.setDiscoverTargets", bdg.discover_targets_params())
+            return cdp
 
         try:
             if self.mode == "live_attach":
@@ -2978,6 +2997,7 @@ class BrowserSessionManager:
                     try:
                         popup_page.route("**/*", _route)
                         popup_page.on("popup", _on_popup)
+                        _attach_page_cdp_guard(popup_page)
                     except Exception:
                         pass
 
@@ -2986,18 +3006,12 @@ class BrowserSessionManager:
                     self._page.on("popup", _on_popup)
             else:
                 self._context.route("**/*", _route)
-            cdp = self._context.new_cdp_session(self._page)
-            cdp.on("Target.attachedToTarget", _on_target)
-            cdp.on("Target.targetCreated", _on_target)
-            cdp.on("Target.targetInfoChanged", _on_target)
-            cdp.send("Target.setAutoAttach", bdg.auto_attach_params())
-            cdp.send("Target.setDiscoverTargets", bdg.discover_targets_params())
+            self._worker_guard_cdp = _attach_page_cdp_guard(self._page)
         except Exception as exc:
             raise cc.ChaosSecurityError(
                 "BROWSER_WORKER_GUARD_UNAVAILABLE",
                 f"service/shared worker domain guard could not be installed: {type(exc).__name__}",
             ) from exc
-        self._worker_guard_cdp = cdp
 
     def trace_start(self, out_dir: str | Path, name: str = "trace") -> dict[str, Any]:
         """#149: bounded CDP trace into a 0700 dir; async stacks only while tracing."""
@@ -3348,8 +3362,19 @@ class BrowserSessionManager:
                                     break
                             if matched_page is None:
                                 time.sleep(0.05)
-                        self._page = matched_page or self._context.new_page()
-                        actual_tid = tid or self._resolve_page_target_id(self._page)
+                        if matched_page is not None:
+                            self._page = matched_page
+                            actual_tid = tid or self._resolve_page_target_id(self._page)
+                        else:
+                            if tid and self._browser_cdp is not None:
+                                try:
+                                    self._browser_cdp.send("Target.closeTarget", {"targetId": tid})
+                                    self._guarded_target_ids.discard(tid)
+                                    self._closeable_target_ids.discard(tid)
+                                except Exception:
+                                    pass
+                            self._page = self._context.new_page()
+                            actual_tid = self._resolve_page_target_id(self._page)
                         self._page_target_ids[id(self._page)] = actual_tid
                         self._guarded_target_ids.add(actual_tid)
                         self._closeable_target_ids.add(actual_tid)
@@ -3692,11 +3717,13 @@ class BrowserSessionManager:
                     tab["url"] = self.current_url
                     break
 
+        from browser_domain_guard import scrub_oauth_url_params
+
         self.last_activity_monotonic = time.monotonic()
         return {
             "ok": True,
             "cmd": "browser.navigate",
-            "url": self.current_url,
+            "url": scrub_oauth_url_params(self.current_url),
         }
 
     def dom_snapshot(self, max_elements: int = 100) -> dict[str, Any]:
@@ -3750,7 +3777,7 @@ class BrowserSessionManager:
             return scrub_sensitive_telemetry({
                 "ok": True,
                 "cmd": "browser.dom",
-                "url": self.current_url,
+                "url": scrub_oauth_url_params(self.current_url),
                 "max_elements": bounded,
                 "elements": elements if isinstance(elements, list) else [],
                 "fields": {},
@@ -3770,7 +3797,7 @@ class BrowserSessionManager:
             return scrub_sensitive_telemetry({
                 "ok": True,
                 "cmd": "browser.dom",
-                "url": self.current_url,
+                "url": scrub_oauth_url_params(self.current_url),
                 "max_elements": bounded,
                 "dom": dom_res,
                 "fields": {},
@@ -4342,32 +4369,58 @@ class BrowserSessionManager:
                 )
             self.storage_state_path = target
         else:
-            if self._backend_kind == "playwright" and self._browser is not None:
-                # Create new context+page BEFORE closing the old ones so failure preserves active session.
-                new_ctx = self._browser.new_context(
-                    viewport={"width": 1440, "height": 900},
-                    storage_state=state_doc,
-                )
+            if self._backend_kind == "playwright" and self._browser is not None and self.mode == "isolated":
+                # Create new context+page and install domain guards BEFORE closing old ones so failure preserves active session.
+                ctx_kwargs: dict[str, Any] = {
+                    "viewport": {"width": 1440, "height": 900},
+                    "storage_state": state_doc,
+                }
+                if self._domain_policy_active():
+                    ctx_kwargs["service_workers"] = "block"
+                new_ctx = self._browser.new_context(**ctx_kwargs)
+                old_ctx = self._context
+                old_page = self._page
+                old_owns_ctx = self._owns_context
+                old_owns_page = self._owns_page
+                old_cdp = self._worker_guard_cdp
+                old_cdps = list(self._worker_guard_cdps)
                 try:
                     new_page = new_ctx.new_page()
+                    self._context = new_ctx
+                    self._page = new_page
+                    self._worker_guard_cdp = None
+                    self._worker_guard_cdps = []
+                    self._install_worker_domain_guard()
                 except Exception:
+                    for cdp_sess in list(self._worker_guard_cdps):
+                        try:
+                            cdp_sess.detach()
+                        except Exception:
+                            pass
+                    self._context = old_ctx
+                    self._page = old_page
+                    self._worker_guard_cdp = old_cdp
+                    self._worker_guard_cdps = old_cdps
                     try:
                         new_ctx.close()
                     except Exception:
                         pass
                     raise
-                if self._page is not None and self._owns_page:
+                for cdp_sess in old_cdps:
                     try:
-                        self._page.close()
+                        cdp_sess.detach()
                     except Exception:
                         pass
-                if self._context is not None and self._owns_context:
+                if old_page is not None and old_owns_page:
                     try:
-                        self._context.close()
+                        old_page.close()
                     except Exception:
                         pass
-                self._context = new_ctx
-                self._page = new_page
+                if old_ctx is not None and old_owns_ctx:
+                    try:
+                        old_ctx.close()
+                    except Exception:
+                        pass
                 self._owns_context = True
                 self._owns_page = True
             self.storage_state_path = target
