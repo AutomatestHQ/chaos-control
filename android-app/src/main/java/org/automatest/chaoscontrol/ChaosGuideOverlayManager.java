@@ -449,11 +449,12 @@ final class ChaosGuideOverlayManager {
                     continue;
                 }
                 canvas.drawRoundRect(box.rect, 6f * density, 6f * density, strokePaint);
-                if (!box.label.isEmpty() && maxTextW > 0f) {
+                float ellipsisW = textPaint.measureText("…");
+                if (!box.label.isEmpty() && canvasW >= 2f * (padX + margin) && maxTextW >= ellipsisW) {
                     String drawLabel = box.label;
                     float textW = textPaint.measureText(drawLabel);
                     if (textW > maxTextW) {
-                        int fit = textPaint.breakText(drawLabel, true, Math.max(0f, maxTextW - textPaint.measureText("…")), null);
+                        int fit = textPaint.breakText(drawLabel, true, Math.max(0f, maxTextW - ellipsisW), null);
                         drawLabel = drawLabel.substring(0, Math.max(0, fit)) + "…";
                         textW = Math.min(maxTextW, textPaint.measureText(drawLabel));
                     }

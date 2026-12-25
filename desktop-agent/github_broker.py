@@ -262,10 +262,35 @@ class GitHubHostBroker:
                 pass
             self._conn = None
 
+    @staticmethod
+    def _reap_subprocess(proc: subprocess.Popen[str] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+
     def _resolve_token(self) -> str:
         if self._token_resolver is not None:
             return str(self._token_resolver() or "").strip()
-        env_tok = str(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        env_tok = (os.environ.get("GH_TOKEN") or "").strip() or (os.environ.get("GITHUB_TOKEN") or "").strip()
         if env_tok:
             return env_tok if re.fullmatch(r"[\x21-\x7e]{1,512}", env_tok) else ""
         with self._token_lock:
@@ -275,20 +300,33 @@ class GitHubHostBroker:
             if now < self._cached_gh_fail_until:
                 return ""
             gh_bin = shutil.which("gh") or "/usr/bin/gh"
-            if not gh_bin or not os.path.isfile(gh_bin):
+            if not gh_bin:
                 self._cached_gh_fail_until = now + 10.0
                 return ""
-            if sys.platform == "win32" and gh_bin.lower().endswith((".cmd", ".bat")):
+            real_gh = os.path.realpath(gh_bin)
+            if not os.path.isabs(real_gh) or not os.path.isfile(real_gh):
+                self._cached_gh_fail_until = now + 10.0
+                return ""
+            if sys.platform == "win32" and (
+                gh_bin.lower().endswith((".cmd", ".bat")) or real_gh.lower().endswith((".cmd", ".bat"))
+            ):
                 self._cached_gh_fail_until = now + 10.0
                 return ""
             if os.name == "posix":
                 try:
-                    if not os.access(gh_bin, os.X_OK):
+                    if not os.access(real_gh, os.X_OK):
                         self._cached_gh_fail_until = now + 10.0
                         return ""
-                    b_st = os.lstat(gh_bin)
-                    p_st = os.lstat(os.path.dirname(gh_bin) or ".")
-                    if (stat.S_IMODE(b_st.st_mode) & 0o022) or (stat.S_IMODE(p_st.st_mode) & 0o022):
+                    # Inspect resolved target + resolved parent + symlink parent dir (avoiding Linux symlink 0o120777 false reject).
+                    b_st = os.stat(real_gh)
+                    rp_st = os.stat(os.path.dirname(real_gh) or "/")
+                    lp_st = os.lstat(os.path.dirname(os.path.abspath(gh_bin)) or "/")
+                    if (
+                        not stat.S_ISREG(b_st.st_mode)
+                        or (stat.S_IMODE(b_st.st_mode) & 0o022)
+                        or (stat.S_IMODE(rp_st.st_mode) & 0o022)
+                        or (stat.S_IMODE(lp_st.st_mode) & 0o022)
+                    ):
                         self._cached_gh_fail_until = now + 10.0
                         return ""
                 except OSError:
@@ -317,7 +355,7 @@ class GitHubHostBroker:
             proc: subprocess.Popen[str] | None = None
             try:
                 proc = subprocess.Popen(
-                    [gh_bin, "auth", "token", "--hostname", "github.com"],
+                    [real_gh, "auth", "token", "--hostname", "github.com"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -336,25 +374,8 @@ class GitHubHostBroker:
                         self._cached_gh_token_until = time.monotonic() + 300.0
                         self._cached_gh_fail_until = 0.0
                         return tok
-            except subprocess.TimeoutExpired:
-                if proc is not None:
-                    try:
-                        if os.name == "posix":
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        else:
-                            proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        proc.communicate(timeout=1.0)
-                    except Exception:
-                        pass
             except Exception:
-                if proc is not None:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                self._reap_subprocess(proc)
             self._cached_gh_fail_until = time.monotonic() + 10.0
             return ""
 

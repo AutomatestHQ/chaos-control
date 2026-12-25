@@ -155,6 +155,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             handleDeepLinkIfPresent(getIntent());
             refreshChaosTerminalButton();
             applyThemeInPlace();
+            ChaosGuideOverlayManager.get(this).refreshTheme(lastNightMode);
             refreshStatuses();
         } catch (Throwable t) {
             renderCrashFallback(t);
@@ -190,7 +191,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             lastNightMode = nightMode;
             if (ThemePalette.MODE_SYSTEM.equals(ChaosConfigStore.get(this).themeMode()) && rootScroll != null) {
                 applyThemeInPlace();
-                ChaosGuideOverlayManager.get(this).refreshTheme();
+                ChaosGuideOverlayManager.get(this).refreshTheme(nightMode);
             } else {
                 refreshStatuses();
             }
