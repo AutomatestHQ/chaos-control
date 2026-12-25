@@ -36,9 +36,17 @@ public final class ShaftMcpMobileAdapter {
     public static final Set<String> DESKTOP_ONLY_COMMANDS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
                     "browser.open",
+                    "browser.tabs",
                     "browser.navigate",
                     "browser.dom",
                     "browser.act",
+                    "browser.upload_file",
+                    "browser.wait_for",
+                    "browser.screenshot",
+                    "browser.storage_save",
+                    "browser.storage_load",
+                    "browser.trace_start",
+                    "browser.trace_stop",
                     "browser.close",
                     "desktop.window_list",
                     "desktop.focus_window",

@@ -30,6 +30,8 @@ def _canonical_host(host: str) -> str:
 
 def canonicalize_browser_url(url: str) -> dict[str, Any]:
     raw = str(url or "").strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return {"ok": False, "error_code": BROWSER_DOMAIN_DENIED, "reason": "control_chars"}
     parts = urlsplit(raw)
     scheme = (parts.scheme or "").lower()
     if scheme in _BLOCKED_SCHEMES or scheme not in {"http", "https", "about"}:
@@ -158,3 +160,116 @@ def route_decision(url: str, **policy: Any) -> dict[str, Any]:
     if scheme in {"ws", "wss"}:
         url = ("https" if scheme == "wss" else "http") + str(url)[len(scheme):]
     return authorize_browser_url(url, **policy)
+
+
+# ---- ADR-008 Live-Attach Target-Scoped Domain & Cookie-Exfiltration Guards -----------------------
+LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN = "LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN"
+_LIVE_FORBIDDEN_COOKIE_CMDS = frozenset(
+    {
+        "browser.storage_save",
+        "browser.storage_load",
+        "browser.storage_state",
+        "network.getallcookies",
+        "network.getcookies",
+        "storage.getcookies",
+        "browser.getcookies",
+        "page.getcookies",
+    }
+)
+_OAUTH_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "auth",
+        "auth_token",
+        "bearer",
+        "client_secret",
+        "code",
+        "csrf",
+        "id_token",
+        "jwt",
+        "passwd",
+        "password",
+        "refresh_token",
+        "secret",
+        "session_id",
+        "session_key",
+        "sid",
+        "state",
+        "token",
+        "xsrf",
+    }
+)
+
+
+def guard_live_profile_cookie_export(mode: str, command: str) -> dict[str, Any]:
+    """Block storage_state export/import and raw CDP cookie dumps in `live_attach` mode."""
+    clean_mode = str(mode or "").strip().lower()
+    clean_cmd = str(command or "").strip()
+    if clean_mode == "live_attach" and clean_cmd.lower() in _LIVE_FORBIDDEN_COOKIE_CMDS:
+        return {
+            "ok": False,
+            "error_code": LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN,
+            "command": clean_cmd,
+        }
+    return {"ok": True, "command": clean_cmd}
+
+
+def scrub_oauth_url_params(url: str) -> str:
+    """Redact OAuth/bearer query parameters, fragments, and userinfo from `browser.tabs` / `browser.dom` URLs."""
+    from urllib.parse import parse_qsl, urlencode, urlunsplit
+
+    raw = str(url or "")
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "[REDACTED_URL]"
+    netloc = parts.netloc
+    changed = False
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
+        changed = True
+    query = parts.query
+    if query:
+        cleaned_pairs: list[tuple[str, str]] = []
+        for k, v in parse_qsl(query, keep_blank_values=True):
+            if k.strip().lower() in _OAUTH_SENSITIVE_QUERY_KEYS:
+                cleaned_pairs.append((k, "[REDACTED]"))
+                changed = True
+            else:
+                cleaned_pairs.append((k, v))
+        if changed:
+            query = urlencode(cleaned_pairs)
+    if parts.fragment:
+        changed = True
+    if not changed:
+        return raw
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+
+
+def authorize_live_attach_target(
+    target_info: dict[str, Any] | None,
+    *,
+    owned_target_ids: Iterable[str],
+    **policy: Any,
+) -> dict[str, Any]:
+    """Enforce domain policy strictly on agent-owned targets/popups without closing user tabs."""
+    info = target_info if isinstance(target_info, dict) else {}
+    tid = str(info.get("targetId") or "")
+    opener_id = str(info.get("openerId") or "")
+    owned = {str(x) for x in (owned_target_ids or []) if str(x)}
+    is_agent_lineage = bool((tid and tid in owned) or (opener_id and opener_id in owned))
+    if not is_agent_lineage:
+        return {
+            "ok": True,
+            "action": "preserve_user_target",
+            "owned_by_agent": False,
+            "target_id": tid,
+            "type": str(info.get("type") or ""),
+        }
+    res = dict(authorize_target(info, **policy))
+    res["owned_by_agent"] = True
+    if tid:
+        res["promote_owned_target_id"] = tid
+    return res

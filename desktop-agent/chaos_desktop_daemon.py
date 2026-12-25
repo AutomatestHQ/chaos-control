@@ -97,20 +97,47 @@ _sandbox_mod = _load_sibling_module("chaos_desktop_sandbox_runner", "sandbox_run
 MAX_BATCH_TIMEOUT_MS = 300_000
 MIN_BATCH_TIMEOUT_MS = 1_000
 DEFAULT_INTERACTIVE_TIMEOUT_S = 20.0
+DEFAULT_BROWSER_BATCH_TIMEOUT_S = 60.0
 PROGRESS_HEARTBEAT_INTERVAL_S = 10.0
 
 
-def _resolve_batch_timeout_s(payload: Any, *, default_ms: int | None = None) -> float:
-    raw = payload.get("batch_timeout_ms") if isinstance(payload, dict) else None
-    if raw is None and isinstance(payload, dict):
-        raw = payload.get("timeout_ms")
+def _payload_has_browser_cmd(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    cmd = str(obj.get("cmd") or "").strip().lower()
+    if cmd.startswith("browser."):
+        return True
+    for key in ("steps", "item_groups", "waves", "items"):
+        seq = obj.get(key)
+        if isinstance(seq, list):
+            for entry in seq:
+                if _payload_has_browser_cmd(entry):
+                    return True
+    return False
+
+
+def _resolve_batch_timeout_s(
+    payload: Any,
+    *,
+    task_dict: Any | None = None,
+    default_ms: int | None = None,
+) -> float:
+    raw = None
+    for src in (payload, task_dict):
+        if isinstance(src, dict):
+            cand = src.get("batch_timeout_ms")
+            if cand is None:
+                cand = src.get("timeout_ms")
+            if cand is not None and not isinstance(cand, bool) and isinstance(cand, int):
+                raw = cand
+                break
     if raw is None:
         raw = default_ms
-    if raw is None or isinstance(raw, bool):
-        return DEFAULT_INTERACTIVE_TIMEOUT_S
-    if isinstance(raw, int):
+    if raw is not None and not isinstance(raw, bool) and isinstance(raw, int):
         clamped_ms = max(MIN_BATCH_TIMEOUT_MS, min(MAX_BATCH_TIMEOUT_MS, raw))
         return clamped_ms / 1000.0
+    if _payload_has_browser_cmd(payload) or _payload_has_browser_cmd(task_dict):
+        return DEFAULT_BROWSER_BATCH_TIMEOUT_S
     return DEFAULT_INTERACTIVE_TIMEOUT_S
 
 
@@ -779,6 +806,12 @@ class DesktopRelayWsClient:
                 bump_fn("BATCH_TIMEOUT")
             elif eg is not None and callable(getattr(eg, "bump_takeover", None)):
                 eg.bump_takeover()
+            abort_fn = getattr(getattr(self.daemon.executor, "browser", None), "abort_active_operation", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn()
+                except Exception as exc:
+                    _log_diag("browser_abort_on_timeout", exc)
             exec_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
             result = {
                 "ok": False,
@@ -1184,8 +1217,13 @@ class StandaloneDesktopDaemon:
         if shaft_client is None and _shaft_client_mod is not None and not mock_backend:
             raw_port = os.environ.get("CHAOS_SHAFT_MCP_PORT", "").strip()
             lease_path = _shaft_client_mod.DEFAULT_LEASE_PATH
-            has_cfg = bool(raw_port) or lease_path.is_file()
-            if has_cfg:
+            has_http_cfg = bool(raw_port) or lease_path.is_file()
+            stdio_cmd = (
+                _shaft_client_mod.discover_shaft_mcp_command()
+                if callable(getattr(_shaft_client_mod, "discover_shaft_mcp_command", None))
+                else None
+            )
+            if has_http_cfg:
                 try:
                     port_val = (
                         int(raw_port)
@@ -1199,6 +1237,16 @@ class StandaloneDesktopDaemon:
                         )
                 except (OSError, ValueError, TypeError, RuntimeError) as exc:
                     _log_diag("init_shaft_client", exc)
+                    shaft_client = None
+            elif stdio_cmd is not None:
+                try:
+                    shaft_client = _shaft_client_mod.ShaftMcpClient(
+                        transport="stdio",
+                        command=stdio_cmd,
+                        lazy_boot=True,
+                    )
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    _log_diag("init_shaft_client_stdio", exc)
                     shaft_client = None
         if ios_companion is None and _ios_companion_mod is not None:
             try:

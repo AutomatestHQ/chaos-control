@@ -456,6 +456,13 @@ class DoctorDiagnosticsTests(unittest.TestCase):
         hmac_path.write_text("f" * 64 + "\n", encoding="utf-8")
         os.chmod(hmac_path, 0o600)
 
+        # Install executable stub shaft-cli in isolated runtime so doctor Check #6 passes cleanly
+        shaft_bin = fake_home / ".chaos-control" / "runtime" / "shaft" / "bin"
+        shaft_bin.mkdir(parents=True, mode=0o700)
+        cli_stub = shaft_bin / "shaft-cli"
+        cli_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(cli_stub, 0o755)
+
         return {
             "home": fake_home,
             "secrets_dir": sec_dir,
@@ -482,7 +489,7 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             )
             self.assertTrue(report["ok"], msg=report)
             self.assertEqual(report["status"], "pass")
-            self.assertEqual(len(report["checks"]), 5)
+            self.assertEqual(len(report["checks"]), 6)
             self.assertTrue(all(c["status"] == "pass" for c in report["checks"]))
 
             # Also test CLI `--skip-systemd --json` exits 0 and leaks zero secret bytes

@@ -38,6 +38,9 @@ _BYPASS_FLAGS: frozenset[str] = frozenset({
 
 _READONLY_CMDS: frozenset[str] = frozenset({
     "browser.dom",
+    "browser.screenshot",
+    "browser.tabs",
+    "browser.wait_for",
     "codegraph.explore",
     "desktop.capture_look",
     "desktop.capture_status",

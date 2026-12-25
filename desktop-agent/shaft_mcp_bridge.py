@@ -18,6 +18,7 @@ Capabilities:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import importlib.util
@@ -213,8 +214,30 @@ def discover_shaft_runtime(
         playwright_py = importlib.util.find_spec("playwright") is not None
     except (ImportError, ValueError):
         playwright_py = False
+    browser_venv_py: Path | None = None
+    try:
+        from playwright_worker import resolve_browser_venv_python
+
+        browser_venv_py = resolve_browser_venv_python(base.parent, home=eff_home)
+    except Exception:
+        browser_venv_py = None
+    playwright_avail = bool(playwright_bin or playwright_py or browser_venv_py is not None)
+    devtools_port_present = False
+    try:
+        from browser_bridge import discover_devtools_active_port
+
+        dt = discover_devtools_active_port("auto")
+        devtools_port_present = bool(dt.get("ok"))
+    except Exception:
+        devtools_port_present = False
     xvfb_bin = eff_which("Xvfb")
     probe_sources = sorted({s for s in (cli_source, mcp_source) if s})
+    browser_engines = {
+        "playwright": playwright_avail,
+        "shaft-mcp": mcp_path is not None,
+        "shaft-cli": cli_path is not None,
+    }
+    any_browser_engine = any(browser_engines.values())
 
     return {
         "pinned_repo": PINNED_SHAFT_REPO,
@@ -224,8 +247,13 @@ def discover_shaft_runtime(
         "shaft_cli_installed": cli_path is not None,
         "shaft_mcp_path": shaft_mcp,
         "shaft_mcp_installed": mcp_path is not None,
-        "playwright_available": bool(playwright_bin or playwright_py),
-        "browser_engine_ready": bool(playwright_bin or playwright_py or cli_path is not None),
+        "playwright_available": playwright_avail,
+        "browser_venv_python": str(browser_venv_py) if browser_venv_py is not None else "",
+        "browser_engine_ready": any_browser_engine,
+        "browser_engines": browser_engines,
+        "devtools_active_port_present": devtools_port_present,
+        "live_browser_attach_ready": bool(devtools_port_present and any_browser_engine),
+        "persistent_profiles_ready": any_browser_engine,
         "probe_sources": probe_sources,
         "xvfb_available": bool(xvfb_bin),
         "non_interactive_lease_mode": True,
@@ -2377,6 +2405,122 @@ _ALLOWED_CDP_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _MAX_STORAGE_STATE_BYTES = 8 * 1024 * 1024
 _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_VALID_BROWSER_MODES = frozenset({"isolated", "persistent_profile", "live_attach"})
+_VALID_BROWSER_ENGINES = frozenset({"auto", "playwright", "shaft-mcp", "shaft-cli"})
+_VALID_TAB_POLICIES = frozenset({"new_tab", "active_tab", "foreground"})
+_VALID_BROWSER_ACT_ACTIONS = frozenset({"click", "fill", "replace_text", "press", "hover", "select", "check", "scroll"})
+
+
+def _validate_safe_browser_token(raw: str, *, label: str) -> str:
+    clean = str(raw or "").strip()
+    if (
+        not clean
+        or ".." in clean
+        or "/" in clean
+        or "\\" in clean
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean)
+        or not _SESSION_NAME_RE.fullmatch(clean)
+    ):
+        raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Invalid {label}: {raw!r}")
+    return clean
+
+
+def _ensure_private_browser_profile_dir(profile_name: str, *, profiles_root: Path | None = None) -> Path:
+    clean_name = _validate_safe_browser_token(profile_name, label="profile_name")
+    root = (profiles_root or (Path.home() / ".chaos-control" / "browser-profiles")).expanduser()
+    if root.is_symlink():
+        raise cc.ChaosSecurityError("PROFILE_PATH_INVALID", "browser-profiles root symlink refused")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(root, 0o700)
+    target = root / clean_name
+    if target.is_symlink():
+        raise cc.ChaosSecurityError("PROFILE_PATH_INVALID", "browser profile symlink refused")
+    resolved_root = root.resolve()
+    target.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(target, 0o700)
+    if target.resolve().parent != resolved_root:
+        raise cc.ChaosSecurityError("PROFILE_PATH_INVALID", "browser profile path escapes profiles root")
+    return target
+
+
+class ShaftMcpBrowserAdapter:
+    """Warm persistent `ShaftMcpClient` browser adapter sharing `session_name` with `shaft.call_tool`."""
+
+    def __init__(self, shaft_client: Any, *, session_name: str = "chaos-desktop") -> None:
+        self.client = shaft_client
+        self.session_name = session_name
+
+    def call(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        has_lease: bool = False,
+        blocked_apps: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        payload = dict(args or {})
+        payload.setdefault("sessionName", self.session_name)
+        res = self.client.call_tool(
+            tool_name,
+            payload,
+            has_lease=has_lease,
+            blocked_apps=blocked_apps,
+        )
+        if not isinstance(res, dict) or res.get("ok") is False:
+            code = str((res or {}).get("error_code") or "SHAFT_MCP_UNAVAILABLE")
+            err = str((res or {}).get("error") or f"shaft-mcp tool {tool_name} failed")
+            raise cc.ChaosSecurityError(code, scrub_sensitive_telemetry(err))
+        return res
+
+
+class ShaftCliBrowserAdapter:
+    """Zero-daemon `shaft-cli` browser adapter with `attachWsUrl` / `userDataDir` parity."""
+
+    def __init__(self, runner: Callable[[list[str], float], dict[str, Any]], *, session_name: str = "chaos-desktop") -> None:
+        self._runner = runner
+        self.session_name = session_name
+
+    def init_session(
+        self,
+        *,
+        headless: bool,
+        attach_ws_url: str = "",
+        user_data_dir: str = "",
+    ) -> dict[str, Any]:
+        mode_flag = "--headless" if headless else "--headed"
+        init_args = ["browser", "init", "--auto-session", f"--session={self.session_name}", mode_flag, "--json"]
+        extra: dict[str, Any] = {}
+        if attach_ws_url:
+            extra["attachWsUrl"] = attach_ws_url
+            extra["attachUrl"] = attach_ws_url
+        if user_data_dir:
+            extra["userDataDir"] = user_data_dir
+        if extra:
+            init_args.extend(["--args", json.dumps(extra)])
+        return self._runner(init_args, 30.0)
+
+
+class PlaywrightWorkerAdapter:
+    """Out-of-process stdio JSON-RPC `playwright_worker.py` adapter (`browser-venv`)."""
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+
+    def call(self, method: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None) -> dict[str, Any]:
+        from playwright_worker import WorkerError
+
+        try:
+            return self.client.call(method, params or {}, timeout_s=timeout_s)
+        except WorkerError as exc:
+            raise cc.ChaosSecurityError(exc.error_code, exc.detail or exc.error_code) from exc
+
+    def terminate_hard(self) -> None:
+        self.client.terminate_hard()
+
+    def close(self) -> None:
+        self.client.close()
 
 
 def _infer_shaft_locator(selector: str) -> tuple[str, str]:
@@ -2387,8 +2531,13 @@ def _infer_shaft_locator(selector: str) -> tuple[str, str]:
 
 
 def _validate_storage_path(raw_path: str | Path) -> Path:
-    p = Path(raw_path).expanduser()
-    if os.path.islink(p):
+    raw_str = str(raw_path or "").strip()
+    if not raw_str or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+        raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "Storage state path empty or contains control characters")
+    p = Path(raw_str).expanduser()
+    if ".." in p.parts:
+        raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", f"Refusing traversal in storage state path: {p}")
+    if os.path.islink(p) or os.path.islink(p.parent):
         raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", f"Refusing symlink storage state path: {p}")
     return p.parent.resolve() / p.name
 
@@ -2408,46 +2557,166 @@ def _load_storage_state_dict(path: Path) -> dict[str, Any]:
 
 
 class BrowserSessionManager:
-    """Manages isolated headless or CDP/BiDi-attached browser sessions with 90s idle reaping."""
+    """Manages isolated, persistent-profile, or Chrome 136+/144+ live-attached browser sessions across 3 engines."""
 
     def __init__(
         self,
         *,
         mock_backend: bool = False,
         shaft_cli_path: str | None = None,
+        shaft_client: Any | None = None,
+        worker_client: Any | None = None,
         session_name: str = "chaos-desktop",
         storage_state_path: str | Path | None = None,
+        allowed_workspace_roots: Iterable[str | Path] = (),
+        profiles_root: str | Path | None = None,
         extra_scrub_env: Iterable[str] = (),
     ) -> None:
         self.mock_backend: bool = bool(mock_backend)
         self.shaft_cli_path: str | None = shaft_cli_path
-        clean_session = (session_name or "chaos-desktop").strip() or "chaos-desktop"
-        if not _SESSION_NAME_RE.fullmatch(clean_session):
-            raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Invalid browser session name: {session_name!r}")
+        self.shaft_client: Any | None = shaft_client
+        self._injected_worker_client: Any | None = worker_client
+        self._worker_adapter: PlaywrightWorkerAdapter | None = (
+            PlaywrightWorkerAdapter(worker_client) if worker_client is not None else None
+        )
+        clean_session = _validate_safe_browser_token(session_name or "chaos-desktop", label="session_name")
         self.session_name: str = clean_session
         self.storage_state_path: Path | None = (
             _validate_storage_path(storage_state_path) if storage_state_path else None
         )
+        self.allowed_workspace_roots: list[Path] = [
+            Path(r).expanduser().resolve() for r in allowed_workspace_roots if str(r).strip()
+        ]
+        self.profiles_root: Path | None = Path(profiles_root).expanduser() if profiles_root else None
         self._extra_scrub_env: tuple[str, ...] = tuple(
             s.strip() for s in extra_scrub_env if isinstance(s, str) and s.strip()
         )
         self.active: bool = False
+        self.mode: str = "isolated"
+        self.engine: str = "auto"
+        self.tab_policy: str = "active_tab"
+        self.profile_name: str = ""
+        self.profile_dir: Path | None = None
         self.headless: bool = True
         self.current_url: str = "about:blank"
         self.dom_state: dict[str, str] = {}
         self.last_activity_monotonic: float = 0.0
         self._backend_kind: str = "mock" if self.mock_backend else ""
+        self._active_engine: str = ""
         self._pw: Any = None
         self._browser: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._browser_cdp: Any = None
         self._owns_browser: bool = False
         self._owns_context: bool = False
         self._owns_page: bool = False
+        self._owned_target_ids: set[str] = set()
+        self._user_target_ids: set[str] = set()
+        self._mock_tabs: list[dict[str, Any]] = []
+        self._mock_uploaded_files: list[str] = []
+        self._dom_generation: int = 0
+        self._dom_ref_map: dict[str, dict[str, Any]] = {}
         self._watchdog: Any = None
         self.vault_dir: Path | None = None
+        self.allowed_domains: list[str] | None = None
+        self.prohibited_domains: list[str] | None = None
+        self.blocked_apps: frozenset[str] = frozenset()
         self.worker_guard_events: list[dict[str, Any]] = []
         self._worker_guard_cdp: Any = None
+        self._trace: Any = None
+        self._has_lease: bool = False
+
+    def _has_inproc_playwright(self) -> bool:
+        try:
+            return importlib.util.find_spec("playwright") is not None
+        except (ImportError, ValueError):
+            return False
+
+    def _resolve_browser_venv_python(self) -> Path | None:
+        try:
+            from playwright_worker import resolve_browser_venv_python
+
+            return resolve_browser_venv_python()
+        except Exception:
+            return None
+
+    def _playwright_available(self) -> bool:
+        return bool(
+            self._worker_adapter is not None
+            or self._resolve_browser_venv_python() is not None
+            or self._has_inproc_playwright()
+        )
+
+    def _shaft_mcp_available(self) -> bool:
+        return self.shaft_client is not None
+
+    def resolve_engine(
+        self,
+        engine: str = "auto",
+        *,
+        require_self_healing: bool = False,
+        require_visual_oculix: bool = False,
+    ) -> str:
+        req_eng = str(engine or "auto").strip().lower() or "auto"
+        if req_eng not in _VALID_BROWSER_ENGINES:
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Unsupported browser engine {engine!r}")
+        if require_self_healing or require_visual_oculix:
+            if req_eng not in ("auto", "shaft-mcp"):
+                raise cc.ChaosSecurityError(
+                    "SHAFT_MCP_UNAVAILABLE",
+                    "require_self_healing / require_visual_oculix requires engine='shaft-mcp'",
+                )
+            if not self.mock_backend and not self._shaft_mcp_available():
+                raise cc.ChaosSecurityError(
+                    "SHAFT_MCP_UNAVAILABLE",
+                    "shaft-mcp is required for self-healing or OculiX visual verification. Run: ./chaos-control browser-setup --install-shaft",
+                )
+            return "shaft-mcp"
+        if self.mock_backend:
+            return "playwright" if req_eng == "auto" else req_eng
+        if req_eng == "playwright":
+            if not self._playwright_available():
+                raise cc.ChaosSecurityError(
+                    "UNSUPPORTED_BACKEND",
+                    "Playwright is not available. Run: ./chaos-control browser-setup --install-playwright",
+                )
+            return "playwright"
+        if req_eng == "shaft-mcp":
+            if not self._shaft_mcp_available():
+                raise cc.ChaosSecurityError(
+                    "SHAFT_MCP_UNAVAILABLE",
+                    "shaft-mcp client is not connected or installed. Run: ./chaos-control browser-setup --install-shaft",
+                )
+            return "shaft-mcp"
+        if req_eng == "shaft-cli":
+            if self._resolve_shaft_cli() is None:
+                raise cc.ChaosSecurityError(
+                    "UNSUPPORTED_BACKEND",
+                    "shaft-cli is not installed. Run: ./chaos-control browser-setup --install-shaft",
+                )
+            return "shaft-cli"
+        # engine == "auto": deterministic playwright -> shaft-mcp -> shaft-cli -> fail-closed
+        if self._playwright_available():
+            return "playwright"
+        if self._shaft_mcp_available():
+            return "shaft-mcp"
+        if self._resolve_shaft_cli() is not None:
+            return "shaft-cli"
+        raise cc.ChaosSecurityError(
+            "UNSUPPORTED_BACKEND",
+            "No browser automation engine available. Run: ./chaos-control browser-setup --install-playwright (or --install-shaft)",
+        )
+
+    def abort_active_operation(self) -> None:
+        """Hard-terminate out-of-process worker on BATCH_TIMEOUT to prevent split-brain execution."""
+        if self._worker_adapter is not None:
+            try:
+                self._worker_adapter.terminate_hard()
+            except Exception:
+                pass
+            if self._injected_worker_client is None:
+                self._worker_adapter = None
 
     def _resolve_shaft_cli(self) -> str | None:
         if self.shaft_cli_path and _is_executable_file(Path(self.shaft_cli_path)):
@@ -2501,32 +2770,55 @@ class BrowserSessionManager:
             except Exception:
                 pass
             self._trace = None
-        for obj, owns, method in (
-            (self._page, self._owns_page, "close"),
-            (self._context, self._owns_context, "close"),
-            (self._browser, self._owns_browser, "close"),
-            (self._pw, True, "stop"),
-        ):
-            if obj is not None and owns:
+        if self.mode == "live_attach":
+            if self._browser_cdp is not None:
+                for tid in list(self._owned_target_ids):
+                    try:
+                        self._browser_cdp.send("Target.closeTarget", {"targetId": tid})
+                    except Exception:
+                        pass
+            elif self._page is not None and self._owns_page:
                 try:
-                    getattr(obj, method)()
+                    self._page.close()
                 except Exception:
                     pass
+            if self._pw is not None:
+                try:
+                    self._pw.stop()
+                except Exception:
+                    pass
+        else:
+            for obj, owns, method in (
+                (self._page, self._owns_page, "close"),
+                (self._context, self._owns_context, "close"),
+                (self._browser, self._owns_browser, "close"),
+                (self._pw, True, "stop"),
+            ):
+                if obj is not None and owns:
+                    try:
+                        getattr(obj, method)()
+                    except Exception:
+                        pass
+            if self._watchdog is not None:
+                try:
+                    self._watchdog.reap()
+                except Exception:
+                    pass
+                self._watchdog = None
         self._page = None
         self._context = None
         self._browser = None
+        self._browser_cdp = None
+        self._worker_guard_cdp = None
         self._pw = None
         self._owns_browser = False
         self._owns_context = False
         self._owns_page = False
-        if self._watchdog is not None:
-            try:
-                self._watchdog.reap()
-            except Exception:
-                pass
-            self._watchdog = None
+        self._owned_target_ids.clear()
 
-    def _attach_browser_watchdog(self) -> None:
+    def _attach_browser_watchdog(self, profile_dir: Path | None = None) -> None:
+        if self.mode == "live_attach" or not self._owns_browser:
+            return
         from browser_watchdog import BrowserWatchdog
 
         child_pid = None
@@ -2563,7 +2855,7 @@ class BrowserSessionManager:
         if child_pid is None:
             return
         watchdog = BrowserWatchdog()
-        watchdog.attach(child_pid)
+        watchdog.attach(child_pid, profile_dir=profile_dir)
         self._watchdog = watchdog
 
     def _focused_frame_origin(self) -> str:
@@ -2604,10 +2896,21 @@ class BrowserSessionManager:
 
         def _on_target(event: Any) -> None:
             info = (event or {}).get("targetInfo") if isinstance(event, dict) else None
-            verdict = bdg.authorize_target(info, **policy)
+            if self.mode == "live_attach":
+                verdict = bdg.authorize_live_attach_target(
+                    info,
+                    owned_target_ids=self._owned_target_ids,
+                    **policy,
+                )
+                promoted = str(verdict.get("promote_owned_target_id") or "")
+                if promoted:
+                    self._owned_target_ids.add(promoted)
+            else:
+                verdict = bdg.authorize_target(info, **policy)
             if verdict.get("action") == "close" and verdict.get("target_id"):
                 try:
-                    cdp.send("Target.closeTarget", {"targetId": verdict["target_id"]})
+                    target_cdp = self._browser_cdp or cdp
+                    target_cdp.send("Target.closeTarget", {"targetId": verdict["target_id"]})
                 except Exception as exc:
                     verdict = dict(verdict, close_error=type(exc).__name__)
             self.worker_guard_events.append(verdict)
@@ -2629,6 +2932,18 @@ class BrowserSessionManager:
 
     def trace_start(self, out_dir: str | Path, name: str = "trace") -> dict[str, Any]:
         """#149: bounded CDP trace into a 0700 dir; async stacks only while tracing."""
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            return self._worker_adapter.call("browser.trace_start", {"out_dir": str(out_dir), "name": str(name)})
+        if self._backend_kind == "mock":
+            from cdp_trace_collector import CdpTraceCollector
+
+            if getattr(self, "_trace", None) is not None and self._trace.active:
+                raise cc.ChaosSecurityError("TRACE_ALREADY_ACTIVE", "a trace window is already open")
+            collector = CdpTraceCollector(lambda _m, _p: None, out_dir)
+            path = collector.start(name)
+            self._trace = collector
+            self.last_activity_monotonic = time.monotonic()
+            return {"ok": True, "cmd": "browser.trace_start", "path": str(path)}
         if self._backend_kind != "playwright" or self._context is None or self._page is None:
             raise cc.ChaosSecurityError("UNSUPPORTED_BACKEND", "CDP tracing requires the playwright backend")
         from cdp_trace_collector import CdpTraceCollector
@@ -2643,6 +2958,8 @@ class BrowserSessionManager:
         return {"ok": True, "cmd": "browser.trace_start", "path": str(path)}
 
     def trace_stop(self) -> dict[str, Any]:
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            return self._worker_adapter.call("browser.trace_stop", {})
         collector = getattr(self, "_trace", None)
         if collector is None or not collector.active:
             raise cc.ChaosSecurityError("TRACE_NOT_ACTIVE", "no trace window is open")
@@ -2667,84 +2984,258 @@ class BrowserSessionManager:
             )
         return live_url or requested
 
-    def open_session(self, *, headless: bool = True, attach_url: str = "") -> dict[str, Any]:
-        clean_attach = (attach_url or "").strip()
+    def open_session(
+        self,
+        *,
+        headless: bool = True,
+        attach_url: str = "",
+        ws_url: str = "",
+        mode: str = "",
+        engine: str = "auto",
+        browser_channel: str = "auto",
+        tab_policy: str = "",
+        profile_name: str = "",
+        allowed_domains: list[str] | None = None,
+        prohibited_domains: list[str] | None = None,
+        session_name: str = "",
+        user_data_dir: str | Path | None = None,
+        require_self_healing: bool = False,
+        require_visual_oculix: bool = False,
+    ) -> dict[str, Any]:
+        from browser_bridge import (
+            BrowserBridgeError,
+            check_profile_lock,
+            classify_cdp_attach_error,
+            discover_cdp,
+            discover_devtools_active_port,
+            guard_bridge_request,
+            redact_devtools_ws_url,
+            _require_loopback_url,
+        )
+        from browser_watchdog import sweep_unlocked_profile
+
+        if session_name:
+            self.session_name = _validate_safe_browser_token(session_name, label="session_name")
+
+        clean_attach = str(ws_url or attach_url or "").strip()
+        eff_mode = str(mode or ("live_attach" if clean_attach else "isolated")).strip().lower()
+        if eff_mode not in _VALID_BROWSER_MODES:
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Unsupported browser mode {mode!r}")
+        eff_tab_policy = str(tab_policy or ("new_tab" if eff_mode == "live_attach" else "active_tab")).strip().lower()
+        if eff_tab_policy not in _VALID_TAB_POLICIES:
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Unsupported tab_policy {tab_policy!r}")
+        if allowed_domains is not None:
+            self.allowed_domains = [str(d) for d in allowed_domains if str(d).strip()]
+        if prohibited_domains is not None:
+            self.prohibited_domains = [str(d) for d in prohibited_domains if str(d).strip()]
+
         if clean_attach:
             parsed = urllib.parse.urlparse(clean_attach)
             host = (parsed.hostname or "").strip().lower()
-            allow_remote = os.environ.get("CHAOS_ALLOW_REMOTE_CDP", "").strip().lower() in ("1", "true", "yes")
             if parsed.scheme.lower() not in _ALLOWED_CDP_SCHEMES or not host:
                 raise cc.ChaosSecurityError(
                     "BROWSER_SCHEME_FORBIDDEN",
-                    f"Disallowed or invalid attach_url {clean_attach!r}",
+                    f"Disallowed or invalid attach_url {redact_devtools_ws_url(clean_attach)!r}",
                 )
-            if not allow_remote and host not in _LOOPBACK_HOSTS:
+            try:
+                _require_loopback_url(clean_attach)
+            except BrowserBridgeError as exc:
                 raise cc.ChaosSecurityError(
-                    "BROWSER_SCHEME_FORBIDDEN",
-                    f"Refusing non-loopback CDP attach host {host!r} without CHAOS_ALLOW_REMOTE_CDP=1",
-                )
-            from browser_bridge import BrowserBridgeError, discover_cdp, guard_bridge_request
-
-            origin = f"{parsed.scheme}://{parsed.netloc}"
+                    "NON_LOOPBACK_REFUSED",
+                    f"BROWSER_SCHEME_FORBIDDEN: Refusing non-loopback CDP attach host {host!r} ({exc.error_code})",
+                ) from exc
+            origin_scheme = "https" if parsed.scheme.lower() in ("https", "wss") else "http"
+            origin = f"{origin_scheme}://{parsed.netloc}"
             if not guard_bridge_request({"Host": parsed.netloc, "Origin": origin}):
                 raise cc.ChaosSecurityError(
-                    "BROWSER_SCHEME_FORBIDDEN",
-                    f"Refusing non-loopback CDP Host/Origin for {clean_attach!r}",
+                    "NON_LOOPBACK_REFUSED",
+                    f"BROWSER_SCHEME_FORBIDDEN: Refusing non-loopback CDP Host/Origin for {redact_devtools_ws_url(clean_attach)!r}",
                 )
             token = os.environ.get("CHAOS_CDP_BEARER", "").strip()
-            if token:
+            if token and parsed.scheme.lower() in ("http", "https"):
                 try:
                     discover_cdp(host, int(parsed.port or 9222), token)
                 except BrowserBridgeError as exc:
-                    raise cc.ChaosSecurityError(exc.error_code, str(exc)) from exc
-        profile_dir = None
-        if self.storage_state_path is not None:
-            profile_dir = Path(self.storage_state_path).expanduser().resolve().parent
-        elif self.vault_dir is not None:
-            profile_dir = Path(self.vault_dir) / "browser-profile"
-        if profile_dir is not None:
-            from browser_bridge import check_profile_lock
+                    raise cc.ChaosSecurityError(exc.error_code, redact_devtools_ws_url(str(exc))) from exc
 
-            lock_state = check_profile_lock(profile_dir)
+        resolved_profile_dir: Path | None = None
+        clean_profile_name = ""
+        if eff_mode == "persistent_profile":
+            clean_profile_name = _validate_safe_browser_token(profile_name or "default", label="profile_name")
+            resolved_profile_dir = _ensure_private_browser_profile_dir(
+                clean_profile_name,
+                profiles_root=self.profiles_root,
+            )
+            sweep_unlocked_profile(resolved_profile_dir)
+            lock_state = check_profile_lock(resolved_profile_dir)
             if lock_state.get("locked"):
                 raise cc.ChaosSecurityError(
                     "PROFILE_LOCKED",
-                    f"Browser profile lock held by pid {lock_state.get('pid')}",
+                    f"Browser profile '{clean_profile_name}' lock held by pid {lock_state.get('pid')}",
                 )
+        elif eff_mode == "isolated":
+            profile_dir = None
+            if self.storage_state_path is not None:
+                profile_dir = Path(self.storage_state_path).expanduser().resolve().parent
+            elif self.vault_dir is not None:
+                profile_dir = Path(self.vault_dir) / "browser-profile"
+            if profile_dir is not None:
+                lock_state = check_profile_lock(profile_dir)
+                if lock_state.get("locked"):
+                    raise cc.ChaosSecurityError(
+                        "PROFILE_LOCKED",
+                        f"Browser profile lock held by pid {lock_state.get('pid')}",
+                    )
+        # Note: in `live_attach` mode, check_profile_lock() is NOT a blocker (Chrome must be running).
+
+        resolved_engine = self.resolve_engine(
+            engine,
+            require_self_healing=require_self_healing,
+            require_visual_oculix=require_visual_oculix,
+        )
 
         if self.active and not self.mock_backend:
             self.close_session()
 
-        self.headless = bool(headless)
+        self.mode = eff_mode
+        self.engine = resolved_engine
+        self._active_engine = resolved_engine
+        self.tab_policy = eff_tab_policy
+        self.profile_name = clean_profile_name
+        self.profile_dir = resolved_profile_dir
+        self.headless = bool(headless) if eff_mode != "live_attach" else False
         self.current_url = "about:blank"
+        self._owned_target_ids.clear()
+        self._user_target_ids.clear()
+        focus_stolen = bool(eff_mode == "live_attach" and eff_tab_policy == "foreground")
 
         if self.mock_backend:
+            ws_redacted = redact_devtools_ws_url(clean_attach) if clean_attach else ""
+            if eff_mode == "live_attach":
+                self._owns_browser = False
+                self._owns_context = False
+                self._owns_page = True
+                self._watchdog = None
+                self._owned_target_ids.add("agent-tab-1")
+                self._user_target_ids.add("user-tab-1")
+                self._mock_tabs = [
+                    {
+                        "target_id": "user-tab-1",
+                        "url": "https://mail.google.com/mail/u/0/#inbox",
+                        "title": "Inbox",
+                        "owned_by_agent": False,
+                    },
+                    {
+                        "target_id": "agent-tab-1",
+                        "url": "about:blank",
+                        "title": "about:blank",
+                        "owned_by_agent": True,
+                    },
+                ]
+            else:
+                self._owns_browser = True
+                self._owns_context = True
+                self._owns_page = True
+                tid = "persistent-tab-1" if eff_mode == "persistent_profile" else "isolated-tab-1"
+                self._owned_target_ids.add(tid)
+                self._mock_tabs = [
+                    {
+                        "target_id": tid,
+                        "url": "about:blank",
+                        "title": "about:blank",
+                        "owned_by_agent": True,
+                    }
+                ]
             self.active = True
             self._backend_kind = "mock"
             self.last_activity_monotonic = time.monotonic()
             return {
                 "ok": True,
                 "cmd": "browser.open",
+                "mode": self.mode,
+                "engine": resolved_engine,
+                "tab_policy": self.tab_policy,
                 "headless": self.headless,
-                "attached": bool(clean_attach),
-                "engine": "shaft-mcp-webdriver-bidi-mock",
+                "attached": eff_mode == "live_attach",
+                "focus_stolen": focus_stolen,
+                "watchdog_enabled": eff_mode != "live_attach",
+                "owned_target_ids": sorted(self._owned_target_ids),
+                "ws_url_redacted": ws_redacted,
+                "profile_name": clean_profile_name,
             }
 
-        pw_sync = None
-        try:
-            from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
-            pw_sync = sync_playwright
-        except ImportError:
-            pw_sync = None
+        # Live-attach DevToolsActivePort discovery when no explicit loopback ws_url was supplied
+        if eff_mode == "live_attach" and not clean_attach:
+            try:
+                found = discover_devtools_active_port(
+                    browser_channel,
+                    user_data_dir=user_data_dir,
+                )
+            except BrowserBridgeError as exc:
+                raise cc.ChaosSecurityError(exc.error_code, redact_devtools_ws_url(str(exc))) from exc
+            clean_attach = str(found["ws_url"])
 
-        if pw_sync is not None:
+        if resolved_engine == "playwright":
+            # Prefer out-of-process stdio JSON-RPC worker when injected or browser-venv exists
+            if self._worker_adapter is None:
+                venv_py = self._resolve_browser_venv_python()
+                if venv_py is not None:
+                    from playwright_worker import PlaywrightWorkerClient
+
+                    self._worker_adapter = PlaywrightWorkerAdapter(
+                        PlaywrightWorkerClient(
+                            python_executable=venv_py,
+                            profiles_root=self.profiles_root,
+                            extra_scrub_env=self._extra_scrub_env,
+                        )
+                    )
+            if self._worker_adapter is not None:
+                res = self._worker_adapter.call(
+                    "browser.open",
+                    {
+                        "mode": eff_mode,
+                        "headless": self.headless,
+                        "ws_url": clean_attach,
+                        "browser_channel": browser_channel,
+                        "tab_policy": eff_tab_policy,
+                        "profile_name": clean_profile_name,
+                        "allowed_domains": self.allowed_domains,
+                        "prohibited_domains": self.prohibited_domains,
+                        "blocked_apps": sorted(self.blocked_apps),
+                        "allowed_workspace_roots": [str(r) for r in self.allowed_workspace_roots],
+                        "storage_state_path": str(self.storage_state_path) if self.storage_state_path else "",
+                    },
+                )
+                self._backend_kind = "playwright-worker"
+                self.active = True
+                self._owns_browser = eff_mode != "live_attach"
+                self._owned_target_ids = set(res.get("owned_target_ids") or [])
+                self.last_activity_monotonic = time.monotonic()
+                return res
+
+            # Fallback to in-process playwright if installed directly in current Python
+            try:
+                from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise cc.ChaosSecurityError(
+                    "UNSUPPORTED_BACKEND",
+                    "Playwright not available. Run: ./chaos-control browser-setup --install-playwright",
+                ) from exc
             try:
                 loaded_state: dict[str, Any] | None = None
-                if not clean_attach and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
+                if eff_mode == "isolated" and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
                     loaded_state = _load_storage_state_dict(self.storage_state_path)
-                self._pw = pw_sync().start()
-                if clean_attach:
-                    self._browser = self._pw.chromium.connect_over_cdp(clean_attach)
+                self._pw = sync_playwright().start()
+                if eff_mode == "live_attach":
+                    try:
+                        self._browser = self._pw.chromium.connect_over_cdp(clean_attach, timeout=10_000)
+                    except Exception as exc:
+                        code = classify_cdp_attach_error(
+                            redact_devtools_ws_url(str(exc)),
+                            port_open=True,
+                            timed_out="timeout" in str(exc).lower(),
+                        )
+                        raise cc.ChaosSecurityError(code, redact_devtools_ws_url(str(exc))) from exc
                     self._owns_browser = False
                     if self._browser.contexts:
                         self._context = self._browser.contexts[0]
@@ -2752,16 +3243,44 @@ class BrowserSessionManager:
                     else:
                         self._context = self._browser.new_context(viewport={"width": 1440, "height": 900})
                         self._owns_context = True
-                    if self._context.pages:
-                        self._page = self._context.pages[0]
-                        self._owns_page = False
-                    else:
-                        self._page = self._context.new_page()
+                    try:
+                        self._browser_cdp = self._browser.new_browser_cdp_session()
+                    except Exception:
+                        self._browser_cdp = None
+                    if eff_tab_policy == "new_tab" and self._browser_cdp is not None:
+                        created = self._browser_cdp.send(
+                            "Target.createTarget",
+                            {"url": "about:blank", "background": True},
+                        )
+                        tid = str((created or {}).get("targetId") or "")
+                        if tid:
+                            self._owned_target_ids.add(tid)
+                        self._page = self._context.pages[-1] if self._context.pages else self._context.new_page()
                         self._owns_page = True
+                    else:
+                        self._page = self._context.new_page() if eff_tab_policy == "new_tab" else (
+                            self._context.pages[0] if self._context.pages else self._context.new_page()
+                        )
+                        self._owns_page = eff_tab_policy == "new_tab"
+                elif eff_mode == "persistent_profile":
+                    assert resolved_profile_dir is not None
+                    ctx_kwargs: dict[str, Any] = {
+                        "headless": self.headless,
+                        "viewport": {"width": 1440, "height": 900},
+                    }
+                    if self._domain_policy_active():
+                        ctx_kwargs["service_workers"] = "block"
+                    self._context = self._pw.chromium.launch_persistent_context(
+                        str(resolved_profile_dir), **ctx_kwargs
+                    )
+                    self._owns_browser = True
+                    self._owns_context = True
+                    self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                    self._owns_page = True
                 else:
                     self._browser = self._pw.chromium.launch(headless=self.headless)
                     self._owns_browser = True
-                    ctx_kwargs: dict[str, Any] = {"viewport": {"width": 1440, "height": 900}}
+                    ctx_kwargs = {"viewport": {"width": 1440, "height": 900}}
                     if loaded_state is not None:
                         ctx_kwargs["storage_state"] = loaded_state
                     if self._domain_policy_active():
@@ -2775,14 +3294,21 @@ class BrowserSessionManager:
                 self._backend_kind = "playwright"
                 self.active = True
                 self.last_activity_monotonic = time.monotonic()
-                if not clean_attach:
-                    self._attach_browser_watchdog()
+                if eff_mode != "live_attach":
+                    self._attach_browser_watchdog(profile_dir=resolved_profile_dir)
                 return {
                     "ok": True,
                     "cmd": "browser.open",
+                    "mode": self.mode,
+                    "engine": "playwright",
+                    "tab_policy": self.tab_policy,
                     "headless": self.headless,
-                    "attached": bool(clean_attach),
-                    "engine": "playwright-chromium",
+                    "attached": eff_mode == "live_attach",
+                    "focus_stolen": focus_stolen,
+                    "watchdog_enabled": eff_mode != "live_attach",
+                    "owned_target_ids": sorted(self._owned_target_ids),
+                    "ws_url_redacted": redact_devtools_ws_url(clean_attach) if clean_attach else "",
+                    "profile_name": clean_profile_name,
                 }
             except cc.ChaosSecurityError:
                 self._teardown_playwright()
@@ -2791,17 +3317,58 @@ class BrowserSessionManager:
                 self._teardown_playwright()
                 raise cc.ChaosSecurityError(
                     "BROWSER_BACKEND_FAILED",
-                    f"Failed to launch Playwright browser session: {scrub_sensitive_telemetry(str(exc))}",
+                    f"Failed to launch Playwright browser session: {redact_devtools_ws_url(scrub_sensitive_telemetry(str(exc)))}",
                 ) from exc
 
-        if self._resolve_shaft_cli() is not None:
-            mode_flag = "--headless" if self.headless else "--headed"
-            init_args = ["browser", "init", "--auto-session", f"--session={self.session_name}", mode_flag, "--json"]
+        if resolved_engine == "shaft-mcp":
+            adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+            open_args: dict[str, Any] = {
+                "mode": eff_mode,
+                "headless": self.headless,
+                "tabPolicy": eff_tab_policy,
+            }
             if clean_attach:
-                init_args.extend(["--args", json.dumps({"attachUrl": clean_attach})])
-            self._run_shaft_cli(init_args)
+                open_args["attachWsUrl"] = clean_attach
+            if resolved_profile_dir is not None:
+                open_args["userDataDir"] = str(resolved_profile_dir)
+            res = adapter.call(
+                "browser_open",
+                open_args,
+                has_lease=self._has_lease,
+                blocked_apps=self.blocked_apps,
+            )
+            self._backend_kind = "shaft-mcp"
+            self.active = True
+            self._owns_browser = eff_mode != "live_attach"
+            self.last_activity_monotonic = time.monotonic()
+            return {
+                "ok": True,
+                "cmd": "browser.open",
+                "mode": self.mode,
+                "engine": "shaft-mcp",
+                "tab_policy": self.tab_policy,
+                "headless": self.headless,
+                "attached": eff_mode == "live_attach",
+                "focus_stolen": focus_stolen,
+                "watchdog_enabled": False,
+                "session_name": self.session_name,
+                "ws_url_redacted": redact_devtools_ws_url(clean_attach) if clean_attach else "",
+                "profile_name": clean_profile_name,
+                "shaft_result": scrub_sensitive_telemetry(res),
+            }
+
+        if resolved_engine == "shaft-cli":
+            cli_adapter = ShaftCliBrowserAdapter(
+                lambda a, t: self._run_shaft_cli(a, timeout_s=t),
+                session_name=self.session_name,
+            )
+            cli_adapter.init_session(
+                headless=self.headless,
+                attach_ws_url=clean_attach,
+                user_data_dir=str(resolved_profile_dir) if resolved_profile_dir is not None else "",
+            )
             try:
-                if not clean_attach and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
+                if eff_mode == "isolated" and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
                     state_doc = _load_storage_state_dict(self.storage_state_path)
                     with tempfile.TemporaryDirectory() as td:
                         os.chmod(td, 0o700)
@@ -2829,19 +3396,101 @@ class BrowserSessionManager:
                 raise
             self._backend_kind = "shaft-cli"
             self.active = True
+            self._owns_browser = eff_mode != "live_attach"
             self.last_activity_monotonic = time.monotonic()
             return {
                 "ok": True,
                 "cmd": "browser.open",
+                "mode": self.mode,
+                "engine": "shaft-cli",
+                "tab_policy": self.tab_policy,
                 "headless": self.headless,
-                "attached": bool(clean_attach),
-                "engine": "shaft-cli-webdriver-bidi",
+                "attached": eff_mode == "live_attach",
+                "focus_stolen": focus_stolen,
+                "watchdog_enabled": False,
+                "session_name": self.session_name,
+                "ws_url_redacted": redact_devtools_ws_url(clean_attach) if clean_attach else "",
+                "profile_name": clean_profile_name,
             }
 
         raise cc.ChaosSecurityError(
             "UNSUPPORTED_BACKEND",
-            "No real browser automation backend available (install playwright or shaft-cli, or pass mock_backend=True for tests)",
+            "No real browser automation backend available (run: ./chaos-control browser-setup --install-playwright)",
         )
+
+    def tabs(self) -> dict[str, Any]:
+        if not self.active:
+            raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
+        from browser_domain_guard import scrub_oauth_url_params
+
+        self.last_activity_monotonic = time.monotonic()
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            return self._worker_adapter.call("browser.tabs", {})
+        if self._backend_kind == "shaft-mcp" and self.shaft_client is not None:
+            adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+            res = adapter.call("browser_tabs", {}, has_lease=self._has_lease, blocked_apps=self.blocked_apps)
+            raw_tabs = res.get("tabs") if isinstance(res.get("tabs"), list) else []
+            cleaned = []
+            for t in raw_tabs:
+                if not isinstance(t, dict):
+                    continue
+                raw_url = str(t.get("url") or "")
+                raw_title = str(t.get("title") or "")
+                if self.blocked_apps and any(b in f"{raw_url} {raw_title}".lower() for b in self.blocked_apps):
+                    continue
+                su = scrub_oauth_url_params(raw_url)
+                cleaned.append(
+                    {
+                        "target_id": str(t.get("target_id") or t.get("targetId") or ""),
+                        "host": (urllib.parse.urlsplit(su).hostname or "").lower(),
+                        "url": su,
+                        "title": scrub_sensitive_telemetry(raw_title)[:160],
+                        "owned_by_agent": bool(t.get("owned_by_agent", True)),
+                    }
+                )
+            return {"ok": True, "cmd": "browser.tabs", "mode": self.mode, "tabs": cleaned}
+        if self._backend_kind == "playwright" and self._context is not None:
+            cleaned = []
+            for idx, pg in enumerate(self._context.pages):
+                try:
+                    raw_url = str(pg.url or "")
+                    raw_title = str(pg.title() or "")
+                except Exception:
+                    continue
+                if self.blocked_apps and any(b in f"{raw_url} {raw_title}".lower() for b in self.blocked_apps):
+                    continue
+                su = scrub_oauth_url_params(raw_url)
+                cleaned.append(
+                    {
+                        "target_id": f"tab-{idx}",
+                        "host": (urllib.parse.urlsplit(su).hostname or "").lower(),
+                        "url": su,
+                        "title": scrub_sensitive_telemetry(raw_title)[:160],
+                        "owned_by_agent": bool(pg is self._page and self._owns_page),
+                    }
+                )
+            return {"ok": True, "cmd": "browser.tabs", "mode": self.mode, "tabs": cleaned}
+        # Mock or shaft-cli fallback
+        cleaned = []
+        source_tabs = self._mock_tabs if self._mock_tabs else [
+            {"target_id": "tab-0", "url": self.current_url, "title": "", "owned_by_agent": True}
+        ]
+        for t in source_tabs:
+            raw_url = str(t.get("url") or "")
+            raw_title = str(t.get("title") or "")
+            if self.blocked_apps and any(b in f"{raw_url} {raw_title}".lower() for b in self.blocked_apps):
+                continue
+            su = scrub_oauth_url_params(raw_url)
+            cleaned.append(
+                {
+                    "target_id": str(t.get("target_id") or ""),
+                    "host": (urllib.parse.urlsplit(su).hostname or "").lower(),
+                    "url": su,
+                    "title": scrub_sensitive_telemetry(raw_title)[:160],
+                    "owned_by_agent": bool(t.get("owned_by_agent", True)),
+                }
+            )
+        return {"ok": True, "cmd": "browser.tabs", "mode": self.mode, "tabs": cleaned}
 
     def navigate(self, url: str) -> dict[str, Any]:
         clean = (url or "").strip()
@@ -2874,7 +3523,20 @@ class BrowserSessionManager:
         if not self.active:
             self.open_session(headless=self.headless)
 
-        if self._backend_kind == "playwright" and self._page is not None:
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            res = self._worker_adapter.call("browser.navigate", {"url": clean})
+            self.current_url = self._reauthorize_live_url(str(res.get("url") or clean), clean)
+        elif self._backend_kind == "shaft-mcp" and self.shaft_client is not None:
+            adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+            res = adapter.call(
+                "browser_navigate",
+                {"targetUrl": clean, "url": clean},
+                has_lease=self._has_lease,
+                blocked_apps=self.blocked_apps,
+            )
+            live_url = str(res.get("url") or clean).strip()
+            self.current_url = self._reauthorize_live_url(live_url or clean, clean)
+        elif self._backend_kind == "playwright" and self._page is not None:
             self._page.goto(clean, wait_until="domcontentloaded", timeout=30_000)
             self.current_url = self._reauthorize_live_url(str(self._page.url or clean), clean)
         elif self._backend_kind == "shaft-cli":
@@ -2906,6 +3568,10 @@ class BrowserSessionManager:
             self.current_url = self._reauthorize_live_url(chosen, clean)
         else:
             self.current_url = self._reauthorize_live_url(clean, clean)
+            for tab in self._mock_tabs:
+                if tab.get("owned_by_agent"):
+                    tab["url"] = self.current_url
+                    break
 
         self.last_activity_monotonic = time.monotonic()
         return {
@@ -2918,7 +3584,28 @@ class BrowserSessionManager:
         bounded = max(10, min(500, int(max_elements)))
         if not self.active and not self.mock_backend:
             raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
+        from browser_domain_guard import scrub_oauth_url_params
+
         self.last_activity_monotonic = time.monotonic()
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            return self._worker_adapter.call("browser.dom", {"max_elements": bounded})
+        if self._backend_kind == "shaft-mcp" and self.shaft_client is not None:
+            adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+            res = adapter.call(
+                "browser_dom",
+                {"maxElements": bounded, "maxCharacters": bounded * 80},
+                has_lease=self._has_lease,
+                blocked_apps=self.blocked_apps,
+            )
+            return scrub_sensitive_telemetry({
+                "ok": True,
+                "cmd": "browser.dom",
+                "url": scrub_oauth_url_params(str(res.get("url") or self.current_url)),
+                "max_elements": bounded,
+                "elements": res.get("elements") if isinstance(res.get("elements"), list) else [],
+                "dom": res,
+                "fields": {},
+            })
         if self._backend_kind == "playwright" and self._page is not None:
             self.current_url = str(self._page.url or self.current_url)
             elements = self._page.evaluate(
@@ -2969,11 +3656,20 @@ class BrowserSessionManager:
                 "dom": dom_res,
                 "fields": {},
             })
+        self._dom_generation += 1
+        self._dom_ref_map.clear()
+        mock_elements: list[dict[str, Any]] = []
+        for idx, (sel, val) in enumerate(sorted(self.dom_state.items()), start=1):
+            ref = f"@e{idx}"
+            self._dom_ref_map[ref] = {"selector": sel, "generation": self._dom_generation}
+            mock_elements.append({"ref": ref, "tag": "input", "selector": sel, "text": str(val)[:120]})
         return scrub_sensitive_telemetry({
             "ok": True,
             "cmd": "browser.dom",
-            "url": self.current_url,
+            "url": scrub_oauth_url_params(self.current_url),
+            "dom_generation": self._dom_generation,
             "max_elements": bounded,
+            "elements": mock_elements,
             "fields": dict(self.dom_state),
         })
 
@@ -2983,17 +3679,26 @@ class BrowserSessionManager:
         selector: str = "",
         value: str = "",
         *,
+        ref: str = "",
+        role: str = "",
+        name: str = "",
+        delta_x: int = 0,
+        delta_y: int = 400,
         secret_ref: str = "",
         allowed_origin: str = "",
     ) -> dict[str, Any]:
         act_norm = (action or "").strip().lower()
-        if act_norm not in ("click", "fill", "replace_text", "press", "hover", "select"):
+        if act_norm not in _VALID_BROWSER_ACT_ACTIONS:
             raise cc.ChaosSecurityError(
                 "BROWSER_ACTION_INVALID",
                 f"Unsupported browser.act action {action!r}",
             )
         if not self.active:
             self.open_session(headless=self.headless)
+        if ref and not selector and self._backend_kind != "playwright-worker":
+            ref_entry = self._dom_ref_map.get(str(ref).strip())
+            if ref_entry:
+                selector = str(ref_entry.get("selector") or "")
         typed_secret = ""
         if secret_ref:
             from vault_secret_typer import type_vault_secret
@@ -3038,7 +3743,39 @@ class BrowserSessionManager:
             if act_norm not in ("fill", "replace_text"):
                 act_norm = "fill"
 
-        if self._backend_kind == "playwright" and self._page is not None:
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            self._worker_adapter.call(
+                "browser.act",
+                {
+                    "action": act_norm,
+                    "selector": selector,
+                    "ref": ref,
+                    "role": role,
+                    "name": name,
+                    "value": value,
+                    "delta_x": int(delta_x),
+                    "delta_y": int(delta_y),
+                },
+            )
+        elif self._backend_kind == "shaft-mcp" and self.shaft_client is not None:
+            adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+            strat, loc_val = _infer_shaft_locator(selector)
+            adapter.call(
+                "browser_act",
+                {
+                    "action": act_norm,
+                    "locatorStrategy": strat,
+                    "locatorValue": loc_val,
+                    "selector": selector,
+                    "ref": ref,
+                    "role": role,
+                    "name": name,
+                    "value": value,
+                },
+                has_lease=self._has_lease,
+                blocked_apps=self.blocked_apps,
+            )
+        elif self._backend_kind == "playwright" and self._page is not None:
             if act_norm == "click":
                 self._page.locator(selector).first.click(timeout=15_000)
             elif act_norm in ("fill", "replace_text"):
@@ -3054,6 +3791,10 @@ class BrowserSessionManager:
                 self._page.locator(selector).first.hover(timeout=15_000)
             elif act_norm == "select":
                 self._page.locator(selector).first.select_option(value, timeout=15_000)
+            elif act_norm == "check":
+                self._page.locator(selector).first.check(timeout=15_000)
+            elif act_norm == "scroll":
+                self._page.mouse.wheel(int(delta_x), int(delta_y))
             self.current_url = str(self._page.url or self.current_url)
         elif self._backend_kind == "shaft-cli":
             strat, loc_val = _infer_shaft_locator(selector)
@@ -3168,8 +3909,237 @@ class BrowserSessionManager:
             result = slots.redact(result)
         return scrub_sensitive_telemetry(result)
 
+    def upload_file(
+        self,
+        paths: list[str] | str,
+        *,
+        selector: str = "",
+        ref: str = "",
+        allowed_workspace_roots: Iterable[str | Path] | None = None,
+    ) -> dict[str, Any]:
+        if not self.active:
+            raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
+        from playwright_worker import WorkerError, validate_upload_paths
+
+        eff_roots = list(allowed_workspace_roots) if allowed_workspace_roots is not None else list(self.allowed_workspace_roots)
+        try:
+            confined = validate_upload_paths(paths, eff_roots)
+        except WorkerError as exc:
+            raise cc.ChaosSecurityError(exc.error_code, exc.detail or exc.error_code) from exc
+
+        eff_selector = str(selector or "").strip()
+        if not eff_selector and ref:
+            entry = self._dom_ref_map.get(str(ref).strip())
+            if entry:
+                eff_selector = str(entry.get("selector") or "")
+        if not eff_selector and not ref:
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", "browser.upload_file requires selector or ref")
+
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            res = self._worker_adapter.call(
+                "browser.upload_file",
+                {
+                    "selector": eff_selector,
+                    "ref": ref,
+                    "paths": confined,
+                    "allowed_workspace_roots": [str(Path(r).expanduser().resolve()) for r in eff_roots],
+                },
+            )
+            self.last_activity_monotonic = time.monotonic()
+            return res
+        if self._backend_kind == "shaft-mcp" and self.shaft_client is not None:
+            adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+            strat, loc_val = _infer_shaft_locator(eff_selector)
+            adapter.call(
+                "browser_upload_file",
+                {"locatorStrategy": strat, "locatorValue": loc_val, "selector": eff_selector, "filePaths": confined},
+                has_lease=self._has_lease,
+                blocked_apps=self.blocked_apps,
+            )
+        elif self._backend_kind == "playwright" and self._page is not None:
+            self._page.locator(eff_selector).first.set_input_files(confined, timeout=15_000)
+        elif self._backend_kind == "shaft-cli":
+            strat, loc_val = _infer_shaft_locator(eff_selector)
+            self._run_shaft_cli(
+                [
+                    "call",
+                    "element_type_file_location",
+                    "--auto-session",
+                    f"--session={self.session_name}",
+                    "--json",
+                    "--args",
+                    json.dumps({"locatorStrategy": strat, "locatorValue": loc_val, "filePath": confined[0]}),
+                ]
+            )
+        else:
+            self._mock_uploaded_files = list(confined)
+        self.last_activity_monotonic = time.monotonic()
+        return {
+            "ok": True,
+            "cmd": "browser.upload_file",
+            "selector": eff_selector,
+            "file_count": len(confined),
+            "files": [Path(p).name for p in confined],
+        }
+
+    def wait_for(
+        self,
+        *,
+        selector: str = "",
+        role: str = "",
+        name: str = "",
+        url_pattern: str = "",
+        network_idle: bool = False,
+        timeout_ms: int = 5_000,
+    ) -> dict[str, Any]:
+        if not self.active:
+            raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
+        eff_ms = _strict_integral_ms(timeout_ms, "timeout_ms", min_ms=1, max_ms=30_000)
+        if not any((str(selector or "").strip(), str(role or "").strip(), str(url_pattern or "").strip(), bool(network_idle))):
+            raise cc.ChaosSecurityError("PAYLOAD_INVALID", "browser.wait_for requires selector, role, url_pattern, or network_idle")
+        self.last_activity_monotonic = time.monotonic()
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            return self._worker_adapter.call(
+                "browser.wait_for",
+                {
+                    "selector": selector,
+                    "role": role,
+                    "name": name,
+                    "url_pattern": url_pattern,
+                    "network_idle": bool(network_idle),
+                    "timeout_ms": eff_ms,
+                },
+            )
+        if self._backend_kind == "shaft-mcp" and self.shaft_client is not None:
+            adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+            adapter.call(
+                "browser_wait_for",
+                {
+                    "selector": selector,
+                    "role": role,
+                    "name": name,
+                    "urlPattern": url_pattern,
+                    "networkIdle": bool(network_idle),
+                    "timeoutMs": eff_ms,
+                },
+                has_lease=self._has_lease,
+                blocked_apps=self.blocked_apps,
+            )
+        elif self._backend_kind == "playwright" and self._page is not None:
+            if selector:
+                self._page.locator(selector).first.wait_for(timeout=eff_ms)
+            elif role:
+                self._page.get_by_role(role, name=name or None).first.wait_for(timeout=eff_ms)
+            elif url_pattern:
+                self._page.wait_for_url(url_pattern, timeout=eff_ms)
+            elif network_idle:
+                self._page.wait_for_load_state("networkidle", timeout=eff_ms)
+        return {"ok": True, "cmd": "browser.wait_for", "timeout_ms": eff_ms, "matched": True}
+
+    def screenshot(
+        self,
+        *,
+        som_boxes: list[dict[str, Any]] | None = None,
+        cdp_commands: list[dict[str, Any]] | None = None,
+        width: int = 8,
+        height: int = 8,
+    ) -> dict[str, Any]:
+        if not self.active:
+            raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
+        from browser_bridge import BrowserBridgeError, paint_som_overlay_pixels, validate_cdp_som_commands
+
+        if cdp_commands is not None:
+            try:
+                validate_cdp_som_commands(cdp_commands)
+            except BrowserBridgeError as exc:
+                raise cc.ChaosSecurityError(exc.error_code, str(exc)) from exc
+        self.last_activity_monotonic = time.monotonic()
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            return self._worker_adapter.call(
+                "browser.screenshot",
+                {"som_boxes": list(som_boxes or []), "width": int(width), "height": int(height)},
+            )
+        if self._backend_kind == "shaft-mcp" and self.shaft_client is not None:
+            adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+            res = adapter.call("browser_screenshot", {}, has_lease=self._has_lease, blocked_apps=self.blocked_apps)
+            return {
+                "ok": True,
+                "cmd": "browser.screenshot",
+                "format": str(res.get("format") or "png"),
+                "runtime_enabled": False,
+                "dom_mutated": False,
+                "image_b64": str(res.get("image_b64") or ""),
+            }
+        if self._backend_kind == "playwright" and self._page is not None:
+            raw_png = self._page.screenshot(full_page=False, type="png")
+            return {
+                "ok": True,
+                "cmd": "browser.screenshot",
+                "format": "png",
+                "runtime_enabled": False,
+                "dom_mutated": False,
+                "bytes": len(raw_png),
+                "image_b64": base64.b64encode(raw_png).decode("ascii"),
+            }
+        w = max(1, min(64, int(width)))
+        h = max(1, min(64, int(height)))
+        pixels = bytes(w * h * 3)
+        shown_ids: list[str] = []
+        if som_boxes:
+            pixels, shown_ids = paint_som_overlay_pixels(pixels, width=w, height=h, boxes=list(som_boxes), channels=3)
+        return {
+            "ok": True,
+            "cmd": "browser.screenshot",
+            "format": "rgb24-mock",
+            "runtime_enabled": False,
+            "dom_mutated": False,
+            "som_ids": shown_ids,
+            "image_b64": base64.b64encode(pixels).decode("ascii"),
+        }
+
+    def _resolve_storage_target(self, raw_path: str | Path) -> Path:
+        raw_str = str(raw_path or "").strip()
+        if not raw_str or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+            raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "Storage state path empty or invalid")
+        p = Path(raw_str).expanduser()
+        if ".." in p.parts:
+            raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "Traversal in storage state path refused")
+        base: Path | None = None
+        if not p.is_absolute():
+            if self.vault_dir is not None:
+                base = Path(self.vault_dir).expanduser().resolve()
+                p = base / p
+            elif self.allowed_workspace_roots:
+                base = self.allowed_workspace_roots[0]
+                p = base / p
+        if base is not None:
+            cur = base
+            for part in p.relative_to(base).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", f"Symlink ancestor refused in storage path: {cur}")
+        resolved = _validate_storage_path(p)
+        if base is not None:
+            try:
+                resolved.relative_to(base)
+            except ValueError as exc:
+                raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "Storage state path escapes allowed root") from exc
+        return resolved
+
     def storage_save(self, path: str | Path) -> dict[str, Any]:
-        target = _validate_storage_path(path)
+        from browser_domain_guard import LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN, guard_live_profile_cookie_export
+
+        guard = guard_live_profile_cookie_export(self.mode, "browser.storage_save")
+        if not guard.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(guard.get("error_code") or LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN),
+                "browser.storage_save is forbidden in live_attach mode",
+            )
+        target = self._resolve_storage_target(path)
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            res = self._worker_adapter.call("browser.storage_save", {"path": str(target)})
+            self.last_activity_monotonic = time.monotonic()
+            return res
         if self._backend_kind == "playwright" and self._context is not None:
             raw_state = json.dumps(self._context.storage_state(), indent=2, sort_keys=True) + "\n"
             atomic_write_regular_file(target, raw_state.encode("utf-8"), mode=0o600)
@@ -3201,7 +4171,20 @@ class BrowserSessionManager:
         return {"ok": True, "cmd": "browser.storage_save", "path": str(target)}
 
     def storage_load(self, path: str | Path) -> dict[str, Any]:
-        target = _validate_storage_path(path)
+        from browser_domain_guard import LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN, guard_live_profile_cookie_export
+
+        guard = guard_live_profile_cookie_export(self.mode, "browser.storage_load")
+        if not guard.get("ok"):
+            raise cc.ChaosSecurityError(
+                str(guard.get("error_code") or LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN),
+                "browser.storage_load is forbidden in live_attach mode",
+            )
+        target = self._resolve_storage_target(path)
+        if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
+            res = self._worker_adapter.call("browser.storage_load", {"path": str(target)})
+            self.storage_state_path = target
+            self.last_activity_monotonic = time.monotonic()
+            return res
         state_doc = _load_storage_state_dict(target)
         if self._backend_kind == "shaft-cli":
             if not self.active:
@@ -3258,8 +4241,32 @@ class BrowserSessionManager:
     def close_session(self) -> dict[str, Any]:
         was_active = self.active
         backend = self._backend_kind
-        if backend == "playwright":
+        mode_snapshot = self.mode
+        closed_owned = sorted(self._owned_target_ids)
+        preserved_user = sorted(self._user_target_ids) if mode_snapshot == "live_attach" else []
+        if backend == "playwright-worker" and self._worker_adapter is not None:
+            try:
+                res = self._worker_adapter.call("browser.close", {})
+            except Exception:
+                res = {}
+            self._worker_adapter.close()
+            if self._injected_worker_client is None:
+                self._worker_adapter = None
+            closed_owned = list(res.get("closed_owned_target_ids") or closed_owned)
+            preserved_user = list(res.get("preserved_user_target_ids") or preserved_user)
+        elif backend == "playwright":
             self._teardown_playwright()
+        elif backend == "shaft-mcp" and was_active and self.shaft_client is not None:
+            try:
+                adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
+                adapter.call(
+                    "browser_close",
+                    {"detachOnly": mode_snapshot == "live_attach"},
+                    has_lease=self._has_lease,
+                    blocked_apps=self.blocked_apps,
+                )
+            except Exception:
+                pass
         elif backend == "shaft-cli" and was_active:
             try:
                 self._run_shaft_cli(
@@ -3268,12 +4275,31 @@ class BrowserSessionManager:
                 )
             except Exception:
                 pass
+        if self._trace is not None:
+            try:
+                self._trace.close()
+            except Exception:
+                pass
+            self._trace = None
+        if mode_snapshot == "live_attach":
+            self._mock_tabs = [t for t in self._mock_tabs if not t.get("owned_by_agent")]
+        else:
+            self._mock_tabs.clear()
+        self._owned_target_ids.clear()
         self.active = False
         self.current_url = "about:blank"
         self.dom_state.clear()
         if not self.mock_backend:
             self._backend_kind = ""
-        return {"ok": True, "cmd": "browser.close", "was_active": was_active}
+        return {
+            "ok": True,
+            "cmd": "browser.close",
+            "mode": mode_snapshot,
+            "was_active": was_active,
+            "closed_owned_target_ids": closed_owned,
+            "preserved_user_target_ids": preserved_user,
+            "user_browser_killed": False,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -3577,9 +4603,14 @@ class DesktopBatchExecutor:
             which_fn=which_fn,
             extra_scrub_env=extra_scrub_env,
         )
-        self.browser = BrowserSessionManager(mock_backend=mock_backend, extra_scrub_env=extra_scrub_env)
         self.cli_runner = ScopedCliRunner(allowed_workspace_roots, extra_scrub_env=extra_scrub_env)
         self.allowed_workspace_roots = list(self.cli_runner.allowed_roots)
+        self.browser = BrowserSessionManager(
+            mock_backend=mock_backend,
+            shaft_client=shaft_client,
+            allowed_workspace_roots=self.allowed_workspace_roots,
+            extra_scrub_env=extra_scrub_env,
+        )
         self.acp_runtime = None
         self._active_lease = None
         self._desktop_batch_state: dict[str, Any] = {}
@@ -3837,15 +4868,34 @@ class DesktopBatchExecutor:
     def get_readiness(self) -> dict[str, Any]:
         res = self.ui_adapter.readiness_probe(self.portal_store)
         wayland_info = res.get("wayland") if isinstance(res.get("wayland"), dict) else {}
+        shaft_info = res.get("shaft") if isinstance(res.get("shaft"), dict) else {}
         if self.shaft_client is not None and callable(getattr(self.shaft_client, "readiness_snapshot", None)):
             snap = self.shaft_client.readiness_snapshot()
             if isinstance(snap, dict):
                 res.update(scrub_sensitive_telemetry(snap))
-        res.setdefault("shaft_mcp_connected", False)
+        playwright_avail = bool(shaft_info.get("playwright_available", False))
+        shaft_mcp_inst = bool(res.get("shaft_mcp_installed", shaft_info.get("shaft_mcp_installed", False)))
+        shaft_mcp_conn = bool(res.get("shaft_mcp_connected", False))
+        shaft_cli_inst = bool(shaft_info.get("shaft_cli_installed", False))
+        devtools_present = bool(shaft_info.get("devtools_active_port_present", False))
+        engines = {
+            "playwright": playwright_avail,
+            "shaft-mcp": bool(shaft_mcp_inst or shaft_mcp_conn),
+            "shaft-cli": shaft_cli_inst,
+        }
+        any_engine = any(engines.values())
+        res["playwright_available"] = playwright_avail
+        res["shaft_mcp_installed"] = shaft_mcp_inst
+        res["shaft_mcp_connected"] = shaft_mcp_conn
+        res["devtools_active_port_present"] = devtools_present
+        res["persistent_profiles_ready"] = any_engine
+        res["browser_engines"] = engines
+        res["live_browser_attach_ready"] = bool(
+            res.get("live_browser_attach_ready", False) or (devtools_present and any_engine)
+        )
         res.setdefault("shaft_mcp_version", "")
         res.setdefault("shaft_tool_count", 0)
         res.setdefault("oculix_visual_ready", False)
-        res.setdefault("live_browser_attach_ready", False)
         res.setdefault("wayland_portal_ready", bool(wayland_info.get("restore_token_present", False)))
         if self.ios_companion is not None and callable(getattr(self.ios_companion, "readiness_snapshot", None)):
             ios_snap = self.ios_companion.readiness_snapshot()
@@ -4098,12 +5148,14 @@ class DesktopBatchExecutor:
         if cmd in ("session.open", "start_bg"):
             return {"ok": True, "cmd": cmd, "mode": "headless_desktop_session"}
         if cmd in ("session.close", "stop_bg"):
+            keep_browser = bool(step.get("keep_browser_open", False))
             try:
-                self.browser.close_session()
+                if not keep_browser:
+                    self.browser.close_session()
             finally:
                 if self.guide_hud is not None:
                     self.guide_hud.clear()
-            return {"ok": True, "cmd": cmd, "released": True}
+            return {"ok": True, "cmd": cmd, "released": True, "browser_kept_open": keep_browser}
         if cmd in ("wait_ms", "ui.wait_ms", "ui.wait_idle"):
             ms = max(0, min(5000, int(step.get("ms", step.get("timeout_ms", 50)))))
             if ms > 0:
@@ -4749,14 +5801,35 @@ class DesktopBatchExecutor:
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
+            self.browser.blocked_apps = self.blocked_apps
+            self.browser._has_lease = self._batch_preauthorized
             return self.browser.open_session(
                 headless=bool(step.get("headless", True)),
                 attach_url=str(step.get("attach_url", "")),
+                ws_url=str(step.get("ws_url", "")),
+                mode=str(step.get("mode", "")),
+                engine=str(step.get("engine", "auto")),
+                browser_channel=str(step.get("browser_channel", "auto")),
+                tab_policy=str(step.get("tab_policy", "")),
+                profile_name=str(step.get("profile_name", "")),
+                allowed_domains=step.get("allowed_domains") if isinstance(step.get("allowed_domains"), list) else None,
+                prohibited_domains=step.get("prohibited_domains") if isinstance(step.get("prohibited_domains"), list) else None,
+                session_name=str(step.get("session_name", "")),
+                require_self_healing=bool(step.get("require_self_healing", False)),
+                require_visual_oculix=bool(step.get("require_visual_oculix", False)),
             )
+        if cmd == "browser.tabs":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            self.browser.blocked_apps = self.blocked_apps
+            self.browser._has_lease = self._batch_preauthorized
+            return self.browser.tabs()
         if cmd == "browser.navigate":
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
+            self.browser._has_lease = self._batch_preauthorized
             url = str(step.get("url") or step.get("uri") or "")
             dropped = drop_blocked_host(url, step.get("block_hosts"))
             if dropped:
@@ -4766,21 +5839,86 @@ class DesktopBatchExecutor:
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
+            self.browser._has_lease = self._batch_preauthorized
             return wrap_untrusted_screen_content(
-                self.browser.dom_snapshot(int(step.get("max_elements", 100))),
+                self.browser.dom_snapshot(int(step.get("max_elements", step.get("max_nodes", 100)))),
                 content_origin="browser_dom",
             )
         if cmd == "browser.act":
             blk = self._blocked_app_response(cmd, step)
             if blk is not None:
                 return blk
+            self.browser._has_lease = self._batch_preauthorized
             return self.browser.act(
                 str(step.get("action", "")),
                 selector=str(step.get("selector", "")),
                 value=str(step.get("value", step.get("text", ""))),
+                ref=str(step.get("ref", "")),
+                role=str(step.get("role", "")),
+                name=str(step.get("name", "")),
+                delta_x=int(step.get("delta_x", 0)),
+                delta_y=int(step.get("delta_y", 400)),
                 secret_ref=str(step.get("secret_ref") or step.get("vault_ref") or ""),
                 allowed_origin=str(step.get("allowed_origin") or ""),
             )
+        if cmd == "browser.upload_file":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            self.browser._has_lease = self._batch_preauthorized
+            raw_paths = step.get("paths") if step.get("paths") is not None else step.get("path", "")
+            return self.browser.upload_file(
+                raw_paths,
+                selector=str(step.get("selector", "")),
+                ref=str(step.get("ref", "")),
+                allowed_workspace_roots=self.allowed_workspace_roots,
+            )
+        if cmd == "browser.wait_for":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            self.browser._has_lease = self._batch_preauthorized
+            return self.browser.wait_for(
+                selector=str(step.get("selector", "")),
+                role=str(step.get("role", "")),
+                name=str(step.get("name", "")),
+                url_pattern=str(step.get("url_pattern", "")),
+                network_idle=bool(step.get("network_idle", False)),
+                timeout_ms=int(step.get("timeout_ms", 5_000)),
+            )
+        if cmd == "browser.screenshot":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            self.browser._has_lease = self._batch_preauthorized
+            return self.browser.screenshot(
+                som_boxes=step.get("som_boxes") if isinstance(step.get("som_boxes"), list) else None,
+                cdp_commands=step.get("cdp_commands") if isinstance(step.get("cdp_commands"), list) else None,
+            )
+        if cmd == "browser.storage_save":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            self.browser._has_lease = self._batch_preauthorized
+            return self.browser.storage_save(str(step.get("path") or ""))
+        if cmd == "browser.storage_load":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            self.browser._has_lease = self._batch_preauthorized
+            return self.browser.storage_load(str(step.get("path") or ""))
+        if cmd == "browser.trace_start":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            self.browser._has_lease = self._batch_preauthorized
+            return self.browser.trace_start(str(step.get("out_dir") or ""), str(step.get("name") or "trace"))
+        if cmd == "browser.trace_stop":
+            blk = self._blocked_app_response(cmd, step)
+            if blk is not None:
+                return blk
+            self.browser._has_lease = self._batch_preauthorized
+            return self.browser.trace_stop()
         if cmd in ("file.read", "file.write"):
             from ignore_guard import confine_realpath
             from core.safe_fs import atomic_write_regular_file, read_regular_file
@@ -5224,6 +6362,9 @@ class DesktopBatchExecutor:
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         env_phase = str(envelope_v3.get("phase") or "").strip().upper()
+        keep_browser_open = bool(task_dict.get("keep_browser_open", False)) or (
+            task_dict.get("stop_bg_on_complete") is False
+        )
         stop_bg = bool(
             task_dict.get(
                 "stop_bg_on_complete",
@@ -5233,6 +6374,7 @@ class DesktopBatchExecutor:
                 or ("waves" in task_dict),
             )
         )
+        stop_bg_step: dict[str, Any] = {"cmd": "stop_bg", "keep_browser_open": True} if keep_browser_open else {"cmd": "stop_bg"}
         if env_phase == "INVESTIGATE":
             cc.validate_phase0_investigate_steps(task_dict, slot="desktop")
             steps = task_dict.get("steps") if isinstance(task_dict.get("steps"), list) else (
@@ -5251,8 +6393,8 @@ class DesktopBatchExecutor:
             finally:
                 self._batch_preauthorized = prev_leased
                 self._batch_start_epoch = prev_epoch
-                if stop_bg:
-                    stop_res = self.execute_step({"cmd": "stop_bg"})
+                if stop_bg or keep_browser_open:
+                    stop_res = self.execute_step(stop_bg_step)
                     teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
             all_ok = all(not isinstance(r, dict) or r.get("ok") is not False for r in results)
             return {
@@ -5292,7 +6434,7 @@ class DesktopBatchExecutor:
             finally:
                 self._batch_preauthorized = prev_leased
                 self._batch_start_epoch = prev_epoch
-                stop_res = self.execute_step({"cmd": "stop_bg"})
+                stop_res = self.execute_step(stop_bg_step)
                 teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
             return {
                 "ok": not aborted,
@@ -5358,7 +6500,7 @@ class DesktopBatchExecutor:
             finally:
                 self._batch_preauthorized = prev_leased
                 self._batch_start_epoch = prev_epoch
-                stop_res = self.execute_step({"cmd": "stop_bg"})
+                stop_res = self.execute_step(stop_bg_step)
                 teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
             return {
                 "ok": bool(rep["ok"]),
@@ -5435,8 +6577,8 @@ class DesktopBatchExecutor:
         finally:
             self._batch_preauthorized = prev_leased
             self._batch_start_epoch = prev_epoch
-            if stop_bg:
-                stop_res = self.execute_step({"cmd": "stop_bg"})
+            if stop_bg or keep_browser_open:
+                stop_res = self.execute_step(stop_bg_step)
                 teardown_stop_bg_verified = isinstance(stop_res, dict) and stop_res.get("ok") is not False
         status = "error" if not all_ok else ("COMPLETED_WITH_SKIPS" if unexpected_findings else "completed")
         return {
