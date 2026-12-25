@@ -139,6 +139,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/exploratory_seed_guard.py",
     "core/nvme_kv_slot_guard.py",
     "core/voice_worker_and_mcp_guard.py",
+    "core/codegraph_phase0_guard.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (

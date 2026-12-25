@@ -136,6 +136,7 @@ RUNTIME_PYTHON_FILES = (
     "core/exploratory_seed_guard.py",
     "core/nvme_kv_slot_guard.py",
     "core/voice_worker_and_mcp_guard.py",
+    "core/codegraph_phase0_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
