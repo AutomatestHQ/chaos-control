@@ -998,3 +998,171 @@ print(json.dumps({"pre_ids": pre_ids, "post_ids": post_ids, "raw_hits": raw_hits
         self.assertEqual(non_contig_rep["error_code"], "HUD_EXCLUSION_INCOMPLETE", non_contig_rep)
         with self.assertRaises(ValueError):
             capture_driver.CaptureDriver(hud_rects=[(0, 0, 10)])  # type: ignore[list-item]
+
+    @unittest.skipUnless(shutil.which("xvfb-run"), "xvfb-run required")
+    def test_xvfb_batched_xcb_discovery_ewmh_and_nested_and_fallback(self) -> None:
+        script = r'''
+import ctypes, ctypes.util, json, sys
+sys.path.insert(0, "desktop-agent")
+import capture_driver
+from capture_driver import discover_x11_hud_ids
+
+x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11"))
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XDefaultScreen.restype = ctypes.c_int
+x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+x11.XRootWindow.restype = ctypes.c_ulong
+x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+x11.XCreateSimpleWindow.restype = ctypes.c_ulong
+x11.XCreateSimpleWindow.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+    ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong,
+]
+x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
+x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XInternAtom.restype = ctypes.c_ulong
+x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x11.XChangeProperty.argtypes = [
+    ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+]
+x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+dpy = x11.XOpenDisplay(None)
+root = x11.XRootWindow(dpy, x11.XDefaultScreen(dpy))
+
+# 1. Create a reparented-style depth-2 HUD window inside a WM frame + a direct root HUD window.
+frame = x11.XCreateSimpleWindow(dpy, root, 0, 0, 128, 128, 0, 0, 0)
+nested_hud = x11.XCreateSimpleWindow(dpy, frame, 0, 0, 64, 64, 0, 0, 0xFF00FF)
+direct_hud = x11.XCreateSimpleWindow(dpy, root, 140, 0, 64, 64, 0, 0, 0xFF00FF)
+x11.XStoreName(dpy, nested_hud, b"ChaosControl HUD")
+x11.XStoreName(dpy, direct_hud, b"hud-pill")
+x11.XMapRaised(dpy, frame)
+x11.XMapRaised(dpy, nested_hud)
+x11.XMapRaised(dpy, direct_hud)
+x11.XSync(dpy, 0)
+
+# Non-EWMH path (pipelined XCB full-tree BFS) must find both nested and direct HUDs.
+bfs_ids = sorted(discover_x11_hud_ids())
+conn = capture_driver._get_x11_conn()
+used_xcb = conn.get("xcb_conn") is not None
+
+# 2. Populate _NET_CLIENT_LIST on root with nested_hud (simulating EWMH WM reparenting).
+# Batched EWMH + direct root children path must still find BOTH nested_hud and direct_hud.
+atom_cl = x11.XInternAtom(dpy, b"_NET_CLIENT_LIST", 0)
+xa_window = 33
+arr = (ctypes.c_ulong * 1)(nested_hud)
+x11.XChangeProperty(dpy, root, atom_cl, xa_window, 32, 0, arr, 1)
+x11.XSync(dpy, 0)
+ewmh_ids = sorted(discover_x11_hud_ids())
+
+# 3. Verify Xlib fallback matches when xcb_conn is absent.
+saved_xcb = conn["xcb_conn"]
+conn["xcb_conn"] = None
+try:
+    xlib_ids = sorted(discover_x11_hud_ids())
+finally:
+    conn["xcb_conn"] = saved_xcb
+
+print(json.dumps({
+    "used_xcb": used_xcb,
+    "expected": sorted([str(nested_hud), str(direct_hud)]),
+    "bfs_ids": bfs_ids,
+    "ewmh_ids": ewmh_ids,
+    "xlib_ids": xlib_ids,
+}))
+'''
+        proc = subprocess.run(
+            ["xvfb-run", "-a", sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["used_xcb"], data)
+        self.assertEqual(data["bfs_ids"], data["expected"], data)
+        self.assertEqual(data["ewmh_ids"], data["expected"], data)
+        self.assertEqual(data["xlib_ids"], data["expected"], data)
+
+    def test_xcb_connection_error_fails_closed(self) -> None:
+        import ctypes
+        import os
+        from unittest import mock
+
+        class _BrokenXcb:
+            def __init__(self, *, root_reply: object = None, conn_err: int = 1) -> None:
+                self._root_reply = root_reply
+                self._conn_err = conn_err
+
+            def xcb_get_property(self, *_a):
+                return capture_driver._XcbCookie(1)
+
+            def xcb_query_tree(self, *_a):
+                return capture_driver._XcbCookie(2)
+
+            def xcb_flush(self, *_a):
+                return 0
+
+            def xcb_get_property_reply(self, *_a):
+                return None
+
+            def xcb_get_property_value(self, *_a):
+                return None
+
+            def xcb_query_tree_reply(self, *_a):
+                return self._root_reply
+
+            def xcb_query_tree_children(self, *_a):
+                return None
+
+            def xcb_connection_has_error(self, *_a):
+                return self._conn_err
+
+            def xcb_disconnect(self, *_a):
+                return None
+
+        class _FakeLibc:
+            def free(self, *_a):
+                return None
+
+        # Case 1: NULL root xcb_query_tree_reply fails closed.
+        broken_null_root = {
+            "x11": mock.MagicMock(),
+            "display": 1,
+            "screen": 0,
+            "root": 1,
+            "display_name": ":99",
+            "xcb": _BrokenXcb(root_reply=None, conn_err=0),
+            "libc": _FakeLibc(),
+            "xcb_conn": 12345,
+            "atom_net_client_list": 556,
+            "atom_net_client_list_stacking": 557,
+        }
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver, "_get_x11_conn", return_value=broken_null_root
+        ), mock.patch.object(capture_driver, "_close_x11_conn"):
+            with self.assertRaises(RuntimeError) as null_err:
+                capture_driver.discover_x11_hud_ids()
+            self.assertIn("xcb_query_tree(root) failed", str(null_err.exception))
+            rep = capture_driver.CaptureDriver(backend="x11-mit-shm").capture()
+        self.assertFalse(rep["ok"], rep)
+        self.assertEqual(rep["error_code"], "HUD_EXCLUSION_INCOMPLETE", rep)
+
+        # Case 2: Non-NULL root reply with xcb_connection_has_error() != 0 fails closed.
+        empty_root_reply = ctypes.pointer(capture_driver._XcbQueryTreeReply(children_len=0))
+        broken_conn_err = {
+            **broken_null_root,
+            "xcb": _BrokenXcb(root_reply=empty_root_reply, conn_err=1),
+        }
+        with mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False), mock.patch.object(
+            capture_driver, "_get_x11_conn", return_value=broken_conn_err
+        ), mock.patch.object(capture_driver, "_close_x11_conn"):
+            with self.assertRaises(RuntimeError) as conn_err:
+                capture_driver.discover_x11_hud_ids()
+            self.assertIn("XCB connection error", str(conn_err.exception))
+            rep2 = capture_driver.CaptureDriver(backend="x11-mit-shm").capture()
+        self.assertFalse(rep2["ok"], rep2)
+        self.assertEqual(rep2["error_code"], "HUD_EXCLUSION_INCOMPLETE", rep2)

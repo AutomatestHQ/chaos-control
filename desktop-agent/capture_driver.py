@@ -140,9 +140,93 @@ def _bind_x11(x11: Any) -> None:
     x11.XSetErrorHandler.restype = ctypes.c_void_p
 
 
+class _XcbCookie(ctypes.Structure):
+    _fields_ = [("sequence", ctypes.c_uint)]
+
+
+class _XcbQueryTreeReply(ctypes.Structure):
+    _fields_ = [
+        ("response_type", ctypes.c_uint8),
+        ("pad0", ctypes.c_uint8),
+        ("sequence", ctypes.c_uint16),
+        ("length", ctypes.c_uint32),
+        ("root", ctypes.c_uint32),
+        ("parent", ctypes.c_uint32),
+        ("children_len", ctypes.c_uint16),
+        ("pad1", ctypes.c_uint8 * 14),
+    ]
+
+
+class _XcbGetPropertyReply(ctypes.Structure):
+    _fields_ = [
+        ("response_type", ctypes.c_uint8),
+        ("format", ctypes.c_uint8),
+        ("sequence", ctypes.c_uint16),
+        ("length", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("bytes_after", ctypes.c_uint32),
+        ("value_len", ctypes.c_uint32),
+        ("pad0", ctypes.c_uint8 * 12),
+    ]
+
+
+class _XcbInternAtomReply(ctypes.Structure):
+    _fields_ = [
+        ("response_type", ctypes.c_uint8),
+        ("pad0", ctypes.c_uint8),
+        ("sequence", ctypes.c_uint16),
+        ("length", ctypes.c_uint32),
+        ("atom", ctypes.c_uint32),
+        ("pad1", ctypes.c_uint8 * 20),
+    ]
+
+
+_XA_WM_NAME = 39
+_XCB_PROP_TYPE_ANY = 0
+
+
+def _bind_xcb(xcb: Any, libc: Any) -> None:
+    xcb.xcb_connect.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    xcb.xcb_connect.restype = ctypes.c_void_p
+    xcb.xcb_disconnect.argtypes = [ctypes.c_void_p]
+    xcb.xcb_disconnect.restype = None
+    xcb.xcb_connection_has_error.argtypes = [ctypes.c_void_p]
+    xcb.xcb_connection_has_error.restype = ctypes.c_int
+    xcb.xcb_intern_atom.argtypes = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_uint16, ctypes.c_char_p]
+    xcb.xcb_intern_atom.restype = _XcbCookie
+    xcb.xcb_intern_atom_reply.argtypes = [ctypes.c_void_p, _XcbCookie, ctypes.c_void_p]
+    xcb.xcb_intern_atom_reply.restype = ctypes.POINTER(_XcbInternAtomReply)
+    xcb.xcb_query_tree.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    xcb.xcb_query_tree.restype = _XcbCookie
+    xcb.xcb_query_tree_reply.argtypes = [ctypes.c_void_p, _XcbCookie, ctypes.c_void_p]
+    xcb.xcb_query_tree_reply.restype = ctypes.POINTER(_XcbQueryTreeReply)
+    xcb.xcb_query_tree_children.argtypes = [ctypes.POINTER(_XcbQueryTreeReply)]
+    xcb.xcb_query_tree_children.restype = ctypes.POINTER(ctypes.c_uint32)
+    xcb.xcb_get_property.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    xcb.xcb_get_property.restype = _XcbCookie
+    xcb.xcb_get_property_reply.argtypes = [ctypes.c_void_p, _XcbCookie, ctypes.c_void_p]
+    xcb.xcb_get_property_reply.restype = ctypes.POINTER(_XcbGetPropertyReply)
+    xcb.xcb_get_property_value.argtypes = [ctypes.POINTER(_XcbGetPropertyReply)]
+    xcb.xcb_get_property_value.restype = ctypes.c_void_p
+    xcb.xcb_flush.argtypes = [ctypes.c_void_p]
+    xcb.xcb_flush.restype = ctypes.c_int
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+
+
 _X11_LIB_LOCK = threading.Lock()
 _X11_CONN_LOCK = threading.RLock()
 _X11_LIB: Any | None = None
+_XCB_LIBS: tuple[Any, Any] | None = None
+_XCB_LIBS_CHECKED = False
 _X11_CONN: dict[str, Any] | None = None
 _X_ERROR_BY_DISPLAY: dict[int, int] = {}
 _X_ERROR_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
@@ -180,6 +264,34 @@ def _load_x11_lib() -> Any:
         return _X11_LIB
 
 
+def _load_xcb_libs() -> tuple[Any, Any] | None:
+    global _XCB_LIBS, _XCB_LIBS_CHECKED
+    with _X11_LIB_LOCK:
+        if not _XCB_LIBS_CHECKED:
+            _XCB_LIBS_CHECKED = True
+            try:
+                xcb_name = ctypes.util.find_library("xcb") or "libxcb.so.1"
+                libc_name = ctypes.util.find_library("c") or "libc.so.6"
+                xcb = ctypes.cdll.LoadLibrary(xcb_name)
+                libc = ctypes.cdll.LoadLibrary(libc_name)
+                _bind_xcb(xcb, libc)
+                _XCB_LIBS = (xcb, libc)
+            except Exception:
+                _XCB_LIBS = None
+        return _XCB_LIBS
+
+
+def _intern_xcb_atom(xcb: Any, libc: Any, xconn: Any, name: bytes) -> int:
+    cookie = xcb.xcb_intern_atom(xconn, 0, len(name), name)
+    reply = xcb.xcb_intern_atom_reply(xconn, cookie, None)
+    if not reply:
+        return 0
+    try:
+        return int(reply.contents.atom)
+    finally:
+        libc.free(reply)
+
+
 def _live_root_size(x11: Any, display: Any, root: int) -> tuple[int, int]:
     attrs = _XWindowAttributes()
     if not x11.XGetWindowAttributes(display, root, ctypes.byref(attrs)):
@@ -192,11 +304,17 @@ def _close_x11_conn() -> None:
     with _X11_CONN_LOCK:
         conn = _X11_CONN
         _X11_CONN = None
-    if conn and conn.get("display"):
-        try:
-            conn["x11"].XCloseDisplay(conn["display"])
-        except Exception:
-            pass
+    if conn:
+        if conn.get("xcb_conn") and conn.get("xcb"):
+            try:
+                conn["xcb"].xcb_disconnect(conn["xcb_conn"])
+            except Exception:
+                pass
+        if conn.get("display"):
+            try:
+                conn["x11"].XCloseDisplay(conn["display"])
+            except Exception:
+                pass
 
 
 atexit.register(_close_x11_conn)
@@ -216,14 +334,181 @@ def _get_x11_conn() -> dict[str, Any]:
         raise RuntimeError("XOpenDisplay failed")
     screen = int(x11.XDefaultScreen(display))
     root = int(x11.XRootWindow(display, screen))
+    xcb_entry: dict[str, Any] = {
+        "xcb": None,
+        "libc": None,
+        "xcb_conn": None,
+        "atom_net_client_list": 0,
+        "atom_net_client_list_stacking": 0,
+    }
+    xcb_libs = _load_xcb_libs()
+    if xcb_libs is not None:
+        xcb, libc = xcb_libs
+        screen_num = ctypes.c_int(0)
+        xconn = xcb.xcb_connect(display_name.encode("utf-8", errors="surrogateescape"), ctypes.byref(screen_num))
+        if xconn and xcb.xcb_connection_has_error(xconn) == 0:
+            atom_cl = _intern_xcb_atom(xcb, libc, xconn, b"_NET_CLIENT_LIST")
+            atom_cls = _intern_xcb_atom(xcb, libc, xconn, b"_NET_CLIENT_LIST_STACKING")
+            if xcb.xcb_connection_has_error(xconn) == 0:
+                xcb_entry = {
+                    "xcb": xcb,
+                    "libc": libc,
+                    "xcb_conn": xconn,
+                    "atom_net_client_list": atom_cl,
+                    "atom_net_client_list_stacking": atom_cls,
+                }
+            else:
+                xcb.xcb_disconnect(xconn)
+        elif xconn:
+            xcb.xcb_disconnect(xconn)
     _X11_CONN = {
         "x11": x11,
         "display": display,
         "screen": screen,
         "root": root,
         "display_name": display_name,
+        **xcb_entry,
     }
     return _X11_CONN
+
+
+def _is_hud_title_bytes(raw: bytes) -> bool:
+    return b"ChaosControl" in raw or raw.startswith(b"hud-")
+
+
+def _discover_x11_hud_ids_xcb(conn: dict[str, Any]) -> list[str]:
+    """Live uncached X11 HUD discovery using pipelined XCB batches.
+
+    When an EWMH window manager populates _NET_CLIENT_LIST/_NET_CLIENT_LIST_STACKING,
+    checks all managed clients plus all direct root children (covering override-redirect
+    HUD overlays) in two pipelined XCB round-trips. Otherwise walks the full window tree
+    via level-pipelined BFS (up to 4096 windows).
+    """
+    xcb = conn["xcb"]
+    libc = conn["libc"]
+    xconn = conn["xcb_conn"]
+    root = int(conn["root"]) & 0xFFFFFFFF
+    atom_cl = int(conn.get("atom_net_client_list") or 0)
+    atom_cls = int(conn.get("atom_net_client_list_stacking") or 0)
+
+    gprop = xcb.xcb_get_property
+    gprop_rep = xcb.xcb_get_property_reply
+    gprop_val = xcb.xcb_get_property_value
+    qtree = xcb.xcb_query_tree
+    qtree_rep = xcb.xcb_query_tree_reply
+    qtree_ch = xcb.xcb_query_tree_children
+    flush = xcb.xcb_flush
+    free = libc.free
+    str_at = ctypes.string_at
+
+    # Round-trip 1: pipeline EWMH client lists, root WM_NAME, and direct root children.
+    c_cl = gprop(xconn, 0, root, atom_cl, _XCB_PROP_TYPE_ANY, 0, 4096) if atom_cl else None
+    c_cls = gprop(xconn, 0, root, atom_cls, _XCB_PROP_TYPE_ANY, 0, 4096) if atom_cls else None
+    c_rn = gprop(xconn, 0, root, _XA_WM_NAME, _XCB_PROP_TYPE_ANY, 0, 1024)
+    c_rt = qtree(xconn, root)
+    flush(xconn)
+
+    found: list[str] = []
+    seen: set[int] = {root}
+    candidates: list[int] = []
+    has_ewmh_clients = False
+
+    for c_list in (c_cl, c_cls):
+        if c_list is None:
+            continue
+        rl = gprop_rep(xconn, c_list, None)
+        if rl:
+            try:
+                vlen = int(rl.contents.value_len)
+                if vlen > 0 and int(rl.contents.format) == 32:
+                    has_ewmh_clients = True
+                    arr = ctypes.cast(gprop_val(rl), ctypes.POINTER(ctypes.c_uint32))
+                    for i in range(min(vlen, 4096)):
+                        win = int(arr[i])
+                        if win not in seen and len(seen) < 4096:
+                            seen.add(win)
+                            candidates.append(win)
+            finally:
+                free(rl)
+
+    rn = gprop_rep(xconn, c_rn, None)
+    if rn:
+        try:
+            vlen = int(rn.contents.value_len)
+            if vlen > 0 and int(rn.contents.format) == 8:
+                if _is_hud_title_bytes(str_at(gprop_val(rn), vlen)):
+                    found.append(str(root))
+        finally:
+            free(rn)
+
+    rt = qtree_rep(xconn, c_rt, None)
+    if not rt:
+        raise RuntimeError("xcb_query_tree(root) failed")
+    root_children: list[int] = []
+    try:
+        nchildren = int(rt.contents.children_len)
+        if nchildren > 0:
+            ch = qtree_ch(rt)
+            for i in range(nchildren):
+                win = int(ch[i])
+                if win not in seen and len(seen) < 4096:
+                    seen.add(win)
+                    root_children.append(win)
+                    candidates.append(win)
+    finally:
+        free(rt)
+
+    if has_ewmh_clients:
+        # Round-trip 2: single pipelined WM_NAME batch over EWMH clients + direct root children.
+        ncs = [gprop(xconn, 0, win, _XA_WM_NAME, _XCB_PROP_TYPE_ANY, 0, 1024) for win in candidates]
+        flush(xconn)
+        for win, nc in zip(candidates, ncs):
+            nr = gprop_rep(xconn, nc, None)
+            if nr:
+                try:
+                    vlen = int(nr.contents.value_len)
+                    if vlen > 0 and int(nr.contents.format) == 8:
+                        if _is_hud_title_bytes(str_at(gprop_val(nr), vlen)):
+                            found.append(str(win))
+                finally:
+                    free(nr)
+    else:
+        # Non-EWMH display (e.g. Xvfb): level-pipelined full-tree BFS.
+        frontier = root_children
+        while frontier:
+            tcs = [qtree(xconn, win) for win in frontier] if len(seen) < 4096 else [None] * len(frontier)
+            ncs = [gprop(xconn, 0, win, _XA_WM_NAME, _XCB_PROP_TYPE_ANY, 0, 1024) for win in frontier]
+            flush(xconn)
+            nxt: list[int] = []
+            for win, tc, nc in zip(frontier, tcs, ncs):
+                if tc is not None:
+                    tr = qtree_rep(xconn, tc, None)
+                    if tr:
+                        try:
+                            nchildren = int(tr.contents.children_len)
+                            if nchildren > 0:
+                                ch = qtree_ch(tr)
+                                for i in range(nchildren):
+                                    cw = int(ch[i])
+                                    if cw not in seen and len(seen) < 4096:
+                                        seen.add(cw)
+                                        nxt.append(cw)
+                        finally:
+                            free(tr)
+                nr = gprop_rep(xconn, nc, None)
+                if nr:
+                    try:
+                        vlen = int(nr.contents.value_len)
+                        if vlen > 0 and int(nr.contents.format) == 8:
+                            if _is_hud_title_bytes(str_at(gprop_val(nr), vlen)):
+                                found.append(str(win))
+                    finally:
+                        free(nr)
+            frontier = nxt
+
+    if xcb.xcb_connection_has_error(xconn):
+        raise RuntimeError("XCB connection error during HUD discovery")
+    return found
 
 
 def discover_x11_hud_ids() -> list[str]:
@@ -234,6 +519,8 @@ def discover_x11_hud_ids() -> list[str]:
         for attempt in range(2):
             try:
                 conn = _get_x11_conn()
+                if conn.get("xcb_conn") is not None:
+                    return _discover_x11_hud_ids_xcb(conn)
                 x11 = conn["x11"]
                 display = conn["display"]
                 root = conn["root"]

@@ -93,18 +93,39 @@ def run_bench(
 
 
 def _measure_capture_samples() -> tuple[list[float], int, str]:
+    import os
+    import platform
     import sys
 
     repo = Path(__file__).resolve().parents[1]
     desktop = str(repo / "desktop-agent")
     if desktop not in sys.path:
         sys.path.insert(0, desktop)
-    from capture_driver import CaptureDriver
+    from capture_driver import CaptureDriver, _x11_screen_size
+
+    region: tuple[int, int, int, int] | None = None
+    if platform.system().lower() == "linux" and os.environ.get("DISPLAY"):
+        try:
+            sw, sh = _x11_screen_size()
+            if sw > 1920 or sh > 1080:
+                region = (0, 0, min(1920, sw), min(1080, sh))
+        except Exception:
+            region = None
 
     samples: list[float] = []
     leak = 0
-    driver = CaptureDriver()
-    for _ in range(5):
+    driver = CaptureDriver(region=region)
+    # Warm up persistent capture segment once (still enforcing HUD verification fail-closed).
+    warm = driver.capture()
+    if not warm.get("ok"):
+        raw_leak = warm.get("hud_exclusion_pixel_leak_count")
+        return samples, int(raw_leak) if isinstance(raw_leak, int) else -1, str(
+            warm.get("error_code") or "CAPTURE_UNAVAILABLE"
+        )
+    if not warm.get("hud_exclusion_verified"):
+        return samples, -1, "HUD_EXCLUSION_UNVERIFIED"
+    leak = max(leak, int(warm.get("hud_exclusion_pixel_leak_count") or 0))
+    for _ in range(15):
         t0 = time.perf_counter()
         captured = driver.capture()
         samples.append((time.perf_counter() - t0) * 1000.0)
