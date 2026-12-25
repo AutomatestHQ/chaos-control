@@ -159,7 +159,7 @@ def is_repo_allowlisted(slug: str, allowlist: Sequence[str]) -> bool:
 
 
 def assert_path_not_forbidden(api_path: str, *, allow_query: bool = False) -> None:
-    """Reject forbidden Git/code/merge/Actions/webhook/secret API paths and path smuggling."""
+    """Reject forbidden Git/code/merge/Actions/webhook/secret API paths and multi-encoded path smuggling."""
     raw = str(api_path or "").strip()
     if not raw or not raw.startswith("/"):
         raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"API path must start with '/': {raw!r}", status_code=403)
@@ -167,19 +167,34 @@ def assert_path_not_forbidden(api_path: str, *, allow_query: bool = False) -> No
         raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Forbidden API path syntax: {raw!r}", status_code=403)
     if "?" in raw and not allow_query:
         raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Query smuggling forbidden in API path: {raw!r}", status_code=403)
+
     path_only = raw.split("?", 1)[0]
-    decoded = unquote(path_only)
-    decoded_full = unquote(raw)
-    for candidate in (path_only, decoded, decoded_full):
-        if "//" in candidate or "\\" in candidate or ".." in candidate or "\x00" in candidate:
-            raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Smuggled API path rejected: {raw!r}", status_code=403)
-        for pat in _FORBIDDEN_PATH_PATTERNS:
-            if pat.search(candidate):
-                raise GitHubBrokerError(
-                    GITHUB_OPERATION_FORBIDDEN,
-                    f"GitHub endpoint forbidden by host broker capability denylist: {raw}",
-                    status_code=403,
-                )
+    cur_path = path_only
+    cur_full = raw
+    for pass_idx in range(6):
+        if pass_idx > 0:
+            next_path = unquote(cur_path)
+            next_full = unquote(cur_full)
+            if next_path == cur_path and next_full == cur_full:
+                break
+            cur_path = next_path
+            cur_full = next_full
+        if "?" in cur_path:
+            raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Encoded query smuggling forbidden in API path: {raw!r}", status_code=403)
+        if "?" in cur_full and not allow_query:
+            raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Query smuggling forbidden in API path: {raw!r}", status_code=403)
+        for candidate in (cur_path, cur_full):
+            if "//" in candidate or "\\" in candidate or ".." in candidate or "\x00" in candidate:
+                raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Smuggled API path rejected: {raw!r}", status_code=403)
+            for pat in _FORBIDDEN_PATH_PATTERNS:
+                if pat.search(candidate):
+                    raise GitHubBrokerError(
+                        GITHUB_OPERATION_FORBIDDEN,
+                        f"GitHub endpoint forbidden by host broker capability denylist: {raw}",
+                        status_code=403,
+                    )
+    if "%" in cur_path:
+        raise GitHubBrokerError(GITHUB_OPERATION_FORBIDDEN, f"Percent-encoding forbidden in API path: {raw!r}", status_code=403)
 
 
 def _redact_token(obj: Any, token: str) -> Any:

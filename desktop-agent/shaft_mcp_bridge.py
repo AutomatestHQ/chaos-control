@@ -3917,8 +3917,7 @@ class DesktopBatchExecutor:
         prev_leased = self._batch_preauthorized
         prev_active_lease = self._active_lease
         self._batch_preauthorized = is_leased
-        if campaign_lease is not None:
-            self._active_lease = campaign_lease
+        self._active_lease = campaign_lease
         try:
             return self.execute_step(step)
         finally:
@@ -4903,6 +4902,8 @@ class DesktopBatchExecutor:
         step: dict[str, Any],
     ) -> tuple[dict[str, Any] | None, Any]:
         """Convert active verified envelope/RPC lease into a fail-closed GitHubHostBroker lease + verifier."""
+        if not bool(getattr(self, "_batch_preauthorized", False)):
+            return None, None
         active = getattr(self, "_active_lease", None)
         if active is None:
             return None, None
@@ -5207,7 +5208,21 @@ class DesktopBatchExecutor:
         from core.campaign_runner import enforce_upfront_lease_admission
 
         enforce_upfront_lease_admission(task_dict)
+        prev_active_lease = self._active_lease
         self._active_lease = lease
+        try:
+            return self._execute_verified_envelope_v3_body(task_dict, lease, envelope_v3, now_ms=now_ms)
+        finally:
+            self._active_lease = prev_active_lease
+
+    def _execute_verified_envelope_v3_body(
+        self,
+        task_dict: dict[str, Any],
+        lease: Any,
+        envelope_v3: dict[str, Any],
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
         env_phase = str(envelope_v3.get("phase") or "").strip().upper()
         stop_bg = bool(
             task_dict.get(

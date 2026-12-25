@@ -24,7 +24,11 @@ UNPINNED_SKILL_EXEC_FORBIDDEN = "UNPINNED_SKILL_EXEC_FORBIDDEN"
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _VALID_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _SKILL_SCRIPT_PATH_RE = re.compile(
-    r"""(?:^|[\s'"=/;|&(`])(\.(?:agents|claude|cursor|codex|grok|opencode))/skills/([^/\s'";|&)`]+)/scripts/""",
+    r"""(?:^|[\s'"=/;|&(`])(\.(?:agents|claude|cursor|codex|grok|opencode))/(skills)/([^/\s'";|&)`]+)/(scripts)/""",
+    re.IGNORECASE,
+)
+_HARNESS_DIR_REF_RE = re.compile(
+    r"""(?:^|[\s'"=/;|&(`])(\.(?:agents|claude|cursor|codex|grok|opencode)/[^\s'";|&)`]*)""",
     re.IGNORECASE,
 )
 _EXCLUDE_ROOT_FILES = frozenset({"metadata.json"})
@@ -37,7 +41,10 @@ class SkillHashIntegrityError(ValueError):
 
 def _normalize_command_paths(command_text: str) -> str:
     norm = (command_text or "").replace("\\", "/")
-    return re.sub(r"/+", "/", norm)
+    norm = re.sub(r"/+", "/", norm)
+    while "/./" in norm:
+        norm = norm.replace("/./", "/")
+    return norm
 
 
 def compute_skill_folder_hash_v2(skill_dir: Path, boundary_root: Path | None = None) -> str:
@@ -115,10 +122,32 @@ def verify_skill_script_invocation(command_text: str, workspace_root: Path | Non
     """Fail closed (403 UNPINNED_SKILL_EXEC_FORBIDDEN) if command invokes an unpinned/drifted skill script."""
     normalized_cmd = _normalize_command_paths(command_text)
     raw_matches = _SKILL_SCRIPT_PATH_RE.findall(normalized_cmd)
+    harness_refs = _HARNESS_DIR_REF_RE.findall(normalized_cmd)
+    for ref in harness_refs:
+        low_ref = ref.lower()
+        if ".." in ref.split("/") or "/scripts/" in low_ref:
+            if not _SKILL_SCRIPT_PATH_RE.search(f" {ref}"):
+                return {
+                    "ok": False,
+                    "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
+                    "reason": f"malformed_or_traversal_skill_script_path:{ref}",
+                    "checked_skills": [],
+                    "max_approvals": 1,
+                }
     if not raw_matches:
         return {"ok": True, "checked_skills": [], "max_approvals": 1}
 
-    invocations = sorted({(h_dir.lower(), slug) for h_dir, slug in raw_matches})
+    for h_dir, skills_seg, slug, scripts_seg in raw_matches:
+        if h_dir != h_dir.lower() or skills_seg != "skills" or scripts_seg != "scripts":
+            return {
+                "ok": False,
+                "error_code": UNPINNED_SKILL_EXEC_FORBIDDEN,
+                "reason": f"non_canonical_skill_path_case:{h_dir}/{skills_seg}/{slug}/{scripts_seg}",
+                "checked_skills": sorted({m[2] for m in raw_matches}),
+                "max_approvals": 1,
+            }
+
+    invocations = sorted({(h_dir, slug) for h_dir, _sk, slug, _sc in raw_matches})
     slugs = sorted({slug for _h, slug in invocations})
     if workspace_root is None:
         return {

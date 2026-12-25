@@ -104,10 +104,14 @@ class VoicePttZeroVramTests(unittest.TestCase):
             )
         self.assertEqual(no_cap.exception.code, PTT_HARDWARE_ORIGIN_REQUIRED)
 
-        # P1-7: per-frame 64 KiB cap & cumulative 16 MiB cap
+        # P1-7 & P2-1: non-bytes rejected, per-frame 64 KiB cap (checked before copy) & cumulative 16 MiB cap
         bridge.on_keydown(HardwareKeyEvent("keydown", "F13", True, 1, "win-a"))
+        for bad_chunk in ("not-bytes", 123, [1, 2, 3]):
+            with self.assertRaises(VoicePttError) as inv_frame:
+                bridge.push_audio_frame(bad_chunk)  # type: ignore[arg-type]
+            self.assertEqual(inv_frame.exception.code, "PTT_AUDIO_FRAME_INVALID")
         with self.assertRaises(VoicePttError) as big_frame:
-            bridge.push_audio_frame(b"\x01" * (64 * 1024 + 1))
+            bridge.push_audio_frame(bytearray(64 * 1024 + 1))
         self.assertEqual(big_frame.exception.code, "PTT_AUDIO_FRAME_TOO_LARGE")
 
         # Cumulative 16 MiB cap (256 * 64 KiB = 16 MiB -> 257th frame denied)

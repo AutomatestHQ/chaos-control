@@ -110,8 +110,10 @@ def _strip_sql_comments_and_literals(sql: str) -> tuple[str, str | None]:
             out.append(" ")
             continue
         if ch == "/" and nxt == "*":
-            if i + 2 < n and sql[i + 2] == "!":
-                return "", "SQL executable comment '/*!' forbidden"
+            if (i + 2 < n and sql[i + 2] == "!") or (
+                i + 3 < n and sql[i + 2] in ("M", "m") and sql[i + 3] == "!"
+            ):
+                return "", "SQL executable comment ('/*!' or '/*M!') forbidden"
             end = sql.find("*/", i + 2)
             if end < 0:
                 return "", "Unclosed SQL block comment"
@@ -333,7 +335,7 @@ def verify_scripted_shaft_batch(
         tool_name = str(call.get("tool") or call.get("tool_name") or call.get("name") or "").strip()
         if not tool_name:
             raise LeaseVerificationError(UNLEASED_MUTATION_FORBIDDEN, f"Missing tool name at index {idx}")
-        if "arguments" in call and "args" in call and call.get("arguments") is not None and call.get("args") is not None:
+        if "arguments" in call and "args" in call:
             raise LeaseVerificationError(UNLEASED_MUTATION_FORBIDDEN, f"Ambiguous args+arguments at index {idx}")
         raw_args = call["arguments"] if "arguments" in call else call.get("args")
         if raw_args is None:

@@ -151,6 +151,8 @@ class KernelSandbox19GhsaTests(unittest.TestCase):
             "SELECT load_extension('/tmp/x.so')",
             "EXPLAIN ANALYZE SELECT 1",
             "SELECT /*!50000 1 */",
+            "SELECT /*M!100001 1 */",
+            "SELECT /*m!100001 1 */",
             "SELECT 1; SELECT 2",
         ):
             with self.assertRaises(LeaseVerificationError, msg=bad_sql_q) as bad_sql:
@@ -161,9 +163,14 @@ class KernelSandbox19GhsaTests(unittest.TestCase):
                 )
             self.assertEqual(bad_sql.exception.code, UNLEASED_MUTATION_FORBIDDEN)
 
-        # Non-mapping args rejected fail closed
+        # Non-mapping args & dual-key args+arguments (even when one is None) rejected fail closed (P1-3)
         with self.assertRaises(LeaseVerificationError):
             verify_scripted_shaft_batch([{"tool": "ui_inspect", "args": ["not-a-dict"]}], tool_index=tool_index)
+        with self.assertRaises(LeaseVerificationError):
+            verify_scripted_shaft_batch(
+                [{"tool": "ui_inspect", "arguments": None, "args": {"depth": 1}}],
+                tool_index=tool_index,
+            )
 
         # Leased exact digest succeeds with live verifier and supports "arguments"
         digest = compute_mcp_args_digest("file_delete", {"path": "/tmp/a"})
@@ -234,23 +241,27 @@ class KernelSandbox19GhsaTests(unittest.TestCase):
         for k in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "LD_AUDIT", "LD_LIBRARY_PATH", "NODE_OPTIONS", "PYTHONSTARTUP"):
             self.assertNotIn(k, cleaned)
 
-        # Git config override bypasses rejected
+        # Git config override bypasses rejected (P1-1 + CC-205-R2 P1-2)
         for bad_git in (
             ["git", "-c", "core.fsmonitor=true", "status"],
             ["git", "-ccore.sshcommand=evil", "fetch"],
+            ["git", "--config", "core.fsmonitor=true", "status"],
+            ["git", "--config=core.sshcommand=evil", "fetch"],
             ["git", "--config-env=core.hookspath=EVIL", "commit"],
             ["git", "-c", "core.fsmonitor=false", "-c", "core.fsmonitor=true", "status"],
             ["git", "-c", "credential.helper=!evil", "push"],
+            ["git", "-c", "credential.https://github.com.helper=!evil", "push"],
             ["node", "--env-file-if-exists=.env.local", "app.js"],
             ["node", "--env-file", "/tmp/.env.production", "app.js"],
         ):
             with self.assertRaises(SandboxError, msg=str(bad_git)):
                 ksr.harden_sandbox_argv(bad_git)
 
-        # EgressPolicy aligns exact host:port allowlist with DAST profile
+        # EgressPolicy aligns exact host:port allowlist with DAST profile & rejects bool port (P2-2)
         pol = sep.EgressPolicy(["127.0.0.1:18080"])
         self.assertTrue(pol.check("127.0.0.1", 18080)["ok"])
         self.assertFalse(pol.check("127.0.0.1", 9999)["ok"])
+        self.assertFalse(pol.check("127.0.0.1", True)["ok"])  # type: ignore[arg-type]
 
         # Dangling mandatory sensitive symlink inside writable mount fails closed (P2-4)
         with tempfile.TemporaryDirectory() as ws:

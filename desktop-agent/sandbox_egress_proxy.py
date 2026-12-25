@@ -47,7 +47,13 @@ class EgressPolicy:
         host = str(host or "").strip()
         if not self.allowed_domains:
             return {"ok": False, "error_code": EGRESS_DENIED, "reason": "empty_allowlist"}
-        if not (0 < int(port) < 65536):
+        if isinstance(port, bool):
+            return {"ok": False, "error_code": EGRESS_DENIED, "reason": "port"}
+        try:
+            port_i = int(port)
+        except (TypeError, ValueError):
+            return {"ok": False, "error_code": EGRESS_DENIED, "reason": "port"}
+        if not (0 < port_i < 65536):
             return {"ok": False, "error_code": EGRESS_DENIED, "reason": "port"}
         if has_ipv6_zone(host):
             return {"ok": False, "error_code": EGRESS_DENIED, "reason": "ipv6_zone"}

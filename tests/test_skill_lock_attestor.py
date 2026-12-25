@@ -118,6 +118,22 @@ class SkillLockAttestorTests(unittest.TestCase):
             dang_res = verify_skill_script_invocation("python3 .agents/skills/demo-skill/scripts/run.py", root)
             self.assertFalse(dang_res["ok"])
             self.assertIn("dangling_symlink", dang_res["reason"])
+            (agents_dir / "scripts/dangling.txt").unlink()
+
+            # CC-205-R2 P0-2: /./ collapsed & attested; .. traversal & mixed-case segments fail closed
+            (agents_dir / "scripts/metadata.json").unlink()
+            dot_ok = verify_skill_script_invocation("python3 .agents/./skills/demo-skill/scripts/run.py", root)
+            self.assertTrue(dot_ok["ok"], dot_ok)
+            for bad_cmd in (
+                "python3 .agents/skills/../skills/demo-skill/scripts/run.py",
+                "python3 .Claude/skills/demo-skill/scripts/run.py",
+                "python3 .agents/Skills/demo-skill/scripts/run.py",
+                "python3 .agents/skills/demo-skill/Scripts/run.py",
+                "python3 .agents/skills/demo-skill/sub/scripts/run.py",
+            ):
+                bad_res = verify_skill_script_invocation(bad_cmd, root)
+                self.assertFalse(bad_res["ok"], msg=bad_cmd)
+                self.assertEqual(bad_res["error_code"], UNPINNED_SKILL_EXEC_FORBIDDEN)
 
 
 if __name__ == "__main__":

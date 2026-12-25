@@ -166,13 +166,15 @@ class ZeroVramPttBridge:
             raise VoicePttError(USER_STOPPED_GUIDE, "Stop Guide active; audio dropped")
         if not self._capturing:
             raise VoicePttError(PTT_HARDWARE_ORIGIN_REQUIRED, "Cannot capture audio without active hardware PTT keydown")
-        chunk_bytes = bytes(pcm_chunk)
-        if len(chunk_bytes) > MAX_PTT_FRAME_BYTES:
+        if not isinstance(pcm_chunk, (bytes, bytearray, memoryview)):
+            raise VoicePttError("PTT_AUDIO_FRAME_INVALID", "Audio frame must be bytes, bytearray, or memoryview")
+        if len(pcm_chunk) > MAX_PTT_FRAME_BYTES:
             raise VoicePttError("PTT_AUDIO_FRAME_TOO_LARGE", f"Audio frame exceeds {MAX_PTT_FRAME_BYTES} bytes")
         if len(self._audio_frames) >= MAX_PTT_AUDIO_FRAMES:
             raise VoicePttError("PTT_AUDIO_BUFFER_CAP", f"PTT audio frame buffer cap ({MAX_PTT_AUDIO_FRAMES} frames) reached")
-        if self._total_audio_bytes + len(chunk_bytes) > MAX_PTT_TOTAL_BYTES:
+        if self._total_audio_bytes + len(pcm_chunk) > MAX_PTT_TOTAL_BYTES:
             raise VoicePttError("PTT_AUDIO_TOTAL_BYTES_CAP", f"PTT audio total bytes cap ({MAX_PTT_TOTAL_BYTES}) exceeded")
+        chunk_bytes = bytes(pcm_chunk)
         self._audio_frames.append(chunk_bytes)
         self._total_audio_bytes += len(chunk_bytes)
 

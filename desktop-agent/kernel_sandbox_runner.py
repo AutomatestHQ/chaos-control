@@ -214,7 +214,8 @@ def _is_dotenv_path(raw: str) -> bool:
 def _check_git_config_spec(spec: str, *, allow_canonical_fsmonitor_false: bool = False) -> None:
     raw = str(spec or "").strip()
     key = raw.split("=", 1)[0].strip().lower()
-    if key in _FORBIDDEN_GIT_CONFIG_KEYS:
+    is_credential_helper = key.startswith("credential.") and key.endswith(".helper")
+    if key in _FORBIDDEN_GIT_CONFIG_KEYS or is_credential_helper:
         if allow_canonical_fsmonitor_false and raw.lower() == "core.fsmonitor=false":
             return
         raise SandboxError(
@@ -258,6 +259,16 @@ def harden_sandbox_argv(cmd: Sequence[str]) -> list[str]:
                 continue
             if tok.startswith("-c") and len(tok) > 2:
                 _check_git_config_spec(tok[2:], allow_canonical_fsmonitor_false=False)
+                i += 1
+                continue
+            if tok == "--config":
+                if i + 1 >= len(args):
+                    raise SandboxError(SANDBOX_GIT_CONFIG_OVERRIDE_FORBIDDEN, "Dangling git --config flag")
+                _check_git_config_spec(args[i + 1], allow_canonical_fsmonitor_false=False)
+                i += 2
+                continue
+            if tok.startswith("--config="):
+                _check_git_config_spec(tok.split("=", 1)[1], allow_canonical_fsmonitor_false=False)
                 i += 1
                 continue
             if tok == "--config-env":

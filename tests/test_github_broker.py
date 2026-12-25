@@ -263,16 +263,23 @@ class GitHubHostBrokerTests(unittest.TestCase):
             self.assertEqual(masks.get(str(gh_dir.resolve())), "dir")
 
     def test_p0_4_p1_2_p2_1_graphql_cross_repo_smuggling_non200_partial_receipt_and_bridge_wiring(self) -> None:
-        # Path smuggling & dot-slug checks
+        # Path smuggling & dot-slug checks (P0-4 + CC-205-R2 P0-1 multi-encoded & %3f)
         for bad_path in (
             "repos/AutomatestHQ/chaos-control/issues",
             "/repos/AutomatestHQ/chaos-control//git/refs",
             "/repos/AutomatestHQ/chaos-control/%67it/refs",
+            "/repos/AutomatestHQ/chaos-control/%2567it/refs",
+            "/repos/AutomatestHQ/chaos-control/%252e%252e/git/refs",
+            "/repos/AutomatestHQ/chaos-control/issues%3fstate=all",
+            "/repos/AutomatestHQ/chaos-control/issues%253fstate=all",
+            "/repos/AutomatestHQ/chaos-control/%252525252567it/refs",
             "/repos/AutomatestHQ/chaos-control/issues?a=1",
             "/repos/AutomatestHQ\\chaos-control/issues",
         ):
             with self.assertRaises(gb.GitHubBrokerError, msg=bad_path):
                 gb.assert_path_not_forbidden(bad_path)
+        with self.assertRaises(gb.GitHubBrokerError):
+            gb.assert_path_not_forbidden("/repos/AutomatestHQ/chaos-control/issues%3fextra=1", allow_query=True)
         for bad_owner, bad_repo in ((".", "repo"), ("AutomatestHQ", "."), ("AutomatestHQ", ".hidden"), ("a.b", "repo")):
             with self.assertRaises(gb.GitHubBrokerError):
                 gb.validate_repo_slug(bad_owner, bad_repo)
@@ -399,6 +406,17 @@ class GitHubHostBrokerTests(unittest.TestCase):
                 leased_res = exe.execute_rpc_checked(step, campaign_lease=lease, now_ms=now_ms)
             self.assertTrue(leased_res["ok"])
             self.assertTrue(leased_res["dry_run"])
+            # CC-205-R2 P1-1: _active_lease cleaned up after RPC and _batch_preauthorized required
+            self.assertIsNone(exe._active_lease)
+            exe._active_lease = lease
+            exe._batch_preauthorized = False
+            try:
+                self.assertEqual(exe._build_verified_github_broker_lease(step), (None, None))
+                # execute_rpc_checked with campaign_lease=None clears stale _active_lease inside call
+                with self.assertRaises(cc.ChaosSecurityError):
+                    exe.execute_rpc_checked(step, campaign_lease=None, now_ms=now_ms)
+            finally:
+                exe._active_lease = None
 
 
 if __name__ == "__main__":
