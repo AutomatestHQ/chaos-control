@@ -99,7 +99,6 @@ public interface SharedPreferences {
 public class JSONObject {
     public JSONObject(String s) {}
     public boolean has(String k) { return false; }
-    public boolean isNull(String k) { return true; }
     public String optString(String k, String d) { return d; }
     public boolean optBoolean(String k, boolean d) { return d; }
 }

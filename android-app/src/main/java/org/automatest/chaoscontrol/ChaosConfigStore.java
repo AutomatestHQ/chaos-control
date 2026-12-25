@@ -395,8 +395,11 @@ final class ChaosConfigStore {
             if (url.isEmpty() || sec.length() < 32) {
                 return false;
             }
-            final boolean hasE2ee = obj.has("e2ee_master_key_hex") && !obj.isNull("e2ee_master_key_hex");
-            final String jsonE2ee = hasE2ee ? obj.optString("e2ee_master_key_hex", "").trim() : "";
+            final boolean keyPresent = obj.has("e2ee_master_key_hex");
+            final String rawE2ee = keyPresent ? obj.optString("e2ee_master_key_hex", "") : "";
+            final String trimmedE2ee = rawE2ee == null ? "" : rawE2ee.trim();
+            final boolean hasE2ee = keyPresent && !trimmedE2ee.isEmpty() && !"null".equalsIgnoreCase(trimmedE2ee);
+            final String jsonE2ee = hasE2ee ? trimmedE2ee : "";
             final boolean allowMain = obj.optBoolean("allow_main_display_default", false);
             final String cleanNick = obj.optString("device_nickname", "").trim().toLowerCase(Locale.ROOT);
             final String cleanSpki = obj.optString("device_spki_sha256", "").trim().toLowerCase(Locale.ROOT);
