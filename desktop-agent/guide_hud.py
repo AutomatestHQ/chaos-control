@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -28,8 +30,12 @@ TAKEOVER_HOTKEY = "Ctrl+Alt+Shift+C"
 TAKEOVER_ERROR_CODE = "USER_TAKEOVER_EPOCH_REVOKED"
 CONSENT_BORDER_COLOR = "#F59E0B"
 HUD_PILL_BG = "#0F172A"
+HUD_PILL_FG_DARK = CONSENT_BORDER_COLOR
+HUD_PILL_BG_LIGHT = "#FFFFFF"
+HUD_PILL_FG_LIGHT = "#0F172A"
 HUD_STROKE_COLOR = "#C4162A"
 HUD_SECONDARY_STROKE = "#526378"
+HUD_THEME_MODES = ("system", "light", "dark")
 _MAX_ANNOTATIONS = 32
 _MAX_LABEL_LEN = 128
 
@@ -47,6 +53,130 @@ def _has_display() -> bool:
     if sys.platform.startswith("linux") or sys.platform.endswith("bsd"):
         return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     return True
+
+
+def _normalize_theme_mode(mode: str | None) -> str:
+    clean = str(mode or "system").strip().lower()
+    if clean in HUD_THEME_MODES:
+        return clean
+    return "system"
+
+
+def _normalize_border_color(border_color: str | None) -> str:
+    clean = str(border_color or "").strip()
+    return clean or CONSENT_BORDER_COLOR
+
+
+def detect_os_theme() -> str:
+    """Return 'dark' or 'light' from OS appearance settings with safe headless fallback."""
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return "light" if int(val) == 1 else "dark"
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=0.5,
+                check=False,
+            )
+            if proc.returncode == 0 and "dark" in proc.stdout.strip().lower():
+                return "dark"
+            if proc.returncode == 0 or (
+                proc.returncode == 1 and "does not exist" in (proc.stderr or "").lower()
+            ):
+                return "light"
+        except Exception:
+            pass
+    else:
+        gsettings_default = False
+        if _has_display():
+            gsettings_bin = shutil.which("gsettings")
+            if gsettings_bin:
+                try:
+                    proc = subprocess.run(
+                        [gsettings_bin, "get", "org.gnome.desktop.interface", "color-scheme"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=0.5,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        scheme = proc.stdout.strip().strip("'\"").lower()
+                        if scheme in ("prefer-dark", "dark"):
+                            return "dark"
+                        if scheme in ("prefer-light", "light"):
+                            return "light"
+                        if scheme == "default":
+                            gsettings_default = True
+                except Exception:
+                    pass
+        gtk_theme = os.environ.get("GTK_THEME", "").strip().lower()
+        if gtk_theme:
+            if gtk_theme == "dark" or gtk_theme.endswith((":dark", "-dark", "_dark")):
+                return "dark"
+            return "light"
+        if gsettings_default:
+            return "light"
+    colorfgbg = os.environ.get("COLORFGBG", "").strip()
+    if ";" in colorfgbg:
+        bg_tok = colorfgbg.rsplit(";", 1)[-1].strip()
+        try:
+            bg_idx = int(bg_tok)
+            if bg_idx in (7, 15):
+                return "light"
+            if 0 <= bg_idx <= 6 or bg_idx == 8:
+                return "dark"
+        except ValueError:
+            pass
+    return "dark"
+
+
+def resolve_hud_palette(
+    theme_mode: str = "system",
+    *,
+    border_color: str = CONSENT_BORDER_COLOR,
+    os_theme: str | None = None,
+) -> dict[str, str]:
+    """Resolve Caliber v2.0 HUD pill colors for system/light/dark mode."""
+    norm_mode = _normalize_theme_mode(theme_mode)
+    if norm_mode == "system":
+        clean_os = str(os_theme or "").strip().lower()
+        resolved = clean_os if clean_os in ("light", "dark") else detect_os_theme()
+    else:
+        resolved = norm_mode
+    eff_border = _normalize_border_color(border_color)
+    if resolved == "light":
+        return {
+            "theme_mode": norm_mode,
+            "theme": "light",
+            "pill_bg": HUD_PILL_BG_LIGHT,
+            "pill_fg": HUD_PILL_FG_LIGHT,
+            "border_color": eff_border,
+            "stroke_color": HUD_STROKE_COLOR,
+            "secondary_stroke": HUD_SECONDARY_STROKE,
+        }
+    return {
+        "theme_mode": norm_mode,
+        "theme": "dark",
+        "pill_bg": HUD_PILL_BG,
+        "pill_fg": HUD_PILL_FG_DARK,
+        "border_color": eff_border,
+        "stroke_color": HUD_STROKE_COLOR,
+        "secondary_stroke": HUD_SECONDARY_STROKE,
+    }
 
 
 def _normalize_hotkey(combo: str) -> str:
@@ -69,16 +199,19 @@ class GuideHudController:
         on_takeover_cb: Callable[[int, str], None] | None = None,
         enable_tk: bool = False,
         border_color: str = CONSENT_BORDER_COLOR,
+        theme_mode: str = "system",
     ) -> None:
         self.epoch_guard = epoch_guard if epoch_guard is not None else GenerationEpochGuard()
         self._on_takeover_cb = on_takeover_cb
         self._enable_tk = bool(enable_tk)
-        self.border_color = str(border_color or CONSENT_BORDER_COLOR)
+        self.border_color = _normalize_border_color(border_color)
+        self.theme_mode = _normalize_theme_mode(theme_mode)
         self._lock = threading.RLock()
         self._active = False
         self._label = ""
         self._annotations: list[dict[str, Any]] = []
         self._tk_root: Any | None = None
+        self._tk_pill: Any | None = None
         self._rendered = False
         self.hud_generation = 1
         self.hud_window_ids: list[str] = ["hud-border", "hud-pill", "hud-canvas", "hud-confirm"]
@@ -108,9 +241,13 @@ class GuideHudController:
             safe.append(cleaned)
         return safe
 
-    def _render_tk_overlay(self, label: str) -> bool:
+    def _render_tk_overlay(self, label: str, palette: dict[str, str] | None = None) -> bool:
         if not self._enable_tk or not _has_display():
             return False
+        pal = palette if palette is not None else resolve_hud_palette(
+            self.theme_mode, border_color=self.border_color
+        )
+        pill_text = label or f"ChaosControl Active ({self.hotkey})"
         try:
             import tkinter as tk  # lazy optional stdlib GUI import
 
@@ -123,12 +260,12 @@ class GuideHudController:
                     root.attributes("-alpha", 0.85)
                 except Exception:
                     pass
-                root.configure(bg=self.border_color)
+                root.configure(bg=pal["border_color"])
                 pill = tk.Label(
                     root,
-                    text=label or f"ChaosControl Active ({self.hotkey})",
-                    bg=HUD_PILL_BG,
-                    fg=self.border_color,
+                    text=pill_text,
+                    bg=pal["pill_bg"],
+                    fg=pal["pill_fg"],
                     padx=8,
                     pady=4,
                 )
@@ -137,6 +274,15 @@ class GuideHudController:
                 root.bind("<Control-Alt-Shift-c>", lambda _e: self.on_takeover())
                 root.geometry("+12+12")
                 self._tk_root = root
+                self._tk_pill = pill
+            else:
+                self._tk_root.configure(bg=pal["border_color"])
+                if self._tk_pill is not None:
+                    self._tk_pill.configure(
+                        text=pill_text,
+                        bg=pal["pill_bg"],
+                        fg=pal["pill_fg"],
+                    )
             self._tk_root.update_idletasks()
             return True
         except Exception:
@@ -146,6 +292,7 @@ class GuideHudController:
     def _destroy_tk_overlay(self) -> None:
         root = self._tk_root
         self._tk_root = None
+        self._tk_pill = None
         if root is not None:
             try:
                 root.destroy()
@@ -174,10 +321,14 @@ class GuideHudController:
         )
         safe_items = self._sanitize_annotations(eff_items)
         with self._lock:
+            eff_theme_mode = self.theme_mode
+            eff_border_color = self.border_color
+        palette = resolve_hud_palette(eff_theme_mode, border_color=eff_border_color)
+        with self._lock:
             self._active = True
             self._label = eff_label
             self._annotations = safe_items
-            rendered = self._render_tk_overlay(eff_label)
+            rendered = self._render_tk_overlay(eff_label, palette)
             self._rendered = rendered
             headless = not rendered
             epoch = self.epoch_guard.current()
@@ -191,6 +342,8 @@ class GuideHudController:
             "click_through": True,
             "focus_stolen": False,
             "border_color": self.border_color,
+            "theme_mode": palette["theme_mode"],
+            "resolved_theme": palette["theme"],
             "hotkey": self.hotkey,
             "label": eff_label,
             "annotations": safe_items,

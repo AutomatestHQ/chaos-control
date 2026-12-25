@@ -27,6 +27,9 @@ final class ChaosConfigStore {
     static final String KEY_SEALED_DEFAULTS_SHA256 = "sealed_defaults_sha256";
     static final String KEY_BLOCKED_PACKAGES = "blocked_packages_csv";
     static final String KEY_PAUSED = "owner_paused";
+    static final String THEME_SYSTEM = "system";
+    static final String THEME_LIGHT = "light";
+    static final String THEME_DARK = "dark";
     private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
     private static volatile ChaosConfigStore instance;
 
@@ -39,7 +42,7 @@ final class ChaosConfigStore {
     private volatile String sealedOwnerSpkiB64;
     private volatile boolean allowMainDisplay;
     private volatile boolean notificationsEnabled;
-    private volatile String themeMode; // "dark" | "light"
+    private volatile String themeMode; // "system" | "dark" | "light"
     private volatile Set<String> blockedPackages;
     private volatile boolean paused;
 
@@ -108,7 +111,7 @@ final class ChaosConfigStore {
         this.sealedOwnerSpkiB64 = safeTrim(resolvedOwnerSpki);
         this.allowMainDisplay = prefs.getBoolean("allow_main_display", false);
         this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
-        this.themeMode = prefs.getString("theme_mode", "dark");
+        this.themeMode = normalizeThemeMode(prefs.getString("theme_mode", THEME_SYSTEM));
         this.blockedPackages = parseBlockedPackages(prefs.getString(KEY_BLOCKED_PACKAGES, ""));
         this.paused = prefs.getBoolean(KEY_PAUSED, false);
     }
@@ -179,7 +182,21 @@ final class ChaosConfigStore {
     String deviceSpkiSha256() { return deviceSpkiSha256 == null ? "" : deviceSpkiSha256; }
     boolean allowMainDisplay() { return allowMainDisplay; }
     boolean notificationsEnabled() { return notificationsEnabled; }
-    String themeMode() { return themeMode; }
+    static String normalizeThemeMode(String mode) {
+        if (mode == null) {
+            return THEME_SYSTEM;
+        }
+        String clean = mode.trim().toLowerCase(Locale.ROOT);
+        if (THEME_LIGHT.equals(clean)) {
+            return THEME_LIGHT;
+        }
+        if (THEME_DARK.equals(clean)) {
+            return THEME_DARK;
+        }
+        return THEME_SYSTEM;
+    }
+
+    String themeMode() { return normalizeThemeMode(themeMode); }
     Set<String> blockedPackages() { return blockedPackages; }
     boolean isPaused() { return paused; }
 
@@ -327,7 +344,7 @@ final class ChaosConfigStore {
     }
 
     void setThemeMode(String mode) {
-        final String m = "light".equalsIgnoreCase(mode) ? "light" : "dark";
+        final String m = normalizeThemeMode(mode);
         this.themeMode = m;
         IO_EXEC.execute(() -> prefs.edit().putString("theme_mode", m).apply());
     }
