@@ -1,10 +1,22 @@
-# ChaosControl v4.0.0 (by Automatest)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/brand/lockup-light.svg">
+    <img alt="ChaosControl Caliber Design System v2.0 horizontal lockup" src="docs/brand/lockup-light.svg" width="720">
+  </picture>
+</p>
+
+# ChaosControl v4.0.2 (by Automatest)
 
 Zero-trust, multi-device, zero-popup background automation monorepo (`AutomatestHQ/chaos-control`) for **Android 12–17+ (`VirtualDisplay` via Shizuku `uid 2000` + hybrid `AccessibilityService` fallback)** and **Standalone Linux / Windows / macOS Desktops (`AT-SPI2` / `UIA` / `AX` + `shaft-cli`)**, protected by owner-locked `ChaosEnvelope v3` (`ECDSA-P256 + HKDF-SHA256 + AES-256-GCM`), **Two-Gate Approval UX ([ADR-005](docs/ADR-005-two-gate-approval-and-byok-providers.md))**, a unified multi-assistant tool gateway (`core/tool_registry.py`, `mcp_server.py`), and client-side 6-provider BYOK planning (`core/planner_adapter.py`).
 
-> **Release status:** `v4.0.0` (Android `versionCode=35`) is published as signed tag [`v4.0.0`](https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0) at commit `1c48df7`, with GitHub Release assets and `SHA256SUMS.txt`. The tagged tree includes PRs `#73` (closed `#62, #64, #65, #66, #68, #70, #72`), `#92` (closed `#74, #75`), `#93` (closed `#76`), `#136` (v4.2 waves), and `#137`. `#57` Render cutover is closed (archived `MohabMohie/chaos-control-relay` kept intact per owner decision 2026-12-20). The `main-protection` ruleset is active. The owner closed physical-check issues `#47` and `#48`, and umbrella `#31`, as completed on 2026-12-21, then instructed publish of `v4.0.0`. Public-launch epic `#46` is closed. Legacy `MohabMohie/chaos-control` stays private and is archived permanently. See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for the `#31` hardening review summary, reproducible asset checksums, and checklists.
+> **Release status:** Current codebase baseline is **`v4.0.2`** (Android `versionCode=37`), adopting the **Caliber Design System v2.0** (`caliber-v1` pure-symbol interlocking clasp + diamond lock mark; see [docs/brand/BRAND.md](docs/brand/BRAND.md)) while preserving `org.automatest.chaoscontrol` `applicationId`, RSA-4096 signing continuity, and `MAX_APPROVALS = 1`. Signed release [`v4.0.0`](https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0) (`versionCode=35`, commit `1c48df7`) remains published with GitHub Release assets and `SHA256SUMS.txt`. `#57` Render cutover is closed (archived `MohabMohie/chaos-control-relay` kept intact per owner decision 2026-12-20). The `main-protection` ruleset is active. Legacy `MohabMohie/chaos-control` stays private and is archived permanently. See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for the `#31` hardening review summary, reproducible asset checksums, and checklists.
 
-## Architecture Overview (`v4.0.0` + `Relay v1.3.0`)
+## Architecture Overview (`v4.0.2` + `Relay v1.3.0`)
+
+<p align="center">
+  <img src="docs/brand/bridge-architecture.svg" alt="ChaosControl v4.0.2 Zero-Trust Multi-Device E2EE Relay and Drive Queue Bus Architecture" width="920">
+</p>
 
 ```text
 +----------------------------------------+   Signed & Encrypted ChaosEnvelope v3    +----------------------------------------+
@@ -18,8 +30,8 @@ Zero-trust, multi-device, zero-popup background automation monorepo (`Automatest
                                                                       +----------------------+                      +----------------------+
                                                                       v                                                                    v
                                             +--------------------------------------------------+  +--------------------------------------------------+
-                                            |  Slot 1: Sealed Android APK (v4.0.0, code 35)    |  |  Slot 2: Standalone Desktop Node (v4.0.0)        |
-                                            |  org.automatest.chaoscontrol + CONTROL Sub-Badge |  |  Linux (AT-SPI2/Wayland) | Win (UIA) | macOS (AX)|
+                                            |  Slot 1: Sealed Android APK (v4.0.2, code 37)    |  |  Slot 2: Standalone Desktop Node (v4.0.2)        |
+                                            |  org.automatest.chaoscontrol (Caliber v2.0 icon) |  |  Linux (AT-SPI2/Wayland) | Win (UIA) | macOS (AX)|
                                             |  - Hybrid a11y fallback + ui.paste_text          |  |  - Non-focus-stealing act_background + ui.drag   |
                                             |  - OwnerPolicy + blocked_packages + honest state |  |  - blocked_apps.json + 15s heartbeat + doctor    |
                                             |  - In-Place Upgrade E2EE & Device SPKI Auto-Sync |  |  - ScopedCliRunner (argv list, shell=False)      |
@@ -86,7 +98,8 @@ See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for Option A (c
 | `core/` | Shared Core & Gateway | `version.py`, `safe_fs.py`, `protocol_manifest.json` (`57`/`53` specs), `device_registry.py`, `nickname_router.py`, `risk_gate.py`, `audit_log.py`, `campaign_runner.py`, `task_file.py`, `tool_registry.py`, `planner_adapter.py`, `learning_engine.py`. |
 | `security/chaos_crypto.py` | Zero-Trust Crypto Engine (`v2` + `v3`) | `ChaosEnvelope v2/v3`, `BatchApprovalLease`, `CampaignApprovalLease`, slot-aware allowlists, taint wrapping, Zero-PC pairing crypto. |
 | `mcp_server.py` | MCP Gateway | Fail-closed `stdio` (default) or loopback `127.0.0.1` HTTP server exposing Phase 0 read-only tools and signed campaign execution. |
-| `android-app/` | Android Shizuku Agent (`v4.0.0`) | `org.automatest.chaoscontrol` (`versionCode=35`), hybrid a11y fallback, Display-0 foreground attach, `OwnerPolicy` + Quick Settings pause epoch revocation, `build-apk.sh --verify-only`, `shizuku-13.1.5.sha256`, unsealed templates. |
+| `android-app/` | Android Shizuku Agent (`v4.0.2`) | `org.automatest.chaoscontrol` (`versionCode=37`), Caliber v2.0 adaptive/monochrome/status icons, hybrid a11y fallback, Display-0 foreground attach, `OwnerPolicy` + Quick Settings pause epoch revocation, `build-apk.sh --verify-only`, `shizuku-13.1.5.sha256`, unsealed templates. |
+| `docs/brand/` | Caliber v2.0 Brand Registry (`caliber-v1`) | Canonical `symbol-primary.svg`, `lockup-light.svg`, `lockup-dark.svg`, `favicon.svg`, `play-store-512.png`, animated `bridge-architecture.svg`, `BRAND.md`, and SHA-256 `brand-manifest.json`. |
 | `desktop-agent/` | Standalone Desktop & iOS Companion (`v4.0.0`) | `chaos_desktop_daemon.py`, `shaft_mcp_client.py` (`ShaftMcpClient`), `shaft_mcp_bridge.py`, `guide_hud.py`, `ios_companion.py`, `install_service.py` (least-privilege Linux/Windows/macOS manifests). |
 | `gemini-client/` | Offline Drive Sealer | `offline_drive_sealer.py` and Drive Queue Bus client helpers. |
 | `relay-server/` | Blind E2EE Cloud Relay (`v1.3.0`) | Standalone pure-stdlib `asyncio` WSS/HTTPS relay (`300s` heartbeated leases), `Dockerfile`, `render.yaml` (`rootDir: relay-server`). |
@@ -111,6 +124,7 @@ Deploy `relay-server/` directly from this monorepo using `relay-server/render.ya
   - [ADR-004: Full Desktop + Android Autonomy](docs/ADR-004-v3-2-full-autonomy-cleanroom-parity.md)
   - [ADR-005: Two-Gate Approval UX & 6-Provider BYOK](docs/ADR-005-two-gate-approval-and-byok-providers.md)
   - [ADR-006: ChaosControl <-> ChaosTerminal Session Handoff](docs/ADR-006-chaos-terminal-handoff.md)
+- **Brand Identity:** [docs/brand/BRAND.md](docs/brand/BRAND.md) | [docs/brand/brand-manifest.json](docs/brand/brand-manifest.json)
 - **Strategy & Release:** [COMPETITOR_MATRIX.md](docs/COMPETITOR_MATRIX.md) | [RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md)
 
 ## Verification & Test Suite

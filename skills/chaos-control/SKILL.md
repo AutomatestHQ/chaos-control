@@ -6,7 +6,7 @@ license: "MIT"
 
 # ChaosControl v4.1 Execution Skill
 
-Canonical portable entry point for controlling paired **Android (`mobile-android`, `versionCode=36`), iOS planned profile (`mobile-ios`), and Desktop (`desktop-*`: Linux/Windows/macOS)** nodes under the **Hard Single-Upfront-Approval Law** (`ADR-003` + `ADR-004`, amended by `ADR-005` Two-Gate UX, with ChaosTerminal handoff in `docs/ADR-006-chaos-terminal-handoff.md`).
+Canonical portable entry point for controlling paired **Android (`mobile-android`, `versionCode=37`), iOS planned profile (`mobile-ios`), and Desktop (`desktop-*`: Linux/Windows/macOS)** nodes under the **Hard Single-Upfront-Approval Law** (`ADR-003` + `ADR-004`, amended by `ADR-005` Two-Gate UX, with ChaosTerminal handoff in `docs/ADR-006-chaos-terminal-handoff.md`).
 
 Detailed protocol schemas, slot actions, and runtime guarantees live in [references/chaos-control-multidevice-v3.md](references/chaos-control-multidevice-v3.md).
 
@@ -44,7 +44,7 @@ Every mutating campaign executes strictly across 4 phases (with optional Gate 1 
 
 - **Cloud Relay:** Use `relay-server/chaos_control_relay.py` (`v1.3.0+`, pure-stdlib ECDSA P-256 pre-admission, `CHAOS_REQUIRE_E2EE_V2`). The legacy `cloudflare-worker/` directory is deprecated and fails closed with HTTP `410`.
 - **Desktop Slot (`target_slot="desktop"` / `desktop-*`):** Allowed for `browser.*`, `desktop.*`, `cli.exec_scoped`, `shaft.*`, and shared UI commands. Never send desktop prefixes to `mobile`.
-- **Mobile Slot (`target_slot="mobile"` / `mobile-android`, `mobile-ios` planned):** Android `v4.0.1` (`versionCode=36`) active today (wire slot `"mobile"` in `ChaosEnvelope v3`). Use `exclude_packages` and `ui.observe_state` for secret-free observation.
+- **Mobile Slot (`target_slot="mobile"` / `mobile-android`, `mobile-ios` planned):** Android `v4.0.2` (`versionCode=37`) active today (wire slot `"mobile"` in `ChaosEnvelope v3`). Use `exclude_packages` and `ui.observe_state` for secret-free observation.
 - **Execution Surfaces:** Default to `execution_surface: "background"` (VirtualDisplay / non-focus-stealing automation). Use `execution_surface: "foreground"` (live Display-0) only when explicitly authorized; `execution_surface: "guide"` renders click-through HUD annotations.
 - **3-Tier Self-Learning Playbooks:** Resolve locators via `A11y -> OculiX -> Coords` (`tier1_a11y` -> `tier2_oculix` -> `tier3_norm_coords`), persisted `0600` strictly PII-scrubbed in local runtime state via `core/learning_engine.py` (never committed under `/playbooks/`).
 - **Stop Guide / Takeover Safety:** If the user taps **Stop Guide**, `generation_epoch` advances and active batches halt with `USER_STOPPED_GUIDE` / `USER_TAKEOVER_EPOCH_REVOKED`; resuming requires a fresh explicit epoch matching the new takeover epoch.
@@ -53,4 +53,4 @@ Every mutating campaign executes strictly across 4 phases (with optional Gate 1 
 - **Off-Screen Share-Link Resolution (`mobile` VirtualDisplay):** Resolve authenticated mobile share links with zero Display-0 interruption via one sealed batch: `start_bg` -> `deeplink` -> `wait_ms` -> `tree` -> `swipe` -> `tree` -> `stop_bg`.
 - **`shaft.*` Gateway & Mutability Law (Desktop):** `shaft.list_toolsets`, `shaft.find_tools`, and `shaft.describe_tool` are Phase-0 `READ_ONLY` (`readOnlyHint: true`). `shaft.call_tool` fails closed (`UNLEASED_MUTATION_FORBIDDEN`) without a signed `CampaignApprovalLease` unless local `tool-index.json` v1.1 confirms `mutability == "READ_ONLY"`, non-blocked app, and read-only SQL for `db_query` (`destructiveHint: true`).
 
-> Release versioning: every release monotonically bumps `core/version.py` and `android-app/src/main/AndroidManifest.xml` via `scripts/release/bump_version.py` (current baseline: `4.0.1` / `versionCode=36`).
+> Release versioning: every release monotonically bumps `core/version.py` and `android-app/src/main/AndroidManifest.xml` via `scripts/release/bump_version.py` (current baseline: `4.0.2` / `versionCode=37`).
