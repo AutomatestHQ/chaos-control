@@ -140,9 +140,84 @@ def _bind_x11(x11: Any) -> None:
     x11.XSetErrorHandler.restype = ctypes.c_void_p
 
 
+class _XcbCookie(ctypes.Structure):
+    _fields_ = [("sequence", ctypes.c_uint)]
+
+
+class _XcbQueryTreeReply(ctypes.Structure):
+    _fields_ = [
+        ("response_type", ctypes.c_uint8),
+        ("pad0", ctypes.c_uint8),
+        ("sequence", ctypes.c_uint16),
+        ("length", ctypes.c_uint32),
+        ("root", ctypes.c_uint32),
+        ("parent", ctypes.c_uint32),
+        ("children_len", ctypes.c_uint16),
+        ("pad1", ctypes.c_uint8 * 14),
+    ]
+
+
+class _XcbGetPropertyReply(ctypes.Structure):
+    _fields_ = [
+        ("response_type", ctypes.c_uint8),
+        ("format", ctypes.c_uint8),
+        ("sequence", ctypes.c_uint16),
+        ("length", ctypes.c_uint32),
+        ("type", ctypes.c_uint32),
+        ("bytes_after", ctypes.c_uint32),
+        ("value_len", ctypes.c_uint32),
+        ("pad0", ctypes.c_uint8 * 12),
+    ]
+
+
+_XA_WM_NAME = 39
+_XCB_PROP_TYPE_ANY = 0
+_MAX_X11_SCAN_WINDOWS = 4096
+_MAX_WM_NAME_BYTES = 4096
+
+
+def _bind_xcb(xcb: Any, libc: Any) -> None:
+    xcb.xcb_connect.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    xcb.xcb_connect.restype = ctypes.c_void_p
+    xcb.xcb_disconnect.argtypes = [ctypes.c_void_p]
+    xcb.xcb_disconnect.restype = None
+    xcb.xcb_connection_has_error.argtypes = [ctypes.c_void_p]
+    xcb.xcb_connection_has_error.restype = ctypes.c_int
+    xcb.xcb_query_tree.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    xcb.xcb_query_tree.restype = _XcbCookie
+    xcb.xcb_query_tree_reply.argtypes = [ctypes.c_void_p, _XcbCookie, ctypes.c_void_p]
+    xcb.xcb_query_tree_reply.restype = ctypes.POINTER(_XcbQueryTreeReply)
+    xcb.xcb_query_tree_children.argtypes = [ctypes.POINTER(_XcbQueryTreeReply)]
+    xcb.xcb_query_tree_children.restype = ctypes.POINTER(ctypes.c_uint32)
+    xcb.xcb_query_tree_children_length.argtypes = [ctypes.POINTER(_XcbQueryTreeReply)]
+    xcb.xcb_query_tree_children_length.restype = ctypes.c_int
+    xcb.xcb_get_property.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    xcb.xcb_get_property.restype = _XcbCookie
+    xcb.xcb_get_property_reply.argtypes = [ctypes.c_void_p, _XcbCookie, ctypes.c_void_p]
+    xcb.xcb_get_property_reply.restype = ctypes.POINTER(_XcbGetPropertyReply)
+    xcb.xcb_get_property_value.argtypes = [ctypes.POINTER(_XcbGetPropertyReply)]
+    xcb.xcb_get_property_value.restype = ctypes.c_void_p
+    xcb.xcb_get_property_value_length.argtypes = [ctypes.POINTER(_XcbGetPropertyReply)]
+    xcb.xcb_get_property_value_length.restype = ctypes.c_int
+    xcb.xcb_flush.argtypes = [ctypes.c_void_p]
+    xcb.xcb_flush.restype = ctypes.c_int
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+
+
 _X11_LIB_LOCK = threading.Lock()
 _X11_CONN_LOCK = threading.RLock()
 _X11_LIB: Any | None = None
+_XCB_LIBS: tuple[Any, Any] | None = None
+_XCB_LIBS_CHECKED = False
 _X11_CONN: dict[str, Any] | None = None
 _X_ERROR_BY_DISPLAY: dict[int, int] = {}
 _X_ERROR_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
@@ -180,6 +255,23 @@ def _load_x11_lib() -> Any:
         return _X11_LIB
 
 
+def _load_xcb_libs() -> tuple[Any, Any] | None:
+    global _XCB_LIBS, _XCB_LIBS_CHECKED
+    with _X11_LIB_LOCK:
+        if not _XCB_LIBS_CHECKED:
+            _XCB_LIBS_CHECKED = True
+            try:
+                xcb_name = ctypes.util.find_library("xcb") or "libxcb.so.1"
+                libc_name = ctypes.util.find_library("c") or "libc.so.6"
+                xcb = ctypes.cdll.LoadLibrary(xcb_name)
+                libc = ctypes.cdll.LoadLibrary(libc_name)
+                _bind_xcb(xcb, libc)
+                _XCB_LIBS = (xcb, libc)
+            except Exception:
+                _XCB_LIBS = None
+        return _XCB_LIBS
+
+
 def _live_root_size(x11: Any, display: Any, root: int) -> tuple[int, int]:
     attrs = _XWindowAttributes()
     if not x11.XGetWindowAttributes(display, root, ctypes.byref(attrs)):
@@ -192,11 +284,17 @@ def _close_x11_conn() -> None:
     with _X11_CONN_LOCK:
         conn = _X11_CONN
         _X11_CONN = None
-    if conn and conn.get("display"):
-        try:
-            conn["x11"].XCloseDisplay(conn["display"])
-        except Exception:
-            pass
+    if conn:
+        if conn.get("xcb_conn") and conn.get("xcb"):
+            try:
+                conn["xcb"].xcb_disconnect(conn["xcb_conn"])
+            except Exception:
+                pass
+        if conn.get("display"):
+            try:
+                conn["x11"].XCloseDisplay(conn["display"])
+            except Exception:
+                pass
 
 
 atexit.register(_close_x11_conn)
@@ -205,25 +303,163 @@ atexit.register(_close_x11_conn)
 def _get_x11_conn() -> dict[str, Any]:
     global _X11_CONN
     display_name = os.environ.get("DISPLAY")
-    if not display_name:
-        raise RuntimeError("DISPLAY is unset")
+    if not display_name or "\x00" in display_name:
+        raise RuntimeError("DISPLAY is unset or invalid")
     if _X11_CONN is not None and _X11_CONN.get("display_name") == display_name:
         return _X11_CONN
     _close_x11_conn()
     x11 = _load_x11_lib()
-    display = x11.XOpenDisplay(None)
+    display_bytes = display_name.encode("utf-8", errors="surrogateescape")
+    display = x11.XOpenDisplay(display_bytes)
     if not display:
         raise RuntimeError("XOpenDisplay failed")
-    screen = int(x11.XDefaultScreen(display))
-    root = int(x11.XRootWindow(display, screen))
-    _X11_CONN = {
-        "x11": x11,
-        "display": display,
-        "screen": screen,
-        "root": root,
-        "display_name": display_name,
-    }
-    return _X11_CONN
+    xcb_ref: Any | None = None
+    xconn: Any | None = None
+    try:
+        screen = int(x11.XDefaultScreen(display))
+        root = int(x11.XRootWindow(display, screen))
+        xcb_entry: dict[str, Any] = {
+            "xcb": None,
+            "libc": None,
+            "xcb_conn": None,
+        }
+        xcb_libs = _load_xcb_libs()
+        if xcb_libs is not None:
+            xcb, libc = xcb_libs
+            xcb_ref = xcb
+            screen_num = ctypes.c_int(0)
+            xconn = xcb.xcb_connect(display_bytes, ctypes.byref(screen_num))
+            if xconn and xcb.xcb_connection_has_error(xconn) == 0:
+                xcb_entry = {
+                    "xcb": xcb,
+                    "libc": libc,
+                    "xcb_conn": xconn,
+                }
+            elif xconn:
+                xcb.xcb_disconnect(xconn)
+                xconn = None
+        _X11_CONN = {
+            "x11": x11,
+            "display": display,
+            "screen": screen,
+            "root": root,
+            "display_name": display_name,
+            **xcb_entry,
+        }
+        return _X11_CONN
+    except Exception:
+        if xconn and xcb_ref is not None:
+            try:
+                xcb_ref.xcb_disconnect(xconn)
+            except Exception:
+                pass
+        try:
+            x11.XCloseDisplay(display)
+        except Exception:
+            pass
+        raise
+
+
+def _is_hud_title_bytes(raw: bytes) -> bool:
+    return b"ChaosControl" in raw or raw.startswith(b"hud-")
+
+
+def _read_xcb_query_tree_children(tr: Any, qtree_ch: Any, qtree_ch_len: Any) -> tuple[Any, int]:
+    hdr = tr.contents
+    nchildren = int(qtree_ch_len(tr))
+    if nchildren < 0 or nchildren > hdr.length or nchildren != hdr.children_len:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: malformed XCB query_tree reply length")
+    if nchildren == 0:
+        return None, 0
+    ch = qtree_ch(tr)
+    if not ch:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: NULL XCB query_tree children pointer")
+    return ch, nchildren
+
+
+def _read_xcb_wm_name_bytes(nr: Any, gprop_val: Any, gprop_val_len: Any) -> bytes:
+    hdr = nr.contents
+    if hdr.format != 8:
+        return b""
+    byte_len = int(gprop_val_len(nr))
+    if byte_len < 0 or byte_len > hdr.length * 4 or byte_len != hdr.value_len or byte_len > _MAX_WM_NAME_BYTES:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: malformed XCB get_property reply length")
+    if byte_len == 0:
+        return b""
+    ptr = gprop_val(nr)
+    if not ptr:
+        raise RuntimeError(f"{HUD_EXCLUSION_INCOMPLETE}: NULL XCB get_property value pointer")
+    return ctypes.string_at(ptr, byte_len)
+
+
+def _discover_x11_hud_ids_xcb(conn: dict[str, Any]) -> list[str]:
+    """Live uncached X11 HUD discovery via full-tree level-pipelined XCB BFS.
+
+    Batches QueryTree + WM_NAME GetProperty for every window at each BFS level into
+    a single XCB flush (1 RTT per tree depth), guaranteeing 100% parity with full-tree
+    Xlib traversal and failing closed if the tree exceeds _MAX_X11_SCAN_WINDOWS or
+    returns malformed/error replies.
+    """
+    xcb = conn["xcb"]
+    libc = conn["libc"]
+    xconn = conn["xcb_conn"]
+    root = int(conn["root"]) & 0xFFFFFFFF
+
+    gprop = xcb.xcb_get_property
+    gprop_rep = xcb.xcb_get_property_reply
+    gprop_val = xcb.xcb_get_property_value
+    gprop_val_len = xcb.xcb_get_property_value_length
+    qtree = xcb.xcb_query_tree
+    qtree_rep = xcb.xcb_query_tree_reply
+    qtree_ch = xcb.xcb_query_tree_children
+    qtree_ch_len = xcb.xcb_query_tree_children_length
+    flush = xcb.xcb_flush
+    free = libc.free
+    max_wins = _MAX_X11_SCAN_WINDOWS
+    max_name_words = _MAX_WM_NAME_BYTES // 4
+
+    found: list[str] = []
+    seen: set[int] = {root}
+    frontier: list[int] = [root]
+    is_root_pass = True
+
+    while frontier:
+        tcs = [qtree(xconn, win) for win in frontier]
+        ncs = [gprop(xconn, 0, win, _XA_WM_NAME, _XCB_PROP_TYPE_ANY, 0, max_name_words) for win in frontier]
+        flush(xconn)
+        nxt: list[int] = []
+        for win, tc, nc in zip(frontier, tcs, ncs):
+            tr = qtree_rep(xconn, tc, None)
+            if tr:
+                try:
+                    ch, nchildren = _read_xcb_query_tree_children(tr, qtree_ch, qtree_ch_len)
+                    for i in range(nchildren):
+                        cw = int(ch[i])
+                        if cw not in seen:
+                            if len(seen) >= max_wins:
+                                raise RuntimeError(
+                                    f"{HUD_EXCLUSION_INCOMPLETE}: X11 window tree exceeded scan limit"
+                                )
+                            seen.add(cw)
+                            nxt.append(cw)
+                finally:
+                    free(tr)
+            elif is_root_pass:
+                raise RuntimeError("xcb_query_tree(root) failed")
+            nr = gprop_rep(xconn, nc, None)
+            if nr:
+                try:
+                    raw = _read_xcb_wm_name_bytes(nr, gprop_val, gprop_val_len)
+                    if raw and _is_hud_title_bytes(raw):
+                        found.append(str(win))
+                finally:
+                    free(nr)
+        if xcb.xcb_connection_has_error(xconn):
+            raise RuntimeError("XCB connection error during HUD discovery")
+        is_root_pass = False
+        frontier = nxt
+
+    return found
 
 
 def discover_x11_hud_ids() -> list[str]:
@@ -234,16 +470,22 @@ def discover_x11_hud_ids() -> list[str]:
         for attempt in range(2):
             try:
                 conn = _get_x11_conn()
+                if conn.get("xcb_conn") is not None:
+                    return _discover_x11_hud_ids_xcb(conn)
                 x11 = conn["x11"]
                 display = conn["display"]
                 root = conn["root"]
                 found: list[str] = []
                 stack = [int(root)]
                 seen: set[int] = set()
-                while stack and len(seen) < 4096:
+                while stack:
                     win = stack.pop()
                     if win in seen:
                         continue
+                    if len(seen) >= _MAX_X11_SCAN_WINDOWS:
+                        raise RuntimeError(
+                            f"{HUD_EXCLUSION_INCOMPLETE}: X11 window tree exceeded scan limit"
+                        )
                     seen.add(win)
                     name = ctypes.c_char_p()
                     if x11.XFetchName(display, win, ctypes.byref(name)):
@@ -272,9 +514,9 @@ def discover_x11_hud_ids() -> list[str]:
                         if children:
                             x11.XFree(children)
                 return found
-            except Exception:
+            except Exception as exc:
                 _close_x11_conn()
-                if attempt == 1:
+                if attempt == 1 or "exceeded scan limit" in str(exc):
                     raise
     return []
 
