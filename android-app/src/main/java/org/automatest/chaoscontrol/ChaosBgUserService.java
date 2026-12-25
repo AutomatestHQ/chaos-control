@@ -2265,8 +2265,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
-    private static void collectVisibleEditables(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> out) {
-        if (node == null || out.size() >= 16) {
+    private static final int MAX_EDITABLE_TREE_DEPTH = 28;
+
+    private static void collectVisibleEditables(AccessibilityNodeInfo node, int depth, List<AccessibilityNodeInfo> out) {
+        if (node == null || depth > MAX_EDITABLE_TREE_DEPTH || out.size() >= 16) {
             return;
         }
         if (node.isVisibleToUser() && node.isEnabled() && isEditableNode(node)) {
@@ -2276,7 +2278,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         for (int i = 0; i < cnt && out.size() < 16; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                collectVisibleEditables(child, out);
+                collectVisibleEditables(child, depth + 1, out);
             }
         }
     }
@@ -2296,7 +2298,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
             AccessibilityNodeInfo root = win.getRoot();
             if (root != null) {
-                collectVisibleEditables(root, editables);
+                collectVisibleEditables(root, 0, editables);
             }
         }
         AccessibilityNodeInfo chosen = null;
@@ -2327,6 +2329,25 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return injectFocusedUnicodeText(displayId, text, replaceAll, preferPaste, submit, "", false, null);
     }
 
+    static int[] parseNonNegativeFocusXy(JSONArray focusXy) {
+        if (focusXy == null || focusXy.length() != 2) {
+            return null;
+        }
+        Object rawX = focusXy.opt(0);
+        Object rawY = focusXy.opt(1);
+        if (!(rawX instanceof Number) || !(rawY instanceof Number)) {
+            return null;
+        }
+        double dx = ((Number) rawX).doubleValue();
+        double dy = ((Number) rawY).doubleValue();
+        if (!Double.isFinite(dx) || !Double.isFinite(dy) || dx < 0.0 || dy < 0.0
+                || dx != Math.rint(dx) || dy != Math.rint(dy)
+                || dx > Integer.MAX_VALUE || dy > Integer.MAX_VALUE) {
+            return null;
+        }
+        return new int[]{(int) dx, (int) dy};
+    }
+
     private JSONObject injectFocusedUnicodeText(
             int displayId,
             String text,
@@ -2337,10 +2358,11 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             boolean autoFocusSingle,
             JSONArray focusXy
     ) throws Exception {
-        if (focusXy != null && focusXy.length() == 2) {
+        int[] parsedFocusXy = parseNonNegativeFocusXy(focusXy);
+        if (parsedFocusXy != null) {
             boolean hasFocus = Boolean.TRUE.equals(withDisplayWindows(displayId, w -> findFocusedEditableExpanded(w) != null));
             if (!hasFocus) {
-                execTap(displayId, focusXy.optInt(0, 0), focusXy.optInt(1, 0));
+                execTap(displayId, parsedFocusXy[0], parsedFocusXy[1]);
                 try {
                     Thread.sleep(120L);
                 } catch (InterruptedException ie) {

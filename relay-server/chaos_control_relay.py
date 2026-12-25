@@ -5512,6 +5512,20 @@ def _schedule_drive_registry_sync(state: RelayState) -> None:
     _track_bg_task(state, task)
 
 
+def _online_spkis_by_slot(state: RelayState) -> dict[str, str]:
+    """Return lowercase SPKI SHA-256 digests for currently online mobile/desktop slots."""
+    online_spkis: dict[str, str] = {}
+    if state.is_mobile_online():
+        mob_spki = str(state.devices["mobile"].get("device_spki_sha256") or "").strip().lower()
+        if mob_spki:
+            online_spkis["mobile"] = mob_spki
+    if state.is_desktop_ws_online():
+        desk_spki = str(state.devices["desktop"].get("device_spki_sha256") or "").strip().lower()
+        if desk_spki:
+            online_spkis["desktop"] = desk_spki
+    return online_spkis
+
+
 async def process_drive_queue_once(
     state: RelayState,
     drive_client: DriveOAuthClient | None = None,
@@ -5554,6 +5568,7 @@ async def process_drive_queue_once(
                 page_token,
             )
             files.extend(page_files)
+            online_spkis = _online_spkis_by_slot(state)
             if (
                 not page_token
                 or page_token in seen_tokens
@@ -5563,6 +5578,7 @@ async def process_drive_queue_once(
                         state._rejected_drive_files,
                         mobile_online=state.is_mobile_online(),
                         desktop_online=state.is_desktop_ws_online(),
+                        online_spkis_by_slot=online_spkis,
                     )
                     for f in page_files
                 )
@@ -5626,15 +5642,7 @@ async def process_drive_queue_once(
             continue
         hinted_spki = str(app_props.get("target_device_spki_sha256") or "").strip().lower()
         if hinted_spki:
-            online_spkis: dict[str, str] = {}
-            if state.is_mobile_online():
-                mob_spki = str(state.devices["mobile"].get("device_spki_sha256") or "").strip().lower()
-                if mob_spki:
-                    online_spkis["mobile"] = mob_spki
-            if state.is_desktop_ws_online():
-                desk_spki = str(state.devices["desktop"].get("device_spki_sha256") or "").strip().lower()
-                if desk_spki:
-                    online_spkis["desktop"] = desk_spki
+            online_spkis = _online_spkis_by_slot(state)
             if hinted_slot in online_spkis and online_spkis[hinted_slot] != hinted_spki:
                 continue
             if not hinted_slot and online_spkis and hinted_spki not in online_spkis.values():

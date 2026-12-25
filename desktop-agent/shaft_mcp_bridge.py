@@ -4847,6 +4847,44 @@ class DesktopBatchExecutor:
 
         raise cc.ChaosSecurityError("CWE78_CMD_REJECTED", f"Unsupported desktop command: {cmd!r}")
 
+    def _resolve_capture_allowed_roots(self, step: dict[str, Any]) -> list[str]:
+        """Resolve capture allowed_roots with strict narrowing inside executor trusted roots (never ~/.chaos-control)."""
+        base_roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+        captures_dir = Path.home() / ".chaos-control" / "captures"
+        trusted_roots: list[Path] = []
+        seen_trusted: set[Path] = set()
+        for raw_root in (*base_roots, captures_dir):
+            resolved = Path(raw_root).expanduser().resolve(strict=False)
+            if resolved not in seen_trusted:
+                seen_trusted.add(resolved)
+                trusted_roots.append(resolved)
+
+        if "allowed_roots" not in step or step.get("allowed_roots") is None:
+            return [str(r) for r in trusted_roots]
+
+        req_roots = step.get("allowed_roots")
+        if not isinstance(req_roots, list) or not req_roots:
+            raise cc.ChaosSecurityError(
+                "PATH_OUTSIDE_ROOTS",
+                "allowed_roots must be a non-empty list of paths strictly inside trusted roots",
+            )
+
+        narrowed: list[str] = []
+        for entry in req_roots:
+            if not isinstance(entry, str) or not entry.strip() or "\x00" in entry:
+                raise cc.ChaosSecurityError(
+                    "PATH_OUTSIDE_ROOTS",
+                    f"Invalid allowed_roots entry: {entry!r}",
+                )
+            cand = Path(entry).expanduser().resolve(strict=False)
+            if not any(cand == root or root in cand.parents for root in trusted_roots):
+                raise cc.ChaosSecurityError(
+                    "PATH_OUTSIDE_ROOTS",
+                    f"Requested allowed_root outside trusted roots: {entry!r}",
+                )
+            narrowed.append(str(cand))
+        return narrowed
+
     def _execute_live_desktop_cmd(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
         if cmd == "desktop.gpu_readiness":
             from gpu_readiness import gpu_readiness, probe_ffmpeg_hw_encoders, size_local_model
@@ -4866,7 +4904,7 @@ class DesktopBatchExecutor:
         if cmd == "desktop.capture_look":
             from capture_evidence import capture_look
 
-            allowed = list(step.get("allowed_roots") or [str(Path.home() / ".chaos-control")])
+            allowed = self._resolve_capture_allowed_roots(step)
             return capture_look(
                 str(step.get("input_path") or ""),
                 allowed_roots=allowed,
@@ -4879,7 +4917,7 @@ class DesktopBatchExecutor:
         if cmd == "desktop.capture_trim":
             from capture_evidence import capture_trim
 
-            allowed = list(step.get("allowed_roots") or [str(Path.home() / ".chaos-control")])
+            allowed = self._resolve_capture_allowed_roots(step)
             return capture_trim(
                 str(step.get("input_path") or ""),
                 str(step.get("output_path") or ""),

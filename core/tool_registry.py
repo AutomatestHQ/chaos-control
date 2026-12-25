@@ -691,7 +691,7 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         timeout_ms=15_000, queue_limit_ms=30_000,
         properties={
             "input_path": {"type": "string", "description": "Regular media clip path inside allowed_roots."},
-            "allowed_roots": {"type": "array", "items": {"type": "string"}},
+            "allowed_roots": {"type": "array", "items": {"type": "string"}, "description": "Optional strict-narrowing subset of executor trusted workspace/capture roots."},
             "tiles": {"type": "string", "enum": ["3x2", "4x3"]},
             "width": {"type": "integer", "minimum": 160, "maximum": 1280},
             "no_timecode": {"type": "boolean"},
@@ -713,7 +713,7 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         properties={
             "input_path": {"type": "string"},
             "output_path": {"type": "string"},
-            "allowed_roots": {"type": "array", "items": {"type": "string"}},
+            "allowed_roots": {"type": "array", "items": {"type": "string"}, "description": "Optional strict-narrowing subset of executor trusted workspace/capture roots."},
             "start_s": {"type": "number", "minimum": 0},
             "end_s": {"type": "number", "minimum": 0},
             "duration_s": {"type": "number", "minimum": 0},

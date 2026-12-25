@@ -21,6 +21,7 @@ import os
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -34,7 +35,12 @@ if str(DESKTOP_DIR) not in sys.path:
     sys.path.insert(0, str(DESKTOP_DIR))
 
 from core.receipt_journal import compute_output_identity, compute_sha256_head_tail
-from core.safe_fs import MediaIoGuardError, assert_safe_distinct_media_io, atomic_write_regular_file
+from core.safe_fs import (
+    MediaIoGuardError,
+    assert_safe_distinct_media_io,
+    atomic_write_regular_file,
+    read_regular_file,
+)
 from gpu_readiness import MAX_THREADS, probe_ffmpeg_hw_encoders, select_ffmpeg_encoder
 from kernel_sandbox_runner import KernelSandboxRunner
 
@@ -44,6 +50,7 @@ ALLOWED_TILES: dict[str, tuple[int, int]] = {
 }
 MAX_LOOK_WIDTH = 1280
 MIN_LOOK_WIDTH = 160
+MAX_LOOK_PNG_BYTES = 16 * 1024 * 1024
 MAX_OUTER_WATCHDOG_S = 300.0
 HDR_TRANSFERS: frozenset[str] = frozenset({"smpte2084", "arib-std-b67"})
 FORBIDDEN_FILTER_KEYS: frozenset[str] = frozenset(
@@ -349,14 +356,14 @@ def capture_look(
     if not run_res.get("ok"):
         return run_res
 
-    if not tmp_render_dst.is_file():
+    png_bytes = read_regular_file(tmp_render_dst, limit=MAX_LOOK_PNG_BYTES)
+    _unlink_paths((tmp_render_dst,))
+    if png_bytes is None:
         return {
             "ok": False,
             "status": "failed",
-            "error": {"kind": "output_missing", "message": "Contact sheet output was not created"},
+            "error": {"kind": "output_invalid", "message": "Contact sheet output missing, non-regular, or oversized"},
         }
-    png_bytes = tmp_render_dst.read_bytes()
-    _unlink_paths((tmp_render_dst,))
     atomic_write_regular_file(final_dst, png_bytes, mode=0o600, parent_mode=0o700)
 
     out_id = compute_output_identity(final_dst)
@@ -483,11 +490,16 @@ def capture_trim(
     if not run_res.get("ok"):
         return run_res
 
-    if not tmp_output.is_file():
+    try:
+        tmp_st = os.lstat(tmp_output)
+    except OSError:
+        tmp_st = None
+    if tmp_st is None or not stat.S_ISREG(tmp_st.st_mode):
+        _unlink_paths((tmp_output,))
         return {
             "ok": False,
             "status": "failed",
-            "error": {"kind": "output_missing", "message": "Trimmed output file was not produced"},
+            "error": {"kind": "output_invalid", "message": "Trimmed output missing or non-regular"},
         }
 
     # Re-verify distinctness before final atomic replace

@@ -92,7 +92,13 @@ final class CommandQueueGate {
                     return size() > MAX_IDEMPOTENCY_ENTRIES;
                 }
             };
-    private final Map<String, String> inFlightTasks = new LinkedHashMap<>();
+    private final LinkedHashMap<String, String> inFlightTasks =
+            new LinkedHashMap<String, String>(MAX_IDEMPOTENCY_ENTRIES + 1, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > MAX_IDEMPOTENCY_ENTRIES;
+                }
+            };
 
     synchronized Ticket enqueue(String cmd, long deadlineMs, long nowMs) {
         if (nowMs >= deadlineMs) {
@@ -208,6 +214,10 @@ final class CommandQueueGate {
             return;
         }
         inFlightTasks.put(taskId.trim(), stepsSha256 == null ? "" : stepsSha256.trim().toLowerCase());
+    }
+
+    synchronized int inFlightCount() {
+        return inFlightTasks.size();
     }
 
     synchronized void clearTaskInFlight(String taskId) {

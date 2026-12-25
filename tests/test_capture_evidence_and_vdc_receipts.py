@@ -240,6 +240,92 @@ class TestGpuHwFallbackAndCaptureEvidence(unittest.TestCase):
         self.assertFalse(created_partials[0].exists())
         self.assertFalse(out_path.exists())
 
+    def test_capture_look_and_trim_refuse_symlink_temp_outputs(self) -> None:
+        secret_file = Path(self._tmp.name) / "secret.txt"
+        secret_file.write_bytes(b"TOP-SECRET-DATA")
+
+        # capture_look: fake ffmpeg replaces tmp_render_dst with a symlink -> refused & unlinked
+        def symlink_look_exec(cmd, *, timeout_s, env, allowed_roots):
+            if any("ffprobe" in part for part in cmd):
+                return {
+                    "ok": True,
+                    "stdout": json.dumps({
+                        "format": {"duration": "2.0"},
+                        "streams": [{"codec_type": "video", "width": 128, "height": 192, "color_transfer": "bt709", "pix_fmt": "yuv420p"}],
+                    }),
+                    "stderr": "",
+                }
+            os.symlink(secret_file, Path(cmd[-1]))
+            return {"ok": True, "stdout": "", "stderr": ""}
+
+        probe = {
+            "ffmpeg_status": "available",
+            "encoders": {"libx264": "available"},
+            "filters": {"drawtext": "missing", "zscale": "missing", "tonemap": "missing"},
+        }
+        look_res = capture_evidence.capture_look(
+            self.clip,
+            allowed_roots=[self.root],
+            cache_root=self.cache,
+            encoder_probe=probe,
+            exec_fn=symlink_look_exec,
+        )
+        self.assertFalse(look_res["ok"])
+        self.assertEqual(look_res["error"]["kind"], "output_invalid")
+
+        # capture_trim: fake ffmpeg creates a symlink at tmp_output -> refused & unlinked, real_output untouched
+        out_path = self.root / "safe_out.mkv"
+        created_links: list[Path] = []
+
+        def symlink_trim_exec(cmd, *, timeout_s, env, allowed_roots):
+            tmp_out = Path(cmd[-1])
+            os.symlink(secret_file, tmp_out)
+            created_links.append(tmp_out)
+            return {"ok": True, "stdout": "", "stderr": ""}
+
+        trim_res = capture_evidence.capture_trim(
+            self.clip,
+            out_path,
+            start_s=0.0,
+            duration_s=1.0,
+            allowed_roots=[self.root],
+            exec_fn=symlink_trim_exec,
+        )
+        self.assertFalse(trim_res["ok"])
+        self.assertEqual(trim_res["error"]["kind"], "output_invalid")
+        self.assertFalse(out_path.exists())
+        self.assertTrue(created_links and not created_links[0].is_symlink())
+
+    def test_bridge_capture_allowed_roots_strict_narrowing_and_secrets_denied(self) -> None:
+        from security import chaos_crypto as cc
+        import shaft_mcp_bridge as smb
+
+        sub = self.root / "subdir"
+        sub.mkdir()
+        stub = object.__new__(smb.DesktopBatchExecutor)
+        stub.allowed_workspace_roots = [self.root]
+
+        # Default never includes ~/.chaos-control or ~/.chaos-control/secrets
+        defaults = stub._resolve_capture_allowed_roots({})
+        home_cc = str((Path.home() / ".chaos-control").resolve())
+        self.assertNotIn(home_cc, defaults)
+        self.assertIn(str((Path.home() / ".chaos-control" / "captures").resolve()), defaults)
+
+        # Narrowing inside trusted workspace succeeds
+        self.assertEqual(stub._resolve_capture_allowed_roots({"allowed_roots": [str(sub)]}), [str(sub.resolve())])
+
+        # String "/etc", outside root ["/etc"], and ~/.chaos-control/secrets all fail closed
+        for bad_val in (
+            "/etc",
+            ["/etc"],
+            [str(Path.home() / ".chaos-control" / "secrets")],
+            [str(Path.home() / ".chaos-control")],
+            [],
+        ):
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                stub._resolve_capture_allowed_roots({"allowed_roots": bad_val})
+            self.assertEqual(ctx.exception.code, "PATH_OUTSIDE_ROOTS")
+
 
 class TestVdcReceiptsAndMcpTiering(unittest.TestCase):
     def setUp(self) -> None:

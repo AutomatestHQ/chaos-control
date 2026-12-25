@@ -17,7 +17,7 @@ from typing import Any, Mapping, Sequence
 MANUAL_ONLY_AUTONOMOUS_MODES = frozenset({"autonomous", "scheduled", "subagent_batch"})
 
 UNSAFE_KILL_RE = re.compile(
-    r"(?:\bpkill\b|\bkillall\b|\btaskkill\s+/IM\b)",
+    r"(?:\bpkill\b|\bkillall\b|\btaskkill\b[^;&|\n]*\s/IM\b)",
     re.IGNORECASE,
 )
 
@@ -65,9 +65,7 @@ def check_skill_trigger_firewall(
             if (raw.startswith('"') and raw.endswith('"')) or (
                 raw.startswith("'") and raw.endswith("'")
             ):
-                unquoted = raw[1:-1].strip().lower()
-                if unquoted in ("true", "false"):
-                    violations.append("INVALID_DISABLE_MODEL_INVOCATION_TYPE")
+                violations.append("INVALID_DISABLE_MODEL_INVOCATION_TYPE")
             elif raw == "true":
                 dmi_is_true = True
             elif raw != "false":

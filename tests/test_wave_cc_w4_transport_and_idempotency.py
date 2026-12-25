@@ -130,6 +130,25 @@ class TestWaveCcW4CryptoAndSeqWatermark(unittest.TestCase):
             cc.decompress_axtree_payload_b64(bomb)
         self.assertEqual(ctx.exception.code, "PAYLOAD_TOO_LARGE")
 
+        # Oversized base64 string rejected BEFORE decode
+        huge_b64 = "A" * (((1024 + 4096) * 4) // 3 + 100)
+        with self.assertRaises(cc.ChaosSecurityError) as ctx_huge:
+            cc.decompress_axtree_payload_b64(huge_b64, max_bytes=1024)
+        self.assertEqual(ctx_huge.exception.code, "PAYLOAD_TOO_LARGE")
+
+        # Truncated gzip stream rejected (not dec.eof)
+        valid_gz = gzip.compress(b'{"nodes":[1,2,3]}')
+        trunc_b64 = base64.b64encode(valid_gz[:-4]).decode("ascii")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx_trunc:
+            cc.decompress_axtree_payload_b64(trunc_b64)
+        self.assertEqual(ctx_trunc.exception.code, "PAYLOAD_INVALID")
+
+        # Valid gzip + trailing garbage rejected (dec.unused_data)
+        trailing_b64 = base64.b64encode(valid_gz + b"EXTRA_TRAILING_BYTES").decode("ascii")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx_trail:
+            cc.decompress_axtree_payload_b64(trailing_b64)
+        self.assertEqual(ctx_trail.exception.code, "PAYLOAD_INVALID")
+
 
 class TestWaveCcW4RelayDriveClaimAndHeartbeat(unittest.TestCase):
     def test_drive_eligibility_filters_by_slot_and_spki(self) -> None:
@@ -158,6 +177,72 @@ class TestWaveCcW4RelayDriveClaimAndHeartbeat(unittest.TestCase):
                 online_spkis_by_slot={"mobile": "c" * 64, "desktop": desk_spki},
             )
         )
+
+    def test_drive_pagination_advances_past_mismatched_spki_page1(self) -> None:
+        async def _run() -> list[str | None]:
+            state = relay.RelayState("a" * 64)
+            state.phone_writer = object()
+            state.devices["mobile"]["disconnected_by_user"] = False
+            state.devices["mobile"]["device_spki_sha256"] = "a" * 64
+
+            requested_tokens: list[str | None] = []
+            claimed: list[str] = []
+
+            class _FakeDrive:
+                def get_access_token(self, *_args) -> str:
+                    return "tok"
+
+                def list_unclaimed_tasks_page(self, _tok, _folder, page_token):
+                    requested_tokens.append(page_token)
+                    if page_token is None:
+                        return (
+                            [
+                                {
+                                    "id": "p1-mismatch",
+                                    "name": "task-p1.json",
+                                    "shared": False,
+                                    "ownedByMe": True,
+                                    "owners": [{"me": True, "emailAddress": "owner@example.com"}],
+                                    "appProperties": {"target_slot": "mobile", "target_device_spki_sha256": "c" * 64},
+                                }
+                            ],
+                            "page-2-token",
+                        )
+                    return (
+                        [
+                            {
+                                "id": "p2-match",
+                                "name": "task-p2.json",
+                                "shared": False,
+                                "ownedByMe": True,
+                                "owners": [{"me": True, "emailAddress": "owner@example.com"}],
+                                "appProperties": {"target_slot": "mobile", "target_device_spki_sha256": "a" * 64},
+                            }
+                        ],
+                        None,
+                    )
+
+                def claim_file(self, _tok, fid, _name) -> None:
+                    claimed.append(fid)
+
+                def download_json(self, _tok, _fid) -> dict:
+                    return {"task_id": "t2", "steps": [{"cmd": "ping"}]}
+
+                def upload_result(self, *_args) -> None:
+                    return None
+
+            with (
+                mock.patch.object(relay, "_drive_credentials", return_value=("cid", "csec", "rtok")),
+                mock.patch.dict(os.environ, {"GDRIVE_QUEUE_FOLDER_ID": "q1", "GDRIVE_RESULTS_FOLDER_ID": "r1"}),
+                mock.patch.object(relay, "verify_drive_file_single_owner", return_value=None),
+                mock.patch.object(relay, "_execute_drive_task_payload", new=mock.AsyncMock(return_value={"status": "ok"})),
+            ):
+                await relay.process_drive_queue_once(state, drive_client=_FakeDrive())
+            self.assertEqual(claimed, ["p2-match"])
+            return requested_tokens
+
+        tokens = asyncio.run(_run())
+        self.assertEqual(tokens, [None, "page-2-token"])
 
     def test_rpc_sealed_envelope_honors_max_blind_batch_timeout(self) -> None:
         parsed = relay._parse_blind_batch_timeout_s(
@@ -278,6 +363,18 @@ public final class GateIdempotencyCheck {
         if (gate.lookupIdempotentReceipt("task-69", "sha-69", t0 + 100) == null) {
             throw new AssertionError("Expected newest entry retained");
         }
+        for (int i = 0; i < 80; i++) {
+            gate.markTaskInFlight("inflight-" + i, "sha-" + i);
+        }
+        if (gate.inFlightCount() > CommandQueueGate.MAX_IDEMPOTENCY_ENTRIES) {
+            throw new AssertionError("Expected bounded inFlightTasks <= 64, got " + gate.inFlightCount());
+        }
+        if (!"unknown".equals(gate.getTaskStatus("inflight-0", t0 + 100).status)) {
+            throw new AssertionError("Expected eldest in-flight entry evicted");
+        }
+        if (!"in_flight".equals(gate.getTaskStatus("inflight-79", t0 + 100).status)) {
+            throw new AssertionError("Expected newest in-flight entry retained");
+        }
         System.out.println("GATE_IDEMPOTENCY_OK");
     }
 }
@@ -289,6 +386,75 @@ public final class GateIdempotencyCheck {
             r = subprocess.run([java, "-cp", str(out_dir), "org.automatest.chaoscontrol.GateIdempotencyCheck"], capture_output=True, text=True, check=False)
             self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
             self.assertIn("GATE_IDEMPOTENCY_OK", r.stdout)
+
+    def test_chaos_bg_focus_xy_validation_and_editable_depth_cap(self) -> None:
+        src = (
+            REPO_ROOT
+            / "android-app"
+            / "src"
+            / "main"
+            / "java"
+            / "org"
+            / "automatest"
+            / "chaoscontrol"
+            / "ChaosBgUserService.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn("MAX_EDITABLE_TREE_DEPTH = 28", src)
+        self.assertIn("depth > MAX_EDITABLE_TREE_DEPTH", src)
+        self.assertIn("static int[] parseNonNegativeFocusXy(JSONArray focusXy)", src)
+        self.assertNotIn("execTap(displayId, focusXy.optInt(0, 0), focusXy.optInt(1, 0))", src)
+
+        javac = shutil.which("javac")
+        java = shutil.which("java")
+        if not javac or not java:
+            self.skipTest("JDK not available")
+        start_idx = src.index("static int[] parseNonNegativeFocusXy(JSONArray focusXy)")
+        end_idx = src.index("\n    private JSONObject injectFocusedUnicodeText(", start_idx)
+        method_src = src[start_idx:end_idx]
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            out_dir = td_p / "classes"
+            out_dir.mkdir()
+            stub_json = td_p / "JSONArray.java"
+            stub_json.write_text(
+                """
+public final class JSONArray {
+    private final Object[] vals;
+    public JSONArray(Object... vals) { this.vals = vals; }
+    public int length() { return vals.length; }
+    public Object opt(int i) { return (i >= 0 && i < vals.length) ? vals[i] : null; }
+}
+""",
+                encoding="utf-8",
+            )
+            harness = td_p / "FocusXyCheck.java"
+            harness.write_text(
+                "public final class FocusXyCheck {\n"
+                + method_src
+                + "\n"
+                + """
+    public static void main(String[] args) {
+        int[] ok = parseNonNegativeFocusXy(new JSONArray(120, 340));
+        if (ok == null || ok[0] != 120 || ok[1] != 340) throw new AssertionError("valid failed");
+        int[] zero = parseNonNegativeFocusXy(new JSONArray(0, 0));
+        if (zero == null || zero[0] != 0 || zero[1] != 0) throw new AssertionError("zero failed");
+        if (parseNonNegativeFocusXy(new JSONArray(-1, 10)) != null) throw new AssertionError("negative must reject");
+        if (parseNonNegativeFocusXy(new JSONArray("bad", 10)) != null) throw new AssertionError("string must reject");
+        if (parseNonNegativeFocusXy(new JSONArray(Boolean.TRUE, 10)) != null) throw new AssertionError("bool must reject");
+        if (parseNonNegativeFocusXy(new JSONArray(12.5, 10)) != null) throw new AssertionError("float must reject");
+        if (parseNonNegativeFocusXy(new JSONArray(10)) != null) throw new AssertionError("len!=2 must reject");
+        if (parseNonNegativeFocusXy(null) != null) throw new AssertionError("null must reject");
+        System.out.println("FOCUS_XY_OK");
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            c = subprocess.run([javac, "-d", str(out_dir), str(stub_json), str(harness)], capture_output=True, text=True, check=False)
+            self.assertEqual(c.returncode, 0, msg=c.stdout + c.stderr)
+            r = subprocess.run([java, "-cp", str(out_dir), "FocusXyCheck"], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+            self.assertIn("FOCUS_XY_OK", r.stdout)
 
 
 if __name__ == "__main__":

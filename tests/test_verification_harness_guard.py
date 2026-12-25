@@ -26,8 +26,11 @@ class TestVerificationHarnessGuard(unittest.TestCase):
         for bad_fm in (
             '---\nname: a\ndisable-model-invocation: "true"\n---\n',
             "---\nname: b\ndisable-model-invocation: 'false'\n---\n",
+            '---\nname: c\ndisable-model-invocation: "yes"\n---\n',
+            "---\nname: d\ndisable-model-invocation: 'no'\n---\n",
             {"disable-model-invocation": "true"},
             {"disable-model-invocation": "false"},
+            {"disable-model-invocation": "yes"},
         ):
             res = check_skill_trigger_firewall(bad_fm, "manual")
             self.assertFalse(res.allowed)
@@ -47,7 +50,13 @@ class TestVerificationHarnessGuard(unittest.TestCase):
         )
         self.assertTrue(safe.allowed)
 
-        for bad_cmd in ("pkill chrome", "killall java", "taskkill /IM chrome.exe /F"):
+        for bad_cmd in (
+            "pkill chrome",
+            "killall java",
+            "taskkill /IM chrome.exe /F",
+            "taskkill /F /IM chrome.exe",
+            "taskkill /T /F /IM node.exe",
+        ):
             res = check_teardown_safety([bad_cmd])
             self.assertFalse(res.allowed)
             self.assertIn("UNSAFE_PROCESS_NAME_KILL_FORBIDDEN", res.violations)

@@ -3888,6 +3888,12 @@ def decompress_axtree_payload_b64(data_b64: str, *, max_bytes: int = MAX_AXTREE_
         raise ChaosSecurityError("PAYLOAD_INVALID", f"max_bytes must be in (0, {MAX_AXTREE_DECOMPRESSED_BYTES}]")
     if not isinstance(data_b64, str) or not data_b64.strip():
         raise ChaosSecurityError("PAYLOAD_INVALID", "Compressed AXTree payload must be a non-empty base64 string")
+    max_b64_len = ((max_bytes + 4096) * 4) // 3 + 64
+    if len(data_b64) > max_b64_len:
+        raise ChaosSecurityError(
+            "PAYLOAD_TOO_LARGE",
+            f"Encoded AXTree payload length ({len(data_b64)}) exceeds {max_b64_len} byte ceiling",
+        )
     try:
         raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
     except Exception as exc:
@@ -3907,6 +3913,11 @@ def decompress_axtree_payload_b64(data_b64: str, *, max_bytes: int = MAX_AXTREE_
         raise ChaosSecurityError(
             "PAYLOAD_TOO_LARGE",
             f"Decompressed AXTree payload exceeds {max_bytes} byte ceiling",
+        )
+    if not dec.eof or dec.unused_data:
+        raise ChaosSecurityError(
+            "PAYLOAD_INVALID",
+            "Compressed AXTree gzip stream is truncated or contains trailing data",
         )
     return out + tail
 
