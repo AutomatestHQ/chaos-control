@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "geometry": "caliber-v1",
+  "paletteVersion": 4,
+  "canonical_source": "AutomatestHQ/chaos-engine#1270",
+  "palette": {
+    "calmCanvas": "#FFFFFF",
+    "tileKeyline": "#CBD5E1",
+    "deepNavy": "#00335C",
+    "cyberGarnet": "#C4162A",
+    "anodizedTitanium": "#526378",
+    "stealthObsidian": "#0F172A"
+  },
+  "forbidden_hexes": [
+    "#005596",
+    "#06080D",
+    "#10141C",
+    "#FF3B4D"
+  ],
+  "first_party": {
+    "chaoscontrol": {
+      "theme": "caliber-v1",
+      "canonical_apk_icon": "android-app/src/main/res/drawable/ic_launcher_foreground.xml",
+      "assets": {
+        "symbol_primary": {
+          "path": "symbol-primary.svg",
+          "sha256": "a4e5d4d9bb3ae6dab85d7e1328dde8268985b69137d908f22e075d08329a02b8",
+          "viewBox": "0 0 1024 1024",
+          "surface_plate": "#FFFFFF",
+          "min_clear_space": "0.25w"
+        },
+        "lockup_light": {
+          "path": "lockup-light.svg",
+          "sha256": "07db6420ddbf197cb8aba00530e3bd28d1848293798891515e10d5cc7380b3c2",
+          "viewBox": "0 0 2400 1024",
+          "surface_plate": "#FFFFFF",
+          "min_clear_space": "0.5h"
+        },
+        "lockup_dark": {
+          "path": "lockup-dark.svg",
+          "sha256": "4b3fced35c0e5c9f6edafcf594f23a4f4ab0307b8c5e8138afd53c4c783627d9",
+          "viewBox": "0 0 2400 1024",
+          "surface_plate": "#0F172A",
+          "min_clear_space": "0.5h"
+        },
+        "favicon": {
+          "path": "favicon.svg",
+          "sha256": "f9f67c7c77ac3885a889ba20b93c754f2a1e4f2d93097147a7eeb2c4a6993388",
+          "viewBox": "0 0 1024 1024",
+          "surface_plate": "#FFFFFF",
+          "min_clear_space": "0"
+        },
+        "bridge_architecture": {
+          "path": "bridge-architecture.svg",
+          "sha256": "26afd4bb13da2b0c91f97206baac0c903507b8b205c77707ce124d3f301791a8",
+          "viewBox": "0 0 960 360",
+          "surface_plate": "#0F172A",
+          "min_clear_space": "0"
+        }
+      },
+      "raster_assets": {
+        "play_store_512": {
+          "path": "play-store-512.png",
+          "sha256": "aa44d6c0961e10e15b23d9e82e48e4bdfa01cd350920b6c725a5d370dd4898e7",
+          "width": 512,
+          "height": 512,
+          "mode": "RGB",
+          "surface_plate": "#FFFFFF"
+        }
+      },
+      "android_icons": {
+        "ic_launcher_background.xml": {
+          "path": "android-app/src/main/res/drawable/ic_launcher_background.xml",
+          "sha256": "764335e126c46e1339945727b1766b7485eeb88969079ae118a93b43c2cb489d"
+        },
+        "ic_launcher_foreground.xml": {
+          "path": "android-app/src/main/res/drawable/ic_launcher_foreground.xml",
+          "sha256": "fc5c853dd7eb5404d68986d4c92a91c244594a683590823c0197eb6e3f46f7e9"
+        },
+        "ic_launcher_monochrome.xml": {
+          "path": "android-app/src/main/res/drawable/ic_launcher_monochrome.xml",
+          "sha256": "d966c6b8fd965e9edeaaeeef88259897a771ffdb75609b17f8a7529e66648f4f"
+        },
+        "ic_stat_chaoscontrol.xml": {
+          "path": "android-app/src/main/res/drawable/ic_stat_chaoscontrol.xml",
+          "sha256": "f71004e9f3273b345858969c58212ad529c920160269902bac0d72305c013235"
+        },
+        "ic_launcher.xml": {
+          "path": "android-app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml",
+          "sha256": "ada31da9e23f4520f3753e71ca23799a107431473daa3774b6cecac26847260c"
+        },
+        "ic_launcher_round.xml": {
+          "path": "android-app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml",
+          "sha256": "ada31da9e23f4520f3753e71ca23799a107431473daa3774b6cecac26847260c"
+        }
+      }
+    }
+  }
+}

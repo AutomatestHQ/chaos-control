@@ -1472,7 +1472,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         tv.setPadding(dp(16), dp(24), dp(16), dp(24));
         tv.setBackgroundColor(0xFF0B1220);
         tv.setTextColor(0xFFFDA4AF);
-        tv.setText("ChaosControl Diagnostic Fallback (v4.0.1):\n\n" + sw);
+        tv.setText("ChaosControl Diagnostic Fallback (v4.0.2):\n\n" + sw);
         ScrollView sv = new ScrollView(this);
         sv.addView(tv);
         setContentView(sv);

@@ -4,6 +4,15 @@ All notable changes to **ChaosControl** (`AutomatestHQ/chaos-control`) are docum
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.2] - 2026-12-25
+
+Monotonic patch release (`APP_VERSION = "4.0.2"`, Android `versionCode = 37`) rolling out the **Caliber Design System v2.0** (`caliber-v1`, `#199`) across Android icons, brand registry, and documentation while preserving `org.automatest.chaoscontrol` `applicationId`, RSA-4096 signing continuity, and `MAX_APPROVALS = 1`.
+
+### Changed
+
+- **Caliber Design System v2.0 Android Adaptive, Monochrome & Status Icons (`#199`):** Replaced legacy `#06080D` Quantum Mandate + `CONTROL` sub-badge launcher assets with pure-symbol `caliber-v1` Anodized Titanium (`#526378`) + Deep Navy (`#00335C`) clasps interlocking around a Cyber Garnet (`#C4162A`) diamond lock on `#FFFFFF` Calm Canvas (`0%` Sapphire `#005596`), `#000000` Android 13–16 Material You monochrome silhouette, and `24x24dp` transparent `#FFFFFF` notification/Quick Settings glyph.
+- **Brand Registry & Animated Bridge Diagram (`docs/brand/`, `README.md`):** Added `docs/brand/{BRAND.md,brand-manifest.json,symbol-primary.svg,lockup-light.svg,lockup-dark.svg,favicon.svg,play-store-512.png,bridge-architecture.svg}` synced byte-for-byte with `AutomatestHQ/chaos-engine#1270`, full-bleed `512x512` opaque `#FFFFFF` Play Store icon, and reduced-motion-safe E2EE Relay / Drive Queue Bus diagram.
+
 ## [4.0.0] - 2026-12-21
 
 Published as signed tag `v4.0.0` at commit `1c48df7` with GitHub Release assets and `SHA256SUMS.txt` (`#44`). Android `versionCode` bumps from `34` to `35`. The owner closed physical-check issues `#47` and `#48`, and umbrella `#31`, as completed on 2026-12-21, then instructed publish. Public-launch epic `#46` is closed. Legacy `MohabMohie/chaos-control` stays private and is archived permanently.

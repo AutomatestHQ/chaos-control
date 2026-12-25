@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" data-geometry="caliber-v1" data-product="chaos-control" role="img" aria-labelledby="title desc">
+  <title id="title">ChaosControl E2EE Relay and Drive Queue Bus Architecture</title>
+  <desc id="desc">Caliber Design System v2.0 animated diagram showing Owner Vault sealing ChaosEnvelope v3 over Blind E2EE Relay v1.3.0 and Drive Queue Bus to sealed Android mobile and standalone desktop slots with MAX_APPROVALS = 1.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0F172A; }
+      .card { fill: #00335C; stroke: #526378; stroke-width: 1.6; }
+      .card-core { fill: #00335C; stroke: #C4162A; stroke-width: 2; }
+      .badge-navy { fill: #00335C; stroke: #526378; stroke-width: 1.2; }
+      .badge-garnet { fill: #C4162A; }
+      .title { fill: #FFFFFF; font: 700 18px "IBM Plex Sans", Inter, system-ui, sans-serif; }
+      .eyebrow { fill: #CBD5E1; font: 700 11px "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 1px; }
+      .h { fill: #FFFFFF; font: 700 13px "IBM Plex Sans", Inter, system-ui, sans-serif; }
+      .t { fill: #CBD5E1; font: 500 11px "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .pill { fill: #FFFFFF; font: 700 10px "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .bus { fill: none; stroke: #CBD5E1; stroke-width: 2.2; stroke-dasharray: 8 6; }
+      .bus-garnet { fill: none; stroke: #C4162A; stroke-width: 2.2; stroke-dasharray: 8 6; }
+      @media (prefers-reduced-motion: no-preference) {
+        .bus { animation: flow-forward 1.6s linear infinite; }
+        .bus-garnet { animation: flow-forward 1.6s linear infinite; }
+        .lock-pulse { animation: lock-pulse 2.4s ease-in-out infinite; }
+      }
+      @keyframes flow-forward { to { stroke-dashoffset: -28; } }
+      @keyframes lock-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.65; } }
+    </style>
+  </defs>
+  <rect class="bg" width="960" height="360" rx="16" />
+
+  <!-- Header with Calm-Canvas-plated Caliber ChaosControl mark -->
+  <g transform="translate(24 20) scale(0.04296875)" data-geometry="caliber-v1" data-product="chaos-control">
+    <rect width="1024" height="1024" rx="220" fill="#FFFFFF" />
+    <path fill="#526378" d="M 212 354 V 282 L 276 218 H 682 L 852 388 L 742 498 L 644 400 V 354 Z" />
+    <path fill="#00335C" d="M 812 670 V 742 L 748 806 H 342 L 172 636 L 282 526 L 380 624 V 670 Z" />
+    <path class="lock-pulse" fill="#C4162A" d="M 512 426 L 598 512 L 512 598 L 426 512 Z" />
+  </g>
+  <text class="title" x="80" y="40">ChaosControl v4.0.2 · Zero-Trust Multi-Device E2EE Bridge</text>
+  <text class="eyebrow" x="80" y="58">CHAOSENVELOPE V3 (ECDSA-P256 + HKDF-SHA256 + AES-256-GCM) · DRIVE QUEUE BUS</text>
+  <rect class="badge-garnet" x="742" y="26" width="194" height="26" rx="6" />
+  <text class="pill" x="758" y="43">MAX_APPROVALS = 1 (ADR-005)</text>
+
+  <!-- Animated E2EE flow connectors -->
+  <line class="bus-garnet" x1="308" y1="168" x2="352" y2="168" />
+  <line class="bus" x1="608" y1="138" x2="652" y2="138" />
+  <line class="bus" x1="608" y1="244" x2="652" y2="244" />
+
+  <!-- Column 1: Owner Vault & Unified Gateway -->
+  <rect class="card" x="24" y="88" width="284" height="238" rx="12" />
+  <text class="h" x="42" y="116">Owner Vault, CLI &amp; MCP Gateway</text>
+  <text class="t" x="42" y="142">• ./chaos-control init-and-seal</text>
+  <text class="t" x="42" y="164">• ./chaos-control enroll-desktop</text>
+  <text class="t" x="42" y="186">• core/tool_registry + mcp_server</text>
+  <text class="t" x="42" y="208">• 6-Provider Client-Side BYOK</text>
+  <text class="t" x="42" y="230">• CampaignApprovalLease (1 upfront)</text>
+  <text class="t" x="42" y="252">• 0 mid-run / 0 post-run popups</text>
+  <rect class="badge-navy" x="42" y="274" width="248" height="32" rx="6" />
+  <text class="t" x="54" y="294">ECDSA-P256 + steps_sha256 bound</text>
+
+  <!-- Column 2: Blind E2EE Cloud Relay + Offline Drive Queue Bus -->
+  <rect class="card-core" x="352" y="88" width="256" height="238" rx="12" />
+  <text class="h" x="370" y="116">Blind E2EE Relay v1.3.0</text>
+  <text class="eyebrow" x="370" y="136">ZERO AES KEY · BLIND CIPHERTEXT</text>
+  <text class="t" x="370" y="162">• Edge ECDSA + DPoP verification</text>
+  <text class="t" x="370" y="184">• 300s heartbeated device leases</text>
+  <text class="t" x="370" y="206">• GET /devices · /heartbeat</text>
+  <text class="t" x="370" y="228">• Offline Drive Queue Bus fallback</text>
+  <text class="t" x="370" y="250">• HTTP 403 LEGACY_GOAL_DISABLED</text>
+  <rect class="badge-garnet" x="370" y="274" width="220" height="32" rx="6" />
+  <text class="pill" x="384" y="294">CIPHERTEXT-ONLY BLIND BRIDGE</text>
+
+  <!-- Column 3a: Slot 1 Mobile ('phone') -->
+  <rect class="card" x="652" y="88" width="284" height="110" rx="12" />
+  <text class="h" x="670" y="114">Slot 1 · Android ('phone', code 37)</text>
+  <text class="t" x="670" y="138">• org.automatest.chaoscontrol</text>
+  <text class="t" x="670" y="158">• Shizuku VirtualDisplay + A11y</text>
+  <text class="t" x="670" y="178">• RSA-4096 + SPKI pin continuity</text>
+
+  <!-- Column 3b: Slot 2 Desktop ('rog' / workstation) -->
+  <rect class="card" x="652" y="216" width="284" height="110" rx="12" />
+  <text class="h" x="670" y="242">Slot 2 · Desktop ('rog' / workstation)</text>
+  <text class="t" x="670" y="266">• Linux AT-SPI2 · Win UIA · macOS AX</text>
+  <text class="t" x="670" y="286">• HUD-excluded capture + sandbox</text>
+  <text class="t" x="670" y="306">• ScopedCliRunner (shell=False)</text>
+</svg>
