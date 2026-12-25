@@ -126,8 +126,96 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_TASK_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+def safe_stdio_write(stream: Any, text: str) -> bool:
+    """Guard detached daemon stdout/stderr writes against BrokenPipeError / EPIPE (#181)."""
+    try:
+        stream.write(text)
+        if hasattr(stream, "flush"):
+            stream.flush()
+        return True
+    except BrokenPipeError:
+        return False
+    except OSError as exc:
+        if getattr(exc, "errno", None) == 32:  # EPIPE
+            return False
+        return False
+
+
+def install_proactor_accept_reset_shield(loop: asyncio.AbstractEventLoop) -> dict[str, int]:
+    """Shield asyncio ProactorEventLoop from transient WinError 10054 ConnectionResetError on accept() (#181)."""
+    stats = {"suppressed_resets": 0}
+    prev_handler = loop.get_exception_handler()
+
+    def _shielded_handler(active_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        winerror = getattr(exc, "winerror", None)
+        if isinstance(exc, ConnectionResetError) and (winerror in (10054, None)):
+            stats["suppressed_resets"] += 1
+            return
+        if prev_handler is not None:
+            prev_handler(active_loop, context)
+        else:
+            active_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_shielded_handler)
+    return stats
+
+
+class LoopbackCapabilityGate:
+    """Enforce consume-vs-admin loopback bearer split & x-chaos-csrf header on local HTTP endpoints (#181)."""
+
+    def __init__(
+        self,
+        *,
+        consume_token: str | None = None,
+        admin_token: str | None = None,
+    ) -> None:
+        c_tok = str(consume_token if consume_token is not None else os.environ.get("CHAOS_LOOPBACK_CONSUME_TOKEN", "")).strip()
+        a_tok = str(admin_token if admin_token is not None else os.environ.get("CHAOS_LOOPBACK_ADMIN_TOKEN", "")).strip()
+        if c_tok and a_tok and hmac.compare_digest(c_tok.encode("utf-8"), a_tok.encode("utf-8")):
+            raise ValueError("LOOPBACK_TOKENS_MUST_BE_DISTINCT")
+        self._consume_token = c_tok
+        self._admin_token = a_tok
+
+    def authorize(
+        self,
+        *,
+        capability: str,
+        bearer_token: str,
+        headers: dict[str, str] | None = None,
+        expected_port: int | None = None,
+    ) -> dict[str, Any]:
+        cap = str(capability or "").strip().lower()
+        if cap not in ("consume", "admin"):
+            return {"ok": False, "error_code": "LOOPBACK_UNKNOWN_CAPABILITY", "max_approvals": 1}
+        low_hdrs = {str(k).lower(): str(v).strip() for k, v in (headers or {}).items()}
+        host = low_hdrs.get("host", "").lower()
+        if expected_port is not None:
+            allowed_hosts = {f"127.0.0.1:{expected_port}", f"localhost:{expected_port}", f"[::1]:{expected_port}"}
+            if host not in allowed_hosts:
+                return {"ok": False, "error_code": "LOOPBACK_HOST_DENIED", "max_approvals": 1}
+        origin = low_hdrs.get("origin", "")
+        if origin:
+            parts = urllib.parse.urlsplit(origin)
+            o_host = (parts.hostname or "").lower()
+            if (parts.scheme or "").lower() not in ("http", "https") or o_host not in _LOOPBACK_HOSTS:
+                return {"ok": False, "error_code": "LOOPBACK_ORIGIN_DENIED", "max_approvals": 1}
+            if expected_port is not None and parts.port != expected_port:
+                return {"ok": False, "error_code": "LOOPBACK_ORIGIN_PORT_DENIED", "max_approvals": 1}
+        if low_hdrs.get("x-chaos-csrf") != "1":
+            return {"ok": False, "error_code": "LOOPBACK_CSRF_HEADER_REQUIRED", "max_approvals": 1}
+
+        provided = str(bearer_token or "").strip()
+        expected = self._consume_token if cap == "consume" else self._admin_token
+        if len(expected) < 16 or len(provided) < 16:
+            return {"ok": False, "error_code": "LOOPBACK_TOKEN_MISSING_OR_WEAK", "max_approvals": 1}
+        if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            return {"ok": False, "error_code": "LOOPBACK_CAPABILITY_FORBIDDEN", "max_approvals": 1}
+        return {"ok": True, "capability": cap, "max_approvals": 1}
+
+
 def _log_diag(scope: str, exc: BaseException) -> None:
-    print(f"[desktop_daemon] {scope}: {type(exc).__name__}", file=sys.stderr, flush=True)
+    safe_stdio_write(sys.stderr, f"[desktop_daemon] {scope}: {type(exc).__name__}\n")
 
 
 def _der_read_tlv(buf: bytes, offset: int) -> tuple[int, int, int, int]:
@@ -1582,6 +1670,7 @@ class StandaloneDesktopDaemon:
         *,
         stop_event: asyncio.Event | None = None,
     ) -> None:
+        install_proactor_accept_reset_shield(asyncio.get_running_loop())
         ws_client: DesktopRelayWsClient | None = None
         ws_task: asyncio.Task[None] | None = None
         if self.relay_ws_url and len(self.relay_secret) >= 16:

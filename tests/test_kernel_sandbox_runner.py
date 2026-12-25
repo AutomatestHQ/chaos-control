@@ -599,6 +599,49 @@ class RootMountIsolationTests(unittest.TestCase):
         self.assertIn("--tmpfs /home/user/remote_sshfs --remount-ro /home/user/remote_sshfs", joined)
         self.assertEqual(remount_ro[-2:], ["--remount-ro", "/"])
 
+    def test_mid_command_creation_in_absent_sensitive_dirs_masked_ro_erofs(self) -> None:
+        with tempfile.TemporaryDirectory() as ws:
+            r = ksr.KernelSandboxRunner(
+                [ws],
+                platform="linux",
+                which=lambda n: f"/usr/bin/{n}",
+                read_text=lambda _p: "0",
+                home=ws,
+            )
+            r._seccomp_fd = 9
+            argv = r.bwrap_argv(["true"])
+            joined = " ".join(argv)
+            for rel in (".config/gh", ".config/gcloud", ".chaos-control/secrets", ".chaos-control/vault"):
+                vp = str((Path(ws).resolve() / rel))
+                self.assertIn(f"--tmpfs {vp} --remount-ro {vp}", joined)
+
+        if LIVE:
+            with tempfile.TemporaryDirectory() as ws:
+                r = ksr.KernelSandboxRunner([ws], home=ws)
+                probe = (
+                    "import errno, os, pathlib\n"
+                    f"base = pathlib.Path({ws!r})\n"
+                    "for rel in ('.config/gh', '.config/gcloud', '.chaos-control/secrets', '.chaos-control/vault'):\n"
+                    "    p = base / rel / 'planted.txt'\n"
+                    "    try:\n"
+                    "        p.parent.mkdir(parents=True, exist_ok=True)\n"
+                    "        p.write_text('secret')\n"
+                    "        print(rel, 'WRITE_OK')\n"
+                    "    except OSError as e:\n"
+                    "        print(rel, 'ERR', errno.errorcode.get(e.errno))\n"
+                )
+                proc = r.spawn(
+                    [sys.executable, "-c", probe],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                )
+                out, err = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, err)
+                for rel in (".config/gh", ".config/gcloud", ".chaos-control/secrets", ".chaos-control/vault"):
+                    self.assertIn(f"{rel} ERR EROFS", out)
+
 
 if __name__ == "__main__":
     unittest.main()

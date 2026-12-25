@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
 from typing import Any
 
 DENY_MCP_RAW_EXEC_SOCKET = "DENY_MCP_RAW_EXEC_SOCKET"
 
 _UNPINNED_UVX = re.compile(r"(^|\s)uvx\s+(?!.*(@|==))[A-Za-z0-9_.-]+(\s|$)")
-_NPX_YES = re.compile(r"(^|\s)npx\s+--yes\b")
+_NPX_YES = re.compile(r"(^|\s)(?:npx\s+(?:--yes|-y)\b|(?:npx|pnpm\s+dlx|yarn\s+dlx|bunx)\s+skills\s+(?:add|update|use|install|sync)\b)")
+_SKILLS_BYPASS = re.compile(r"--bypass-audit\b")
 _RAW_EXEC_PORTS = frozenset({9876})
+_FORBIDDEN_RAW_EVAL_TOOLS = frozenset({"execute_blender_code", "execute_code", "eval_script"})
 
 
 def _as_text(descriptor: dict[str, Any] | str | None) -> str:
@@ -40,8 +43,13 @@ class McpSocketExecPolicyGuard:
         reasons: list[str] = []
         if _UNPINNED_UVX.search(text) or "uvx mcp-for-blender" in lowered:
             reasons.append("unpinned_uvx")
-        if _NPX_YES.search(text) or "skills update" in lowered:
-            reasons.append("npx_yes_or_skills_update")
+        if _NPX_YES.search(text) or _SKILLS_BYPASS.search(text) or "skills update" in lowered:
+            reasons.append("npx_yes_or_skills_mutation")
+        from core.skill_lock_attestor import verify_skill_script_invocation
+        ws_root = data.get("workspace_root")
+        att = verify_skill_script_invocation(text, Path(ws_root) if isinstance(ws_root, str) and ws_root else None)
+        if not att["ok"]:
+            reasons.append(str(att.get("reason") or "unpinned_skill_script"))
         if "uv pip install --system" in lowered:
             reasons.append("uv_pip_install_system")
         env = data.get("env") if isinstance(data.get("env"), dict) else {}
@@ -56,7 +64,14 @@ class McpSocketExecPolicyGuard:
         except (TypeError, ValueError):
             port_i = None
         tokens = {tok.strip("[],") for tok in lowered.replace(":", " ").replace("/", " ").replace("=", " ").split()}
-        if port_i in _RAW_EXEC_PORTS or ":9876" in text or "9876" in tokens or "execute_blender_code" in lowered:
+        tool_name = str(data.get("tool") or data.get("tool_name") or "").strip().lower()
+        if (
+            port_i in _RAW_EXEC_PORTS
+            or ":9876" in text
+            or "9876" in tokens
+            or tool_name in _FORBIDDEN_RAW_EVAL_TOOLS
+            or any(bad in lowered for bad in _FORBIDDEN_RAW_EVAL_TOOLS)
+        ):
             reasons.append("raw_exec_socket")
         words = set(re.findall(r"[a-z0-9]+", lowered))
         needs_headless = bool(words & {"blender", "3d", "dcc"})

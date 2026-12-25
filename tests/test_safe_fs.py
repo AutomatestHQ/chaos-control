@@ -773,5 +773,75 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             self.assertIsNone(bridge_mod._find_desktop_node([{"id": "ok"}], {"resource_id": "com.bank:id/ok"}))
 
 
+class CrossOsSafeFilenameAndDaclTests(unittest.TestCase):
+    def test_rejects_windows_reserved_stems_ads_control_trailing_and_over_240_utf8(self) -> None:
+        from core.safe_fs import (
+            UnsafeFilenameError,
+            validate_safe_export_path,
+            validate_safe_filename,
+        )
+
+        self.assertEqual(validate_safe_filename("task-001.json"), "task-001.json")
+        self.assertEqual(validate_safe_filename("a" * 240), "a" * 240)
+
+        for bad in (
+            "CON",
+            "prn",
+            "AUX.txt",
+            "NUL.json",
+            "com1.log",
+            "LPT9.bin",
+            "file.txt:ads",
+            "trailing.",
+            "trailing ",
+            "bad\x01name.json",
+            "a" * 241,
+            "é" * 121,  # 242 UTF-8 bytes > 240
+        ):
+            with self.assertRaises(UnsafeFilenameError, msg=bad):
+                validate_safe_filename(bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            ok_path = validate_safe_export_path("subdir/result-1.json", td)
+            self.assertTrue(str(ok_path).startswith(str(Path(td).resolve())))
+            with self.assertRaises(UnsafeFilenameError):
+                validate_safe_export_path("subdir/NUL.json", td)
+            with self.assertRaises(UnsafeFilenameError):
+                validate_safe_export_path("../escape.json", td)
+
+    def test_verify_private_file_permissions_posix_and_windows_dacl(self) -> None:
+        from core.safe_fs import verify_private_file_permissions
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "secret.json"
+            f.write_text("{}", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(f, 0o600)
+                self.assertTrue(verify_private_file_permissions(f, platform_name="posix")["ok"])
+                os.chmod(f, 0o644)
+                with self.assertRaises(PermissionError):
+                    verify_private_file_permissions(f, platform_name="posix")
+
+            ok_win = verify_private_file_permissions(
+                f,
+                platform_name="windows",
+                windows_dacl_inspector=lambda _p: [
+                    {"principal": "OWNER", "perms": "(F)"},
+                    {"principal": "BUILTIN\\Administrators", "perms": "(F)"},
+                ],
+            )
+            self.assertTrue(ok_win["ok"])
+
+            with self.assertRaises(PermissionError):
+                verify_private_file_permissions(
+                    f,
+                    platform_name="windows",
+                    windows_dacl_inspector=lambda _p: [
+                        {"principal": "OWNER", "perms": "(F)"},
+                        {"principal": "Everyone", "perms": "(R)"},
+                    ],
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

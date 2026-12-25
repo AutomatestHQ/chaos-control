@@ -115,7 +115,18 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/sandbox_netns_bridge.py",
     "core/observation_delta.py",
     "core/receipt_journal.py",
+    "core/channel_registry.py",
+    "core/lease_verifier.py",
+    "core/mcp_socket_firewall.py",
+    "core/plugin_child_confinement.py",
+    "core/skill_lock_attestor.py",
+    "desktop-agent/browser_guest_bridge.py",
+    "desktop-agent/github_broker.py",
+    "desktop-agent/github_host_broker.py",
+    "desktop-agent/ssh_stdio_worker.py",
     "desktop-agent/update_supervisor.py",
+    "desktop-agent/voice_ptt_bridge.py",
+    "relay-server/ssrf_and_oauth_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

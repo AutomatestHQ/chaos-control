@@ -4895,6 +4895,39 @@ class DesktopBatchExecutor:
         return narrowed
 
     def _execute_live_desktop_cmd(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
+        if cmd == "github.repo_metadata":
+            from github_broker import GitHubBrokerError, GitHubHostBroker
+
+            broker = GitHubHostBroker()
+            try:
+                return broker.repo_metadata(
+                    owner=str(step.get("owner") or ""),
+                    repo=str(step.get("repo") or ""),
+                    include=tuple(step.get("include") or ("repo",)),
+                    state=str(step.get("state") or "open"),
+                    per_page=int(step.get("per_page") or 30),
+                    issue_number=int(step["issue_number"]) if step.get("issue_number") is not None else None,
+                )
+            except GitHubBrokerError as exc:
+                raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
+            finally:
+                broker.close()
+        if cmd == "github.issue_batch":
+            from github_broker import GitHubBrokerError, GitHubHostBroker
+
+            broker = GitHubHostBroker()
+            try:
+                return broker.issue_batch(
+                    owner=str(step.get("owner") or ""),
+                    repo=str(step.get("repo") or ""),
+                    operations=step.get("operations") or [],
+                    lease=step.get("campaign_lease") if isinstance(step.get("campaign_lease"), dict) else None,
+                    dry_run=bool(step.get("dry_run", False)),
+                )
+            except GitHubBrokerError as exc:
+                raise cc.ChaosSecurityError(exc.code, str(exc)) from exc
+            finally:
+                broker.close()
         if cmd == "desktop.gpu_readiness":
             from gpu_readiness import gpu_readiness, probe_ffmpeg_hw_encoders, size_local_model
 

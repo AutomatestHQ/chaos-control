@@ -1,0 +1,20 @@
+{
+  "name": "chaos-control",
+  "description": "ChaosControl v4.1 by Automatest \u2014 single-approval (MAX_APPROVALS = 1) multi-device execution skill.",
+  "owner": {
+    "name": "Automatest",
+    "url": "https://www.automatest.org/"
+  },
+  "plugins": [
+    {
+      "name": "chaos-control",
+      "description": "Canonical ChaosControl v4.1 portable skill contract (ChaosEnvelope v3, offline Drive sealing, 3-tier playbooks).",
+      "source": "./skills",
+      "skills": [
+        "./chaos-control"
+      ],
+      "license": "MIT",
+      "strict": false
+    }
+  ]
+}

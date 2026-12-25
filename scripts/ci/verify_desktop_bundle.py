@@ -117,8 +117,19 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/receipt_journal.py",
     "core/earcon_sync_contract.py",
     "core/verification_harness_guard.py",
+    "core/channel_registry.py",
+    "core/lease_verifier.py",
+    "core/mcp_socket_firewall.py",
+    "core/plugin_child_confinement.py",
+    "core/skill_lock_attestor.py",
+    "desktop-agent/browser_guest_bridge.py",
     "desktop-agent/capture_evidence.py",
+    "desktop-agent/github_broker.py",
+    "desktop-agent/github_host_broker.py",
+    "desktop-agent/ssh_stdio_worker.py",
     "desktop-agent/update_supervisor.py",
+    "desktop-agent/voice_ptt_bridge.py",
+    "relay-server/ssrf_and_oauth_guard.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
