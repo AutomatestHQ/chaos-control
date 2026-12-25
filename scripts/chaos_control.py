@@ -2501,7 +2501,12 @@ def _doctor_check_browser_and_shaft_readiness(
         from shaft_mcp_client import read_shaft_mcp_lease
 
         lease_doc = read_shaft_mcp_lease(lease_path)
-        if isinstance(lease_doc, dict) and isinstance(lease_doc.get("port"), int) and 1 <= lease_doc["port"] <= 65535:
+        if (
+            isinstance(lease_doc, dict)
+            and isinstance(lease_doc.get("port"), int)
+            and not isinstance(lease_doc.get("port"), bool)
+            and 1 <= lease_doc["port"] <= 65535
+        ):
             shaft_mcp_connected = True
     except Exception:
         shaft_mcp_connected = False
@@ -2782,6 +2787,25 @@ def _ensure_private_setup_dir(path: Path) -> Path:
     return path.resolve()
 
 
+PINNED_PLAYWRIGHT_VERSION = "1.52.0"
+
+
+def _validate_runtime_dir_path(raw: str | Path | None, default: Path) -> Path:
+    if raw is None or not str(raw).strip():
+        return default.expanduser().resolve()
+    text = str(raw).strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError("runtime_dir contains control characters")
+    if text.startswith("-"):
+        raise ValueError("runtime_dir must not start with '-'")
+    p = Path(text).expanduser()
+    if ".." in p.parts or any(part.startswith("-") for part in p.parts):
+        raise ValueError("runtime_dir contains traversal or option-like path segment")
+    if p.is_symlink():
+        raise PermissionError(f"Refusing symlink runtime directory: {p}")
+    return p.resolve()
+
+
 def run_browser_setup(
     *,
     install_playwright: bool = False,
@@ -2796,7 +2820,7 @@ def run_browser_setup(
 ) -> dict[str, Any]:
     """Zero-root ADR-008 browser-setup bootstrapper (isolated browser-venv, pinned SHAFT, Chrome 136+ attach check)."""
     home = (home_dir or Path.home()).expanduser().resolve()
-    rt_root = Path(runtime_dir).expanduser() if runtime_dir else (home / ".chaos-control" / "runtime")
+    rt_root = _validate_runtime_dir_path(runtime_dir, home / ".chaos-control" / "runtime")
     venv_dir = rt_root / "browser-venv"
     shaft_dir = rt_root / "shaft"
     desktop_dir = str(REPO_ROOT / "desktop-agent")
@@ -2823,7 +2847,7 @@ def run_browser_setup(
     if install_playwright:
         plan_cmds = [
             [sys.executable, "-m", "venv", str(venv_dir)],
-            [str(venv_python), "-m", "pip", "install", "--upgrade", "pip", "playwright"],
+            [str(venv_python), "-m", "pip", "install", f"playwright=={PINNED_PLAYWRIGHT_VERSION}"],
             [str(venv_python), "-m", "playwright", "install", "chromium"],
         ]
         if dry_run:
@@ -2832,6 +2856,7 @@ def run_browser_setup(
                     "action": "install_playwright",
                     "ok": True,
                     "dry_run": True,
+                    "playwright_version": PINNED_PLAYWRIGHT_VERSION,
                     "venv_dir": str(venv_dir),
                     "venv_python": str(venv_python),
                     "commands": plan_cmds,
@@ -2845,8 +2870,10 @@ def run_browser_setup(
             clean_env = scrub_worker_env()
             step_ok = True
             detail = "Isolated browser-venv provisioned with Playwright Chromium."
-            for argv in plan_cmds:
+            for idx, argv in enumerate(plan_cmds):
                 proc = runner(argv, shell=False, env=clean_env, capture_output=True, text=True, timeout=600)
+                if idx == 0 and venv_dir.exists() and not venv_dir.is_symlink() and os.name != "nt":
+                    os.chmod(venv_dir, 0o700)
                 if int(getattr(proc, "returncode", 1)) != 0:
                     step_ok = False
                     overall_ok = False
@@ -2858,6 +2885,7 @@ def run_browser_setup(
                     "action": "install_playwright",
                     "ok": step_ok,
                     "dry_run": False,
+                    "playwright_version": PINNED_PLAYWRIGHT_VERSION,
                     "venv_dir": str(venv_dir),
                     "venv_python": str(venv_python),
                     "mutates_system_site_packages": False,

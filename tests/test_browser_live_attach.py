@@ -637,6 +637,450 @@ class BrowserLiveAttachTests(unittest.TestCase):
             300.0,
         )
 
+    # ---- CC-209-R1 Regressions (P0-1..P0-4, P1-5..P1-10, P2-11..P2-13) ----
+
+    def test_r1_p0_1_storage_path_confinement_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            outside = Path(td) / "outside"
+            ws.mkdir(mode=0o700)
+            outside.mkdir(mode=0o700)
+            sym_dir = ws / "sym"
+            os.symlink(outside, sym_dir)
+
+            # No configured roots -> fail closed
+            mgr_no_roots = self.shaft_bridge.BrowserSessionManager(mock_backend=True)
+            mgr_no_roots.open_session(mode="isolated")
+            with self.assertRaises(cc.ChaosSecurityError) as ctx_empty:
+                mgr_no_roots.storage_save("state.json")
+            self.assertEqual(ctx_empty.exception.code, "STORAGE_STATE_INVALID")
+            with self.assertRaises(self.worker_mod.WorkerError) as ctx_w_empty:
+                self.worker_mod._validate_storage_file_path("state.json", [])
+            self.assertEqual(ctx_w_empty.exception.error_code, "STORAGE_STATE_INVALID")
+
+            # Confined manager rejects absolute outside, traversal, symlink ancestor, and secret names
+            mgr = self.shaft_bridge.BrowserSessionManager(mock_backend=True, allowed_workspace_roots=[ws])
+            mgr.open_session(mode="isolated")
+            for bad_path in (
+                str(outside / "escape.json"),
+                "../outside/escape.json",
+                str(sym_dir / "escape.json"),
+                "sym/escape.json",
+                str(ws / ".env"),
+                str(ws / "owner.pem"),
+            ):
+                with self.assertRaises(cc.ChaosSecurityError) as ctx_bad:
+                    mgr.storage_save(bad_path)
+                self.assertEqual(ctx_bad.exception.code, "STORAGE_STATE_INVALID", bad_path)
+                with self.assertRaises(self.worker_mod.WorkerError) as ctx_wbad:
+                    self.worker_mod._validate_storage_file_path(bad_path, [ws])
+                self.assertEqual(ctx_wbad.exception.error_code, "STORAGE_STATE_INVALID", bad_path)
+
+    def test_r1_p0_2_mode_ws_url_guard_shaft_cookie_block_and_cli_no_quit(self) -> None:
+        ws_url = "ws://127.0.0.1:41923/devtools/browser/abcd1234efgh5678"
+        mgr = self.shaft_bridge.BrowserSessionManager(mock_backend=True)
+        for bad_mode in ("isolated", "persistent_profile"):
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                mgr.open_session(mode=bad_mode, ws_url=ws_url)
+            self.assertEqual(ctx.exception.code, "PAYLOAD_INVALID", bad_mode)
+
+        rt = self.worker_mod.PlaywrightWorkerRuntime(mock_mode=True)
+        with self.assertRaises(self.worker_mod.WorkerError) as ctx_w:
+            rt.cmd_open({"mode": "isolated", "ws_url": ws_url})
+        self.assertEqual(ctx_w.exception.error_code, "PAYLOAD_INVALID")
+
+        # Underscore SHAFT cookie tools blocked via shaft.call_tool when browser.mode == "live_attach"
+        with tempfile.TemporaryDirectory() as td:
+            exe = self.shaft_bridge.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                mock_backend=True,
+            )
+            exe.browser.open_session(mode="live_attach")
+            for bad_tool in (
+                "browser_storage_save",
+                "browser_storage_load",
+                "browser_get_cookies",
+                "network_get_all_cookies",
+                "storage_get_cookies",
+            ):
+                res = exe.execute_step({"cmd": "shaft.call_tool", "tool": bad_tool, "args": {}})
+                self.assertFalse(res["ok"], bad_tool)
+                self.assertEqual(res["error_code"], self.guard.LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN, bad_tool)
+
+        # shaft-cli close_session in live_attach MUST NOT call `browser quit`
+        cli_calls: list[list[str]] = []
+        cli_mgr = self.shaft_bridge.BrowserSessionManager(mock_backend=False, shaft_cli_path=sys.executable)
+        cli_mgr._run_shaft_cli = lambda args, timeout_s=30.0: (cli_calls.append(list(args)) or {"ok": True})  # type: ignore[method-assign]
+        cli_mgr.open_session(mode="live_attach", engine="shaft-cli", ws_url=ws_url)
+        cli_mgr.close_session()
+        self.assertFalse(any("quit" in call for call in cli_calls), cli_calls)
+
+    def test_r1_p0_3_live_attach_page_scoped_route_child_targets_and_closeable_split(self) -> None:
+        # Child iframe / worker via parent_owned=True & openerFrameId
+        policy = {"allowed_domains": ["studio.youtube.com"]}
+        d_child = self.guard.authorize_live_attach_target(
+            {"targetId": "sw-1", "type": "service_worker", "url": "https://evil.example/sw.js"},
+            owned_target_ids={"tab-agent"},
+            parent_owned=True,
+            **policy,
+        )
+        self.assertFalse(d_child["ok"])
+        self.assertEqual(d_child["action"], "close")
+
+        d_frame = self.guard.authorize_live_attach_target(
+            {"targetId": "iframe-1", "openerFrameId": "tab-agent", "type": "iframe", "url": "https://evil.example/f"},
+            owned_target_ids={"tab-agent"},
+            **policy,
+        )
+        self.assertFalse(d_frame["ok"])
+        self.assertEqual(d_frame["action"], "close")
+
+        # Verify page.route (NOT context.route) is used in live_attach and active_tab is guarded but NOT closeable
+        routed_context: list[str] = []
+        routed_pages: list[str] = []
+        cdp_sent: list[tuple[str, dict]] = []
+
+        class _FakePage:
+            def __init__(self, url: str) -> None:
+                self.url = url
+                self._handlers: dict[str, list] = {}
+
+            def title(self) -> str:
+                return self.url
+
+            def route(self, pat: str, fn) -> None:
+                routed_pages.append(pat)
+
+            def on(self, ev: str, fn) -> None:
+                self._handlers.setdefault(ev, []).append(fn)
+
+            def close(self) -> None:
+                pass
+
+        class _FakeCdp:
+            def __init__(self, tid: str) -> None:
+                self._tid = tid
+                self._handlers: dict[str, list] = {}
+
+            def send(self, method: str, params: dict):
+                cdp_sent.append((method, params))
+                if method == "Target.getTargetInfo":
+                    return {"targetInfo": {"targetId": self._tid}}
+                return {}
+
+            def on(self, ev: str, fn) -> None:
+                self._handlers.setdefault(ev, []).append(fn)
+
+            def detach(self) -> None:
+                pass
+
+        user_pg = _FakePage("https://mail.google.com")
+        agent_pg = _FakePage("about:blank")
+
+        class _FakeContext:
+            def __init__(self) -> None:
+                self.pages = [user_pg, agent_pg]
+
+            def route(self, pat: str, fn) -> None:
+                routed_context.append(pat)
+
+            def new_cdp_session(self, pg):
+                return _FakeCdp("real-cdp-agent-42" if pg is agent_pg else "real-cdp-user-1")
+
+        rt = self.worker_mod.PlaywrightWorkerRuntime(mock_mode=False)
+        rt.mode = "live_attach"
+        rt.active = True
+        rt.allowed_domains = ["studio.youtube.com"]
+        rt._context = _FakeContext()
+        rt._page = agent_pg
+        rt._owns_page = False  # e.g. active_tab attached (guarded, NOT closeable)
+        rt._guarded_target_ids.add("real-cdp-agent-42")
+        rt._install_domain_guards()
+        self.assertEqual(routed_context, [])
+        self.assertEqual(routed_pages, ["**/*"])
+        tabs = rt.cmd_tabs({})["tabs"]
+        by_tid = {t["target_id"]: t for t in tabs}
+        self.assertIn("real-cdp-agent-42", by_tid)
+        self.assertTrue(by_tid["real-cdp-agent-42"]["owned_by_agent"])
+        self.assertFalse(by_tid["real-cdp-user-1"]["owned_by_agent"])
+
+    def test_r1_p0_4_ws_uuid_redacted_in_learning_engine_and_cli_errors(self) -> None:
+        from core.learning_engine import scrub_sensitive_telemetry
+
+        uuid = "deadbeef-1234-5678-9abc-def012345678"
+        raw = f"connect failed on ws://127.0.0.1:41923/devtools/browser/{uuid} timeout"
+        scrubbed = scrub_sensitive_telemetry(raw)
+        self.assertNotIn(uuid, scrubbed)
+        self.assertIn("/devtools/browser/[REDACTED]", scrubbed)
+
+        class _ErrClient:
+            def call_tool(self, *_a, **_kw):
+                return {"ok": False, "error_code": "ERR", "error": raw}
+
+        adapter = self.shaft_bridge.ShaftMcpBrowserAdapter(_ErrClient(), session_name="sess-ok")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx_a:
+            adapter.call("browser_open", {})
+        self.assertNotIn(uuid, str(ctx_a.exception))
+
+        import subprocess as _sp
+        from unittest import mock as _mock
+
+        cli_mgr = self.shaft_bridge.BrowserSessionManager(mock_backend=False, shaft_cli_path=sys.executable)
+        with _mock.patch.object(
+            self.shaft_bridge,
+            "_default_subprocess_runner",
+            side_effect=_sp.TimeoutExpired(cmd=["shaft-cli", raw], timeout=5.0),
+        ):
+            with self.assertRaises(cc.ChaosSecurityError) as ctx_cli:
+                cli_mgr._run_shaft_cli(["browser", "init"])
+        self.assertNotIn(uuid, str(ctx_cli.exception))
+
+    def test_r1_p1_5_watchdog_never_killpg_own_group_and_proc_stat_rfind(self) -> None:
+        from browser_watchdog import BrowserWatchdog
+        from unittest import mock as _mock
+
+        killpg_calls: list[tuple[int, int]] = []
+        kill_calls: list[tuple[int, int]] = []
+        dog = BrowserWatchdog(killpg=lambda pgid, sig: killpg_calls.append((pgid, sig)))
+        dog.pid = 999999
+        dog.pgid = os.getpgrp()
+        with _mock.patch("os.kill", side_effect=lambda pid, sig: kill_calls.append((pid, sig))):
+            with _mock.patch.object(dog, "_group_alive", return_value=False):
+                res = dog.reap(timeout_s=0.1)
+        self.assertTrue(res["ok"])
+        self.assertEqual(killpg_calls, [])
+        self.assertTrue(any(pid == 999999 for pid, _ in kill_calls))
+
+        # /proc/<pid>/stat with spaces and parens in comm name
+        raw_stat = "12345 (chrome (GPU) proc) Z 100 100 100 0 -1\n"
+        rparen = raw_stat.rfind(")")
+        self.assertEqual(raw_stat[rparen + 2 :].split()[0], "Z")
+        self.assertEqual(int(raw_stat[rparen + 2 :].split()[1]), 100)
+
+    def test_r1_p1_6_timeout_sanitization_encrypted_peek_and_abort_reset(self) -> None:
+        self.assertEqual(self.daemon_mod._resolve_batch_timeout_s({"batch_timeout_ms": 0}), 20.0)
+        self.assertEqual(self.daemon_mod._resolve_batch_timeout_s({"batch_timeout_ms": -500}), 20.0)
+        self.assertEqual(self.daemon_mod._resolve_batch_timeout_s({"batch_timeout_ms": True}), 20.0)
+        self.assertEqual(self.daemon_mod._resolve_batch_timeout_s({"batch_timeout_ms": float("nan")}), 20.0)
+        self.assertEqual(self.daemon_mod._resolve_batch_timeout_s({"batch_timeout_ms": float("inf")}), 20.0)
+        self.assertIsNone(self.daemon_mod._sanitize_positive_timeout_ms(float("nan")))
+        self.assertIsNone(self.daemon_mod._sanitize_positive_timeout_ms(0))
+
+        # Encrypted ChaosEnvelope v3 peek resolves browser 60s timeout without mutating replay_cache
+        with tempfile.TemporaryDirectory() as td:
+            vault = cc.generate_owner_vault(Path(td) / "sec")
+            env = cc.seal_task_envelope_v3(
+                {"task_id": "t-peek", "steps": [{"cmd": "browser.open"}]},
+                vault,
+                target_slot="desktop",
+                target_nickname="rog",
+                target_device_spki_sha256="a" * 64,
+                batch_preauthorized=False,
+                phase="INVESTIGATE",
+            )
+            fake_ws = object.__new__(self.daemon_mod.DesktopRelayWsClient)
+            fake_ws.daemon = SimpleNamespace(
+                vault=vault,
+                nickname="rog",
+                device_entry={"spki_sha256": "a" * 64},
+            )
+            peeked = fake_ws._peek_verified_task_dict_for_timeout(env)
+            self.assertIsInstance(peeked, dict)
+            self.assertEqual(self.daemon_mod._resolve_batch_timeout_s(env, task_dict=peeked), 60.0)
+
+        # abort_active_operation clears active and _backend_kind (never silent mock fallback)
+        bm = self.shaft_bridge.BrowserSessionManager(mock_backend=False)
+        bm.active = True
+        bm._backend_kind = "playwright-worker"
+        bm.abort_active_operation()
+        self.assertFalse(bm.active)
+        self.assertEqual(bm._backend_kind, "")
+
+    def test_r1_p1_7_browser_act_dom_ref_bypasses_desktop_shown_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            exe = self.shaft_bridge.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                mock_backend=True,
+            )
+            self.assertTrue(exe.execute_step({"cmd": "browser.open"})["ok"])
+            self.assertTrue(exe.execute_step({"cmd": "browser.act", "action": "fill", "selector": "#search", "value": "hi"})["ok"])
+            dom = exe.execute_step({"cmd": "browser.dom"})
+            self.assertTrue(dom["ok"])
+            act_ref = exe.execute_step({"cmd": "browser.act", "action": "click", "ref": "@e1"})
+            self.assertTrue(act_ref["ok"], act_ref)
+            self.assertEqual(act_ref["selector"], "#search")
+
+    def test_r1_p1_8_oauth_scrub_semicolon_matrix_and_nested_urls(self) -> None:
+        u = (
+            "https://portal.example/app;jsessionid=JSESS_SECRET/cb"
+            "?safe=1;x-amz-signature=AWS_SIG;samlresponse=SAML_BLOB"
+            "&next=https%3A%2F%2Fapp.example%2Fdone%3Fcode%3DNESTED_CODE%26ticket%3DTKT1#frag"
+        )
+        scrubbed = self.guard.scrub_oauth_url_params(u)
+        for leaked in ("JSESS_SECRET", "AWS_SIG", "SAML_BLOB", "NESTED_CODE", "TKT1", "frag"):
+            self.assertNotIn(leaked, scrubbed)
+        self.assertIn("safe=1", scrubbed)
+
+    def test_r1_p1_9_devtools_dir_privacy_and_loopback_dns_scheme_port(self) -> None:
+        from unittest import mock as _mock
+
+        # 0644 file in 0755 dir rejected (neither restricts 0o077)
+        with tempfile.TemporaryDirectory() as td:
+            pub_dir = Path(td) / "pub"
+            pub_dir.mkdir(mode=0o755)
+            os.chmod(pub_dir, 0o755)
+            p = pub_dir / "DevToolsActivePort"
+            p.write_text("41923\n/devtools/browser/abcd1234efgh5678\n", encoding="utf-8")
+            os.chmod(p, 0o644)
+            with self.assertRaises(self.bridge.BrowserBridgeError) as ctx_pub:
+                self.bridge.read_devtools_active_port_file(pub_dir)
+            self.assertEqual(ctx_pub.exception.error_code, self.bridge.DEVTOOLS_ACTIVE_PORT_INVALID)
+
+            # 0775 group-writable dir rejected
+            os.chmod(pub_dir, 0o775)
+            os.chmod(p, 0o600)
+            with self.assertRaises(self.bridge.BrowserBridgeError) as ctx_gw:
+                self.bridge.read_devtools_active_port_file(pub_dir)
+            self.assertEqual(ctx_gw.exception.error_code, self.bridge.DEVTOOLS_ACTIVE_PORT_INVALID)
+
+            # Traversal in user_data_dir rejected
+            with self.assertRaises(self.bridge.BrowserBridgeError) as ctx_tr:
+                self.bridge.read_devtools_active_port_file(str(pub_dir / ".." / "pub"))
+            self.assertEqual(ctx_tr.exception.error_code, self.bridge.DEVTOOLS_ACTIVE_PORT_INVALID)
+
+        # Bad scheme, bad port, and localhost resolving to non-loopback IP rejected
+        for bad in ("ftp://127.0.0.1:9222/x", "ws://127.0.0.1:99999/x"):
+            with self.assertRaises(self.bridge.BrowserBridgeError) as ctx:
+                self.bridge._require_loopback_url(bad)
+            self.assertEqual(ctx.exception.error_code, self.bridge.NON_LOOPBACK_REFUSED)
+
+        with _mock.patch(
+            "socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("93.184.216.34", 0))],
+        ):
+            with self.assertRaises(self.bridge.BrowserBridgeError) as ctx_dns:
+                self.bridge._require_loopback_url("ws://localhost:9222/devtools/browser/abcd1234efgh5678")
+            self.assertEqual(ctx_dns.exception.error_code, self.bridge.NON_LOOPBACK_REFUSED)
+
+    def test_r1_p1_10_venv_trust_and_pinned_browser_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / "rt"
+            venv_bin = rt / "browser-venv" / "bin"
+            venv_bin.mkdir(parents=True, mode=0o700)
+            py = venv_bin / "python"
+            py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(py, 0o755)
+            os.chmod(rt / "browser-venv", 0o775)
+            # Group-writable browser-venv rejected
+            self.assertIsNone(self.worker_mod.resolve_browser_venv_python(rt))
+            os.chmod(rt / "browser-venv", 0o700)
+            self.assertEqual(self.worker_mod.resolve_browser_venv_python(rt), py)
+
+        # Pinned playwright version & option-like runtime_dir rejected
+        with tempfile.TemporaryDirectory() as td:
+            rep = self.cli_mod.run_browser_setup(install_playwright=True, dry_run=True, home_dir=Path(td))
+            pw_act = rep["actions"][0]
+            cmds_flat = " ".join(" ".join(c) for c in pw_act["commands"])
+            self.assertIn(f"playwright=={self.cli_mod.PINNED_PLAYWRIGHT_VERSION}", cmds_flat)
+            self.assertNotIn("--upgrade pip", cmds_flat)
+
+            with self.assertRaises(ValueError):
+                self.cli_mod.run_browser_setup(runtime_dir="--evil-flag", dry_run=True, home_dir=Path(td))
+
+    def test_r1_p2_11_worker_id_mismatch_and_oversized_frame_guard(self) -> None:
+        client = self.worker_mod.PlaywrightWorkerClient(mock_mode=True)
+
+        class _FakeStdin:
+            def write(self, _s):
+                pass
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class _FakeProc:
+            pid = 999999
+            stdin = _FakeStdin()
+            stdout = None
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=1.0):
+                return 0
+
+        import queue as _q
+
+        q = _q.Queue()
+        q.put(json.dumps({"jsonrpc": "2.0", "id": 999, "result": {"ok": True}}))
+        client._proc = _FakeProc()  # type: ignore[assignment]
+        client._stdout_queue = q
+        client._start_unlocked = lambda: None  # type: ignore[method-assign]
+        with self.assertRaises(self.worker_mod.WorkerError) as ctx:
+            client.call("initialize", {})
+        self.assertEqual(ctx.exception.error_code, "WORKER_PROTOCOL_ERROR")
+
+    def test_r1_p2_12_invisible_char_blocked_tab_and_shaft_cli_multifile_reject(self) -> None:
+        rt = self.worker_mod.PlaywrightWorkerRuntime(mock_mode=True)
+        rt.blocked_apps = ("1password",)
+        self.assertTrue(rt._tab_matches_blocked("https://app.example", "1\u200bpassword Vault"))
+        self.assertTrue(rt._tab_matches_blocked("https://app.example", "１password"))
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            f1 = ws / "a.mp4"
+            f2 = ws / "b.srt"
+            f1.write_bytes(b"1")
+            f2.write_bytes(b"2")
+            mgr = self.shaft_bridge.BrowserSessionManager(mock_backend=False, allowed_workspace_roots=[ws])
+            mgr.active = True
+            mgr._backend_kind = "shaft-cli"
+            with self.assertRaises(cc.ChaosSecurityError) as ctx:
+                mgr.upload_file([str(f1), str(f2)], selector="input[type=file]")
+            self.assertEqual(ctx.exception.code, "UNSUPPORTED_BACKEND")
+
+    def test_r1_p2_13_upload_staging_adapter_session_validation_and_bool_port(self) -> None:
+        # TOCTOU-free staging copies fd bytes into private 0700 stage dir and cleans up on close
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir(mode=0o700)
+            src = ws / "clip.mp4"
+            src.write_bytes(b"ORIGINAL_CONTENT")
+            rt = self.worker_mod.PlaywrightWorkerRuntime(mock_mode=True)
+            rt.cmd_open({"mode": "isolated", "allowed_workspace_roots": [str(ws)]})
+            res = rt.cmd_upload_file({"selector": "input[type=file]", "paths": [str(src)]})
+            self.assertTrue(res["ok"])
+            staged_path = Path(rt._mock_uploaded_files[0])
+            self.assertNotEqual(staged_path, src)
+            self.assertEqual(staged_path.read_bytes(), b"ORIGINAL_CONTENT")
+            self.assertEqual(stat.S_IMODE(staged_path.stat().st_mode), 0o600)
+            stage_parent = staged_path.parent.parent
+            rt.cmd_close()
+            self.assertFalse(stage_parent.exists())
+
+        # Adapter session_name validation
+        with self.assertRaises(cc.ChaosSecurityError):
+            self.shaft_bridge.ShaftMcpBrowserAdapter(object(), session_name="--bad")
+        with self.assertRaises(cc.ChaosSecurityError):
+            self.shaft_bridge.ShaftCliBrowserAdapter(lambda a, t: {}, session_name="../bad")
+
+        # doctor Check #6 rejects bool port in shaft-mcp-lease.json
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "h"
+            rt_dir = fake_home / ".chaos-control" / "runtime"
+            rt_dir.mkdir(parents=True, mode=0o700)
+            lease_file = rt_dir / "shaft-mcp-lease.json"
+            lease_file.write_text(json.dumps({"port": True, "token": "t"}), encoding="utf-8")
+            os.chmod(lease_file, 0o600)
+            _chk, flags = self.cli_mod._doctor_check_browser_and_shaft_readiness(home=fake_home, path_env="/usr/bin")
+            self.assertFalse(flags["shaft_mcp_connected"])
+
 
 if __name__ == "__main__":
     unittest.main()

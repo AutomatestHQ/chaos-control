@@ -26,12 +26,15 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 from collections.abc import Iterable
 from pathlib import Path
@@ -189,18 +192,54 @@ def scrub_worker_env(
     return out
 
 
+def _strip_invisible(text: str) -> str:
+    norm = unicodedata.normalize("NFKC", str(text or ""))
+    return "".join(ch for ch in norm if unicodedata.category(ch) != "Cf").lower()
+
+
+def _is_trusted_exec_and_dir(exec_path: Path, *, check_dir_symlink: bool = True) -> bool:
+    try:
+        parent = exec_path.parent
+        if check_dir_symlink and (parent.is_symlink() or parent.parent.is_symlink()):
+            return False
+        pst = os.lstat(parent)
+        if not stat.S_ISDIR(pst.st_mode):
+            return False
+        uid = os.geteuid() if hasattr(os, "geteuid") else None
+        if os.name != "nt":
+            if (stat.S_IMODE(pst.st_mode) & 0o022) != 0:
+                return False
+            if uid is not None and pst.st_uid not in (uid, 0):
+                return False
+        if not exec_path.exists() or not exec_path.is_file() or not os.access(exec_path, os.X_OK):
+            return False
+        est = os.stat(exec_path)
+        if not stat.S_ISREG(est.st_mode):
+            return False
+        if os.name != "nt":
+            if (stat.S_IMODE(est.st_mode) & 0o022) != 0:
+                return False
+            if uid is not None and est.st_uid not in (uid, 0):
+                return False
+        return True
+    except OSError:
+        return False
+
+
 def resolve_browser_venv_python(
     runtime_root: str | Path | None = None,
     *,
     home: Path | None = None,
 ) -> Path | None:
-    """Return isolated `~/.chaos-control/runtime/browser-venv` Python executable if present."""
+    """Return isolated `~/.chaos-control/runtime/browser-venv` Python executable if present & owner-trusted."""
     override = os.environ.get("CHAOS_BROWSER_VENV_PYTHON", "").strip()
     if override:
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in override) or ".." in Path(override).parts:
             return None
         cand = Path(override).expanduser()
-        if cand.is_file() and os.access(cand, os.X_OK):
+        if cand.is_symlink() or any(p.is_symlink() for p in cand.parents):
+            return None
+        if _is_trusted_exec_and_dir(cand, check_dir_symlink=True):
             return cand
         return None
     eff_home = (Path(home) if home is not None else Path.home()).expanduser()
@@ -209,18 +248,27 @@ def resolve_browser_venv_python(
         if runtime_root is not None
         else (eff_home / ".chaos-control" / "runtime")
     )
+    if base.is_symlink():
+        return None
     venv_dir = base / "browser-venv"
+    if venv_dir.is_symlink():
+        return None
+    try:
+        if os.name != "nt" and venv_dir.exists():
+            vst = os.lstat(venv_dir)
+            uid = os.geteuid() if hasattr(os, "geteuid") else None
+            if (stat.S_IMODE(vst.st_mode) & 0o022) != 0 or (uid is not None and vst.st_uid != uid):
+                return None
+    except OSError:
+        return None
     candidates = (
         [venv_dir / "Scripts" / "python.exe", venv_dir / "bin" / "python"]
         if os.name == "nt"
         else [venv_dir / "bin" / "python", venv_dir / "bin" / "python3"]
     )
     for cand in candidates:
-        try:
-            if cand.exists() and cand.is_file() and os.access(cand, os.X_OK):
-                return cand
-        except OSError:
-            continue
+        if _is_trusted_exec_and_dir(cand, check_dir_symlink=True):
+            return cand
     return None
 
 
@@ -257,6 +305,128 @@ def _has_symlink_component_between(root: Path, target: Path) -> bool:
     return False
 
 
+def _is_forbidden_secret_rel(name: str, rel_path: str) -> bool:
+    low_name = str(name or "").lower()
+    rel_parts_lower = {part.lower() for part in Path(rel_path).parts}
+    return bool(
+        low_name in _UPLOAD_FORBIDDEN_BASENAMES
+        or low_name.startswith(".env.")
+        or any(low_name.endswith(suf) for suf in _UPLOAD_FORBIDDEN_SUFFIXES)
+        or bool(rel_parts_lower & _UPLOAD_FORBIDDEN_PARTS)
+    )
+
+
+def _open_confined_upload_fd(
+    raw: str,
+    roots: list[Path],
+) -> tuple[int, Path]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "empty upload path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "control characters in upload path")
+    p_raw = Path(raw)
+    if ".." in p_raw.parts:
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "parent traversal in upload path rejected")
+
+    matched_path: Path | None = None
+    matched_rel: str = ""
+    for root in roots:
+        candidate = p_raw if p_raw.is_absolute() else (root / p_raw)
+        if candidate.is_symlink() or _has_symlink_component_between(root, candidate):
+            continue
+        decision = confine_realpath(root, candidate)
+        if decision.get("ok"):
+            matched_path = Path(str(decision["path"]))
+            matched_rel = str(decision.get("relative") or "")
+            break
+    if matched_path is None:
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "upload path escapes workspace, is symlinked, or is ignored")
+
+    if _is_forbidden_secret_rel(matched_path.name, matched_rel):
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "sensitive or secret file forbidden for browser.upload_file")
+
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        if _O_NOFOLLOW == 0 and matched_path.is_symlink():
+            raise WorkerError(UPLOAD_PATH_FORBIDDEN, "symlink upload refused")
+        fd = os.open(matched_path, flags)
+    except WorkerError:
+        raise
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", 40):
+            raise WorkerError(UPLOAD_PATH_FORBIDDEN, "symlink upload refused") from exc
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, f"upload file unreadable ({exc.errno})") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkerError(UPLOAD_PATH_FORBIDDEN, "upload target must be a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, matched_path
+
+
+_MAX_UPLOAD_STAGE_BYTES = 512 * 1024 * 1024
+
+
+def stage_upload_files(
+    raw_paths: list[str] | tuple[str, ...] | str,
+    allowed_workspace_roots: Iterable[str | Path],
+    *,
+    stage_dir: Path,
+) -> tuple[list[str], list[str]]:
+    """Validate and copy upload file descriptors into a private 0700 stage dir to eliminate TOCTOU."""
+    if isinstance(raw_paths, str):
+        items = [raw_paths]
+    elif isinstance(raw_paths, (list, tuple)):
+        items = list(raw_paths)
+    else:
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "upload paths must be a non-empty string or list")
+    if not items or len(items) > 32:
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "upload paths must contain 1..32 regular files")
+    roots = [Path(r).expanduser().resolve() for r in allowed_workspace_roots if str(r).strip()]
+    if not roots:
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "allowed_workspace_roots is required for browser.upload_file")
+
+    if stage_dir.is_symlink():
+        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "staging dir symlink refused")
+    stage_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(stage_dir, 0o700)
+
+    staged_paths: list[str] = []
+    display_names: list[str] = []
+    total_bytes = 0
+    for idx, raw in enumerate(items):
+        rfd, matched_path = _open_confined_upload_fd(raw, roots)
+        safe_leaf = re.sub(r"[^A-Za-z0-9._-]+", "_", matched_path.name)[:120] or f"file_{idx}"
+        dst_dir = stage_dir / f"f{idx}"
+        dst_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dst = dst_dir / safe_leaf
+        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+        try:
+            wfd = os.open(dst, wflags, 0o600)
+            try:
+                while True:
+                    chunk = os.read(rfd, 65536)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > _MAX_UPLOAD_STAGE_BYTES:
+                        raise WorkerError(UPLOAD_PATH_FORBIDDEN, "staged upload exceeds size limit")
+                    view = memoryview(chunk)
+                    while view:
+                        n = os.write(wfd, view)
+                        view = view[n:]
+            finally:
+                os.close(wfd)
+        finally:
+            os.close(rfd)
+        staged_paths.append(str(dst))
+        display_names.append(matched_path.name)
+    return staged_paths, display_names
+
+
 def validate_upload_paths(
     raw_paths: list[str] | tuple[str, ...] | str,
     allowed_workspace_roots: Iterable[str | Path],
@@ -277,55 +447,8 @@ def validate_upload_paths(
 
     confined_paths: list[str] = []
     for raw in items:
-        if not isinstance(raw, str) or not raw.strip():
-            raise WorkerError(UPLOAD_PATH_FORBIDDEN, "empty upload path")
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
-            raise WorkerError(UPLOAD_PATH_FORBIDDEN, "control characters in upload path")
-        p_raw = Path(raw)
-        if ".." in p_raw.parts:
-            raise WorkerError(UPLOAD_PATH_FORBIDDEN, "parent traversal in upload path rejected")
-
-        matched_path: Path | None = None
-        matched_rel: str = ""
-        for root in roots:
-            candidate = p_raw if p_raw.is_absolute() else (root / p_raw)
-            if candidate.is_symlink() or _has_symlink_component_between(root, candidate):
-                continue
-            decision = confine_realpath(root, candidate)
-            if decision.get("ok"):
-                matched_path = Path(str(decision["path"]))
-                matched_rel = str(decision.get("relative") or "")
-                break
-        if matched_path is None:
-            raise WorkerError(UPLOAD_PATH_FORBIDDEN, "upload path escapes workspace, is symlinked, or is ignored")
-
-        low_name = matched_path.name.lower()
-        rel_parts_lower = {part.lower() for part in Path(matched_rel).parts}
-        if (
-            low_name in _UPLOAD_FORBIDDEN_BASENAMES
-            or low_name.startswith(".env.")
-            or any(low_name.endswith(suf) for suf in _UPLOAD_FORBIDDEN_SUFFIXES)
-            or bool(rel_parts_lower & _UPLOAD_FORBIDDEN_PARTS)
-        ):
-            raise WorkerError(UPLOAD_PATH_FORBIDDEN, "sensitive or secret file forbidden for browser.upload_file")
-
-        flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
-        try:
-            if _O_NOFOLLOW == 0 and matched_path.is_symlink():
-                raise WorkerError(UPLOAD_PATH_FORBIDDEN, "symlink upload refused")
-            fd = os.open(matched_path, flags)
-        except WorkerError:
-            raise
-        except OSError as exc:
-            if exc.errno == getattr(errno, "ELOOP", 40):
-                raise WorkerError(UPLOAD_PATH_FORBIDDEN, "symlink upload refused") from exc
-            raise WorkerError(UPLOAD_PATH_FORBIDDEN, f"upload file unreadable ({exc.errno})") from exc
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise WorkerError(UPLOAD_PATH_FORBIDDEN, "upload target must be a regular file")
-        finally:
-            os.close(fd)
+        fd, matched_path = _open_confined_upload_fd(raw, roots)
+        os.close(fd)
         confined_paths.append(str(matched_path))
 
     return confined_paths
@@ -338,24 +461,26 @@ def _validate_storage_file_path(
     text = str(raw_path or "").strip()
     if not text or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
         raise WorkerError("STORAGE_STATE_INVALID", "invalid storage_state path")
+    roots = [Path(r).expanduser().resolve() for r in (allowed_roots or ()) if str(r).strip()]
+    if not roots:
+        raise WorkerError("STORAGE_STATE_INVALID", "storage_state requires configured allowed_storage_roots")
     p = Path(text).expanduser()
     if p.is_symlink() or ".." in p.parts:
         raise WorkerError("STORAGE_STATE_INVALID", "symlink or traversal storage_state path refused")
-    resolved = p.parent.resolve() / p.name
-    if allowed_roots:
-        roots = [Path(r).expanduser().resolve() for r in allowed_roots if str(r).strip()]
-        ok = False
-        for root in roots:
-            try:
-                resolved.relative_to(root)
-                if not _has_symlink_component_between(root, p):
-                    ok = True
-                    break
-            except ValueError:
-                continue
-        if not ok:
-            raise WorkerError("STORAGE_STATE_INVALID", "storage_state path escapes allowed roots")
-    return resolved
+
+    for root in roots:
+        cand = p if p.is_absolute() else (root / p)
+        if cand.is_symlink() or _has_symlink_component_between(root, cand):
+            continue
+        resolved = cand.parent.resolve() / cand.name
+        try:
+            rel = resolved.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if _is_forbidden_secret_rel(resolved.name, rel):
+            raise WorkerError("STORAGE_STATE_INVALID", "sensitive or secret filename forbidden for storage_state")
+        return resolved
+    raise WorkerError("STORAGE_STATE_INVALID", "storage_state path escapes allowed roots or traverses symlink")
 
 
 class PlaywrightWorkerRuntime:
@@ -378,8 +503,12 @@ class PlaywrightWorkerRuntime:
         self.prohibited_domains: list[str] | None = None
         self.blocked_apps: tuple[str, ...] = ()
         self.allowed_workspace_roots: list[Path] = []
-        self._owned_target_ids: set[str] = set()
+        self._guarded_target_ids: set[str] = set()
+        self._closeable_target_ids: set[str] = set()
+        self._owned_target_ids: set[str] = self._closeable_target_ids
+        self._page_target_ids: dict[int, str] = {}
         self._user_target_ids: set[str] = set()
+        self._upload_stage_dirs: list[Path] = []
         self._mock_tabs: list[dict[str, Any]] = []
         self._mock_dom_fields: dict[str, str] = {}
         self._mock_uploaded_files: list[str] = []
@@ -418,8 +547,30 @@ class PlaywrightWorkerRuntime:
     def _tab_matches_blocked(self, url: str, title: str) -> bool:
         if not self.blocked_apps:
             return False
-        hay = f"{url} {title}".lower()
-        return any(tok and tok in hay for tok in self.blocked_apps)
+        hay = _strip_invisible(f"{url} {title}")
+        return any(tok and _strip_invisible(tok) in hay for tok in self.blocked_apps)
+
+    def _resolve_page_target_id(self, page: Any) -> str:
+        cached = self._page_target_ids.get(id(page))
+        if cached:
+            return cached
+        if self._context is not None:
+            try:
+                cdp = self._context.new_cdp_session(page)
+                try:
+                    info = cdp.send("Target.getTargetInfo", {})
+                    tid = str(((info or {}).get("targetInfo") or {}).get("targetId") or "")
+                    if tid:
+                        self._page_target_ids[id(page)] = tid
+                        return tid
+                finally:
+                    try:
+                        cdp.detach()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return f"page-{id(page)}"
 
     def _install_domain_guards(self) -> None:
         if not has_domain_policy(self.allowed_domains, self.prohibited_domains) or self._context is None:
@@ -435,14 +586,19 @@ class PlaywrightWorkerRuntime:
         def _on_target(event: Any) -> None:
             info = (event or {}).get("targetInfo") if isinstance(event, dict) else None
             if self.mode == "live_attach":
+                ttype = str((info or {}).get("type") or "") if isinstance(info, dict) else ""
+                is_child_target = ttype in ("iframe", "worker", "service_worker", "shared_worker")
                 verdict = authorize_live_attach_target(
                     info,
-                    owned_target_ids=self._owned_target_ids,
+                    owned_target_ids=self._guarded_target_ids | self._closeable_target_ids,
+                    parent_owned=is_child_target,
                     **policy,
                 )
                 promoted = str(verdict.get("promote_owned_target_id") or "")
                 if promoted:
-                    self._owned_target_ids.add(promoted)
+                    self._guarded_target_ids.add(promoted)
+                    if not is_child_target:
+                        self._closeable_target_ids.add(promoted)
             else:
                 verdict = authorize_target(info, **policy)
             if verdict.get("action") == "close" and verdict.get("target_id"):
@@ -454,7 +610,22 @@ class PlaywrightWorkerRuntime:
                     verdict = dict(verdict, close_error=type(exc).__name__)
             self.worker_guard_events.append(verdict)
 
-        self._context.route("**/*", _route)
+        if self.mode == "live_attach":
+            def _on_popup(popup_page: Any) -> None:
+                ptid = self._resolve_page_target_id(popup_page)
+                self._guarded_target_ids.add(ptid)
+                self._closeable_target_ids.add(ptid)
+                try:
+                    popup_page.route("**/*", _route)
+                    popup_page.on("popup", _on_popup)
+                except Exception:
+                    pass
+
+            if self._page is not None:
+                self._page.route("**/*", _route)
+                self._page.on("popup", _on_popup)
+        else:
+            self._context.route("**/*", _route)
         cdp = self._context.new_cdp_session(self._page)
         cdp.on("Target.attachedToTarget", _on_target)
         cdp.on("Target.targetCreated", _on_target)
@@ -475,10 +646,16 @@ class PlaywrightWorkerRuntime:
                 if not entry.name.isdigit():
                     continue
                 try:
-                    parts = (entry / "stat").read_text(encoding="utf-8").split()
+                    raw_stat = (entry / "stat").read_text(encoding="utf-8")
+                    lparen = raw_stat.find("(")
+                    rparen = raw_stat.rfind(")")
+                    if lparen == -1 or rparen == -1 or rparen <= lparen:
+                        continue
+                    comm = raw_stat[lparen + 1 : rparen]
+                    tail = raw_stat[rparen + 2 :].split()
                     pid = int(entry.name)
-                    ppid = int(parts[3])
-                    comms[pid] = parts[1].strip("()")
+                    ppid = int(tail[1])
+                    comms[pid] = comm
                     children.setdefault(ppid, []).append(pid)
                 except (OSError, IndexError, ValueError):
                     continue
@@ -503,7 +680,16 @@ class PlaywrightWorkerRuntime:
         dog.attach(child_pid, profile_dir=profile_dir)
         self._watchdog = dog
 
+    def _cleanup_upload_staging(self) -> None:
+        for d in list(self._upload_stage_dirs):
+            try:
+                shutil.rmtree(d, ignore_errors=True)
+            except Exception:
+                pass
+        self._upload_stage_dirs.clear()
+
     def _teardown_real(self) -> None:
+        self._cleanup_upload_staging()
         if self._trace is not None:
             try:
                 self._trace.close()
@@ -512,7 +698,7 @@ class PlaywrightWorkerRuntime:
             self._trace = None
         if self.mode == "live_attach":
             if self._browser_cdp is not None:
-                for tid in list(self._owned_target_ids):
+                for tid in list(self._closeable_target_ids):
                     try:
                         self._browser_cdp.send("Target.closeTarget", {"targetId": tid})
                     except Exception:
@@ -554,7 +740,9 @@ class PlaywrightWorkerRuntime:
         self._owns_browser = False
         self._owns_context = False
         self._owns_page = False
-        self._owned_target_ids.clear()
+        self._guarded_target_ids.clear()
+        self._closeable_target_ids.clear()
+        self._page_target_ids.clear()
 
     def handle_request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         req = params if isinstance(params, dict) else {}
@@ -622,6 +810,8 @@ class PlaywrightWorkerRuntime:
         self.allowed_workspace_roots = [Path(r).expanduser().resolve() for r in roots if str(r).strip()]
 
         if ws_url:
+            if mode != "live_attach":
+                raise WorkerError("PAYLOAD_INVALID", "ws_url/attach_url is only allowed when mode='live_attach'")
             try:
                 _require_loopback_url(ws_url)
             except BrowserBridgeError as exc:
@@ -634,7 +824,9 @@ class PlaywrightWorkerRuntime:
         self.tab_policy = tab_policy
         self.headless = headless
         self.current_url = "about:blank"
-        self._owned_target_ids.clear()
+        self._guarded_target_ids.clear()
+        self._closeable_target_ids.clear()
+        self._page_target_ids.clear()
         self._user_target_ids.clear()
         focus_stolen = bool(mode == "live_attach" and tab_policy == "foreground")
 
@@ -757,22 +949,47 @@ class PlaywrightWorkerRuntime:
                 except Exception:
                     self._browser_cdp = None
                 if tab_policy == "new_tab" and self._browser_cdp is not None:
+                    before_ids = {id(p) for p in self._context.pages}
                     created = self._browser_cdp.send(
                         "Target.createTarget",
                         {"url": "about:blank", "background": True},
                     )
                     tid = str((created or {}).get("targetId") or "")
                     if tid:
-                        self._owned_target_ids.add(tid)
-                    self._page = self._context.pages[-1] if self._context.pages else self._context.new_page()
+                        self._guarded_target_ids.add(tid)
+                        self._closeable_target_ids.add(tid)
+                    matched_page = None
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and matched_page is None:
+                        for pg in list(self._context.pages):
+                            if tid and self._resolve_page_target_id(pg) == tid:
+                                matched_page = pg
+                                break
+                            if id(pg) not in before_ids and not tid:
+                                matched_page = pg
+                                break
+                        if matched_page is None:
+                            time.sleep(0.05)
+                    self._page = matched_page or self._context.new_page()
+                    actual_tid = tid or self._resolve_page_target_id(self._page)
+                    self._page_target_ids[id(self._page)] = actual_tid
+                    self._guarded_target_ids.add(actual_tid)
+                    self._closeable_target_ids.add(actual_tid)
                     self._owns_page = True
                 else:
-                    self._page = self._context.new_page() if tab_policy == "new_tab" else (
-                        self._context.pages[0] if self._context.pages else self._context.new_page()
-                    )
-                    self._owns_page = tab_policy == "new_tab"
-                    if self._owns_page:
-                        self._owned_target_ids.add(f"page-{id(self._page)}")
+                    if tab_policy == "new_tab":
+                        self._page = self._context.new_page()
+                        self._owns_page = True
+                        tid = self._resolve_page_target_id(self._page)
+                        self._guarded_target_ids.add(tid)
+                        self._closeable_target_ids.add(tid)
+                    else:
+                        self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                        self._owns_page = not bool(self._context.pages)
+                        tid = self._resolve_page_target_id(self._page)
+                        self._guarded_target_ids.add(tid)
+                        if self._owns_page:
+                            self._closeable_target_ids.add(tid)
             elif mode == "persistent_profile":
                 if not profile_name:
                     profile_name = "default"
@@ -867,13 +1084,17 @@ class PlaywrightWorkerRuntime:
                     continue
                 if self._tab_matches_blocked(raw_url, raw_title):
                     continue
-                tid = f"page-{id(pg)}"
-                owned = (pg is self._page and self._owns_page) or (tid in self._owned_target_ids)
+                tid = self._resolve_page_target_id(pg)
+                owned = (
+                    (pg is self._page and self._owns_page)
+                    or (tid in self._closeable_target_ids)
+                    or (tid in self._guarded_target_ids)
+                )
                 scrubbed_url = scrub_oauth_url_params(raw_url)
                 host = (urllib.parse.urlsplit(scrubbed_url).hostname or "").lower()
                 tabs.append(
                     {
-                        "target_id": tid if tid in self._owned_target_ids else f"tab-{idx}",
+                        "target_id": tid if tid else f"tab-{idx}",
                         "host": host,
                         "url": scrubbed_url,
                         "title": scrub_sensitive_telemetry(raw_title)[:160],
@@ -1067,7 +1288,6 @@ class PlaywrightWorkerRuntime:
             raise WorkerError("BROWSER_NOT_OPEN", "No active browser session")
         raw_paths = params.get("paths") if params.get("paths") is not None else params.get("path")
         roots = params.get("allowed_workspace_roots") or self.allowed_workspace_roots
-        confined = validate_upload_paths(raw_paths, roots)
         selector = self._resolve_locator(
             str(params.get("selector") or ""),
             ref=str(params.get("ref") or ""),
@@ -1076,16 +1296,21 @@ class PlaywrightWorkerRuntime:
         )
         if not selector:
             raise WorkerError("PAYLOAD_INVALID", "browser.upload_file requires selector or ref")
+        stage_dir = Path(tempfile.mkdtemp(prefix="chaos-pw-upload-"))
+        if os.name != "nt":
+            os.chmod(stage_dir, 0o700)
+        self._upload_stage_dirs.append(stage_dir)
+        staged_paths, display_names = stage_upload_files(raw_paths, roots, stage_dir=stage_dir)
         if self.mock_mode:
-            self._mock_uploaded_files = list(confined)
+            self._mock_uploaded_files = list(staged_paths)
         elif self._page is not None:
-            self._page.locator(selector).first.set_input_files(confined, timeout=15_000)
+            self._page.locator(selector).first.set_input_files(staged_paths, timeout=15_000)
         return {
             "ok": True,
             "cmd": "browser.upload_file",
             "selector": selector,
-            "file_count": len(confined),
-            "files": [Path(p).name for p in confined],
+            "file_count": len(staged_paths),
+            "files": display_names,
         }
 
     def cmd_wait_for(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1170,7 +1395,7 @@ class PlaywrightWorkerRuntime:
             raise WorkerError("BROWSER_NOT_OPEN", "No active browser session")
         target = _validate_storage_file_path(
             params.get("path") or "",
-            params.get("allowed_storage_roots") or self.allowed_workspace_roots or None,
+            params.get("allowed_storage_roots") or self.allowed_workspace_roots,
         )
         if self.mock_mode:
             state = {"cookies": [], "origins": []}
@@ -1190,7 +1415,7 @@ class PlaywrightWorkerRuntime:
             )
         target = _validate_storage_file_path(
             params.get("path") or "",
-            params.get("allowed_storage_roots") or self.allowed_workspace_roots or None,
+            params.get("allowed_storage_roots") or self.allowed_workspace_roots,
         )
         raw = read_regular_file(target, limit=_MAX_STORAGE_STATE_BYTES)
         if raw is None:
@@ -1257,11 +1482,12 @@ class PlaywrightWorkerRuntime:
 
     def cmd_close(self) -> dict[str, Any]:
         was_active = self.active
-        closed_owned = sorted(self._owned_target_ids)
+        closed_owned = sorted(self._closeable_target_ids)
         user_preserved = sorted(self._user_target_ids) if self.mode == "live_attach" else []
         if not self.mock_mode:
             self._teardown_real()
         else:
+            self._cleanup_upload_staging()
             if self._trace is not None:
                 try:
                     self._trace.close()
@@ -1272,7 +1498,9 @@ class PlaywrightWorkerRuntime:
                 self._mock_tabs = [t for t in self._mock_tabs if not t.get("owned_by_agent")]
             else:
                 self._mock_tabs.clear()
-            self._owned_target_ids.clear()
+            self._guarded_target_ids.clear()
+            self._closeable_target_ids.clear()
+            self._page_target_ids.clear()
             self._mock_dom_fields.clear()
         self.active = False
         self.current_url = "about:blank"
@@ -1404,6 +1632,12 @@ class PlaywrightWorkerClient:
                 raise WorkerError("BROWSER_BACKEND_FAILED", "playwright_worker emitted invalid JSON") from exc
             if not isinstance(resp, dict):
                 raise WorkerError("BROWSER_BACKEND_FAILED", "playwright_worker emitted non-object frame")
+            if resp.get("id") != req_id:
+                self.terminate_hard()
+                raise WorkerError(
+                    "WORKER_PROTOCOL_ERROR",
+                    f"playwright_worker response id mismatch (expected {req_id}, got {resp.get('id')!r})",
+                )
             if "error" in resp and isinstance(resp["error"], dict):
                 err = resp["error"]
                 data = err.get("data") if isinstance(err.get("data"), dict) else {}
@@ -1428,10 +1662,14 @@ class PlaywrightWorkerClient:
         except Exception:
             pass
         if proc.poll() is None:
+            own_pgrp = os.getpgrp() if (os.name != "nt" and hasattr(os, "getpgrp")) else None
             try:
                 if os.name != "nt":
                     pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGTERM)
+                    if pgid == proc.pid and pgid != own_pgrp:
+                        os.killpg(pgid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
                 else:
                     proc.terminate()
             except OSError:
@@ -1442,7 +1680,11 @@ class PlaywrightWorkerClient:
             if proc.poll() is None:
                 try:
                     if os.name != "nt":
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        pgid = os.getpgid(proc.pid)
+                        if pgid == proc.pid and pgid != own_pgrp:
+                            os.killpg(pgid, signal.SIGKILL)
+                        else:
+                            proc.kill()
                     else:
                         proc.kill()
                 except OSError:
@@ -1470,14 +1712,31 @@ class PlaywrightWorkerClient:
 
 def _serve_stdio(*, mock_mode: bool = False, profiles_root: Path | None = None) -> int:
     runtime = PlaywrightWorkerRuntime(mock_mode=mock_mode, profiles_root=profiles_root)
-    stdin = sys.stdin
+    stdin_buf = sys.stdin.buffer
     stdout = sys.stdout
     try:
         while True:
-            raw_line = stdin.readline(_MAX_RPC_LINE_BYTES + 1)
-            if not raw_line:
+            raw_bytes = stdin_buf.readline(_MAX_RPC_LINE_BYTES + 1)
+            if not raw_bytes:
                 break
-            line = raw_line.strip()
+            if len(raw_bytes) > _MAX_RPC_LINE_BYTES and not raw_bytes.endswith(b"\n"):
+                while True:
+                    drain = stdin_buf.readline(65536)
+                    if not drain or drain.endswith(b"\n"):
+                        break
+                reply = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32000,
+                        "message": "Request line exceeds 8 MiB limit",
+                        "data": {"error_code": "PAYLOAD_TOO_LARGE"},
+                    },
+                }
+                stdout.write(json.dumps(reply, separators=(",", ":"), ensure_ascii=False) + "\n")
+                stdout.flush()
+                continue
+            line = raw_bytes.decode("utf-8", errors="strict").strip()
             if not line:
                 continue
             req_id: Any = None

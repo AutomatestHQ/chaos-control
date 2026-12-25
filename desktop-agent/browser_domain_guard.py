@@ -169,11 +169,20 @@ _LIVE_FORBIDDEN_COOKIE_CMDS = frozenset(
         "browser.storage_save",
         "browser.storage_load",
         "browser.storage_state",
+        "browser.getcookies",
+        "browser.get_cookies",
+        "browser_storage_save",
+        "browser_storage_load",
+        "browser_storage_state",
+        "browser_get_cookies",
         "network.getallcookies",
         "network.getcookies",
+        "network_get_all_cookies",
+        "network_get_cookies",
         "storage.getcookies",
-        "browser.getcookies",
+        "storage_get_cookies",
         "page.getcookies",
+        "page_get_cookies",
     }
 )
 _OAUTH_SENSITIVE_QUERY_KEYS = frozenset(
@@ -188,23 +197,35 @@ _OAUTH_SENSITIVE_QUERY_KEYS = frozenset(
         "code",
         "csrf",
         "id_token",
+        "jsessionid",
         "jwt",
+        "oauth_token",
+        "oauth_verifier",
         "passwd",
         "password",
         "refresh_token",
+        "samlresponse",
         "secret",
+        "session",
         "session_id",
         "session_key",
         "sid",
+        "sig",
+        "signature",
         "state",
+        "ticket",
         "token",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-amz-signature",
+        "x-goog-signature",
         "xsrf",
     }
 )
 
 
 def guard_live_profile_cookie_export(mode: str, command: str) -> dict[str, Any]:
-    """Block storage_state export/import and raw CDP cookie dumps in `live_attach` mode."""
+    """Block storage_state export/import and raw CDP/SHAFT cookie dumps in `live_attach` mode."""
     clean_mode = str(mode or "").strip().lower()
     clean_cmd = str(command or "").strip()
     if clean_mode == "live_attach" and clean_cmd.lower() in _LIVE_FORBIDDEN_COOKIE_CMDS:
@@ -216,11 +237,48 @@ def guard_live_profile_cookie_export(mode: str, command: str) -> dict[str, Any]:
     return {"ok": True, "command": clean_cmd}
 
 
-def scrub_oauth_url_params(url: str) -> str:
-    """Redact OAuth/bearer query parameters, fragments, and userinfo from `browser.tabs` / `browser.dom` URLs."""
-    from urllib.parse import parse_qsl, urlencode, urlunsplit
+def _scrub_matrix_path(path: str) -> tuple[str, bool]:
+    if ";" not in path:
+        return path, False
+    changed = False
+    out_segs: list[str] = []
+    for seg in path.split("/"):
+        if ";" not in seg:
+            out_segs.append(seg)
+            continue
+        pieces = seg.split(";")
+        new_pieces = [pieces[0]]
+        for item in pieces[1:]:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip().lower() in _OAUTH_SENSITIVE_QUERY_KEYS:
+                    new_pieces.append(f"{k}=[REDACTED]")
+                    changed = True
+                else:
+                    new_pieces.append(item)
+            else:
+                new_pieces.append(item)
+        out_segs.append(";".join(new_pieces))
+    return "/".join(out_segs), changed
+
+
+def _looks_like_nested_url(val: str) -> bool:
+    low = val.strip().lower()
+    return (
+        low.startswith(("http://", "https://", "ws://", "wss://"))
+        or ("://" in low and ("?" in low or ";" in low or "#" in low))
+        or (low.startswith("/") and ("?" in low or ";" in low))
+    )
+
+
+def scrub_oauth_url_params(url: str, *, _depth: int = 0) -> str:
+    """Redact OAuth/bearer query/matrix parameters, fragments, userinfo, and nested redirect URLs."""
+    import re
+    from urllib.parse import unquote_plus, urlencode, urlunsplit
 
     raw = str(url or "")
+    if _depth > 3:
+        return raw
     try:
         parts = urlsplit(raw)
     except ValueError:
@@ -230,13 +288,33 @@ def scrub_oauth_url_params(url: str) -> str:
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[-1]
         changed = True
+    path, path_changed = _scrub_matrix_path(parts.path)
+    if path_changed:
+        changed = True
     query = parts.query
     if query:
         cleaned_pairs: list[tuple[str, str]] = []
-        for k, v in parse_qsl(query, keep_blank_values=True):
+        tokens = re.split(r"[&;]", query)
+        if ";" in query:
+            changed = True
+        for tok in tokens:
+            if not tok:
+                continue
+            if "=" in tok:
+                k_raw, v_raw = tok.split("=", 1)
+                k = unquote_plus(k_raw)
+                v = unquote_plus(v_raw)
+            else:
+                k = unquote_plus(tok)
+                v = ""
             if k.strip().lower() in _OAUTH_SENSITIVE_QUERY_KEYS:
                 cleaned_pairs.append((k, "[REDACTED]"))
                 changed = True
+            elif _looks_like_nested_url(v):
+                nested_scrubbed = scrub_oauth_url_params(v, _depth=_depth + 1)
+                if nested_scrubbed != v:
+                    changed = True
+                cleaned_pairs.append((k, nested_scrubbed))
             else:
                 cleaned_pairs.append((k, v))
         if changed:
@@ -245,21 +323,28 @@ def scrub_oauth_url_params(url: str) -> str:
         changed = True
     if not changed:
         return raw
-    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    return urlunsplit((parts.scheme, netloc, path, query, ""))
 
 
 def authorize_live_attach_target(
     target_info: dict[str, Any] | None,
     *,
     owned_target_ids: Iterable[str],
+    parent_owned: bool = False,
     **policy: Any,
 ) -> dict[str, Any]:
-    """Enforce domain policy strictly on agent-owned targets/popups without closing user tabs."""
+    """Enforce domain policy strictly on agent-owned targets/popups/iframes/workers without closing user tabs."""
     info = target_info if isinstance(target_info, dict) else {}
     tid = str(info.get("targetId") or "")
     opener_id = str(info.get("openerId") or "")
+    opener_frame = str(info.get("openerFrameId") or "")
     owned = {str(x) for x in (owned_target_ids or []) if str(x)}
-    is_agent_lineage = bool((tid and tid in owned) or (opener_id and opener_id in owned))
+    is_agent_lineage = bool(
+        parent_owned
+        or (tid and tid in owned)
+        or (opener_id and opener_id in owned)
+        or (opener_frame and opener_frame in owned)
+    )
     if not is_agent_lineage:
         return {
             "ok": True,

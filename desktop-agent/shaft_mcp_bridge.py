@@ -2450,7 +2450,7 @@ class ShaftMcpBrowserAdapter:
 
     def __init__(self, shaft_client: Any, *, session_name: str = "chaos-desktop") -> None:
         self.client = shaft_client
-        self.session_name = session_name
+        self.session_name = _validate_safe_browser_token(session_name, label="session_name")
 
     def call(
         self,
@@ -2460,6 +2460,8 @@ class ShaftMcpBrowserAdapter:
         has_lease: bool = False,
         blocked_apps: Iterable[str] = (),
     ) -> dict[str, Any]:
+        from browser_bridge import redact_devtools_ws_url
+
         payload = dict(args or {})
         payload.setdefault("sessionName", self.session_name)
         res = self.client.call_tool(
@@ -2471,7 +2473,7 @@ class ShaftMcpBrowserAdapter:
         if not isinstance(res, dict) or res.get("ok") is False:
             code = str((res or {}).get("error_code") or "SHAFT_MCP_UNAVAILABLE")
             err = str((res or {}).get("error") or f"shaft-mcp tool {tool_name} failed")
-            raise cc.ChaosSecurityError(code, scrub_sensitive_telemetry(err))
+            raise cc.ChaosSecurityError(code, redact_devtools_ws_url(scrub_sensitive_telemetry(err)))
         return res
 
 
@@ -2480,7 +2482,7 @@ class ShaftCliBrowserAdapter:
 
     def __init__(self, runner: Callable[[list[str], float], dict[str, Any]], *, session_name: str = "chaos-desktop") -> None:
         self._runner = runner
-        self.session_name = session_name
+        self.session_name = _validate_safe_browser_token(session_name, label="session_name")
 
     def init_session(
         self,
@@ -2611,7 +2613,10 @@ class BrowserSessionManager:
         self._owns_browser: bool = False
         self._owns_context: bool = False
         self._owns_page: bool = False
-        self._owned_target_ids: set[str] = set()
+        self._guarded_target_ids: set[str] = set()
+        self._closeable_target_ids: set[str] = set()
+        self._owned_target_ids: set[str] = self._closeable_target_ids
+        self._page_target_ids: dict[int, str] = {}
         self._user_target_ids: set[str] = set()
         self._mock_tabs: list[dict[str, Any]] = []
         self._mock_uploaded_files: list[str] = []
@@ -2709,7 +2714,7 @@ class BrowserSessionManager:
         )
 
     def abort_active_operation(self) -> None:
-        """Hard-terminate out-of-process worker on BATCH_TIMEOUT to prevent split-brain execution."""
+        """Hard-terminate out-of-process worker on BATCH_TIMEOUT and clear session state cleanly."""
         if self._worker_adapter is not None:
             try:
                 self._worker_adapter.terminate_hard()
@@ -2717,6 +2722,11 @@ class BrowserSessionManager:
                 pass
             if self._injected_worker_client is None:
                 self._worker_adapter = None
+        self.active = False
+        self._backend_kind = ""
+        self._guarded_target_ids.clear()
+        self._closeable_target_ids.clear()
+        self._page_target_ids.clear()
 
     def _resolve_shaft_cli(self) -> str | None:
         if self.shaft_cli_path and _is_executable_file(Path(self.shaft_cli_path)):
@@ -2728,6 +2738,8 @@ class BrowserSessionManager:
         return resolved
 
     def _run_shaft_cli(self, args: list[str], *, timeout_s: float = 30.0) -> dict[str, Any]:
+        from browser_bridge import redact_devtools_ws_url
+
         cli = self._resolve_shaft_cli()
         if not cli:
             raise cc.ChaosSecurityError("UNSUPPORTED_BACKEND", "shaft-cli binary is not available")
@@ -2738,12 +2750,15 @@ class BrowserSessionManager:
                 extra_scrub_env=self._extra_scrub_env,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
+            err_msg = redact_devtools_ws_url(scrub_sensitive_telemetry(str(exc)))
             raise cc.ChaosSecurityError(
                 "BROWSER_BACKEND_FAILED",
-                f"shaft-cli invocation failed: {scrub_sensitive_telemetry(str(exc))}",
-            ) from exc
+                f"shaft-cli invocation failed: {err_msg}",
+            ) from None
         if int(res.get("returncode", 1)) != 0:
-            err = scrub_sensitive_telemetry(str(res.get("stderr") or res.get("stdout") or "").strip())
+            err = redact_devtools_ws_url(
+                scrub_sensitive_telemetry(str(res.get("stderr") or res.get("stdout") or "").strip())
+            )
             raise cc.ChaosSecurityError(
                 "BROWSER_BACKEND_FAILED",
                 err[:500] or f"shaft-cli exited with status {res.get('returncode')}",
@@ -2755,12 +2770,16 @@ class BrowserSessionManager:
             parsed = json.loads(stdout)
             if isinstance(parsed, dict):
                 if parsed.get("ok") is False or parsed.get("isError") is True:
-                    err = scrub_sensitive_telemetry(str(parsed.get("error") or parsed.get("message") or "shaft-cli returned error"))
+                    err = redact_devtools_ws_url(
+                        scrub_sensitive_telemetry(
+                            str(parsed.get("error") or parsed.get("message") or "shaft-cli returned error")
+                        )
+                    )
                     raise cc.ChaosSecurityError("BROWSER_BACKEND_FAILED", err[:500])
                 return parsed
             return {"ok": True, "result": parsed}
         except json.JSONDecodeError:
-            return {"ok": True, "raw": stdout[:4096]}
+            return {"ok": True, "raw": redact_devtools_ws_url(stdout[:4096])}
 
     def _teardown_playwright(self) -> None:
         trace = getattr(self, "_trace", None)
@@ -2772,7 +2791,7 @@ class BrowserSessionManager:
             self._trace = None
         if self.mode == "live_attach":
             if self._browser_cdp is not None:
-                for tid in list(self._owned_target_ids):
+                for tid in list(self._closeable_target_ids):
                     try:
                         self._browser_cdp.send("Target.closeTarget", {"targetId": tid})
                     except Exception:
@@ -2814,7 +2833,9 @@ class BrowserSessionManager:
         self._owns_browser = False
         self._owns_context = False
         self._owns_page = False
-        self._owned_target_ids.clear()
+        self._guarded_target_ids.clear()
+        self._closeable_target_ids.clear()
+        self._page_target_ids.clear()
 
     def _attach_browser_watchdog(self, profile_dir: Path | None = None) -> None:
         if self.mode == "live_attach" or not self._owns_browser:
@@ -2830,10 +2851,16 @@ class BrowserSessionManager:
                 if not entry.name.isdigit():
                     continue
                 try:
-                    stat = (entry / "stat").read_text(encoding="utf-8").split()
+                    raw_stat = (entry / "stat").read_text(encoding="utf-8")
+                    lparen = raw_stat.find("(")
+                    rparen = raw_stat.rfind(")")
+                    if lparen == -1 or rparen == -1 or rparen <= lparen:
+                        continue
+                    comm = raw_stat[lparen + 1 : rparen]
+                    tail = raw_stat[rparen + 2 :].split()
                     pid = int(entry.name)
-                    ppid = int(stat[3])
-                    comms[pid] = stat[1].strip("()")
+                    ppid = int(tail[1])
+                    comms[pid] = comm
                     children.setdefault(ppid, []).append(pid)
                 except (OSError, IndexError, ValueError):
                     continue
@@ -2880,6 +2907,28 @@ class BrowserSessionManager:
 
         return has_domain_policy(**self._domain_policy())
 
+    def _resolve_page_target_id(self, page: Any) -> str:
+        cached = self._page_target_ids.get(id(page))
+        if cached:
+            return cached
+        if self._context is not None:
+            try:
+                cdp = self._context.new_cdp_session(page)
+                try:
+                    info = cdp.send("Target.getTargetInfo", {})
+                    tid = str(((info or {}).get("targetInfo") or {}).get("targetId") or "")
+                    if tid:
+                        self._page_target_ids[id(page)] = tid
+                        return tid
+                finally:
+                    try:
+                        cdp.detach()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        return f"page-{id(page)}"
+
     def _install_worker_domain_guard(self) -> None:
         """#149: enforce allowed_domains on page, iframe, service/shared/dedicated worker targets."""
         if not self._domain_policy_active() or self._context is None:
@@ -2897,14 +2946,19 @@ class BrowserSessionManager:
         def _on_target(event: Any) -> None:
             info = (event or {}).get("targetInfo") if isinstance(event, dict) else None
             if self.mode == "live_attach":
+                ttype = str((info or {}).get("type") or "") if isinstance(info, dict) else ""
+                is_child_target = ttype in ("iframe", "worker", "service_worker", "shared_worker")
                 verdict = bdg.authorize_live_attach_target(
                     info,
-                    owned_target_ids=self._owned_target_ids,
+                    owned_target_ids=self._guarded_target_ids | self._closeable_target_ids,
+                    parent_owned=is_child_target,
                     **policy,
                 )
                 promoted = str(verdict.get("promote_owned_target_id") or "")
                 if promoted:
-                    self._owned_target_ids.add(promoted)
+                    self._guarded_target_ids.add(promoted)
+                    if not is_child_target:
+                        self._closeable_target_ids.add(promoted)
             else:
                 verdict = bdg.authorize_target(info, **policy)
             if verdict.get("action") == "close" and verdict.get("target_id"):
@@ -2916,7 +2970,22 @@ class BrowserSessionManager:
             self.worker_guard_events.append(verdict)
 
         try:
-            self._context.route("**/*", _route)
+            if self.mode == "live_attach":
+                def _on_popup(popup_page: Any) -> None:
+                    ptid = self._resolve_page_target_id(popup_page)
+                    self._guarded_target_ids.add(ptid)
+                    self._closeable_target_ids.add(ptid)
+                    try:
+                        popup_page.route("**/*", _route)
+                        popup_page.on("popup", _on_popup)
+                    except Exception:
+                        pass
+
+                if self._page is not None:
+                    self._page.route("**/*", _route)
+                    self._page.on("popup", _on_popup)
+            else:
+                self._context.route("**/*", _route)
             cdp = self._context.new_cdp_session(self._page)
             cdp.on("Target.attachedToTarget", _on_target)
             cdp.on("Target.targetCreated", _on_target)
@@ -3018,7 +3087,13 @@ class BrowserSessionManager:
             self.session_name = _validate_safe_browser_token(session_name, label="session_name")
 
         clean_attach = str(ws_url or attach_url or "").strip()
-        eff_mode = str(mode or ("live_attach" if clean_attach else "isolated")).strip().lower()
+        explicit_mode = str(mode or "").strip().lower()
+        if explicit_mode and explicit_mode != "live_attach" and clean_attach:
+            raise cc.ChaosSecurityError(
+                "PAYLOAD_INVALID",
+                f"ws_url/attach_url is forbidden when mode={explicit_mode!r}; use mode='live_attach'",
+            )
+        eff_mode = explicit_mode or ("live_attach" if clean_attach else "isolated")
         if eff_mode not in _VALID_BROWSER_MODES:
             raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Unsupported browser mode {mode!r}")
         eff_tab_policy = str(tab_policy or ("new_tab" if eff_mode == "live_attach" else "active_tab")).strip().lower()
@@ -3105,7 +3180,9 @@ class BrowserSessionManager:
         self.profile_dir = resolved_profile_dir
         self.headless = bool(headless) if eff_mode != "live_attach" else False
         self.current_url = "about:blank"
-        self._owned_target_ids.clear()
+        self._guarded_target_ids.clear()
+        self._closeable_target_ids.clear()
+        self._page_target_ids.clear()
         self._user_target_ids.clear()
         focus_stolen = bool(eff_mode == "live_attach" and eff_tab_policy == "foreground")
 
@@ -3209,7 +3286,9 @@ class BrowserSessionManager:
                 self._backend_kind = "playwright-worker"
                 self.active = True
                 self._owns_browser = eff_mode != "live_attach"
-                self._owned_target_ids = set(res.get("owned_target_ids") or [])
+                worker_tids = set(res.get("owned_target_ids") or [])
+                self._guarded_target_ids.update(worker_tids)
+                self._closeable_target_ids.update(worker_tids)
                 self.last_activity_monotonic = time.monotonic()
                 return res
 
@@ -3248,20 +3327,47 @@ class BrowserSessionManager:
                     except Exception:
                         self._browser_cdp = None
                     if eff_tab_policy == "new_tab" and self._browser_cdp is not None:
+                        before_ids = {id(p) for p in self._context.pages}
                         created = self._browser_cdp.send(
                             "Target.createTarget",
                             {"url": "about:blank", "background": True},
                         )
                         tid = str((created or {}).get("targetId") or "")
                         if tid:
-                            self._owned_target_ids.add(tid)
-                        self._page = self._context.pages[-1] if self._context.pages else self._context.new_page()
+                            self._guarded_target_ids.add(tid)
+                            self._closeable_target_ids.add(tid)
+                        matched_page = None
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and matched_page is None:
+                            for pg in list(self._context.pages):
+                                if tid and self._resolve_page_target_id(pg) == tid:
+                                    matched_page = pg
+                                    break
+                                if id(pg) not in before_ids and not tid:
+                                    matched_page = pg
+                                    break
+                            if matched_page is None:
+                                time.sleep(0.05)
+                        self._page = matched_page or self._context.new_page()
+                        actual_tid = tid or self._resolve_page_target_id(self._page)
+                        self._page_target_ids[id(self._page)] = actual_tid
+                        self._guarded_target_ids.add(actual_tid)
+                        self._closeable_target_ids.add(actual_tid)
                         self._owns_page = True
                     else:
-                        self._page = self._context.new_page() if eff_tab_policy == "new_tab" else (
-                            self._context.pages[0] if self._context.pages else self._context.new_page()
-                        )
-                        self._owns_page = eff_tab_policy == "new_tab"
+                        if eff_tab_policy == "new_tab":
+                            self._page = self._context.new_page()
+                            self._owns_page = True
+                            tid = self._resolve_page_target_id(self._page)
+                            self._guarded_target_ids.add(tid)
+                            self._closeable_target_ids.add(tid)
+                        else:
+                            self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+                            self._owns_page = not bool(self._context.pages)
+                            tid = self._resolve_page_target_id(self._page)
+                            self._guarded_target_ids.add(tid)
+                            if self._owns_page:
+                                self._closeable_target_ids.add(tid)
                 elif eff_mode == "persistent_profile":
                     assert resolved_profile_dir is not None
                     ctx_kwargs: dict[str, Any] = {
@@ -3386,13 +3492,14 @@ class BrowserSessionManager:
                             ]
                         )
             except Exception:
-                try:
-                    self._run_shaft_cli(
-                        ["browser", "quit", "--auto-session", f"--session={self.session_name}", "--json"],
-                        timeout_s=15.0,
-                    )
-                except Exception:
-                    pass
+                if eff_mode != "live_attach":
+                    try:
+                        self._run_shaft_cli(
+                            ["browser", "quit", "--auto-session", f"--session={self.session_name}", "--json"],
+                            timeout_s=15.0,
+                        )
+                    except Exception:
+                        pass
                 raise
             self._backend_kind = "shaft-cli"
             self.active = True
@@ -3418,6 +3525,12 @@ class BrowserSessionManager:
             "No real browser automation backend available (run: ./chaos-control browser-setup --install-playwright)",
         )
 
+    def _tab_matches_blocked(self, url: str, title: str) -> bool:
+        if not self.blocked_apps:
+            return False
+        hay = _normalize_blocked_token(f"{url} {title}")
+        return any(tok and _normalize_blocked_token(tok) in hay for tok in self.blocked_apps)
+
     def tabs(self) -> dict[str, Any]:
         if not self.active:
             raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
@@ -3436,7 +3549,7 @@ class BrowserSessionManager:
                     continue
                 raw_url = str(t.get("url") or "")
                 raw_title = str(t.get("title") or "")
-                if self.blocked_apps and any(b in f"{raw_url} {raw_title}".lower() for b in self.blocked_apps):
+                if self._tab_matches_blocked(raw_url, raw_title):
                     continue
                 su = scrub_oauth_url_params(raw_url)
                 cleaned.append(
@@ -3457,16 +3570,22 @@ class BrowserSessionManager:
                     raw_title = str(pg.title() or "")
                 except Exception:
                     continue
-                if self.blocked_apps and any(b in f"{raw_url} {raw_title}".lower() for b in self.blocked_apps):
+                if self._tab_matches_blocked(raw_url, raw_title):
                     continue
+                tid = self._resolve_page_target_id(pg)
+                owned = (
+                    (pg is self._page and self._owns_page)
+                    or (tid in self._closeable_target_ids)
+                    or (tid in self._guarded_target_ids)
+                )
                 su = scrub_oauth_url_params(raw_url)
                 cleaned.append(
                     {
-                        "target_id": f"tab-{idx}",
+                        "target_id": tid if tid else f"tab-{idx}",
                         "host": (urllib.parse.urlsplit(su).hostname or "").lower(),
                         "url": su,
                         "title": scrub_sensitive_telemetry(raw_title)[:160],
-                        "owned_by_agent": bool(pg is self._page and self._owns_page),
+                        "owned_by_agent": owned,
                     }
                 )
             return {"ok": True, "cmd": "browser.tabs", "mode": self.mode, "tabs": cleaned}
@@ -3478,7 +3597,7 @@ class BrowserSessionManager:
         for t in source_tabs:
             raw_url = str(t.get("url") or "")
             raw_title = str(t.get("title") or "")
-            if self.blocked_apps and any(b in f"{raw_url} {raw_title}".lower() for b in self.blocked_apps):
+            if self._tab_matches_blocked(raw_url, raw_title):
                 continue
             su = scrub_oauth_url_params(raw_url)
             cleaned.append(
@@ -3959,6 +4078,11 @@ class BrowserSessionManager:
         elif self._backend_kind == "playwright" and self._page is not None:
             self._page.locator(eff_selector).first.set_input_files(confined, timeout=15_000)
         elif self._backend_kind == "shaft-cli":
+            if len(confined) > 1:
+                raise cc.ChaosSecurityError(
+                    "UNSUPPORTED_BACKEND",
+                    "shaft-cli backend supports uploading a single file at a time",
+                )
             strat, loc_val = _infer_shaft_locator(eff_selector)
             self._run_shaft_cli(
                 [
@@ -4097,34 +4221,34 @@ class BrowserSessionManager:
             "image_b64": base64.b64encode(pixels).decode("ascii"),
         }
 
+    def _allowed_storage_roots(self) -> list[Path]:
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        candidates: list[Path] = []
+        if self.vault_dir is not None:
+            candidates.append(Path(self.vault_dir).expanduser().resolve())
+        for r in self.allowed_workspace_roots:
+            candidates.append(Path(r).expanduser().resolve())
+        for r in candidates:
+            if r not in seen:
+                seen.add(r)
+                roots.append(r)
+        return roots
+
     def _resolve_storage_target(self, raw_path: str | Path) -> Path:
-        raw_str = str(raw_path or "").strip()
-        if not raw_str or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
-            raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "Storage state path empty or invalid")
-        p = Path(raw_str).expanduser()
-        if ".." in p.parts:
-            raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "Traversal in storage state path refused")
-        base: Path | None = None
-        if not p.is_absolute():
-            if self.vault_dir is not None:
-                base = Path(self.vault_dir).expanduser().resolve()
-                p = base / p
-            elif self.allowed_workspace_roots:
-                base = self.allowed_workspace_roots[0]
-                p = base / p
-        if base is not None:
-            cur = base
-            for part in p.relative_to(base).parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", f"Symlink ancestor refused in storage path: {cur}")
-        resolved = _validate_storage_path(p)
-        if base is not None:
-            try:
-                resolved.relative_to(base)
-            except ValueError as exc:
-                raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", "Storage state path escapes allowed root") from exc
-        return resolved
+        from playwright_worker import WorkerError, _validate_storage_file_path
+
+        roots = self._allowed_storage_roots()
+        if not roots:
+            raise cc.ChaosSecurityError(
+                "STORAGE_STATE_INVALID",
+                "storage_save/storage_load requires configured vault_dir or allowed_workspace_roots",
+            )
+        try:
+            resolved = _validate_storage_file_path(raw_path, roots)
+        except WorkerError as exc:
+            raise cc.ChaosSecurityError("STORAGE_STATE_INVALID", exc.detail or "Storage state path denied") from exc
+        return _validate_storage_path(resolved)
 
     def storage_save(self, path: str | Path) -> dict[str, Any]:
         from browser_domain_guard import LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN, guard_live_profile_cookie_export
@@ -4137,7 +4261,13 @@ class BrowserSessionManager:
             )
         target = self._resolve_storage_target(path)
         if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
-            res = self._worker_adapter.call("browser.storage_save", {"path": str(target)})
+            res = self._worker_adapter.call(
+                "browser.storage_save",
+                {
+                    "path": str(target),
+                    "allowed_storage_roots": [str(r) for r in self._allowed_storage_roots()],
+                },
+            )
             self.last_activity_monotonic = time.monotonic()
             return res
         if self._backend_kind == "playwright" and self._context is not None:
@@ -4181,7 +4311,13 @@ class BrowserSessionManager:
             )
         target = self._resolve_storage_target(path)
         if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
-            res = self._worker_adapter.call("browser.storage_load", {"path": str(target)})
+            res = self._worker_adapter.call(
+                "browser.storage_load",
+                {
+                    "path": str(target),
+                    "allowed_storage_roots": [str(r) for r in self._allowed_storage_roots()],
+                },
+            )
             self.storage_state_path = target
             self.last_activity_monotonic = time.monotonic()
             return res
@@ -4268,13 +4404,14 @@ class BrowserSessionManager:
             except Exception:
                 pass
         elif backend == "shaft-cli" and was_active:
-            try:
-                self._run_shaft_cli(
-                    ["browser", "quit", "--auto-session", f"--session={self.session_name}", "--json"],
-                    timeout_s=15.0,
-                )
-            except Exception:
-                pass
+            if mode_snapshot != "live_attach":
+                try:
+                    self._run_shaft_cli(
+                        ["browser", "quit", "--auto-session", f"--session={self.session_name}", "--json"],
+                        timeout_s=15.0,
+                    )
+                except Exception:
+                    pass
         if self._trace is not None:
             try:
                 self._trace.close()
@@ -4285,7 +4422,9 @@ class BrowserSessionManager:
             self._mock_tabs = [t for t in self._mock_tabs if not t.get("owned_by_agent")]
         else:
             self._mock_tabs.clear()
-        self._owned_target_ids.clear()
+        self._guarded_target_ids.clear()
+        self._closeable_target_ids.clear()
+        self._page_target_ids.clear()
         self.active = False
         self.current_url = "about:blank"
         self.dom_state.clear()
@@ -5467,13 +5606,21 @@ class DesktopBatchExecutor:
         if cmd in {"tap", "ui.tap", "ui.if_present_tap", "desktop.act", "browser.act"} and (
             step.get("element_id") is not None or step.get("ref") is not None
         ):
-            from core.observation_delta import DEFAULT_SHOWN_REGISTRY
+            is_browser_dom_ref = (
+                cmd == "browser.act"
+                and step.get("scene_revision") is None
+                and step.get("element_id") is None
+                and isinstance(step.get("ref"), str)
+                and str(step.get("ref")).strip().startswith("@e")
+            )
+            if not is_browser_dom_ref:
+                from core.observation_delta import DEFAULT_SHOWN_REGISTRY
 
-            eid = str(step.get("element_id") if step.get("element_id") is not None else step.get("ref") or "")
-            raw_rev = step.get("scene_revision")
-            check_id = DEFAULT_SHOWN_REGISTRY.validate_element_id("desktop", raw_rev, eid)
-            if not check_id.get("ok"):
-                return check_id
+                eid = str(step.get("element_id") if step.get("element_id") is not None else step.get("ref") or "")
+                raw_rev = step.get("scene_revision")
+                check_id = DEFAULT_SHOWN_REGISTRY.validate_element_id("desktop", raw_rev, eid)
+                if not check_id.get("ok"):
+                    return check_id
         if cmd == "ui.rehydrate_observation":
             from core.observation_delta import DEFAULT_SPILL_RING
 
@@ -5735,6 +5882,16 @@ class DesktopBatchExecutor:
             )
         if cmd == "shaft.call_tool":
             tool_name = str(step.get("tool") or step.get("name") or "").strip()
+            from browser_domain_guard import LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN, guard_live_profile_cookie_export
+
+            cookie_guard = guard_live_profile_cookie_export(getattr(self.browser, "mode", ""), tool_name)
+            if not cookie_guard.get("ok"):
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": str(cookie_guard.get("error_code") or LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN),
+                    "error": f"Tool {tool_name!r} is forbidden in live_attach mode",
+                }
             raw_args = step.get("args") if step.get("args") is not None else step.get("arguments")
             if raw_args is not None and not isinstance(raw_args, dict):
                 return {

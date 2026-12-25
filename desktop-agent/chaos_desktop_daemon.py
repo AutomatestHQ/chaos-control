@@ -116,24 +116,32 @@ def _payload_has_browser_cmd(obj: Any) -> bool:
     return False
 
 
+def _sanitize_positive_timeout_ms(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    return None
+
+
 def _resolve_batch_timeout_s(
     payload: Any,
     *,
     task_dict: Any | None = None,
     default_ms: int | None = None,
 ) -> float:
-    raw = None
+    raw: int | None = None
     for src in (payload, task_dict):
         if isinstance(src, dict):
-            cand = src.get("batch_timeout_ms")
+            cand = _sanitize_positive_timeout_ms(src.get("batch_timeout_ms"))
             if cand is None:
-                cand = src.get("timeout_ms")
-            if cand is not None and not isinstance(cand, bool) and isinstance(cand, int):
+                cand = _sanitize_positive_timeout_ms(src.get("timeout_ms"))
+            if cand is not None:
                 raw = cand
                 break
     if raw is None:
-        raw = default_ms
-    if raw is not None and not isinstance(raw, bool) and isinstance(raw, int):
+        raw = _sanitize_positive_timeout_ms(default_ms)
+    if raw is not None:
         clamped_ms = max(MIN_BATCH_TIMEOUT_MS, min(MAX_BATCH_TIMEOUT_MS, raw))
         return clamped_ms / 1000.0
     if _payload_has_browser_cmd(payload) or _payload_has_browser_cmd(task_dict):
@@ -771,8 +779,32 @@ class DesktopRelayWsClient:
                 "error": scrub_sensitive_telemetry(str(exc)),
             }
 
+    def _peek_verified_task_dict_for_timeout(self, payload: Any) -> dict[str, Any] | None:
+        """Read-only signature check + decrypt of ChaosEnvelope v3 to resolve signed browser/timeout metadata."""
+        if not isinstance(payload, dict) or not cc.is_chaos_envelope_v3(payload):
+            return None
+        try:
+            task_dict, _lease = cc.open_and_verify_envelope_v3_with_lease(
+                payload,
+                owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                e2ee_key=self.daemon.vault["e2ee_master_key"],
+                expected_owner_hash=self.daemon.vault["owner_hash"],
+                replay_cache=cc.BoundedReplayCache(max_entries=16),
+                expected_target_nickname=self.daemon.nickname,
+                expected_target_slot="desktop",
+                expected_device_spki_sha256=str(self.daemon.device_entry["spki_sha256"]),
+            )
+            return task_dict if isinstance(task_dict, dict) else None
+        except Exception:
+            return None
+
     async def _handle_rpc_task(self, writer: asyncio.StreamWriter, req_id: str, payload: Any) -> None:
-        eff_timeout_s = _resolve_batch_timeout_s(payload, default_ms=self.daemon.batch_timeout_ms)
+        peeked_task = self._peek_verified_task_dict_for_timeout(payload)
+        eff_timeout_s = _resolve_batch_timeout_s(
+            payload,
+            task_dict=peeked_task,
+            default_ms=self.daemon.batch_timeout_ms,
+        )
         exec_task = asyncio.create_task(self.daemon._run_on_exec_thread(self._run_rpc_envelope_sync, payload))
         started = time.monotonic()
 
@@ -1206,9 +1238,10 @@ class StandaloneDesktopDaemon:
         self.replay_cache = cc.BoundedReplayCache(max_entries=1024)
         self.learning = LearningEngine(self.secrets_dir / "learning")
         self.idle_timeout_s = float(idle_timeout_s)
-        if batch_timeout_ms is not None and not isinstance(batch_timeout_ms, bool):
+        sanitized_bt = _sanitize_positive_timeout_ms(batch_timeout_ms)
+        if sanitized_bt is not None:
             self.batch_timeout_ms: int | None = max(
-                MIN_BATCH_TIMEOUT_MS, min(MAX_BATCH_TIMEOUT_MS, int(batch_timeout_ms))
+                MIN_BATCH_TIMEOUT_MS, min(MAX_BATCH_TIMEOUT_MS, sanitized_bt)
             )
         else:
             self.batch_timeout_ms = None

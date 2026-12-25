@@ -152,8 +152,14 @@ def _write_0600(path: Path, text: str) -> None:
     atomic_write_regular_file(path, text.encode("utf-8"), mode=0o600)
 
 
+_DEVTOOLS_WS_URL_RE = re.compile(
+    r"(?i)(wss?://(?:127\.0\.0\.1|localhost|\[::1\]|::1):\d+/devtools/browser/)[A-Za-z0-9._-]+"
+)
+
+
 def _scrub_string(val: str, *, parent_key: str = "") -> str:
     out = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", val)
+    out = _DEVTOOLS_WS_URL_RE.sub(r"\1[REDACTED]", out)
     out = scrub_jwts_linear(out)
     out = _INLINE_SECRET_RE.sub("[REDACTED_TOKEN]", out)
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)

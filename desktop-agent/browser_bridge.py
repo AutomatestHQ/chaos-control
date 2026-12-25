@@ -114,14 +114,40 @@ def _require_loopback_url(url: str) -> None:
         parts = urlsplit(raw)
     except ValueError as exc:
         raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "malformed url") from exc
+    if (parts.scheme or "").lower() not in {"http", "https", "ws", "wss"}:
+        raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "disallowed scheme")
     if parts.username is not None or parts.password is not None or "@" in (parts.netloc or ""):
         raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "userinfo forbidden")
     if "%" in (parts.netloc or ""):
         raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "zone id forbidden")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "invalid port") from exc
+    if port is not None and not (1 <= int(port) <= 65535):
+        raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "port out of range")
     host = (parts.hostname or "").lower()
     if host not in _LOOPBACK_HOSTS:
         raise BrowserBridgeError(NON_LOOPBACK_REFUSED, host or "<empty>")
-    if host not in ("localhost",):
+    if host == "localhost":
+        try:
+            infos = socket.getaddrinfo("localhost", None, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "localhost resolution failed") from exc
+        if not infos:
+            raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "localhost empty resolution")
+        for info in infos:
+            sockaddr = info[4]
+            addr = str(sockaddr[0]) if sockaddr else ""
+            if not addr or "%" in addr:
+                raise BrowserBridgeError(NON_LOOPBACK_REFUSED, "localhost invalid address")
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError as exc:
+                raise BrowserBridgeError(NON_LOOPBACK_REFUSED, addr) from exc
+            if (isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None) or not ip.is_loopback:
+                raise BrowserBridgeError(NON_LOOPBACK_REFUSED, f"localhost resolved non-loopback: {addr}")
+    else:
         bare = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
         try:
             ip = ipaddress.ip_address(bare)
@@ -233,9 +259,14 @@ def read_devtools_active_port_file(
     expected_uid: int | None = None,
 ) -> dict[str, Any]:
     """Safely parse Chrome 136+/144+ `<user_data_dir>/DevToolsActivePort` (`O_NOFOLLOW`, `<= 256` B)."""
-    root = Path(user_data_dir)
-    if root.is_symlink():
-        raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "user_data_dir symlink refused")
+    raw_dir = str(user_data_dir or "")
+    if not raw_dir or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_dir):
+        raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "user_data_dir invalid")
+    root = Path(raw_dir)
+    if ".." in root.parts:
+        raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "user_data_dir traversal refused")
+    if root.is_symlink() or any(parent.is_symlink() for parent in root.parents):
+        raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "user_data_dir symlink component refused")
     target = root / "DevToolsActivePort"
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -244,6 +275,8 @@ def read_devtools_active_port_file(
     flags = os.O_RDONLY | o_nonblock | o_nofollow | o_cloexec
     fd = -1
     dfd = -1
+    uid_check = os.geteuid() if (expected_uid is None and hasattr(os, "geteuid")) else expected_uid
+    dir_st = None
     try:
         if os.name == "posix" and os.open in os.supports_dir_fd and o_directory:
             try:
@@ -254,6 +287,13 @@ def read_devtools_active_port_file(
                 if exc.errno in (getattr(errno, "ELOOP", 40), getattr(errno, "ENOTDIR", 20)):
                     raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "user_data_dir symlink or non-dir refused") from exc
                 raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_MISSING, f"user_data_dir unreadable ({exc.errno})") from exc
+            dir_st = os.fstat(dfd)
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "user_data_dir must be a directory")
+            if uid_check is not None and hasattr(dir_st, "st_uid") and dir_st.st_uid != uid_check:
+                raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "user_data_dir owner UID mismatch")
+            if (stat.S_IMODE(dir_st.st_mode) & 0o022) != 0:
+                raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "user_data_dir must not be group/world writable")
             try:
                 fd = os.open("DevToolsActivePort", flags, dir_fd=dfd)
             except FileNotFoundError as exc:
@@ -266,6 +306,10 @@ def read_devtools_active_port_file(
             if o_nofollow == 0 and target.is_symlink():
                 raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "DevToolsActivePort symlink refused")
             try:
+                dir_st = os.lstat(root)
+            except FileNotFoundError as exc:
+                raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_MISSING, "user_data_dir absent") from exc
+            try:
                 fd = os.open(target, flags)
             except FileNotFoundError as exc:
                 raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_MISSING, "DevToolsActivePort absent") from exc
@@ -276,11 +320,18 @@ def read_devtools_active_port_file(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "DevToolsActivePort must be a regular file")
-        if os.name != "nt" and (stat.S_IMODE(st.st_mode) & 0o022) != 0:
-            raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "DevToolsActivePort must not be group/world writable")
+        if os.name != "nt":
+            file_mode = stat.S_IMODE(st.st_mode)
+            dir_mode = stat.S_IMODE(dir_st.st_mode) if dir_st is not None else 0o777
+            if (file_mode & 0o022) != 0:
+                raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "DevToolsActivePort must not be group/world writable")
+            if (file_mode & 0o077) != 0 and (dir_mode & 0o077) != 0:
+                raise BrowserBridgeError(
+                    DEVTOOLS_ACTIVE_PORT_INVALID,
+                    "DevToolsActivePort or user_data_dir must restrict group/other access (0600/0700)",
+                )
         if st.st_size <= 0 or st.st_size > 256:
             raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "DevToolsActivePort size out of bounds")
-        uid_check = os.geteuid() if (expected_uid is None and hasattr(os, "geteuid")) else expected_uid
         if uid_check is not None and hasattr(st, "st_uid") and st.st_uid != uid_check:
             raise BrowserBridgeError(DEVTOOLS_ACTIVE_PORT_INVALID, "DevToolsActivePort owner UID mismatch")
         raw_bytes = os.read(fd, 257)
