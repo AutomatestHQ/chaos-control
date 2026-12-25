@@ -9,6 +9,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -56,7 +57,7 @@ import java.util.regex.Pattern;
 /**
  * ChaosControl (by Automatest) v4.0.1 control center.
  * Zero-XML layout with Android 15/16 edge-to-edge WindowInsets (systemBars + displayCutout),
- * live in-place Dark/Light theming, conditional Open ChaosTerminal launcher, 2-slot Connected
+ * live in-place OS-default/Light/Dark theming, conditional Open ChaosTerminal launcher, 2-slot Connected
  * Devices manager (mobile + desktop live presence, rename, remote disconnect/reconnect),
  * 1-tap Shizuku VirtualDisplay self-test, vault importer, Display-0 firewall, and RPC audit console.
  */
@@ -78,6 +79,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private ScrollView rootScroll;
     private Button themeBtn;
     private Button openChaosTerminalBtn;
+    private int lastNightMode = Configuration.UI_MODE_NIGHT_UNDEFINED;
 
     private TextView shizukuPill;
     private Button grantShizukuBtn;
@@ -143,6 +145,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         try {
+            lastNightMode = currentSystemNightMode();
             requestNotificationPermissionIfNeeded();
             buildDashboardUi();
             handleDeepLinkIfPresent(getIntent());
@@ -178,10 +181,33 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     protected void onResume() {
         super.onResume();
         refreshChaosTerminalButton();
-        refreshStatuses();
+        int nightMode = currentSystemNightMode();
+        if (nightMode != lastNightMode) {
+            lastNightMode = nightMode;
+            if (ThemePalette.MODE_SYSTEM.equals(ChaosConfigStore.get(this).themeMode()) && rootScroll != null) {
+                applyThemeInPlace();
+            } else {
+                refreshStatuses();
+            }
+        } else {
+            refreshStatuses();
+        }
         uiHandler.removeCallbacks(periodicDevicesPoller);
         fetchConnectedDevicesAsync(false);
         uiHandler.postDelayed(periodicDevicesPoller, DEVICES_POLL_INTERVAL_MS);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (newConfig == null) return;
+        int nightMode = newConfig.uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        if (nightMode != lastNightMode) {
+            lastNightMode = nightMode;
+            if (ThemePalette.MODE_SYSTEM.equals(ChaosConfigStore.get(this).themeMode()) && rootScroll != null) {
+                applyThemeInPlace();
+            }
+        }
     }
 
     @Override
@@ -251,9 +277,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         titleCol.addView(title);
         titleCol.addView(subtitle);
 
-        themeBtn = makeSecondaryButton("Light / Dark");
+        String initialThemeMode = cfg.themeMode();
+        themeBtn = makeSecondaryButton(ThemePalette.modeLabel(initialThemeMode));
+        themeBtn.setStateDescription(ThemePalette.modeDisplayName(initialThemeMode));
+        themeBtn.setContentDescription(ThemePalette.modeAccessibilityDescription(initialThemeMode));
         themeBtn.setOnClickListener(v -> {
-            String next = "dark".equals(cfg.themeMode()) ? "light" : "dark";
+            String next = ThemePalette.nextMode(cfg.themeMode());
             cfg.setThemeMode(next);
             applyThemeInPlace();
         });
@@ -1258,6 +1287,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private void applyThemeInPlace() {
         ThemePalette p = currentPalette();
+        if (themeBtn != null) {
+            String mode = ChaosConfigStore.get(this).themeMode();
+            themeBtn.setText(ThemePalette.modeLabel(mode));
+            themeBtn.setStateDescription(ThemePalette.modeDisplayName(mode));
+            themeBtn.setContentDescription(ThemePalette.modeAccessibilityDescription(mode));
+        }
         Window w = getWindow();
         if (w != null) {
             w.setStatusBarColor(p.bgPage);
@@ -1327,10 +1362,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         btn.setBackground(gd);
     }
 
+    private int currentSystemNightMode() {
+        Configuration cfg = getResources() == null ? null : getResources().getConfiguration();
+        return cfg == null ? Configuration.UI_MODE_NIGHT_UNDEFINED : (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK);
+    }
+
     private ThemePalette currentPalette() {
-        return "light".equals(ChaosConfigStore.get(this).themeMode())
-                ? ThemePalette.light()
-                : ThemePalette.dark();
+        int nightMode = lastNightMode != Configuration.UI_MODE_NIGHT_UNDEFINED
+                ? lastNightMode
+                : currentSystemNightMode();
+        return ThemePalette.resolve(
+                ChaosConfigStore.get(this).themeMode(),
+                nightMode == Configuration.UI_MODE_NIGHT_YES);
     }
 
     private LinearLayout makeCard() {

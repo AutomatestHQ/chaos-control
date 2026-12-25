@@ -1,6 +1,12 @@
 package org.automatest.chaoscontrol;
 
+import java.util.Locale;
+
 final class ThemePalette {
+    static final String MODE_SYSTEM = "system";
+    static final String MODE_LIGHT = "light";
+    static final String MODE_DARK = "dark";
+
     final boolean dark;
     final int bgPage;
     final int bgCard;
@@ -38,6 +44,68 @@ final class ThemePalette {
         this.pillWarnFg = pillWarnFg;
         this.pillErrBg = pillErrBg;
         this.pillErrFg = pillErrFg;
+    }
+
+    static String normalizeMode(String mode) {
+        if (mode == null) {
+            return MODE_SYSTEM;
+        }
+        String clean = mode.trim().toLowerCase(Locale.ROOT);
+        if (MODE_LIGHT.equals(clean)) {
+            return MODE_LIGHT;
+        }
+        if (MODE_DARK.equals(clean)) {
+            return MODE_DARK;
+        }
+        return MODE_SYSTEM;
+    }
+
+    static String nextMode(String current) {
+        String m = normalizeMode(current);
+        if (MODE_SYSTEM.equals(m)) {
+            return MODE_LIGHT;
+        }
+        if (MODE_LIGHT.equals(m)) {
+            return MODE_DARK;
+        }
+        return MODE_SYSTEM;
+    }
+
+    static String modeDisplayName(String mode) {
+        String m = normalizeMode(mode);
+        if (MODE_LIGHT.equals(m)) {
+            return "Light";
+        }
+        if (MODE_DARK.equals(m)) {
+            return "Dark";
+        }
+        return "System Default";
+    }
+
+    static String modeLabel(String mode) {
+        String m = normalizeMode(mode);
+        if (MODE_LIGHT.equals(m)) {
+            return "Theme: Light";
+        }
+        if (MODE_DARK.equals(m)) {
+            return "Theme: Dark";
+        }
+        return "Theme: System";
+    }
+
+    static String modeAccessibilityDescription(String mode) {
+        return "Theme mode. Tap to switch to " + modeDisplayName(nextMode(mode)) + ".";
+    }
+
+    static ThemePalette resolve(String mode, boolean systemDark) {
+        String m = normalizeMode(mode);
+        if (MODE_LIGHT.equals(m)) {
+            return light();
+        }
+        if (MODE_DARK.equals(m)) {
+            return dark();
+        }
+        return systemDark ? dark() : light();
     }
 
     static ThemePalette dark() {
