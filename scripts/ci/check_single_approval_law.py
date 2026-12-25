@@ -132,6 +132,10 @@ RUNTIME_PYTHON_FILES = (
     "core/knowledge_book_guard.py",
     "core/local_inference_guard.py",
     "core/staged_bakeoff_gate.py",
+    "core/icm_stage_gate_guard.py",
+    "core/exploratory_seed_guard.py",
+    "core/nvme_kv_slot_guard.py",
+    "core/voice_worker_and_mcp_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

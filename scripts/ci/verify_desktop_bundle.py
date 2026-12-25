@@ -135,6 +135,10 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/knowledge_book_guard.py",
     "core/local_inference_guard.py",
     "core/staged_bakeoff_gate.py",
+    "core/icm_stage_gate_guard.py",
+    "core/exploratory_seed_guard.py",
+    "core/nvme_kv_slot_guard.py",
+    "core/voice_worker_and_mcp_guard.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
