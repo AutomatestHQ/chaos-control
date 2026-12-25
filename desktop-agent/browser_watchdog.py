@@ -47,25 +47,46 @@ class BrowserWatchdog:
             stat_path = Path(f"/proc/{self.pid}/stat")
             if stat_path.exists():
                 try:
-                    state = stat_path.read_text(encoding="utf-8").split()[2]
-                    if state == "Z":
-                        return False
+                    raw_stat = stat_path.read_text(encoding="utf-8")
+                    rparen = raw_stat.rfind(")")
+                    if rparen != -1:
+                        tail = raw_stat[rparen + 2 :].split()
+                        if tail and tail[0] == "Z":
+                            return False
                 except (OSError, IndexError):
                     pass
         if self.pgid is None:
             return False
+        own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+        if own_pgrp is not None and self.pgid == own_pgrp:
+            if self.pid is None:
+                return False
+            try:
+                os.kill(self.pid, 0)
+                return True
+            except OSError:
+                return False
         try:
             os.killpg(self.pgid, 0)
             return True
         except OSError:
             return False
 
+    def _signal_target(self, sig: int) -> None:
+        own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+        if own_pgrp is not None and self.pgid == own_pgrp:
+            if self.pid is not None:
+                os.kill(self.pid, sig)
+            return
+        if self.pgid is not None:
+            self._killpg(self.pgid, sig)
+
     def reap(self, *, timeout_s: float = WATCHDOG_REAP_S) -> dict[str, Any]:
         if self.pgid is None:
             return {"ok": True, "reaped": False}
         deadline = self._clock() + float(timeout_s)
         try:
-            self._killpg(self.pgid, signal.SIGTERM)
+            self._signal_target(signal.SIGTERM)
         except OSError:
             pass
         while self._clock() < deadline:
@@ -74,7 +95,7 @@ class BrowserWatchdog:
                 return {"ok": True, "reaped": True, "pgid": self.pgid}
             self._sleep(0.05)
         try:
-            self._killpg(self.pgid, signal.SIGKILL)
+            self._signal_target(signal.SIGKILL)
         except OSError:
             pass
         self._cleanup_profile()

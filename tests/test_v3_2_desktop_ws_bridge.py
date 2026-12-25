@@ -521,7 +521,7 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
             shaft_bridge.BrowserSessionManager(session_name="--bad-flag")
         with self.assertRaises(cc.ChaosSecurityError) as attach_err:
             mgr_mock.open_session(attach_url="http://evil.example:9222")
-        self.assertEqual(attach_err.exception.code, "BROWSER_SCHEME_FORBIDDEN")
+        self.assertEqual(attach_err.exception.code, "NON_LOOPBACK_REFUSED")
 
         # Reject symlink storage_state path.
         real_state = self.td / "real-state.json"

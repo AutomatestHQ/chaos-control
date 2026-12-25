@@ -39,6 +39,18 @@ if str(REPO_ROOT) not in sys.path:
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
 
+try:
+    from browser_bridge import redact_devtools_ws_url as _redact_devtools_ws_url  # noqa: E402
+except ImportError:
+    _DESKTOP_DIR = Path(__file__).resolve().parent
+    if str(_DESKTOP_DIR) not in sys.path:
+        sys.path.insert(0, str(_DESKTOP_DIR))
+    try:
+        from browser_bridge import redact_devtools_ws_url as _redact_devtools_ws_url  # noqa: E402
+    except ImportError:  # pragma: no cover
+        def _redact_devtools_ws_url(text: str) -> str:
+            return str(text or "")
+
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_LEASE_PATH = Path.home() / ".chaos-control" / "runtime" / "shaft-mcp-lease.json"
 LOW_RAM_LAZY_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024
@@ -257,6 +269,47 @@ def _host_total_ram_bytes() -> int | None:
 def should_lazy_boot_shaft(ram_bytes: int | None = None) -> bool:
     total = _host_total_ram_bytes() if ram_bytes is None else ram_bytes
     return total is not None and total <= LOW_RAM_LAZY_THRESHOLD_BYTES
+
+
+def discover_shaft_mcp_command(
+    runtime_root: str | Path | None = None,
+    *,
+    which_fn: Any | None = None,
+    home: Path | None = None,
+) -> list[str] | None:
+    """Locate an executable `shaft-mcp` binary for warm stdio JSON-RPC transport."""
+    import shutil as _shutil
+
+    eff_which = which_fn if which_fn is not None else _shutil.which
+    eff_home = (Path(home) if home is not None else Path.home()).expanduser()
+    env_override = os.environ.get("CHAOS_SHAFT_MCP_PATH", "").strip()
+    candidates: list[Path] = []
+    if env_override and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in env_override):
+        candidates.append(Path(env_override).expanduser())
+    base = (
+        Path(runtime_root).expanduser()
+        if runtime_root is not None
+        else (eff_home / ".chaos-control" / "runtime" / "shaft")
+    )
+    if os.name == "nt":
+        candidates.extend([base / "bin" / "shaft-mcp.cmd", base / "bin" / "shaft-mcp.exe", base / "bin" / "shaft-mcp"])
+    else:
+        candidates.append(base / "bin" / "shaft-mcp")
+    for cand in candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return [str(cand)]
+        except OSError:
+            continue
+    found = eff_which("shaft-mcp")
+    if found:
+        cand = Path(found)
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return [str(cand)]
+        except OSError:
+            pass
+    return None
 
 
 def write_shaft_mcp_lease(path: str | Path, lease_data: dict[str, Any]) -> None:
@@ -754,7 +807,7 @@ class ShaftMcpClient:
         return tok
 
     def _redact_secret(self, text: str) -> str:
-        out = str(text or "")
+        out = _redact_devtools_ws_url(str(text or ""))
         for secret in (self._bearer_token, self._explicit_bearer, self._wayland_token_cache):
             if secret:
                 out = out.replace(secret, "[REDACTED]")
@@ -1283,7 +1336,9 @@ class ShaftMcpClient:
         oculix_ready = bool(self._connected and any(h in n for n in names for h in _OCULIX_HINTS))
         live_browser_ready = bool(self._connected and any(h in n for n in names for h in _BROWSER_ATTACH_HINTS))
         wayland_ready = bool(self._read_wayland_restore_token())
+        installed = bool(self._connected or self.command or discover_shaft_mcp_command() is not None)
         return {
+            "shaft_mcp_installed": installed,
             "shaft_mcp_connected": bool(self._connected),
             "shaft_mcp_version": self._shaft_version,
             "shaft_tool_count": self.tool_count,

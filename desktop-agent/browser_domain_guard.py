@@ -30,6 +30,8 @@ def _canonical_host(host: str) -> str:
 
 def canonicalize_browser_url(url: str) -> dict[str, Any]:
     raw = str(url or "").strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return {"ok": False, "error_code": BROWSER_DOMAIN_DENIED, "reason": "control_chars"}
     parts = urlsplit(raw)
     scheme = (parts.scheme or "").lower()
     if scheme in _BLOCKED_SCHEMES or scheme not in {"http", "https", "about"}:
@@ -158,3 +160,205 @@ def route_decision(url: str, **policy: Any) -> dict[str, Any]:
     if scheme in {"ws", "wss"}:
         url = ("https" if scheme == "wss" else "http") + str(url)[len(scheme):]
     return authorize_browser_url(url, **policy)
+
+
+# ---- ADR-008 Live-Attach Target-Scoped Domain & Cookie-Exfiltration Guards -----------------------
+LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN = "LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN"
+_LIVE_FORBIDDEN_COOKIE_CMDS = frozenset(
+    {
+        "browser_storage_save",
+        "browser_storage_load",
+        "browser_storage_state",
+        "browser_get_cookies",
+        "browser_getcookies",
+        "browser_get_all_cookies",
+        "browser_export_cookies",
+        "network_get_all_cookies",
+        "network_getallcookies",
+        "network_get_cookies",
+        "network_getcookies",
+        "storage_get_cookies",
+        "storage_getcookies",
+        "storage_get_all_cookies",
+        "page_get_cookies",
+        "page_getcookies",
+    }
+)
+_OAUTH_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "auth",
+        "auth_token",
+        "bearer",
+        "client_secret",
+        "code",
+        "csrf",
+        "id_token",
+        "jsessionid",
+        "jwt",
+        "oauth_token",
+        "oauth_verifier",
+        "passwd",
+        "password",
+        "refresh_token",
+        "samlresponse",
+        "secret",
+        "session",
+        "session_id",
+        "session_key",
+        "sid",
+        "sig",
+        "signature",
+        "state",
+        "ticket",
+        "token",
+        "x-amz-credential",
+        "x-amz-security-token",
+        "x-amz-signature",
+        "x-goog-signature",
+        "xsrf",
+    }
+)
+
+
+def guard_live_profile_cookie_export(mode: str, command: str) -> dict[str, Any]:
+    """Block storage_state export/import and raw CDP/SHAFT cookie dumps in `live_attach` mode."""
+    import re
+
+    clean_mode = str(mode or "").strip().lower()
+    clean_cmd = str(command or "").strip()
+    norm_cmd = re.sub(r"[.\-\s]+", "_", clean_cmd.lower()).strip("_")
+    if norm_cmd.startswith("shaft_"):
+        norm_cmd = norm_cmd[len("shaft_") :]
+    if clean_mode == "live_attach" and norm_cmd in _LIVE_FORBIDDEN_COOKIE_CMDS:
+        return {
+            "ok": False,
+            "error_code": LIVE_PROFILE_COOKIE_EXPORT_FORBIDDEN,
+            "command": clean_cmd,
+        }
+    return {"ok": True, "command": clean_cmd}
+
+
+def _scrub_matrix_path(path: str) -> tuple[str, bool]:
+    if ";" not in path:
+        return path, False
+    changed = False
+    out_segs: list[str] = []
+    for seg in path.split("/"):
+        if ";" not in seg:
+            out_segs.append(seg)
+            continue
+        pieces = seg.split(";")
+        new_pieces = [pieces[0]]
+        for item in pieces[1:]:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip().lower() in _OAUTH_SENSITIVE_QUERY_KEYS:
+                    new_pieces.append(f"{k}=[REDACTED]")
+                    changed = True
+                else:
+                    new_pieces.append(item)
+            else:
+                new_pieces.append(item)
+        out_segs.append(";".join(new_pieces))
+    return "/".join(out_segs), changed
+
+
+def _looks_like_nested_url(val: str) -> bool:
+    low = val.strip().lower()
+    return (
+        low.startswith(("http://", "https://", "ws://", "wss://"))
+        or ("://" in low and ("?" in low or ";" in low or "#" in low))
+        or (low.startswith("/") and ("?" in low or ";" in low or "#" in low))
+    )
+
+
+def scrub_oauth_url_params(url: str, *, _depth: int = 0) -> str:
+    """Redact OAuth/bearer query/matrix parameters, fragments, userinfo, and nested redirect URLs."""
+    import re
+    from urllib.parse import unquote_plus, urlencode, urlunsplit
+
+    raw = str(url or "")
+    if _depth > 3:
+        return raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "[REDACTED_URL]"
+    netloc = parts.netloc
+    changed = False
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
+        changed = True
+    path, path_changed = _scrub_matrix_path(parts.path)
+    if path_changed:
+        changed = True
+    query = parts.query
+    if query:
+        cleaned_pairs: list[tuple[str, str]] = []
+        tokens = re.split(r"[&;]", query)
+        if ";" in query:
+            changed = True
+        for tok in tokens:
+            if not tok:
+                continue
+            if "=" in tok:
+                k_raw, v_raw = tok.split("=", 1)
+                k = unquote_plus(k_raw)
+                v = unquote_plus(v_raw)
+            else:
+                k = unquote_plus(tok)
+                v = ""
+            if k.strip().lower() in _OAUTH_SENSITIVE_QUERY_KEYS:
+                cleaned_pairs.append((k, "[REDACTED]"))
+                changed = True
+            elif _looks_like_nested_url(v):
+                nested_scrubbed = scrub_oauth_url_params(v, _depth=_depth + 1)
+                if nested_scrubbed != v:
+                    changed = True
+                cleaned_pairs.append((k, nested_scrubbed))
+            else:
+                cleaned_pairs.append((k, v))
+        if changed:
+            query = urlencode(cleaned_pairs)
+    if parts.fragment:
+        changed = True
+    if not changed:
+        return raw
+    return urlunsplit((parts.scheme, netloc, path, query, ""))
+
+
+def authorize_live_attach_target(
+    target_info: dict[str, Any] | None,
+    *,
+    owned_target_ids: Iterable[str],
+    parent_owned: bool = False,
+    **policy: Any,
+) -> dict[str, Any]:
+    """Enforce domain policy strictly on agent-owned targets/popups/iframes/workers without closing user tabs."""
+    info = target_info if isinstance(target_info, dict) else {}
+    tid = str(info.get("targetId") or "")
+    opener_id = str(info.get("openerId") or "")
+    opener_frame = str(info.get("openerFrameId") or "")
+    owned = {str(x) for x in (owned_target_ids or []) if str(x)}
+    is_agent_lineage = bool(
+        parent_owned
+        or (tid and tid in owned)
+        or (opener_id and opener_id in owned)
+        or (opener_frame and opener_frame in owned)
+    )
+    if not is_agent_lineage:
+        return {
+            "ok": True,
+            "action": "preserve_user_target",
+            "owned_by_agent": False,
+            "target_id": tid,
+            "type": str(info.get("type") or ""),
+        }
+    res = dict(authorize_target(info, **policy))
+    res["owned_by_agent"] = True
+    if tid:
+        res["promote_owned_target_id"] = tid
+    return res

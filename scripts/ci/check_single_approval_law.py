@@ -74,6 +74,7 @@ RUNTIME_PYTHON_FILES = (
     "security/node_tokens.py",
     "desktop-agent/acp_worker_mux.py",
     "desktop-agent/browser_bridge.py",
+    "desktop-agent/playwright_worker.py",
     "desktop-agent/sandbox_runner.py",
     "desktop-agent/session_resurrection.py",
     "desktop-agent/ipc_socket.py",

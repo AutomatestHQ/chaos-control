@@ -2444,6 +2444,130 @@ def _doctor_check_path_wrapper(
     }
 
 
+def _doctor_check_browser_and_shaft_readiness(
+    *,
+    home: Path,
+    path_env: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check #6 (ADR-008): read-only browser live-attach, isolated Playwright venv & SHAFT readiness."""
+    runtime_root = home / ".chaos-control" / "runtime"
+    shaft_root = runtime_root / "shaft"
+    lease_path = runtime_root / "shaft-mcp-lease.json"
+
+    def _which_scoped(name: str) -> str | None:
+        return shutil.which(name, path=path_env) if path_env is not None else shutil.which(name)
+
+    playwright_available = False
+    shaft_cli_installed = False
+    shaft_mcp_installed = False
+    shaft_mcp_connected = False
+    devtools_port_present = False
+    live_browser_attach_ready = False
+
+    desktop_dir = str(REPO_ROOT / "desktop-agent")
+    if desktop_dir not in sys.path:
+        sys.path.insert(0, desktop_dir)
+
+    try:
+        from playwright_worker import resolve_browser_venv_python
+
+        venv_py = resolve_browser_venv_python(runtime_root, home=home)
+        if venv_py is not None:
+            playwright_available = True
+    except Exception:
+        pass
+
+    if not playwright_available:
+        try:
+            import importlib.util as _ilu
+
+            playwright_available = bool(_which_scoped("playwright") or _ilu.find_spec("playwright") is not None)
+        except Exception:
+            playwright_available = bool(_which_scoped("playwright"))
+
+    def _is_exec_file(p: Path) -> bool:
+        try:
+            return p.is_file() and os.access(p, os.X_OK)
+        except OSError:
+            return False
+
+    cli_cands = [shaft_root / "bin" / "shaft-cli", shaft_root / "bin" / "shaft-cli.cmd"]
+    mcp_cands = [shaft_root / "bin" / "shaft-mcp", shaft_root / "bin" / "shaft-mcp.cmd"]
+    shaft_cli_installed = any(_is_exec_file(p) for p in cli_cands) or bool(_which_scoped("shaft-cli"))
+    shaft_mcp_installed = any(_is_exec_file(p) for p in mcp_cands) or bool(_which_scoped("shaft-mcp"))
+
+    # Read-only lease check for warm shaft-mcp connection without spawning JVM or hitting network
+    try:
+        from shaft_mcp_client import read_shaft_mcp_lease
+
+        lease_doc = read_shaft_mcp_lease(lease_path)
+        if (
+            isinstance(lease_doc, dict)
+            and isinstance(lease_doc.get("port"), int)
+            and not isinstance(lease_doc.get("port"), bool)
+            and 1 <= lease_doc["port"] <= 65535
+        ):
+            shaft_mcp_connected = True
+    except Exception:
+        shaft_mcp_connected = False
+
+    try:
+        from browser_bridge import default_user_data_dirs, discover_devtools_active_port
+
+        for ch, root_dir in default_user_data_dirs("auto", home=home):
+            try:
+                found = discover_devtools_active_port(ch, user_data_dir=root_dir, probe_timeout_s=0.15)
+                if found.get("ok"):
+                    devtools_port_present = True
+                    break
+            except Exception:
+                continue
+    except Exception:
+        devtools_port_present = False
+
+    browser_engines = {
+        "playwright": playwright_available,
+        "shaft-mcp": bool(shaft_mcp_installed or shaft_mcp_connected),
+        "shaft-cli": shaft_cli_installed,
+    }
+    any_engine = any(browser_engines.values())
+    live_browser_attach_ready = bool(devtools_port_present and any_engine)
+
+    flags: dict[str, Any] = {
+        "live_browser_attach_ready": live_browser_attach_ready,
+        "devtools_active_port_present": devtools_port_present,
+        "playwright_available": playwright_available,
+        "shaft_cli_installed": shaft_cli_installed,
+        "shaft_mcp_installed": shaft_mcp_installed,
+        "shaft_mcp_connected": shaft_mcp_connected,
+        "browser_engines": browser_engines,
+    }
+    if any_engine:
+        detail = (
+            f"Browser engines ready (playwright={playwright_available}, shaft_cli={shaft_cli_installed}, "
+            f"shaft_mcp={shaft_mcp_installed}, shaft_mcp_connected={shaft_mcp_connected}, "
+            f"live_attach={live_browser_attach_ready})."
+        )
+        check: dict[str, Any] = {
+            "name": "browser_and_shaft_readiness",
+            "status": "pass",
+            "detail": detail,
+            **flags,
+        }
+    else:
+        check = {
+            "name": "browser_and_shaft_readiness",
+            "status": "warn",
+            "detail": (
+                f"No browser engine installed yet (playwright={playwright_available}, "
+                f"shaft_mcp={shaft_mcp_installed}, live_attach={live_browser_attach_ready})."
+            ),
+            "fix": "./chaos-control browser-setup --install-playwright",
+            **flags,
+        }
+    return check, flags
+
+
 def run_doctor_checks(
     *,
     secrets_dir: str | Path | None = None,
@@ -2456,7 +2580,7 @@ def run_doctor_checks(
     systemctl_runner: Callable[[list[str]], Any] | None = None,
     path_env: str | None = None,
 ) -> dict[str, Any]:
-    """Run read-only local node health diagnostics across permissions, vault/SPKI, bus, systemd, and PATH."""
+    """Run read-only local node health diagnostics across permissions, vault/SPKI, bus, systemd, PATH, and browser/SHAFT."""
     home = (home_dir or Path.home()).expanduser().resolve()
     sec_dir = (
         Path(secrets_dir).expanduser()
@@ -2506,8 +2630,12 @@ def run_doctor_checks(
         install_path=inst_path,
         path_env=path_env,
     )
+    c_browser, browser_flags = _doctor_check_browser_and_shaft_readiness(
+        home=home,
+        path_env=path_env,
+    )
 
-    checks = [c_perms, c_vault, c_bus, c_systemd, c_path]
+    checks = [c_perms, c_vault, c_bus, c_systemd, c_path, c_browser]
     for chk in checks:
         if "detail" in chk:
             chk["detail"] = _scrub_doctor_text(str(chk["detail"]))
@@ -2530,13 +2658,23 @@ def run_doctor_checks(
     elif has_warn:
         exit_reason = "warn"
 
+    readiness = _doctor_readiness_booleans()
+    readiness.update(
+        {
+            "live_browser_attach_ready": bool(browser_flags["live_browser_attach_ready"]),
+            "playwright_available": bool(browser_flags["playwright_available"]),
+            "shaft_mcp_installed": bool(browser_flags["shaft_mcp_installed"]),
+            "shaft_mcp_connected": bool(browser_flags["shaft_mcp_connected"]),
+        }
+    )
+
     return {
         "ok": not has_fail,
         "status": overall,
         "exit_reason": exit_reason,
         "exit_code": DOCTOR_EXIT_CODES[exit_reason],
         "checks": checks,
-        "readiness": _doctor_readiness_booleans(),
+        "readiness": readiness,
     }
 
 
@@ -2638,6 +2776,230 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     if args.headless:
         argv.append("--headless")
     return int(mcp_server.main(argv))
+
+
+def _ensure_private_setup_dir(path: Path) -> Path:
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlink runtime directory: {path}")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+    return path.resolve()
+
+
+PINNED_PLAYWRIGHT_VERSION = "1.52.0"
+
+
+def _validate_runtime_dir_path(raw: str | Path | None, default: Path) -> Path:
+    if raw is None or not str(raw).strip():
+        return default.expanduser().resolve()
+    text = str(raw).strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError("runtime_dir contains control characters")
+    if text.startswith("-"):
+        raise ValueError("runtime_dir must not start with '-'")
+    p = Path(text).expanduser()
+    if ".." in p.parts or any(part.startswith("-") for part in p.parts):
+        raise ValueError("runtime_dir contains traversal or option-like path segment")
+    if p.is_symlink():
+        raise PermissionError(f"Refusing symlink runtime directory: {p}")
+    return p.resolve()
+
+
+def run_browser_setup(
+    *,
+    install_playwright: bool = False,
+    install_shaft: bool = False,
+    verify_live_attach: bool = False,
+    browser_channel: str = "auto",
+    runtime_dir: str | Path | None = None,
+    user_data_dir: str | Path | None = None,
+    dry_run: bool = False,
+    home_dir: Path | None = None,
+    subprocess_runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Zero-root ADR-008 browser-setup bootstrapper (isolated browser-venv, pinned SHAFT, Chrome 136+ attach check)."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    rt_root = _validate_runtime_dir_path(runtime_dir, home / ".chaos-control" / "runtime")
+    venv_dir = rt_root / "browser-venv"
+    shaft_dir = rt_root / "shaft"
+    desktop_dir = str(REPO_ROOT / "desktop-agent")
+    if desktop_dir not in sys.path:
+        sys.path.insert(0, desktop_dir)
+
+    from browser_bridge import (
+        BrowserBridgeError,
+        CDP_ATTACH_CONSENT_REQUIRED,
+        DEVTOOLS_ACTIVE_PORT_MISSING,
+        DEVTOOLS_PORT_STALE,
+        discover_devtools_active_port,
+        redact_devtools_ws_url,
+    )
+    from playwright_worker import scrub_worker_env
+
+    actions: list[dict[str, Any]] = []
+    overall_ok = True
+    venv_python = (
+        venv_dir / "Scripts" / "python.exe" if os.name == "nt" else venv_dir / "bin" / "python"
+    )
+    runner = subprocess_runner or subprocess.run
+
+    if install_playwright:
+        plan_cmds = [
+            [sys.executable, "-m", "venv", str(venv_dir)],
+            [str(venv_python), "-m", "pip", "install", f"playwright=={PINNED_PLAYWRIGHT_VERSION}"],
+            [str(venv_python), "-m", "playwright", "install", "chromium"],
+        ]
+        if dry_run:
+            actions.append(
+                {
+                    "action": "install_playwright",
+                    "ok": True,
+                    "dry_run": True,
+                    "playwright_version": PINNED_PLAYWRIGHT_VERSION,
+                    "venv_dir": str(venv_dir),
+                    "venv_python": str(venv_python),
+                    "commands": plan_cmds,
+                    "mutates_system_site_packages": False,
+                }
+            )
+        else:
+            _ensure_private_setup_dir(rt_root)
+            if venv_dir.is_symlink():
+                raise PermissionError(f"Refusing symlink browser-venv path: {venv_dir}")
+            clean_env = scrub_worker_env()
+            step_ok = True
+            detail = "Isolated browser-venv provisioned with Playwright Chromium."
+            for idx, argv in enumerate(plan_cmds):
+                proc = runner(argv, shell=False, env=clean_env, capture_output=True, text=True, timeout=600)
+                if idx == 0 and venv_dir.exists() and not venv_dir.is_symlink() and os.name != "nt":
+                    os.chmod(venv_dir, 0o700)
+                if int(getattr(proc, "returncode", 1)) != 0:
+                    step_ok = False
+                    overall_ok = False
+                    stderr = _scrub_doctor_text(str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "")).strip())
+                    detail = f"Command {argv[0]} failed: {stderr[:300]}"
+                    break
+            actions.append(
+                {
+                    "action": "install_playwright",
+                    "ok": step_ok,
+                    "dry_run": False,
+                    "playwright_version": PINNED_PLAYWRIGHT_VERSION,
+                    "venv_dir": str(venv_dir),
+                    "venv_python": str(venv_python),
+                    "mutates_system_site_packages": False,
+                    "detail": detail,
+                }
+            )
+
+    if install_shaft:
+        from shaft_mcp_bridge import build_shaft_bootstrap_plan
+
+        plan = build_shaft_bootstrap_plan(runtime_root=shaft_dir)
+        tool_index_path = shaft_dir / "tool-index.json"
+        sha256_verified = False
+        if not dry_run:
+            _ensure_private_setup_dir(rt_root)
+            _ensure_private_setup_dir(shaft_dir)
+            _ensure_private_setup_dir(shaft_dir / "bin")
+        if tool_index_path.is_file() and not tool_index_path.is_symlink():
+            try:
+                from shaft_mcp_client import load_tool_index_from_file
+
+                idx = load_tool_index_from_file(tool_index_path)
+                sha256_verified = bool(idx.get("sha256"))
+            except Exception:
+                sha256_verified = False
+        actions.append(
+            {
+                "action": "install_shaft",
+                "ok": True,
+                "dry_run": bool(dry_run),
+                "plan": plan,
+                "tool_index_path": str(tool_index_path),
+                "tool_index_verified": sha256_verified,
+                "requires_elevation": False,
+            }
+        )
+
+    if verify_live_attach:
+        try:
+            found = discover_devtools_active_port(
+                browser_channel,
+                user_data_dir=user_data_dir,
+            )
+            actions.append(
+                {
+                    "action": "verify_live_attach",
+                    "ok": True,
+                    "channel": found.get("channel"),
+                    "port": found.get("port"),
+                    "pid": found.get("pid"),
+                    "ws_url_redacted": found.get("ws_url_redacted"),
+                    "guidance": "Chrome 136+/144+ DevToolsActivePort verified on 127.0.0.1.",
+                }
+            )
+        except BrowserBridgeError as exc:
+            overall_ok = False
+            guidance = (
+                "Open chrome://inspect/#remote-debugging in Chrome 136+/144+ and toggle remote debugging ON, "
+                "then accept the one-time 'Allow remote debugging?' prompt."
+            )
+            if exc.error_code == DEVTOOLS_PORT_STALE:
+                guidance = "Chrome exited or debugging port is stale. Restart Chrome and verify chrome://inspect/#remote-debugging."
+            elif exc.error_code == CDP_ATTACH_CONSENT_REQUIRED:
+                guidance = "Click 'Allow' on Chrome's local 'Allow remote debugging?' dialog."
+            actions.append(
+                {
+                    "action": "verify_live_attach",
+                    "ok": False,
+                    "error_code": exc.error_code,
+                    "detail": redact_devtools_ws_url(str(exc)),
+                    "guidance": guidance,
+                }
+            )
+
+    chk, flags = _doctor_check_browser_and_shaft_readiness(home=home)
+    return {
+        "ok": overall_ok,
+        "runtime_dir": str(rt_root),
+        "browser_venv_dir": str(venv_dir),
+        "shaft_dir": str(shaft_dir),
+        "dry_run": bool(dry_run),
+        "actions": actions,
+        "readiness": flags,
+        "check": chk,
+    }
+
+
+def cmd_browser_setup(args: argparse.Namespace) -> int:
+    try:
+        report = run_browser_setup(
+            install_playwright=bool(args.install_playwright),
+            install_shaft=bool(args.install_shaft),
+            verify_live_attach=bool(args.verify_live_attach),
+            browser_channel=str(args.browser_channel or "auto"),
+            runtime_dir=args.runtime_dir or None,
+            dry_run=bool(args.dry_run),
+        )
+    except Exception as exc:
+        err = {"ok": False, "error": _scrub_doctor_text(str(exc))}
+        if args.json:
+            print(json.dumps(err, indent=2, sort_keys=True))
+        else:
+            print(f"[FAIL] browser-setup: {err['error']}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"ChaosControl v{APP_VERSION} Browser Setup ({'OK' if report['ok'] else 'NEEDS ACTION'}):")
+        print(f"  runtime_dir: {report['runtime_dir']}")
+        print(f"  readiness:   {report['check']['detail']}")
+        for act in report["actions"]:
+            tag = "OK" if act.get("ok") else "FAIL"
+            print(f"  [{tag}] {act.get('action')}: {act.get('guidance') or act.get('detail') or 'ready'}")
+    return 0 if report.get("ok") else 1
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -3150,7 +3512,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser(
         "doctor",
-        help="Run local node diagnostics (secrets permissions, SPKI/vault, bus, systemd, PATH wrapper).",
+        help="Run local node diagnostics (secrets permissions, SPKI/vault, bus, systemd, PATH wrapper, browser/SHAFT).",
     )
     p_doc.add_argument("--secrets-dir", default="", help="Owner secrets directory (default: ~/.chaos-control/secrets)")
     p_doc.add_argument("--bus-root", default="", help="Local queue/results bus directory (default: ~/.chaos-control/bus)")
@@ -3159,6 +3521,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--service-manifest", default="", help="Optional path to desktop systemd user service manifest")
     p_doc.add_argument("--skip-systemd", action="store_true", help="Skip systemd user unit activation check")
     p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_bsetup = sub.add_parser(
+        "browser-setup",
+        help="Zero-root ADR-008 browser setup (isolated browser-venv Playwright, pinned SHAFT, Chrome 136+ live-attach check).",
+    )
+    p_bsetup.add_argument("--install-playwright", action="store_true", help="Provision isolated ~/.chaos-control/runtime/browser-venv with Playwright")
+    p_bsetup.add_argument("--install-shaft", action="store_true", help="Prepare/verify pinned SHAFT CLI + MCP runtime under ~/.chaos-control/runtime/shaft")
+    p_bsetup.add_argument("--verify-live-attach", action="store_true", help="Verify Chrome 136+/144+ DevToolsActivePort on 127.0.0.1")
+    p_bsetup.add_argument("--browser-channel", default="auto", choices=["auto", "chrome", "chromium", "edge", "brave"])
+    p_bsetup.add_argument("--runtime-dir", default="", help="Runtime directory override (default: ~/.chaos-control/runtime)")
+    p_bsetup.add_argument("--dry-run", action="store_true", help="Print setup plan without modifying files or installing packages")
+    p_bsetup.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_bench = sub.add_parser("bench", help="Zero-network capture/HUD/OsPredicate bench suite.")
     p_bench.add_argument("--output", default="", help="Optional output directory for bench.json")
@@ -3221,6 +3595,7 @@ def main(argv: list[str] | None = None) -> int:
         "self-test": cmd_self_test,
         "bundle-desktop": cmd_bundle_desktop,
         "doctor": cmd_doctor,
+        "browser-setup": cmd_browser_setup,
         "campaign": cmd_campaign,
         "bench": cmd_bench,
         "mcp": cmd_mcp,
