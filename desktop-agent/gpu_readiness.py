@@ -152,3 +152,130 @@ def size_local_model(
         "thermal_state": state,
         "readiness": ready,
     }
+
+
+_FFMPEG_TRACKED_ENCODERS: tuple[str, ...] = (
+    "h264_nvenc",
+    "hevc_nvenc",
+    "h264_vaapi",
+    "h264_videotoolbox",
+    "libx264",
+)
+_FFMPEG_TRACKED_FILTERS: tuple[str, ...] = ("drawtext", "zscale", "tonemap")
+
+
+def _parse_ffmpeg_listing(stdout: str, names: tuple[str, ...]) -> dict[str, str]:
+    tokens: set[str] = set()
+    for line in stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2:
+            tokens.add(parts[1])
+    return {name: ("available" if name in tokens else "missing") for name in names}
+
+
+def probe_ffmpeg_hw_encoders(
+    *,
+    ffmpeg_bin: str | None = None,
+    runner: Any = None,
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Zero-GPU-wake probe of FFmpeg encoders and filters (`available | missing | unknown`)."""
+    binary = ffmpeg_bin if ffmpeg_bin is not None else shutil.which("ffmpeg")
+    if not binary:
+        return {
+            "ffmpeg_status": "missing",
+            "gpu_compute_woken": False,
+            "encoders": {name: "missing" for name in _FFMPEG_TRACKED_ENCODERS},
+            "filters": {name: "missing" for name in _FFMPEG_TRACKED_FILTERS},
+        }
+
+    run_fn = runner or subprocess.run
+
+    def _query(flag: str, tracked: tuple[str, ...]) -> tuple[str, dict[str, str]]:
+        try:
+            proc = run_fn(
+                [binary, "-hide_banner", flag],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+                shell=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return "unknown", {name: "unknown" for name in tracked}
+        if getattr(proc, "returncode", 1) != 0:
+            return "unknown", {name: "unknown" for name in tracked}
+        return "available", _parse_ffmpeg_listing(str(getattr(proc, "stdout", "") or ""), tracked)
+
+    enc_state, encoders = _query("-encoders", _FFMPEG_TRACKED_ENCODERS)
+    flt_state, filters = _query("-filters", _FFMPEG_TRACKED_FILTERS)
+    overall = "available" if (enc_state == "available" and flt_state == "available") else "unknown"
+    return {
+        "ffmpeg_status": overall,
+        "gpu_compute_woken": False,
+        "encoders": encoders,
+        "filters": filters,
+    }
+
+
+def select_ffmpeg_encoder(
+    *,
+    prefer_hw: bool = True,
+    pixel_transfer: str = "sdr_8bit",
+    estimated_vram_mib: int = 256,
+    telemetry: dict[str, Any] | None = None,
+    probe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Select HW encoder under 8-bit SDR + ROG thermal/VRAM gates, else CPU `libx264` with `hw_fallback`."""
+    cap = probe if probe is not None else probe_ffmpeg_hw_encoders()
+    ready = gpu_readiness(telemetry=telemetry)
+    encoders = cap.get("encoders") if isinstance(cap.get("encoders"), dict) else {}
+
+    requested_hw = next(
+        (name for name in ("h264_nvenc", "h264_videotoolbox", "h264_vaapi") if encoders.get(name) == "available"),
+        "h264_nvenc",
+    )
+    if not prefer_hw:
+        return {
+            "encoder": "libx264",
+            "threads": MAX_THREADS,
+            "hw_fallback": {"occurred": False, "requested": "libx264", "actual": "libx264", "reason": "cpu_requested"},
+            "thermal_state": ready["thermal_state"],
+        }
+
+    reason = ""
+    if pixel_transfer != "sdr_8bit":
+        reason = f"hdr_or_non_sdr_transfer:{pixel_transfer}"
+    elif ready["thermal_state"] in ("PAUSE_THERMAL", "ABORT_THERMAL"):
+        reason = f"thermal_gate:{ready['thermal_state']}"
+    elif ready["gpu_temp_c"] is not None and ready["gpu_temp_c"] >= THERMAL_PAUSE_C:
+        reason = f"thermal_gate:{ready['gpu_temp_c']}C"
+    elif int(ready["vram_used_mib"]) + max(0, int(estimated_vram_mib)) > VRAM_BUDGET_MIB:
+        reason = f"vram_budget_exceeded:{int(ready['vram_used_mib']) + int(estimated_vram_mib)}>{VRAM_BUDGET_MIB}"
+    elif encoders.get(requested_hw) != "available":
+        reason = f"hw_encoder_{encoders.get(requested_hw, 'unknown')}"
+
+    if reason:
+        return {
+            "encoder": "libx264",
+            "threads": MAX_THREADS,
+            "hw_fallback": {
+                "occurred": True,
+                "requested": requested_hw,
+                "actual": "libx264",
+                "reason": reason,
+            },
+            "thermal_state": ready["thermal_state"],
+        }
+
+    return {
+        "encoder": requested_hw,
+        "threads": MAX_THREADS,
+        "hw_fallback": {
+            "occurred": False,
+            "requested": requested_hw,
+            "actual": requested_hw,
+            "reason": "",
+        },
+        "thermal_state": ready["thermal_state"],
+    }

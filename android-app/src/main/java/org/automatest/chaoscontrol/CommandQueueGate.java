@@ -2,15 +2,57 @@ package org.automatest.chaoscontrol;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.function.LongSupplier;
 
 /**
- * Pure-JDK-17 deadline-aware FIFO command queue gate with Stop-Guide bulk cancellation.
+ * Pure-JDK-17 deadline-aware FIFO command queue gate with Stop-Guide bulk cancellation
+ * and bounded LRU idempotency ledger (`MAX_IDEMPOTENCY_ENTRIES = 64`, `24h` TTL).
  * Zero android.* or org.json.* dependencies for direct JDK 17 compilation and testing.
  */
 final class CommandQueueGate {
     static final String CANCELLED_STOP_GUIDE = "CANCELLED_STOP_GUIDE";
     static final String DEADLINE_EXPIRED = "DEADLINE_EXPIRED";
+    static final int MAX_IDEMPOTENCY_ENTRIES = 64;
+    static final long IDEMPOTENCY_TTL_MS = 24L * 60L * 60L * 1000L;
+
+    static final class IdempotentReceipt {
+        final String taskId;
+        final String stepsSha256;
+        final String receiptJson;
+        final long recordedAtMs;
+
+        IdempotentReceipt(String taskId, String stepsSha256, String receiptJson, long recordedAtMs) {
+            this.taskId = taskId;
+            this.stepsSha256 = stepsSha256;
+            this.receiptJson = receiptJson;
+            this.recordedAtMs = recordedAtMs;
+        }
+    }
+
+    static final class InFlightEntry {
+        final String stepsSha256;
+        final long markedAtMs;
+
+        InFlightEntry(String stepsSha256, long markedAtMs) {
+            this.stepsSha256 = stepsSha256;
+            this.markedAtMs = markedAtMs;
+        }
+    }
+
+    static final class TaskStatusView {
+        final String taskId;
+        final String status; // "unknown" | "in_flight" | "completed"
+        final String receiptJson;
+
+        TaskStatusView(String taskId, String status, String receiptJson) {
+            this.taskId = taskId;
+            this.status = status;
+            this.receiptJson = receiptJson;
+        }
+    }
 
     static final class Ticket {
         final long seq;
@@ -53,6 +95,14 @@ final class CommandQueueGate {
     private final Deque<Ticket> queue = new ArrayDeque<>();
     private long nextSeq = 1L;
     private Ticket activeHead = null;
+    private final LinkedHashMap<String, IdempotentReceipt> idempotencyLedger =
+            new LinkedHashMap<String, IdempotentReceipt>(MAX_IDEMPOTENCY_ENTRIES + 1, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, IdempotentReceipt> eldest) {
+                    return size() > MAX_IDEMPOTENCY_ENTRIES;
+                }
+            };
+    private final Map<String, InFlightEntry> inFlightTasks = new LinkedHashMap<>();
 
     synchronized Ticket enqueue(String cmd, long deadlineMs, long nowMs) {
         if (nowMs >= deadlineMs) {
@@ -147,5 +197,98 @@ final class CommandQueueGate {
 
     synchronized int pendingCount() {
         return queue.size();
+    }
+
+    private static String idempotencyKey(String taskId, String stepsSha256) {
+        return (taskId == null ? "" : taskId.trim()) + "::" + (stepsSha256 == null ? "" : stepsSha256.trim().toLowerCase());
+    }
+
+    private void pruneExpiredReceipts(long nowMs) {
+        Iterator<Map.Entry<String, IdempotentReceipt>> it = idempotencyLedger.entrySet().iterator();
+        while (it.hasNext()) {
+            IdempotentReceipt rec = it.next().getValue();
+            if (nowMs - rec.recordedAtMs > IDEMPOTENCY_TTL_MS) {
+                it.remove();
+            }
+        }
+    }
+
+    private void pruneExpiredInFlight(long nowMs) {
+        Iterator<Map.Entry<String, InFlightEntry>> it = inFlightTasks.entrySet().iterator();
+        while (it.hasNext()) {
+            InFlightEntry entry = it.next().getValue();
+            if (nowMs - entry.markedAtMs > IDEMPOTENCY_TTL_MS) {
+                it.remove();
+            }
+        }
+    }
+
+    synchronized boolean markTaskInFlight(String taskId, String stepsSha256) {
+        return markTaskInFlight(taskId, stepsSha256, System.currentTimeMillis());
+    }
+
+    synchronized boolean markTaskInFlight(String taskId, String stepsSha256, long nowMs) {
+        if (taskId == null || taskId.trim().isEmpty()) {
+            return false;
+        }
+        pruneExpiredInFlight(nowMs);
+        String tid = taskId.trim();
+        if (inFlightTasks.size() >= MAX_IDEMPOTENCY_ENTRIES && !inFlightTasks.containsKey(tid)) {
+            return false;
+        }
+        inFlightTasks.put(tid, new InFlightEntry(stepsSha256 == null ? "" : stepsSha256.trim().toLowerCase(), nowMs));
+        return true;
+    }
+
+    synchronized int inFlightCount() {
+        return inFlightTasks.size();
+    }
+
+    synchronized void clearTaskInFlight(String taskId) {
+        if (taskId == null || taskId.trim().isEmpty()) {
+            return;
+        }
+        inFlightTasks.remove(taskId.trim());
+    }
+
+    synchronized IdempotentReceipt lookupIdempotentReceipt(String taskId, String stepsSha256, long nowMs) {
+        if (taskId == null || taskId.trim().isEmpty() || stepsSha256 == null || stepsSha256.trim().isEmpty()) {
+            return null;
+        }
+        pruneExpiredReceipts(nowMs);
+        return idempotencyLedger.get(idempotencyKey(taskId, stepsSha256));
+    }
+
+    synchronized void recordIdempotentReceipt(String taskId, String stepsSha256, String receiptJson, long nowMs) {
+        if (taskId == null || taskId.trim().isEmpty() || stepsSha256 == null || stepsSha256.trim().isEmpty()) {
+            return;
+        }
+        pruneExpiredReceipts(nowMs);
+        String tid = taskId.trim();
+        String sha = stepsSha256.trim().toLowerCase();
+        inFlightTasks.remove(tid);
+        idempotencyLedger.put(idempotencyKey(tid, sha), new IdempotentReceipt(tid, sha, receiptJson == null ? "{}" : receiptJson, nowMs));
+    }
+
+    synchronized TaskStatusView getTaskStatus(String taskId, long nowMs) {
+        String tid = taskId == null ? "" : taskId.trim();
+        if (tid.isEmpty()) {
+            return new TaskStatusView("", "unknown", "");
+        }
+        pruneExpiredReceipts(nowMs);
+        pruneExpiredInFlight(nowMs);
+        if (inFlightTasks.containsKey(tid)) {
+            return new TaskStatusView(tid, "in_flight", "");
+        }
+        IdempotentReceipt matched = null;
+        for (IdempotentReceipt rec : idempotencyLedger.values()) {
+            if (tid.equals(rec.taskId)) {
+                matched = rec;
+            }
+        }
+        if (matched != null) {
+            return new TaskStatusView(tid, "completed", matched.receiptJson);
+        }
+        return new TaskStatusView(tid, "unknown", "");
     }
 }

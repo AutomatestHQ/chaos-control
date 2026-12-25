@@ -616,7 +616,19 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return errWithCode(cmd, "INVALID_COORD_SPACE", iae.getMessage());
                 }
                 int[] metrics = queryDisplayMetrics(displayId);
+                int settleRetryMs = Math.max(0, Math.min(350, req.optInt("settle_retry_ms", 0)));
                 JSONObject tree = buildCompactTree(displayId, maxNodes, null, coordSpace);
+                if (settleRetryMs > 0) {
+                    for (int attempt = 0; attempt < 2 && tree.optInt("total_xml_nodes", 0) == 0; attempt++) {
+                        try {
+                            Thread.sleep(settleRetryMs);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        tree = buildCompactTree(displayId, maxNodes, null, coordSpace);
+                    }
+                }
                 tree.put("ok", true);
                 tree.put("display_id", displayId);
                 tree.put("viewport", new JSONArray().put(metrics[0]).put(metrics[1]));
@@ -731,7 +743,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         || req.optBoolean("clear_first", false);
                 boolean preferPaste = "ui.paste_text".equals(cmd);
                 boolean submit = req.optBoolean("press_enter", false) || req.optBoolean("submit", false);
-                JSONObject res = injectFocusedUnicodeText(displayId, text, replaceAll, preferPaste, submit);
+                String focusResourceId = req.optString("resource_id", "").trim();
+                boolean autoFocusSingle = req.optBoolean("auto_focus_single_editable", false);
+                JSONArray focusXy = req.optJSONArray("focus_xy");
+                JSONObject res = injectFocusedUnicodeText(
+                        displayId, text, replaceAll, preferPaste, submit,
+                        focusResourceId, autoFocusSingle, focusXy);
                 return attachPostStateIfRequested(res, req, displayId, ownerPolicy);
             }
 
@@ -2248,6 +2265,60 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
+    private static final int MAX_EDITABLE_TREE_DEPTH = 28;
+
+    private static void collectVisibleEditables(AccessibilityNodeInfo node, int depth, List<AccessibilityNodeInfo> out) {
+        if (node == null || depth > MAX_EDITABLE_TREE_DEPTH || out.size() >= 16) {
+            return;
+        }
+        if (node.isVisibleToUser() && node.isEnabled() && isEditableNode(node)) {
+            out.add(node);
+        }
+        int cnt = node.getChildCount();
+        for (int i = 0; i < cnt && out.size() < 16; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                collectVisibleEditables(child, depth + 1, out);
+            }
+        }
+    }
+
+    private static AccessibilityNodeInfo tryResolveFallbackEditable(
+            List<AccessibilityWindowInfo> windows,
+            String focusResourceId,
+            boolean autoFocusSingle
+    ) {
+        if (windows == null || windows.isEmpty()) {
+            return null;
+        }
+        List<AccessibilityNodeInfo> editables = new ArrayList<>();
+        for (AccessibilityWindowInfo win : canonicalWindowRoots(windows)) {
+            if (win == null || win.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                continue;
+            }
+            AccessibilityNodeInfo root = win.getRoot();
+            if (root != null) {
+                collectVisibleEditables(root, 0, editables);
+            }
+        }
+        AccessibilityNodeInfo chosen = null;
+        if (focusResourceId != null && !focusResourceId.isEmpty()) {
+            for (AccessibilityNodeInfo cand : editables) {
+                String rid = cand.getViewIdResourceName();
+                if (rid != null && (rid.equals(focusResourceId) || rid.endsWith(":id/" + focusResourceId))) {
+                    chosen = cand;
+                    break;
+                }
+            }
+        } else if (autoFocusSingle && editables.size() == 1) {
+            chosen = editables.get(0);
+        }
+        if (chosen != null) {
+            chosen.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+        }
+        return chosen;
+    }
+
     private JSONObject injectFocusedUnicodeText(
             int displayId,
             String text,
@@ -2255,9 +2326,56 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             boolean preferPaste,
             boolean submit
     ) throws Exception {
+        return injectFocusedUnicodeText(displayId, text, replaceAll, preferPaste, submit, "", false, null);
+    }
+
+    static int[] parseNonNegativeFocusXy(JSONArray focusXy) {
+        if (focusXy == null || focusXy.length() != 2) {
+            return null;
+        }
+        Object rawX = focusXy.opt(0);
+        Object rawY = focusXy.opt(1);
+        if (!(rawX instanceof Number) || !(rawY instanceof Number)) {
+            return null;
+        }
+        double dx = ((Number) rawX).doubleValue();
+        double dy = ((Number) rawY).doubleValue();
+        if (!Double.isFinite(dx) || !Double.isFinite(dy) || dx < 0.0 || dy < 0.0
+                || dx != Math.rint(dx) || dy != Math.rint(dy)
+                || dx > Integer.MAX_VALUE || dy > Integer.MAX_VALUE) {
+            return null;
+        }
+        return new int[]{(int) dx, (int) dy};
+    }
+
+    private JSONObject injectFocusedUnicodeText(
+            int displayId,
+            String text,
+            boolean replaceAll,
+            boolean preferPaste,
+            boolean submit,
+            String focusResourceId,
+            boolean autoFocusSingle,
+            JSONArray focusXy
+    ) throws Exception {
+        int[] parsedFocusXy = parseNonNegativeFocusXy(focusXy);
+        if (parsedFocusXy != null) {
+            boolean hasFocus = Boolean.TRUE.equals(withDisplayWindows(displayId, w -> findFocusedEditableExpanded(w) != null));
+            if (!hasFocus) {
+                execTap(displayId, parsedFocusXy[0], parsedFocusXy[1]);
+                try {
+                    Thread.sleep(120L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
         return withDisplayWindows(displayId, windows -> {
             JSONObject res = new JSONObject().put("display_id", displayId);
             AccessibilityNodeInfo target = findFocusedEditableExpanded(windows);
+            if (target == null && ((focusResourceId != null && !focusResourceId.isEmpty()) || autoFocusSingle)) {
+                target = tryResolveFallbackEditable(windows, focusResourceId, autoFocusSingle);
+            }
             if (target == null) {
                 return res.put("ok", false)
                         .put("typed", false)

@@ -105,8 +105,9 @@ except Exception:  # pragma: no cover - optional dependency
 class ChaosSecurityError(ValueError):
     """Fail-closed security admission exception carrying a machine-readable code."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, mismatch_field: str | None = None) -> None:
         self.code = code
+        self.mismatch_field = mismatch_field
         super().__init__(f"{code}: {message}")
 
 
@@ -1747,6 +1748,7 @@ DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
     "browser.dom",
     "browser.open",
     "codegraph.explore",
+    "desktop.capture_look",
     "desktop.capture_status",
     "desktop.gpu_readiness",
     "desktop.observe",
@@ -1772,6 +1774,7 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "desktop.capture_mark",
     "desktop.capture_start",
     "desktop.capture_stop",
+    "desktop.capture_trim",
     "desktop.focus_window",
     "desktop.guide_annotate",
     "desktop.nle_batch",
@@ -1863,10 +1866,12 @@ DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
     "codegraph.explore",
     "desktop.act",
     "desktop.act_background",
+    "desktop.capture_look",
     "desktop.capture_mark",
     "desktop.capture_start",
     "desktop.capture_status",
     "desktop.capture_stop",
+    "desktop.capture_trim",
     "desktop.focus_window",
     "desktop.gpu_readiness",
     "desktop.guide_annotate",
@@ -2964,6 +2969,7 @@ def _verify_outer_headers_and_signature_v3(
     revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
     now_ms: int | None = None,
     backend: str | None = None,
+    spki_canonical_routing: bool = False,
 ) -> tuple[bytes, bytes, bytes, bytes, bytes, str, str, int, str, str, str, bool, str, int, int, str]:
     if not isinstance(envelope_dict, dict):
         raise ChaosSecurityError("ENVELOPE_MALFORMED", "Envelope must be a JSON object")
@@ -3095,20 +3101,13 @@ def _verify_outer_headers_and_signature_v3(
         if target_dev_spki in rev_norm:
             raise ChaosSecurityError("DEVICE_SPKI_REVOKED", "Target device SPKI has been revoked")
 
-    if expected_target_nickname:
-        exp_nick = expected_target_nickname.strip().lower()
-        if not _safe_digest_eq(exp_nick, target_nickname):
-            raise ChaosSecurityError(
-                "TARGET_DEVICE_MISMATCH",
-                f"Envelope target_nickname '{target_nickname}' != '{exp_nick}'",
-            )
-
     if expected_target_slot:
         exp_slot = expected_target_slot.strip().lower()
         if not _safe_digest_eq(exp_slot, target_slot):
             raise ChaosSecurityError(
                 "TARGET_DEVICE_MISMATCH",
                 f"Envelope target_slot '{target_slot}' != '{exp_slot}'",
+                mismatch_field="slot",
             )
 
     if expected_device_spki_sha256:
@@ -3117,7 +3116,18 @@ def _verify_outer_headers_and_signature_v3(
             raise ChaosSecurityError(
                 "TARGET_DEVICE_MISMATCH",
                 "Envelope target_device_spki_sha256 does not match this device's hardware SPKI",
+                mismatch_field="spki",
             )
+
+    if expected_target_nickname:
+        exp_nick = expected_target_nickname.strip().lower()
+        if not _safe_digest_eq(exp_nick, target_nickname):
+            if not (spki_canonical_routing and expected_device_spki_sha256 and expected_target_slot):
+                raise ChaosSecurityError(
+                    "TARGET_DEVICE_MISMATCH",
+                    f"Envelope target_nickname '{target_nickname}' != '{exp_nick}'",
+                    mismatch_field="nickname",
+                )
 
     # Strict TTL & clock-skew check
     if issued_at_ms < 0:
@@ -3243,6 +3253,7 @@ def open_and_verify_envelope_v3_with_lease(
     revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
     now_ms: int | None = None,
     backend: str | None = None,
+    spki_canonical_routing: bool = False,
 ) -> tuple[dict[str, Any], BatchApprovalLease | None]:
     """
     Fail-closed ChaosEnvelope v3 admission, cross-device isolation, steps_sha256 verification,
@@ -3254,6 +3265,7 @@ def open_and_verify_envelope_v3_with_lease(
         raise ChaosSecurityError(
             "TARGET_DEVICE_MISMATCH",
             "expected_target_nickname, expected_target_slot, and expected_device_spki_sha256 are required",
+            mismatch_field="spki" if not expected_device_spki_sha256 else ("slot" if not expected_target_slot else "nickname"),
         )
 
     (
@@ -3283,6 +3295,7 @@ def open_and_verify_envelope_v3_with_lease(
         revoked_spkis=revoked_spkis,
         now_ms=now_ms,
         backend=backend,
+        spki_canonical_routing=spki_canonical_routing,
     )
 
     scoped_session = f"{target_nickname}:{session_id}"
@@ -3862,3 +3875,122 @@ class SentViewCache:
             "anchored": True,
             "digest": self.frame_digest(frame),
         }
+
+
+MAX_AXTREE_DECOMPRESSED_BYTES = 512 * 1024
+
+
+def decompress_axtree_payload_b64(data_b64: str, *, max_bytes: int = MAX_AXTREE_DECOMPRESSED_BYTES) -> bytes:
+    """Decompress a base64-encoded gzip AXTree payload with a strict 512 KiB zip-bomb ceiling."""
+    import zlib
+
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0 or max_bytes > MAX_AXTREE_DECOMPRESSED_BYTES:
+        raise ChaosSecurityError("PAYLOAD_INVALID", f"max_bytes must be in (0, {MAX_AXTREE_DECOMPRESSED_BYTES}]")
+    if not isinstance(data_b64, str) or not data_b64.strip():
+        raise ChaosSecurityError("PAYLOAD_INVALID", "Compressed AXTree payload must be a non-empty base64 string")
+    max_b64_len = ((max_bytes + 4096) * 4) // 3 + 64
+    if len(data_b64) > max_b64_len:
+        raise ChaosSecurityError(
+            "PAYLOAD_TOO_LARGE",
+            f"Encoded AXTree payload length ({len(data_b64)}) exceeds {max_b64_len} byte ceiling",
+        )
+    try:
+        raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
+    except Exception as exc:
+        raise ChaosSecurityError("PAYLOAD_INVALID", f"Invalid base64 AXTree payload: {exc}") from exc
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = dec.decompress(raw, max_bytes + 1)
+    except zlib.error as exc:
+        raise ChaosSecurityError("PAYLOAD_INVALID", f"Invalid gzip AXTree payload: {exc}") from exc
+    if len(out) > max_bytes or dec.unconsumed_tail:
+        raise ChaosSecurityError(
+            "PAYLOAD_TOO_LARGE",
+            f"Decompressed AXTree payload exceeds {max_bytes} byte ceiling",
+        )
+    tail = dec.flush()
+    if len(out) + len(tail) > max_bytes:
+        raise ChaosSecurityError(
+            "PAYLOAD_TOO_LARGE",
+            f"Decompressed AXTree payload exceeds {max_bytes} byte ceiling",
+        )
+    if not dec.eof or dec.unused_data:
+        raise ChaosSecurityError(
+            "PAYLOAD_INVALID",
+            "Compressed AXTree gzip stream is truncated or contains trailing data",
+        )
+    return out + tail
+
+
+class DeviceSeqWatermarkStore:
+    """0600-persisted per-(owner_hash, target_device_spki_sha256) monotonic seq watermark."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _key(self, owner_hash: str, target_device_spki_sha256: str) -> str:
+        oh = str(owner_hash or "").strip().lower()
+        spki = str(target_device_spki_sha256 or "").strip().lower()
+        if not oh or len(spki) != 64 or any(c not in "0123456789abcdef" for c in spki):
+            raise ChaosSecurityError("SPKI_INVALID", "Valid owner_hash and 64-hex target_device_spki_sha256 required")
+        return f"{oh}:{spki}"
+
+    def _load_unlocked(self) -> dict[str, int]:
+        from core.safe_fs import read_regular_file
+
+        raw = read_regular_file(self.path, limit=256 * 1024)
+        if not raw:
+            return {}
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+        if not isinstance(doc, dict):
+            return {}
+        out: dict[str, int] = {}
+        for k, v in doc.items():
+            if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                out[k] = v
+        return out
+
+    def get_last_seq(self, owner_hash: str, target_device_spki_sha256: str) -> int:
+        key = self._key(owner_hash, target_device_spki_sha256)
+        with self._lock:
+            return int(self._load_unlocked().get(key, 0))
+
+    def next_seq(self, owner_hash: str, target_device_spki_sha256: str) -> int:
+        from core.safe_fs import atomic_write_regular_file
+
+        key = self._key(owner_hash, target_device_spki_sha256)
+        with self._lock:
+            data = self._load_unlocked()
+            nxt = int(data.get(key, 0)) + 1
+            data[key] = nxt
+            atomic_write_regular_file(
+                self.path,
+                (json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8"),
+                mode=0o600,
+                parent_mode=0o700,
+            )
+            return nxt
+
+    def record_observed_seq(self, owner_hash: str, target_device_spki_sha256: str, seq: int) -> int:
+        from core.safe_fs import atomic_write_regular_file
+
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+            raise ChaosSecurityError("SEQ_INVALID", "seq must be a non-negative integer")
+        key = self._key(owner_hash, target_device_spki_sha256)
+        with self._lock:
+            data = self._load_unlocked()
+            cur = int(data.get(key, 0))
+            if seq > cur:
+                data[key] = seq
+                atomic_write_regular_file(
+                    self.path,
+                    (json.dumps(data, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8"),
+                    mode=0o600,
+                    parent_mode=0o700,
+                )
+                return seq
+            return cur

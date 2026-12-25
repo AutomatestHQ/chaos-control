@@ -368,7 +368,10 @@ class ChaosMcpDispatcher:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
-            base_tools = export_mcp_tools()
+            include_full = os.environ.get("CHAOS_MCP_FULL", "").strip().lower() in ("1", "true", "yes")
+            raw_filter = os.environ.get("CHAOS_MCP_TOOLS", "").strip()
+            requested_names = {n.strip() for n in raw_filter.split(",") if n.strip()} if raw_filter else None
+            base_tools = export_mcp_tools(include_unleased_mutations=(include_full or requested_names is not None))
             seen = {t.get("name") for t in base_tools if isinstance(t, dict)}
             extra_tools = [t for t in _SHAFT_GATEWAY_MCP_TOOLS if t["name"] not in seen]
             live_names = (
@@ -403,8 +406,45 @@ class ChaosMcpDispatcher:
                 all_tools = [
                     t
                     for t in all_tools
-                    if t.get("name") not in _SHAFT_GATEWAY_TOOL_NAMES and t.get("name") not in desktop_live
+                    if t.get("name") not in _SHAFT_GATEWAY_TOOL_NAMES
+                    and t.get("name") not in desktop_live
+                    and (TOOLS_BY_NAME.get(str(t.get("name") or "")) is None or TOOLS_BY_NAME[str(t["name"])].slot != "desktop")
                 ]
+            if requested_names is not None:
+                all_tools = [t for t in all_tools if t.get("name") in requested_names]
+            index_path = os.environ.get("CHAOS_MCP_TOOL_INDEX", "").strip()
+            if index_path and (include_full or requested_names is not None) and self.slot == "desktop":
+                try:
+                    desktop_dir = Path(__file__).resolve().parent / "desktop-agent"
+                    if str(desktop_dir) not in sys.path:
+                        sys.path.insert(0, str(desktop_dir))
+                    from core.safe_fs import read_regular_file
+                    from shaft_mcp_client import verify_and_load_tool_index
+
+                    raw_idx = read_regular_file(index_path, limit=2 * 1024 * 1024)
+                    if raw_idx is not None:
+                        loaded_idx = verify_and_load_tool_index(
+                            raw_idx,
+                            expected_sha256=os.environ.get("CHAOS_MCP_TOOL_INDEX_SHA256", "").strip(),
+                        )
+                        existing_names = {t.get("name") for t in all_tools if isinstance(t, dict)}
+                        for idx_name, idx_meta in sorted(loaded_idx["tools_map"].items()):
+                            if idx_name in existing_names:
+                                continue
+                            if requested_names is not None and idx_name not in requested_names:
+                                continue
+                            all_tools.append(
+                                {
+                                    "name": idx_name,
+                                    "description": str(idx_meta.get("description") or f"SHAFT indexed tool {idx_name}"),
+                                    "inputSchema": idx_meta.get("inputSchema")
+                                    if isinstance(idx_meta.get("inputSchema"), dict)
+                                    else {"type": "object", "properties": {}},
+                                    "x-chaos": {"indexed_tool_v1_1": True, "mutability": str(idx_meta.get("mutability") or "MUTATING")},
+                                }
+                            )
+                except Exception as exc:
+                    _log_diag("tool_index_tiering", exc)
             cache_tools_list_hints(all_tools)
             self._mcp_schema_pins = _pin_listed_tools(all_tools)
             return {

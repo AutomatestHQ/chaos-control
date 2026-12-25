@@ -4847,12 +4847,61 @@ class DesktopBatchExecutor:
 
         raise cc.ChaosSecurityError("CWE78_CMD_REJECTED", f"Unsupported desktop command: {cmd!r}")
 
+    def _resolve_capture_allowed_roots(self, step: dict[str, Any]) -> list[str]:
+        """Resolve capture allowed_roots with strict narrowing inside executor trusted roots (never ~/.chaos-control)."""
+        raw_ws = getattr(self, "allowed_workspace_roots", None)
+        base_roots = list(raw_ws) if raw_ws is not None else [Path.cwd()]
+        cc_dir = Path.home() / ".chaos-control"
+        captures_dir = cc_dir / "captures"
+        candidates: list[Path] = [Path(r) for r in base_roots]
+        if (
+            not cc_dir.is_symlink()
+            and not captures_dir.is_symlink()
+            and captures_dir.resolve(strict=False) == cc_dir.resolve(strict=False) / "captures"
+        ):
+            candidates.append(captures_dir)
+        trusted_roots: list[Path] = []
+        seen_trusted: set[Path] = set()
+        for raw_root in candidates:
+            resolved = Path(raw_root).expanduser().resolve(strict=False)
+            if resolved not in seen_trusted:
+                seen_trusted.add(resolved)
+                trusted_roots.append(resolved)
+
+        if "allowed_roots" not in step or step.get("allowed_roots") is None:
+            return [str(r) for r in trusted_roots]
+
+        req_roots = step.get("allowed_roots")
+        if not isinstance(req_roots, list) or not req_roots:
+            raise cc.ChaosSecurityError(
+                "PATH_OUTSIDE_ROOTS",
+                "allowed_roots must be a non-empty list of paths strictly inside trusted roots",
+            )
+
+        narrowed: list[str] = []
+        for entry in req_roots:
+            if not isinstance(entry, str) or not entry.strip() or "\x00" in entry:
+                raise cc.ChaosSecurityError(
+                    "PATH_OUTSIDE_ROOTS",
+                    f"Invalid allowed_roots entry: {entry!r}",
+                )
+            cand = Path(entry).expanduser().resolve(strict=False)
+            if not any(cand == root or root in cand.parents for root in trusted_roots):
+                raise cc.ChaosSecurityError(
+                    "PATH_OUTSIDE_ROOTS",
+                    f"Requested allowed_root outside trusted roots: {entry!r}",
+                )
+            narrowed.append(str(cand))
+        return narrowed
+
     def _execute_live_desktop_cmd(self, cmd: str, step: dict[str, Any]) -> dict[str, Any] | None:
         if cmd == "desktop.gpu_readiness":
-            from gpu_readiness import gpu_readiness, size_local_model
+            from gpu_readiness import gpu_readiness, probe_ffmpeg_hw_encoders, size_local_model
 
             telemetry = step.get("telemetry") if isinstance(step.get("telemetry"), dict) else None
             ready = gpu_readiness(telemetry=telemetry)
+            if step.get("include_ffmpeg_probe"):
+                ready["ffmpeg_hw"] = probe_ffmpeg_hw_encoders()
             if step.get("weights_mib") is not None:
                 ready["sizer"] = size_local_model(
                     weights_mib=int(step.get("weights_mib") or 0),
@@ -4861,6 +4910,37 @@ class DesktopBatchExecutor:
                     telemetry=telemetry,
                 )
             return ready
+        if cmd == "desktop.capture_look":
+            from capture_evidence import capture_look
+
+            allowed = self._resolve_capture_allowed_roots(step)
+            return capture_look(
+                str(step.get("input_path") or ""),
+                allowed_roots=allowed,
+                tiles=str(step.get("tiles") or "3x2"),
+                width=int(step.get("width") or 1280),
+                no_timecode=bool(step.get("no_timecode", False)),
+                step_timeout_s=float(step.get("step_timeout_s") or 15.0),
+                extra_params=step,
+            )
+        if cmd == "desktop.capture_trim":
+            from capture_evidence import capture_trim
+
+            allowed = self._resolve_capture_allowed_roots(step)
+            return capture_trim(
+                str(step.get("input_path") or ""),
+                str(step.get("output_path") or ""),
+                start_s=float(step.get("start_s") or 0.0),
+                end_s=float(step["end_s"]) if step.get("end_s") is not None else None,
+                duration_s=float(step["duration_s"]) if step.get("duration_s") is not None else None,
+                allowed_roots=allowed,
+                mode=str(step.get("mode") or "lossless"),
+                overwrite=bool(step.get("overwrite", False)),
+                prefer_hw=bool(step.get("prefer_hw", True)),
+                pixel_transfer=str(step.get("pixel_transfer") or "sdr_8bit"),
+                step_timeout_s=float(step.get("step_timeout_s") or 30.0),
+                extra_params=step,
+            )
         if cmd == "desktop.observe":
             from capture_driver import CaptureDriver
             from guide_hud import GuideHudController

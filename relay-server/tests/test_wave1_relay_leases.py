@@ -180,8 +180,8 @@ class Wave1RelayLeaseTests(unittest.IsolatedAsyncioTestCase):
         ro_shaft = ("shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool")
         all_shaft = (*ro_shaft, "shaft.call_tool")
 
-        self.assertEqual(len(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS), 13)
-        self.assertEqual(len(relay._FALLBACK_MUTATING_OPS), 40)
+        self.assertEqual(len(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS), 14)
+        self.assertEqual(len(relay._FALLBACK_MUTATING_OPS), 41)
         self.assertTrue(set(ro_shaft).issubset(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS))
         self.assertIn("shaft.call_tool", relay._FALLBACK_MUTATING_OPS)
         self.assertNotIn("shaft.call_tool", relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS)

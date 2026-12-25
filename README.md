@@ -143,3 +143,5 @@ PYTHONPATH=.:relay-server python3 -W error::SyntaxWarning -m unittest discover -
 ## License
 
 MIT License — Copyright (c) 2026 Automatest. See [LICENSE](LICENSE).
+
+- **[ChaosCut](https://github.com/AutomatestHQ/chaos-cut)** — Brand-clean agentic video, motion-graphics, studio voice de-echo, and 9:16 Shorts / 16:9 course studio.
