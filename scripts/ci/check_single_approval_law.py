@@ -127,6 +127,9 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/update_supervisor.py",
     "desktop-agent/voice_ptt_bridge.py",
     "relay-server/ssrf_and_oauth_guard.py",
+    "core/adaptive_cascade.py",
+    "core/local_inference_guard.py",
+    "core/staged_bakeoff_gate.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

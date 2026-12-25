@@ -15,6 +15,7 @@ Lifecycle (`Observe -> Verify -> Codify -> Reuse`):
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -22,7 +23,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from core.safe_fs import atomic_write_regular_file, read_regular_file
 from core.linear_jwt_scrubber import scrub_jwts_linear
@@ -71,7 +72,7 @@ _INLINE_SECRET_RE = re.compile(
     r"|ya29\.[0-9A-Za-z_-]{20,}"
     r")"
 )
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])")
 _OTP_CONTEXT_RE = re.compile(
     r"(?i)\b(?:otp|code|passcode|pin|verification|2fa|mfa)\b([^\d]{0,16})\b(\d{4,8})\b"
 )
@@ -103,11 +104,11 @@ _INLINE_KV_SECRET_RE = re.compile(
     r"""(?i)(?<![A-Za-z0-9])(password|passwd|passcode|otp|totp|pin|cvv|cvc|cookie|ssn|token|api[_-]?key|secret)\s*[:=]\s*(?:(["'])((?:(?s:\\.)|(?!\2)[^\\])+)\2|([^\s,;\"']+))"""
 )
 _BASIC_AUTH_RE = re.compile(
-    r"(?i:\b(authorization\s*[:=]\s*basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/]+={0,2}"
-    r"|(?i:\b(basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))(?=[A-Za-z0-9+/=]*(?:[0-9+/]|[a-z][A-Z]|[A-Z]{2}[a-z]|={1,2}(?![A-Za-z0-9+/=])))[A-Za-z0-9+/]+={0,2}"
+    r"(?i:(?<![A-Za-z0-9])(authorization\s*[:=]\s*basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/]+={0,2}"
+    r"|(?i:(?<![A-Za-z0-9])(basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))(?=[A-Za-z0-9+/=]*(?:[0-9+/]|[a-z][A-Z]|[A-Z]{2}[a-z]|={1,2}(?![A-Za-z0-9+/=])))[A-Za-z0-9+/]+={0,2}"
 )
 _RAW_UDID_RE = re.compile(
-    r"(?i)\b(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
+    r"(?i)(?<![A-Za-z0-9])(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![A-Za-z0-9])"
 )
 _MAX_ANTIPATTERNS = 50
 _MAX_SCRUB_DEPTH = 64
@@ -187,7 +188,7 @@ def scrub_sensitive_telemetry(payload: Any, *, _parent_key: str = "", _depth: in
         return _scrub_string(payload, parent_key=_parent_key)
     if isinstance(payload, (list, tuple)):
         return [scrub_sensitive_telemetry(item, _depth=_depth + 1) for item in payload]
-    if isinstance(payload, dict):
+    if isinstance(payload, Mapping):
         role_low = str(payload.get("role", "")).strip().lower()
         subrole_low = str(payload.get("subrole", "")).strip().lower()
         is_pw_node = bool(
@@ -241,12 +242,35 @@ def _strategy_fingerprint(strategy: dict[str, Any]) -> str:
 
 
 def _scrub_locator_text(val: str) -> str:
+    if len(val) > _MAX_SCRUB_CHARS:
+        return "[REDACTED]"
     out = _scrub_string(val)
     out = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
     out = _BASIC_AUTH_RE.sub(lambda m: f"{m.group(1) or m.group(2)} [REDACTED]", out)
     out = _RAW_UDID_RE.sub("[REDACTED_UDID]", out)
     out = _PHONE_RE.sub("[REDACTED_PHONE]", out)
     return out
+
+
+def scrub_portfolio_payload(payload: Any, *, _depth: int = 0) -> Any:
+    """Recursively scrub secrets, inline KV creds, Basic auth, emails, tokens, UDIDs, and phones."""
+    base = scrub_sensitive_telemetry(payload) if _depth == 0 else payload
+    if _depth > _MAX_SCRUB_DEPTH:
+        return "[REDACTED]"
+    if base is None or isinstance(base, (bool, int, float)):
+        return base
+    if isinstance(base, str):
+        if len(base) > _MAX_SCRUB_CHARS:
+            return "[REDACTED]"
+        return _scrub_locator_text(base)
+    if isinstance(base, (list, tuple)):
+        return [scrub_portfolio_payload(item, _depth=_depth + 1) for item in base]
+    if isinstance(base, Mapping):
+        return {
+            _scrub_locator_text(str(k)): scrub_portfolio_payload(v, _depth=_depth + 1)
+            for k, v in base.items()
+        }
+    return _scrub_locator_text(str(base))
 
 
 def _require_non_bool_int(val: Any, name: str, *, minimum: int = 0) -> int:
@@ -767,6 +791,125 @@ class LearningEngine:
         if goal_key is not None:
             return doc.get("goals", {}).get(goal_key)
         return doc
+
+    def record_portfolio_variant(
+        self,
+        *,
+        nickname: str,
+        app_or_domain: str,
+        goal_key: str,
+        variant_id: str,
+        cost_tier: int,
+        strategy: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Append or refresh a bounded (<= 4) cost-ordered recovery variant without overwriting primary_strategy."""
+        if not isinstance(variant_id, str) or not variant_id.strip():
+            raise ValueError("variant_id must be a non-empty string")
+        if not isinstance(goal_key, str) or not goal_key.strip():
+            raise ValueError("goal_key must be a non-empty string")
+        if isinstance(cost_tier, bool) or not isinstance(cost_tier, int) or cost_tier < 0:
+            raise ValueError("cost_tier must be a non-negative int")
+        if not isinstance(strategy, Mapping):
+            raise ValueError("strategy must be a mapping")
+        clean_goal = _scrub_locator_text(goal_key.strip()).strip()
+        clean_variant = _scrub_locator_text(variant_id.strip()).strip()
+        if not clean_goal:
+            raise ValueError("goal_key must be a non-empty string")
+        if not clean_variant:
+            raise ValueError("variant_id must be a non-empty string")
+        pb_path = self._playbook_path(nickname, app_or_domain)
+        if os.path.lexists(pb_path):
+            raw = read_regular_file(pb_path, limit=_MAX_LEARNING_BYTES)
+            if raw is None:
+                raise ValueError(f"Unreadable or non-regular playbook: {pb_path.name}")
+            loaded = json.loads(raw.decode("utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("Corrupt playbook document")
+            doc: dict[str, Any] = loaded
+        else:
+            doc = {
+                "nickname": _slugify_app(nickname),
+                "app_or_domain": _slugify_app(app_or_domain),
+                "goals": {},
+            }
+        goals = doc.get("goals")
+        if goals is None:
+            goals = {}
+            doc["goals"] = goals
+        elif not isinstance(goals, dict):
+            raise ValueError("Corrupt playbook goals")
+        g_entry = goals.get(clean_goal)
+        if g_entry is None:
+            g_entry = {"verified_runs": 0, "recovery_portfolio": []}
+            goals[clean_goal] = g_entry
+        elif not isinstance(g_entry, dict):
+            raise ValueError("Corrupt goal entry")
+        raw_portfolio = g_entry.get("recovery_portfolio", [])
+        if not isinstance(raw_portfolio, list):
+            raise ValueError("Corrupt recovery_portfolio")
+        existing: dict[str, dict[str, Any]] = {}
+        for item in raw_portfolio:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("variant_id"), str)
+                and item["variant_id"].strip()
+                and not isinstance(item.get("cost_tier"), bool)
+                and isinstance(item.get("cost_tier"), int)
+                and item["cost_tier"] >= 0
+                and isinstance(item.get("strategy"), dict)
+            ):
+                vid = _scrub_locator_text(item["variant_id"].strip()).strip()
+                if vid:
+                    hits_raw = item.get("hit_count", 0)
+                    hits = hits_raw if (not isinstance(hits_raw, bool) and isinstance(hits_raw, int) and hits_raw >= 0) else 0
+                    existing[vid] = {
+                        "variant_id": vid,
+                        "cost_tier": int(item["cost_tier"]),
+                        "hit_count": hits,
+                        "strategy": scrub_portfolio_payload(dict(item["strategy"])),
+                    }
+        prev_hits = int(existing.get(clean_variant, {}).get("hit_count", 0))
+        existing[clean_variant] = {
+            "variant_id": clean_variant,
+            "cost_tier": int(cost_tier),
+            "hit_count": prev_hits + 1,
+            "strategy": scrub_portfolio_payload(dict(strategy)),
+        }
+        ordered = sorted(
+            existing.values(),
+            key=lambda x: (int(x["cost_tier"]), -int(x["hit_count"]), str(x["variant_id"])),
+        )[:4]
+        g_entry["recovery_portfolio"] = ordered
+        _write_0600(pb_path, json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        return copy.deepcopy(ordered)
+
+    def lookup_portfolio_variants(self, nickname: str, app_or_domain: str, goal_key: str) -> list[dict[str, Any]]:
+        if not isinstance(goal_key, str) or not goal_key.strip():
+            return []
+        clean_goal = _scrub_locator_text(goal_key.strip()).strip()
+        if not clean_goal:
+            return []
+        g_entry = self.lookup_playbook(nickname, app_or_domain, clean_goal)
+        if not isinstance(g_entry, dict):
+            return []
+        raw_list = g_entry.get("recovery_portfolio")
+        if not isinstance(raw_list, list):
+            return []
+        valid: list[dict[str, Any]] = []
+        for item in raw_list:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("variant_id"), str)
+                and item["variant_id"].strip()
+                and not isinstance(item.get("cost_tier"), bool)
+                and isinstance(item.get("cost_tier"), int)
+                and item["cost_tier"] >= 0
+                and isinstance(item.get("strategy"), dict)
+            ):
+                valid.append(copy.deepcopy(item))
+                if len(valid) >= 4:
+                    break
+        return valid
 
     def render_memory_digest(self) -> str:
         """Render a compact, zero-PII Markdown digest of learned device preferences and playbooks."""
