@@ -19,10 +19,14 @@ import posixpath
 import re
 import secrets
 import stat
+import time
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from core.linear_jwt_scrubber import MIN_SEGMENT as _JWT_MIN_SEGMENT
@@ -37,6 +41,7 @@ MAX_APPROVALS = 1
 MID_RUN_APPROVALS_ALLOWED = 0
 POST_RUN_APPROVALS_ALLOWED = 0
 MAX_BOOK_PAGES = 500
+MAX_BOOK_CHAPTER_BYTES = 4 * 1024 * 1024
 
 BOOK_ORIGIN_FORBIDDEN = "BOOK_ORIGIN_FORBIDDEN"
 VAULT_SECRET_REDACTED = "VAULT_SECRET_REDACTED"
@@ -54,7 +59,9 @@ MAX_MCP_RESPONSE_BYTES = 64 * 1024 * 1024
 _MAX_INT64 = (1 << 63) - 1
 _MAX_TDM_INPUT_BYTES = 4 * 1024 * 1024
 _MAX_TRACKED_ORIGINS = 4096
-_COOKIE_SCAN_WINDOW = 4096
+_MAX_TRIPPED_ORIGINS = 4096
+_MAX_MCP_JSON_DEPTH = 64
+_MAX_PATH_DECODE_PASSES = 8
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -98,6 +105,7 @@ _BLOCKED_NETWORKS: tuple[ipaddress._BaseNetwork, ...] = (
     ipaddress.ip_network("168.63.129.16/32"),   # Azure WireServer
     ipaddress.ip_network("169.254.0.0/16"),     # RFC 3927 link-local / cloud IMDS
     ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.88.99.0/24"),     # RFC 3068 / 7526 6to4 relay anycast
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("::1/128"),
     _IPV4_COMPATIBLE,                           # Deprecated IPv4-compatible IPv6
@@ -114,21 +122,51 @@ _BLOCKED_NETWORKS: tuple[ipaddress._BaseNetwork, ...] = (
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$", re.IGNORECASE)
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _ASCII_PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 _UNICODE_DOTS = frozenset({"\u3002", "\uff0e", "\uff61", "\u2024", "\ufe52"})
 _ENCODED_TRAVERSAL_TOKENS = ("%2e", "%2f", "%5c", "%00")
+_FORBIDDEN_SEGMENT_SUBSTRINGS = (";..", "..;", ".;", ";.")
 
 # Linear-time secret scrubbing patterns (zero nested quantifiers, no `_` `\b` leaks).
-_HEADER_SECRET_RE = re.compile(
-    r"(?im)^([ \t>*-]*(?:authorization|proxy-authorization|cookie|set-cookie|"
-    r"x-csrf-token|x-xsrf-token|x-api-key|x-auth-token|x-session-token|x-access-token)"
-    r"[ \t]*:[ \t]*)([^\r\n]+)$"
+_HEADER_SECRET_NAMES = (
+    r"authorization|proxy-authorization|cookie|set-cookie|"
+    r"x-csrf-token|x-xsrf-token|x-api-key|x-auth-token|x-session-token|x-access-token"
 )
+_HEADER_START_RE = re.compile(rf"(?i)^((?:{_HEADER_SECRET_NAMES})[ \t]*:[ \t]*)([^\r\n]+)$")
+_INLINE_HEADER_SECRET_RE = re.compile(
+    rf"(?i)((?<![A-Za-z0-9-])(?:{_HEADER_SECRET_NAMES})[ \t]*:[ \t]*)"
+    rf"(?!\[{VAULT_SECRET_REDACTED}\])([^\r\n\"'`<>]+)"
+)
+_HEADER_TRIGGER_STEMS = (
+    "authorization",
+    "cookie",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-api-key",
+    "x-auth-token",
+    "x-session-token",
+    "x-access-token",
+)
+_CSRF_TRIGGER_STEMS = ("csrf", "xsrf", "token", "secret", "api")
+_JS_TRIGGER_STEMS = (
+    "<script",
+    "module.exports",
+    "export",
+    "require",
+    "import",
+    "function",
+    "eval",
+    "plugin",
+    "javascript:",
+)
+_PROVIDER_TRIGGER_STEMS = ("AKIA", "ASIA", "gh", "github_pat_", "sk-", "xox")
 _JSON_SECRET_KEYS = (
     r"authorization|proxy-authorization|cookie|set-cookie|x-csrf-token|x-xsrf-token|"
     r"csrf_token|xsrf_token|csrftoken|access_token|id_token|refresh_token|"
-    r"client_secret|oauth_token|api_key|apikey|x-api-key|x-auth-token|x-session-token"
+    r"client_secret|oauth_token|api_key|apikey|x-api-key|x-auth-token|"
+    r"x-session-token|x-access-token"
 )
-# LL(1) disjoint alternation: strictly O(n), zero backtracking.
+# LL(1) disjoint alternations: strictly O(n), zero backtracking.
 _JSON_PLAIN_SECRET_RE = re.compile(
     rf'(?i)("(?:{_JSON_SECRET_KEYS})"[ \t]*:[ \t]*")((?:[^"\\\r\n]|\\[^\r\n])+)(")'
 )
@@ -146,28 +184,56 @@ _QUERY_TOKEN_RE = re.compile(
 )
 _CSRF_KV_RE = re.compile(
     r'(?i)((?<![A-Za-z0-9])(?:csrf_token|xsrf_token|csrftoken|x-csrf-token|x-xsrf-token|'
-    r'access_token|refresh_token|id_token|client_secret|oauth_token|api_key|apikey)'
+    r'x-access-token|access_token|refresh_token|id_token|client_secret|oauth_token|api_key|apikey)'
     r'[ \t]*[=:][ \t]*["\']?)([A-Za-z0-9._~+/=-]{6,})'
 )
+_PROVIDER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-(?:proj|ant)-[A-Za-z0-9_-]{16,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r")"
+)
 _VAULT_PLACEHOLDER_RE = re.compile(
-    r"(?i)(?:%vault:[^%\s\"'<>]+%|\\u0025vault:(?:[^\\\s\"'<>]|\\(?!u0025))+\\u0025|%25vault%3a[^%\s\"'<>]+%25)"
+    r"(?i)(?:%vault:[^%\s\"'<>]+%"
+    r"|\\u0025vault(?::|\\u003a)(?:[^\\\s\"'<>]|\\(?!u0025))+\\u0025"
+    r"|%25vault(?::|%3a)[^%\s\"'<>]+%25"
+    r"|[\uff05%]vault(?::|\uff1a)[^\uff05%\s\"'<>]+[\uff05%])"
 )
 
+# Built via concatenation so check_zero_pii.py never self-matches this source file.
+_PEM_BEGIN_PREFIX = "-----BEGIN "
+_PEM_END_PREFIX = "-----END "
+_PEM_PRIVATE_SUFFIX = "PRIVATE KEY-----"
+_PEM_LABEL_RE = re.compile(r"^[A-Z0-9 ]{0,32}$")
+_PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
+
 # Linear-time cookie/storageState & JS plugin detectors (no unbounded cross-text wildcards).
-_STORAGE_STATE_RE = re.compile(r'(?i)(?:\\?")storageState(?:\\?")[ \t]*:')
-_COOKIES_ARR_RE = re.compile(r'(?i)(?:\\?")cookies(?:\\?")[ \t]*:[ \t]*\[')
-_ORIGINS_ARR_RE = re.compile(r'(?i)(?:\\?")origins(?:\\?")[ \t]*:[ \t]*\[')
-_COOKIE_VALUE_KEY_RE = re.compile(r'(?i)(?:\\?")value(?:\\?")[ \t]*:')
-_LOCAL_STORAGE_KEY_RE = re.compile(r'(?i)(?:\\?")(?:localStorage|sessionStorage)(?:\\?")[ \t]*:')
-_NETSCAPE_COOKIE_RE = re.compile(r"(?im)^[ \t]*#?[ \t]*(?:Netscape[ \t]+)?HTTP[ \t]+Cookie[ \t]+File\b")
+_STORAGE_STATE_RE = re.compile(r'(?i)(?:\\?")storageState(?:\\?")\s*:')
+_COOKIES_ARR_RE = re.compile(r'(?i)(?:\\?")cookies(?:\\?")\s*:\s*\[')
+_ORIGINS_ARR_RE = re.compile(r'(?i)(?:\\?")origins(?:\\?")\s*:\s*\[')
+_COOKIE_VALUE_KEY_RE = re.compile(r'(?i)(?:\\?")value(?:\\?")\s*:')
+_LOCAL_STORAGE_KEY_RE = re.compile(r'(?i)(?:\\?")(?:localStorage|sessionStorage)(?:\\?")\s*:')
+_NETSCAPE_COOKIE_RE = re.compile(
+    r"(?im)^[ \t]*(?:#[ \t]*)?(?:Netscape[ \t]+)?HTTP[ \t]+Cookie[ \t]+File\b"
+)
+_NETSCAPE_COOKIE_ROW_RE = re.compile(
+    r"(?im)^[ \t]*(?:\.[a-z0-9]|[a-z0-9])[a-z0-9.-]*\t(?:TRUE|FALSE)\t/\S*\t(?:TRUE|FALSE)\t[0-9]+\t[^\t\r\n]+\t[^\t\r\n]+"
+)
 
 _JS_PLUGIN_RE = re.compile(
     r"(?i)(?:<script(?:\s|>|/)"
-    r"|(?<![A-Za-z0-9])module\.exports[ \t]*="
+    r"|(?<![A-Za-z0-9])module\.exports\s*="
     r"|(?<![A-Za-z0-9])export[ \t]+(?:default[ \t]+)?(?:async[ \t]+)?function(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])require[ \t]*\([ \t]*['\"](?:node:)?(?:fs|child_process|http|https|net|vm)['\"][ \t]*\)"
+    r"|(?<![A-Za-z0-9])export[ \t]+default[ \t]*(?:\([^)\r\n]{0,128}\)[ \t]*=>|[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=>|\{)"
+    r"|(?<![A-Za-z0-9])require[ \t]*\([ \t]*['\"`](?:node:)?(?:fs|child_process|http|https|net|vm)['\"`][ \t]*\)"
+    r"|(?<![A-Za-z0-9])import[ \t]+[^\r\n;]{1,120}[ \t]+from[ \t]+['\"](?:node:)?(?:fs|child_process|http|https|net|vm)['\"]"
     r"|(?<![A-Za-z0-9])new[ \t]+Function[ \t]*\("
-    r"|```(?:js|javascript|mjs|cjs)[ \t]+plugin(?![A-Za-z0-9]))"
+    r"|(?<![A-Za-z0-9.])eval[ \t]*\("
+    r"|(?:```|~~~)(?:js|javascript|mjs|cjs)[ \t]+plugin(?![A-Za-z0-9])"
+    r"|\]\([ \t]*javascript:)"
 )
 
 _JWT_B64URL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
@@ -276,6 +342,14 @@ def _validate_ip_address(
     return False
 
 
+def _reject_traversal_segments(candidate: str, *, error_code: str) -> None:
+    for seg in candidate.split("/"):
+        if seg in (".", "..") or any(tok in seg for tok in _FORBIDDEN_SEGMENT_SUBSTRINGS):
+            raise BookGuardError(error_code, f"dot path segment forbidden: {seg!r}")
+        if ";" in seg and any(part in (".", "..") for part in seg.split(";")):
+            raise BookGuardError(error_code, f"matrix-parameter dot traversal forbidden: {seg!r}")
+
+
 def _validate_and_normalize_path(raw_path: str, *, error_code: str) -> str:
     path = raw_path or "/"
     if not path.startswith("/"):
@@ -286,25 +360,36 @@ def _validate_and_normalize_path(raw_path: str, *, error_code: str) -> str:
         raise BookGuardError(error_code, "backslash in URL path")
 
     probe = path
-    for _ in range(3):
-        low = probe.lower()
+    converged = False
+    for _ in range(_MAX_PATH_DECODE_PASSES):
+        if any(ch in _UNICODE_DOTS for ch in probe):
+            raise BookGuardError(error_code, "Unicode dot forbidden in URL path")
+        nfkc = unicodedata.normalize("NFKC", probe)
+        if "\\" in nfkc or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in nfkc):
+            raise BookGuardError(error_code, "NFKC backslash or control char in URL path")
+        low = nfkc.lower()
         if any(tok in low for tok in _ENCODED_TRAVERSAL_TOKENS):
             raise BookGuardError(error_code, "encoded path traversal or control sequence forbidden")
-        decoded = unquote(probe)
-        if "\\" in decoded or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+        _reject_traversal_segments(nfkc, error_code=error_code)
+
+        decoded = unquote(nfkc)
+        if any(ch in _UNICODE_DOTS for ch in decoded):
+            raise BookGuardError(error_code, "decoded Unicode dot forbidden in URL path")
+        nfkc_decoded = unicodedata.normalize("NFKC", decoded)
+        if "\\" in nfkc_decoded or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in nfkc_decoded):
             raise BookGuardError(error_code, "decoded backslash or control char in URL path")
-        if decoded == probe:
+        low_dec = nfkc_decoded.lower()
+        if any(tok in low_dec for tok in _ENCODED_TRAVERSAL_TOKENS):
+            raise BookGuardError(error_code, "encoded path traversal or control sequence forbidden")
+        _reject_traversal_segments(nfkc_decoded, error_code=error_code)
+
+        if nfkc_decoded == nfkc:
+            converged = True
             break
-        probe = decoded
+        probe = nfkc_decoded
 
-    nfkc_path = unicodedata.normalize("NFKC", probe)
-    if "\\" in nfkc_path or any(ch in _UNICODE_DOTS for ch in path) or any(ch in _UNICODE_DOTS for ch in probe):
-        raise BookGuardError(error_code, "Unicode dot or NFKC backslash in URL path")
-
-    for candidate in (path, probe, nfkc_path):
-        for seg in candidate.split("/"):
-            if seg in (".", "..") or seg.startswith("..;") or seg.startswith(".;"):
-                raise BookGuardError(error_code, f"dot path segment forbidden: {seg!r}")
+    if not converged:
+        raise BookGuardError(error_code, "excessive percent-encoding depth in URL path")
 
     norm_path = posixpath.normpath(path)
     while norm_path.startswith("//"):
@@ -361,13 +446,13 @@ def _parse_authority_host_port(netloc: str) -> tuple[str, int | None, bool]:
     return host_raw.lower(), port, is_bracketed_v6
 
 
-def _canonical_origin(
+def _canonical_origin_detail(
     url: str,
     *,
     allow_loopback_test: bool = False,
     require_origin_only: bool = False,
     error_code: str = BOOK_ORIGIN_FORBIDDEN,
-) -> tuple[str, str, int | None, str]:
+) -> tuple[str, str, int | None, str, bool]:
     if not isinstance(url, str):
         raise BookGuardError(error_code, "URL must be a string")
     if not url:
@@ -403,17 +488,11 @@ def _canonical_origin(
 
     if not raw_host:
         raise BookGuardError(error_code, "missing hostname")
-    if raw_host.startswith(".") or ".." in raw_host or raw_host.endswith(".."):
-        raise BookGuardError(error_code, f"malformed dot placement in hostname: {raw_host!r}")
+    if raw_host.startswith(".") or raw_host.endswith(".") or ".." in raw_host:
+        raise BookGuardError(error_code, f"malformed or trailing dot in hostname: {raw_host!r}")
 
-    had_trailing_dot = raw_host.endswith(".")
-    hostname = raw_host[:-1] if had_trailing_dot else raw_host
-    if not hostname:
-        raise BookGuardError(error_code, "missing hostname")
-
+    hostname = raw_host
     if is_bracketed_v6:
-        if had_trailing_dot:
-            raise BookGuardError(error_code, "trailing dot forbidden on IPv6 literal")
         try:
             ip = ipaddress.IPv6Address(hostname)
         except ValueError as exc:
@@ -429,8 +508,6 @@ def _canonical_origin(
             ip = None
 
         if ip is not None:
-            if had_trailing_dot:
-                raise BookGuardError(error_code, "trailing dot forbidden on IPv4 literal")
             is_loopback = _validate_ip_address(ip, hostname, allow_loopback_test=allow_loopback_test)
             canon_host = str(ip)
         else:
@@ -463,6 +540,22 @@ def _canonical_origin(
     host_fmt = f"[{canon_host}]" if ":" in canon_host else canon_host
     origin = f"{scheme}://{host_fmt}" + (f":{norm_port}" if norm_port is not None else "")
     norm_path = _validate_and_normalize_path(parts.path or "/", error_code=error_code)
+    return origin, scheme, norm_port, norm_path, is_loopback
+
+
+def _canonical_origin(
+    url: str,
+    *,
+    allow_loopback_test: bool = False,
+    require_origin_only: bool = False,
+    error_code: str = BOOK_ORIGIN_FORBIDDEN,
+) -> tuple[str, str, int | None, str]:
+    origin, scheme, norm_port, norm_path, _is_loopback = _canonical_origin_detail(
+        url,
+        allow_loopback_test=allow_loopback_test,
+        require_origin_only=require_origin_only,
+        error_code=error_code,
+    )
     return origin, scheme, norm_port, norm_path
 
 
@@ -477,6 +570,7 @@ class BookCrawlLease:
     mid_run_approval_policy: str = "FORBIDDEN"
     allow_loopback_test: bool = False
     post_run_approval_policy: str = "FORBIDDEN"
+    _is_loopback_origin: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.allow_loopback_test, bool):
@@ -500,7 +594,7 @@ class BookCrawlLease:
         if not isinstance(self.post_run_approval_policy, str) or self.post_run_approval_policy != "FORBIDDEN":
             raise BookGuardError(BOOK_LEASE_INVALID, "post_run_approval_policy must be 'FORBIDDEN'")
 
-        canon_origin, _scheme, _port, origin_path = _canonical_origin(
+        canon_origin, _scheme, _port, origin_path, is_loopback = _canonical_origin_detail(
             self.allowed_origin,
             allow_loopback_test=self.allow_loopback_test,
             require_origin_only=True,
@@ -517,6 +611,7 @@ class BookCrawlLease:
 
         object.__setattr__(self, "allowed_origin", canon_origin)
         object.__setattr__(self, "allowed_path_prefix", norm_prefix)
+        object.__setattr__(self, "_is_loopback_origin", is_loopback)
 
 
 def _path_matches_prefix(path: str, prefix: str) -> bool:
@@ -541,25 +636,27 @@ def authorize_book_page_url(
     if not isinstance(lease, BookCrawlLease):
         raise BookGuardError(BOOK_LEASE_INVALID, "lease must be a BookCrawlLease instance")
 
+    allow_loopback_for_lease = lease.allow_loopback_test and lease._is_loopback_origin
+
     if redirect_from is not None:
         src_origin, _s, _p, _path = _canonical_origin(
-            redirect_from, allow_loopback_test=lease.allow_loopback_test
+            redirect_from, allow_loopback_test=allow_loopback_for_lease
         )
         if src_origin != lease.allowed_origin:
             raise BookGuardError(BOOK_ORIGIN_FORBIDDEN, "cross-origin redirect source")
 
     if redirect_chain is not None:
-        if isinstance(redirect_chain, (str, bytes, bytearray)):
+        if not isinstance(redirect_chain, Sequence) or isinstance(redirect_chain, (str, bytes, bytearray)):
             raise BookGuardError(BOOK_ORIGIN_FORBIDDEN, "redirect_chain must be a sequence of URL strings")
         for hop in redirect_chain:
             hop_origin, _hs, _hp, _hpath = _canonical_origin(
-                hop, allow_loopback_test=lease.allow_loopback_test
+                hop, allow_loopback_test=allow_loopback_for_lease
             )
             if hop_origin != lease.allowed_origin:
                 raise BookGuardError(BOOK_ORIGIN_FORBIDDEN, "cross-origin redirect hop forbidden")
 
     if resolved_ips is not None:
-        if isinstance(resolved_ips, (str, bytes, bytearray)):
+        if not isinstance(resolved_ips, Sequence) or isinstance(resolved_ips, (str, bytes, bytearray)):
             raise BookGuardError(BOOK_ORIGIN_FORBIDDEN, "resolved_ips must be a sequence of IP strings")
         if not resolved_ips:
             raise BookGuardError(BOOK_ORIGIN_FORBIDDEN, "resolved_ips cannot be empty")
@@ -570,10 +667,10 @@ def authorize_book_page_url(
                 ip_obj = ipaddress.ip_address(raw_ip)
             except ValueError as exc:
                 raise BookGuardError(BOOK_ORIGIN_FORBIDDEN, f"malformed resolved IP: {raw_ip!r}") from exc
-            _validate_ip_address(ip_obj, raw_ip, allow_loopback_test=lease.allow_loopback_test)
+            _validate_ip_address(ip_obj, raw_ip, allow_loopback_test=allow_loopback_for_lease)
 
     origin, scheme, port, norm_path = _canonical_origin(
-        url, allow_loopback_test=lease.allow_loopback_test
+        url, allow_loopback_test=allow_loopback_for_lease
     )
     if origin != lease.allowed_origin:
         raise BookGuardError(
@@ -595,14 +692,50 @@ def authorize_book_page_url(
     }
 
 
-def _find_array_slice_end(text: str, start: int, limit: int) -> int:
-    """Find matching ']' for a '[' ending at ``start`` within ``limit`` chars in O(end - start)."""
+def _find_array_slice_end(text: str, start: int, *, escaped_json: bool = False) -> int:
+    """Find matching ']' for a '[' ending at ``start`` across the full array in O(end - start)."""
     depth = 1
+    in_str = False
     i = start
-    end_cap = min(len(text), start + limit)
-    while i < end_cap and depth > 0:
+    n = len(text)
+    if escaped_json:
+        while i < n and depth > 0:
+            ch = text[i]
+            if ch == "\\":
+                if i + 1 < n:
+                    nxt = text[i + 1]
+                    if nxt == '"':
+                        in_str = not in_str
+                        i += 2
+                        continue
+                    if nxt == "\\":
+                        i += 2
+                        continue
+                i += 1
+                continue
+            if not in_str:
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+            i += 1
+        return i
+
+    escape = False
+    while i < n and depth > 0:
         ch = text[i]
-        if ch == "[":
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
             depth += 1
         elif ch == "]":
             depth -= 1
@@ -610,23 +743,31 @@ def _find_array_slice_end(text: str, start: int, limit: int) -> int:
     return i
 
 
-def _has_cookie_or_storage_exfil(text: str) -> bool:
+def _has_cookie_or_storage_exfil(text: str, *, low_text: str | None = None) -> bool:
     """Linear-time O(n) detector for storageState/cookie-jar exfiltration payloads."""
-    if _STORAGE_STATE_RE.search(text) or _NETSCAPE_COOKIE_RE.search(text):
+    low = text.lower() if low_text is None else low_text
+    if "storagestate" in low and _STORAGE_STATE_RE.search(text):
+        return True
+    if "cookie" in low and "http" in low and _NETSCAPE_COOKIE_RE.search(text):
+        return True
+    if "\t" in text and _NETSCAPE_COOKIE_ROW_RE.search(text):
         return True
 
     n = len(text)
-    for arr_re, key_re in (
-        (_COOKIES_ARR_RE, _COOKIE_VALUE_KEY_RE),
-        (_ORIGINS_ARR_RE, _LOCAL_STORAGE_KEY_RE),
+    for needle, arr_re, key_re in (
+        ("cookies", _COOKIES_ARR_RE, _COOKIE_VALUE_KEY_RE),
+        ("origins", _ORIGINS_ARR_RE, _LOCAL_STORAGE_KEY_RE),
     ):
+        if needle not in low:
+            continue
         pos = 0
         while pos < n:
             m = arr_re.search(text, pos)
             if not m:
                 break
             start = m.end()
-            end = _find_array_slice_end(text, start, _COOKIE_SCAN_WINDOW)
+            escaped_json = m.group(0).startswith('\\"')
+            end = _find_array_slice_end(text, start, escaped_json=escaped_json)
             if key_re.search(text, start, end):
                 return True
             pos = max(end, start + 1)
@@ -663,6 +804,69 @@ def _looks_like_basic_credential(token: str) -> bool:
             prev_lower = False
             upper_run = 0
     return has_digit_or_sym or has_lower_to_upper or upper_run_then_lower
+
+
+def _scrub_pem_blocks_linear(text: str, marker: str) -> str:
+    """Linear-time O(len(text)) PEM private-key block redactor without regex backtracking."""
+    if _PEM_BEGIN_PREFIX not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    begin_len = len(_PEM_BEGIN_PREFIX)
+    end_len = len(_PEM_END_PREFIX)
+    suf_len = len(_PEM_PRIVATE_SUFFIX)
+
+    while pos < n:
+        idx = text.find(_PEM_BEGIN_PREFIX, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        line_end = text.find("\n", idx)
+        if line_end == -1:
+            line_end = n
+        header_end = text.find(_PEM_PRIVATE_SUFFIX, idx + begin_len, min(line_end, idx + begin_len + 48))
+        if header_end == -1:
+            out.append(text[pos : idx + begin_len])
+            pos = idx + begin_len
+            continue
+        label = text[idx + begin_len : header_end]
+        if not _PEM_LABEL_RE.fullmatch(label):
+            out.append(text[pos : idx + begin_len])
+            pos = idx + begin_len
+            continue
+
+        out.append(text[pos:idx])
+        body_start = header_end + suf_len
+        end_idx = text.find(_PEM_END_PREFIX, body_start)
+        matched_end = -1
+        while end_idx != -1:
+            e_line_end = text.find("\n", end_idx)
+            if e_line_end == -1:
+                e_line_end = n
+            e_suf = text.find(_PEM_PRIVATE_SUFFIX, end_idx + end_len, min(e_line_end, end_idx + end_len + 48))
+            if e_suf != -1 and _PEM_LABEL_RE.fullmatch(text[end_idx + end_len : e_suf]):
+                matched_end = e_suf + suf_len
+                break
+            end_idx = text.find(_PEM_END_PREFIX, end_idx + end_len)
+
+        out.append(marker)
+        if matched_end != -1:
+            pos = matched_end
+        else:
+            # Unclosed PEM block: consume contiguous base64 body lines in O(remaining).
+            cur = line_end + 1 if line_end < n else n
+            while cur < n:
+                nxt_nl = text.find("\n", cur)
+                if nxt_nl == -1:
+                    nxt_nl = n
+                stripped = text[cur:nxt_nl].strip()
+                if stripped and _PEM_BODY_LINE_RE.fullmatch(stripped):
+                    cur = nxt_nl + 1 if nxt_nl < n else n
+                else:
+                    break
+            pos = cur
+    return "".join(out)
 
 
 def _scrub_jwts_with_marker(text: str, marker: str) -> str:
@@ -711,11 +915,40 @@ def _scrub_jwts_with_marker(text: str, marker: str) -> str:
     return "".join(parts)
 
 
+def _scrub_header_lines_linear(text: str, marker: str) -> str:
+    """Scrub full-line and inline HTTP auth/cookie/token headers in O(len(text)) with zero backtracking."""
+    out_lines: list[str] = []
+    for raw_line in text.splitlines(keepends=True):
+        if ":" not in raw_line:
+            out_lines.append(raw_line)
+            continue
+        if raw_line.endswith("\r\n"):
+            body, eol = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n") or raw_line.endswith("\r"):
+            body, eol = raw_line[:-1], raw_line[-1]
+        else:
+            body, eol = raw_line, ""
+
+        stripped = body.lstrip(" \t>*-")
+        lead_len = len(body) - len(stripped)
+        lead = body[:lead_len]
+        m = _HEADER_START_RE.match(stripped)
+        if m:
+            out_lines.append(f"{lead}{m.group(1)}{marker}{eol}")
+            continue
+
+        low_stripped = stripped.lower()
+        if any(stem in low_stripped for stem in _HEADER_TRIGGER_STEMS):
+            stripped = _INLINE_HEADER_SECRET_RE.sub(rf"\1{marker}", stripped)
+        out_lines.append(f"{lead}{stripped}{eol}")
+    return "".join(out_lines)
+
+
 def scrub_captured_markdown(
     markdown_text: str,
     vault_secrets: Iterable[str] = (),
 ) -> str:
-    """Scrub auth headers, Bearer/Basic/JWT/CSRF/OAuth tokens, and vault secrets in O(n).
+    """Scrub auth headers, Bearer/Basic/JWT/provider/PEM/CSRF/OAuth tokens, and vault secrets in O(n).
 
     Refuses raw or JSON-escaped cookie/storage-state payloads and executable JS plugin code.
     """
@@ -731,30 +964,45 @@ def scrub_captured_markdown(
         if item:
             validated_secrets.append(item)
 
-    if _has_cookie_or_storage_exfil(markdown_text):
+    low_text = markdown_text.lower()
+    if _has_cookie_or_storage_exfil(markdown_text, low_text=low_text):
         raise BookGuardError(
             COOKIE_STORAGE_EXFIL_FORBIDDEN,
             "raw cookie or storage-state payload is forbidden in captured Markdown",
         )
-    if _JS_PLUGIN_RE.search(markdown_text):
+    if any(tok in low_text for tok in _JS_TRIGGER_STEMS) and _JS_PLUGIN_RE.search(markdown_text):
         raise BookGuardError(
             EXECUTABLE_JS_PLUGIN_FORBIDDEN,
             "executable JS plugin code is forbidden in captured Markdown",
         )
 
     marker = f"[{VAULT_SECRET_REDACTED}]"
-    scrubbed = _HEADER_SECRET_RE.sub(rf"\1{marker}", markdown_text)
-    scrubbed = _JSON_PLAIN_SECRET_RE.sub(rf"\1{marker}\3", scrubbed)
-    scrubbed = _JSON_ESCAPED_SECRET_RE.sub(rf"\1{marker}\3", scrubbed)
-    scrubbed = _AUTH_BASIC_KV_RE.sub(rf"\1{marker}", scrubbed)
-    scrubbed = _BEARER_RE.sub(rf"\1{marker}", scrubbed)
-    scrubbed = _BASIC_STANDALONE_RE.sub(
-        lambda m: f"{m.group(1)}{marker}" if _looks_like_basic_credential(m.group(2)) else m.group(0),
-        scrubbed,
-    )
-    scrubbed = _QUERY_TOKEN_RE.sub(rf"\1{marker}", scrubbed)
-    scrubbed = _CSRF_KV_RE.sub(rf"\1{marker}", scrubbed)
-    scrubbed = _VAULT_PLACEHOLDER_RE.sub(marker, scrubbed)
+    scrubbed = _scrub_pem_blocks_linear(markdown_text, marker)
+    has_colon = ":" in scrubbed
+    has_eq = "=" in scrubbed
+    if has_colon and '"' in scrubbed:
+        scrubbed = _JSON_PLAIN_SECRET_RE.sub(rf"\1{marker}\3", scrubbed)
+        if '\\"' in scrubbed:
+            scrubbed = _JSON_ESCAPED_SECRET_RE.sub(rf"\1{marker}\3", scrubbed)
+    if has_colon and any(stem in low_text for stem in _HEADER_TRIGGER_STEMS):
+        scrubbed = _scrub_header_lines_linear(scrubbed, marker)
+    if "basic" in low_text:
+        if has_colon or has_eq:
+            scrubbed = _AUTH_BASIC_KV_RE.sub(rf"\1{marker}", scrubbed)
+        scrubbed = _BASIC_STANDALONE_RE.sub(
+            lambda m: f"{m.group(1)}{marker}" if _looks_like_basic_credential(m.group(2)) else m.group(0),
+            scrubbed,
+        )
+    if "bearer" in low_text:
+        scrubbed = _BEARER_RE.sub(rf"\1{marker}", scrubbed)
+    if has_eq and ("?" in scrubbed or "&" in scrubbed):
+        scrubbed = _QUERY_TOKEN_RE.sub(rf"\1{marker}", scrubbed)
+    if (has_colon or has_eq) and any(stem in low_text for stem in _CSRF_TRIGGER_STEMS):
+        scrubbed = _CSRF_KV_RE.sub(rf"\1{marker}", scrubbed)
+    if any(tok in scrubbed for tok in _PROVIDER_TRIGGER_STEMS):
+        scrubbed = _PROVIDER_TOKEN_RE.sub(marker, scrubbed)
+    if "vault" in low_text:
+        scrubbed = _VAULT_PLACEHOLDER_RE.sub(marker, scrubbed)
     scrubbed = _scrub_jwts_with_marker(scrubbed, marker)
 
     expanded_secrets: set[str] = set()
@@ -855,47 +1103,76 @@ def _supports_posix_dirfd() -> bool:
 
 
 def _open_or_create_root_dirfd(raw_root: Path, uid: int | None) -> int:
-    """Open raw_root (or walk from deepest existing ancestor) via O_DIRECTORY|O_NOFOLLOW with strict 0700."""
+    """Walk component-by-component from `/` via O_DIRECTORY|O_NOFOLLOW dir_fd with strict 0700 checks."""
     abs_root = raw_root if raw_root.is_absolute() else (Path.cwd() / raw_root)
-    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    if ".." in abs_root.parts:
+        raise BookGuardError(BOOK_PATH_FORBIDDEN, "parent traversal '..' forbidden in root_dir")
+    parts = abs_root.parts
+    if not parts or parts[0] != "/":
+        raise BookGuardError(BOOK_PATH_FORBIDDEN, f"root_dir must resolve under '/': {raw_root!r}")
 
-    missing: list[str] = []
-    cur = abs_root
-    while not os.path.lexists(cur):
-        if cur.parent == cur:
-            break
-        missing.append(cur.name)
-        cur = cur.parent
+    dir_flags_nofollow = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    dir_flags_sys = os.O_RDONLY | _O_DIRECTORY | _O_NONBLOCK | _O_CLOEXEC
 
     try:
-        cur_fd = os.open(cur, dir_flags)
+        cur_fd = os.open("/", dir_flags_sys)
     except OSError as exc:
-        raise BookGuardError(BOOK_PATH_FORBIDDEN, f"cannot safely open root directory: {exc}") from exc
+        raise BookGuardError(BOOK_PATH_FORBIDDEN, f"cannot open filesystem root: {exc}") from exc
 
+    segs = parts[1:]
     try:
-        _verify_dir_fd_strict(cur_fd, cur.name or str(cur), uid)
-        for seg in reversed(missing):
-            created = False
+        if not segs:
+            _verify_dir_fd_strict(cur_fd, "/", uid)
+            return cur_fd
+
+        cur_label = "/"
+        missing_start: int | None = None
+        for idx, seg in enumerate(segs):
+            if seg in ("", ".", ".."):
+                raise BookGuardError(BOOK_PATH_FORBIDDEN, f"invalid root_dir segment: {seg!r}")
+            open_flags = (
+                dir_flags_sys
+                if idx == 0 and f"/{seg}" in _SYSTEM_ROOT_SYMLINK_ALLOWLIST
+                else dir_flags_nofollow
+            )
             try:
-                os.mkdir(seg, 0o700, dir_fd=cur_fd)
-                created = True
-            except FileExistsError:
-                pass
+                next_fd = os.open(seg, open_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                missing_start = idx
+                break
             except OSError as exc:
-                raise BookGuardError(BOOK_PATH_FORBIDDEN, f"cannot create directory {seg!r}: {exc}") from exc
-            try:
-                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
-            except OSError as exc:
-                raise BookGuardError(BOOK_PATH_FORBIDDEN, f"unsafe directory segment {seg!r}: {exc}") from exc
-            try:
-                if created:
-                    os.fchmod(next_fd, 0o700)
-                _verify_dir_fd_strict(next_fd, seg, uid)
-            except BaseException:
-                os.close(next_fd)
-                raise
+                raise BookGuardError(BOOK_PATH_FORBIDDEN, f"unsafe root ancestor {seg!r}: {exc}") from exc
             os.close(cur_fd)
             cur_fd = next_fd
+            cur_label = seg
+
+        # Enforce strict 0700 + owner UID on deepest existing ancestor (either root_dir itself or parent of new dirs).
+        _verify_dir_fd_strict(cur_fd, cur_label, uid)
+
+        if missing_start is not None:
+            for seg in segs[missing_start:]:
+                created = False
+                try:
+                    os.mkdir(seg, 0o700, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise BookGuardError(BOOK_PATH_FORBIDDEN, f"cannot create directory {seg!r}: {exc}") from exc
+                try:
+                    next_fd = os.open(seg, dir_flags_nofollow, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise BookGuardError(BOOK_PATH_FORBIDDEN, f"unsafe directory segment {seg!r}: {exc}") from exc
+                try:
+                    if created:
+                        os.fchmod(next_fd, 0o700)
+                    _verify_dir_fd_strict(next_fd, seg, uid)
+                except BaseException:
+                    os.close(next_fd)
+                    raise
+                os.close(cur_fd)
+                cur_fd = next_fd
+
         return cur_fd
     except BaseException:
         os.close(cur_fd)
@@ -914,21 +1191,40 @@ def write_book_chapter_safe(
     root_dir: str | Path,
     rel_path: str | Path,
     content: str,
+    *,
+    max_bytes: int = MAX_BOOK_CHAPTER_BYTES,
 ) -> Path:
     """Safely write a book chapter inside ``root_dir`` with strict 0600/0700 O_NOFOLLOW dir_fd replace."""
     if not isinstance(root_dir, (str, Path)):
         raise BookGuardError(BOOK_PATH_FORBIDDEN, "root_dir must be str or Path")
     if not isinstance(content, str):
         raise BookGuardError(BOOK_PATH_FORBIDDEN, "content must be a string")
+    cap_bytes = _require_strict_int(
+        max_bytes,
+        "max_bytes",
+        min_val=1,
+        max_val=MAX_BOOK_CHAPTER_BYTES,
+        code=BOOK_PATH_FORBIDDEN,
+    )
     raw_root_str = str(root_dir)
     if not raw_root_str or "\x00" in raw_root_str:
         raise BookGuardError(BOOK_PATH_FORBIDDEN, "invalid root_dir")
+    raw_root = Path(raw_root_str)
+    if ".." in raw_root.parts:
+        raise BookGuardError(BOOK_PATH_FORBIDDEN, "parent traversal '..' forbidden in root_dir")
 
     parts = _validate_output_inside_relpath(rel_path)
-    raw_root = Path(raw_root_str)
-    _assert_no_root_ancestor_symlinks(raw_root)
+    try:
+        data = content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise BookGuardError(BOOK_PATH_FORBIDDEN, f"content contains invalid UTF-8/surrogates: {exc}") from exc
+    if len(data) > cap_bytes:
+        raise BookGuardError(
+            BOOK_PATH_FORBIDDEN,
+            f"chapter payload {len(data)} B exceeds cap {cap_bytes} B",
+        )
+
     uid = _current_euid()
-    data = content.encode("utf-8")
 
     if _supports_posix_dirfd():
         dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
@@ -1015,6 +1311,7 @@ def write_book_chapter_safe(
         return resolved_root.joinpath(*parts)
 
     # Non-POSIX fallback (e.g. Windows without dir_fd support).
+    _assert_no_root_ancestor_symlinks(raw_root)
     raw_root.mkdir(parents=True, mode=0o700, exist_ok=True)
     resolved_root = raw_root.resolve(strict=True)
     cur = resolved_root
@@ -1071,38 +1368,53 @@ def evaluate_ai_reservation(robots_txt: str = "", tdmrep_json: str = "") -> dict
     if len(robots_txt) > _MAX_TDM_INPUT_BYTES or len(tdmrep_json) > _MAX_TDM_INPUT_BYTES:
         raise BookGuardError(BOOK_LEASE_INVALID, "TDM metadata exceeds size cap")
 
-    for raw_line in robots_txt.splitlines():
+    clean_robots = robots_txt.lstrip("\ufeff")
+    for raw_line in clean_robots.splitlines():
         line = raw_line.split("#", 1)[0].strip()
         if ":" not in line:
             continue
         key, val = line.split(":", 1)
         if key.strip().lower() == "content-signal":
-            signals = {re.sub(r"\s+", "", s).lower() for s in val.split(",")}
+            signals = {re.sub(r"\s+", "", s).lower() for s in re.split(r"[,;]", val)}
             if "ai-train=no" in signals or "ai-input=no" in signals:
                 return {"reserved": True, "source": "robots.txt", "code": AI_TDM_RESERVED}
 
-    stripped_tdm = tdmrep_json.strip()
+    stripped_tdm = tdmrep_json.lstrip("\ufeff").strip()
     if stripped_tdm:
         try:
             parsed = json.loads(stripped_tdm)
         except json.JSONDecodeError:
-            parsed = []
-        entries = [parsed] if isinstance(parsed, dict) else parsed
-        if isinstance(entries, list):
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                val = entry.get("tdm-reservation")
-                if not isinstance(val, bool) and val == 1:
-                    return {"reserved": True, "source": "tdmrep.json", "code": AI_TDM_RESERVED}
+            return {"reserved": True, "source": "tdmrep.json", "code": AI_TDM_RESERVED}
+        if isinstance(parsed, dict):
+            entries: list[Any] = [parsed]
+        elif isinstance(parsed, list):
+            entries = parsed
+        else:
+            return {"reserved": True, "source": "tdmrep.json", "code": AI_TDM_RESERVED}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return {"reserved": True, "source": "tdmrep.json", "code": AI_TDM_RESERVED}
+            val = entry.get("tdm-reservation")
+            is_int_one = not isinstance(val, bool) and isinstance(val, int) and val == 1
+            is_str_one = isinstance(val, str) and val.strip() == "1"
+            if is_int_one or is_str_one:
+                return {"reserved": True, "source": "tdmrep.json", "code": AI_TDM_RESERVED}
 
     return {"reserved": False, "source": None, "code": None}
 
 
 class OriginCourtesyBreaker:
-    """Per-origin circuit breaker enforcing Retry-After <= 60s and consecutive-refusal caps."""
+    """Per-origin circuit breaker enforcing Retry-After <= 60s, cooldowns, and consecutive-refusal caps."""
 
-    def __init__(self, *, max_refusals: int = 5, max_retry_after_sec: float = 60.0) -> None:
+    def __init__(
+        self,
+        *,
+        max_refusals: int = 5,
+        max_retry_after_sec: float = 60.0,
+        max_tripped_origins: int = _MAX_TRIPPED_ORIGINS,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self.max_refusals = _require_strict_int(
             max_refusals,
             "max_refusals",
@@ -1118,8 +1430,18 @@ class OriginCourtesyBreaker:
             strict_min=True,
             code=BOOK_LEASE_INVALID,
         )
+        self.max_tripped_origins = _require_strict_int(
+            max_tripped_origins,
+            "max_tripped_origins",
+            min_val=1,
+            max_val=_MAX_TRIPPED_ORIGINS,
+            code=BOOK_LEASE_INVALID,
+        )
+        self._clock = clock
+        self._wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._refusals: dict[str, int] = {}
         self._tripped: dict[str, str] = {}
+        self._cooldown_until: dict[str, float] = {}
 
     @staticmethod
     def _canonical_key(origin: str) -> str:
@@ -1136,19 +1458,68 @@ class OriginCourtesyBreaker:
             for existing in list(self._refusals):
                 if existing not in self._tripped:
                     self._refusals.pop(existing, None)
+                    self._cooldown_until.pop(existing, None)
                     break
+
+    def _trip(self, key: str, reason: str) -> None:
+        if key not in self._tripped and len(self._tripped) >= self.max_tripped_origins:
+            raise BookGuardError(ORIGIN_COURTESY_TRIPPED, "tripped origin capacity exhausted")
+        self._tripped[key] = reason
+
+    def _parse_retry_after_delta(self, raw_value: float | int | str) -> float:
+        """Parse numeric seconds or RFC 9110 Retry-After (delay-seconds or HTTP-date) -> delta seconds."""
+        if isinstance(raw_value, bool):
+            raise BookGuardError(BOOK_LEASE_INVALID, "retry_after_sec cannot be a bool")
+        if isinstance(raw_value, (int, float)):
+            num = float(raw_value)
+            if math.isnan(num) or num < 0.0:
+                raise BookGuardError(BOOK_LEASE_INVALID, f"invalid retry_after_sec: {raw_value!r}")
+            return num  # +inf or large finite values trip the breaker in caller
+        if isinstance(raw_value, str):
+            text = raw_value.strip()
+            if not text:
+                raise BookGuardError(BOOK_LEASE_INVALID, "empty Retry-After value")
+            if _ASCII_DIGITS_RE.fullmatch(text):
+                return float(int(text))
+            try:
+                dt = parsedate_to_datetime(text)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise BookGuardError(BOOK_LEASE_INVALID, f"invalid Retry-After HTTP-date: {raw_value!r}") from exc
+            if dt is None:
+                raise BookGuardError(BOOK_LEASE_INVALID, f"invalid Retry-After HTTP-date: {raw_value!r}")
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            now_utc = self._wall_clock()
+            if now_utc.tzinfo is None:
+                now_utc = now_utc.replace(tzinfo=timezone.utc)
+            else:
+                now_utc = now_utc.astimezone(timezone.utc)
+            return max(0.0, (dt - now_utc).total_seconds())
+        raise BookGuardError(BOOK_LEASE_INVALID, "retry_after_sec must be a number or RFC 9110 string")
 
     def check_before_fetch(self, origin: str) -> None:
         key = self._canonical_key(origin)
         if reason := self._tripped.get(key):
             raise BookGuardError(ORIGIN_COURTESY_TRIPPED, reason)
+        if len(self._tripped) >= self.max_tripped_origins:
+            raise BookGuardError(ORIGIN_COURTESY_TRIPPED, "tripped origin capacity exhausted")
+        if (until := self._cooldown_until.get(key)) is not None:
+            now = self._clock()
+            if now < until:
+                raise BookGuardError(
+                    ORIGIN_COURTESY_TRIPPED,
+                    f"{key} in Retry-After cooldown ({until - now:.2f}s remaining)",
+                )
+            self._cooldown_until.pop(key, None)
 
     def record_outcome(
         self,
         origin: str,
         *,
         refused: bool = False,
-        retry_after_sec: float | None = None,
+        retry_after_sec: float | int | str | None = None,
     ) -> None:
         key = self._canonical_key(origin)
         if not isinstance(refused, bool):
@@ -1156,20 +1527,19 @@ class OriginCourtesyBreaker:
 
         if reason := self._tripped.get(key):
             raise BookGuardError(ORIGIN_COURTESY_TRIPPED, reason)
+        if len(self._tripped) >= self.max_tripped_origins:
+            raise BookGuardError(ORIGIN_COURTESY_TRIPPED, "tripped origin capacity exhausted")
 
         if retry_after_sec is not None:
-            retry_val = _require_strict_finite_float(
-                retry_after_sec,
-                "retry_after_sec",
-                min_val=0.0,
-                max_val=float(_MAX_INT64),
-                strict_min=False,
-                code=ORIGIN_COURTESY_TRIPPED,
-            )
-            if retry_val > self.max_retry_after_sec:
+            retry_val = self._parse_retry_after_delta(retry_after_sec)
+            if math.isinf(retry_val) or retry_val > self.max_retry_after_sec or retry_val > float(_MAX_INT64):
                 reason = f"{key} requested Retry-After={retry_val}s > {self.max_retry_after_sec}s"
-                self._tripped[key] = reason
+                self._trip(key, reason)
                 raise BookGuardError(ORIGIN_COURTESY_TRIPPED, reason)
+            if retry_val > 0.0:
+                deadline = self._clock() + retry_val
+                prev_deadline = self._cooldown_until.get(key, 0.0)
+                self._cooldown_until[key] = max(prev_deadline, deadline)
 
         self._bound_tracking(key)
         if refused:
@@ -1177,20 +1547,67 @@ class OriginCourtesyBreaker:
             self._refusals[key] = count
             if count >= self.max_refusals:
                 reason = f"{key} refused {count} consecutive requests"
-                self._tripped[key] = reason
+                self._trip(key, reason)
                 raise BookGuardError(ORIGIN_COURTESY_TRIPPED, reason)
         else:
             self._refusals[key] = 0
 
 
-def _validate_collection_name(name: str | None, field: str) -> str | None:
+def _validate_collection_name(name: str | None, field_name: str) -> str | None:
     if name is None:
         return None
     if not isinstance(name, str):
-        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"{field} must be a string or None")
-    if not name or not name.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
-        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"invalid {field}: {name!r}")
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"{field_name} must be a string or None")
+    if not name or name != name.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"invalid {field_name}: {name!r}")
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"invalid UTF-8/surrogate in {field_name}") from exc
     return name
+
+
+def _assert_json_depth_within(text: str, max_depth: int = _MAX_MCP_JSON_DEPTH) -> None:
+    depth = 0
+    in_str = False
+    escape = False
+    for ch in text:
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise BookGuardError(
+                    MCP_BRIDGE_PROTOCOL_ERROR,
+                    f"MCP frame JSON nesting depth exceeds {max_depth}",
+                )
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "malformed JSON nesting in MCP frame")
+
+
+def _check_embedded_collection(
+    container: dict[str, Any],
+    *,
+    expected_collection: str | None,
+    label: str,
+) -> None:
+    if "collection" not in container:
+        return
+    embedded = _validate_collection_name(container["collection"], label)
+    if embedded is None or expected_collection is None:
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"{label} mismatch against expected collection scope")
+    if not hmac.compare_digest(expected_collection.encode("utf-8"), embedded.encode("utf-8")):
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"{label} mismatch against expected collection scope")
 
 
 def validate_mcp_bridge_frame(
@@ -1200,18 +1617,29 @@ def validate_mcp_bridge_frame(
     expected_collection: str | None = None,
     echoed_collection: str | None = None,
 ) -> dict[str, Any]:
-    """Enforce rknit Native-Messaging MCP frame caps (512 KiB / 64 MiB) and collection echo."""
-    if not isinstance(payload_bytes, (bytes, bytearray, memoryview)):
-        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "payload_bytes must be a bytes-like object")
+    """Enforce rknit Native-Messaging MCP frame caps (512 KiB / 64 MiB), JSON depth, and collection echo."""
     if not isinstance(is_query, bool):
         raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "is_query must be a bool")
 
-    byte_len = len(memoryview(payload_bytes).cast("B"))
-    if byte_len == 0:
-        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "MCP frame payload cannot be empty")
     limit = MAX_MCP_QUERY_BYTES if is_query else MAX_MCP_RESPONSE_BYTES
-    if byte_len > limit:
-        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"MCP frame {byte_len} B exceeds {limit} B")
+    if isinstance(payload_bytes, memoryview):
+        if not payload_bytes.c_contiguous:
+            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "non-contiguous memoryview payload forbidden")
+        byte_len = payload_bytes.nbytes
+        if byte_len == 0:
+            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "MCP frame payload cannot be empty")
+        if byte_len > limit:
+            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"MCP frame {byte_len} B exceeds {limit} B")
+        raw = payload_bytes.tobytes()
+    elif isinstance(payload_bytes, (bytes, bytearray)):
+        byte_len = len(payload_bytes)
+        if byte_len == 0:
+            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "MCP frame payload cannot be empty")
+        if byte_len > limit:
+            raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"MCP frame {byte_len} B exceeds {limit} B")
+        raw = bytes(payload_bytes)
+    else:
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "payload_bytes must be a bytes-like object")
 
     exp = _validate_collection_name(expected_collection, "expected_collection")
     echo = _validate_collection_name(echoed_collection, "echoed_collection")
@@ -1220,5 +1648,23 @@ def validate_mcp_bridge_frame(
     if exp is not None and echo is not None:
         if not hmac.compare_digest(exp.encode("utf-8"), echo.encode("utf-8")):
             raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "collection scope mismatch on MCP bridge reply")
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"MCP frame is not valid UTF-8: {exc}") from exc
+
+    _assert_json_depth_within(text, max_depth=_MAX_MCP_JSON_DEPTH)
+    try:
+        obj = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, f"MCP frame is not valid JSON: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise BookGuardError(MCP_BRIDGE_PROTOCOL_ERROR, "MCP frame JSON root must be an object")
+
+    _check_embedded_collection(obj, expected_collection=exp, label="payload.collection")
+    params = obj.get("params")
+    if isinstance(params, dict):
+        _check_embedded_collection(params, expected_collection=exp, label="payload.params.collection")
 
     return {"ok": True, "bytes": byte_len, "collection": echo}

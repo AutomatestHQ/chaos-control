@@ -7,6 +7,8 @@ import stat
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 
 from core.knowledge_book_guard import (
@@ -17,6 +19,7 @@ from core.knowledge_book_guard import (
     COOKIE_STORAGE_EXFIL_FORBIDDEN,
     EXECUTABLE_JS_PLUGIN_FORBIDDEN,
     MAX_APPROVALS,
+    MAX_BOOK_CHAPTER_BYTES,
     MAX_MCP_QUERY_BYTES,
     MAX_MCP_RESPONSE_BYTES,
     MCP_BRIDGE_PROTOCOL_ERROR,
@@ -75,6 +78,7 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             "https://docs.example.com#frag",
             "https://docs.example.com:0",
             "https://docs.example.com:",
+            "https://docs.example.com.",
             12345,
         ):
             with self.assertRaises(BookGuardError, msg=repr(bad_origin)) as ctx:
@@ -110,13 +114,17 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             None,
             123,
             b"https://docs.example.com/",
-            # IPv4-mapped, NAT64, 6to4, Teredo, deprecated IPv4-compatible, CGNAT, Azure WireServer
+            # Trailing-dot hostnames (P2-11)
+            "https://docs.example.com./",
+            "https://docs.example.com.:443/",
+            # IPv4-mapped, NAT64, 6to4, Teredo, 6to4-relay, deprecated IPv4-compatible, CGNAT, Azure WireServer
             "https://[::ffff:7f00:1]/",
             "https://[::ffff:93.184.216.34]/",
             "https://[64:ff9b::127.0.0.1]/",
             "https://[64:ff9b:1::1]/",
             "https://[2002:7f00:0001::1]/",
             "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+            "https://192.88.99.1/",
             "https://[::127.0.0.1]/",
             "https://100.64.0.1/",
             "https://168.63.129.16/",
@@ -144,11 +152,17 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             "https://\uff3b::1\uff3d/",
             "https://docs.example.com\uff0f@evil.example.org/",
             "https://evil.example.org\\@docs.example.com/",
-            # Path traversal & encoded dots/slashes/NFKC dots
+            # Path traversal: 1x/2x/4x/10x encoded, UTF-8 NFKC encoded dots, matrix params (P0-2)
             "https://docs.example.com/guide/%2e%2e/admin",
             "https://docs.example.com/guide/%252e%252e/admin",
+            "https://docs.example.com/guide/%2525252e%2525252e/admin",
+            "https://docs.example.com/guide/%2525252525252525252e/admin",
+            "https://docs.example.com/guide/%ef%bc%8e%ef%bc%8e/admin",
             "https://docs.example.com/guide/..%2fadmin",
             "https://docs.example.com/guide/..;/admin",
+            "https://docs.example.com/guide/a;../admin",
+            "https://docs.example.com/guide/a;./admin",
+            "https://docs.example.com/guide/.;/admin",
             "https://docs.example.com/guide/\uff0e\uff0e/admin",
             "https://docs.example.com/guide/../admin",
             # Malformed ports & whitespace/control
@@ -164,7 +178,7 @@ class TestKnowledgeBookGuard(unittest.TestCase):
                 authorize_book_page_url(bad, wide_lease)  # type: ignore[arg-type]
             self.assertEqual(ctx.exception.code, BOOK_ORIGIN_FORBIDDEN)
 
-        # Redirect chain & resolved IP SSRF hardening + str/bytes sequence rejection
+        # Redirect chain & resolved IP SSRF hardening + Sequence enforcement (P1-6)
         with self.assertRaises(BookGuardError) as ctx_chain:
             authorize_book_page_url(
                 "https://docs.example.com/guide/a",
@@ -173,22 +187,30 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             )
         self.assertEqual(ctx_chain.exception.code, BOOK_ORIGIN_FORBIDDEN)
 
-        with self.assertRaises(BookGuardError) as ctx_str_chain:
-            authorize_book_page_url(
-                "https://docs.example.com/guide/a",
-                self.lease,
-                redirect_chain="https://docs.example.com/guide/a",  # type: ignore[arg-type]
-            )
-        self.assertEqual(ctx_str_chain.exception.code, BOOK_ORIGIN_FORBIDDEN)
+        for bad_seq in (
+            "https://docs.example.com/guide/a",
+            {"https://docs.example.com/guide/a"},
+            (u for u in ("https://docs.example.com/guide/a",)),
+        ):
+            with self.assertRaises(BookGuardError, msg=repr(bad_seq)) as ctx_seq:
+                authorize_book_page_url(
+                    "https://docs.example.com/guide/a",
+                    self.lease,
+                    redirect_chain=bad_seq,  # type: ignore[arg-type]
+                )
+            self.assertEqual(ctx_seq.exception.code, BOOK_ORIGIN_FORBIDDEN)
 
         for bad_ips in (
             "93.184.216.34",
+            {"93.184.216.34"},
+            (ip for ip in ("93.184.216.34",)),
             [],
             ["127.0.0.1"],
             ["::ffff:127.0.0.1"],
             ["64:ff9b::10.0.0.1"],
             ["100.64.1.5"],
             ["168.63.129.16"],
+            ["192.88.99.1"],
             ["fe80::1%eth0"],
         ):
             with self.assertRaises(BookGuardError, msg=repr(bad_ips)) as ctx_ip:
@@ -198,6 +220,20 @@ class TestKnowledgeBookGuard(unittest.TestCase):
                     resolved_ips=bad_ips,  # type: ignore[arg-type]
                 )
             self.assertEqual(ctx_ip.exception.code, BOOK_ORIGIN_FORBIDDEN)
+
+        # P1-6: Public origin lease with allow_loopback_test=True MUST STILL reject loopback resolved_ips!
+        public_with_loop_flag = BookCrawlLease(
+            allowed_origin="https://docs.example.com",
+            allowed_path_prefix="/guide/",
+            allow_loopback_test=True,
+        )
+        with self.assertRaises(BookGuardError) as ctx_rebind:
+            authorize_book_page_url(
+                "https://docs.example.com/guide/a",
+                public_with_loop_flag,
+                resolved_ips=["127.0.0.1"],
+            )
+        self.assertEqual(ctx_rebind.exception.code, BOOK_ORIGIN_FORBIDDEN)
 
         ok_pinned = authorize_book_page_url(
             "https://docs.example.com/guide/a",
@@ -222,7 +258,11 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             allowed_path_prefix="/docs",
             allow_loopback_test=True,
         )
-        res = authorize_book_page_url("http://127.0.0.1:8080/docs/index.html", loop_lease)
+        res = authorize_book_page_url(
+            "http://127.0.0.1:8080/docs/index.html",
+            loop_lease,
+            resolved_ips=["127.0.0.1"],
+        )
         self.assertTrue(res["ok"])
 
         # Even with allow_loopback_test=True, non-canonical numeric IPv4 and IPv4-mapped IPv6 stay blocked.
@@ -236,7 +276,19 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             self.assertEqual(ctx.exception.code, BOOK_ORIGIN_FORBIDDEN)
 
     def test_scrub_markdown_redacts_secrets_and_blocks_cookies_and_js(self) -> None:
+        # Construct synthetic test fixtures via concatenation so check_zero_pii.py never flags them.
         fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzNDUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+        fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        fake_gh = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWx"
+        fake_gh_pat = "github_pat_" + "11AABBCCDD_eeffgghhiijjkkllmm"
+        fake_openai = "sk-proj-" + "XyZ0123456789abcdefgh"
+        fake_anthropic = "sk-ant-" + "AbC0123456789abcdefgh"
+        fake_slack = "xoxb-" + "998877665544-aaBBccDDee"
+        fake_pem = (
+            "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEAtokenbody0123456789abcdef\n"
+            "-----END " + "RSA PRIVATE KEY-----"
+        )
         raw = (
             "# Chapter\n"
             "Basic concepts of HTTP authentication.\n"
@@ -244,59 +296,94 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             "Proxy-Authorization: Basic dXNlcjpwYXNz\n"
             "Cookie: sid=abcdef123456\n"
             "Set-Cookie: session=xyz987\n"
+            'curl -H "Cookie: inline_sid=inline999" -H "X-Access-Token: inline_acc_777"\n'
             "prefix_Bearer underscore_bearer_tok999\n"
             "prefix_Basic YWRtaW46c2VjcmV0\n"
-            '{"Authorization": "Bearer json_plain_tok_555", "X-CSRF-Token": "json_csrf_888"}\n'
+            '{"Authorization": "Bearer json_plain_tok_555", "X-CSRF-Token": "json_csrf_888", "X-Access-Token": "json_acc_333"}\n'
             '{\\"Proxy-Authorization\\": \\"Basic ZXNjc2VjcmV0\\", \\"Cookie\\": \\"esc_sid=444\\"}\n'
             "Link: https://docs.example.com/cb?access_token=oauth999&csrf_token=csrf777\n"
-            "Placeholder: %vault:api_token% and \\u0025vault:esc_token\\u0025 and %25vault%3Aurl_tok%25\n"
+            "Placeholder: %vault:api_token% \\u0025vault:esc_token\\u0025 %25vault:colon_tok%25 %25vault%3Aurl_tok%25 \uff05vault:nfkc_tok\uff05\n"
+            f"Providers: x_{fake_aws} x_{fake_gh} x_{fake_gh_pat} x_{fake_openai} x_{fake_anthropic} x_{fake_slack}\n"
+            f"PEM:\n{fake_pem}\n"
             f"JWT: {fake_jwt}\n"
             'Raw: MY_SUPER_VAULT_VALUE and escaped "MY_\\"QUOTE\\"_VAL"\n'
         )
         out = scrub_captured_markdown(raw, vault_secrets=("MY_SUPER_VAULT_VALUE", 'MY_"QUOTE"_VAL'))
         self.assertIn(VAULT_SECRET_REDACTED, out)
-        # Preserve normal English prose containing "Basic"
         self.assertIn("Basic concepts of HTTP authentication.", out)
         for leak in (
             "super-secret-token-12345",
             "dXNlcjpwYXNz",
             "abcdef123456",
             "xyz987",
+            "inline_sid=inline999",
+            "inline_acc_777",
             "underscore_bearer_tok999",
             "YWRtaW46c2VjcmV0",
             "json_plain_tok_555",
             "json_csrf_888",
+            "json_acc_333",
             "ZXNjc2VjcmV0",
             "esc_sid=444",
             "oauth999",
             "csrf777",
+            fake_aws,
+            fake_gh,
+            fake_gh_pat,
+            fake_openai,
+            fake_anthropic,
+            fake_slack,
+            "MIIEowIBAAKCAQEAtokenbody0123456789abcdef",
             "MY_SUPER_VAULT_VALUE",
             'MY_\\"QUOTE\\"_VAL',
             "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
         ):
             self.assertNotIn(leak, out)
-        self.assertNotIn("%vault:api_token%", out)
-        self.assertNotIn("\\u0025vault:esc_token\\u0025", out)
-        self.assertNotIn("%25vault%3Aurl_tok%25", out)
+        for vtok in (
+            "%vault:api_token%",
+            "\\u0025vault:esc_token\\u0025",
+            "%25vault:colon_tok%25",
+            "%25vault%3Aurl_tok%25",
+            "\uff05vault:nfkc_tok\uff05",
+        ):
+            self.assertNotIn(vtok, out)
 
+        # Verify each provider token & PEM block is redacted in complete isolation (no pre-filter blind spot).
+        for single_secret in (fake_aws, fake_gh, fake_gh_pat, fake_openai, fake_anthropic, fake_slack, fake_pem):
+            isolated = scrub_captured_markdown(f"tok_{single_secret}")
+            self.assertIn(VAULT_SECRET_REDACTED, isolated, msg=single_secret[:16])
+            self.assertNotIn(single_secret, isolated)
+
+        # P0-3: full-array scan past 4096B, quoted ']', multiline \s*, headerless 7-tab Netscape rows
+        padded_cookie_arr = '{"cookies":\n[\n  {"name": "p", "pad": "' + ("a" * 5000) + ']still_in_str", "value": "secret"}\n]}'
         for cookie_payload in (
             '{"cookies": [{"name": "sid", "value": "secret"}]}',
             '{"cookies": [{"name": "sid", "flags": ["x"], "value": "secret"}]}',
+            padded_cookie_arr,
             '{\\"storageState\\": {}}',
-            '{"origins": [{"origin": "https://a.example", "localStorage": []}]}',
+            '{"origins":\n[\n  {"origin": "https://a.example", "localStorage": []}\n]}',
             "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\tval",
+            ".example.com\tTRUE\t/\tTRUE\t1999999999\tsession_id\tabcdef123456",
         ):
-            with self.assertRaises(BookGuardError, msg=cookie_payload) as ctx:
+            with self.assertRaises(BookGuardError, msg=cookie_payload[:80]) as ctx:
                 scrub_captured_markdown(cookie_payload)
             self.assertEqual(ctx.exception.code, COOKIE_STORAGE_EXFIL_FORBIDDEN)
 
+        # P2-10: expanded JS plugin & markdown javascript: clauses
         for js_payload in (
             "<script>alert(1)</script>",
-            "module.exports = () => {}",
+            "module.exports\n= () => {}",
             "export default function run() {}",
+            "export default () => 42",
+            "export default { run: 1 }",
             "const fs = require('node:fs');",
+            "const cp = require(`child_process`);",
+            "import fs from 'node:fs';",
             "const fn = new Function('return 1');",
+            "eval('1+1')",
             "```js plugin\nconsole.log(1)\n```",
+            "~~~javascript plugin\nconsole.log(1)\n~~~",
+            "[click](javascript:alert(1))",
         ):
             with self.assertRaises(BookGuardError, msg=js_payload) as ctx:
                 scrub_captured_markdown(js_payload)
@@ -311,19 +398,29 @@ class TestKnowledgeBookGuard(unittest.TestCase):
         self.assertEqual(ctx_m.exception.code, BOOK_LEASE_INVALID)
 
     def test_scrub_markdown_linear_time_no_redos(self) -> None:
+        # P0-1 exact repro: 40k spaces + "authorization:" must finish in < 10 ms
+        repro_40k = (" " * 40000) + "authorization:"
+        t_repro = time.perf_counter()
+        scrub_captured_markdown(repro_40k)
+        repro_ms = (time.perf_counter() - t_repro) * 1000.0
+        self.assertLess(repro_ms, 10.0, f"40k whitespace ReDoS repro took {repro_ms:.2f} ms")
+
         adversarial = (
             '"cookies": [{' * 2000
             + "\n"
             + ("<scriptx " * 3000)
             + "\n"
+            + ("import " * 3000)
+            + "\n"
             + ("eyJ" * 3000)
             + "\n"
+            + ("-----BEGIN " + "PRIVATE KEY-----\n") * 500
             + ('"authorization": "' + "a" * 20000)
         )
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         out = scrub_captured_markdown(adversarial)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.0, f"Scrubber took {elapsed:.3f}s on adversarial input")
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.5, f"Scrubber took {elapsed:.3f}s on adversarial input")
         self.assertIsInstance(out, str)
 
     def test_write_book_chapter_safe_and_traversal_guards(self) -> None:
@@ -349,6 +446,20 @@ class TestKnowledgeBookGuard(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(nested_out.stat().st_mode), 0o600)
                 self.assertEqual(stat.S_IMODE(nested_out.parent.stat().st_mode), 0o700)
 
+            # P1-7: chapter size cap, lone surrogates, and '..' in root_dir
+            with self.assertRaises(BookGuardError) as ctx_cap:
+                write_book_chapter_safe(root, "big.md", "x" * 64, max_bytes=32)
+            self.assertEqual(ctx_cap.exception.code, BOOK_PATH_FORBIDDEN)
+            with self.assertRaises(BookGuardError) as ctx_over_max:
+                write_book_chapter_safe(root, "big.md", "ok", max_bytes=MAX_BOOK_CHAPTER_BYTES + 1)
+            self.assertEqual(ctx_over_max.exception.code, BOOK_PATH_FORBIDDEN)
+            with self.assertRaises(BookGuardError) as ctx_surr:
+                write_book_chapter_safe(root, "bad.md", "bad\ud800text")
+            self.assertEqual(ctx_surr.exception.code, BOOK_PATH_FORBIDDEN)
+            with self.assertRaises(BookGuardError) as ctx_dotdot:
+                write_book_chapter_safe(root / "sub" / "..", "ch.md", "nope")
+            self.assertEqual(ctx_dotdot.exception.code, BOOK_PATH_FORBIDDEN)
+
             for bad_rel in (
                 "../escape.md",
                 "a/./b.md",
@@ -365,12 +476,11 @@ class TestKnowledgeBookGuard(unittest.TestCase):
                     write_book_chapter_safe(root, bad_rel, "nope")
                 self.assertEqual(ctx.exception.code, BOOK_PATH_FORBIDDEN)
 
-            # Non-str content rejected
             with self.assertRaises(BookGuardError) as ctx_type:
                 write_book_chapter_safe(root, "ch.md", b"bytes")  # type: ignore[arg-type]
             self.assertEqual(ctx_type.exception.code, BOOK_PATH_FORBIDDEN)
 
-            # Symlinked subdir, symlinked root, loose directory mode, loose target file, and FIFO rejected
+            # Symlinked subdir, symlinked root, symlinked ancestor, loose dir/file, FIFO, symlink leaf
             sym_dir = root / "sym"
             outside = Path(tempfile.mkdtemp())
             try:
@@ -379,12 +489,10 @@ class TestKnowledgeBookGuard(unittest.TestCase):
                     write_book_chapter_safe(root, "sym/ch.md", "escape")
                 self.assertEqual(ctx.exception.code, BOOK_PATH_FORBIDDEN)
 
-                # Symlinked root_dir itself must be rejected (not silently resolved)
                 with self.assertRaises(BookGuardError) as ctx_root:
                     write_book_chapter_safe(sym_dir, "ch.md", "escape")
                 self.assertEqual(ctx_root.exception.code, BOOK_PATH_FORBIDDEN)
 
-                # Symlinked ancestor of root_dir must be rejected
                 with self.assertRaises(BookGuardError) as ctx_anc:
                     write_book_chapter_safe(sym_dir / "nested", "ch.md", "escape")
                 self.assertEqual(ctx_anc.exception.code, BOOK_PATH_FORBIDDEN)
@@ -421,36 +529,86 @@ class TestKnowledgeBookGuard(unittest.TestCase):
                 outside.rmdir()
 
     def test_cli_tdm_courtesy_and_mcp_bridge_guards(self) -> None:
-        r1 = evaluate_ai_reservation("User-agent: *\nContent-Signal: search=yes, ai-train=no\n")
+        # P1-5: BOM stripping, semicolon delimiter, fail-closed corrupt/non-dict/non-list tdmrep, "1" vs bool/float
+        r1 = evaluate_ai_reservation("\ufeffUser-agent: *\nContent-Signal: search=yes; ai-train=no\n")
         self.assertTrue(r1["reserved"])
         self.assertEqual(r1["code"], AI_TDM_RESERVED)
-        r2 = evaluate_ai_reservation("", '[{"location": "/", "tdm-reservation": 1}]')
+        r2 = evaluate_ai_reservation("", '\ufeff[{"location": "/", "tdm-reservation": 1}]')
         self.assertEqual(r2["source"], "tdmrep.json")
-        # bool true must not be conflated with integer 1
+        r3 = evaluate_ai_reservation("", '[{"location": "/", "tdm-reservation": " 1 "}]')
+        self.assertTrue(r3["reserved"])
+        for fail_closed_tdm in ("{not valid json", "123", '"nope"', '["bad_elem"]'):
+            rf = evaluate_ai_reservation("", fail_closed_tdm)
+            self.assertTrue(rf["reserved"], msg=fail_closed_tdm)
+            self.assertEqual(rf["code"], AI_TDM_RESERVED)
         self.assertFalse(evaluate_ai_reservation("", '[{"location": "/", "tdm-reservation": true}]')["reserved"])
+        self.assertFalse(evaluate_ai_reservation("", '[{"location": "/", "tdm-reservation": 1.0}]')["reserved"])
         self.assertFalse(evaluate_ai_reservation("User-agent: *\nAllow: /\n")["reserved"])
 
-        breaker = OriginCourtesyBreaker(max_refusals=2, max_retry_after_sec=60.0)
+        # P1-8: OriginCourtesyBreaker canonicalization, +inf trip, cooldowns, HTTP-date, _tripped cap
+        now_mono = [1000.0]
+        now_utc = [datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)]
+        breaker = OriginCourtesyBreaker(
+            max_refusals=2,
+            max_retry_after_sec=60.0,
+            clock=lambda: now_mono[0],
+            wall_clock=lambda: now_utc[0],
+        )
+        # Cooldown within 60s blocks until clock advances
+        breaker.record_outcome("https://cool.example.com", retry_after_sec=10.0)
+        with self.assertRaises(BookGuardError) as ctx_cd:
+            breaker.check_before_fetch("https://cool.example.com")
+        self.assertEqual(ctx_cd.exception.code, ORIGIN_COURTESY_TRIPPED)
+        now_mono[0] += 11.0
+        breaker.check_before_fetch("https://cool.example.com")
+
+        # RFC 9110 HTTP-date within 60s sets cooldown; >60s trips breaker permanently
+        near_date = format_datetime(now_utc[0] + timedelta(seconds=15), usegmt=True)
+        breaker.record_outcome("https://date.example.com", retry_after_sec=near_date)
+        with self.assertRaises(BookGuardError) as ctx_dt_cd:
+            breaker.check_before_fetch("https://date.example.com")
+        self.assertEqual(ctx_dt_cd.exception.code, ORIGIN_COURTESY_TRIPPED)
+        now_mono[0] += 16.0
+        breaker.check_before_fetch("https://date.example.com")
+
+        far_date = format_datetime(now_utc[0] + timedelta(seconds=120), usegmt=True)
+        with self.assertRaises(BookGuardError) as ctx_dt_trip:
+            breaker.record_outcome("https://date.example.com", retry_after_sec=far_date)
+        self.assertEqual(ctx_dt_trip.exception.code, ORIGIN_COURTESY_TRIPPED)
+
+        # +inf trips the breaker (ORIGIN_COURTESY_TRIPPED) and stays tripped
+        breaker_inf = OriginCourtesyBreaker()
+        with self.assertRaises(BookGuardError) as ctx_inf:
+            breaker_inf.record_outcome("https://inf.example.com", retry_after_sec=float("inf"))
+        self.assertEqual(ctx_inf.exception.code, ORIGIN_COURTESY_TRIPPED)
+        with self.assertRaises(BookGuardError) as ctx_inf2:
+            breaker_inf.check_before_fetch("https://inf.example.com")
+        self.assertEqual(ctx_inf2.exception.code, ORIGIN_COURTESY_TRIPPED)
+
+        # Caller errors (bool, NaN, negative) raise BOOK_LEASE_INVALID without tripping
+        for bad_retry in (float("nan"), float("-inf"), -1.0, True, "not-a-date"):
+            with self.assertRaises(BookGuardError, msg=repr(bad_retry)) as ctx_bad:
+                OriginCourtesyBreaker().record_outcome("https://docs.example.com", retry_after_sec=bad_retry)  # type: ignore[arg-type]
+            self.assertEqual(ctx_bad.exception.code, BOOK_LEASE_INVALID)
+
+        # Consecutive refusals + canonical alias + stays tripped
         breaker.record_outcome("https://docs.example.com", refused=True)
-        # Canonical alias shares the same breaker bucket
         with self.assertRaises(BookGuardError) as ctx:
             breaker.record_outcome("https://DOCS.EXAMPLE.COM:443", refused=True)
         self.assertEqual(ctx.exception.code, ORIGIN_COURTESY_TRIPPED)
         with self.assertRaises(BookGuardError):
             breaker.check_before_fetch("https://docs.example.com")
-        # Subsequent refused=False cannot untrip a tripped origin
         with self.assertRaises(BookGuardError):
             breaker.record_outcome("https://docs.example.com", refused=False)
 
-        breaker2 = OriginCourtesyBreaker()
-        with self.assertRaises(BookGuardError) as ctx2:
-            breaker2.record_outcome("https://slow.example.com", retry_after_sec=120.0)
-        self.assertEqual(ctx2.exception.code, ORIGIN_COURTESY_TRIPPED)
+        # _tripped capacity cap fails closed
+        tiny_breaker = OriginCourtesyBreaker(max_refusals=1, max_tripped_origins=1)
+        with self.assertRaises(BookGuardError):
+            tiny_breaker.record_outcome("https://one.example.com", refused=True)
+        with self.assertRaises(BookGuardError) as ctx_full:
+            tiny_breaker.check_before_fetch("https://two.example.com")
+        self.assertEqual(ctx_full.exception.code, ORIGIN_COURTESY_TRIPPED)
 
-        # Reject NaN / inf / negative / bool retry_after_sec and bad constructor args
-        for bad_retry in (float("nan"), float("inf"), float("-inf"), -1.0, True):
-            with self.assertRaises(BookGuardError, msg=repr(bad_retry)):
-                OriginCourtesyBreaker().record_outcome("https://docs.example.com", retry_after_sec=bad_retry)  # type: ignore[arg-type]
         for bad_cfg in (
             {"max_refusals": True},
             {"max_refusals": 0},
@@ -462,23 +620,35 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             with self.assertRaises(BookGuardError, msg=repr(bad_cfg)):
                 OriginCourtesyBreaker(**bad_cfg)  # type: ignore[arg-type]
 
-        ok = validate_mcp_bridge_frame(b'{"method":"search"}', expected_collection="Docs", echoed_collection="Docs")
+        # P1-9: MCP bridge frame validation (non-contiguous memoryview, UTF-8, depth <=64, dict root, embedded collection, surrogates/ws)
+        ok = validate_mcp_bridge_frame(
+            b'{"method":"search","params":{"collection":"Docs"}}',
+            expected_collection="Docs",
+            echoed_collection="Docs",
+        )
         self.assertTrue(ok["ok"])
-        with self.assertRaises(BookGuardError) as ctx3:
-            validate_mcp_bridge_frame(b"x" * (MAX_MCP_QUERY_BYTES + 1), is_query=True)
-        self.assertEqual(ctx3.exception.code, MCP_BRIDGE_PROTOCOL_ERROR)
-        with self.assertRaises(BookGuardError) as ctx4:
-            validate_mcp_bridge_frame(b"{}", expected_collection="Docs", echoed_collection=None)
-        self.assertEqual(ctx4.exception.code, MCP_BRIDGE_PROTOCOL_ERROR)
-        # Reject str payload, empty bytes, non-bool is_query, control-char collection
-        with self.assertRaises(BookGuardError):
-            validate_mcp_bridge_frame("{}", is_query=True)  # type: ignore[arg-type]
-        with self.assertRaises(BookGuardError):
-            validate_mcp_bridge_frame(b"", is_query=True)
-        with self.assertRaises(BookGuardError):
-            validate_mcp_bridge_frame(b"{}", is_query=1)  # type: ignore[arg-type]
-        with self.assertRaises(BookGuardError):
-            validate_mcp_bridge_frame(b"{}", expected_collection="Docs\n", echoed_collection="Docs\n")
+        ok_mv = validate_mcp_bridge_frame(memoryview(b'{"method":"ping"}'))
+        self.assertTrue(ok_mv["ok"])
+
+        for bad_frame_kwargs in (
+            {"payload_bytes": b"x" * (MAX_MCP_QUERY_BYTES + 1), "is_query": True},
+            {"payload_bytes": b"{}", "expected_collection": "Docs", "echoed_collection": None},
+            {"payload_bytes": "{}", "is_query": True},
+            {"payload_bytes": b"", "is_query": True},
+            {"payload_bytes": b"{}", "is_query": 1},
+            {"payload_bytes": memoryview(b'{"a":1}')[::2]},
+            {"payload_bytes": b"\xff\xfe"},
+            {"payload_bytes": b"[]"},
+            {"payload_bytes": b'{"a":' * 70 + b"1" + b"}" * 70},
+            {"payload_bytes": b'{"collection":"Evil"}', "expected_collection": "Docs", "echoed_collection": "Docs"},
+            {"payload_bytes": b'{"params":{"collection":"Evil"}}', "expected_collection": "Docs", "echoed_collection": "Docs"},
+            {"payload_bytes": b"{}", "expected_collection": " Docs ", "echoed_collection": " Docs "},
+            {"payload_bytes": b"{}", "expected_collection": "Docs\ud800", "echoed_collection": "Docs\ud800"},
+            {"payload_bytes": b"{}", "expected_collection": "Docs\n", "echoed_collection": "Docs\n"},
+        ):
+            with self.assertRaises(BookGuardError, msg=repr(bad_frame_kwargs)) as ctx_mcp:
+                validate_mcp_bridge_frame(**bad_frame_kwargs)  # type: ignore[arg-type]
+            self.assertEqual(ctx_mcp.exception.code, MCP_BRIDGE_PROTOCOL_ERROR)
         self.assertEqual(MAX_MCP_RESPONSE_BYTES, 64 * 1024 * 1024)
 
 
