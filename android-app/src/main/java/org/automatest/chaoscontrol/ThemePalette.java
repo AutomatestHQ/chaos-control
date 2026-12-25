@@ -23,11 +23,25 @@ final class ThemePalette {
     final int pillWarnFg;
     final int pillErrBg;
     final int pillErrFg;
+    // Caliber v2.0 Phase-2 semantic chrome & Display-0 Guide HUD tokens
+    final int consoleFg;
+    final int btnSecondaryBg;
+    final int btnSecondaryStroke;
+    final int btnSecondaryFg;
+    final int ctBtnBg;
+    final int ctBtnStroke;
+    final int ctBtnFg;
+    final int hudPillBg;
+    final int hudPillFg;
+    final int hudLabelStroke;
 
     private ThemePalette(
             boolean dark, int bgPage, int bgCard, int bgInput, int bgConsole, int border,
             int textPrimary, int textSecondary, int accentPrimary, int accentOnPrimary,
-            int pillOkBg, int pillOkFg, int pillWarnBg, int pillWarnFg, int pillErrBg, int pillErrFg) {
+            int pillOkBg, int pillOkFg, int pillWarnBg, int pillWarnFg, int pillErrBg, int pillErrFg,
+            int consoleFg, int btnSecondaryBg, int btnSecondaryStroke, int btnSecondaryFg,
+            int ctBtnBg, int ctBtnStroke, int ctBtnFg,
+            int hudPillBg, int hudPillFg, int hudLabelStroke) {
         this.dark = dark;
         this.bgPage = bgPage;
         this.bgCard = bgCard;
@@ -44,6 +58,16 @@ final class ThemePalette {
         this.pillWarnFg = pillWarnFg;
         this.pillErrBg = pillErrBg;
         this.pillErrFg = pillErrFg;
+        this.consoleFg = consoleFg;
+        this.btnSecondaryBg = btnSecondaryBg;
+        this.btnSecondaryStroke = btnSecondaryStroke;
+        this.btnSecondaryFg = btnSecondaryFg;
+        this.ctBtnBg = ctBtnBg;
+        this.ctBtnStroke = ctBtnStroke;
+        this.ctBtnFg = ctBtnFg;
+        this.hudPillBg = hudPillBg;
+        this.hudPillFg = hudPillFg;
+        this.hudLabelStroke = hudLabelStroke;
     }
 
     static String normalizeMode(String mode) {
@@ -113,14 +137,20 @@ final class ThemePalette {
                 true,
                 0xFF0F172A, 0xFF162033, 0xFF0F172A, 0xFF0F172A, 0xFF64748B,
                 0xFFFFFFFF, 0xFF94A3B8, 0xFFC4162A, 0xFFFFFFFF,
-                0xFF064E3B, 0xFF6EE7B7, 0xFF451A03, 0xFFFCD34D, 0xFF4C0519, 0xFFFDA4AF);
+                0xFF064E3B, 0xFF6EE7B7, 0xFF451A03, 0xFFFCD34D, 0xFF4C0519, 0xFFFDA4AF,
+                0xFFF2F5F8, 0xFF1E293B, 0xFF64748B, 0xFFFFFFFF,
+                0xFF1E293B, 0xFF64748B, 0xFFFFFFFF,
+                0xEE0F172A, 0xFFFFFFFF, 0xFF64748B);
     }
 
     static ThemePalette light() {
         return new ThemePalette(
                 false,
-                0xFFFFFFFF, 0xFFFFFFFF, 0xFFF8FAFC, 0xFF0F172A, 0xFF64748B,
-                0xFF0F172A, 0xFF475569, 0xFFC4162A, 0xFFFFFFFF,
-                0xFFD1FAE5, 0xFF065F46, 0xFFFEF3C7, 0xFF92400E, 0xFFFFE4E6, 0xFF9F1239);
+                0xFFF2F7FC, 0xFFFFFFFF, 0xFFF8FAFC, 0xFFF2F7FC, 0xFF64748B,
+                0xFF181D27, 0xFF475569, 0xFFC4162A, 0xFFFFFFFF,
+                0xFFD1FAE5, 0xFF065F46, 0xFFFEF3C7, 0xFF92400E, 0xFFFFE4E6, 0xFF9F1239,
+                0xFF181D27, 0xFFFFFFFF, 0xFF526378, 0xFF00335C,
+                0xFF00335C, 0xFF00335C, 0xFFFFFFFF,
+                0xF2FFFFFF, 0xFF181D27, 0xFF526378);
     }
 }

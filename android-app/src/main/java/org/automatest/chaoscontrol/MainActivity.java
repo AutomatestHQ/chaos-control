@@ -75,6 +75,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private final List<LinearLayout> insetBoxes = new ArrayList<>();
     private final List<TextView> primaryTexts = new ArrayList<>();
     private final List<TextView> secondaryTexts = new ArrayList<>();
+    private final List<Button> primaryButtons = new ArrayList<>();
     private final List<Button> secondaryButtons = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService deviceApiExec = Executors.newSingleThreadExecutor();
@@ -154,6 +155,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             handleDeepLinkIfPresent(getIntent());
             refreshChaosTerminalButton();
             applyThemeInPlace();
+            ChaosGuideOverlayManager.get(this).refreshTheme(lastNightMode);
             refreshStatuses();
         } catch (Throwable t) {
             renderCrashFallback(t);
@@ -189,6 +191,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             lastNightMode = nightMode;
             if (ThemePalette.MODE_SYSTEM.equals(ChaosConfigStore.get(this).themeMode()) && rootScroll != null) {
                 applyThemeInPlace();
+                ChaosGuideOverlayManager.get(this).refreshTheme(nightMode);
             } else {
                 refreshStatuses();
             }
@@ -209,6 +212,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             lastNightMode = nightMode;
             if (ThemePalette.MODE_SYSTEM.equals(ChaosConfigStore.get(this).themeMode()) && rootScroll != null) {
                 applyThemeInPlace();
+                ChaosGuideOverlayManager.get(this).refreshTheme(nightMode);
             }
         }
     }
@@ -288,6 +292,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             String next = ThemePalette.nextMode(cfg.themeMode());
             cfg.setThemeMode(next);
             applyThemeInPlace();
+            ChaosGuideOverlayManager.get(this).refreshTheme();
         });
 
         header.addView(titleCol);
@@ -1365,6 +1370,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         for (TextView tv : primaryTexts) tv.setTextColor(p.textPrimary);
         for (TextView tv : secondaryTexts) tv.setTextColor(p.textSecondary);
+        for (Button pb : primaryButtons) stylePrimaryButton(pb, p);
         for (Button sb : secondaryButtons) styleSecondaryButton(sb, p);
         styleChaosTerminalButton(openChaosTerminalBtn, p);
         styleInput(wsUrlInput, p);
@@ -1378,14 +1384,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         conBg.setCornerRadius(dp(10));
         conBg.setStroke(dp(1), p.border);
         consoleView.setBackground(conBg);
-        consoleView.setTextColor(0xFFE2E8F0);
+        consoleView.setTextColor(p.consoleFg);
         if (traceView != null) {
             GradientDrawable trBg = new GradientDrawable();
             trBg.setColor(p.bgConsole);
             trBg.setCornerRadius(dp(10));
             trBg.setStroke(dp(1), p.border);
             traceView.setBackground(trBg);
-            traceView.setTextColor(0xFFE2E8F0);
+            traceView.setTextColor(p.consoleFg);
         }
         refreshStatuses();
     }
@@ -1393,15 +1399,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void styleChaosTerminalButton(Button btn, ThemePalette p) {
         if (btn == null) return;
         GradientDrawable gd = new GradientDrawable();
-        if (p.dark) {
-            gd.setColor(0xFF0A2239);
-            gd.setStroke(dp(1), 0xFF526378);
-            btn.setTextColor(0xFFFFFFFF);
-        } else {
-            gd.setColor(0xFF00335C);
-            gd.setStroke(dp(1), 0xFF526378);
-            btn.setTextColor(0xFFFFFFFF);
-        }
+        gd.setColor(p.ctBtnBg);
+        gd.setStroke(dp(1), p.ctBtnStroke);
+        btn.setTextColor(p.ctBtnFg);
         gd.setCornerRadius(dp(11));
         btn.setBackground(gd);
     }
@@ -1512,14 +1512,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
-        b.setTextColor(0xFFFFFFFF);
         b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
+        primaryButtons.add(b);
+        stylePrimaryButton(b, currentPalette());
+        return b;
+    }
+
+    private void stylePrimaryButton(Button b, ThemePalette p) {
         GradientDrawable gd = new GradientDrawable();
-        gd.setColor(currentPalette().accentPrimary);
+        gd.setColor(p.accentPrimary);
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
-        b.setPadding(dp(14), dp(10), dp(14), dp(10));
-        return b;
+        b.setTextColor(p.accentOnPrimary);
     }
 
     private Button makeSecondaryButton(String text) {
@@ -1534,15 +1539,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private void styleSecondaryButton(Button b, ThemePalette p) {
         GradientDrawable gd = new GradientDrawable();
-        if (p.dark) {
-            gd.setColor(0xFF1E293B);
-            gd.setStroke(dp(1), 0xFF334155);
-            b.setTextColor(0xFFE2E8F0);
-        } else {
-            gd.setColor(0xFFE2E8F0);
-            gd.setStroke(dp(1), 0xFFCBD5E1);
-            b.setTextColor(0xFF0F172A);
-        }
+        gd.setColor(p.btnSecondaryBg);
+        gd.setStroke(dp(1), p.btnSecondaryStroke);
+        b.setTextColor(p.btnSecondaryFg);
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
     }
@@ -1561,8 +1560,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setTextIsSelectable(true);
         tv.setPadding(dp(16), dp(24), dp(16), dp(24));
-        tv.setBackgroundColor(0xFF0F172A);
-        tv.setTextColor(0xFFFDA4AF);
+        int bg = 0xFF0F172A;
+        int fg = 0xFFFDA4AF;
+        try {
+            ThemePalette p = currentPalette();
+            bg = p.bgPage;
+            fg = p.pillErrFg;
+        } catch (Throwable ignored) {}
+        tv.setBackgroundColor(bg);
+        tv.setTextColor(fg);
         tv.setText("ChaosControl Diagnostic Fallback (v4.0.3):\n\n" + sw);
         ScrollView sv = new ScrollView(this);
         sv.addView(tv);
