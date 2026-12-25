@@ -22,6 +22,7 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
+import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -919,11 +920,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
     }
 
+    private AlertDialog.Builder newThemedDialogBuilder(ThemePalette p) {
+        int themeRes = p.dark
+                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        return new AlertDialog.Builder(new ContextThemeWrapper(this, themeRes), themeRes);
+    }
+
     private void showRenameDeviceDialog(final String slot, final String currentNickname) {
+        ThemePalette p = currentPalette();
         final EditText input = makeInput(currentNickname == null ? "" : currentNickname, false);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setHint("e.g. phone or desktop");
-        styleInput(input, currentPalette());
+        styleInput(input, p);
         if (input.getText() != null) {
             input.setSelection(input.getText().length());
         }
@@ -935,12 +944,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         container.addView(input);
 
         String titleLabel = "mobile".equals(slot) ? "Rename This Phone" : "Rename Paired Computer";
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = newThemedDialogBuilder(p)
                 .setTitle(titleLabel)
                 .setMessage("Use 2-24 lowercase letters, digits, underscores, or hyphens.")
                 .setView(container)
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Rename", (dialog, which) -> {
+                .setPositiveButton("Rename", (d, which) -> {
                     String candidate = input.getText() == null
                             ? ""
                             : input.getText().toString().trim().toLowerCase(Locale.ROOT);
@@ -954,6 +963,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     performDeviceRenameAsync(slot, candidate);
                 })
                 .show();
+        Window dw = dialog.getWindow();
+        if (dw != null) {
+            GradientDrawable dialogBg = new GradientDrawable();
+            dialogBg.setColor(p.bgCard);
+            dialogBg.setCornerRadius(dp(16));
+            dialogBg.setStroke(dp(1), p.border);
+            dw.setBackgroundDrawable(dialogBg);
+        }
+        Button negBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        if (negBtn != null) negBtn.setTextColor(p.textSecondary);
+        Button posBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (posBtn != null) posBtn.setTextColor(p.textPrimary);
     }
 
     private void performDeviceRenameAsync(final String slot, final String newNickname) {

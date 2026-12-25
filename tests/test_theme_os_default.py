@@ -234,6 +234,45 @@ public final class ThemeHarness {
         legacyBad.data.put("theme_mode", "sepia");
         eq(new ChaosConfigStore(legacyBad).themeMode(), "system", "corrupt pref normalizes to system");
 
+        // Rapid concurrent setter toggles must persist in the same total order as in-memory state.
+        MemPrefs racePrefs = new MemPrefs();
+        ChaosConfigStore raceCfg = new ChaosConfigStore(racePrefs);
+        String[] modes = { "light", "dark", "system" };
+        Thread t1 = new Thread(() -> {
+            for (int i = 0; i < 60; i++) {
+                raceCfg.setThemeMode(modes[i % 3]);
+                raceCfg.setPaused((i & 1) == 0);
+                raceCfg.setNotificationsEnabled((i & 1) == 1);
+            }
+        });
+        Thread t2 = new Thread(() -> {
+            for (int i = 0; i < 60; i++) {
+                raceCfg.setThemeMode(modes[(i + 1) % 3]);
+                raceCfg.updateV3DeviceIdentity("dev" + (i % 4), "spki" + i);
+            }
+        });
+        t1.start();
+        t2.start();
+        t1.join();
+        t2.join();
+        // Flush single-thread FIFO executor using a final deterministic write sentinel.
+        raceCfg.setThemeMode("dark");
+        raceCfg.setPaused(true);
+        awaitPref(racePrefs, "theme_mode", "dark");
+        long deadlineBool = System.currentTimeMillis() + 3000L;
+        synchronized (racePrefs.data) {
+            while (!Boolean.TRUE.equals(racePrefs.data.get("owner_paused"))
+                    && System.currentTimeMillis() < deadlineBool) {
+                racePrefs.data.wait(50L);
+            }
+        }
+        eq(raceCfg.themeMode(), "dark", "concurrent final themeMode");
+        eq(racePrefs.data.get("theme_mode"), raceCfg.themeMode(), "persisted themeMode matches memory");
+        eq(racePrefs.data.get("owner_paused"), raceCfg.isPaused(), "persisted paused matches memory");
+        eq(racePrefs.data.get("notifications_enabled"), raceCfg.notificationsEnabled(), "persisted notifications matches memory");
+        eq(racePrefs.data.get("device_nickname"), raceCfg.deviceNickname(), "persisted nickname matches memory");
+        eq(racePrefs.data.get("device_spki_sha256"), raceCfg.deviceSpkiSha256(), "persisted spki matches memory");
+
         eq(ThemePalette.normalizeMode(""), "system", "normalize empty");
         eq(ThemePalette.normalizeMode("   "), "system", "normalize blank");
         eq(ThemePalette.normalizeMode("  DARK "), "dark", "normalize dark");
@@ -297,7 +336,7 @@ public final class ThemeHarness {
                     k, v = line.split("=", 1)
                     parsed[k] = [_argb_to_hex(int(x)) for x in v.split(",")]
             for name in ("DARK", "LIGHT"):
-                bg_page, bg_card, bg_input, bg_console, _border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg = parsed[name]
+                bg_page, bg_card, bg_input, bg_console, border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg = parsed[name]
                 for pair_name, fg, bg in (
                     (f"{name}.textPrimary/bgPage", text_p, bg_page),
                     (f"{name}.textPrimary/bgCard", text_p, bg_card),
@@ -311,6 +350,13 @@ public final class ThemeHarness {
                     (f"{name}.pillErr", err_fg, err_bg),
                 ):
                     self.assertGreaterEqual(_contrast_ratio(fg, bg), 4.5, f"Low WCAG contrast for {pair_name}: {fg} on {bg}")
+                # WCAG 2.2 SC 1.4.11 non-text border contrast >= 3.0:1 against page, card, and input surfaces.
+                for b_name, bg in (
+                    (f"{name}.border/bgPage", bg_page),
+                    (f"{name}.border/bgCard", bg_card),
+                    (f"{name}.border/bgInput", bg_input),
+                ):
+                    self.assertGreaterEqual(_contrast_ratio(border, bg), 3.0, f"Low WCAG SC 1.4.11 border contrast for {b_name}: {border} on {bg}")
                 self.assertNotIn("#005596", parsed[name])
 
     def test_android_manifest_styles_and_main_activity_contracts(self) -> None:
@@ -357,6 +403,10 @@ public final class ThemeHarness {
             "ThemePalette.resolve(",
             "setStateDescription(",
             "setContentDescription(",
+            "ContextThemeWrapper",
+            "Theme_DeviceDefault_Dialog_Alert",
+            "Theme_DeviceDefault_Light_Dialog_Alert",
+            "newThemedDialogBuilder(",
         ):
             self.assertIn(token, main_src)
 
