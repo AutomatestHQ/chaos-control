@@ -1,6 +1,7 @@
 package org.automatest.chaoscontrol;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -236,9 +237,38 @@ final class ChaosGuideOverlayManager {
         }
     }
 
+    public void refreshTheme() {
+        mainHandler.post(() -> {
+            ThemePalette pal = resolveOverlayPalette();
+            if (canvasView != null) {
+                canvasView.applyPalette(pal);
+            }
+            if (stopPillView != null) {
+                styleStopPill(stopPillView, pal);
+            }
+        });
+    }
+
+    private ThemePalette resolveOverlayPalette() {
+        Configuration cfg = appCtx.getResources() == null ? null : appCtx.getResources().getConfiguration();
+        boolean sysDark = cfg != null
+                && (cfg.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        return ThemePalette.resolve(ChaosConfigStore.get(appCtx).themeMode(), sysDark);
+    }
+
+    private static void styleStopPill(TextView pill, ThemePalette pal) {
+        pill.setTextColor(pal.hudPillFg);
+        android.graphics.drawable.GradientDrawable pillBg = new android.graphics.drawable.GradientDrawable();
+        pillBg.setColor(pal.hudPillBg);
+        pillBg.setStroke(2, pal.accentPrimary);
+        pillBg.setCornerRadius(999f);
+        pill.setBackground(pillBg);
+    }
+
     private void ensureWindowsAttached(List<GuideBox> boxes, String label) {
         WindowManager wm = (WindowManager) appCtx.getSystemService(Context.WINDOW_SERVICE);
         if (wm == null) return;
+        ThemePalette pal = resolveOverlayPalette();
 
         if (canvasView == null) {
             canvasView = new GuideCanvasView(appCtx);
@@ -252,19 +282,15 @@ final class ChaosGuideOverlayManager {
             lp.gravity = Gravity.TOP | Gravity.START;
             wm.addView(canvasView, lp);
         }
+        canvasView.applyPalette(pal);
         canvasView.setAnnotations(boxes, label);
 
         if (stopPillView == null) {
             TextView pill = new TextView(appCtx);
             pill.setText("Stop Guide");
-            pill.setTextColor(Color.WHITE);
             pill.setTextSize(13f);
             pill.setPadding(28, 14, 28, 14);
-            android.graphics.drawable.GradientDrawable pillBg = new android.graphics.drawable.GradientDrawable();
-            pillBg.setColor(0xDD0F172A);
-            pillBg.setStroke(2, 0xFFC4162A);
-            pillBg.setCornerRadius(999f);
-            pill.setBackground(pillBg);
+            styleStopPill(pill, pal);
             pill.setOnClickListener(v -> {
                 detachWindowsOnMain();
                 Runnable cb = onUserStopCallback;
@@ -342,7 +368,10 @@ final class ChaosGuideOverlayManager {
 
     private static final class GuideCanvasView extends View {
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint labelFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint labelStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF labelRect = new RectF();
         private List<GuideBox> boxes = new ArrayList<>();
 
         GuideCanvasView(Context ctx) {
@@ -350,8 +379,23 @@ final class ChaosGuideOverlayManager {
             strokePaint.setStyle(Paint.Style.STROKE);
             strokePaint.setStrokeWidth(6f);
             strokePaint.setColor(0xFFC4162A);
+            labelFillPaint.setStyle(Paint.Style.FILL);
+            labelFillPaint.setColor(0xEE0F172A);
+            labelStrokePaint.setStyle(Paint.Style.STROKE);
+            labelStrokePaint.setStrokeWidth(2f);
+            labelStrokePaint.setColor(0xFF64748B);
             textPaint.setColor(Color.WHITE);
-            textPaint.setTextSize(32f);
+            textPaint.setFakeBoldText(true);
+            textPaint.setTextSize(30f);
+        }
+
+        void applyPalette(ThemePalette pal) {
+            if (pal == null) return;
+            strokePaint.setColor(pal.accentPrimary);
+            labelFillPaint.setColor(pal.hudPillBg);
+            labelStrokePaint.setColor(pal.hudLabelStroke);
+            textPaint.setColor(pal.hudPillFg);
+            invalidate();
         }
 
         void setAnnotations(List<GuideBox> next, String ignoredLabel) {
@@ -362,10 +406,34 @@ final class ChaosGuideOverlayManager {
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            float canvasW = getWidth();
+            float canvasH = getHeight();
+            float pillH = 44f;
+            float margin = 8f;
             for (GuideBox box : boxes) {
                 canvas.drawRoundRect(box.rect, 12f, 12f, strokePaint);
                 if (!box.label.isEmpty()) {
-                    canvas.drawText(box.label, box.rect.left + 8f, Math.max(36f, box.rect.top - 8f), textPaint);
+                    float textW = textPaint.measureText(box.label);
+                    float pillW = textW + 24f;
+                    float left = box.rect.left;
+                    if (canvasW > pillW + 2f * margin) {
+                        left = Math.max(margin, Math.min(left, canvasW - pillW - margin));
+                    } else {
+                        left = margin;
+                    }
+                    float top = box.rect.top - pillH - margin;
+                    if (top < margin) {
+                        top = box.rect.top + margin;
+                    }
+                    if (canvasH > pillH + 2f * margin) {
+                        top = Math.max(margin, Math.min(top, canvasH - pillH - margin));
+                    } else {
+                        top = margin;
+                    }
+                    labelRect.set(left, top, left + pillW, top + pillH);
+                    canvas.drawRoundRect(labelRect, 10f, 10f, labelFillPaint);
+                    canvas.drawRoundRect(labelRect, 10f, 10f, labelStrokePaint);
+                    canvas.drawText(box.label, left + 12f, top + pillH - 12f, textPaint);
                 }
             }
         }

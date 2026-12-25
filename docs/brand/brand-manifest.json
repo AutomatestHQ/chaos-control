@@ -52,7 +52,7 @@
         },
         "bridge_architecture": {
           "path": "bridge-architecture.svg",
-          "sha256": "26afd4bb13da2b0c91f97206baac0c903507b8b205c77707ce124d3f301791a8",
+          "sha256": "fd9828c19f0c11ada33012c8198e89359d0401def9ad9ff0cf8766a8185091a8",
           "viewBox": "0 0 960 360",
           "surface_plate": "#0F172A",
           "min_clear_space": "0"

@@ -306,11 +306,11 @@ public final class ThemeHarness {
         System.out.println("DARK=" + d.bgPage + "," + d.bgCard + "," + d.bgInput + "," + d.bgConsole + ","
                 + d.border + "," + d.textPrimary + "," + d.textSecondary + "," + d.accentPrimary + ","
                 + d.accentOnPrimary + "," + d.pillOkBg + "," + d.pillOkFg + "," + d.pillWarnBg + ","
-                + d.pillWarnFg + "," + d.pillErrBg + "," + d.pillErrFg);
+                + d.pillWarnFg + "," + d.pillErrBg + "," + d.pillErrFg + "," + d.consoleFg);
         System.out.println("LIGHT=" + l.bgPage + "," + l.bgCard + "," + l.bgInput + "," + l.bgConsole + ","
                 + l.border + "," + l.textPrimary + "," + l.textSecondary + "," + l.accentPrimary + ","
                 + l.accentOnPrimary + "," + l.pillOkBg + "," + l.pillOkFg + "," + l.pillWarnBg + ","
-                + l.pillWarnFg + "," + l.pillErrBg + "," + l.pillErrFg);
+                + l.pillWarnFg + "," + l.pillErrBg + "," + l.pillErrFg + "," + l.consoleFg);
         System.exit(0);
     }
 }
@@ -338,14 +338,14 @@ public final class ThemeHarness {
                     k, v = line.split("=", 1)
                     parsed[k] = [_argb_to_hex(int(x)) for x in v.split(",")]
             for name in ("DARK", "LIGHT"):
-                bg_page, bg_card, bg_input, bg_console, border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg = parsed[name]
+                bg_page, bg_card, bg_input, bg_console, border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg, console_fg = parsed[name]
                 for pair_name, fg, bg in (
                     (f"{name}.textPrimary/bgPage", text_p, bg_page),
                     (f"{name}.textPrimary/bgCard", text_p, bg_card),
                     (f"{name}.textSecondary/bgPage", text_s, bg_page),
                     (f"{name}.textSecondary/bgCard", text_s, bg_card),
                     (f"{name}.textPrimary/bgInput", text_p, bg_input),
-                    (f"{name}.console", "#E2E8F0", bg_console),
+                    (f"{name}.console", console_fg, bg_console),
                     (f"{name}.accentOnPrimary/accent", on_accent, accent),
                     (f"{name}.pillOk", ok_fg, ok_bg),
                     (f"{name}.pillWarn", warn_fg, warn_bg),
@@ -435,7 +435,7 @@ public final class ThemeHarness {
         light_pal = gh.resolve_hud_palette("light")
         self.assertEqual(dark_pal["pill_bg"], "#0F172A")
         self.assertEqual(light_pal["pill_bg"], "#FFFFFF")
-        self.assertEqual(light_pal["pill_fg"], "#0F172A")
+        self.assertEqual(light_pal["pill_fg"], "#181D27")
         self.assertGreaterEqual(_contrast_ratio(dark_pal["pill_fg"], dark_pal["pill_bg"]), 4.5)
         self.assertGreaterEqual(_contrast_ratio(light_pal["pill_fg"], light_pal["pill_bg"]), 4.5)
         self.assertEqual(gh.resolve_hud_palette("system", os_theme="light")["theme"], "light")
@@ -627,7 +627,7 @@ public final class ThemeHarness {
         self.assertEqual(pill_snapshots[0]["bg"], "#0F172A")
         self.assertEqual(pill_snapshots[0]["fg"], "#F59E0B")
         self.assertEqual(pill_snapshots[1]["bg"], "#FFFFFF")
-        self.assertEqual(pill_snapshots[1]["fg"], "#0F172A")
+        self.assertEqual(pill_snapshots[1]["fg"], "#181D27")
         self.assertTrue(created_roots[0].destroyed)
 
 

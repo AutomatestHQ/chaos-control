@@ -24,8 +24,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
+import subprocess
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import unquote
@@ -236,6 +239,9 @@ class GitHubHostBroker:
         self._lease_verifier = lease_verifier
         self._timeout_s = float(timeout_s)
         self._conn: _IPv4HTTPSConnection | None = None
+        self._token_lock = threading.Lock()
+        self._cached_gh_token: str = ""
+        self._cached_gh_token_until: float = 0.0
 
     def close(self) -> None:
         if self._conn is not None:
@@ -248,7 +254,53 @@ class GitHubHostBroker:
     def _resolve_token(self) -> str:
         if self._token_resolver is not None:
             return str(self._token_resolver() or "").strip()
-        return str(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        env_tok = str(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+        if env_tok:
+            return env_tok
+        with self._token_lock:
+            now = time.monotonic()
+            if self._cached_gh_token and now < self._cached_gh_token_until:
+                return self._cached_gh_token
+            gh_bin = shutil.which("gh") or "/usr/bin/gh"
+            if gh_bin and os.path.isfile(gh_bin):
+                clean_env = {
+                    k: os.environ[k]
+                    for k in (
+                        "PATH",
+                        "HOME",
+                        "XDG_CONFIG_HOME",
+                        "GH_CONFIG_DIR",
+                        "USERPROFILE",
+                        "APPDATA",
+                        "LOCALAPPDATA",
+                        "SYSTEMROOT",
+                        "TEMP",
+                        "TMP",
+                    )
+                    if k in os.environ
+                }
+                clean_env["GH_PROMPT_DISABLED"] = "1"
+                clean_env["NO_COLOR"] = "1"
+                try:
+                    res = subprocess.run(
+                        [gh_bin, "auth", "token", "--hostname", "github.com"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        env=clean_env,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    if res.returncode == 0 and res.stdout:
+                        lines = res.stdout.strip().splitlines()
+                        tok = lines[0].strip() if len(lines) == 1 else ""
+                        if tok and re.fullmatch(r"[\x21-\x7e]+", tok):
+                            self._cached_gh_token = tok
+                            self._cached_gh_token_until = now + 300.0
+                            return tok
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return ""
 
     def _ensure_conn(self) -> _IPv4HTTPSConnection:
         if self._conn is None:
