@@ -119,7 +119,7 @@ final class ThemePalette {
     static ThemePalette light() {
         return new ThemePalette(
                 false,
-                0xFFFFFFFF, 0xFFFFFFFF, 0xFFF8FAFC, 0xFF0F172A, 0xFF526378,
+                0xFFFFFFFF, 0xFFFFFFFF, 0xFFF8FAFC, 0xFF0F172A, 0xFF64748B,
                 0xFF0F172A, 0xFF475569, 0xFFC4162A, 0xFFFFFFFF,
                 0xFFD1FAE5, 0xFF065F46, 0xFFFEF3C7, 0xFF92400E, 0xFFFFE4E6, 0xFF9F1239);
     }

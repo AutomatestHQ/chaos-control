@@ -432,19 +432,19 @@ class TestKnowledgeBookGuard(unittest.TestCase):
         self.assertLess(repro_ms, 100.0, f"40k whitespace ReDoS repro took {repro_ms:.2f} ms")
 
         # P0-1 (R2) exact repro: 2000 unclosed BEGIN + 2000 non-matching END PEM headers must scale linearly
-        pem_500 = (("-----BEGIN " + "PRIVATE KEY-----\n") * 500) + (("-----END " + "CERTIFICATE-----\n") * 500)
+        pem_1000 = (("-----BEGIN " + "PRIVATE KEY-----\n") * 1000) + (("-----END " + "CERTIFICATE-----\n") * 1000)
         pem_2000 = (("-----BEGIN " + "PRIVATE KEY-----\n") * 2000) + (("-----END " + "CERTIFICATE-----\n") * 2000)
-        pem_4000 = (("-----BEGIN " + "PRIVATE KEY-----\n") * 4000) + (("-----END " + "CERTIFICATE-----\n") * 4000)
-        pem_500_ms = _best_ms(pem_500)
+        pem_8000 = (("-----BEGIN " + "PRIVATE KEY-----\n") * 8000) + (("-----END " + "CERTIFICATE-----\n") * 8000)
+        pem_1000_ms = _best_ms(pem_1000)
         pem_ms = _best_ms(pem_2000)
-        pem_4000_ms = _best_ms(pem_4000)
+        pem_8000_ms = _best_ms(pem_8000)
         self.assertLess(pem_ms, 150.0, f"2000-header PEM DoS repro took {pem_ms:.2f} ms")
-        # 8x input: linear is ~8x, quadratic is ~64x; allow generous CI noise headroom below quadratic.
-        scale_ratio = pem_4000_ms / max(pem_500_ms, 0.5)
+        # 8x input: linear is ~8x, O(N^1.5) is ~22.6x, quadratic is ~64x; reject superlinear regressions.
+        scale_ratio = pem_8000_ms / max(pem_1000_ms, 0.01)
         self.assertLess(
             scale_ratio,
-            24.0,
-            f"PEM scrubber scaling looks superlinear: 500={pem_500_ms:.2f}ms 4000={pem_4000_ms:.2f}ms ({scale_ratio:.1f}x)",
+            20.0,
+            f"PEM scrubber scaling looks superlinear: 1000={pem_1000_ms:.2f}ms 8000={pem_8000_ms:.2f}ms ({scale_ratio:.1f}x)",
         )
 
         adversarial = (
@@ -459,10 +459,9 @@ class TestKnowledgeBookGuard(unittest.TestCase):
             + ("-----BEGIN " + "PRIVATE KEY-----\n") * 500
             + ('"authorization": "' + "a" * 20000)
         )
-        t0 = time.perf_counter()
+        elapsed_ms = _best_ms(adversarial)
         out = scrub_captured_markdown(adversarial)
-        elapsed = time.perf_counter() - t0
-        self.assertLess(elapsed, 0.5, f"Scrubber took {elapsed:.3f}s on adversarial input")
+        self.assertLess(elapsed_ms, 500.0, f"Scrubber took {elapsed_ms:.1f}ms on adversarial input")
         self.assertIsInstance(out, str)
 
     def test_write_book_chapter_safe_and_traversal_guards(self) -> None:
