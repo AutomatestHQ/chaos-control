@@ -20,6 +20,99 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_IS_JUNCTION = getattr(os.path, "isjunction", None)
+
+
+def is_link_or_junction(path: str | Path) -> bool:
+    """Return True for POSIX symlinks and Windows NTFS directory junctions."""
+    raw = os.fspath(path)
+    if os.path.islink(raw):
+        return True
+    if _IS_JUNCTION is not None:
+        try:
+            return bool(_IS_JUNCTION(raw))
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+                return False
+            raise
+    return False
+
+
+def atomic_write_under_root(
+    root: str | Path,
+    rel_parts: tuple[str, ...],
+    data: bytes,
+    mode: int = 0o600,
+    *,
+    parent_mode: int = 0o700,
+) -> Path:
+    """Atomically write `data` at `root / rel_parts` anchored via `O_DIRECTORY|O_NOFOLLOW` `dir_fd` walk."""
+    if not rel_parts or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in rel_parts):
+        raise ValueError(f"Invalid relative parts: {rel_parts!r}")
+    root_path = Path(root)
+    if _supports_posix_dirfd():
+        dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+        cur_fd = os.open(root_path, dir_flags)
+        tmp_name: str | None = None
+        try:
+            for seg in rel_parts[:-1]:
+                created = False
+                try:
+                    os.mkdir(seg, parent_mode, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                if created:
+                    try:
+                        os.fchmod(next_fd, parent_mode)
+                    except BaseException:
+                        os.close(next_fd)
+                        raise
+                prev_fd = cur_fd
+                cur_fd = next_fd
+                os.close(prev_fd)
+            fd = -1
+            for _ in range(16):
+                cand = f".tmp-chaos-{secrets.token_hex(12)}"
+                try:
+                    fd = os.open(
+                        cand,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
+                        mode,
+                        dir_fd=cur_fd,
+                    )
+                    tmp_name = cand
+                    break
+                except FileExistsError:
+                    continue
+            if fd < 0 or tmp_name is None:
+                raise OSError(errno.EEXIST, "Failed to allocate unique temporary file")
+            try:
+                _write_all_and_sync(fd, data, mode)
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, rel_parts[-1], src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
+            tmp_name = None
+            _fsync_dir_fd(cur_fd)
+        except BaseException:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=cur_fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.close(cur_fd)
+        return root_path.joinpath(*rel_parts)
+
+    cur = root_path
+    for part in rel_parts:
+        cur = cur / part
+        if is_link_or_junction(cur):
+            raise OSError(errno.ELOOP, f"Refusing symlink/junction component: {cur}")
+    atomic_write_regular_file(cur, data, mode=mode, parent_mode=parent_mode)
+    return cur
 
 _NON_REGULAR_OPEN_ERRNOS = frozenset(
     e
