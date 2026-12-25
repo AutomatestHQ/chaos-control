@@ -41,10 +41,12 @@ _EXTERNAL_DRAFT_FLAGS = frozenset(
         "-ngld",
     }
 )
-_GPU_LAYER_FLAGS = frozenset({"--n-gpu-layers", "-ngl"})
+_GPU_LAYER_FLAGS = frozenset({"--n-gpu-layers", "--gpu-layers", "-ngl"})
+_MULTI_LETTER_SHORT_FLAGS = frozenset({"-ngl", "-md", "-ngld"})
 _VALID_MODES = frozenset({"native", "reflex", "managed"})
 _ASCII_INT_RE = re.compile(r"^[+-]?\d+$")
 _PORT_INT_RE = re.compile(r"^\d+$")
+_PORT_LIKE_PREFIX_RE = re.compile(r"^[+-]?\d")
 
 UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN = "UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN"
 MISSING_GPU_OFFLOAD_CAP_FORBIDDEN = "MISSING_GPU_OFFLOAD_CAP_FORBIDDEN"
@@ -91,29 +93,36 @@ class CompositorSnapshot:
         }
 
 
+def _check_existing_parent_ancestor(target: Path, uid: int | None) -> None:
+    """Inspect deepest existing ancestor of target.parent: reject symlink, non-dir, wrong UID, mode != 0700."""
+    cur = target.parent
+    while not os.path.lexists(cur) and cur.parent != cur:
+        cur = cur.parent
+    try:
+        pst = os.lstat(cur)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(pst.st_mode):
+        raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"symlink parent rejected: {cur.name}")
+    if not stat.S_ISDIR(pst.st_mode):
+        raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"non-directory parent: {cur.name}")
+    if uid is not None and pst.st_uid != uid:
+        raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"parent owner UID mismatch: {cur.name}")
+    if os.name == "posix" and stat.S_IMODE(pst.st_mode) != 0o700:
+        raise LocalInferenceGuardError(
+            UNSAFE_SHM_CHANNEL_FORBIDDEN,
+            f"parent mode must be 0700: {oct(stat.S_IMODE(pst.st_mode))}",
+        )
+
+
 def check_shm_channel_safe(path: str | Path) -> Path:
     """Reject symlinks, non-owner UIDs, or permissions other than strict 0600 (file) / 0700 (dir)."""
     target = Path(path)
     uid = _current_euid()
+    _check_existing_parent_ancestor(target, uid)
     try:
         st = os.lstat(target)
     except FileNotFoundError:
-        parent = target.parent
-        try:
-            pst = os.lstat(parent)
-        except FileNotFoundError:
-            return target
-        if stat.S_ISLNK(pst.st_mode):
-            raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"symlink parent rejected: {parent.name}")
-        if not stat.S_ISDIR(pst.st_mode):
-            raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"non-directory parent: {parent.name}")
-        if uid is not None and pst.st_uid != uid:
-            raise LocalInferenceGuardError(UNSAFE_SHM_CHANNEL_FORBIDDEN, f"parent owner UID mismatch: {parent.name}")
-        if os.name == "posix" and (stat.S_IMODE(pst.st_mode) & 0o077):
-            raise LocalInferenceGuardError(
-                UNSAFE_SHM_CHANNEL_FORBIDDEN,
-                f"parent mode looser than 0700: {oct(stat.S_IMODE(pst.st_mode))}",
-            )
         return target
 
     if stat.S_ISLNK(st.st_mode):
@@ -285,6 +294,17 @@ def _iter_pre_dd_tokens(argv: Sequence[str]) -> list[str]:
     return out
 
 
+def _eval_ngl_value(val: str) -> bool | None:
+    stripped = val.strip()
+    if not stripped:
+        return None
+    if stripped.lower() == "all":
+        return True
+    if _ASCII_INT_RE.fullmatch(stripped):
+        return int(stripped) > 0
+    return None
+
+
 def _has_positive_gpu_offload(argv: Sequence[str]) -> bool:
     tokens = _iter_pre_dd_tokens(argv)
     effective_ok: bool | None = None
@@ -295,30 +315,27 @@ def _has_positive_gpu_offload(argv: Sequence[str]) -> bool:
         if "=" in norm:
             flag, val = norm.split("=", 1)
             if flag in _GPU_LAYER_FLAGS:
-                val = val.strip()
-                if not val:
+                parsed = _eval_ngl_value(val)
+                if parsed is None:
                     return False
-                if val.lower() == "all":
-                    effective_ok = True
-                elif _ASCII_INT_RE.fullmatch(val):
-                    effective_ok = int(val) > 0
-                else:
-                    return False
+                effective_ok = parsed
             idx += 1
             continue
         if norm in _GPU_LAYER_FLAGS:
             if idx + 1 >= len(tokens):
                 return False
-            val = _nfkc_flag(tokens[idx + 1]).strip()
-            if not val:
+            parsed = _eval_ngl_value(_nfkc_flag(tokens[idx + 1]))
+            if parsed is None:
                 return False
-            if val.lower() == "all":
-                effective_ok = True
-            elif _ASCII_INT_RE.fullmatch(val):
-                effective_ok = int(val) > 0
-            else:
-                return False
+            effective_ok = parsed
             idx += 2
+            continue
+        if norm.startswith("-ngl") and len(norm) > 4 and norm != "-ngld":
+            parsed = _eval_ngl_value(norm[4:])
+            if parsed is None:
+                return False
+            effective_ok = parsed
+            idx += 1
             continue
         idx += 1
     return effective_ok is True
@@ -332,6 +349,11 @@ def _parse_port_str(raw: str) -> int:
     if parsed <= 0 or parsed > 65535:
         raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, f"out-of-range argv port: {raw!r}")
     return parsed
+
+
+def _is_port_like(val: str) -> bool:
+    stripped = val.strip()
+    return not stripped or bool(_PORT_LIKE_PREFIX_RE.match(stripped))
 
 
 def _extract_argv_hosts_and_ports(tokens: Sequence[str]) -> tuple[list[str], list[int]]:
@@ -349,9 +371,8 @@ def _extract_argv_hosts_and_ports(tokens: Sequence[str]) -> tuple[list[str], lis
             elif flag == "--port":
                 ports.append(_parse_port_str(val))
             elif flag == "-p":
-                stripped = val.strip()
-                if not stripped or _ASCII_INT_RE.fullmatch(stripped):
-                    ports.append(_parse_port_str(stripped))
+                if _is_port_like(val):
+                    ports.append(_parse_port_str(val))
             idx += 1
             continue
         if norm == "--host":
@@ -370,9 +391,37 @@ def _extract_argv_hosts_and_ports(tokens: Sequence[str]) -> tuple[list[str], lis
             if idx + 1 >= len(tokens):
                 raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, "missing -p value")
             nxt = _nfkc_flag(tokens[idx + 1]).strip()
-            if not nxt or _ASCII_INT_RE.fullmatch(nxt):
+            if _is_port_like(nxt):
                 ports.append(_parse_port_str(nxt))
             idx += 2
+            continue
+        if norm.startswith("-p") and len(norm) > 2:
+            rem_val = norm[2:]
+            if _is_port_like(rem_val):
+                ports.append(_parse_port_str(rem_val))
+            idx += 1
+            continue
+        if (
+            norm.startswith("-")
+            and not norm.startswith("--")
+            and len(norm) > 2
+            and norm not in _MULTI_LETTER_SHORT_FLAGS
+            and not norm.startswith("-ngl")
+            and "p" in norm[1:]
+        ):
+            p_pos = norm.index("p", 1)
+            rem_val = norm[p_pos + 1 :]
+            if rem_val:
+                if _is_port_like(rem_val):
+                    ports.append(_parse_port_str(rem_val))
+                idx += 1
+            else:
+                if idx + 1 >= len(tokens):
+                    raise LocalInferenceGuardError(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, "missing -p value")
+                nxt = _nfkc_flag(tokens[idx + 1]).strip()
+                if _is_port_like(nxt):
+                    ports.append(_parse_port_str(nxt))
+                idx += 2
             continue
         idx += 1
     return hosts, ports

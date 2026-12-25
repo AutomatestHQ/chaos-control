@@ -63,18 +63,44 @@ class LocalInferenceGuardTest(unittest.TestCase):
                 check_shm_channel_safe(link)
             self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx2.exception.code)
 
-            # P1-2: parent dir checked when leaf absent (loose parent or symlink parent rejected)
+            # P1-2 (CC-206-R2): always inspect deepest existing ancestor (even when leaf exists or nested absent)
             loose_dir = Path(tmp, "loose_dir")
             loose_dir.mkdir()
             os.chmod(loose_dir, 0o755)
             with self.assertRaises(LocalInferenceGuardError) as ctx3:
                 check_shm_channel_safe(loose_dir / "absent.seq")
             self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx3.exception.code)
+            existing_in_loose = loose_dir / "ok.seq"
+            existing_in_loose.write_text("{}", encoding="utf-8")
+            os.chmod(existing_in_loose, 0o600)
+            with self.assertRaises(LocalInferenceGuardError) as ctx3b:
+                check_shm_channel_safe(existing_in_loose)
+            self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx3b.exception.code)
+
+            # Setgid 0o2700 parent rejected (mode != 0o700)
+            sgid_dir = Path(tmp, "sgid_dir")
+            sgid_dir.mkdir(mode=0o700)
+            os.chmod(sgid_dir, 0o2700)
+            if (os.lstat(sgid_dir).st_mode & 0o7777) == 0o2700:
+                with self.assertRaises(LocalInferenceGuardError) as ctx_sgid:
+                    check_shm_channel_safe(sgid_dir / "absent.seq")
+                self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx_sgid.exception.code)
+
+            # Symlink parent rejected for both existing leaf and nested absent leaf
+            safe_dir = Path(tmp, "safe_dir")
+            safe_dir.mkdir(mode=0o700)
+            os.chmod(safe_dir, 0o700)
+            ok_in_safe = safe_dir / "ok.seq"
+            ok_in_safe.write_text("{}", encoding="utf-8")
+            os.chmod(ok_in_safe, 0o600)
             sym_dir = Path(tmp, "sym_dir")
-            sym_dir.symlink_to(loose_dir)
+            sym_dir.symlink_to(safe_dir)
             with self.assertRaises(LocalInferenceGuardError) as ctx4:
-                check_shm_channel_safe(sym_dir / "absent.seq")
+                check_shm_channel_safe(sym_dir / "ok.seq")
             self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx4.exception.code)
+            with self.assertRaises(LocalInferenceGuardError) as ctx5:
+                check_shm_channel_safe(sym_dir / "nested" / "absent.seq")
+            self.assertEqual(UNSAFE_SHM_CHANNEL_FORBIDDEN, ctx5.exception.code)
 
     def test_four_fail_closed_launch_guards(self) -> None:
         self.assertEqual(
@@ -115,13 +141,18 @@ class LocalInferenceGuardTest(unittest.TestCase):
         self.assertEqual(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, c6.exception.code)
 
     def test_argv_host_port_ngl_and_mtp_bypasses_rejected(self) -> None:
-        # P0-1: argv --host / --port / -p bypasses
+        # P0-1 + P1-3: argv --host / --port / -p / attached -p / combined -vp / trailing junk bypasses
         for bad_argv in (
             ["llama-server", "-ngl", "99", "--host", "0.0.0.0"],
             ["llama-server", "-ngl", "99", "--host=[::]"],
             ["llama-server", "-ngl", "99", "--port", "18092"],
             ["llama-server", "-ngl", "99", "--port=18092"],
             ["llama-server", "-ngl", "99", "-p", "18092"],
+            ["llama-server", "-ngl", "99", "-p18092"],
+            ["llama-server", "-ngl", "99", "-p", "18092x"],
+            ["llama-server", "-ngl", "99", "-p18092x"],
+            ["llama-server", "-ngl", "99", "-vp", "18092"],
+            ["llama-server", "-ngl", "99", "-vp18092"],
             ["llama-server", "-ngl", "99", "--port", "notaport"],
             ["llama-server", "-ngl", "99", "--port"],
             ["llama-server", "-ngl", "99", "--host"],
@@ -131,9 +162,19 @@ class LocalInferenceGuardTest(unittest.TestCase):
                 validate_inference_launch(bad_argv, vram_estimate_mib=4000)
             self.assertEqual(UNAUTHENTICATED_INFERENCE_DOOR_FORBIDDEN, ctx.exception.code, f"failed on {bad_argv}")
 
-        # P0-2: last -ngl wins and -- stops flag parsing
+        # P0-2 + P1-3: last -ngl/--gpu-layers wins, attached -ngl<val>, and -- stops flag parsing
+        self.assertEqual(
+            "managed",
+            validate_inference_launch(["llama-server", "-ngl99"], vram_estimate_mib=4000),
+        )
+        self.assertEqual(
+            "managed",
+            validate_inference_launch(["llama-server", "--gpu-layers", "99"], vram_estimate_mib=4000),
+        )
         for bad_ngl in (
             ["llama-server", "-ngl", "99", "-ngl", "0"],
+            ["llama-server", "-ngl99", "-ngl0"],
+            ["llama-server", "--gpu-layers", "99", "--gpu-layers=0"],
             ["llama-server", "--n-gpu-layers=99", "--n-gpu-layers=0"],
             ["llama-server", "--", "-ngl", "99"],
             ["llama-server", "-ngl", "99", "-ngl", "bad"],

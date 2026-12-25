@@ -34,7 +34,60 @@ _DESTRUCTIVE_GIT_FLAGS = frozenset(
 _ACTIVE_JOB_STATES = frozenset({"pending", "processing", "queued", "running"})
 _EXEC_WRAPPERS = frozenset({"env", "command", "nice", "nohup", "timeout", "sudo", "stdbuf", "ionice", "builtin"})
 _SHELL_LAUNCHERS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "ash", "csh", "tcsh", "fish"})
-_WORKSPACE_ENV_VARS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "HOME", "PWD"})
+_WORKSPACE_PATH_ENV_VARS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "HOME",
+        "PWD",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+)
+_UNSAFE_GIT_ENV_VARS = frozenset(
+    {
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_EXEC_PATH",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    }
+)
+_UNSAFE_GIT_CONFIG_KEYS = frozenset(
+    {
+        "core.sshcommand",
+        "core.fsmonitor",
+        "core.hookspath",
+        "core.pager",
+        "core.editor",
+        "diff.external",
+        "include.path",
+    }
+)
+_SUDO_TWO_TOKEN_OPTS = frozenset(
+    {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-h",
+        "--host",
+        "-p",
+        "--prompt",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+        "-U",
+        "--other-user",
+        "-C",
+        "-T",
+    }
+)
 
 
 def _current_euid() -> int | None:
@@ -43,6 +96,64 @@ def _current_euid() -> int | None:
     if hasattr(os, "getuid"):
         return os.getuid()
     return None
+
+
+def _ensure_safe_parent_dir(parent: Path, dir_mode: int = 0o700) -> None:
+    """Create missing parent segments step-by-step using O_DIRECTORY|O_NOFOLLOW, rejecting symlinked ancestors."""
+    missing: list[str] = []
+    cur = parent
+    while not os.path.lexists(cur):
+        if cur.parent == cur:
+            break
+        missing.append(cur.name)
+        cur = cur.parent
+
+    try:
+        st = os.lstat(cur)
+    except OSError as exc:
+        raise ValueError("LEDGER_PARENT_INVALID") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("LEDGER_PARENT_INVALID")
+
+    if not missing:
+        return
+
+    if os.name == "posix" and os.open in os.supports_dir_fd:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        cur_fd = os.open(cur, dir_flags)
+        try:
+            for seg in reversed(missing):
+                created = False
+                try:
+                    os.mkdir(seg, dir_mode, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                try:
+                    if created:
+                        os.fchmod(next_fd, dir_mode)
+                except BaseException:
+                    os.close(next_fd)
+                    raise
+                os.close(cur_fd)
+                cur_fd = next_fd
+        except OSError as exc:
+            raise ValueError("LEDGER_PARENT_INVALID") from exc
+        finally:
+            os.close(cur_fd)
+        return
+
+    walk = cur
+    for seg in reversed(missing):
+        walk = walk / seg
+        try:
+            walk.mkdir(mode=dir_mode, exist_ok=False)
+        except FileExistsError:
+            pass
+        wst = os.lstat(walk)
+        if stat.S_ISLNK(wst.st_mode) or not stat.S_ISDIR(wst.st_mode):
+            raise ValueError("LEDGER_PARENT_INVALID")
 
 
 @dataclass(frozen=True)
@@ -140,13 +251,7 @@ class IdempotentJobLedger:
         if fcntl is None or os.name != "posix":
             yield
             return
-        parent = self._lock_path.parent
-        if not os.path.lexists(parent):
-            parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        else:
-            pst = os.lstat(parent)
-            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
-                raise ValueError("LEDGER_PARENT_INVALID")
+        _ensure_safe_parent_dir(self._lock_path.parent, dir_mode=0o700)
         lfd = open_regular_write(self._lock_path, mode=0o600)
         try:
             fcntl.flock(lfd, fcntl.LOCK_EX)
@@ -291,8 +396,10 @@ class IdempotentJobLedger:
     def mark_terminal(self, job_key: str, status: str) -> None:
         if not isinstance(job_key, str) or not job_key.strip():
             raise ValueError("INVALID_JOB_KEY")
+        if not isinstance(status, str):
+            raise ValueError("EXPECTED_TERMINAL_STATUS")
         clean_key = job_key.strip()
-        norm = str(status).strip().lower()
+        norm = status.strip().lower()
         if not norm or norm in _ACTIVE_JOB_STATES:
             raise ValueError("EXPECTED_TERMINAL_STATUS")
         with self._locked():
@@ -317,29 +424,38 @@ def _resolve_path_token(raw_tok: str, current_dir: Path) -> Path:
     return p.resolve() if p.is_absolute() else (current_dir / p).resolve()
 
 
-def _check_env_assignment(token: str, effective_dir: Path, base: Path) -> bool:
-    """Return True if a workspace-sensitive env assignment escapes workspace."""
+def _check_env_assignment(token: str, effective_dir: Path, base: Path) -> tuple[bool, bool]:
+    """Return (escaped_workspace, unsafe_git_config) for a KEY=VALUE assignment."""
     key, _, val = token.partition("=")
-    if key not in _WORKSPACE_ENV_VARS:
-        return False
+    if key in _UNSAFE_GIT_ENV_VARS:
+        return False, True
+    if key not in _WORKSPACE_PATH_ENV_VARS:
+        return False, False
     if not val.strip():
-        return True
+        return True, False
+    if key == "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+        parts = val.split(os.pathsep)
+        for seg in parts:
+            if not seg.strip() or not _is_within_workspace(_resolve_path_token(seg, effective_dir), base):
+                return True, False
+        return False, False
     resolved = _resolve_path_token(val, effective_dir)
-    return not _is_within_workspace(resolved, base)
+    return (not _is_within_workspace(resolved, base)), False
 
 
 def _unwrap_exec_wrappers(
     argv: list[str],
     effective_dir: Path,
     base: Path,
-) -> tuple[list[str], Path, bool, bool]:
+) -> tuple[list[str], Path, bool, bool, bool]:
     """Unwrap env/command/nice/nohup/timeout/sudo/stdbuf/ionice/builtin wrappers.
 
-    Returns (inner_argv, effective_dir, escaped_workspace, wrapper_shell_risk).
+    Returns (inner_argv, effective_dir, escaped_workspace, wrapper_shell_risk, unsafe_git_config).
     """
     rem = list(argv)
     escaped = False
     shell_risk = False
+    unsafe_git_cfg = False
     max_hops = 16
     hops = 0
 
@@ -347,8 +463,9 @@ def _unwrap_exec_wrappers(
         hops += 1
         # Leading KEY=VALUE assignments
         if "=" in rem[0] and rem[0].split("=", 1)[0].isidentifier():
-            if _check_env_assignment(rem[0], effective_dir, base):
-                escaped = True
+            env_esc, env_git_cfg = _check_env_assignment(rem[0], effective_dir, base)
+            escaped = escaped or env_esc
+            unsafe_git_cfg = unsafe_git_cfg or env_git_cfg
             rem = rem[1:]
             continue
 
@@ -373,16 +490,6 @@ def _unwrap_exec_wrappers(
                             escaped = True
                         j += 2
                     continue
-                if tok.startswith("-C") and len(tok) > 2:
-                    val = tok[2:]
-                    if not val.strip():
-                        escaped = True
-                    else:
-                        effective_dir = _resolve_path_token(val, effective_dir)
-                        if not _is_within_workspace(effective_dir, base):
-                            escaped = True
-                    j += 1
-                    continue
                 if tok.startswith("--chdir="):
                     val = tok.split("=", 1)[1]
                     if not val.strip():
@@ -393,19 +500,55 @@ def _unwrap_exec_wrappers(
                             escaped = True
                     j += 1
                     continue
-                if tok in ("-S", "--split-string") or tok.startswith("--split-string="):
+                if tok in ("-S", "--split-string") or tok.startswith("--split-string=") or tok.startswith("-S"):
                     shell_risk = True
                     j += 2 if tok in ("-S", "--split-string") else 1
                     continue
                 if tok in ("-u", "--unset"):
                     j += 2
                     continue
-                if tok.startswith("-"):
+                if tok.startswith("--"):
+                    j += 1
+                    continue
+                if tok.startswith("-") and len(tok) > 1:
+                    # Parse combined short flags for S, C, u
+                    consumed_next = False
+                    for c_idx, ch in enumerate(tok[1:]):
+                        if ch == "S":
+                            shell_risk = True
+                            break
+                        if ch == "C":
+                            rem_val = tok[1 + c_idx + 1 :]
+                            if rem_val:
+                                if not rem_val.strip():
+                                    escaped = True
+                                else:
+                                    effective_dir = _resolve_path_token(rem_val, effective_dir)
+                                    if not _is_within_workspace(effective_dir, base):
+                                        escaped = True
+                            else:
+                                if j + 1 >= len(rem) or not rem[j + 1].strip():
+                                    escaped = True
+                                else:
+                                    effective_dir = _resolve_path_token(rem[j + 1], effective_dir)
+                                    if not _is_within_workspace(effective_dir, base):
+                                        escaped = True
+                                    consumed_next = True
+                            break
+                        if ch == "u":
+                            rem_val = tok[1 + c_idx + 1 :]
+                            if not rem_val and j + 1 < len(rem):
+                                consumed_next = True
+                            break
+                    j += 2 if consumed_next else 1
+                    continue
+                if tok == "-":
                     j += 1
                     continue
                 if "=" in tok and tok.split("=", 1)[0].isidentifier():
-                    if _check_env_assignment(tok, effective_dir, base):
-                        escaped = True
+                    env_esc, env_git_cfg = _check_env_assignment(tok, effective_dir, base)
+                    escaped = escaped or env_esc
+                    unsafe_git_cfg = unsafe_git_cfg or env_git_cfg
                     j += 1
                     continue
                 break
@@ -429,6 +572,16 @@ def _unwrap_exec_wrappers(
                             escaped = True
                         j += 2
                     continue
+                if tok.startswith("-D") and len(tok) > 2:
+                    val = tok[2:]
+                    if not val.strip():
+                        escaped = True
+                    else:
+                        effective_dir = _resolve_path_token(val, effective_dir)
+                        if not _is_within_workspace(effective_dir, base):
+                            escaped = True
+                    j += 1
+                    continue
                 if tok.startswith("--chdir="):
                     val = tok.split("=", 1)[1]
                     if not val.strip():
@@ -439,15 +592,38 @@ def _unwrap_exec_wrappers(
                             escaped = True
                     j += 1
                     continue
-                if tok in ("-u", "-g", "-h", "-p", "-r", "-t", "-C", "-T", "-R"):
+                if tok in ("-R", "--chroot"):
+                    if j + 1 >= len(rem) or not rem[j + 1].strip():
+                        escaped = True
+                        j += 1
+                    else:
+                        chroot_dir = _resolve_path_token(rem[j + 1], effective_dir)
+                        if not _is_within_workspace(chroot_dir, base):
+                            escaped = True
+                        j += 2
+                    continue
+                if tok.startswith("-R") and len(tok) > 2:
+                    val = tok[2:]
+                    if not val.strip() or not _is_within_workspace(_resolve_path_token(val, effective_dir), base):
+                        escaped = True
+                    j += 1
+                    continue
+                if tok.startswith("--chroot="):
+                    val = tok.split("=", 1)[1]
+                    if not val.strip() or not _is_within_workspace(_resolve_path_token(val, effective_dir), base):
+                        escaped = True
+                    j += 1
+                    continue
+                if tok in _SUDO_TWO_TOKEN_OPTS:
                     j += 2
                     continue
                 if tok.startswith("-"):
                     j += 1
                     continue
                 if "=" in tok and tok.split("=", 1)[0].isidentifier():
-                    if _check_env_assignment(tok, effective_dir, base):
-                        escaped = True
+                    env_esc, env_git_cfg = _check_env_assignment(tok, effective_dir, base)
+                    escaped = escaped or env_esc
+                    unsafe_git_cfg = unsafe_git_cfg or env_git_cfg
                     j += 1
                     continue
                 break
@@ -537,7 +713,15 @@ def _unwrap_exec_wrappers(
             break
         rem = rem[j:]
 
-    return rem, effective_dir, escaped, shell_risk
+    # Fail closed if wrapper nesting exceeded max_hops
+    if rem and (
+        ("=" in rem[0] and rem[0].split("=", 1)[0].isidentifier())
+        or Path(rem[0]).name in _EXEC_WRAPPERS
+    ):
+        escaped = True
+        shell_risk = True
+
+    return rem, effective_dir, escaped, shell_risk, unsafe_git_cfg
 
 
 def _is_shell_c_invocation(rem: list[str]) -> bool:
@@ -548,7 +732,7 @@ def _is_shell_c_invocation(rem: list[str]) -> bool:
     for tok in rem[1:]:
         if tok == "--":
             break
-        if tok in ("-c", "--command"):
+        if tok in ("-c", "--command") or tok.startswith("--command="):
             return True
         if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
             return True
@@ -561,6 +745,8 @@ def preview_blast_radius(
 ) -> dict[str, Any]:
     """Shell-free (argv-only) CWD-tracking dry-run blast-radius summarizer for Phase-1
     APPROVE_ONCE digests (clean-room adaptation of blast-radius CWD/git -C tracking)."""
+    if isinstance(argv_steps, (str, bytes)):
+        raise ValueError("ARGV_STEPS_MUST_BE_SEQUENCE")
     base = Path(workspace_root).resolve()
     cwd = base
     cwd_unknown = False
@@ -568,14 +754,16 @@ def preview_blast_radius(
     resolved_steps: list[dict[str, Any]] = []
 
     for idx, raw_argv in enumerate(argv_steps):
+        if isinstance(raw_argv, (str, bytes)):
+            raise ValueError("ARGV_STEP_MUST_BE_SEQUENCE")
         argv = [str(tok) for tok in raw_argv]
         if not argv:
             continue
 
-        rem, effective_dir, wrapper_escaped, wrapper_shell_risk = _unwrap_exec_wrappers(argv, cwd, base)
+        rem, effective_dir, wrapper_escaped, wrapper_shell_risk, wrapper_git_cfg = _unwrap_exec_wrappers(argv, cwd, base)
         outside_workspace = cwd_unknown or wrapper_escaped or not _is_within_workspace(effective_dir, base)
         destructive_git = False
-        unsafe_git_config = False
+        unsafe_git_config = wrapper_git_cfg
         shell_launcher = wrapper_shell_risk or _is_shell_c_invocation(rem)
 
         if rem:
@@ -603,12 +791,17 @@ def preview_blast_radius(
                     cwd_unknown = True
                     outside_workspace = True
                 else:
-                    target_dir = _resolve_path_token(pos[0], effective_dir)
-                    cwd = target_dir
-                    effective_dir = cwd
-                    cwd_unknown = False
-                    if not _is_within_workspace(effective_dir, base):
+                    expanded = os.path.expanduser(pos[0])
+                    if cwd_unknown and not Path(expanded).is_absolute():
+                        cwd_unknown = True
                         outside_workspace = True
+                    else:
+                        target_dir = _resolve_path_token(pos[0], effective_dir)
+                        cwd = target_dir
+                        effective_dir = cwd
+                        cwd_unknown = False
+                        if not _is_within_workspace(effective_dir, base):
+                            outside_workspace = True
             elif cmd_name == "git":
                 subcmd: str | None = None
                 subcmd_args: list[str] = []
@@ -662,7 +855,21 @@ def preview_blast_radius(
                                 outside_workspace = True
                         i += 1
                         continue
-                    if tok in ("-c", "--config") or tok.startswith("-c") and len(tok) > 2 or tok.startswith("--config="):
+                    if tok in ("--exec-path", "--config-env"):
+                        unsafe_git_config = True
+                        i += 2 if i + 1 < len(rem) else 1
+                        continue
+                    if tok.startswith(("--exec-path=", "--config-env=")):
+                        unsafe_git_config = True
+                        i += 1
+                        continue
+                    if tok in ("--namespace", "--super-prefix"):
+                        i += 2 if i + 1 < len(rem) else 1
+                        continue
+                    if tok.startswith(("--namespace=", "--super-prefix=")):
+                        i += 1
+                        continue
+                    if tok in ("-c", "--config") or (tok.startswith("-c") and len(tok) > 2) or tok.startswith("--config="):
                         if tok in ("-c", "--config"):
                             if i + 1 >= len(rem):
                                 unsafe_git_config = True
@@ -691,7 +898,11 @@ def preview_blast_radius(
                             unsafe_git_config = True
                             if cfg_val.lstrip().startswith("!"):
                                 destructive_git = True
-                        elif cfg_key_low in ("core.sshcommand", "core.fsmonitor"):
+                        elif (
+                            cfg_key_low in _UNSAFE_GIT_CONFIG_KEYS
+                            or cfg_key_low.startswith("includeif.")
+                            or (cfg_key_low.startswith("credential.") and cfg_key_low.endswith("helper"))
+                        ):
                             unsafe_git_config = True
                         continue
                     if tok.startswith("-"):
@@ -705,17 +916,19 @@ def preview_blast_radius(
 
                 after_dd = False
                 for tok in subcmd_args:
-                    if tok == "--":
+                    if tok == "--" and not after_dd:
                         after_dd = True
                         continue
                     if after_dd:
+                        if subcmd == "push" and (tok.startswith("+") or tok.startswith(":")):
+                            destructive_git = True
                         continue
                     if tok in _DESTRUCTIVE_GIT_FLAGS or tok.startswith("--force-with-lease="):
                         destructive_git = True
                     elif subcmd in ("push", "branch") and tok == "--delete":
                         destructive_git = True
                     elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-                        if "f" in tok[1:] or "D" in tok[1:]:
+                        if "f" in tok[1:] or "D" in tok[1:] or (subcmd == "push" and "d" in tok[1:]):
                             destructive_git = True
                     elif subcmd == "push" and not tok.startswith("-") and (tok.startswith("+") or tok.startswith(":")):
                         destructive_git = True

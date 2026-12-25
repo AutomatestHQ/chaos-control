@@ -16,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -25,6 +26,7 @@ from core.safe_fs import atomic_write_regular_file
 MAX_PORTFOLIO_VARIANTS = 4
 _MAX_STATE_BYTES = 512 * 1024
 _MAX_FROZEN_KEYS = 4096
+_TREE_SHA_RE = re.compile(r"^[0-9a-f]{4,64}$")
 
 
 def _current_euid() -> int | None:
@@ -246,7 +248,7 @@ class CoarseToFineStageCascade:
                 continue
             if res.get("saddle_refined_ok", True) is not True:
                 continue
-            if allow_idempotent_noop:
+            if allow_idempotent_noop is True:
                 causal_ok = True
             else:
                 pre_raw = res.get("pre_tree_sha256")
@@ -254,7 +256,11 @@ class CoarseToFineStageCascade:
                 if isinstance(pre_raw, str) and isinstance(post_raw, str):
                     pre_sha = pre_raw.strip().lower()
                     post_sha = post_raw.strip().lower()
-                    causal_ok = bool(pre_sha) and bool(post_sha) and pre_sha != post_sha
+                    causal_ok = (
+                        bool(_TREE_SHA_RE.fullmatch(pre_sha))
+                        and bool(_TREE_SHA_RE.fullmatch(post_sha))
+                        and pre_sha != post_sha
+                    )
                 else:
                     causal_ok = False
             if res.get("target_witness_ok") is True and causal_ok:

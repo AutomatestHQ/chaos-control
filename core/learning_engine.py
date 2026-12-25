@@ -104,11 +104,11 @@ _INLINE_KV_SECRET_RE = re.compile(
     r"""(?i)(?<![A-Za-z0-9])(password|passwd|passcode|otp|totp|pin|cvv|cvc|cookie|ssn|token|api[_-]?key|secret)\s*[:=]\s*(?:(["'])((?:(?s:\\.)|(?!\2)[^\\])+)\2|([^\s,;\"']+))"""
 )
 _BASIC_AUTH_RE = re.compile(
-    r"(?i:\b(authorization\s*[:=]\s*basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/]+={0,2}"
-    r"|(?i:\b(basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))(?=[A-Za-z0-9+/=]*(?:[0-9+/]|[a-z][A-Z]|[A-Z]{2}[a-z]|={1,2}(?![A-Za-z0-9+/=])))[A-Za-z0-9+/]+={0,2}"
+    r"(?i:(?<![A-Za-z0-9])(authorization\s*[:=]\s*basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))[A-Za-z0-9+/]+={0,2}"
+    r"|(?i:(?<![A-Za-z0-9])(basic)\s+)(?=[A-Za-z0-9+/=]{4,}(?![A-Za-z0-9+/=]))(?=[A-Za-z0-9+/=]*(?:[0-9+/]|[a-z][A-Z]|[A-Z]{2}[a-z]|={1,2}(?![A-Za-z0-9+/=])))[A-Za-z0-9+/]+={0,2}"
 )
 _RAW_UDID_RE = re.compile(
-    r"(?i)\b(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b"
+    r"(?i)(?<![A-Za-z0-9])(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![A-Za-z0-9])"
 )
 _MAX_ANTIPATTERNS = 50
 _MAX_SCRUB_DEPTH = 64
@@ -188,7 +188,7 @@ def scrub_sensitive_telemetry(payload: Any, *, _parent_key: str = "", _depth: in
         return _scrub_string(payload, parent_key=_parent_key)
     if isinstance(payload, (list, tuple)):
         return [scrub_sensitive_telemetry(item, _depth=_depth + 1) for item in payload]
-    if isinstance(payload, dict):
+    if isinstance(payload, Mapping):
         role_low = str(payload.get("role", "")).strip().lower()
         subrole_low = str(payload.get("subrole", "")).strip().lower()
         is_pw_node = bool(
@@ -242,6 +242,8 @@ def _strategy_fingerprint(strategy: dict[str, Any]) -> str:
 
 
 def _scrub_locator_text(val: str) -> str:
+    if len(val) > _MAX_SCRUB_CHARS:
+        return "[REDACTED]"
     out = _scrub_string(val)
     out = _INLINE_KV_SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
     out = _BASIC_AUTH_RE.sub(lambda m: f"{m.group(1) or m.group(2)} [REDACTED]", out)
@@ -263,7 +265,7 @@ def scrub_portfolio_payload(payload: Any, *, _depth: int = 0) -> Any:
         return _scrub_locator_text(base)
     if isinstance(base, (list, tuple)):
         return [scrub_portfolio_payload(item, _depth=_depth + 1) for item in base]
-    if isinstance(base, dict):
+    if isinstance(base, Mapping):
         return {
             _scrub_locator_text(str(k)): scrub_portfolio_payload(v, _depth=_depth + 1)
             for k, v in base.items()

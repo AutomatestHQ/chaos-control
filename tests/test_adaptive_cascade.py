@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from types import MappingProxyType
 import unittest
 
 from core.adaptive_cascade import (
@@ -19,7 +20,7 @@ from core.adaptive_cascade import (
     ResidualIntentSieve,
     SieveEvalMode,
 )
-from core.learning_engine import LearningEngine
+from core.learning_engine import LearningEngine, _scrub_locator_text, scrub_portfolio_payload
 
 
 class AdaptiveCascadeTests(unittest.TestCase):
@@ -76,9 +77,9 @@ class AdaptiveCascadeTests(unittest.TestCase):
         res = CoarseToFineStageCascade.run_portfolio(
             portfolio,
             lambda v: (
-                {"a11y_or_coarse_ok": True, "target_witness_ok": True, "pre_tree_sha256": "same", "post_tree_sha256": "same", "intermediate_screen_sig": "deadbeef"}
+                {"a11y_or_coarse_ok": True, "target_witness_ok": True, "pre_tree_sha256": "aabbccdd", "post_tree_sha256": "aabbccdd", "intermediate_screen_sig": "deadbeef"}
                 if v.variant_id == "v1_a11y"
-                else {"a11y_or_coarse_ok": True, "target_witness_ok": True, "pre_tree_sha256": "h1", "post_tree_sha256": "h2"}
+                else {"a11y_or_coarse_ok": True, "target_witness_ok": True, "pre_tree_sha256": "a1b2c3d4", "post_tree_sha256": "deadbeef"}
             ),
         )
         self.assertTrue(res["ok"])
@@ -88,12 +89,15 @@ class AdaptiveCascadeTests(unittest.TestCase):
         self.assertEqual(res["unexpected_findings"][0]["mid_run_approvals_requested"], 0)
 
     def test_causal_hash_normalization_and_strict_booleans_and_confidence_bounds(self) -> None:
-        # P0-5: case/whitespace/blank/non-str pre/post hashes fail closed
+        # P0-5 + P2-3: case/whitespace/blank/non-str/non-hex pre/post hashes fail closed; allow_idempotent_noop requires bool True
         p = OrderedRecoveryPortfolio([RecoveryVariant("v0", 0, {"nested": {"k": "v"}})])
         bypass_cases = [
-            {"pre_tree_sha256": "ABCD", "post_tree_sha256": "abcd"},
-            {"pre_tree_sha256": " abc ", "post_tree_sha256": "abc"},
-            {"pre_tree_sha256": "   ", "post_tree_sha256": "abc"},
+            {"pre_tree_sha256": "AABBCCDD", "post_tree_sha256": "aabbccdd"},
+            {"pre_tree_sha256": " aabbccdd ", "post_tree_sha256": "aabbccdd"},
+            {"pre_tree_sha256": "   ", "post_tree_sha256": "aabbccdd"},
+            {"pre_tree_sha256": "h1", "post_tree_sha256": "h2"},
+            {"pre_tree_sha256": "abc", "post_tree_sha256": "def"},
+            {"pre_tree_sha256": "not_hex!", "post_tree_sha256": "aabbccdd"},
             {"pre_tree_sha256": 1, "post_tree_sha256": 2},
             {"pre_tree_sha256": True, "post_tree_sha256": False},
         ]
@@ -104,6 +108,19 @@ class AdaptiveCascadeTests(unittest.TestCase):
             )
             self.assertFalse(r["ok"], f"expected fail-closed for {case}")
 
+        # P2-3: truthy non-bool allow_idempotent_noop must NOT bypass causal check
+        non_bool_noop = CoarseToFineStageCascade.run_portfolio(
+            p,
+            lambda _v: {
+                "a11y_or_coarse_ok": True,
+                "target_witness_ok": True,
+                "pre_tree_sha256": "aabbccdd",
+                "post_tree_sha256": "aabbccdd",
+            },
+            allow_idempotent_noop="yes",  # type: ignore[arg-type]
+        )
+        self.assertFalse(non_bool_noop["ok"])
+
         # P2-4: confidence out of [0, 1], truthy non-bool flags, whitespace variant_id, defensive copy
         for bad_score in (-0.1, 1.5, float("nan"), float("inf"), True):
             r = CoarseToFineStageCascade.run_portfolio(
@@ -112,8 +129,8 @@ class AdaptiveCascadeTests(unittest.TestCase):
                     "confidence": s,
                     "a11y_or_coarse_ok": True,
                     "target_witness_ok": True,
-                    "pre_tree_sha256": "h1",
-                    "post_tree_sha256": "h2",
+                    "pre_tree_sha256": "a1b2c3d4",
+                    "post_tree_sha256": "deadbeef",
                 },
             )
             self.assertFalse(r["ok"], f"expected reject for confidence={bad_score!r}")
@@ -125,8 +142,8 @@ class AdaptiveCascadeTests(unittest.TestCase):
                     "a11y_or_coarse_ok": True,
                     "target_witness_ok": True,
                     "saddle_refined_ok": True,
-                    "pre_tree_sha256": "h1",
-                    "post_tree_sha256": "h2",
+                    "pre_tree_sha256": "a1b2c3d4",
+                    "post_tree_sha256": "deadbeef",
                     fk: "yes",
                 },
             )
@@ -149,7 +166,7 @@ class AdaptiveCascadeTests(unittest.TestCase):
         self.assertEqual(len(portfolio.variants), MAX_PORTFOLIO_VARIANTS)
         bad = CoarseToFineStageCascade.run_portfolio(
             OrderedRecoveryPortfolio([RecoveryVariant("v0", 0, {})]),
-            lambda _v: {"confidence": float("nan"), "a11y_or_coarse_ok": True, "target_witness_ok": True, "pre_tree_sha256": "a", "post_tree_sha256": "b"},
+            lambda _v: {"confidence": float("nan"), "a11y_or_coarse_ok": True, "target_witness_ok": True, "pre_tree_sha256": "aaaa", "post_tree_sha256": "bbbb"},
         )
         self.assertFalse(bad["ok"])
 
@@ -160,13 +177,21 @@ class AdaptiveCascadeTests(unittest.TestCase):
         repro_kv = "password=Demo" + "Secret99"
         repro_basic = "Basic dXNl" + "cjpwYXNz"
         repro_phone = "555-867" + "-5309"
+        repro_udid = "01234567-89abcdef-0123-4567-89abcdef0123"[:36]
+
+        # P1-5: underscore-adjacent Basic auth & UDID scrubbed, MappingProxyType scrubbed, oversized string capped
+        self.assertNotIn("dXNl" + "cjpwYXNz", _scrub_locator_text(f"hdr_{repro_basic}_tail"))
+        self.assertNotIn("01234567", _scrub_locator_text(f"dev_{'a' * 40}_tail"))
+        self.assertEqual(_scrub_locator_text("x" * 70_000), "[REDACTED]")
+        proxy_scrubbed = scrub_portfolio_payload(MappingProxyType({"nested": MappingProxyType({"k": repro_basic})}))
+        self.assertNotIn("dXNl" + "cjpwYXNz", str(proxy_scrubbed))
 
         # P0-6: OrderedRecoveryPortfolio also scrubs variant_id and all 5 repro secrets in strategy
         port = OrderedRecoveryPortfolio([
             RecoveryVariant(
                 f"var_{repro_email}_{repro_phone}",
                 0,
-                {"nested": [repro_email, repro_ghp, repro_kv, repro_basic, repro_phone]},
+                {"nested": [repro_email, repro_ghp, repro_kv, repro_basic, repro_phone, repro_udid]},
             )
         ])
         dumped_port = str(port.to_list())

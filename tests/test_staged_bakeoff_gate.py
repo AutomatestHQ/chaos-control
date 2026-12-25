@@ -67,6 +67,10 @@ class TestStagedBakeoffGate(unittest.TestCase):
             self.assertFalse(over["allowed"])
             self.assertEqual(over["reason"], "BUDGET_CAP_EXCEEDED")
 
+            # P2-2: mark_terminal requires str status
+            with self.assertRaisesRegex(ValueError, "EXPECTED_TERMINAL_STATUS"):
+                ledger.mark_terminal("beat-01-clip", 123)  # type: ignore[arg-type]
+
             ledger.mark_terminal("beat-01-clip", "failed")
             retry_after_terminal = ledger_peer.authorize_submission("beat-01-clip", "pred_retry_ok", 100)
             self.assertTrue(retry_after_terminal["allowed"])
@@ -89,6 +93,15 @@ class TestStagedBakeoffGate(unittest.TestCase):
                         IdempotentJobLedger(lpath, max_list_cost_cents=300)
                 os.chmod(lpath, 0o600)
 
+                # P1-4 (CC-206-R2): symlinked ancestor dir fails closed in _locked()
+                real_dir = Path(td) / "real_dir"
+                real_dir.mkdir(mode=0o700)
+                sym_parent = Path(td) / "sym_parent"
+                sym_parent.symlink_to(real_dir)
+                sym_ledger = IdempotentJobLedger(sym_parent / "nested" / "ledger.json", max_list_cost_cents=300)
+                with self.assertRaisesRegex(ValueError, "LEDGER_PARENT_INVALID"):
+                    sym_ledger.authorize_submission("k1", "p1", 10)
+
             # P2-2: corrupt job entries rejected on load
             bad_ledger = Path(td) / "corrupt.json"
             bad_ledger.write_text(
@@ -109,6 +122,10 @@ class TestStagedBakeoffGate(unittest.TestCase):
             )
             self.assertTrue(clean["ok"])
 
+            # P2-2: reject str/bytes step
+            with self.assertRaisesRegex(ValueError, "ARGV_STEP_MUST_BE_SEQUENCE"):
+                preview_blast_radius(["git status"], ws)  # type: ignore[list-item]
+
             risky = preview_blast_radius(
                 [["git", "-C", "../outside", "reset", "--hard"]],
                 ws,
@@ -125,7 +142,8 @@ class TestStagedBakeoffGate(unittest.TestCase):
             self.assertIn("STEP_0_ESCAPES_WORKSPACE", attached["risk_flags"])
             self.assertIn("STEP_1_ESCAPES_WORKSPACE", attached["risk_flags"])
 
-            # P0-3: exec wrappers, env -C / KEY=VALUE, and shell -c launchers
+            # P0-3 + P0-1 (CC-206-R2): exec wrappers, max_hops fail-closed, env -S/-iS/-iC, sudo -D/-R/--user, shell --command=
+            deep_wrap = ["env"] * 20 + ["git", "reset", "--hard"]
             wrapped = preview_blast_radius(
                 [
                     ["env", "-C", "../outside", "git", "status"],
@@ -133,6 +151,14 @@ class TestStagedBakeoffGate(unittest.TestCase):
                     ["timeout", "10", "nice", "-n", "5", "git", "reset", "--hard"],
                     ["sudo", "sh", "-c", "rm -rf /"],
                     ["bash", "-lc", "echo hi"],
+                    ["bash", "--command=rm -rf /"],
+                    deep_wrap,
+                    ["env", "-iS", "sh -c evil"],
+                    ["env", "-Ssh -c evil"],
+                    ["env", "-iC", "../outside", "git", "status"],
+                    ["sudo", "-D../outside", "git", "status"],
+                    ["sudo", "--chroot", "../outside", "git", "status"],
+                    ["sudo", "--user", "root", "git", "reset", "--hard"],
                 ],
                 ws,
             )
@@ -142,17 +168,42 @@ class TestStagedBakeoffGate(unittest.TestCase):
             self.assertIn("STEP_2_DESTRUCTIVE_GIT", wrapped["risk_flags"])
             self.assertIn("STEP_3_SHELL_LAUNCHER", wrapped["risk_flags"])
             self.assertIn("STEP_4_SHELL_LAUNCHER", wrapped["risk_flags"])
+            self.assertIn("STEP_5_SHELL_LAUNCHER", wrapped["risk_flags"])
+            self.assertIn("STEP_6_ESCAPES_WORKSPACE", wrapped["risk_flags"])
+            self.assertIn("STEP_6_SHELL_LAUNCHER", wrapped["risk_flags"])
+            self.assertIn("STEP_7_SHELL_LAUNCHER", wrapped["risk_flags"])
+            self.assertIn("STEP_8_SHELL_LAUNCHER", wrapped["risk_flags"])
+            self.assertIn("STEP_9_ESCAPES_WORKSPACE", wrapped["risk_flags"])
+            self.assertIn("STEP_10_ESCAPES_WORKSPACE", wrapped["risk_flags"])
+            self.assertIn("STEP_11_ESCAPES_WORKSPACE", wrapped["risk_flags"])
+            self.assertIn("STEP_12_DESTRUCTIVE_GIT", wrapped["risk_flags"])
 
-            # P0-4: cd -P/-L/--, cd -, git -C ~, git -c core.worktree/alias/sshCommand/fsmonitor
+            # P0-4 + P0-2 (CC-206-R2) + P2-1: cd - followed by relative cd stays unknown, git global opts/config/env
             cd_and_cfg = preview_blast_radius(
                 [
                     ["cd", "-"],
+                    ["cd", "sub"],
                     ["git", "-C", "~/outside", "status"],
                     ["git", "-c", "core.worktree=../outside", "status"],
                     ["git", "-c", "alias.boom=!rm -rf /", "boom"],
                     ["git", "-c", "core.sshCommand=evil", "fetch"],
                     ["git", "-c", "core.fsmonitor=evil", "status"],
                     ["git", "--git-dir=", "status"],
+                    ["git", "--namespace", "ns", "reset", "--hard"],
+                    ["git", "--exec-path", "/tmp/evil", "status"],
+                    ["git", "--config-env", "core.pager=MYPAGER", "status"],
+                    ["git", "-c", "core.hooksPath=/tmp/hooks", "commit"],
+                    ["git", "-c", "core.pager=evil", "log"],
+                    ["git", "-c", "core.editor=evil", "commit"],
+                    ["git", "-c", "diff.external=evil", "diff"],
+                    ["git", "-c", "include.path=/tmp/x", "status"],
+                    ["git", "-c", "includeIf.gitdir:/.path=/tmp/x", "status"],
+                    ["git", "-c", "credential.https://example.com.helper=!evil", "fetch"],
+                    ["env", "GIT_SSH_COMMAND=evil", "git", "fetch"],
+                    ["env", "GIT_CONFIG_PARAMETERS='core.pager=evil'", "git", "status"],
+                    ["env", "GIT_INDEX_FILE=/tmp/idx", "git", "status"],
+                    ["env", "GIT_OBJECT_DIRECTORY=/tmp/obj", "git", "status"],
+                    ["env", f"GIT_ALTERNATE_OBJECT_DIRECTORIES={ws}/sub{os.pathsep}/tmp/alt", "git", "status"],
                 ],
                 ws,
             )
@@ -160,13 +211,19 @@ class TestStagedBakeoffGate(unittest.TestCase):
             self.assertIn("STEP_0_ESCAPES_WORKSPACE", cd_and_cfg["risk_flags"])
             self.assertIn("STEP_1_ESCAPES_WORKSPACE", cd_and_cfg["risk_flags"])
             self.assertIn("STEP_2_ESCAPES_WORKSPACE", cd_and_cfg["risk_flags"])
-            self.assertIn("STEP_3_UNSAFE_GIT_CONFIG", cd_and_cfg["risk_flags"])
-            self.assertIn("STEP_3_DESTRUCTIVE_GIT", cd_and_cfg["risk_flags"])
+            self.assertIn("STEP_3_ESCAPES_WORKSPACE", cd_and_cfg["risk_flags"])
             self.assertIn("STEP_4_UNSAFE_GIT_CONFIG", cd_and_cfg["risk_flags"])
+            self.assertIn("STEP_4_DESTRUCTIVE_GIT", cd_and_cfg["risk_flags"])
             self.assertIn("STEP_5_UNSAFE_GIT_CONFIG", cd_and_cfg["risk_flags"])
-            self.assertIn("STEP_6_ESCAPES_WORKSPACE", cd_and_cfg["risk_flags"])
+            self.assertIn("STEP_6_UNSAFE_GIT_CONFIG", cd_and_cfg["risk_flags"])
+            self.assertIn("STEP_7_ESCAPES_WORKSPACE", cd_and_cfg["risk_flags"])
+            self.assertIn("STEP_8_DESTRUCTIVE_GIT", cd_and_cfg["risk_flags"])
+            for s_idx in range(9, 20):
+                self.assertIn(f"STEP_{s_idx}_UNSAFE_GIT_CONFIG", cd_and_cfg["risk_flags"])
+            for s_idx in (20, 21, 22):
+                self.assertIn(f"STEP_{s_idx}_ESCAPES_WORKSPACE", cd_and_cfg["risk_flags"])
 
-            # P1-3: expanded destructive git flags & refspecs
+            # P1-3 + P1-1 (CC-206-R2): expanded destructive git flags, push -d, and post-'--' +/: refspecs
             destructive_cases = [
                 ["git", "push", "--force-with-lease=refs/heads/main", "origin", "main"],
                 ["git", "push", "--force-if-includes", "origin", "main"],
@@ -176,6 +233,9 @@ class TestStagedBakeoffGate(unittest.TestCase):
                 ["git", "branch", "-Df", "feat"],
                 ["git", "push", "origin", "+main:main"],
                 ["git", "push", "origin", ":old-branch"],
+                ["git", "push", "-d", "origin", "feat"],
+                ["git", "push", "origin", "--", "+main:main"],
+                ["git", "push", "origin", "--", ":old-branch"],
             ]
             d_res = preview_blast_radius(destructive_cases, ws)
             self.assertFalse(d_res["ok"])
