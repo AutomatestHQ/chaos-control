@@ -6277,26 +6277,65 @@ class DesktopBatchExecutor:
                 return None, None
             if active.target_slot and active.target_slot != "desktop":
                 return None, None
-            allowed_repos = getattr(active, "allowed_repos", None)
-            if not allowed_repos:
-                # Envelope/RPC already bound this step's owner/repo via steps_sha256; pin exact slug only.
+            from github_broker import DEFAULT_ALLOWED_GITHUB_TARGETS
+
+            raw_active_repos = getattr(active, "allowed_repos", None)
+            if raw_active_repos is None:
+                # Envelope/RPC bound this step via steps_sha256; pin destination slug and bound cross-repo peers to defaults.
                 o = str(step.get("owner") or "").strip()
                 r = str(step.get("repo") or "").strip()
                 allowed_repos = [f"{o}/{r}"] if (o and r) else []
+                allowed_peer_repos = list(DEFAULT_ALLOWED_GITHUB_TARGETS)
+            elif not isinstance(raw_active_repos, (list, tuple)):
+                return None, None
+            else:
+                if not all(isinstance(x, str) for x in raw_active_repos):
+                    return None, None
+                allowed_repos = list(raw_active_repos)
+                allowed_peer_repos = list(raw_active_repos)
+            raw_ops = step.get("operations")
+            if raw_ops is None:
+                expected_max_ops = 0
+            elif isinstance(raw_ops, (list, tuple)):
+                expected_max_ops = len(raw_ops)
+            else:
+                return None, None
+            expected_steps_sha256 = str(active.steps_sha256)
+            expected_sig = f"verified-envelope:{active.campaign_id}:{expected_steps_sha256}"
+            expected_allowed_repos = tuple(allowed_repos)
+            expected_allowed_peer_repos = tuple(allowed_peer_repos)
+            expected_expires_at_ms = int(active.expires_at_ms)
             lease_dict: dict[str, Any] = {
-                "signature_b64": f"verified-envelope:{active.campaign_id}:{active.steps_sha256}",
-                "steps_sha256": active.steps_sha256,
+                "signature_b64": expected_sig,
+                "steps_sha256": expected_steps_sha256,
                 "max_approval_budget": int(active.max_approval_budget),
-                "expires_at_ms": int(active.expires_at_ms),
+                "expires_at_ms": expected_expires_at_ms,
                 "allowed_repos": list(allowed_repos),
-                "max_operations": len(step.get("operations") or []),
+                "allowed_peer_repos": list(allowed_peer_repos),
+                "max_operations": expected_max_ops,
             }
 
             def _verify_live(candidate: dict[str, Any]) -> bool:
+                cand_repos = candidate.get("allowed_repos")
+                cand_peers = candidate.get("allowed_peer_repos")
+                cand_budget = candidate.get("max_approval_budget")
+                cand_exp = candidate.get("expires_at_ms")
+                cand_max_ops = candidate.get("max_operations")
                 return (
                     getattr(self, "_active_lease", None) is active
-                    and int(round(time.time() * 1000)) <= active.expires_at_ms
-                    and candidate.get("signature_b64") == lease_dict["signature_b64"]
+                    and int(round(time.time() * 1000)) <= expected_expires_at_ms
+                    and candidate.get("signature_b64") == expected_sig
+                    and candidate.get("steps_sha256") == expected_steps_sha256
+                    and type(cand_budget) is int
+                    and cand_budget == 1
+                    and type(cand_exp) is int
+                    and cand_exp == expected_expires_at_ms
+                    and type(cand_max_ops) is int
+                    and cand_max_ops == expected_max_ops
+                    and isinstance(cand_repos, (list, tuple))
+                    and tuple(cand_repos) == expected_allowed_repos
+                    and isinstance(cand_peers, (list, tuple))
+                    and tuple(cand_peers) == expected_allowed_peer_repos
                 )
 
             return lease_dict, _verify_live
