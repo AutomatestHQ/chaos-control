@@ -52,7 +52,12 @@ _SECRET_VALUE_RE = re.compile(
     r"|\bsk-[a-z0-9._/-]+"
     r"|(?:password|passwd)[_-][^\s,;]+"
 )
-_CLUSTER_3FS_RE = re.compile(r"(?i)(hf3fs|3fs|rdma|infiniband|fdb)")
+_CLUSTER_3FS_MOUNT_TYPE_RE = re.compile(
+    r"(?i)(?:hf3fs|infiniband|foundationdb|(?:^|[^a-z0-9])(?:3fs|rdma|fdb)(?:$|[^a-z]))"
+)
+_CLUSTER_3FS_PATH_SEG_RE = re.compile(
+    r"(?i)(?:hf3fs|infiniband|foundationdb|(?:^|[-.])(?:fuse\.)?(?:3fs|rdma|fdb)(?:$|[^a-z]))"
+)
 
 
 class KvSlotGuardError(RuntimeError):
@@ -131,8 +136,24 @@ def assert_single_node_not_3fs_mount(
     """Block RDMA/FUSE hf3fs kernel mounts on single-node workstations."""
     nodes = lease.gpu_nodes if lease else 1
     rdma = lease.has_rdma if lease else False
+    raw_path = str(target_path)
+    raw_mount = str(mount_type or "")
+    if "\x00" in raw_path or "\x00" in raw_mount:
+        raise KvSlotGuardError(
+            CLUSTER_3FS_SINGLE_NODE_FORBIDDEN,
+            "hf3fs/RDMA/FDB cluster mount forbidden on single-node workstation",
+        )
+    path_candidates = [raw_path]
+    try:
+        resolved = os.path.realpath(raw_path)
+        if resolved and resolved != raw_path:
+            path_candidates.append(resolved)
+    except OSError:
+        pass
+    path_parts = [seg.strip() for cand in path_candidates for seg in re.split(r"[/\\:]+", cand) if seg.strip()]
     if (nodes < 2 or not rdma) and (
-        _CLUSTER_3FS_RE.search(str(target_path)) or _CLUSTER_3FS_RE.search(str(mount_type or ""))
+        any(_CLUSTER_3FS_PATH_SEG_RE.search(seg) for seg in path_parts)
+        or _CLUSTER_3FS_MOUNT_TYPE_RE.search(raw_mount)
     ):
         raise KvSlotGuardError(
             CLUSTER_3FS_SINGLE_NODE_FORBIDDEN,

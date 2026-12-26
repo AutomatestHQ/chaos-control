@@ -192,6 +192,60 @@ class TestNvmeKvSlotGuard(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, CLUSTER_3FS_SINGLE_NODE_FORBIDDEN)
 
+    def test_3fs_regex_ignores_random_mkdtemp_substrings_and_blocks_real_mounts(self) -> None:
+        from core.nvme_kv_slot_guard import assert_single_node_not_3fs_mount
+
+        for benign in (
+            "/tmp/tmp3fs8x9a",
+            "/tmp/tmp_3fs_x1",
+            "/tmp/tmp_fdb_1",
+            "/tmp/tmp3fs123",
+            "/tmp/tmp_rdma",
+            "/tmp/tmprdma__",
+            "/tmp/test_3fs_foo",
+            "/tmp/tmprdma12a",
+            "/tmp/tmpfdb99xz",
+            "/tmp/pytest-of-user/pytest-0/test_slot_3fs0",
+            "/tmp/tmprdmaxyz/slot_0.bin",
+            "/mnt/s3fs/data",
+        ):
+            assert_single_node_not_3fs_mount(benign)
+        assert_single_node_not_3fs_mount("/tmp/nvme-slots", mount_type="ext4")
+        assert_single_node_not_3fs_mount("/tmp/nvme-slots", mount_type="fuse.s3fs")
+
+        for blocked_path, mount_type in (
+            ("/mnt/hf3fs", ""),
+            ("/mnt/hf3fs-fuse/slots", ""),
+            ("/mnt/3fs", ""),
+            ("/mnt/3fs_data/kv", ""),
+            ("/mnt/my-3fs", ""),
+            ("/mnt/nvme-rdma/kv", ""),
+            ("/mnt/fuse.hf3fs", ""),
+            ("/mnt/fuse.3fs", ""),
+            ("/mnt/rdma0/kv", ""),
+            ("/mnt/3fs:data", ""),
+            ("/mnt/ 3fs/kv", ""),
+            ("C:3fs", ""),
+            ("C:\\mnt\\my-3fs\\slots", ""),
+            ("/mnt/3fs\x00x/kv", ""),
+            ("/dev/infiniband/uverbs0", ""),
+            ("/var/lib/fdb/data", ""),
+            ("/mnt/foundationdb/data", ""),
+            ("/tmp/safe", "rdma"),
+            ("/tmp/safe", "rdma0"),
+            ("/tmp/safe", "nvme-rdma0"),
+            ("/tmp/safe", "hf3fs"),
+            ("/tmp/safe", "3fs"),
+            ("/tmp/safe", "3fs0"),
+            ("/tmp/safe", "infiniband"),
+            ("/tmp/safe", "fdb"),
+            ("/tmp/safe", "fdb1"),
+            ("/tmp/safe", "foundationdb"),
+        ):
+            with self.assertRaises(KvSlotGuardError, msg=f"{blocked_path!r} {mount_type!r}") as ctx:
+                assert_single_node_not_3fs_mount(blocked_path, mount_type=mount_type)
+            self.assertEqual(ctx.exception.code, CLUSTER_3FS_SINGLE_NODE_FORBIDDEN)
+
 
 if __name__ == "__main__":
     unittest.main()
