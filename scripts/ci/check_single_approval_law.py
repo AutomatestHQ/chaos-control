@@ -152,6 +152,13 @@ RUNTIME_PYTHON_FILES = (
     "core/lottie_dotlottie_and_creator_mcp_guard.py",
     "core/ontology_incident_triage_guard.py",
     "core/ocr_review_lease_and_workspace_firewall.py",
+    "core/astryx_cli_mcp_and_init_fence.py",
+    "core/continuity_doctor_and_elevated_guard.py",
+    "core/fleet_mesh_registry_v4.py",
+    "core/android_host_stream_contract.py",
+    "desktop-agent/cross_os_media_input_bridge.py",
+    "core/kmp_shared_ui_shell_contract.py",
+    "core/fleet_sync_clipboard_and_vault_plane.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
