@@ -144,6 +144,10 @@ RUNTIME_PYTHON_FILES = (
     "core/cve_intel_egress_and_cache_guard.py",
     "core/audio_postprod_ingress_guard.py",
     "core/voice_persona_bundle_and_worker_guard.py",
+    "core/mobile_reel_task_governor.py",
+    "core/diagram_viewer_isolation_guard.py",
+    "core/remotion_registry_and_demo_trace_guard.py",
+    "core/youtube_readonly_telemetry_broker.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
