@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from core.safe_fs import (
     _ensure_parent_dirfd,
+    _ensure_parent_no_dirfd,
     _fsync_dir_fd,
     _supports_posix_dirfd,
     _write_all_and_sync,
@@ -49,6 +50,7 @@ _EXTRA_BLOCKED_CLOUD_KEYS = frozenset({
     "TOGETHER_API_KEY",
 })
 
+_ALLOWED_BIN_PREFIXES = ("/bin/", "/usr/bin/")
 _READONLY_BINARIES = frozenset({
     "ls",
     "cat",
@@ -78,10 +80,30 @@ _READONLY_BINARIES = frozenset({
     "echo",
     "git",
 })
-_READONLY_GIT_SUBCMDS = frozenset({"status", "log", "diff", "show", "branch", "rev-parse"})
+_READONLY_GIT_SUBCMDS = frozenset({"status", "log", "diff", "show", "rev-parse"})
+_READONLY_GIT_BRANCH_FLAGS = frozenset({
+    "--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--show-current", "--no-color",
+})
+_DANGEROUS_GIT_FLAGS = frozenset({
+    "-c", "--config-env", "--exec", "--exec-path", "--ext-diff", "--git-dir", "--no-index",
+    "-O", "--orderfile", "--output", "--pager", "--textconv", "--upload-pack", "--work-tree",
+})
+_READONLY_IP_OBJECTS = frozenset({"addr", "address", "link", "route", "rule", "neigh", "neighbor", "maddr", "tunnel"})
+_READONLY_IP_VERBS = frozenset({"show", "list", "ls", "get"})
+_READONLY_IP_FLAGS = frozenset({"-4", "-6", "-j", "-json", "-br", "-brief", "-s", "-stats", "-d", "-details", "-o", "-oneline", "-r", "-resolve"})
 _DANGEROUS_FIND_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"})
-_DANGEROUS_NVIDIA_FLAGS = frozenset({"-pm", "-pl", "-rgc", "-lgc", "-c", "--gpu-reset", "--persistence-mode", "--power-limit"})
-_SHELL_META_RE = re.compile(r"[;&|`<>]|\$\(|[\r\n\x00]")
+_DANGEROUS_JOURNAL_PREFIXES = (
+    "--vacuum", "--rotate", "--sync", "--flush", "--relinquish", "--smart-relinquish",
+    "--update-catalog", "--setup-keys",
+)
+_READONLY_NVIDIA_FLAGS = frozenset({
+    "-q", "--query", "--query-gpu", "--query-apps", "--query-compute-apps",
+    "--query-accounted-apps", "--query-retired-pages", "--query-remapped-rows",
+    "--query-supported-clocks", "--format", "-L", "--list-gpus", "-i", "--id",
+    "--version", "-h", "--help", "-x", "--xml-format", "-d", "--display",
+    "-l", "--loop", "-lms", "--loop-ms",
+})
+_SHELL_META_RE = re.compile(r"[;&|`<>]|\$|[\r\n\x00]")
 _MUTATING_CMD_RE = re.compile(
     r"\b(rm|rmdir|mv|cp|kill|killall|pkill|reboot|shutdown|systemctl|service|kubectl|helm|terraform|"
     r"git\s+(push|reset|checkout|clean|commit|merge|rebase|cherry-pick|apply)|"
@@ -90,28 +112,29 @@ _MUTATING_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Built via concatenation so Zero-PII static scanner never self-matches.
+# Built via concatenation so Zero-PII static scanner never self-matches. Linear non-backtracking scan.
 _PRIV_KEY_RE = re.compile(
-    "-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END " + r"[A-Z0-9 ]*PRIVATE KEY-----"
+    "-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----(?:[^-]|-(?!----END |----BEGIN ))*(?:-----END "
+    + r"[A-Z0-9 ]*PRIVATE KEY-----|(?=-----BEGIN )|\Z)"
 )
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey)\s+)[^\s\"',;]+"
+    r"(?i)((?:Proxy-)?Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey)\s+|X-API-Key\s*:\s*)[^\s\"',;]+"
 )
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
 _TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
-    + "gh" + r"[po]_[A-Za-z0-9]{16,}|"
+    + "gh" + r"[posur]_[A-Za-z0-9]{16,}|"
     + "github_" + r"pat_[A-Za-z0-9_]{16,}|"
     + "sk-" + r"(?:ant-)?[A-Za-z0-9_-]{16,}|"
-    + "AK" + r"IA[0-9A-Z]{16}|"
+    + "A" + r"[SK]IA[0-9A-Z]{16}|"
     + "AI" + r"za[0-9A-Za-z_-]{20,}|"
     + "xox" + r"[baprs]-[A-Za-z0-9-]{10,}|"
     + "GOC" + r"SPX-[A-Za-z0-9_-]{8,}|"
     + "ya" + r"29\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)"
 )
-_HANDLE_RE = re.compile(r"(?<!\w)@[A-Za-z0-9_]{2,32}")
+_HANDLE_RE = re.compile(r"(?<!\w)@[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,30}[A-Za-z0-9_])?")
 
 
 class RemediationFirewallError(PermissionError):
@@ -120,6 +143,82 @@ class RemediationFirewallError(PermissionError):
 
 class CanaryLeakError(RuntimeError):
     """Raised when a post-T0 canary observation leaks across desktop/mobile slots."""
+
+
+def _validate_binary_args(binary: str, args: list[str]) -> bool:
+    if binary == "find":
+        return not any(tok.startswith(tuple(_DANGEROUS_FIND_FLAGS)) for tok in args)
+    if binary == "rg":
+        return not any(tok.split("=", 1)[0] in ("--pre", "--pre-glob") for tok in args)
+    if binary == "grep":
+        return not any(
+            tok in ("-f", "--file") or tok.startswith("--file=") or (tok.startswith("-f") and len(tok) > 2)
+            for tok in args
+        )
+    if binary == "ss":
+        for tok in args:
+            if tok in ("--kill", "--diag", "--filter") or tok.startswith(("--diag=", "--filter=")):
+                return False
+            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in "KDF"):
+                return False
+        return True
+    if binary == "date":
+        for tok in args:
+            if tok in ("--set", "--file") or tok.startswith(("--set=", "--file=")):
+                return False
+            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in "sf"):
+                return False
+        return True
+    if binary == "journalctl":
+        return not any(tok.split("=", 1)[0].startswith(_DANGEROUS_JOURNAL_PREFIXES) for tok in args)
+    if binary == "dmesg":
+        for tok in args:
+            if tok in ("--clear", "--read-clear", "--console-level", "--console-off", "--console-on") or tok.startswith("--console-level="):
+                return False
+            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in "cCnDEF"):
+                return False
+        return True
+    if binary == "nvidia-smi":
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if not tok.startswith("-"):
+                return False
+            flag = tok.split("=", 1)[0]
+            if flag not in _READONLY_NVIDIA_FLAGS:
+                return False
+            if "=" not in tok and flag in ("-i", "--id", "-d", "--display", "-l", "--loop", "-lms", "--loop-ms", "--format", "--query-gpu"):
+                idx += 1
+            idx += 1
+        return True
+    if binary == "ip":
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-"):
+            if args[idx] not in _READONLY_IP_FLAGS:
+                return False
+            idx += 1
+        if idx + 1 >= len(args):
+            return False
+        obj, verb = args[idx].lower(), args[idx + 1].lower()
+        return obj in _READONLY_IP_OBJECTS and verb in _READONLY_IP_VERBS
+    if binary == "git":
+        if not args or args[0].startswith("-"):
+            return False
+        sub, rest = args[0], args[1:]
+        if sub == "branch":
+            for tok in rest:
+                if tok in _READONLY_GIT_BRANCH_FLAGS or tok.startswith(("--color=", "--format=")):
+                    continue
+                return False
+            return True
+        if sub not in _READONLY_GIT_SUBCMDS:
+            return False
+        for tok in rest:
+            flag = tok.split("=", 1)[0]
+            if flag in _DANGEROUS_GIT_FLAGS or (tok.startswith("-O") and len(tok) > 2) or (tok.startswith("-c") and len(tok) > 2):
+                return False
+        return True
+    return True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -156,19 +255,16 @@ class IncidentGraphTriageLease:
         if _MUTATING_CMD_RE.search(command):
             raise RemediationFirewallError(f"PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN: {command}")
 
-        binary = os.path.basename(argv[0]).lower()
-        if binary not in _READONLY_BINARIES:
-            raise RemediationFirewallError(f"PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN: {command}")
-        if binary == "find" and any(tok in _DANGEROUS_FIND_FLAGS for tok in argv[1:]):
-            raise RemediationFirewallError(f"PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN: {command}")
-        if binary == "nvidia-smi" and any(tok.split("=", 1)[0] in _DANGEROUS_NVIDIA_FLAGS for tok in argv[1:]):
-            raise RemediationFirewallError(f"PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN: {command}")
-        if binary == "git":
-            rest = argv[1:]
-            if not rest or rest[0].startswith("-") or rest[0] not in _READONLY_GIT_SUBCMDS:
+        exe = argv[0]
+        if "/" in exe or "\\" in exe:
+            norm_exe = exe.replace("\\", "/")
+            if ".." in norm_exe.split("/") or not norm_exe.startswith(_ALLOWED_BIN_PREFIXES):
                 raise RemediationFirewallError(f"PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN: {command}")
-            if any(tok.startswith(("--output", "--ext-diff", "--exec")) for tok in rest[1:]):
-                raise RemediationFirewallError(f"PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN: {command}")
+            binary = norm_exe.rsplit("/", 1)[-1].lower()
+        else:
+            binary = exe.lower()
+        if binary not in _READONLY_BINARIES or not _validate_binary_args(binary, argv[1:]):
+            raise RemediationFirewallError(f"PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN: {command}")
 
 
 def audit_offline_rca_env(
@@ -181,7 +277,7 @@ def audit_offline_rca_env(
         if not isinstance(raw_key, str):
             continue
         upper = raw_key.strip().upper()
-        if upper in all_blocked and raw_val:
+        if upper in all_blocked and raw_val is not None and (not isinstance(raw_val, str) or raw_val != ""):
             found_keys.add(upper)
     violations: List[str] = [f"BLOCKED_CLOUD_KEY:{key}" for key in sorted(found_keys)]
     if type(requested_vram_mib) is not int or requested_vram_mib < 0:
@@ -240,12 +336,12 @@ def filter_observations_as_of_t0(
     for obs in items:
         if obs.get("slot") not in slot_set:
             continue
-        occurred_ms = _strict_ts(obs["occurred_ms"], "occurred_ms")
-        ingested_ms = _strict_ts(obs["ingested_ms"], "ingested_ms")
-        available_ms = _strict_ts(obs["available_ms"], "available_ms")
+        occurred_ms = _strict_ts(obs.get("occurred_ms"), "occurred_ms")
+        ingested_ms = _strict_ts(obs.get("ingested_ms"), "ingested_ms")
+        available_ms = _strict_ts(obs.get("available_ms"), "available_ms")
         if occurred_ms <= ingested_ms <= available_ms <= t0_ms:
             kept.append(obs)
-    if any(bool(obs.get("is_canary")) for obs in kept):
+    if any(bool(obs.get("is_canary")) or obs.get("id") == "__canary__" for obs in kept):
         raise CanaryLeakError("Post-T0 canary observation leaked")
     return kept
 
@@ -309,12 +405,20 @@ def write_turtle_snapshot_0600(target_path: str, content: str) -> str:
             os.close(dfd)
         return target_path
 
-    parent = os.path.dirname(os.path.abspath(target_path))
-    os.makedirs(parent, mode=0o700, exist_ok=True)
+    # Non-dirfd fallback (Windows): check every existing ancestor before creating missing dirs.
+    parent = Path(os.path.abspath(os.path.dirname(target_path)))
+    cur = parent
+    while True:
+        if os.path.lexists(cur) and is_link_or_junction(cur):
+            raise OSError("Refusing to traverse symlink or junction ancestor")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    _ensure_parent_no_dirfd(parent, 0o700)
     if is_link_or_junction(parent) or is_link_or_junction(target_path):
         raise OSError("Refusing to overwrite symlink or non-regular file")
     _assert_not_symlink_or_nonregular(target_path)
-    fd, tmp_path = tempfile.mkstemp(prefix=".ttl_", dir=parent)
+    fd, tmp_path = tempfile.mkstemp(prefix=".ttl_", dir=str(parent))
     try:
         try:
             _write_all_and_sync(fd, data, 0o600)

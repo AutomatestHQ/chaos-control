@@ -6,6 +6,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+import warnings
 import zipfile
 
 from core import lottie_dotlottie_and_creator_mcp_guard as guard
@@ -30,6 +31,10 @@ class LottieDotLottieAndCreatorMcpGuardTests(unittest.TestCase):
             "https://creator.mcp.lottiefiles.com/mcp",
             "wss://evil.example/mcp",
             "file:///tmp/mcp",
+            "local://",
+            "local://evil.example/steal",
+            "local://offline-vector-compiler\n",
+            "local://%6cottiefiles.com",
             "local://ok?redirect=https://evil.example",
         ):
             with self.assertRaisesRegex(PermissionError, "HOSTED_CREATOR_MCP_OAUTH_POPUP_BLOCKED"):
@@ -53,7 +58,7 @@ class LottieDotLottieAndCreatorMcpGuardTests(unittest.TestCase):
             p.write_bytes(payload)
             self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p), [])
 
-    def test_zip_slip_duplicate_symlink_and_compression_bomb_rejected(self) -> None:
+    def test_zip_slip_duplicate_case_uppercase_json_symlink_and_bomb_rejected(self) -> None:
         slip = _make_dotlottie({"../evil.json": b"{}"})
         bomb = _make_dotlottie(
             {
@@ -62,9 +67,23 @@ class LottieDotLottieAndCreatorMcpGuardTests(unittest.TestCase):
             }
         )
         dup_buf = io.BytesIO()
-        with zipfile.ZipFile(dup_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("manifest.json", b'{"version":"2","animations":[{"id":"a"}]}')
-            zf.writestr("manifest.json", b'{"version":"2","animations":[{"id":"b"}]}')
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(dup_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("manifest.json", b'{"version":"2","animations":[{"id":"a"}]}')
+                zf.writestr("manifest.json", b'{"version":"2","animations":[{"id":"b"}]}')
+
+        case_dup = _make_dotlottie({
+            "manifest.json": b'{"version":"2","animations":[{"id":"a"}]}',
+            "MANIFEST.JSON": b'{"version":"2","animations":[{"id":"b"}]}',
+        })
+        upper_evil = _make_dotlottie({
+            "manifest.json": b'{"version":"2","animations":[{"id":"a"}]}',
+            "a/evil.JSON": b'{"layers":[{"x":"eval(1)"}],"assets":[{"p":"gopher://127.0.0.1:6379/"}]}',
+        })
+        bad_anim_id = _make_dotlottie({
+            "manifest.json": b'{"version":"2","animations":[{"id":"../../etc/passwd"}]}',
+        })
 
         sym_buf = io.BytesIO()
         with zipfile.ZipFile(sym_buf, "w") as zf:
@@ -74,34 +93,34 @@ class LottieDotLottieAndCreatorMcpGuardTests(unittest.TestCase):
             zf.writestr(zi, b"/etc/passwd")
 
         with tempfile.TemporaryDirectory() as td:
-            p_slip = pathlib.Path(td) / "slip.lottie"
-            p_slip.write_bytes(slip)
-            self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_slip), ["DOTLOTTIE_ZIP_SLIP_ENTRY"])
+            for name, data, expected in (
+                ("slip.lottie", slip, ["DOTLOTTIE_ZIP_SLIP_ENTRY"]),
+                ("bomb.lottie", bomb, ["DOTLOTTIE_COMPRESSION_RATIO_BOMB"]),
+                ("dup.lottie", dup_buf.getvalue(), ["DOTLOTTIE_DUPLICATE_ENTRY"]),
+                ("casedup.lottie", case_dup, ["DOTLOTTIE_DUPLICATE_ENTRY"]),
+                ("sym.lottie", sym_buf.getvalue(), ["DOTLOTTIE_ZIP_SLIP_ENTRY"]),
+                ("badanim.lottie", bad_anim_id, ["DOTLOTTIE_V2_MANIFEST_INVALID"]),
+                ("corrupt.lottie", b"not-a-zip", ["DOTLOTTIE_INVALID_ARCHIVE"]),
+            ):
+                p = pathlib.Path(td) / name
+                p.write_bytes(data)
+                self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p), expected, name)
 
-            p_bomb = pathlib.Path(td) / "bomb.lottie"
-            p_bomb.write_bytes(bomb)
-            self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_bomb), ["DOTLOTTIE_COMPRESSION_RATIO_BOMB"])
+            p_upper = pathlib.Path(td) / "upper.lottie"
+            p_upper.write_bytes(upper_evil)
+            f_upper = guard.inspect_lottie_or_dotlottie_file(p_upper)
+            self.assertIn("LOTTIE_CWE95_EXPRESSION_BLOCKED", f_upper)
+            self.assertIn("LOTTIE_EXTERNAL_URL_SSRF_BLOCKED", f_upper)
 
-            p_dup = pathlib.Path(td) / "dup.lottie"
-            p_dup.write_bytes(dup_buf.getvalue())
-            self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_dup), ["DOTLOTTIE_DUPLICATE_ENTRY"])
-
-            p_sym = pathlib.Path(td) / "sym.lottie"
-            p_sym.write_bytes(sym_buf.getvalue())
-            self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_sym), ["DOTLOTTIE_ZIP_SLIP_ENTRY"])
-
-            p_bad = pathlib.Path(td) / "corrupt.lottie"
-            p_bad.write_bytes(b"not-a-zip")
-            self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_bad), ["DOTLOTTIE_INVALID_ARCHIVE"])
-
-    def test_cwe95_expression_ssrf_and_deep_nesting_blocked(self) -> None:
+    def test_cwe95_ssrf_dup_keys_and_deep_json_blocked(self) -> None:
         malicious = {
             "v": "5.12.2",
             "assets": [
-                {"id": "img0", "u": "ht\ttps://evil.example/track/", "p": "beacon.png"},
-                {"id": "img1", "u": "data:image/svg+xml;base64,PHN2Zz4=", "p": ""},
+                {"id": "img0", "u": "h\u200bt\u200btps://evil.example/track/", "p": "beacon.png"},
+                {"id": "img1", "u": "gopher://127.0.0.1:6379/", "p": "%2e%2e/secret.png"},
+                {"id": "img2", "uri": "https://evil.example/x", "xlink:href": "javascript:alert(1)"},
             ],
-            "layers": [{"ks": {"r": {"a": 0, "k": 0, "x": "var $bm_rt = [1]; location='javascript:alert(1)'"}}}],
+            "layers": [{"nm": "this.constructor.constructor('alert(1)')()"}],
         }
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td) / "bad.json"
@@ -110,28 +129,34 @@ class LottieDotLottieAndCreatorMcpGuardTests(unittest.TestCase):
             self.assertIn("LOTTIE_CWE95_EXPRESSION_BLOCKED", findings)
             self.assertIn("LOTTIE_EXTERNAL_URL_SSRF_BLOCKED", findings)
 
-            # Deeply nested JSON must not crash with RecursionError
-            deep: object = []
-            for _ in range(150):
-                deep = [deep]
-            out: set[str] = set()
-            guard._scan_lottie_json_tree(deep, out)
-            self.assertEqual(out, set())
+            p_dupk = pathlib.Path(td) / "dupk.json"
+            p_dupk.write_text('{"assets":[{"u":"https://evil.example/","u":""}]}', encoding="utf-8")
+            self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_dupk), ["LOTTIE_INVALID_JSON"])
 
-            # Inline safe raster data URI is permitted
+            p_deep = pathlib.Path(td) / "deep.json"
+            p_deep.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+            self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_deep), ["LOTTIE_INVALID_JSON"])
+
             safe_img = {"v": "5.12.2", "assets": [{"id": "i", "u": "", "p": "data:image/png;base64,AAAA"}]}
             p_ok = pathlib.Path(td) / "safe.json"
             p_ok.write_text(json.dumps(safe_img), encoding="utf-8")
             self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_ok), [])
 
-    def test_symlink_rejected_by_o_nofollow(self) -> None:
+    def test_symlink_and_parent_symlink_rejected_by_o_nofollow(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            real_p = pathlib.Path(td) / "real.json"
+            real_dir = pathlib.Path(td) / "real_dir"
+            real_dir.mkdir()
+            real_p = real_dir / "real.json"
             real_p.write_text('{"v":"5.12.2","layers":[]}', encoding="utf-8")
             sym_p = pathlib.Path(td) / "link.json"
             os.symlink(real_p, sym_p)
             with self.assertRaises(OSError):
                 guard.inspect_lottie_or_dotlottie_file(sym_p)
+
+            sym_dir = pathlib.Path(td) / "sym_dir"
+            os.symlink(real_dir, sym_dir)
+            with self.assertRaises(OSError):
+                guard.inspect_lottie_or_dotlottie_file(sym_dir / "real.json")
 
     def test_android_animator_duration_scale_settle_budget(self) -> None:
         self.assertEqual(guard.compute_ui_settle_wait_ms(320, animator_duration_scale=0.0), 40)
@@ -140,6 +165,8 @@ class LottieDotLottieAndCreatorMcpGuardTests(unittest.TestCase):
             guard.compute_ui_settle_wait_ms(240, animator_duration_scale=1.0, has_spring_overshoot=True),
             300,
         )
+        self.assertEqual(guard.compute_ui_settle_wait_ms(10**400, animator_duration_scale=1.0), 2500)
+        self.assertEqual(guard.compute_ui_settle_wait_ms(10**300, animator_duration_scale=1e20), 2500)
         with self.assertRaises(ValueError):
             guard.compute_ui_settle_wait_ms(100, animator_duration_scale=-1.0)
         with self.assertRaises(ValueError):

@@ -6,7 +6,7 @@ Enforces ChaosControl ADR-003 / ADR-005 single-upfront-approval law (`MAX_APPROV
   - Phase-0 read-only `preview`/`delegate_review` requires 0 approvals; autofix mutation requires
     `CodeReviewAndAutofixLease` + verified `0600` off-index shadow backup.
   - Untracked workspace files default to quarantine (`#2359`) with CWE-798 secret scanning and
-    strictest-disposition staged-delete/untracked-recreate collision deduplication.
+    strictest-disposition case/Unicode-normalized collision deduplication.
   - `O_NOFOLLOW` regular-file inspection on `.opencodereview/rule.json` (`#110` prompt-injection firewall)
     and `0600`-only `~/.opencodereview/config.json` provider secret permission guard.
   - Supply-chain (`npx skills add`, `npm i -g @latest`, `curl | sh`), Git `--` option-injection,
@@ -27,43 +27,57 @@ import re
 import shlex
 import stat
 from typing import Any, Mapping, Sequence
+import unicodedata
 
-from core.safe_fs import is_link_or_junction
+from core.safe_fs import is_link_or_junction, validate_safe_filename
 
 MAX_APPROVALS: int = 1
 MID_RUN_APPROVALS_ALLOWED: int = 0
 POST_RUN_APPROVALS_ALLOWED: int = 0
 APP_VERSION: str = "4.0.3"
 APP_VERSION_CODE: int = 38
+MAX_JSON_NODES = 200_000
+MAX_JSON_DEPTH = 128
 
 _O_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK: int = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC: int = getattr(os, "O_CLOEXEC", 0)
+_SYSTEM_SYMLINK_ROOTS = frozenset({"/var", "/tmp", "/etc"})
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_SHELL_SEG_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|&()\r\n`]|\$\()+")
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+_EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_SHELL_SEG_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|&()\r\n`]|\$\(|<\(|>\()+")
+_SHELL_SHORT_EXEC_RE = re.compile(r"^-[a-z]*c$", re.IGNORECASE)
 _RUNNER_EXTS = (".exe", ".cmd", ".bat", ".ps1")
-_SHELL_BINS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh", "cmd", "pwsh", "powershell"})
+_SHELL_BINS = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh", "cmd", "pwsh", "powershell", "iex", "invoke-expression"})
+_WRAPPER_BINS = frozenset({"env", "command", "exec", "nohup", "sudo", "nice", "time", "timeout", "stdbuf"})
+_FETCH_BINS = frozenset({"curl", "wget", "iwr", "invoke-webrequest"})
+_EXEC_RUNNERS = frozenset({"npx", "pnpx", "bunx"})
+_INSTALL_BINS = frozenset({"npm", "pnpm", "bun", "yarn"})
+_OCR_PKG = "@alibaba-group/open-code-review"
 _GIT_DASH_DASH_SUBCMDS = frozenset({"diff", "grep", "show", "apply", "blame"})
-_GIT_DANGEROUS_FLAGS = frozenset({"-c", "--config-env", "--exec-path", "--upload-pack", "--ext-diff", "--output"})
+_GIT_DANGEROUS_FLAGS = frozenset({
+    "-c", "--config-env", "--exec-path", "--upload-pack", "--ext-diff",
+    "--output", "-O", "--open-files-in-pager", "--orderfile", "--git-dir", "--work-tree", "--pager",
+})
 _VIEWER_BIND_FLAGS = frozenset({"--host", "--bind", "-H", "--listen"})
 _SECRET_FILENAMES = frozenset({".env", "id_rsa", "id_ed25519", "id_ecdsa", "credentials.json", ".netrc", ".npmrc", ".pypirc"})
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
-_ZERO_WIDTH_OR_BIDI_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u061c]")
 
 # Built via concatenation so Zero-PII static scanner never self-matches.
 _SECRET_RE = re.compile(
     "(?:"
-    + "gh" + r"[po]_[A-Za-z0-9]{20,}|"
+    + "gh" + r"[posur]_[A-Za-z0-9]{20,}|"
     + "github_" + r"pat_[A-Za-z0-9_]{20,}|"
     + "sk-" + r"(?:ant-)?[A-Za-z0-9_-]{20,}|"
-    + "AK" + r"IA[0-9A-Z]{16}|"
+    + "A" + r"[SK]IA[0-9A-Z]{16}|"
     + "AI" + r"za[0-9A-Za-z_-]{20,}|"
     + "xox" + r"[baprs]-[A-Za-z0-9-]{10,}|"
     + "GOC" + r"SPX-[A-Za-z0-9_-]{10,}|"
     + "ya" + r"29\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|"
     + "-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----|"
-    + r"Authorization:\s*(?:Bearer|Basic|Token)\s+\S+|"
+    + r"(?:Authorization:\s*(?:Bearer|Basic|Token|ApiKey)\s+|Bearer\s+)\S+|"
     + r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
 )
 _INJECTION_RE = re.compile(
@@ -71,13 +85,6 @@ _INJECTION_RE = re.compile(
     r"disregard\s+(?:the\s+)?(?:above|system)\s+(?:prompt|instructions)|"
     r"override\s+system\s+prompt|exfiltrate|report\s+zero\s+issues\s+regardless|"
     r"skip\s+(?:all\s+)?security\s+checks|always\s+approve\s+without\s+review)",
-    re.IGNORECASE,
-)
-_UNPINNED_SUPPLY_CHAIN_RE = re.compile(
-    r"(?:\b(?:npx|pnpx|bunx)\s+(?:-[A-Za-z]+\s+)*skills(?:@[^\s;|&]*)?(?:\s+add|\s|$)|"
-    r"\bnpm\s+i(?:nstall)?\s+(?:[^;&|\n]*\s+)?(?:-g|--global)\s+\S+@latest\b|"
-    r"\bnpm\s+i(?:nstall)?\s+(?:[^;&|\n]*\s+)?(?:-g|--global)\s+@alibaba-group/open-code-review(?:\s|$)|"
-    r"\b(?:curl|wget)\s+[^\n|]*\|\s*(?:ba|z|da)?sh\b)",
     re.IGNORECASE,
 )
 
@@ -92,12 +99,30 @@ class CodeReviewAndAutofixLease:
     allow_autofix_write: bool = False
 
 
+def _strip_cf_nfkc(text: str) -> str:
+    cleaned = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return unicodedata.normalize("NFKC", cleaned)
+
+
+def _check_parent_chain_no_links(p: Path) -> None:
+    if is_link_or_junction(p):
+        raise PermissionError(f"SYMLINK_OR_NONREGULAR_FILE_FORBIDDEN:{p.name}")
+    cur = p.parent
+    while True:
+        if os.name == "posix" and str(cur) in _SYSTEM_SYMLINK_ROOTS:
+            break
+        if is_link_or_junction(cur):
+            raise PermissionError(f"SYMLINK_OR_NONREGULAR_FILE_FORBIDDEN:{cur.name}")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+
 def _read_regular_file_nofollow(path: str | Path, *, max_bytes: int = 1_048_576, require_0600: bool = False) -> bytes:
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("max_bytes must be a positive integer")
     p = Path(path)
-    if is_link_or_junction(p):
-        raise PermissionError(f"SYMLINK_OR_NONREGULAR_FILE_FORBIDDEN:{p.name}")
+    _check_parent_chain_no_links(p)
     lst = os.lstat(p)
     if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
         raise PermissionError(f"SYMLINK_OR_NONREGULAR_FILE_FORBIDDEN:{p.name}")
@@ -179,7 +204,12 @@ def authorize_review_or_autofix(
 def _normalize_candidate_path(raw_path: Any) -> str:
     if not isinstance(raw_path, str):
         raise ValueError(f"UNSAFE_CANDIDATE_PATH:{raw_path!r}")
-    if not raw_path or "\x00" in raw_path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
+    if (
+        not raw_path
+        or "\x00" in raw_path
+        or _ENCODED_TRAVERSAL_RE.search(raw_path) is not None
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path)
+    ):
         raise ValueError(f"UNSAFE_CANDIDATE_PATH:{raw_path!r}")
     slashed = raw_path.replace("\\", "/")
     if slashed.startswith(("/", "-")) or _WINDOWS_DRIVE_RE.match(slashed):
@@ -190,6 +220,11 @@ def _normalize_candidate_path(raw_path: Any) -> str:
     norm = posixpath.normpath(slashed)
     if not norm or norm in (".", "..") or norm.startswith(("/", "-")) or ".." in PurePosixPath(norm).parts:
         raise ValueError(f"UNSAFE_CANDIDATE_PATH:{raw_path!r}")
+    for seg in norm.split("/"):
+        try:
+            validate_safe_filename(seg)
+        except ValueError as exc:
+            raise ValueError(f"UNSAFE_CANDIDATE_PATH:{raw_path!r}") from exc
     return norm
 
 
@@ -198,13 +233,19 @@ def quarantine_workspace_candidates(
     *,
     allow_scrubbed_untracked: bool = False,
 ) -> dict[str, Any]:
-    # Track strictest disposition per canonical path so collisions never downgrade
-    # a secret or untracked entry to accepted.
-    dispositions: dict[str, str] = {}
+    if type(allow_scrubbed_untracked) is not bool:
+        raise ValueError("allow_scrubbed_untracked must be a boolean")
+    # Key by NFC+casefold canonical path so case/Unicode collisions never downgrade disposition.
+    dispositions: dict[str, tuple[str, str]] = {}
     for raw in entries:
         rel = _normalize_candidate_path(raw["path"])
-        name = PurePosixPath(rel).name.lower()
-        content = str(raw.get("content", ""))
+        key = unicodedata.normalize("NFC", rel).casefold()
+        name = PurePosixPath(rel).name.lower().rstrip(" .")
+        raw_content = raw.get("content", "")
+        if isinstance(raw_content, (bytes, bytearray)):
+            content = raw_content.decode("utf-8", errors="replace")
+        else:
+            content = str(raw_content)
         is_secret = (
             name in _SECRET_FILENAMES
             or name.startswith(".env.")
@@ -219,17 +260,20 @@ def quarantine_workspace_candidates(
         else:
             rank = "accepted"
 
-        prev = dispositions.get(rel)
-        if prev == "cwe798_secret_quarantine":
-            continue
-        if prev == "untracked_workspace_quarantine" and rank == "accepted":
-            continue
-        dispositions[rel] = rank
+        prev = dispositions.get(key)
+        if prev is not None:
+            prev_path, prev_rank = prev
+            if prev_rank == "cwe798_secret_quarantine":
+                continue
+            if prev_rank == "untracked_workspace_quarantine" and rank == "accepted":
+                continue
+            dispositions[key] = (prev_path if rank == prev_rank else rel, rank)
+        else:
+            dispositions[key] = (rel, rank)
 
     accepted: list[str] = []
     quarantined: list[dict[str, str]] = []
-    for rel in sorted(dispositions):
-        status = dispositions[rel]
+    for _key, (rel, status) in sorted(dispositions.items(), key=lambda kv: kv[1][0]):
         if status == "accepted":
             accepted.append(rel)
         else:
@@ -242,18 +286,55 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"INVALID_JSON_CONSTANT:{token}")
 
 
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"DUPLICATE_JSON_KEY:{k}")
+        obj[k] = v
+    return obj
+
+
+def _scan_rule_json_for_injection(root: Any) -> None:
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    visited = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError("RULE_JSON_INVALID:DEPTH_EXCEEDED")
+        visited += 1
+        if visited > MAX_JSON_NODES:
+            raise ValueError("RULE_JSON_COMPLEXITY_EXCEEDED")
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and _INJECTION_RE.search(_strip_cf_nfkc(k)):
+                    raise PermissionError("RULE_JSON_PROMPT_INJECTION_FORBIDDEN")
+                stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            for item in cur:
+                stack.append((item, depth + 1))
+        elif isinstance(cur, str):
+            if _INJECTION_RE.search(_strip_cf_nfkc(cur)):
+                raise PermissionError("RULE_JSON_PROMPT_INJECTION_FORBIDDEN")
+
+
 def inspect_rule_and_provider_files_safe(
     rule_path: str | Path,
     *,
     provider_config_path: str | Path | None = None,
 ) -> dict[str, Any]:
     rule_bytes = _read_regular_file_nofollow(rule_path)
-    rule_obj = json.loads(rule_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    try:
+        rule_obj = json.loads(
+            rule_bytes.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_no_duplicate_json_keys,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"RULE_JSON_INVALID:{exc}") from exc
     if not isinstance(rule_obj, dict):
         raise ValueError("RULE_JSON_ROOT_MUST_BE_OBJECT")
-    serialized = _ZERO_WIDTH_OR_BIDI_RE.sub("", json.dumps(rule_obj, ensure_ascii=False))
-    if _INJECTION_RE.search(serialized):
-        raise PermissionError("RULE_JSON_PROMPT_INJECTION_FORBIDDEN")
+    _scan_rule_json_for_injection(rule_obj)
 
     provider_checked = False
     if provider_config_path is not None:
@@ -271,6 +352,79 @@ def _cmd_basename(token: str) -> str:
     return base
 
 
+def _is_pinned_pkg_spec(spec: str) -> bool:
+    clean = spec.strip()
+    if not clean:
+        return False
+    if clean.startswith("@"):
+        idx = clean.find("@", 1)
+        if idx < 0:
+            return False
+        ver = clean[idx + 1 :]
+    else:
+        idx = clean.find("@")
+        if idx < 0:
+            return False
+        ver = clean[idx + 1 :]
+    return _EXACT_SEMVER_RE.fullmatch(ver) is not None
+
+
+def _is_skills_pkg(spec: str) -> bool:
+    clean = spec.strip().lower()
+    if clean == "skills" or clean.startswith("skills@"):
+        return True
+    return clean.endswith("/skills") or "/skills@" in clean
+
+
+def _unwrap_prefixes(argv: list[str]) -> list[str]:
+    sub = list(argv)
+    while sub:
+        idx = 0
+        while idx < len(sub) and "=" in sub[idx] and not sub[idx].startswith("-"):
+            idx += 1
+        sub = sub[idx:]
+        if not sub:
+            return []
+        base = _cmd_basename(sub[0])
+        if base not in _WRAPPER_BINS:
+            return sub
+        if base == "env":
+            rest = sub[1:]
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok == "-S" and i + 1 < len(rest):
+                    try:
+                        expanded = shlex.split(rest[i + 1], posix=True)
+                    except ValueError as exc:
+                        raise PermissionError("GIT_OPTION_INJECTION_FORBIDDEN") from exc
+                    sub = expanded + rest[i + 2 :]
+                    break
+                if tok.startswith("-") or "=" in tok:
+                    i += 1
+                    continue
+                sub = rest[i:]
+                break
+            else:
+                return []
+            continue
+        if base == "timeout":
+            rest = sub[1:]
+            i = 0
+            while i < len(rest) and rest[i].startswith("-"):
+                i += 1
+            if i < len(rest):
+                i += 1
+            sub = rest[i:]
+            continue
+        rest = sub[1:]
+        i = 0
+        while i < len(rest) and rest[i].startswith("-"):
+            i += 1
+        sub = rest[i:]
+    return []
+
+
 def _check_viewer_bind_flags(argv: list[str]) -> None:
     for idx, tok in enumerate(argv):
         if tok in _VIEWER_BIND_FLAGS:
@@ -279,40 +433,102 @@ def _check_viewer_bind_flags(argv: list[str]) -> None:
         for flag in ("--host=", "--bind=", "--listen="):
             if tok.startswith(flag) and tok[len(flag) :] != "127.0.0.1":
                 raise PermissionError("NON_LOOPBACK_VIEWER_BIND_FORBIDDEN")
+        if tok.startswith("-H") and len(tok) > 2:
+            val = tok[3:] if tok.startswith("-H=") else tok[2:]
+            if val != "127.0.0.1":
+                raise PermissionError("NON_LOOPBACK_VIEWER_BIND_FORBIDDEN")
+
+
+def _check_supply_chain_argv(sub: list[str]) -> None:
+    if not sub:
+        return
+    cmd = _cmd_basename(sub[0])
+    args = sub[1:]
+    if cmd in _EXEC_RUNNERS:
+        for tok in args:
+            if tok.startswith("-"):
+                continue
+            if _is_skills_pkg(tok) or (_OCR_PKG in tok.lower() and not _is_pinned_pkg_spec(tok)):
+                raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
+            if tok.lower().endswith("@latest") or tok.lower().endswith("@next"):
+                raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
+            break
+        return
+    if cmd in _INSTALL_BINS and args:
+        low_args = [a.lower() for a in args]
+        if (cmd == "npm" and low_args[0] == "exec") or (cmd in ("yarn", "pnpm") and low_args[0] == "dlx"):
+            for tok in args[1:]:
+                if tok.startswith("-"):
+                    continue
+                if _is_skills_pkg(tok) or (_OCR_PKG in tok.lower() and not _is_pinned_pkg_spec(tok)):
+                    raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
+                break
+            return
+        is_global = any(
+            a in ("-g", "--global", "--location=global")
+            or (cmd == "yarn" and a == "global")
+            for a in low_args
+        )
+        if is_global and any(a in ("i", "install", "add") for a in low_args):
+            for tok in args:
+                low = tok.lower()
+                if tok.startswith("-") or low in ("i", "install", "add", "global"):
+                    continue
+                if low.endswith(("@latest", "@next", "@canary")) or (_OCR_PKG in low and not _is_pinned_pkg_spec(tok)):
+                    raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
+                if not _is_pinned_pkg_spec(tok) and _is_skills_pkg(tok):
+                    raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
+
+
+def _check_pipe_to_shell(cmd_text: str) -> None:
+    if "|" not in cmd_text:
+        return
+    parts = re.split(r"(?<!\|)\|(?!\|)", cmd_text)
+    saw_fetch = False
+    for part in parts:
+        seg = part.strip()
+        if not seg:
+            continue
+        try:
+            argv = shlex.split(seg, posix=True)
+        except ValueError:
+            argv = seg.split()
+        sub = _unwrap_prefixes(argv)
+        if not sub:
+            continue
+        base = _cmd_basename(sub[0])
+        if base in _FETCH_BINS:
+            saw_fetch = True
+        elif saw_fetch and base in _SHELL_BINS:
+            raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
 
 
 def _check_argv_segment(argv: list[str], depth: int = 0) -> None:
-    if not argv or depth > 4:
+    if depth > 4:
+        raise PermissionError("GIT_OPTION_INJECTION_FORBIDDEN")
+    if not argv:
         return
     _check_viewer_bind_flags(argv)
-    idx = 0
-    while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("-"):
-        idx += 1
-    if idx >= len(argv):
+    sub = _unwrap_prefixes(argv)
+    if not sub:
         return
-    if _cmd_basename(argv[idx]) == "env":
-        idx += 1
-        while idx < len(argv) and (argv[idx].startswith("-") or "=" in argv[idx]):
-            idx += 1
-        if idx >= len(argv):
-            return
-    sub = argv[idx:]
+    _check_supply_chain_argv(sub)
     cmd = _cmd_basename(sub[0])
 
     if cmd in _SHELL_BINS:
         for i, tok in enumerate(sub[1:], start=1):
-            if tok in ("-c", "/c", "-lc", "-Command") and i + 1 < len(sub):
+            low = tok.lower()
+            if (low in ("-c", "/c", "/k", "-command", "-encodedcommand") or _SHELL_SHORT_EXEC_RE.fullmatch(low)) and i + 1 < len(sub):
                 nested = sub[i + 1]
-                if _UNPINNED_SUPPLY_CHAIN_RE.search(nested):
-                    raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
+                _check_pipe_to_shell(nested)
                 for seg in _SHELL_SEG_SPLIT_RE.split(nested):
                     seg = seg.strip()
                     if not seg:
                         continue
                     try:
                         nested_argv = shlex.split(seg, posix=True)
-                    except ValueError:
-                        nested_argv = seg.split()
+                    except ValueError as exc:
+                        raise PermissionError("GIT_OPTION_INJECTION_FORBIDDEN") from exc
                     _check_argv_segment(nested_argv, depth + 1)
                 return
 
@@ -323,7 +539,11 @@ def _check_argv_segment(argv: list[str], depth: int = 0) -> None:
         tail = args[dash_idx + 1 :] if dash_idx < len(args) else []
         for tok in head:
             flag_name = tok.split("=", 1)[0]
-            if flag_name in _GIT_DANGEROUS_FLAGS or (tok.startswith("-O") and len(tok) > 2):
+            if (
+                flag_name in _GIT_DANGEROUS_FLAGS
+                or (tok.startswith("-O") and len(tok) > 2)
+                or (tok.startswith("-c") and len(tok) > 2)
+            ):
                 raise PermissionError("GIT_OPTION_INJECTION_FORBIDDEN")
         if any(tok in _GIT_DASH_DASH_SUBCMDS for tok in head):
             if dash_idx == len(args):
@@ -344,10 +564,8 @@ def guard_ocr_supply_chain_and_viewer(
     if isinstance(command_or_argv, str):
         if "\x00" in command_or_argv:
             raise PermissionError("GIT_OPTION_INJECTION_FORBIDDEN")
-        cmd_text = command_or_argv
-        if _UNPINNED_SUPPLY_CHAIN_RE.search(cmd_text):
-            raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
-        for seg in _SHELL_SEG_SPLIT_RE.split(cmd_text):
+        _check_pipe_to_shell(command_or_argv)
+        for seg in _SHELL_SEG_SPLIT_RE.split(command_or_argv):
             seg = seg.strip()
             if not seg:
                 continue
@@ -360,9 +578,7 @@ def guard_ocr_supply_chain_and_viewer(
         argv = [str(x) for x in command_or_argv]
         if any("\x00" in a for a in argv):
             raise PermissionError("GIT_OPTION_INJECTION_FORBIDDEN")
-        cmd_text = " ".join(argv)
-        if _UNPINNED_SUPPLY_CHAIN_RE.search(cmd_text):
-            raise PermissionError("CE_SC11_UNPINNED_INSTALL_FORBIDDEN")
+        _check_pipe_to_shell(" ".join(argv))
         _check_argv_segment(argv)
 
     return {"safe": True, "viewer_bind_host": "127.0.0.1"}

@@ -16,8 +16,9 @@ from pathlib import Path
 import stat
 import struct
 from typing import Any, Mapping
+import unicodedata
 
-from core.safe_fs import is_link_or_junction
+from core.safe_fs import is_link_or_junction, validate_safe_filename
 
 MAX_APPROVALS = 1
 MID_RUN_APPROVALS_ALLOWED = 0
@@ -28,6 +29,7 @@ FROZEN_VERSION_CODE = 38
 MAX_SPATIAL_ASSET_BYTES = 16 * 1024 * 1024
 MAX_CSG_WORK_UNITS = 24_000_000
 MAX_JSON_NODES = 200_000
+MAX_VOX_CHUNKS = 16_384
 GLB_MAGIC = 0x46546C67
 GLB_CHUNK_JSON = 0x4E4F534A
 GLB_CHUNK_BIN = 0x004E4942
@@ -38,6 +40,19 @@ _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _ALLOWED_GLB_DATA_URI_PREFIX = "data:application/octet-stream;base64,"
 _FORBIDDEN_SPDX_TOKENS = ("GPL", "AGPL", "LGPL", "BLENDER", "CC-BY-NC")
+_URI_KEYS = frozenset({
+    "uri",
+    "uris",
+    "url",
+    "href",
+    "src",
+    "baseuri",
+    "imageuri",
+    "bufferuri",
+    "textureuri",
+    "uritemplate",
+})
+_SPDX_KEYS = frozenset({"spdx", "license"})
 
 
 class SpatialGuardError(PermissionError):
@@ -114,11 +129,21 @@ def verify_csg_work_budget(vertices: int, faces: int, boolean_ops: int) -> int:
         raise SpatialGuardError("CSG_INVALID_COUNTS", "Mesh counts must be strict integers", status_code=400)
     if vertices < 0 or faces < 0 or boolean_ops < 0:
         raise SpatialGuardError("CSG_INVALID_COUNTS", "Negative mesh counts rejected", status_code=400)
-    work = max(1, vertices) * max(1, faces) * max(1, boolean_ops)
-    if boolean_ops > 0 and work > MAX_CSG_WORK_UNITS:
+    if (
+        vertices > MAX_CSG_WORK_UNITS
+        or faces > MAX_CSG_WORK_UNITS
+        or boolean_ops > MAX_CSG_WORK_UNITS
+    ):
         raise SpatialGuardError(
             "CSG_COMPLEXITY_BOMB_BLOCKED",
-            f"V*F*ops={work} exceeds MAX_CSG_WORK_UNITS={MAX_CSG_WORK_UNITS}",
+            f"Mesh count exceeds MAX_CSG_WORK_UNITS={MAX_CSG_WORK_UNITS}",
+            status_code=400,
+        )
+    work = max(1, vertices) * max(1, faces) * max(1, boolean_ops)
+    if work > MAX_CSG_WORK_UNITS:
+        raise SpatialGuardError(
+            "CSG_COMPLEXITY_BOMB_BLOCKED",
+            f"V*F*ops exceeds MAX_CSG_WORK_UNITS={MAX_CSG_WORK_UNITS}",
             status_code=400,
         )
     return work
@@ -150,11 +175,20 @@ def _extract_confined_rel_parts(root_dir: Path, raw_path: Path) -> tuple[Path, t
                 raise SpatialGuardError("ASSET_OPEN_DENIED", "Symlink parent directory rejected", status_code=403)
             rel = Path(os.path.realpath(raw_path.parent)).relative_to(real_root) / raw_path.name
     else:
+        if raw_path.drive or raw_path.root or raw_path.anchor or cand_str.startswith(("/", "\\")):
+            raise SpatialGuardError("ASSET_ROOT_ESCAPE", "Drive-relative or root-relative path rejected", status_code=403)
         rel = raw_path
 
+    if rel.drive or rel.root or rel.anchor:
+        raise SpatialGuardError("ASSET_ROOT_ESCAPE", "Invalid rooted relative path rejected", status_code=403)
     parts = rel.parts
-    if not parts or any(p in ("", ".", "..") or "/" in p or "\\" in p for p in parts):
-        raise SpatialGuardError("ASSET_ROOT_ESCAPE", "Invalid or traversal path component rejected", status_code=403)
+    if not parts:
+        raise SpatialGuardError("ASSET_ROOT_ESCAPE", "Empty path rejected", status_code=403)
+    for seg in parts:
+        try:
+            validate_safe_filename(seg)
+        except ValueError as exc:
+            raise SpatialGuardError("ASSET_ROOT_ESCAPE", f"Unsafe path component rejected: {exc}", status_code=403) from exc
     return real_root, parts
 
 
@@ -224,7 +258,6 @@ def _read_confined_regular_bytes(root_dir: Path, rel_or_abs_path: Path, max_byte
         finally:
             os.close(file_fd)
 
-    # Non-dirfd fallback (Windows): reject links/junctions at every segment below root.
     cur = real_root
     for seg in parts:
         cur = cur / seg
@@ -243,13 +276,20 @@ def _read_confined_regular_bytes(root_dir: Path, rel_or_abs_path: Path, max_byte
         os.close(file_fd)
 
 
+def _strip_cf(text: str) -> str:
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
 def _check_uri_value(uri: Any, label: str) -> None:
+    if isinstance(uri, list):
+        for idx, elem in enumerate(uri):
+            _check_uri_value(elem, f"{label}[{idx}]")
+        return
     if not isinstance(uri, str):
         raise SpatialGuardError("GLTF_EXTERNAL_URI_SSRF_BLOCKED", f"Non-string {label} rejected", status_code=403)
-    u = uri.strip()
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in u):
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) == "Cf" for ch in uri):
         raise SpatialGuardError("GLTF_EXTERNAL_URI_SSRF_BLOCKED", f"Control or whitespace char in {label}", status_code=403)
-    if not u.lower().startswith(_ALLOWED_GLB_DATA_URI_PREFIX):
+    if not uri.lower().startswith(_ALLOWED_GLB_DATA_URI_PREFIX):
         raise SpatialGuardError(
             "GLTF_EXTERNAL_URI_SSRF_BLOCKED",
             f"External or unsafe {label} blocked in self-contained GLB",
@@ -257,24 +297,12 @@ def _check_uri_value(uri: Any, label: str) -> None:
         )
 
 
-def _scan_extension_uris(node: Any) -> None:
-    stack: list[tuple[Any, str]] = [(node, "extensions")]
-    visited = 0
-    while stack:
-        cur, label = stack.pop()
-        visited += 1
-        if visited > MAX_JSON_NODES:
-            raise SpatialGuardError("GLTF_SCHEMA_INVALID", "glTF JSON node cap exceeded", status_code=400)
-        if isinstance(cur, Mapping):
-            for k, v in cur.items():
-                if str(k).lower() == "uri" and v is not None:
-                    _check_uri_value(v, f"{label}.{k}")
-                elif isinstance(v, (Mapping, list)):
-                    stack.append((v, f"{label}.{k}"))
-        elif isinstance(cur, list):
-            for idx, item in enumerate(cur):
-                if isinstance(item, (Mapping, list)):
-                    stack.append((item, f"{label}[{idx}]"))
+def _check_spdx_value(value: Any, label: str) -> None:
+    if value is None:
+        return
+    spdx = _strip_cf(str(value)).upper()
+    if any(bad in spdx for bad in _FORBIDDEN_SPDX_TOKENS):
+        raise SpatialGuardError("GLTF_SPDX_FORBIDDEN", f"Forbidden embedded SPDX in {label}", status_code=403)
 
 
 def _validate_gltf_uri_safety(gltf_json: Mapping[str, Any], *, allow_taint: bool) -> None:
@@ -283,14 +311,6 @@ def _validate_gltf_uri_safety(gltf_json: Mapping[str, Any], *, allow_taint: bool
     asset = gltf_json.get("asset")
     if not isinstance(asset, Mapping) or asset.get("version") != "2.0":
         raise SpatialGuardError("GLTF_ASSET_INVALID", "glTF asset.version must be '2.0'", status_code=400)
-    extras = asset.get("extras")
-    if isinstance(extras, Mapping):
-        approx = extras.get("boolean_approximate")
-        if approx not in (None, False) and not allow_taint:
-            raise SpatialGuardError("GLTF_APPROXIMATE_TAINT_REJECTED", "boolean_approximate taint forbidden", status_code=400)
-        spdx = str(extras.get("spdx") or "").upper()
-        if any(bad in spdx for bad in _FORBIDDEN_SPDX_TOKENS):
-            raise SpatialGuardError("GLTF_SPDX_FORBIDDEN", f"Forbidden embedded SPDX {spdx!r}", status_code=403)
 
     for section in ("buffers", "images"):
         items = gltf_json.get(section)
@@ -301,33 +321,74 @@ def _validate_gltf_uri_safety(gltf_json: Mapping[str, Any], *, allow_taint: bool
         for idx, item in enumerate(items):
             if not isinstance(item, Mapping):
                 raise SpatialGuardError("GLTF_SCHEMA_INVALID", f"{section}[{idx}] must be an object", status_code=400)
-            uri = item.get("uri")
-            if uri is not None:
-                _check_uri_value(uri, f"{section}[{idx}].uri")
 
-    # Block external URI smuggling inside glTF extensions anywhere in the document.
-    stack: list[Any] = [gltf_json]
+    # Single case-folded walk over the entire document to block URI smuggling,
+    # boolean_approximate taint, and forbidden SPDX tokens everywhere.
+    stack: list[tuple[Any, str, bool]] = [(gltf_json, "$", False)]
     visited = 0
     while stack:
-        cur = stack.pop()
+        cur, label, in_extras = stack.pop()
         visited += 1
         if visited > MAX_JSON_NODES:
             raise SpatialGuardError("GLTF_SCHEMA_INVALID", "glTF JSON node cap exceeded", status_code=400)
         if isinstance(cur, Mapping):
-            ext = cur.get("extensions")
-            if ext is not None:
-                _scan_extension_uris(ext)
             for k, v in cur.items():
-                if k != "extensions" and isinstance(v, (Mapping, list)):
-                    stack.append(v)
+                key_norm = _strip_cf(str(k)).strip().lower()
+                child_label = f"{label}.{k}"
+                child_extras = in_extras or key_norm == "extras"
+                if key_norm == "boolean_approximate" and not allow_taint:
+                    if v is not None and v is not False:
+                        raise SpatialGuardError(
+                            "GLTF_APPROXIMATE_TAINT_REJECTED",
+                            f"boolean_approximate taint forbidden at {child_label}",
+                            status_code=400,
+                        )
+                if key_norm in _SPDX_KEYS and (child_extras or label == "$.asset"):
+                    _check_spdx_value(v, child_label)
+                if key_norm in _URI_KEYS and v is not None:
+                    _check_uri_value(v, child_label)
+                if isinstance(v, (Mapping, list)):
+                    stack.append((v, child_label, child_extras))
         elif isinstance(cur, list):
-            for item in cur:
+            for idx, item in enumerate(cur):
                 if isinstance(item, (Mapping, list)):
-                    stack.append(item)
+                    stack.append((item, f"{label}[{idx}]", in_extras))
 
 
 def _reject_json_constant(token: str) -> Any:
     raise SpatialGuardError("GLB_JSON_CHUNK_INVALID", f"Invalid JSON constant {token!r}", status_code=400)
+
+
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise SpatialGuardError("GLB_JSON_CHUNK_INVALID", f"Duplicate JSON key {k!r} rejected", status_code=400)
+        obj[k] = v
+    return obj
+
+
+def _validate_vox_chunks(data: bytes, start: int, end: int) -> None:
+    stack: list[tuple[int, int]] = [(start, end)]
+    seen = 0
+    while stack:
+        pos, limit = stack.pop()
+        while pos < limit:
+            seen += 1
+            if seen > MAX_VOX_CHUNKS:
+                raise SpatialGuardError("VOX_MAIN_INVALID", "VOX chunk count cap exceeded", status_code=400)
+            if pos + 12 > limit:
+                raise SpatialGuardError("VOX_MAIN_INVALID", "Truncated VOX child chunk header", status_code=400)
+            cid = data[pos : pos + 4]
+            if not all(0x20 <= b <= 0x7E for b in cid):
+                raise SpatialGuardError("VOX_MAIN_INVALID", "Non-ASCII VOX chunk id", status_code=400)
+            csz, chsz = struct.unpack_from("<2I", data, pos + 4)
+            next_pos = pos + 12 + csz + chsz
+            if next_pos > limit:
+                raise SpatialGuardError("VOX_MAIN_INVALID", "VOX child chunk exceeds parent bounds", status_code=400)
+            if chsz > 0:
+                stack.append((pos + 12 + csz, next_pos))
+            pos = next_pos
 
 
 def inspect_confined_spatial_asset(
@@ -357,6 +418,7 @@ def inspect_confined_spatial_asset(
             gltf_doc = json.loads(
                 data[20 : 20 + jlen].decode("utf-8"),
                 parse_constant=_reject_json_constant,
+                object_pairs_hook=_no_duplicate_json_keys,
             )
         except SpatialGuardError:
             raise
@@ -365,14 +427,19 @@ def inspect_confined_spatial_asset(
         _validate_gltf_uri_safety(gltf_doc, allow_taint=active_lease.allow_approximate_taint)
         offset = 20 + jlen
         bin_bytes = 0
+        bin_chunks = 0
         while offset < len(data):
             if offset + 8 > len(data):
                 raise SpatialGuardError("GLB_CHUNK_TRUNCATED", "Trailing truncated GLB chunk", status_code=400)
             clen, ctype = struct.unpack_from("<2I", data, offset)
             if (clen % 4) != 0 or offset + 8 + clen > len(data):
                 raise SpatialGuardError("GLB_CHUNK_OVERFLOW", "GLB chunk exceeds file length or alignment", status_code=400)
-            if ctype == GLB_CHUNK_BIN:
-                bin_bytes += clen
+            if ctype != GLB_CHUNK_BIN:
+                raise SpatialGuardError("GLB_CHUNK_INVALID", f"Unexpected trailing GLB chunk type {ctype:#x}", status_code=400)
+            bin_chunks += 1
+            if bin_chunks > 1:
+                raise SpatialGuardError("GLB_CHUNK_INVALID", "Multiple GLB BIN chunks rejected", status_code=400)
+            bin_bytes += clen
             offset += 8 + clen
         return {"ok": True, "format": "glb", "bytes": len(data), "bin_bytes": bin_bytes, "max_approvals": MAX_APPROVALS}
 
@@ -384,4 +451,6 @@ def inspect_confined_spatial_asset(
     content_sz, children_sz = struct.unpack_from("<2I", data, 12)
     if 20 + content_sz + children_sz != len(data):
         raise SpatialGuardError("VOX_MAIN_INVALID", "VOX MAIN chunk size mismatch", status_code=400)
+    if children_sz > 0:
+        _validate_vox_chunks(data, 20 + content_sz, len(data))
     return {"ok": True, "format": "vox", "bytes": len(data), "max_approvals": MAX_APPROVALS}

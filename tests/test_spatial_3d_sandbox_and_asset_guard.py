@@ -28,8 +28,20 @@ def _pack_glb(doc: dict[str, object], bin_payload: bytes = b"\x00\x00\x00\x00") 
     )
 
 
-def _pack_vox(payload: bytes = b"") -> bytes:
-    return b"VOX " + struct.pack("<i", 150) + b"MAIN" + struct.pack("<2I", len(payload), 0) + payload
+def _pack_raw_glb_json(raw_json: bytes, extra_chunks: bytes = b"") -> bytes:
+    jpad = (4 - (len(raw_json) % 4)) % 4
+    jchunk = raw_json + (b" " * jpad)
+    total = 12 + 8 + len(jchunk) + len(extra_chunks)
+    return (
+        struct.pack("<3I", 0x46546C67, 2, total)
+        + struct.pack("<2I", len(jchunk), 0x4E4F534A)
+        + jchunk
+        + extra_chunks
+    )
+
+
+def _pack_vox(payload: bytes = b"", children: bytes = b"") -> bytes:
+    return b"VOX " + struct.pack("<i", 150) + b"MAIN" + struct.pack("<2I", len(payload), len(children)) + payload + children
 
 
 class Spatial3dSandboxAndAssetGuardTests(unittest.TestCase):
@@ -154,10 +166,11 @@ class Spatial3dSandboxAndAssetGuardTests(unittest.TestCase):
                 guard.inspect_confined_spatial_asset(lease, Path("sub/secret.glb"))
             self.assertEqual(dir_err.exception.code, "ASSET_OPEN_DENIED")
 
-            # Path traversal rejected
-            with self.assertRaises(guard.SpatialGuardError) as trav_err:
-                guard.inspect_confined_spatial_asset(lease, Path("../secret.glb"))
-            self.assertEqual(trav_err.exception.code, "ASSET_ROOT_ESCAPE")
+            # Path traversal and ADS colons rejected
+            for bad_path in (Path("../secret.glb"), Path("evil:stream.glb")):
+                with self.assertRaises(guard.SpatialGuardError) as trav_err:
+                    guard.inspect_confined_spatial_asset(lease, bad_path)
+                self.assertEqual(trav_err.exception.code, "ASSET_ROOT_ESCAPE")
 
             # Unsupported extension rejected
             with self.assertRaises(guard.SpatialGuardError) as ext_err:
@@ -169,7 +182,63 @@ class Spatial3dSandboxAndAssetGuardTests(unittest.TestCase):
         with self.assertRaises(guard.SpatialGuardError):
             guard.verify_csg_work_budget(6000, 12000, 2)
         with self.assertRaises(guard.SpatialGuardError):
+            guard.verify_csg_work_budget(10**12, 10**12, 0)
+        with self.assertRaises(guard.SpatialGuardError):
+            guard.verify_csg_work_budget(10**5000, 1, 1)
+        with self.assertRaises(guard.SpatialGuardError):
             guard.verify_csg_work_budget(True, 10, 1)  # type: ignore[arg-type]
+
+    def test_r1_glb_chunk_dup_keys_nested_extras_and_vox_child_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lease = guard.Spatial3dSandboxLease("camp-r1", str(root))
+
+            smuggled_json = b'{"asset":{"version":"2.0"}} '
+            extra_json_chunk = struct.pack("<2I", len(smuggled_json), 0x4E4F534A) + smuggled_json
+            dup_glb = root / "dup_chunk.glb"
+            dup_glb.write_bytes(_pack_raw_glb_json(b'{"asset":{"version":"2.0"}}', extra_json_chunk))
+            with self.assertRaises(guard.SpatialGuardError) as dc_err:
+                guard.inspect_confined_spatial_asset(lease, dup_glb)
+            self.assertEqual(dc_err.exception.code, "GLB_CHUNK_INVALID")
+
+            bin_chunk = struct.pack("<2I", 4, 0x004E4942) + b"\x00\x00\x00\x00"
+            twobin = root / "twobin.glb"
+            twobin.write_bytes(_pack_raw_glb_json(b'{"asset":{"version":"2.0"}}', bin_chunk + bin_chunk))
+            with self.assertRaises(guard.SpatialGuardError) as tb_err:
+                guard.inspect_confined_spatial_asset(lease, twobin)
+            self.assertEqual(tb_err.exception.code, "GLB_CHUNK_INVALID")
+
+            dup_key = root / "dup_key.glb"
+            dup_key.write_bytes(
+                _pack_raw_glb_json(b'{"asset":{"version":"2.0","extras":{"spdx":"GPL-3.0","spdx":"MIT"}}}')
+            )
+            with self.assertRaises(guard.SpatialGuardError) as dk_err:
+                guard.inspect_confined_spatial_asset(lease, dup_key)
+            self.assertEqual(dk_err.exception.code, "GLB_JSON_CHUNK_INVALID")
+
+            for fname, doc, expected in (
+                ("upper_uri.glb", {"asset": {"version": "2.0"}, "buffers": [{"URI": "http://169.254.169.254/"}]}, "GLTF_EXTERNAL_URI_SSRF_BLOCKED"),
+                ("ext_uris.glb", {"asset": {"version": "2.0"}, "extensions": {"E": {"uris": ["file:///etc/passwd"]}}}, "GLTF_EXTERNAL_URI_SSRF_BLOCKED"),
+                ("nested_spdx.glb", {"asset": {"version": "2.0"}, "nodes": [{"extras": {"SPDX": "AGPL-3.0"}}]}, "GLTF_SPDX_FORBIDDEN"),
+                ("zero_taint.glb", {"asset": {"version": "2.0", "extras": {"boolean_approximate": 0}}}, "GLTF_APPROXIMATE_TAINT_REJECTED"),
+            ):
+                p = root / fname
+                p.write_bytes(_pack_glb(doc))
+                with self.assertRaises(guard.SpatialGuardError) as err:
+                    guard.inspect_confined_spatial_asset(lease, p)
+                self.assertEqual(err.exception.code, expected)
+
+            valid_child = b"SIZE" + struct.pack("<2I", 12, 0) + struct.pack("<3I", 1, 1, 1)
+            clean_vox = root / "child_ok.vox"
+            clean_vox.write_bytes(_pack_vox(children=valid_child))
+            self.assertTrue(guard.inspect_confined_spatial_asset(lease, clean_vox)["ok"])
+
+            bad_child = b"SIZE" + struct.pack("<2I", 0xFFFFFFFF, 0)
+            bad_vox = root / "bad_child.vox"
+            bad_vox.write_bytes(_pack_vox(children=bad_child))
+            with self.assertRaises(guard.SpatialGuardError) as vox_err:
+                guard.inspect_confined_spatial_asset(lease, bad_vox)
+            self.assertEqual(vox_err.exception.code, "VOX_MAIN_INVALID")
 
 
 if __name__ == "__main__":

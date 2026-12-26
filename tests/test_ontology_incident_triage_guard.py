@@ -24,24 +24,40 @@ class TestOntologyIncidentTriageGuard(unittest.TestCase):
         with self.assertRaisesRegex(guard.RemediationFirewallError, "PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN"):
             guard.IncidentGraphTriageLease("l2", 1000, allow_remediation_exec=True)
 
-    def test_remediation_firewall_blocks_mutating_and_shell_bypass_commands(self) -> None:
+    def test_remediation_firewall_blocks_mutating_and_r1_bypass_commands(self) -> None:
         lease = guard.IncidentGraphTriageLease("l3", 1000)
         lease.assert_command_read_only("ls -la /tmp")
         lease.assert_command_read_only("git status")
+        lease.assert_command_read_only("git branch --list")
+        lease.assert_command_read_only("ip addr show")
         lease.assert_command_read_only("nvidia-smi --query-gpu=memory.used --format=csv")
         for bad_cmd in (
             "systemctl restart nginx",
             "ls -la /tmp; rm -rf /",
             "cat /etc/passwd > /tmp/out",
             "python3 -c 'print(1)'",
+            "/tmp/evil/ls",
+            "./cat /etc/hosts",
+            "rg --pre id pattern /etc/hosts",
             "find /tmp -delete",
             "git -c core.pager=sh status",
-            "nvidia-smi --gpu-reset",
+            "git branch -D main",
+            "git branch new-branch",
+            "git diff --no-index /etc/passwd /dev/null",
+            "ip netns exec evil id",
+            "ip link set eth0 down",
+            "ss -K dst 127.0.0.1",
+            "date -s 2020-01-01",
+            "journalctl --vacuum-size=1M",
+            "dmesg -C",
+            "nvidia-smi -r",
+            "nvidia-smi -pm0",
+            "nvidia-smi -f /tmp/out",
             "sh -c id",
-            "echo $(whoami)",
+            "echo $SECRET",
             "curl https://example.com",
         ):
-            with self.assertRaisesRegex(guard.RemediationFirewallError, "PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN"):
+            with self.assertRaisesRegex(guard.RemediationFirewallError, "PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN", msg=bad_cmd):
                 lease.assert_command_read_only(bad_cmd)
 
     def test_audit_offline_rca_env(self) -> None:
@@ -49,28 +65,31 @@ class TestOntologyIncidentTriageGuard(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(v, [])
         ok2, v2 = guard.audit_offline_rca_env(
-            {"modelscope_api_key": "secret", "GEMINI_API_KEY": "other"},
+            {"modelscope_api_key": "secret", "GEMINI_API_KEY": "other", "OPENAI_API_KEY": 0},  # type: ignore[dict-item]
             requested_vram_mib=5000,
         )
         self.assertFalse(ok2)
         self.assertIn("BLOCKED_CLOUD_KEY:MODELSCOPE_API_KEY", v2)
         self.assertIn("BLOCKED_CLOUD_KEY:GEMINI_API_KEY", v2)
+        self.assertIn("BLOCKED_CLOUD_KEY:OPENAI_API_KEY", v2)
         self.assertIn("VRAM_CAP_EXCEEDED:5000>4740", v2)
 
         ok3, v3 = guard.audit_offline_rca_env({}, requested_vram_mib=True)  # type: ignore[arg-type]
         self.assertFalse(ok3)
         self.assertTrue(any(item.startswith("VRAM_CAP_INVALID:") for item in v3))
 
-    def test_scrub_chat_dual_fingerprint(self) -> None:
-        fake_pat = "gh" + "p_" + ("x" * 24)
-        fake_priv = "-----" + "BEGIN RSA " + "PRIVATE KEY-----\nabc\n-----" + "END RSA " + "PRIVATE KEY-----"
-        raw = f"Alert from alice@example.com with Bearer abc.def.ghi token={fake_pat} cc @oncall_lead {fake_priv}"
+    def test_scrub_chat_dual_fingerprint_and_truncated_key(self) -> None:
+        fake_pat = "gh" + "s_" + ("x" * 24)
+        fake_sts = "AS" + "IA" + ("A" * 16)
+        fake_priv = "-----" + "BEGIN RSA " + "PRIVATE KEY-----\nMIIE_TRUNCATED"
+        raw = f"Alert from alice@example.com Bearer abc.def.ghi {fake_pat} {fake_sts} cc @oncall-lead {fake_priv}"
         out = guard.scrub_incident_chat_and_dual_fingerprint(raw)
         self.assertNotIn("alice@example.com", out["scrubbed_text"])
         self.assertNotIn("abc.def.ghi", out["scrubbed_text"])
         self.assertNotIn(fake_pat, out["scrubbed_text"])
-        self.assertNotIn("@oncall_lead", out["scrubbed_text"])
-        self.assertNotIn("PRIVATE KEY", out["scrubbed_text"])
+        self.assertNotIn(fake_sts, out["scrubbed_text"])
+        self.assertNotIn("oncall-lead", out["scrubbed_text"])
+        self.assertNotIn("MIIE_TRUNCATED", out["scrubbed_text"])
         self.assertNotEqual(out["original_sha256"], out["scrubbed_sha256"])
 
     def test_filter_observations_as_of_t0_monotonic_and_canary(self) -> None:
@@ -85,9 +104,12 @@ class TestOntologyIncidentTriageGuard(unittest.TestCase):
 
         with self.assertRaises(guard.CanaryLeakError):
             guard.filter_observations_as_of_t0(
-                [{"id": "leak", "slot": "desktop", "occurred_ms": 50, "ingested_ms": 50, "available_ms": 50, "is_canary": True}],
+                [{"id": "__canary__", "slot": "desktop", "occurred_ms": 50, "ingested_ms": 50, "available_ms": 50, "is_canary": False}],
                 t0_ms=100,
             )
+
+        with self.assertRaises(ValueError):
+            guard.filter_observations_as_of_t0([{"slot": "desktop"}], t0_ms=100)
 
         with self.assertRaises(ValueError):
             guard.filter_observations_as_of_t0([], t0_ms=100, allowed_slots=())
