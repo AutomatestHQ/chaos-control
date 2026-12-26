@@ -27,6 +27,7 @@ final class ChaosConfigStore {
     static final String KEY_SEALED_DEFAULTS_SHA256 = "sealed_defaults_sha256";
     static final String KEY_BLOCKED_PACKAGES = "blocked_packages_csv";
     static final String KEY_PAUSED = "owner_paused";
+    static final String KEY_RELAY_ENABLED = "relay_enabled";
     static final String THEME_SYSTEM = "system";
     static final String THEME_LIGHT = "light";
     static final String THEME_DARK = "dark";
@@ -46,6 +47,7 @@ final class ChaosConfigStore {
     private volatile String themeMode; // "system" | "dark" | "light"
     private volatile Set<String> blockedPackages;
     private volatile boolean paused;
+    private volatile boolean relayEnabled;
 
     private ChaosConfigStore(Context appCtx) {
         this(appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE));
@@ -118,6 +120,7 @@ final class ChaosConfigStore {
         this.themeMode = normalizeThemeMode(prefs.getString("theme_mode", THEME_SYSTEM));
         this.blockedPackages = parseBlockedPackages(prefs.getString(KEY_BLOCKED_PACKAGES, ""));
         this.paused = prefs.getBoolean(KEY_PAUSED, false);
+        this.relayEnabled = prefs.getBoolean(KEY_RELAY_ENABLED, false);
     }
 
     private static boolean isNonEmpty(String s) {
@@ -203,6 +206,7 @@ final class ChaosConfigStore {
     String themeMode() { return normalizeThemeMode(themeMode); }
     Set<String> blockedPackages() { return blockedPackages; }
     boolean isPaused() { return paused; }
+    boolean relayEnabled() { return relayEnabled; }
 
     void setBlockedPackages(Collection<String> packages) {
         Set<String> normalized = normalizeBlockedPackages(packages);
@@ -217,6 +221,13 @@ final class ChaosConfigStore {
         synchronized (WRITE_LOCK) {
             this.paused = isPaused;
             IO_EXEC.execute(() -> prefs.edit().putBoolean(KEY_PAUSED, isPaused).apply());
+        }
+    }
+
+    void setRelayEnabled(boolean enabled) {
+        synchronized (WRITE_LOCK) {
+            this.relayEnabled = enabled;
+            IO_EXEC.execute(() -> prefs.edit().putBoolean(KEY_RELAY_ENABLED, enabled).apply());
         }
     }
 

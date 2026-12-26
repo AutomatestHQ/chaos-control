@@ -222,6 +222,24 @@ def _require_pos_int(val: Any, label: str) -> int:
     return val
 
 
+class GitHubTokenCache:
+    """Thread-safe process-scoped TTL cache for `gh auth token` (300s hit / 10s miss)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.token: str = ""
+        self.token_until: float = 0.0
+        self.fail_until: float = 0.0
+
+    def clear(self, expected_token: str | None = None) -> None:
+        with self.lock:
+            if expected_token is not None and self.token != expected_token:
+                return
+            self.token = ""
+            self.token_until = 0.0
+            self.fail_until = 0.0
+
+
 class GitHubHostBroker:
     """Privileged host-side GitHub API broker keeping raw PAT completely outside bwrap."""
 
@@ -233,6 +251,7 @@ class GitHubHostBroker:
         token_resolver: Callable[[], str] | None = None,
         transport: Callable[[str, str, dict[str, Any] | None, dict[str, str]], tuple[int, Any]] | None = None,
         lease_verifier: Callable[[Mapping[str, Any]], bool] | None = None,
+        token_cache: GitHubTokenCache | None = None,
         timeout_s: float = 15.0,
     ) -> None:
         self.allowed_targets = tuple(str(t).strip() for t in allowed_targets if str(t).strip())
@@ -242,19 +261,45 @@ class GitHubHostBroker:
         self._lease_verifier = lease_verifier
         self._timeout_s = float(timeout_s)
         self._conn: _IPv4HTTPSConnection | None = None
-        self._token_lock = threading.Lock()
-        self._cached_gh_token: str = ""
-        self._cached_gh_token_until: float = 0.0
-        self._cached_gh_fail_until: float = 0.0
+        if token_cache is not None and not isinstance(token_cache, GitHubTokenCache):
+            raise TypeError("token_cache must be a GitHubTokenCache instance or None")
+        self._owns_token_cache = token_cache is None
+        self._token_cache = token_cache if token_cache is not None else GitHubTokenCache()
 
-    def _clear_cached_token(self) -> None:
-        with self._token_lock:
-            self._cached_gh_token = ""
-            self._cached_gh_token_until = 0.0
-            self._cached_gh_fail_until = 0.0
+    @property
+    def _token_lock(self) -> threading.Lock:
+        return self._token_cache.lock
+
+    @property
+    def _cached_gh_token(self) -> str:
+        return self._token_cache.token
+
+    @_cached_gh_token.setter
+    def _cached_gh_token(self, value: str) -> None:
+        self._token_cache.token = value
+
+    @property
+    def _cached_gh_token_until(self) -> float:
+        return self._token_cache.token_until
+
+    @_cached_gh_token_until.setter
+    def _cached_gh_token_until(self, value: float) -> None:
+        self._token_cache.token_until = value
+
+    @property
+    def _cached_gh_fail_until(self) -> float:
+        return self._token_cache.fail_until
+
+    @_cached_gh_fail_until.setter
+    def _cached_gh_fail_until(self, value: float) -> None:
+        self._token_cache.fail_until = value
+
+    def _clear_cached_token(self, expected_token: str | None = None) -> None:
+        self._token_cache.clear(expected_token=expected_token)
 
     def close(self) -> None:
-        self._clear_cached_token()
+        if self._owns_token_cache:
+            self._clear_cached_token()
         if self._conn is not None:
             try:
                 self._conn.close()
@@ -413,7 +458,7 @@ class GitHubHostBroker:
             if self._transport is not None:
                 status, payload = self._transport(method, path, body, dict(headers))
                 if int(status) == 401:
-                    self._clear_cached_token()
+                    self._clear_cached_token(expected_token=token)
                 return int(status), _redact_token(payload, token)
 
             raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
@@ -425,7 +470,7 @@ class GitHubHostBroker:
                     raw = resp.read(2 * 1024 * 1024)
                     parsed = json.loads(raw.decode("utf-8")) if raw else {}
                     if int(resp.status) == 401:
-                        self._clear_cached_token()
+                        self._clear_cached_token(expected_token=token)
                     return int(resp.status), _redact_token(parsed, token)
                 except (http.client.HTTPException, OSError):
                     self.close()

@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Regression tests for #225: MY_PACKAGE_REPLACED receiver, shared GitHubHostBroker TTL cache, CI gates & SC 1.4.11 note."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DESKTOP_DIR = REPO_ROOT / "desktop-agent"
+for _p in (str(REPO_ROOT), str(DESKTOP_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import github_broker as gb  # noqa: E402
+import shaft_mcp_bridge as bridge  # noqa: E402
+from security import chaos_crypto as cc  # noqa: E402
+
+
+def _load(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakePopen:
+    def __init__(self, stdout: str = "", returncode: int = 0) -> None:
+        self._stdout = stdout
+        self.returncode = returncode
+        self.pid = 43210
+        self.stdout = None
+        self.stderr = None
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        return (self._stdout, "")
+
+    def kill(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+
+class Pdca225RegressionTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17+ required")
+    def test_my_package_replaced_receiver_guards_sealed_and_pref(self) -> None:
+        stubs_mod = _load("check_android_stubs_compile_225", "scripts/ci/check_android_stubs_compile.py")
+        pkg_dir = REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol"
+
+        with tempfile.TemporaryDirectory(prefix="cc-mpr-test-") as td:
+            tmp = Path(td)
+            stubs_dir = tmp / "stubs"
+            out_dir = tmp / "classes"
+            out_dir.mkdir()
+            stub_paths: list[Path] = []
+            for rel, content in stubs_mod.STUB_FILES.items():
+                if rel == "android/content/Context.java":
+                    content = (
+                        "package android.content;\n"
+                        "public abstract class Context {\n"
+                        "    public static final int MODE_PRIVATE = 0;\n"
+                        "    public int startFgCalls = 0;\n"
+                        "    public Intent lastStarted = null;\n"
+                        "    public Context getApplicationContext() { return this; }\n"
+                        "    public abstract SharedPreferences getSharedPreferences(String name, int mode);\n"
+                        "    public ComponentName startForegroundService(Intent service) {\n"
+                        "        startFgCalls++; lastStarted = service; return new ComponentName();\n"
+                        "    }\n"
+                        "}\n"
+                    )
+                if rel == "android/content/Intent.java":
+                    content = (
+                        "package android.content;\n"
+                        "public class Intent {\n"
+                        "    public static final String ACTION_MY_PACKAGE_REPLACED = \"android.intent.action.MY_PACKAGE_REPLACED\";\n"
+                        "    private String action;\n"
+                        "    public Class<?> targetClass;\n"
+                        "    public Intent() {}\n"
+                        "    public Intent(Context packageContext, Class<?> cls) { this.targetClass = cls; }\n"
+                        "    public String getAction() { return action; }\n"
+                        "    public Intent setAction(String action) { this.action = action; return this; }\n"
+                        "}\n"
+                    )
+                fp = stubs_dir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+                stub_paths.append(fp)
+
+            def _compile_and_run(sealed_mode: bool, sealed_placeholder: bool, case_name: str) -> str:
+                src_dir = tmp / case_name / "src"
+                cls_dir = tmp / case_name / "cls"
+                src_dir.mkdir(parents=True)
+                cls_dir.mkdir(parents=True)
+                sealed_src = (pkg_dir / "SealedConfig.java").read_text(encoding="utf-8")
+                if sealed_mode:
+                    sealed_src = sealed_src.replace("SEALED_MODE = false;", "SEALED_MODE = true;")
+                if not sealed_placeholder:
+                    for ph in (
+                        "REPLACE_WITH_OWNER_SUB_PBKDF2_SHA256",
+                        "REPLACE_WITH_OWNER_ECDSA_SPKI_B64",
+                        "REPLACE_WITH_RELAY_SPKI_PIN_SHA256",
+                        "REPLACE_WITH_RELAY_NEXT_SPKI_PIN_SHA256",
+                        "REPLACE_WITH_QUEUE_FOLDER_HASH",
+                    ):
+                        sealed_src = sealed_src.replace(ph, "a" * 64)
+                (src_dir / "SealedConfig.java").write_text(sealed_src, encoding="utf-8")
+                for fname in ("SealedPairingDefaults.java", "ChaosConfigStore.java", "PackageReplacedReceiver.java"):
+                    (src_dir / fname).write_text((pkg_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
+
+                harness = src_dir / "ReceiverHarness.java"
+                harness.write_text(
+                    """package org.automatest.chaoscontrol;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import java.util.HashMap;
+import java.util.Map;
+
+public final class ReceiverHarness {
+    static final class MemPrefs implements SharedPreferences {
+        final Map<String, Object> map = new HashMap<>();
+        @Override public synchronized String getString(String k, String d) {
+            return map.containsKey(k) ? String.valueOf(map.get(k)) : d;
+        }
+        @Override public synchronized boolean getBoolean(String k, boolean d) {
+            return map.containsKey(k) ? (Boolean) map.get(k) : d;
+        }
+        @Override public Editor edit() {
+            return new Editor() {
+                final Map<String, Object> staged = new HashMap<>();
+                @Override public Editor putString(String k, String v) { staged.put(k, v); return this; }
+                @Override public Editor putBoolean(String k, boolean v) { staged.put(k, v); return this; }
+                @Override public void apply() {
+                    synchronized (MemPrefs.this) { map.putAll(staged); }
+                }
+            };
+        }
+    }
+    static final class FakeContext extends Context {
+        final MemPrefs prefs = new MemPrefs();
+        @Override public SharedPreferences getSharedPreferences(String n, int m) { return prefs; }
+    }
+    static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+    public static void main(String[] args) throws Exception {
+        String mode = args[0];
+        String sec = "0123456789abcdef0123456789abcdef";
+        check(!PackageReplacedReceiver.shouldRestartRelay("android.intent.action.BOOT_COMPLETED", true, true, true, "wss://r.example.com/ws", sec), "wrong action");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, false, true, true, "wss://r.example.com/ws", sec), "unsealed");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, false, true, "wss://r.example.com/ws", sec), "invalid seal");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, false, "wss://r.example.com/ws", sec), "pref false");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "http://r.example.com/ws", sec), "http scheme");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://127.0.0.1.evil.com/ws", sec), "spoof loopback");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://user@127.0.0.1:8080/ws", sec), "userinfo");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws", "short"), "short secret");
+        check(PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws", sec), "valid wss");
+        check(PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://127.0.0.1:8443/ws", sec), "valid loopback");
+
+        PackageReplacedReceiver rx = new PackageReplacedReceiver();
+        FakeContext ctx = new FakeContext();
+        ctx.prefs.map.put("ws_url", "wss://relay.example.com/ws");
+        ctx.prefs.map.put("secret_hex", sec);
+        ctx.prefs.map.put(ChaosConfigStore.KEY_RELAY_ENABLED, Boolean.TRUE);
+        ChaosConfigStore.resetInstanceForTest();
+
+        // Default false in fresh store without explicit pref
+        FakeContext fresh = new FakeContext();
+        check(!new ChaosConfigStore(fresh.prefs).relayEnabled(), "default relayEnabled must be false");
+
+        // Null + wrong action fail closed
+        rx.onReceive(null, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
+        rx.onReceive(ctx, null);
+        rx.onReceive(ctx, new Intent().setAction("android.intent.action.BOOT_COMPLETED"));
+        check(ctx.startFgCalls == 0, "null/wrong action must not start service");
+
+        rx.onReceive(ctx, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
+        if ("sealed_valid".equals(mode)) {
+            check(ctx.startFgCalls == 1, "sealed valid + pref true must restart once");
+            check(ctx.lastStarted != null && ChaosRelayService.ACTION_START.equals(ctx.lastStarted.getAction()), "ACTION_START required");
+            check(ctx.lastStarted.targetClass == ChaosRelayService.class, "target must be ChaosRelayService");
+            // Disable pref and confirm no restart
+            ChaosConfigStore.get(ctx).setRelayEnabled(false);
+            rx.onReceive(ctx, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
+            check(ctx.startFgCalls == 1, "pref false must block restart");
+            System.out.println("SEALED_VALID_OK");
+        } else {
+            check(ctx.startFgCalls == 0, "unsealed/placeholder must block restart");
+            System.out.println("BLOCKED_OK");
+        }
+        System.exit(0);
+    }
+}
+""",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [
+                        "javac",
+                        "--release",
+                        "17",
+                        "-encoding",
+                        "UTF-8",
+                        "-Xlint:-options",
+                        "-d",
+                        str(cls_dir),
+                        *(str(p) for p in stub_paths),
+                        *(str(p) for p in sorted(src_dir.glob("*.java"))),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return subprocess.run(
+                    ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.ReceiverHarness", case_name],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            self.assertEqual(_compile_and_run(False, True, "unsealed"), "BLOCKED_OK")
+            self.assertEqual(_compile_and_run(True, True, "sealed_placeholder"), "BLOCKED_OK")
+            self.assertEqual(_compile_and_run(True, False, "sealed_valid"), "SEALED_VALID_OK")
+
+        # Verify ChaosRelayService persists relay_enabled=true on valid ACTION_START and clears on ACTION_STOP/remote_disconnect
+        svc_src = (pkg_dir / "ChaosRelayService.java").read_text(encoding="utf-8")
+        self.assertIn("cfg.setRelayEnabled(true);", svc_src)
+        self.assertIn("ChaosConfigStore.get(this).setRelayEnabled(false);", svc_src)
+        self.assertIn("cfg.setRelayEnabled(false);", svc_src)
+
+    def test_shaft_mcp_bridge_shares_github_broker_ttl_cache_and_keeps_fail_closed_auth(self) -> None:
+        fresh_cache = gb.GitHubTokenCache()
+        fake_st = os.stat_result((0o100755, 1, 1, 1, 0, 0, 100, 0, 0, 0))
+        fake_dir_st = os.stat_result((0o040755, 1, 1, 1, 0, 0, 100, 0, 0, 0))
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            bridge, "_SHARED_GITHUB_TOKEN_CACHE", fresh_cache
+        ):
+            exe1 = bridge.DesktopBatchExecutor(
+                nickname="rog-1",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                platform_name="linux",
+            )
+            exe2 = bridge.DesktopBatchExecutor(
+                nickname="rog-1",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                platform_name="linux",
+            )
+
+            seen_auth: list[str] = []
+
+            class _Resp:
+                def __init__(self, status: int, body: bytes) -> None:
+                    self.status = status
+                    self._body = body
+
+                def read(self, _limit: int) -> bytes:
+                    return self._body
+
+            status_seq = [200, 200, 401, 200]
+
+            class _FakeConn:
+                def request(self, _method: str, _path: str, body=None, headers=None) -> None:
+                    seen_auth.append((headers or {}).get("Authorization", ""))
+
+                def getresponse(self) -> _Resp:
+                    st = status_seq.pop(0)
+                    return _Resp(st, b'{"archived":false,"fork":false}')
+
+                def close(self) -> None:
+                    pass
+
+            meta_step = {"cmd": "github.repo_metadata", "owner": "AutomatestHQ", "repo": "chaos-control"}
+            with mock.patch.dict(
+                os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}, clear=False
+            ), mock.patch.object(
+                gb.shutil, "which", return_value="/usr/bin/gh"
+            ), mock.patch.object(
+                gb.os.path, "realpath", return_value="/usr/bin/gh"
+            ), mock.patch.object(
+                gb.os.path, "isfile", return_value=True
+            ), mock.patch.object(
+                gb.os, "access", return_value=True
+            ), mock.patch.object(
+                gb.os, "stat", side_effect=lambda p, **_kw: fake_st if str(p).endswith("gh") else fake_dir_st
+            ), mock.patch.object(
+                gb.os, "lstat", return_value=fake_dir_st
+            ), mock.patch.object(
+                gb.subprocess, "Popen", return_value=_FakePopen(stdout="tok_shared_ttl_1\n")
+            ) as mock_popen, mock.patch.object(
+                gb.GitHubHostBroker, "_ensure_conn", return_value=_FakeConn()
+            ):
+                r1 = exe1.execute_step(meta_step)
+                r2 = exe2.execute_step(meta_step)
+                self.assertEqual(r1["data"]["repo"]["status"], 200)
+                self.assertEqual(r2["data"]["repo"]["status"], 200)
+                # Both calls across two executor instances reused the 300s TTL cache after broker.close()
+                self.assertEqual(mock_popen.call_count, 1)
+                self.assertEqual(seen_auth, ["Bearer tok_shared_ttl_1", "Bearer tok_shared_ttl_1"])
+
+                # 401 immediately evicts the shared cached token so the next call re-fetches
+                r3 = exe1.execute_step(meta_step)
+                self.assertEqual(r3["data"]["repo"]["status"], 401)
+                self.assertEqual(fresh_cache.token, "")
+                r4 = exe2.execute_step(meta_step)
+                self.assertEqual(r4["data"]["repo"]["status"], 200)
+                self.assertEqual(mock_popen.call_count, 2)
+
+            # Fail-closed lease enforcement remains intact across shared cache
+            batch_step = {
+                "cmd": "github.issue_batch",
+                "owner": "AutomatestHQ",
+                "repo": "chaos-control",
+                "operations": [{"op": "create_issue", "title": "t"}],
+                "dry_run": True,
+            }
+            with self.assertRaises(cc.ChaosSecurityError):
+                exe1.execute_step(batch_step)
+
+            now_ms = int(time.time() * 1000)
+            lease = cc.CampaignApprovalLease(
+                campaign_id="camp-shared-1",
+                plan_digest_sha256="b" * 64,
+                steps_sha256=cc.compute_steps_sha256([batch_step]),
+                issued_at_ms=now_ms,
+                expires_at_ms=now_ms + 60_000,
+                target_nickname="rog-1",
+                target_slot="desktop",
+                target_device_spki_sha256="a" * 64,
+            )
+            with mock.patch.object(
+                gb.GitHubHostBroker, "_request_json", return_value=(200, {"archived": False, "fork": False})
+            ):
+                leased_res = exe1.execute_rpc_checked(batch_step, campaign_lease=lease, now_ms=now_ms)
+            self.assertTrue(leased_res["ok"])
+            self.assertTrue(leased_res["dry_run"])
+            # Next unleased call fails closed (no verifier leaked via shared cache)
+            with self.assertRaises(cc.ChaosSecurityError):
+                exe1.execute_step(batch_step)
+
+        # Negative TTL (10s) shared across bridge calls on gh failure
+        neg_cache = gb.GitHubTokenCache()
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            bridge, "_SHARED_GITHUB_TOKEN_CACHE", neg_cache
+        ):
+            exe = bridge.DesktopBatchExecutor(
+                nickname="rog-1",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[td],
+                platform_name="linux",
+            )
+            step = {"cmd": "github.repo_metadata", "owner": "AutomatestHQ", "repo": "chaos-control"}
+            with mock.patch.dict(
+                os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}, clear=False
+            ), mock.patch.object(
+                gb.shutil, "which", return_value="/usr/bin/gh"
+            ), mock.patch.object(
+                gb.os.path, "realpath", return_value="/usr/bin/gh"
+            ), mock.patch.object(
+                gb.os.path, "isfile", return_value=True
+            ), mock.patch.object(
+                gb.os, "access", return_value=True
+            ), mock.patch.object(
+                gb.os, "stat", side_effect=lambda p, **_kw: fake_st if str(p).endswith("gh") else fake_dir_st
+            ), mock.patch.object(
+                gb.os, "lstat", return_value=fake_dir_st
+            ), mock.patch.object(
+                gb.subprocess, "Popen", return_value=_FakePopen(stdout="", returncode=1)
+            ) as mock_fail_popen, mock.patch.object(
+                gb.GitHubHostBroker, "_ensure_conn", return_value=mock.Mock(
+                    request=mock.Mock(),
+                    getresponse=mock.Mock(return_value=mock.Mock(status=200, read=mock.Mock(return_value=b"{}"))),
+                    close=mock.Mock(),
+                )
+            ):
+                exe.execute_step(step)
+                exe.execute_step(step)
+                self.assertEqual(mock_fail_popen.call_count, 1)
+
+        # Stale 401 token does not clobber a newer cached token
+        race_cache = gb.GitHubTokenCache()
+        race_cache.token = "tok_new"
+        race_cache.token_until = 9e18
+        race_cache.clear(expected_token="tok_old")
+        self.assertEqual(race_cache.token, "tok_new")
+        race_cache.clear(expected_token="tok_new")
+        self.assertEqual(race_cache.token, "")
+
+    @unittest.skipUnless(shutil.which("javac"), "JDK 17+ required")
+    def test_ci_android_stubs_compile_and_sc1411_doc_note(self) -> None:
+        stubs_mod = _load("check_android_stubs_compile_ci", "scripts/ci/check_android_stubs_compile.py")
+        ok, names, detail = stubs_mod.check_android_stubs_compile(REPO_ROOT)
+        self.assertTrue(ok, detail)
+        self.assertIn("PackageReplacedReceiver.java", names)
+        self.assertIn("ChaosConfigStore.java", names)
+        self.assertIn("ChaosEnvelopeVerifier.java", names)
+
+        # Negative test: broken Java fails closed
+        with tempfile.TemporaryDirectory() as td:
+            bad_pkg = Path(td) / "android-app/src/main/java/org/automatest/chaoscontrol"
+            bad_pkg.mkdir(parents=True)
+            for fname in ("ChaosConfigStore.java", "ChaosEnvelopeVerifier.java", "PackageReplacedReceiver.java"):
+                (bad_pkg / fname).write_text("class Broken { ;\n", encoding="utf-8")
+            bad_ok, _names, bad_detail = stubs_mod.check_android_stubs_compile(Path(td))
+            self.assertFalse(bad_ok)
+            self.assertTrue(bad_detail)
+
+        ci_txt = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/ci/check_caliber_ui_theme.py", ci_txt)
+        self.assertIn("python3 scripts/ci/check_android_stubs_compile.py", ci_txt)
+
+        brand_txt = (REPO_ROOT / "docs/brand/BRAND.md").read_text(encoding="utf-8")
+        self.assertIn("SC 1.4.11", brand_txt)
+        self.assertIn("2.97:1", brand_txt)
+        self.assertIn("2.71:1", brand_txt)
+        self.assertIn("#64748B", brand_txt)
+        self.assertIn("#C4162A", brand_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

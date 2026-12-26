@@ -33,6 +33,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -2524,6 +2525,21 @@ class PlaywrightWorkerAdapter:
 
     def close(self) -> None:
         self.client.close()
+
+
+_SHARED_GITHUB_TOKEN_CACHE_LOCK = threading.Lock()
+_SHARED_GITHUB_TOKEN_CACHE: Any | None = None
+
+
+def _get_shared_github_token_cache() -> Any:
+    """Return process-scoped shared TTL cache for GitHubHostBroker without sharing lease_verifier."""
+    global _SHARED_GITHUB_TOKEN_CACHE
+    with _SHARED_GITHUB_TOKEN_CACHE_LOCK:
+        if _SHARED_GITHUB_TOKEN_CACHE is None:
+            from github_broker import GitHubTokenCache
+
+            _SHARED_GITHUB_TOKEN_CACHE = GitHubTokenCache()
+        return _SHARED_GITHUB_TOKEN_CACHE
 
 
 def _infer_shaft_locator(selector: str) -> tuple[str, str]:
@@ -6306,7 +6322,7 @@ class DesktopBatchExecutor:
             if raw_issue_num is not None and (isinstance(raw_issue_num, bool) or not isinstance(raw_issue_num, int)):
                 raise cc.ChaosSecurityError("GITHUB_BROKER_INVALID_ARG", "issue_number must be a non-bool integer")
 
-            broker = GitHubHostBroker()
+            broker = GitHubHostBroker(token_cache=_get_shared_github_token_cache())
             try:
                 return broker.repo_metadata(
                     owner=str(step.get("owner") or ""),
@@ -6324,7 +6340,10 @@ class DesktopBatchExecutor:
             from github_broker import GitHubBrokerError, GitHubHostBroker
 
             verified_lease, live_verifier = self._build_verified_github_broker_lease(step)
-            broker = GitHubHostBroker(lease_verifier=live_verifier)
+            broker = GitHubHostBroker(
+                lease_verifier=live_verifier,
+                token_cache=_get_shared_github_token_cache(),
+            )
             try:
                 return broker.issue_batch(
                     owner=str(step.get("owner") or ""),

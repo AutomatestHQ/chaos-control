@@ -125,6 +125,8 @@ jobs:
           python3 scripts/ci/check_zero_pii.py
           python3 scripts/ci/check_single_approval_law.py
           python3 scripts/ci/check_manifest_lp_parity.py
+          python3 scripts/ci/check_caliber_ui_theme.py
+          python3 scripts/ci/check_android_stubs_compile.py
 
       - name: Compile all Python files (py_compile)
         run: |

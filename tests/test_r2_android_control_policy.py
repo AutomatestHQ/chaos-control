@@ -806,7 +806,18 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
         for name, svc in services.items():
             self.assertEqual(svc.attrib.get(f"{ANDROID_NS}exported"), "false", f"{name} must not be exported")
 
-        self.assertEqual(manifest.findall("./application/receiver"), [])
+        receivers = manifest.findall("./application/receiver")
+        self.assertEqual(len(receivers), 1)
+        recv = receivers[0]
+        self.assertEqual(recv.attrib.get(f"{ANDROID_NS}name"), ".PackageReplacedReceiver")
+        self.assertEqual(recv.attrib.get(f"{ANDROID_NS}enabled"), "true")
+        self.assertEqual(recv.attrib.get(f"{ANDROID_NS}exported"), "false")
+        filters = recv.findall("intent-filter")
+        self.assertEqual(len(filters), 1)
+        actions = [a.attrib.get(f"{ANDROID_NS}name") for a in filters[0].findall("action")]
+        self.assertEqual(actions, ["android.intent.action.MY_PACKAGE_REPLACED"])
+        self.assertEqual(filters[0].findall("category"), [])
+        self.assertEqual(filters[0].findall("data"), [])
 
     def test_accessibility_xml_and_service_safety(self) -> None:
         cfg_xml = (REPO_ROOT / "android-app/src/main/res/xml/chaos_accessibility_config.xml").read_text(encoding="utf-8")
