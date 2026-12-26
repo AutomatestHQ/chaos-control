@@ -142,6 +142,8 @@ RUNTIME_PYTHON_FILES = (
     "core/seg_runtime_channel_and_dast_guard.py",
     "core/forge_undo_and_swarm_guard.py",
     "core/cve_intel_egress_and_cache_guard.py",
+    "core/audio_postprod_ingress_guard.py",
+    "core/voice_persona_bundle_and_worker_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

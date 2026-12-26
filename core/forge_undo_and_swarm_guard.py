@@ -271,7 +271,9 @@ _KEY_PREFIXES = (
     "ASIA",
     "AIza",
 )
-_KEY_CHARSET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_KEY_PREFIX_RE = re.compile(
+    r"(?<![^\W_])(?:" + "|".join(re.escape(p) for p in _KEY_PREFIXES) + r")[A-Za-z0-9_-]{8,}"
+)
 _HEADER_SECRET_RE = re.compile(
     r"(?i)(['\"]?(?:authorization|x-api-key|x-auth-token|private-token|api[-_]key|cookie)['\"]?\s*[:=]\s*['\"]?"
     r"(?:(?:bearer|basic|token|apikey|digest)\s+)?|\b(?:bearer|basic|apikey|digest)\s+['\"]?)"
@@ -1361,28 +1363,8 @@ def _scrub_pem_blocks_linear(text: str) -> str:
 
 
 def _scrub_prefixed_keys_linear(text: str) -> str:
-    """Linear-time scrubber for provider BYOK keys and AWS/GitHub/GitLab/Slack/npm/PyPI/HF prefixes."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        matched_prefix = None
-        for prefix in _KEY_PREFIXES:
-            if text.startswith(prefix, i):
-                if i == 0 or not text[i - 1].isalnum():
-                    matched_prefix = prefix
-                    break
-        if matched_prefix is not None:
-            j = i + len(matched_prefix)
-            while j < n and text[j] in _KEY_CHARSET:
-                j += 1
-            if j - (i + len(matched_prefix)) >= 8:
-                out.append(REDACTION)
-                i = j
-                continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
+    """Linear-time C-regex scrubber for provider BYOK keys and AWS/GitHub/GitLab/Slack/npm/PyPI/HF prefixes."""
+    return _KEY_PREFIX_RE.sub(REDACTION, text)
 
 
 def scrub_byok_and_tokens_linear(text: str) -> str:
