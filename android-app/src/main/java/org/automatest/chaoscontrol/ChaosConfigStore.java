@@ -28,6 +28,7 @@ final class ChaosConfigStore {
     static final String KEY_BLOCKED_PACKAGES = "blocked_packages_csv";
     static final String KEY_PAUSED = "owner_paused";
     static final String KEY_RELAY_ENABLED = "relay_enabled";
+    static final int MIN_RELAY_SECRET_HEX_LENGTH = 32;
     static final String THEME_SYSTEM = "system";
     static final String THEME_LIGHT = "light";
     static final String THEME_DARK = "dark";
@@ -393,6 +394,26 @@ final class ChaosConfigStore {
         }
     }
 
+    static boolean isValidRelaySecretHex(String secretHex) {
+        if (secretHex == null) {
+            return false;
+        }
+        String sec = secretHex.trim();
+        if (sec.length() < MIN_RELAY_SECRET_HEX_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < sec.length(); i++) {
+            char c = sec.charAt(i);
+            boolean isHex = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!isHex) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     boolean importVaultJson(String rawJson) {
         try {
             JSONObject obj = new JSONObject(rawJson);
@@ -404,7 +425,7 @@ final class ChaosConfigStore {
                 }
             }
             String sec = obj.optString("relay_secret_hex", "").trim();
-            if (url.isEmpty() || sec.length() < 32) {
+            if (url.isEmpty() || !isValidRelaySecretHex(sec)) {
                 return false;
             }
             final boolean keyPresent = obj.has("e2ee_master_key_hex");

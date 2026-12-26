@@ -32,7 +32,7 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
     static boolean hasValidRelayConfig(String wsUrl, String secretHex) {
         String url = wsUrl == null ? "" : wsUrl.trim();
         String sec = secretHex == null ? "" : secretHex.trim();
-        if (url.isEmpty() || sec.length() < 32) {
+        if (url.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(sec)) {
             return false;
         }
         try {

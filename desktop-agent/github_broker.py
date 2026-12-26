@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import fnmatch
+import hashlib
 import http.client
 import json
 import os
@@ -222,22 +223,170 @@ def _require_pos_int(val: Any, label: str) -> int:
     return val
 
 
-class GitHubTokenCache:
-    """Thread-safe process-scoped TTL cache for `gh auth token` (300s hit / 10s miss)."""
+_TOKEN_HIT_TTL_S = 300.0
+_TOKEN_MISS_TTL_S = 10.0
+_REVOKED_TOKEN_TTL_S = 10.0
+_MAX_CACHE_ENTRIES = 64
+_MAX_REVOKED_DIGESTS = 16
+_REVOKED_STORM_THRESHOLD = 3
+_CACHE_KEY_ENV_VARS: tuple[str, ...] = (
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "GH_CONFIG_DIR",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+)
+_CacheKey = tuple[str | None, ...]
+
+
+class _TokenCacheEntry:
+    __slots__ = ("token", "token_until", "fail_until", "revoked_until_by_digest")
 
     def __init__(self) -> None:
-        self.lock = threading.Lock()
         self.token: str = ""
         self.token_until: float = 0.0
         self.fail_until: float = 0.0
+        self.revoked_until_by_digest: dict[str, float] = {}
 
-    def clear(self, expected_token: str | None = None) -> None:
+
+class GitHubTokenCache:
+    """Thread-safe process-scoped TTL cache for `gh auth token` (300s hit / 10s miss) keyed by env config."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self._entries: dict[_CacheKey, _TokenCacheEntry] = {}
+
+    @staticmethod
+    def current_key() -> _CacheKey:
+        return tuple(os.environ.get(name) for name in _CACHE_KEY_ENV_VARS)
+
+    @staticmethod
+    def _token_digest(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _prune_revoked_locked(entry: _TokenCacheEntry, now: float) -> None:
+        expired = [d for d, until in entry.revoked_until_by_digest.items() if until <= now]
+        for d in expired:
+            del entry.revoked_until_by_digest[d]
+
+    def entry_locked(self, key: _CacheKey | None = None) -> _TokenCacheEntry:
+        resolved = self.current_key() if key is None else key
+        entry = self._entries.get(resolved)
+        if entry is None:
+            if len(self._entries) >= _MAX_CACHE_ENTRIES:
+                now = time.monotonic()
+                for cand in self._entries.values():
+                    self._prune_revoked_locked(cand, now)
+
+                def _evict_rank(item: tuple[_CacheKey, _TokenCacheEntry]) -> tuple[bool, bool, bool, float]:
+                    e = item[1]
+                    has_backoff = e.fail_until > now
+                    has_revoked = bool(e.revoked_until_by_digest)
+                    has_token = bool(e.token and e.token_until > now)
+                    max_revoked = max(e.revoked_until_by_digest.values(), default=0.0)
+                    max_expiry = max(e.token_until if has_token else 0.0, e.fail_until, max_revoked)
+                    return (has_backoff, has_revoked, has_token, max_expiry)
+
+                evict_key = min(self._entries.items(), key=_evict_rank)[0]
+                del self._entries[evict_key]
+            entry = _TokenCacheEntry()
+            self._entries[resolved] = entry
+        return entry
+
+    def record_revoked_locked(self, entry: _TokenCacheEntry, token: str, now: float) -> None:
+        if not token:
+            return
+        self._prune_revoked_locked(entry, now)
+        digest = self._token_digest(token)
+        if digest not in entry.revoked_until_by_digest and len(entry.revoked_until_by_digest) >= _MAX_REVOKED_DIGESTS:
+            oldest = min(entry.revoked_until_by_digest, key=lambda d: entry.revoked_until_by_digest[d])
+            del entry.revoked_until_by_digest[oldest]
+        entry.revoked_until_by_digest[digest] = max(
+            entry.revoked_until_by_digest.get(digest, 0.0),
+            now + _REVOKED_TOKEN_TTL_S,
+        )
+        if len(entry.revoked_until_by_digest) >= _REVOKED_STORM_THRESHOLD:
+            entry.fail_until = max(entry.fail_until, now + _TOKEN_MISS_TTL_S)
+
+    def is_revoked_locked(self, entry: _TokenCacheEntry, token: str, now: float) -> bool:
+        self._prune_revoked_locked(entry, now)
+        return now < entry.revoked_until_by_digest.get(self._token_digest(token), 0.0)
+
+    @property
+    def token(self) -> str:
         with self.lock:
-            if expected_token is not None and (not expected_token or self.token != expected_token):
+            entry = self._entries.get(self.current_key())
+            return entry.token if entry is not None else ""
+
+    @token.setter
+    def token(self, value: str) -> None:
+        with self.lock:
+            self.entry_locked().token = value
+
+    @property
+    def token_until(self) -> float:
+        with self.lock:
+            entry = self._entries.get(self.current_key())
+            return entry.token_until if entry is not None else 0.0
+
+    @token_until.setter
+    def token_until(self, value: float) -> None:
+        with self.lock:
+            self.entry_locked().token_until = value
+
+    @property
+    def fail_until(self) -> float:
+        with self.lock:
+            entry = self._entries.get(self.current_key())
+            return entry.fail_until if entry is not None else 0.0
+
+    @fail_until.setter
+    def fail_until(self, value: float) -> None:
+        with self.lock:
+            self.entry_locked().fail_until = value
+
+    def clear(
+        self,
+        expected_token: str | None = None,
+        *,
+        reset_backoff: bool = False,
+        cache_key: _CacheKey | None = None,
+    ) -> None:
+        with self.lock:
+            now = time.monotonic()
+            if expected_token is not None:
+                if not expected_token or not expected_token.strip():
+                    return
+                entry = self._entries.get(self.current_key() if cache_key is None else cache_key)
+                if entry is None:
+                    return
+                if entry.token != expected_token:
+                    if not entry.token and not reset_backoff:
+                        self.record_revoked_locked(entry, expected_token, now)
+                    return
+                entry.token = ""
+                entry.token_until = 0.0
+                if reset_backoff:
+                    entry.fail_until = 0.0
+                    entry.revoked_until_by_digest.clear()
+                else:
+                    self.record_revoked_locked(entry, expected_token, now)
                 return
-            self.token = ""
-            self.token_until = 0.0
-            self.fail_until = 0.0
+            targets = (
+                [self._entries[cache_key]]
+                if cache_key is not None and cache_key in self._entries
+                else ([] if cache_key is not None else list(self._entries.values()))
+            )
+            for entry in targets:
+                entry.token = ""
+                entry.token_until = 0.0
+                if reset_backoff:
+                    entry.fail_until = 0.0
+                    entry.revoked_until_by_digest.clear()
 
 
 class GitHubHostBroker:
@@ -294,8 +443,18 @@ class GitHubHostBroker:
     def _cached_gh_fail_until(self, value: float) -> None:
         self._token_cache.fail_until = value
 
-    def _clear_cached_token(self, expected_token: str | None = None) -> None:
-        self._token_cache.clear(expected_token=expected_token)
+    def _clear_cached_token(
+        self,
+        expected_token: str | None = None,
+        *,
+        reset_backoff: bool = False,
+        cache_key: _CacheKey | None = None,
+    ) -> None:
+        self._token_cache.clear(
+            expected_token=expected_token,
+            reset_backoff=reset_backoff,
+            cache_key=cache_key,
+        )
 
     def close(self) -> None:
         if self._owns_token_cache:
@@ -333,38 +492,44 @@ class GitHubHostBroker:
                 pass
 
     def _resolve_token(self) -> str:
+        token, _cache_key = self._resolve_token_with_key()
+        return token
+
+    def _resolve_token_with_key(self) -> tuple[str, _CacheKey | None]:
         if self._token_resolver is not None:
-            return str(self._token_resolver() or "").strip()
+            return str(self._token_resolver() or "").strip(), None
         env_tok = (os.environ.get("GH_TOKEN") or "").strip() or (os.environ.get("GITHUB_TOKEN") or "").strip()
         if env_tok:
-            return env_tok if re.fullmatch(r"[\x21-\x7e]{1,512}", env_tok) else ""
+            return (env_tok if re.fullmatch(r"[\x21-\x7e]{1,512}", env_tok) else ""), None
+        cache_key = self._token_cache.current_key()
         with self._token_lock:
+            entry = self._token_cache.entry_locked(cache_key)
             now = time.monotonic()
-            if self._cached_gh_token and now < self._cached_gh_token_until:
-                return self._cached_gh_token
-            if self._cached_gh_token:
-                self._cached_gh_token = ""
-                self._cached_gh_token_until = 0.0
-            if now < self._cached_gh_fail_until:
-                return ""
+            if entry.token and now < entry.token_until:
+                return entry.token, cache_key
+            if entry.token:
+                entry.token = ""
+                entry.token_until = 0.0
+            if now < entry.fail_until:
+                return "", cache_key
             gh_bin = shutil.which("gh") or "/usr/bin/gh"
             if not gh_bin:
-                self._cached_gh_fail_until = now + 10.0
-                return ""
+                entry.fail_until = now + _TOKEN_MISS_TTL_S
+                return "", cache_key
             real_gh = os.path.realpath(gh_bin)
             if not os.path.isabs(real_gh) or not os.path.isfile(real_gh):
-                self._cached_gh_fail_until = now + 10.0
-                return ""
+                entry.fail_until = now + _TOKEN_MISS_TTL_S
+                return "", cache_key
             if sys.platform == "win32" and (
                 gh_bin.lower().endswith((".cmd", ".bat")) or real_gh.lower().endswith((".cmd", ".bat"))
             ):
-                self._cached_gh_fail_until = now + 10.0
-                return ""
+                entry.fail_until = now + _TOKEN_MISS_TTL_S
+                return "", cache_key
             if os.name == "posix":
                 try:
                     if not os.access(real_gh, os.X_OK):
-                        self._cached_gh_fail_until = now + 10.0
-                        return ""
+                        entry.fail_until = now + _TOKEN_MISS_TTL_S
+                        return "", cache_key
                     # Inspect resolved target + resolved parent + symlink parent dir (avoiding Linux symlink 0o120777 false reject).
                     b_st = os.stat(real_gh)
                     rp_st = os.stat(os.path.dirname(real_gh) or "/")
@@ -375,11 +540,11 @@ class GitHubHostBroker:
                         or (stat.S_IMODE(rp_st.st_mode) & 0o022)
                         or (stat.S_IMODE(lp_st.st_mode) & 0o022)
                     ):
-                        self._cached_gh_fail_until = now + 10.0
-                        return ""
+                        entry.fail_until = now + _TOKEN_MISS_TTL_S
+                        return "", cache_key
                 except OSError:
-                    self._cached_gh_fail_until = now + 10.0
-                    return ""
+                    entry.fail_until = now + _TOKEN_MISS_TTL_S
+                    return "", cache_key
             clean_env = {
                 k: os.environ[k]
                 for k in (
@@ -398,6 +563,11 @@ class GitHubHostBroker:
                 )
                 if k in os.environ
             }
+            for env_name, env_val in zip(_CACHE_KEY_ENV_VARS, cache_key):
+                if env_val is None:
+                    clean_env.pop(env_name, None)
+                else:
+                    clean_env[env_name] = env_val
             clean_env["GH_PROMPT_DISABLED"] = "1"
             clean_env["NO_COLOR"] = "1"
             proc: subprocess.Popen[str] | None = None
@@ -418,14 +588,18 @@ class GitHubHostBroker:
                     lines = stdout_str.strip().splitlines()
                     tok = lines[0].strip() if len(lines) == 1 else ""
                     if tok and re.fullmatch(r"[\x21-\x7e]{1,512}", tok):
-                        self._cached_gh_token = tok
-                        self._cached_gh_token_until = time.monotonic() + 300.0
-                        self._cached_gh_fail_until = 0.0
-                        return tok
+                        now_done = time.monotonic()
+                        if self._token_cache.is_revoked_locked(entry, tok, now_done):
+                            entry.fail_until = max(entry.fail_until, now_done + _TOKEN_MISS_TTL_S)
+                            return "", cache_key
+                        entry.token = tok
+                        entry.token_until = now_done + _TOKEN_HIT_TTL_S
+                        entry.fail_until = 0.0
+                        return tok, cache_key
             except Exception:
                 self._reap_subprocess(proc)
-            self._cached_gh_fail_until = time.monotonic() + 10.0
-            return ""
+            entry.fail_until = time.monotonic() + _TOKEN_MISS_TTL_S
+            return "", cache_key
 
     def _ensure_conn(self) -> _IPv4HTTPSConnection:
         if self._conn is None:
@@ -443,7 +617,7 @@ class GitHubHostBroker:
         allow_query: bool = False,
     ) -> tuple[int, Any]:
         assert_path_not_forbidden(path, allow_query=allow_query)
-        token = self._resolve_token()
+        token, cache_key = self._resolve_token_with_key()
         if require_auth and not token:
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "Host GitHub token unavailable", status_code=403)
         headers: dict[str, str] = {
@@ -460,8 +634,8 @@ class GitHubHostBroker:
         try:
             if self._transport is not None:
                 status, payload = self._transport(method, path, body, dict(headers))
-                if int(status) == 401 and token:
-                    self._clear_cached_token(expected_token=token)
+                if int(status) == 401 and token and cache_key is not None:
+                    self._clear_cached_token(expected_token=token, cache_key=cache_key)
                 return int(status), _redact_token(payload, token)
 
             raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
@@ -470,8 +644,8 @@ class GitHubHostBroker:
                 try:
                     conn.request(method, path, body=raw_body, headers=headers)
                     resp = conn.getresponse()
-                    if int(resp.status) == 401 and token:
-                        self._clear_cached_token(expected_token=token)
+                    if int(resp.status) == 401 and token and cache_key is not None:
+                        self._clear_cached_token(expected_token=token, cache_key=cache_key)
                     raw = resp.read(2 * 1024 * 1024)
                     parsed = json.loads(raw.decode("utf-8")) if raw else {}
                     return int(resp.status), _redact_token(parsed, token)

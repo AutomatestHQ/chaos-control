@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -84,6 +85,111 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             gate._scan_forbidden_colors(snippet, "sample", forbidden, cur)
             self.assertTrue(cur, f"Expected forbidden color catch for {snippet!r}")
 
+        # Negative regressions: removing dark compensating strokes or dropping light accentPrimary fails gate.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel in (
+                "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java",
+                "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java",
+                "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java",
+                "android-app/src/main/res/values/styles.xml",
+                "android-app/src/main/res/values-night/styles.xml",
+                "desktop-agent/guide_hud.py",
+                "docs/brand/bridge-architecture.svg",
+                "docs/brand/lockup-dark.svg",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+            self.assertEqual(gate.check_repo(root), [])
+
+            ma_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java"
+            orig_ma = ma_p.read_text(encoding="utf-8")
+            for bad_ma in (
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", ""),
+                orig_ma.replace("if (p.dark) {", "if (!p.dark) {"),
+                orig_ma.replace("if (p.dark) {", "if (false) {"),
+                orig_ma.replace("Math.max(1, dp(1))", "0"),
+                orig_ma.replace("Math.max(1, dp(1))", "dpPx(b.getContext(), 0.1f)"),
+                orig_ma.replace("b.setBackground(gd);", "gd.setStroke(0, 0);\n        b.setBackground(gd);"),
+                orig_ma.replace("if (p.dark) {", "if (p.dark) {} else {"),
+                orig_ma.replace("if (p.dark) {", "if (p.dark) { if (!(p.dark)) {").replace(
+                    "gd.setStroke(Math.max(1, dp(1)), p.border);",
+                    "gd.setStroke(Math.max(1, dp(1)), p.border); }",
+                ),
+                orig_ma.replace(
+                    "gd.setStroke(Math.max(1, dp(1)), p.border);",
+                    "gd.setStroke(Math.max(1, dp(1)), p.border);\n            gd = new GradientDrawable();",
+                ),
+                orig_ma.replace(
+                    "b.setBackground(gd);",
+                    "b.setBackground(gd);\n        b.setBackground(null);",
+                ),
+                orig_ma.replace(
+                    "if (p.dark) {\n            gd.setStroke(Math.max(1, dp(1)), p.border);\n        }",
+                    'String fake = """\n            gd.setStroke(Math.max(1, dp(1)), p.border);\n            """;',
+                ),
+            ):
+                ma_p.write_text(bad_ma, encoding="utf-8")
+                self.assertTrue(any("stylePrimaryButton" in e for e in gate.check_repo(root)), f"bypass missed: {bad_ma[:80]}")
+            # String literal containing braces/comments inside stylePrimaryButton must not corrupt extraction.
+            ma_p.write_text(
+                orig_ma.replace(
+                    "private void stylePrimaryButton(Button b, ThemePalette p) {",
+                    'private void stylePrimaryButton(Button b, ThemePalette p) {\n        String probe = "} // {";',
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(gate.check_repo(root), [])
+            ma_p.write_text(orig_ma, encoding="utf-8")
+
+            gm_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java"
+            orig_gm = gm_p.read_text(encoding="utf-8")
+            for bad_gm in (
+                orig_gm.replace("pal.dark ? pal.hudLabelStroke : pal.accentPrimary", "pal.accentPrimary"),
+                orig_gm.replace(
+                    "pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), strokeColor);",
+                    "pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), pal.accentPrimary);",
+                ),
+                orig_gm.replace("Math.max(2, dpPx(pill.getContext(), 1.5f))", "0"),
+                orig_gm.replace(
+                    "pill.setBackground(pillBg);",
+                    "pillBg.setStroke(0, 0);\n        pill.setBackground(pillBg);",
+                ),
+                orig_gm.replace(
+                    "pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), strokeColor);",
+                    "strokeColor = pal.accentPrimary;\n        pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), strokeColor);",
+                ),
+                orig_gm.replace(
+                    "pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), strokeColor);",
+                    "strokeColor <<= 1;\n        pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), strokeColor);",
+                ),
+                orig_gm.replace(
+                    "pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), strokeColor);",
+                    "strokeColor++;\n        pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), strokeColor);",
+                ),
+                orig_gm.replace("Math.max(2, dpPx(pill.getContext(), 1.5f))", "dpPx(pill.getContext(), 0.2f)"),
+            ):
+                gm_p.write_text(bad_gm, encoding="utf-8")
+                self.assertTrue(any("styleStopPill" in e for e in gate.check_repo(root)))
+            gm_p.write_text(orig_gm, encoding="utf-8")
+
+            tp_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java"
+            orig_tp = tp_p.read_text(encoding="utf-8")
+            tp_p.write_text(
+                orig_tp.replace(
+                    "0xFF181D27, 0xFF475569, 0xFFC4162A, 0xFFFFFFFF,",
+                    "0xFF181D27, 0xFF475569, 0xFFCBD5E1, 0xFFFFFFFF,",
+                ),
+                encoding="utf-8",
+            )
+            tp_errs = gate.check_repo(root)
+            self.assertTrue(any("light.accentPrimary/bgCard" in e for e in tp_errs))
+            self.assertTrue(any("light.accentPrimary/bgPage" in e for e in tp_errs))
+            self.assertTrue(any("light.accentPrimary/hudPillBgWorst" in e for e in tp_errs))
+            tp_p.unlink()
+            self.assertTrue(any("ThemePalette.java" in e for e in gate.check_repo(root)))
+
     def test_theme_palette_e2_fields_and_wcag_contrast(self) -> None:
         tp_java = REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java"
         with tempfile.TemporaryDirectory() as td:
@@ -146,6 +252,7 @@ public final class PaletteE2Harness {
         self.assertIn("public void refreshTheme()", gm)
         self.assertIn("public void refreshTheme(final int nightModeOverride)", gm)
         self.assertIn("styleStopPill(stopPillView, pal);", gm)
+        self.assertIn("int strokeColor = pal.dark ? pal.hudLabelStroke : pal.accentPrimary;", gm)
         self.assertIn("canvas.drawRoundRect(labelRect, radius, radius, labelFillPaint);", gm)
         self.assertIn("canvas.drawRoundRect(labelRect, radius, radius, labelStrokePaint);", gm)
         self.assertIn("Float.isFinite(", gm)

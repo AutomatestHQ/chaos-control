@@ -108,9 +108,9 @@ public final class ChaosRelayService extends Service {
             while (isCurrentLoop(self)) {
                 String url = cfg.wsUrl();
                 String secret = cfg.secretHex();
-                if (url.isEmpty() || secret.length() < 16) {
+                if (url.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
                     mgr.setRelayState("CONFIG NEEDED");
-                    mgr.appendLog("Relay URL or Pairing Secret missing.");
+                    mgr.appendLog("Relay URL or Pairing Secret missing or invalid.");
                     reconnectState.onConfigMissing(self);
                     stopSelf();
                     return;
