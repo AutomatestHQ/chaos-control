@@ -37,6 +37,10 @@ class MobileReelTaskGovernorTests(unittest.TestCase):
                     "latitude": "30",
                     "longitude": "31",
                     "nested": {"GPSLatitude": "30.0", "keep": "ok"},
+                    "\uff27\uff30\uff33_pos": "30.0,31.0",
+                    "\uff2c\uff2f\uff23\uff21\uff34\uff29\uff2f\uff2e": "Cairo",
+                    "G\u200bPS_pos": "30.0,31.0",
+                    "l\u200bocation": "Cairo",
                     "encoder": "Lavf61",
                 },
                 "stream_tags": [{"gps_pos": "30,31", "handler_name": "VideoHandler"}],
@@ -95,6 +99,15 @@ class MobileReelTaskGovernorTests(unittest.TestCase):
             "127.0.0.1",
             "metadata.google.internal",
             "sub.metadata.google.internal",
+            "localhost.localdomain",
+            "127.1",
+            "0177.0.0.1",
+            "0x7f.0.0.1",
+            "169.254.43518",
+            "0251.0376.0251.0376",
+            "0x7f.1",
+            "127.0.1",
+            "0.1",
         ):
             with self.subTest(bad_host=bad_host):
                 with self.assertRaises(MobileReelGovernorError) as eg:
@@ -266,6 +279,43 @@ class MobileReelTaskGovernorTests(unittest.TestCase):
                 gpu_temp_c=60.0,
             )
         self.assertEqual(bad_pid.exception.code, "RENDER_OWNER_PID_INVALID")
+
+    def test_rejects_dict_sequences_circular_tags_and_control_ffmpeg_version(self) -> None:
+        with self.assertRaises(MobileReelGovernorError) as dict_eg:
+            admit_mobile_reel_task_campaign(
+                campaign_id="camp-dict",
+                approvals_consumed=1,
+                reels=self._sample_reels(),
+                egress_hosts={"safe.example.com": "events.hyperframes.studio"},  # type: ignore[arg-type]
+                owner_pid=100,
+                worker_pid=101,
+                worker_ffmpeg_versions=["8.1.2"],
+                estimated_vram_mib=1_000,
+                gpu_temp_c=60.0,
+            )
+        self.assertEqual(dict_eg.exception.code, "CLOUD_TELEMETRY_EGRESS_FORBIDDEN")
+
+        with self.assertRaises(MobileReelGovernorError) as ctrl_ff:
+            admit_mobile_reel_task_campaign(
+                campaign_id="camp-ff-ctrl",
+                approvals_consumed=1,
+                reels=self._sample_reels(),
+                egress_hosts=[],
+                owner_pid=100,
+                worker_pid=101,
+                worker_ffmpeg_versions=["8.1\x1b[31m"],
+                estimated_vram_mib=1_000,
+                gpu_temp_c=60.0,
+            )
+        self.assertEqual(ctrl_ff.exception.code, "CROSS_WORKER_FFMPEG_VERSION_MISMATCH")
+
+        cyc: dict[str, object] = {}
+        cyc["self"] = cyc
+        with self.assertRaises(MobileReelGovernorError) as cyc_err:
+            sanitize_reference_reel_probe(
+                {"relative_path": "inbox/ok.mp4", "width": 1080, "height": 1920, "duration_sec": 10.0, "format_tags": cyc}
+            )
+        self.assertEqual(cyc_err.exception.code, "FFPROBE_PREFLIGHT_INVALID")
 
 
 if __name__ == "__main__":

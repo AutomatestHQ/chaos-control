@@ -37,6 +37,10 @@ BANNED_HOSTS: frozenset[str] = frozenset({"archify.si", "www.archify.si", "metad
 _BANNED_SUFFIXES: tuple[str, ...] = (".archify.si", ".metadata.google.internal", ".localhost")
 _SYSTEM_SYMLINK_ROOTS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
 _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_NON_CANONICAL_IP_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|\d+)(?:\.(?:0[xX][0-9a-fA-F]+|\d+)){0,3}$")
+_BIDI_CPS: frozenset[int] = frozenset(
+    {0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069}
+)
 
 
 def derive_isolated_file_storage_namespace(
@@ -100,7 +104,11 @@ def verify_icon_or_font_fetch_target(
     airgap_strict: bool = True,
     connect_ip: str | None = None,
 ) -> None:
-    """Block open-time egress, IPv6 %zone_id, loopback/RFC1918/link-local/CGNAT SSRF, remote SVG, and phone-home hosts."""
+    """Block open-time egress, IPv6 %zone_id, non-global/non-canonical SSRF, SVG, and phone-home hosts.
+
+    When ``connect_ip`` is omitted (``None``), only pre-connect validation runs; callers issuing
+    outbound socket connections MUST pass ``connect_ip`` to enforce DNS-rebinding pinning.
+    """
     if airgap_strict is not False:
         raise PermissionError("CHAOSHUB_AIRGAP_STRICT: outbound icon/font network fetch forbidden")
     if (
@@ -108,7 +116,7 @@ def verify_icon_or_font_fetch_target(
         or not url
         or url != url.strip()
         or "\\" in url
-        or any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in url)
+        or any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F or ord(ch) in _BIDI_CPS for ch in url)
     ):
         raise PermissionError(f"Invalid or control-char URL vector: {url!r}")
     if unicodedata.normalize("NFKC", url) != url:
@@ -151,7 +159,8 @@ def verify_icon_or_font_fetch_target(
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        pass
+        if _NON_CANONICAL_IP_RE.fullmatch(host):
+            raise PermissionError(f"Blocked non-canonical IPv4 host literal: {url!r}")
     else:
         _assert_global_ip(host, url)
 
@@ -239,7 +248,11 @@ def admit_headless_browser_check(
 
 
 def write_sealed_finalize_receipt_0600(target_path: Path | str, payload: Mapping[str, Any]) -> None:
-    """Write .finalize.json atomically with O_NOFOLLOW rejection and 0600 permissions."""
+    """Write .finalize.json atomically with O_NOFOLLOW rejection and 0600 permissions.
+
+    Callers should store receipts inside owner-only ``0o700`` directories to narrow POSIX
+    same-directory/ancestor race windows around leaf-anchored ``atomic_write_regular_file``.
+    """
     if not isinstance(payload, Mapping):
         raise ValueError("payload must be a mapping")
     target = Path(target_path)

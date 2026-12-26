@@ -67,8 +67,14 @@ _BLOCKED_EGRESS_SUFFIXES: tuple[str, ...] = (
     "elevenlabs.io",
     "video-use.com",
     "localhost",
+    "localdomain",
     "metadata.google.internal",
 )
+_INVISIBLE_TAG_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
+)
+_NON_CANONICAL_IP_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|\d+)(?:\.(?:0[xX][0-9a-fA-F]+|\d+)){0,3}$")
+_MAX_TAG_DEPTH: int = 16
 _REL_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _BIDI_CPS: frozenset[int] = frozenset(
@@ -111,7 +117,8 @@ def _has_control_or_bidi(text: str) -> bool:
 
 
 def _is_gps_tag_key(key: str) -> bool:
-    low = key.strip().lower()
+    norm = _INVISIBLE_TAG_RE.sub("", unicodedata.normalize("NFKC", key))
+    low = norm.strip().lower()
     if low in _GPS_TAG_KEYS_LOWER or "gps" in low or "iso6709" in low or "location" in low:
         return True
     if "latitude" in low or "longitude" in low or "\xa9xyz" in low:
@@ -120,26 +127,56 @@ def _is_gps_tag_key(key: str) -> bool:
     return any(p in _GPS_TOKENS for p in parts)
 
 
-def _sanitize_tag_value(val: Any, path_label: str, stripped_keys: set[str], prefix: str) -> Any:
+def _sanitize_tag_value(
+    val: Any,
+    path_label: str,
+    stripped_keys: set[str],
+    prefix: str,
+    *,
+    depth: int = 0,
+    seen: set[int] | None = None,
+) -> Any:
+    if depth > _MAX_TAG_DEPTH:
+        raise MobileReelGovernorError("FFPROBE_PREFLIGHT_INVALID", f"Metadata nesting too deep in {path_label!r}")
     if val is None or isinstance(val, (str, bool, int)):
         return val
     if isinstance(val, float):
         if not math.isfinite(val):
             raise MobileReelGovernorError("FFPROBE_PREFLIGHT_INVALID", f"Non-finite metadata float in {path_label!r}")
         return val
+    active = set() if seen is None else seen
     if isinstance(val, Mapping):
-        clean_nested: dict[str, Any] = {}
-        for k, v in val.items():
-            if not isinstance(k, str):
-                raise MobileReelGovernorError("FFPROBE_PREFLIGHT_INVALID", f"Non-string metadata key in {path_label!r}")
-            fq_key = f"{prefix}.{k}" if prefix else k
-            if _is_gps_tag_key(k):
-                stripped_keys.add(fq_key)
-                continue
-            clean_nested[k] = _sanitize_tag_value(v, path_label, stripped_keys, fq_key)
-        return clean_nested
+        oid = id(val)
+        if oid in active:
+            raise MobileReelGovernorError("FFPROBE_PREFLIGHT_INVALID", f"Circular metadata mapping in {path_label!r}")
+        active.add(oid)
+        try:
+            clean_nested: dict[str, Any] = {}
+            for k, v in val.items():
+                if not isinstance(k, str):
+                    raise MobileReelGovernorError("FFPROBE_PREFLIGHT_INVALID", f"Non-string metadata key in {path_label!r}")
+                fq_key = f"{prefix}.{k}" if prefix else k
+                if _is_gps_tag_key(k):
+                    stripped_keys.add(fq_key)
+                    continue
+                clean_nested[k] = _sanitize_tag_value(
+                    v, path_label, stripped_keys, fq_key, depth=depth + 1, seen=active
+                )
+            return clean_nested
+        finally:
+            active.discard(oid)
     if isinstance(val, (list, tuple)):
-        return [_sanitize_tag_value(item, path_label, stripped_keys, prefix) for item in val]
+        oid = id(val)
+        if oid in active:
+            raise MobileReelGovernorError("FFPROBE_PREFLIGHT_INVALID", f"Circular metadata sequence in {path_label!r}")
+        active.add(oid)
+        try:
+            return [
+                _sanitize_tag_value(item, path_label, stripped_keys, prefix, depth=depth + 1, seen=active)
+                for item in val
+            ]
+        finally:
+            active.discard(oid)
     raise MobileReelGovernorError(
         "FFPROBE_PREFLIGHT_INVALID",
         f"Unsupported non-JSON metadata value type {type(val).__name__} in {path_label!r}",
@@ -151,7 +188,15 @@ def _assert_not_non_global_ip(host: str, raw_entry: object) -> None:
     try:
         ip_obj = ipaddress.ip_address(stripped)
     except ValueError:
+        if _NON_CANONICAL_IP_RE.fullmatch(stripped):
+            raise MobileReelGovernorError(
+                "CLOUD_TELEMETRY_EGRESS_FORBIDDEN", f"Blocked non-canonical IP literal {raw_entry!r}"
+            )
         return
+    if isinstance(ip_obj, ipaddress.IPv4Address) and str(ip_obj) != stripped:
+        raise MobileReelGovernorError(
+            "CLOUD_TELEMETRY_EGRESS_FORBIDDEN", f"Blocked non-canonical IPv4 literal {raw_entry!r}"
+        )
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         raise MobileReelGovernorError("CLOUD_TELEMETRY_EGRESS_FORBIDDEN", f"Blocked IP literal host {raw_entry!r}")
     if (
@@ -323,9 +368,9 @@ def admit_mobile_reel_task_campaign(
         raise MobileReelGovernorError("MID_RUN_APPROVAL_FORBIDDEN", f"mid_run_approvals={mid_run_approvals!r}")
     if not _is_strict_int(post_run_approvals) or post_run_approvals > POST_RUN_APPROVALS_ALLOWED or post_run_approvals < 0:
         raise MobileReelGovernorError("POST_RUN_APPROVAL_FORBIDDEN", f"post_run_approvals={post_run_approvals!r}")
-    if isinstance(reels, (str, bytes)) or not (2 <= len(reels) <= 3):
+    if isinstance(reels, (str, bytes, bytearray, Mapping)) or not (2 <= len(reels) <= 3):
         raise MobileReelGovernorError("REEL_ATTACHMENT_COUNT_INVALID", "Mobile Tap-Task requires 2..3 reference reels")
-    if isinstance(egress_hosts, (str, bytes)):
+    if isinstance(egress_hosts, (str, bytes, bytearray, Mapping)):
         raise MobileReelGovernorError("CLOUD_TELEMETRY_EGRESS_FORBIDDEN", "egress_hosts must be a sequence of host strings")
 
     for host in egress_hosts:
@@ -335,17 +380,17 @@ def admit_mobile_reel_task_campaign(
         ):
             raise MobileReelGovernorError("CLOUD_TELEMETRY_EGRESS_FORBIDDEN", f"Blocked outbound host {host!r}")
 
-    if isinstance(worker_ffmpeg_versions, (str, bytes)) or not worker_ffmpeg_versions:
+    if isinstance(worker_ffmpeg_versions, (str, bytes, bytearray, Mapping)) or not worker_ffmpeg_versions:
         raise MobileReelGovernorError(
             "CROSS_WORKER_FFMPEG_VERSION_MISMATCH",
             "At least one pinned FFmpeg version string is required",
         )
     normalized_versions: list[str] = []
     for raw_ver in worker_ffmpeg_versions:
-        if not isinstance(raw_ver, str) or not raw_ver.strip():
+        if not isinstance(raw_ver, str) or not raw_ver.strip() or _has_control_or_bidi(raw_ver):
             raise MobileReelGovernorError(
                 "CROSS_WORKER_FFMPEG_VERSION_MISMATCH",
-                "Worker FFmpeg version must be a non-empty string",
+                "Worker FFmpeg version must be a non-empty printable string",
             )
         normalized_versions.append(raw_ver.strip())
     distinct_ffmpeg = sorted(set(normalized_versions))

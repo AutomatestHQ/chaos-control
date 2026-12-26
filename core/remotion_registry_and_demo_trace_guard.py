@@ -32,39 +32,37 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-
-BLOCKED_COMMAND_PATTERNS: Tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:npx|pnpx|bunx)\b[^\r\n;|&]*\bshadcn(?:-ui)?(?:@[^\s;|&]*)?\b", re.IGNORECASE),
-    re.compile(r"\b(?:npx|pnpx|bunx)\b[^\r\n;|&]*\bskills(?:@[^\s;|&]*)?\s+add\b", re.IGNORECASE),
-    re.compile(r"remocn\.dev(?::\d+)?\.?/[^\s;|&]*(?:mcp|llms-components\.txt)", re.IGNORECASE),
-    re.compile(r"(?:@openpanel\b|openpanel\.dev\b)", re.IGNORECASE),
-)
-
-_SHELL_SEG_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\r\n])+")
-_REMOCN_URL_RE = re.compile(r"remocn\.dev(?::\d+)?\.?(/[^\s'\"`<>)]*)?", re.IGNORECASE)
+_SHELL_SEG_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|&()\r\n`]|\$\()+")
+_REMOCN_URL_RE = re.compile(r"remocn\.dev(?::\d+)?\.*([/\\][^\s'\"`<>)]*)?", re.IGNORECASE)
+_REMOCN_BLOCKED_SEG_RE = re.compile(r"^(?:mcp(?:[._;\-]|\d|$)|llms-components\.txt(?:;|$))", re.IGNORECASE)
 _SHADCN_PKG_RE = re.compile(r"^(?:shadcn(?:-ui)?)(?:@.*)?$", re.IGNORECASE)
 _SKILLS_PKG_RE = re.compile(r"^skills(?:@.*)?$", re.IGNORECASE)
+_RUNNER_EXTS: tuple[str, ...] = (".cmd", ".exe", ".bat", ".ps1")
+_SHELL_BINS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh", "cmd", "pwsh", "powershell"})
 
 SECRET_SCRUB_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Digest)\s+)[^\s\"',;]+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"), "Bearer [REDACTED]"),
-    (re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{1,}"), "Basic [REDACTED]"),
+    (
+        re.compile(r"""(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Digest)\s+)["']?(?:\\.|[^\s"',;\\])+["']?"""),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"""(?i)\bBearer\s+["']?(?:\\.|[A-Za-z0-9\-._~+/=])+["']?"""), "Bearer [REDACTED]"),
+    (re.compile(r"""(?i)\bBasic\s+["']?(?:\\.|[A-Za-z0-9+/=])+["']?"""), "Basic [REDACTED]"),
     (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), "[REDACTED_JWT]"),
     (re.compile(r"(?i)((?:Set-)?Cookie\s*:\s*)[^\r\n]+"), r"\1[REDACTED]"),
     (
         re.compile(
-            r"""(?i)(["']?(?:api[_-]?key|x-api-key|client[_-]?secret|refresh[_-]?token|access[_-]?token|secret|password|token|cookie)["']?\s*[=:]\s*["']?)[^\s&;,'"}\r\n]+"""
+            r"""(?i)(["']?(?:api[_-]?key|x-api-key|client[_-]?secret|refresh[_-]?token|access[_-]?token|secret|password|token|cookie)["']?\s*[=:]\s*["']?)(?:\\.|[^\s&;,'"\}\r\n\\])+"""
         ),
         r"\1[REDACTED]",
     ),
-    (re.compile(r"\b(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{16,}\b"), "[REDACTED_GH_TOKEN]"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_API_KEY]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b"), "[REDACTED_API_KEY]"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
-    (re.compile(r"\bya29\.[A-Za-z0-9_-]{8,}\b"), "[REDACTED_OAUTH_TOKEN]"),
-    (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{8,}\b"), "[REDACTED_OAUTH_SECRET]"),
-    (re.compile(r"\b1//[A-Za-z0-9_-]{10,}\b"), "[REDACTED_REFRESH_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{16,}\b"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{12,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])ya29\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"), "[REDACTED_OAUTH_TOKEN]"),
+    (re.compile(r"(?<![A-Za-z0-9])GOCSPX-[A-Za-z0-9_-]{8,}"), "[REDACTED_OAUTH_SECRET]"),
+    (re.compile(r"(?<![A-Za-z0-9])1//[A-Za-z0-9_-]{10,}"), "[REDACTED_REFRESH_TOKEN]"),
 )
 
 VALID_SLOTS = frozenset({"desktop", "mobile"})
@@ -88,11 +86,11 @@ class ProductDemoCaptureLease:
         if type(self.approvals_used) is not int or self.approvals_used > MAX_APPROVALS or self.approvals_used < 0:
             raise PolicyViolationError(f"approvals_used={self.approvals_used!r} exceeds MAX_APPROVALS={MAX_APPROVALS}")
         if (
-            not isinstance(self.slots, (tuple, list))
+            not isinstance(self.slots, tuple)
             or not self.slots
             or any(not isinstance(s, str) or s not in VALID_SLOTS for s in self.slots)
         ):
-            raise PolicyViolationError(f"slots must be a non-empty subset of {sorted(VALID_SLOTS)}")
+            raise PolicyViolationError(f"slots must be a non-empty tuple subset of {sorted(VALID_SLOTS)}")
         if "mobile" in self.slots and self.virtual_display_mobile is not True:
             raise PolicyViolationError("mobile slot requires VirtualDisplay off-screen capture")
 
@@ -110,66 +108,118 @@ def assert_single_approval(approvals_used: int, phase: str = "start") -> None:
         raise PolicyViolationError(f"Approval count {approvals_used} exceeds MAX_APPROVALS={MAX_APPROVALS}")
 
 
-def _check_segment_runner_command(segment: str) -> None:
+def _norm_bin(token: str) -> str:
+    base = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for ext in _RUNNER_EXTS:
+        if base.endswith(ext):
+            base = base[: -len(ext)]
+            break
+    return base
+
+
+def _tokenize_segment(segment: str) -> list[str]:
     try:
-        tokens = [t.strip("'\"") for t in shlex.split(segment, posix=True)]
+        raw_tokens = shlex.split(segment, posix=True)
     except ValueError:
-        tokens = [t.strip("'\"") for t in segment.split()]
+        raw_tokens = segment.split()
+    cleaned: list[str] = []
+    for tok in raw_tokens:
+        t = tok.replace('"', "").replace("'", "")
+        if t:
+            cleaned.append(t)
+    return cleaned
+
+
+def _expand_flag_values(tokens: list[str]) -> list[str]:
+    out: list[str] = []
+    for tok in tokens:
+        out.append(tok)
+        if tok.startswith("-") and "=" in tok:
+            out.append(tok.split("=", 1)[1])
+    return out
+
+
+def _check_segment_runner_command(segment: str, *, depth: int = 0) -> None:
+    if depth > 4:
+        raise PolicyViolationError("Command nesting depth exceeded")
+    tokens = _tokenize_segment(segment)
     if not tokens:
         return
-    low = [t.lower() for t in tokens]
-    for idx, tok in enumerate(low):
-        is_runner = tok in ("npx", "pnpx", "bunx") or (
-            idx + 1 < len(low)
-            and (
-                (tok == "pnpm" and low[idx + 1] == "dlx")
-                or (tok == "yarn" and low[idx + 1] == "dlx")
-                or (tok == "npm" and low[idx + 1] == "exec")
-            )
-        )
-        if not is_runner:
+    # Also scan comment-stripped / quote-collapsed fallback for unbalanced trailing `# '` bypasses.
+    bins = [_norm_bin(t) for t in tokens]
+    for idx, bname in enumerate(bins):
+        if bname in _SHELL_BINS:
+            for j in range(idx + 1, len(tokens)):
+                if tokens[j] in ("-c", "/c", "-command", "-Command") and j + 1 < len(tokens):
+                    _check_command_view(tokens[j + 1], depth=depth + 1)
+        is_direct = bname in ("npx", "pnpx", "bunx")
+        start = -1
+        if is_direct:
+            start = idx + 1
+        elif bname in ("npm", "pnpm", "yarn", "bun"):
+            target_sub = {"npm": "exec", "pnpm": "dlx", "yarn": "dlx", "bun": "x"}[bname]
+            for j in range(idx + 1, len(bins)):
+                if bins[j] == target_sub:
+                    start = j + 1
+                    break
+                if bins[j].startswith("-"):
+                    continue
+        if start == -1:
             continue
-        start = idx + 1 if tok in ("npx", "pnpx", "bunx") else idx + 2
-        rest = low[start:]
-        has_shadcn = any(_SHADCN_PKG_RE.fullmatch(t) for t in rest)
-        has_skills = any(_SKILLS_PKG_RE.fullmatch(t) for t in rest)
-        has_add = "add" in rest
-        if (has_shadcn or has_skills) and has_add:
-            raise PolicyViolationError(f"Blocked unpinned registry command: {segment.strip()!r}")
+        rest = _expand_flag_values([t.lower() for t in tokens[start:]])
+        if any(_SHADCN_PKG_RE.fullmatch(t) for t in rest):
+            raise PolicyViolationError(f"Blocked unpinned shadcn command: {segment.strip()!r}")
+        if any(_SKILLS_PKG_RE.fullmatch(t) for t in rest) and any(t in ("add", "install") for t in rest):
+            raise PolicyViolationError(f"Blocked unpinned skills command: {segment.strip()!r}")
+
+
+def _normalized_views(command: str) -> list[str]:
+    views: list[str] = []
+    cur = command
+    for _ in range(6):
+        if cur not in views:
+            views.append(cur)
+        nxt = unicodedata.normalize("NFKC", unquote(unicodedata.normalize("NFKC", cur)))
+        if nxt == cur:
+            break
+        cur = nxt
+    return views
+
+
+def _check_command_view(command: str, *, depth: int = 0) -> None:
+    if depth > 4:
+        raise PolicyViolationError("Command nesting depth exceeded")
+    for view in _normalized_views(command):
+        low = view.lower()
+        if "@openpanel" in low or "openpanel.dev" in low:
+            raise PolicyViolationError("Blocked unpinned/exfil pattern matched: openpanel")
+        for m in _REMOCN_URL_RE.finditer(view):
+            raw_path = (m.group(1) or "/").replace("\\", "/").split("?", 1)[0].split("#", 1)[0]
+            norm_path = posixpath.normpath(raw_path).lower()
+            parts = [p for p in norm_path.split("/") if p]
+            if any(_REMOCN_BLOCKED_SEG_RE.match(p) for p in parts):
+                raise PolicyViolationError(f"Blocked unpinned/exfil pattern matched: remocn.dev{norm_path}")
+        for seg in _SHELL_SEG_SPLIT_RE.split(view):
+            _check_segment_runner_command(seg, depth=depth)
+            # Catch `echo 'npx shadcn add button' | sh` style inner quoted strings.
+            if any(ch in seg for ch in ("'", '"')):
+                inner_unquoted = seg.replace("'", " ").replace('"', " ")
+                _check_segment_runner_command(inner_unquoted, depth=depth + 1)
 
 
 def assert_offline_command_allowed(command: str) -> None:
     if not isinstance(command, str) or "\x00" in command:
         raise PolicyViolationError("Command must be a NUL-free string")
-    views = (
-        command,
-        unicodedata.normalize("NFKC", command),
-        unquote(unicodedata.normalize("NFKC", command)),
-        unquote(unquote(unicodedata.normalize("NFKC", command))),
-    )
-    for view in views:
-        low = view.lower()
-        if "@openpanel" in low or "openpanel.dev" in low:
-            raise PolicyViolationError("Blocked unpinned/exfil pattern matched: openpanel")
-        for m in _REMOCN_URL_RE.finditer(view):
-            raw_path = (m.group(1) or "/").split("?", 1)[0].split("#", 1)[0]
-            norm_path = posixpath.normpath(raw_path).lower()
-            parts = [p for p in norm_path.split("/") if p]
-            if any(p == "mcp" or p.startswith("mcp_") or p.startswith("mcp-") for p in parts) or (
-                "llms-components.txt" in parts
-            ):
-                raise PolicyViolationError(f"Blocked unpinned/exfil pattern matched: remocn.dev{norm_path}")
-        for seg in _SHELL_SEG_SPLIT_RE.split(view):
-            _check_segment_runner_command(seg)
+    _check_command_view(command, depth=0)
 
 
 def scrub_trace_text(text: str) -> str:
     if not isinstance(text, str):
         raise PolicyViolationError("Trace text must be a string")
-    cleaned = scrub_byok_and_tokens_linear(text)
+    cleaned = text
     for pattern, replacement in SECRET_SCRUB_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
-    return cleaned
+    return scrub_byok_and_tokens_linear(cleaned)
 
 
 def scrub_trace_events(events: Iterable[str]) -> Tuple[str, ...]:
@@ -179,6 +229,12 @@ def scrub_trace_events(events: Iterable[str]) -> Tuple[str, ...]:
 
 
 def verify_static_file_nofollow(base_dir: str | os.PathLike[str], relative_path: str) -> str:
+    """Verify ``relative_path`` resolves to a regular file under ``base_dir`` without following symlinks.
+
+    Rejects symlinked leaf ``base_dir`` and every intermediate/leaf entry beneath it. Note: returns
+    a ``str`` path rather than an open fd, so callers must enforce ``0o700`` staging dirs to limit
+    post-return reopen races.
+    """
     base_str = os.fspath(base_dir)
     if not isinstance(base_str, str) or not base_str or "\x00" in base_str:
         raise PolicyViolationError("staticFile base_dir invalid")

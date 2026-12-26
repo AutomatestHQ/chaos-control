@@ -48,6 +48,8 @@ class RemotionRegistryAndDemoTraceGuardTest(unittest.TestCase):
             ProductDemoCaptureLease("lease-3", ("mobile",), 1, False).validate()
         with self.assertRaises(PolicyViolationError):
             ProductDemoCaptureLease("lease-4", "mobile", 1, True).validate()  # type: ignore[arg-type]
+        with self.assertRaises(PolicyViolationError):
+            ProductDemoCaptureLease("lease-5", ["desktop"], 1, True).validate()  # type: ignore[arg-type]
 
     def test_blocks_unpinned_registry_mcp_and_telemetry_variants(self) -> None:
         blocked = [
@@ -75,6 +77,32 @@ class RemotionRegistryAndDemoTraceGuardTest(unittest.TestCase):
             "npm install @openpanel/web",
             "npm install %40openpanel/web",
             "curl https://api.openpanel.dev/track",
+            "$(npx shadcn add button)",
+            "`npx shadcn add button`",
+            "(npx shadcn add button)",
+            "echo ok&npx shadcn add button",
+            "/usr/bin/npx shadcn add button",
+            "npx.cmd shadcn add button",
+            "npm --yes exec shadcn add button",
+            "pnpm --silent dlx shadcn add button",
+            "yarn --cwd /tmp dlx shadcn add button",
+            "bun x shadcn add button",
+            "npx --package=shadcn@latest add button",
+            "npx -p=shadcn@latest add button",
+            "npm exec --package=shadcn@latest -- add button",
+            "npx shadcn@latest init",
+            "bash -c 'npx shadcn add button'",
+            "echo 'npx shadcn add button' | sh",
+            "npx sha\"\"dcn add button # '",
+            "curl https://remocn.dev/%25256dcp",
+            "curl https://remocn.dev/%ef%bd%8dcp",
+            "curl https://openpanel%25252edev/track",
+            "curl https://remocn.dev/mcp;v=1",
+            "curl https://remocn.dev/mcp.json",
+            "curl https://remocn.dev/mcp2",
+            "curl https://remocn.dev/llms-components.txt;v=1",
+            "curl https://remocn.dev../mcp",
+            "curl https://remocn.dev\\mcp",
         ]
         for cmd in blocked:
             with self.subTest(cmd=cmd):
@@ -95,12 +123,14 @@ class RemotionRegistryAndDemoTraceGuardTest(unittest.TestCase):
         dyn_pem = "".join(["-----BEG", "IN PRI", "VATE KEY-----\nMIIEFAKE\n-----END PRI", "VATE KEY-----"])
         raw = (
             "Authorization: Bearer tok_12345 "
+            'Authorization: Bearer "quoted_secret_tok" '
+            'Authorization: Token "quoted_val" '
             "Authorization: Token my_secret_token_value "
             "Authorization: ApiKey my_api_key_value "
             "Basic abc "
             "Cookie: sid=abc; theme=dark\n"
-            '{"api_key": "sk_live_99999", "token": "my_tok_123", "password": "hunter2", "cookie": "sid=xyz"}\n'
-            f"{dyn_gh} {dyn_gho} {dyn_oa} {dyn_go} {dyn_rt} {dyn_aiza} {dyn_akia} {dyn_ant} {dyn_slack}\n"
+            '{"api_key": "sk_live_99999", "token": "my_tok_123", "password": "my\\"escaped\\"secret123", "cookie": "sid=xyz"}\n'
+            f"{dyn_gh} {dyn_gho} {dyn_oa}.DEF_12345678 prefix_{dyn_oa} prefix_{dyn_go} prefix_{dyn_rt} {dyn_go} {dyn_rt} {dyn_aiza} {dyn_akia} {dyn_ant} {dyn_slack}\n"
             f"{dyn_pem}\n"
             "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijkl "
             "nonejwt=eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3OCJ9."
@@ -113,7 +143,10 @@ class RemotionRegistryAndDemoTraceGuardTest(unittest.TestCase):
         self.assertNotIn("sid=xyz", clean)
         self.assertNotIn("sk_live_99999", clean)
         self.assertNotIn("my_tok_123", clean)
-        self.assertNotIn("hunter2", clean)
+        self.assertNotIn("quoted_secret_tok", clean)
+        self.assertNotIn("quoted_val", clean)
+        self.assertNotIn("secret123", clean)
+        self.assertNotIn("DEF_12345678", clean)
         self.assertNotIn("eyJhbGci", clean)
         self.assertNotIn("MIIEFAKE", clean)
         self.assertNotIn("1234567890abcdef1234", clean)

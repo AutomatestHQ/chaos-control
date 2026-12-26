@@ -64,10 +64,14 @@ ENDPOINT_QUOTA_COSTS: dict[str, int] = {
 }
 
 _LEGACY_FORBIDDEN_NAMES = frozenset({".youtube-skills", ".env", ".envrc", ".env~"})
+_COOKIE_HEADER_RE = re.compile(r"(?i)((?:Set-)?Cookie\s*:\s*)[^\r\n]+")
+_AUTH_HEADER_RE = re.compile(
+    r"""(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Digest)\s+)["']?(?:\\.|[^\s"',;\\])+["']?"""
+)
 _SECRET_EXTRA_RE = re.compile(
     r"""(?ix)(?:
-        \b(?:bearer\s+[^\s]+|ya29\.[A-Za-z0-9_-]+|AIza[0-9A-Za-z_-]{20,}|GOCSPX-[A-Za-z0-9_-]{8,}|1//[A-Za-z0-9_-]{10,})
-        | (?:["']?(?:client[_-]?secret|refresh[_-]?token|access[_-]?token|api[_-]?key|secret|password|token)["']?\s*[=:]\s*["']?[^\s'",&;]+)
+        (?<![A-Za-z0-9])(?:bearer\s+["']?(?:\\.|[^\s"',;\\])+["']?|ya29\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|AIza[0-9A-Za-z_-]{20,}|GOCSPX-[A-Za-z0-9_-]{8,}|1//[A-Za-z0-9_-]{10,})
+        | (?:["']?(?:client[_-]?secret|refresh[_-]?token|access[_-]?token|api[_-]?key|secret|password|token)["']?\s*[=:]\s*["']?(?:\\.|[^\s'",&;\\])+)
     )"""
 )
 _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -76,6 +80,10 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\brun\s+script\s*:"),
     re.compile(r"(?i)\bexecute\s+command\s*:"),
 )
+
+
+def _is_valid_id(val: object) -> bool:
+    return isinstance(val, str) and bool(val.strip()) and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in val)
 
 
 class YouTubeTelemetrySecurityError(PermissionError):
@@ -241,6 +249,10 @@ def verify_pinned_youtube_egress(
 
 def verify_confined_telemetry_vault_file(file_path: str | Path, *, vault_root: str | Path) -> Path:
     """Verify OAuth/cache artifact resides inside 0700 vault_root as a 0600 regular non-symlink file."""
+    if not isinstance(file_path, (str, Path)) or not str(file_path).strip():
+        raise YouTubeTelemetrySecurityError("VAULT_PATH_ESCAPES_ROOT", "file_path must be non-empty")
+    if not isinstance(vault_root, (str, Path)) or not str(vault_root).strip():
+        raise YouTubeTelemetrySecurityError("VAULT_ROOT_INVALID_OR_SYMLINK", "vault_root must be non-empty")
     target = Path(file_path)
     root = Path(vault_root)
     if _has_legacy_forbidden_location(target) or _has_legacy_forbidden_location(root):
@@ -401,6 +413,8 @@ def normalize_analytics_metrics(
     """Preserve null/<48h analytics lag as NOT_RETURNED_48H_LAG rather than coercing to 0.0."""
     if not isinstance(raw_metrics, Mapping):
         raise ValueError("raw_metrics must be a mapping")
+    if not _is_valid_id(video_id):
+        raise ValueError("video_id must be a non-empty printable string")
     if not _is_finite_real(published_age_hours) or float(published_age_hours) < 0.0:
         raise ValueError("published_age_hours must be a non-negative finite number")
 
@@ -421,6 +435,8 @@ def normalize_analytics_metrics(
         if not isinstance(curve, (list, tuple)):
             raise ValueError("retention_curve_101 must be a sequence of 101 numbers or None")
         if len(curve) == 0:
+            if float(published_age_hours) >= 48.0:
+                raise ValueError("retention_curve_101 must contain 101 points when published_age_hours >= 48")
             curve_missing = True
         elif len(curve) != 101:
             raise ValueError("retention_curve_101 must contain exactly 101 points")
@@ -470,15 +486,26 @@ def quarantine_untrusted_youtube_comment(
     max_chars: int = 800,
 ) -> QuarantinedCommentEnvelope:
     """Wrap viewer comments in an untrusted quarantine envelope and scrub injections/tokens."""
+    if not _is_valid_id(comment_id):
+        raise ValueError("comment_id must be a non-empty printable string")
     if not isinstance(raw_text, str):
         raise ValueError("raw_text must be a string")
     if type(max_chars) is not int or max_chars < 0:
         raise ValueError("max_chars must be a non-negative int")
-    text, findings = scrub_threat_intel_text(raw_text)
+    pre_findings: list[str] = []
+    pre_text = raw_text
+    if _COOKIE_HEADER_RE.search(pre_text):
+        pre_findings.append("CREDENTIAL_TOKEN_REDACTED")
+        pre_text = _COOKIE_HEADER_RE.sub(r"\1[REDACTED_SECRET]", pre_text)
+    if _AUTH_HEADER_RE.search(pre_text):
+        pre_findings.append("CREDENTIAL_TOKEN_REDACTED")
+        pre_text = _AUTH_HEADER_RE.sub(r"\1[REDACTED_SECRET]", pre_text)
+    if _SECRET_EXTRA_RE.search(pre_text):
+        pre_findings.append("CREDENTIAL_TOKEN_REDACTED")
+        pre_text = _SECRET_EXTRA_RE.sub("[REDACTED_SECRET]", pre_text)
 
-    if _SECRET_EXTRA_RE.search(text):
-        findings.append("CREDENTIAL_TOKEN_REDACTED")
-        text = _SECRET_EXTRA_RE.sub("[REDACTED_SECRET]", text)
+    text, scrub_findings = scrub_threat_intel_text(pre_text)
+    findings = pre_findings + scrub_findings
 
     kept: list[str] = []
     for line in text.splitlines():
