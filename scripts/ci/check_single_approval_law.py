@@ -148,6 +148,10 @@ RUNTIME_PYTHON_FILES = (
     "core/diagram_viewer_isolation_guard.py",
     "core/remotion_registry_and_demo_trace_guard.py",
     "core/youtube_readonly_telemetry_broker.py",
+    "core/spatial_3d_sandbox_and_asset_guard.py",
+    "core/lottie_dotlottie_and_creator_mcp_guard.py",
+    "core/ontology_incident_triage_guard.py",
+    "core/ocr_review_lease_and_workspace_firewall.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
