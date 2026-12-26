@@ -227,7 +227,8 @@ final class ChaosConfigStore {
     void setRelayEnabled(boolean enabled) {
         synchronized (WRITE_LOCK) {
             this.relayEnabled = enabled;
-            IO_EXEC.execute(() -> prefs.edit().putBoolean(KEY_RELAY_ENABLED, enabled).apply());
+            // Enqueue directly in Android QueuedWork so stopSelf()/process kill flushes it.
+            prefs.edit().putBoolean(KEY_RELAY_ENABLED, enabled).apply();
         }
     }
 

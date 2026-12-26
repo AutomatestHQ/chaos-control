@@ -233,7 +233,7 @@ class GitHubTokenCache:
 
     def clear(self, expected_token: str | None = None) -> None:
         with self.lock:
-            if expected_token is not None and self.token != expected_token:
+            if expected_token is not None and (not expected_token or self.token != expected_token):
                 return
             self.token = ""
             self.token_until = 0.0
@@ -342,6 +342,9 @@ class GitHubHostBroker:
             now = time.monotonic()
             if self._cached_gh_token and now < self._cached_gh_token_until:
                 return self._cached_gh_token
+            if self._cached_gh_token:
+                self._cached_gh_token = ""
+                self._cached_gh_token_until = 0.0
             if now < self._cached_gh_fail_until:
                 return ""
             gh_bin = shutil.which("gh") or "/usr/bin/gh"
@@ -457,7 +460,7 @@ class GitHubHostBroker:
         try:
             if self._transport is not None:
                 status, payload = self._transport(method, path, body, dict(headers))
-                if int(status) == 401:
+                if int(status) == 401 and token:
                     self._clear_cached_token(expected_token=token)
                 return int(status), _redact_token(payload, token)
 
@@ -469,7 +472,7 @@ class GitHubHostBroker:
                     resp = conn.getresponse()
                     raw = resp.read(2 * 1024 * 1024)
                     parsed = json.loads(raw.decode("utf-8")) if raw else {}
-                    if int(resp.status) == 401:
+                    if int(resp.status) == 401 and token:
                         self._clear_cached_token(expected_token=token)
                     return int(resp.status), _redact_token(parsed, token)
                 except (http.client.HTTPException, OSError):

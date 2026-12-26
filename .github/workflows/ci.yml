@@ -127,6 +127,11 @@ jobs:
           python3 scripts/ci/check_manifest_lp_parity.py
           python3 scripts/ci/check_caliber_ui_theme.py
           python3 scripts/ci/check_android_stubs_compile.py
+          if [ -f /tmp/android-sdk/platforms/android-35/android.jar ] && [ -d /tmp/shizuku-libs ]; then
+            bash android-app/build-apk.sh --verify-only
+          elif [ -f /usr/local/lib/android/sdk/platforms/android-35/android.jar ] && [ -d /tmp/shizuku-libs ]; then
+            ANDROID_SDK_ROOT=/usr/local/lib/android/sdk bash android-app/build-apk.sh --verify-only
+          fi
 
       - name: Compile all Python files (py_compile)
         run: |

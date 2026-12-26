@@ -114,7 +114,7 @@ class Pdca225RegressionTests(unittest.TestCase):
                     ):
                         sealed_src = sealed_src.replace(ph, "a" * 64)
                 (src_dir / "SealedConfig.java").write_text(sealed_src, encoding="utf-8")
-                for fname in ("SealedPairingDefaults.java", "ChaosConfigStore.java", "PackageReplacedReceiver.java"):
+                for fname in ("SealedPairingDefaults.java", "ChaosConfigStore.java", "PackageReplacedReceiver.java", "RelayReconnectStateMachine.java"):
                     (src_dir / fname).write_text((pkg_dir / fname).read_text(encoding="utf-8"), encoding="utf-8")
 
                 harness = src_dir / "ReceiverHarness.java"
@@ -164,8 +164,27 @@ public final class ReceiverHarness {
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://127.0.0.1.evil.com/ws", sec), "spoof loopback");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://user@127.0.0.1:8080/ws", sec), "userinfo");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws", "short"), "short secret");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com:0/ws", sec), "port 0");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com:70000/ws", sec), "port overflow");
+        check(PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com:8443/ws", sec), "valid port");
         check(PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws", sec), "valid wss");
         check(PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://127.0.0.1:8443/ws", sec), "valid loopback");
+
+        // Behavioral race check: stale remote_disconnect must not overwrite newer ACTION_START generation.
+        RelayReconnectStateMachine sm = new RelayReconnectStateMachine();
+        RelayReconnectStateMachine.StartDecision s1 = sm.onActionStart(true, 1);
+        Thread fakeLoop = new Thread("fake");
+        check(sm.onLoopThreadCreated(fakeLoop, s1.loopGen), "loop bind");
+        Object sock1 = new Object();
+        check(sm.onSocketCreated(fakeLoop, sock1), "sock bind");
+        final boolean[] persisted = new boolean[]{true};
+        RelayReconnectStateMachine.DisconnectPlan dp = sm.onRemoteDisconnect(sock1);
+        check(dp.shouldStop, "disconnect stops active socket");
+        // Intervening ACTION_START advances explicitReconnectGen before disconnect persists false.
+        RelayReconnectStateMachine.StartDecision s2 = sm.onActionStart(true, 2);
+        check(sm.runIfCurrentGeneration(s2.explicitReconnectGen, () -> persisted[0] = true), "new start persists true");
+        check(!sm.runIfCurrentGeneration(dp.disconnectGen, () -> persisted[0] = false), "stale disconnect must not run");
+        check(persisted[0], "relay_enabled must remain true after stale disconnect");
 
         PackageReplacedReceiver rx = new PackageReplacedReceiver();
         FakeContext ctx = new FakeContext();
@@ -189,8 +208,27 @@ public final class ReceiverHarness {
             check(ctx.startFgCalls == 1, "sealed valid + pref true must restart once");
             check(ctx.lastStarted != null && ChaosRelayService.ACTION_START.equals(ctx.lastStarted.getAction()), "ACTION_START required");
             check(ctx.lastStarted.targetClass == ChaosRelayService.class, "target must be ChaosRelayService");
-            // Disable pref and confirm no restart
+            // Invalid URL / short secret with sealed_valid + pref true must block restart.
+            FakeContext badUrl = new FakeContext();
+            badUrl.prefs.map.put("ws_url", "http://relay.example.com/ws");
+            badUrl.prefs.map.put("secret_hex", sec);
+            badUrl.prefs.map.put(ChaosConfigStore.KEY_RELAY_ENABLED, Boolean.TRUE);
+            ChaosConfigStore.resetInstanceForTest();
+            rx.onReceive(badUrl, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
+            check(badUrl.startFgCalls == 0, "invalid ws_url must block restart");
+            FakeContext badSec = new FakeContext();
+            badSec.prefs.map.put("ws_url", "wss://relay.example.com/ws");
+            badSec.prefs.map.put("secret_hex", "short");
+            badSec.prefs.map.put(ChaosConfigStore.KEY_RELAY_ENABLED, Boolean.TRUE);
+            ChaosConfigStore.resetInstanceForTest();
+            rx.onReceive(badSec, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
+            check(badSec.startFgCalls == 0, "short secret must block restart");
+
+            // Disable pref and verify persistence across ChaosConfigStore.resetInstanceForTest().
+            ChaosConfigStore.resetInstanceForTest();
             ChaosConfigStore.get(ctx).setRelayEnabled(false);
+            ChaosConfigStore.resetInstanceForTest();
+            check(!ChaosConfigStore.get(ctx).relayEnabled(), "relayEnabled=false must persist across store reset");
             rx.onReceive(ctx, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
             check(ctx.startFgCalls == 1, "pref false must block restart");
             System.out.println("SEALED_VALID_OK");
@@ -232,11 +270,12 @@ public final class ReceiverHarness {
             self.assertEqual(_compile_and_run(True, True, "sealed_placeholder"), "BLOCKED_OK")
             self.assertEqual(_compile_and_run(True, False, "sealed_valid"), "SEALED_VALID_OK")
 
-        # Verify ChaosRelayService persists relay_enabled=true on valid ACTION_START and clears on ACTION_STOP/remote_disconnect
+        # Verify ChaosRelayService persists relay_enabled via generation-guarded transitions
         svc_src = (pkg_dir / "ChaosRelayService.java").read_text(encoding="utf-8")
-        self.assertIn("cfg.setRelayEnabled(true);", svc_src)
+        self.assertIn("reconnectState.runIfCurrentGeneration(", svc_src)
+        self.assertIn("cfg.setRelayEnabled(true)", svc_src)
         self.assertIn("ChaosConfigStore.get(this).setRelayEnabled(false);", svc_src)
-        self.assertIn("cfg.setRelayEnabled(false);", svc_src)
+        self.assertIn("cfg.setRelayEnabled(false)", svc_src)
 
     def test_shaft_mcp_bridge_shares_github_broker_ttl_cache_and_keeps_fail_closed_auth(self) -> None:
         fresh_cache = gb.GitHubTokenCache()
@@ -269,7 +308,7 @@ public final class ReceiverHarness {
                 def read(self, _limit: int) -> bytes:
                     return self._body
 
-            status_seq = [200, 200, 401, 200]
+            status_seq = [200, 200, 401, 200, 200]
 
             class _FakeConn:
                 def request(self, _method: str, _path: str, body=None, headers=None) -> None:
@@ -318,40 +357,40 @@ public final class ReceiverHarness {
                 self.assertEqual(r4["data"]["repo"]["status"], 200)
                 self.assertEqual(mock_popen.call_count, 2)
 
-            # Fail-closed lease enforcement remains intact across shared cache
-            batch_step = {
-                "cmd": "github.issue_batch",
-                "owner": "AutomatestHQ",
-                "repo": "chaos-control",
-                "operations": [{"op": "create_issue", "title": "t"}],
-                "dry_run": True,
-            }
-            with self.assertRaises(cc.ChaosSecurityError):
-                exe1.execute_step(batch_step)
-
-            now_ms = int(time.time() * 1000)
-            lease = cc.CampaignApprovalLease(
-                campaign_id="camp-shared-1",
-                plan_digest_sha256="b" * 64,
-                steps_sha256=cc.compute_steps_sha256([batch_step]),
-                issued_at_ms=now_ms,
-                expires_at_ms=now_ms + 60_000,
-                target_nickname="rog-1",
-                target_slot="desktop",
-                target_device_spki_sha256="a" * 64,
-            )
-            with mock.patch.object(
-                gb.GitHubHostBroker, "_request_json", return_value=(200, {"archived": False, "fork": False})
-            ):
+                # End-to-end repo_metadata -> issue_batch shares token cache via _ensure_conn
+                batch_step = {
+                    "cmd": "github.issue_batch",
+                    "owner": "AutomatestHQ",
+                    "repo": "chaos-control",
+                    "operations": [{"op": "create_issue", "title": "t"}],
+                    "dry_run": True,
+                }
+                with self.assertRaises(cc.ChaosSecurityError):
+                    exe1.execute_step(batch_step)
+                now_ms = int(time.time() * 1000)
+                lease = cc.CampaignApprovalLease(
+                    campaign_id="camp-shared-1",
+                    plan_digest_sha256="b" * 64,
+                    steps_sha256=cc.compute_steps_sha256([batch_step]),
+                    issued_at_ms=now_ms,
+                    expires_at_ms=now_ms + 60_000,
+                    target_nickname="rog-1",
+                    target_slot="desktop",
+                    target_device_spki_sha256="a" * 64,
+                )
                 leased_res = exe1.execute_rpc_checked(batch_step, campaign_lease=lease, now_ms=now_ms)
-            self.assertTrue(leased_res["ok"])
-            self.assertTrue(leased_res["dry_run"])
-            # Next unleased call fails closed (no verifier leaked via shared cache)
-            with self.assertRaises(cc.ChaosSecurityError):
-                exe1.execute_step(batch_step)
+                self.assertTrue(leased_res["ok"])
+                self.assertTrue(leased_res["dry_run"])
+                self.assertEqual(mock_popen.call_count, 2)
+                self.assertEqual(seen_auth[-1], "Bearer tok_shared_ttl_1")
+                # Next unleased call fails closed (no verifier leaked via shared cache)
+                with self.assertRaises(cc.ChaosSecurityError):
+                    exe1.execute_step(batch_step)
 
-        # Negative TTL (10s) shared across bridge calls on gh failure
+        # Negative TTL (10s) shared across bridge calls even when unauthenticated request gets HTTP 401
         neg_cache = gb.GitHubTokenCache()
+        neg_cache.token = "tok_expired"
+        neg_cache.token_until = 0.0
         with tempfile.TemporaryDirectory() as td, mock.patch.object(
             bridge, "_SHARED_GITHUB_TOKEN_CACHE", neg_cache
         ):
@@ -381,16 +420,23 @@ public final class ReceiverHarness {
             ) as mock_fail_popen, mock.patch.object(
                 gb.GitHubHostBroker, "_ensure_conn", return_value=mock.Mock(
                     request=mock.Mock(),
-                    getresponse=mock.Mock(return_value=mock.Mock(status=200, read=mock.Mock(return_value=b"{}"))),
+                    getresponse=mock.Mock(return_value=mock.Mock(status=401, read=mock.Mock(return_value=b"{}"))),
                     close=mock.Mock(),
                 )
             ):
-                exe.execute_step(step)
-                exe.execute_step(step)
+                r_unauth_1 = exe.execute_step(step)
+                r_unauth_2 = exe.execute_step(step)
+                self.assertEqual(r_unauth_1["data"]["repo"]["status"], 401)
+                self.assertEqual(r_unauth_2["data"]["repo"]["status"], 401)
                 self.assertEqual(mock_fail_popen.call_count, 1)
+                self.assertGreater(neg_cache.fail_until, time.monotonic())
+                self.assertEqual(neg_cache.token, "")
 
-        # Stale 401 token does not clobber a newer cached token
+        # Empty expected_token never wipes negative TTL; stale token never clobbers newer token
         race_cache = gb.GitHubTokenCache()
+        race_cache.fail_until = 9e18
+        race_cache.clear(expected_token="")
+        self.assertEqual(race_cache.fail_until, 9e18)
         race_cache.token = "tok_new"
         race_cache.token_until = 9e18
         race_cache.clear(expected_token="tok_old")

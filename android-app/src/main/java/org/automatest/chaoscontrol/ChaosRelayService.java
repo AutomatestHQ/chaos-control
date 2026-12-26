@@ -58,9 +58,9 @@ public final class ChaosRelayService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? ACTION_START : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            ChaosConfigStore.get(this).setRelayEnabled(false);
             ShizukuBridgeManager.get(this).appendLog("Stopping Gemini Relay & releasing background screen...");
             stopEverything();
+            ChaosConfigStore.get(this).setRelayEnabled(false);
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -77,14 +77,15 @@ public final class ChaosRelayService extends Service {
 
         promoteToForeground("Connecting outbound WSS to Gemini Relay...");
         boolean explicitStart = intent != null && ACTION_START.equals(action);
+        RelayReconnectStateMachine.StartDecision decision =
+                reconnectState.onActionStart(explicitStart, startId);
         if (explicitStart) {
             ChaosConfigStore cfg = ChaosConfigStore.get(this);
             if (PackageReplacedReceiver.hasValidRelayConfig(cfg.wsUrl(), cfg.secretHex())) {
-                cfg.setRelayEnabled(true);
+                reconnectState.runIfCurrentGeneration(
+                        decision.explicitReconnectGen, () -> cfg.setRelayEnabled(true));
             }
         }
-        RelayReconnectStateMachine.StartDecision decision =
-                reconnectState.onActionStart(explicitStart, startId);
         if (decision.shouldStartLoop) {
             acquireWakeLock();
             ShizukuBridgeManager.get(this).ensureBoundAsync();
@@ -208,7 +209,8 @@ public final class ChaosRelayService extends Service {
                     if ("mobile".equals(slot)) {
                         RelayReconnectStateMachine.DisconnectPlan plan = reconnectState.onRemoteDisconnect(ws);
                         if (plan.shouldStop) {
-                            cfg.setRelayEnabled(false);
+                            reconnectState.runIfCurrentGeneration(
+                                    plan.disconnectGen, () -> cfg.setRelayEnabled(false));
                             mgr.appendLog("Disconnected from mobile device manager.");
                             closeAndInterrupt(plan.socketToClose, plan.threadToInterrupt);
                             new Handler(Looper.getMainLooper()).post(() -> {

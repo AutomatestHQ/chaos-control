@@ -39,7 +39,9 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
             URI uri = URI.create(url);
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
             String host = uri.getHost();
-            if (host == null || host.isEmpty() || uri.getRawUserInfo() != null) {
+            int port = uri.getPort();
+            if (host == null || host.isEmpty() || uri.getRawUserInfo() != null
+                    || (port != -1 && (port < 1 || port > 65535))) {
                 return false;
             }
             if ("wss".equals(scheme)) {

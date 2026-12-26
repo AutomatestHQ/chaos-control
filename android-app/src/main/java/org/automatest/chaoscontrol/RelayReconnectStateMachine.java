@@ -242,6 +242,18 @@ final class RelayReconnectStateMachine {
         }
     }
 
+    boolean runIfCurrentGeneration(long expectedGen, Runnable action) {
+        synchronized (lock) {
+            if (explicitReconnectGen != expectedGen) {
+                return false;
+            }
+            if (action != null) {
+                action.run();
+            }
+            return true;
+        }
+    }
+
     // Read-only state snapshots for deterministic JDK 17 behavioral tests.
     boolean isRunning() {
         synchronized (lock) {
