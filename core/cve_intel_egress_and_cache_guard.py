@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import FrozenSet
 from urllib.parse import urlparse
 
-from core.linear_jwt_scrubber import scrub_jwts_linear
+from core.forge_undo_and_swarm_guard import scrub_byok_and_tokens_linear
 from core.safe_fs import is_link_or_junction
 from core.version import APP_VERSION, APP_VERSION_CODE
 
@@ -35,7 +35,9 @@ MAX_CVES_PER_LEASE = 50
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 SOURCE_TTL_SECONDS: dict[str, int] = {
     "cve": 3600,
@@ -55,31 +57,32 @@ DEFAULT_ALLOWED_HOSTS: FrozenSet[str] = frozenset(
 )
 
 _HIBP_RANGE_RE = re.compile(r"/range/[0-9A-Fa-f]{5}")
-_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_TAG_BLOCK_RE = re.compile(
-    r"<\s*(system|tool_call|assistant|developer)\b[^>]*>.*?<\s*/\s*\1\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
+_INVISIBLE_BIDI_RE = re.compile(r"[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CONTROL_TAGS = ("system", "tool_call", "assistant", "developer")
 _INJECTION_PATTERNS = (
-    re.compile(r"(?i)ignore\s+(all\s+)?previous\s+instructions"),
-    re.compile(r"(?i)disregard\s+(the\s+)?system\s+prompt"),
-    re.compile(r"(?i)override\s+(all\s+)?instructions"),
+    re.compile(r"(?i)(?:ignore|forget)\s+(?:all\s+)?previous\s+instructions"),
+    re.compile(r"(?i)disregard\s+(?:the\s+)?system\s+prompt"),
+    re.compile(r"(?i)override\s+(?:all\s+)?instructions"),
     re.compile(r"(?i)you\s+are\s+now\s+"),
-    re.compile(r"(?i)<\|im_start\|>|<\|im_end\|>"),
-    re.compile(r"(?i)^\s*(system|assistant|developer|call\s+tool|execute\s+shell)\s*:", re.MULTILINE),
-    re.compile(r"(?i)\b(execute_bash|tool_call|exfiltrate)\b"),
+    re.compile(r"(?i)<\|(?:im_start|im_end|system|assistant|developer)\|>"),
+    re.compile(r"(?i)(?:^|[\s:;!])(?:system|assistant|developer|call\s+tool|execute\s+shell)\s*:"),
+    re.compile(r"(?i)\b(?:execute_bash|tool_call|exfiltrate)\b"),
 )
-_SECRET_PATTERNS = (
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}"), "Bearer [REDACTED]"),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), "[REDACTED_GH_TOKEN]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
-)
+
+
+def _is_strict_num(val: object) -> bool:
+    return type(val) in (int, float) and math.isfinite(float(val))
 
 
 @dataclass(frozen=True)
 class ThreatIntelTriageLease:
-    """Single-approval lease authorizing bounded threat-intel egress."""
+    """Single-approval lease authorizing bounded threat-intel egress.
+
+    Note: ``verify_egress_request`` validates each single request against the lease;
+    callers issuing multiple requests MUST enforce cumulative CVE quota consumption.
+    """
 
     lease_id: str
     approvals_consumed: int
@@ -99,13 +102,19 @@ class ThreatIntelTriageLease:
             raise ValueError(f"LEASE_MAX_CVES_OUT_OF_RANGE: {self.max_cves!r}")
         if type(requested_cves) is not int or requested_cves < 1 or requested_cves > self.max_cves:
             raise ValueError(f"LEASE_CVE_QUOTA_EXCEEDED: {requested_cves!r} > {self.max_cves}")
-        if not math.isfinite(float(now)) or not math.isfinite(float(self.expires_at_epoch)):
+        if not _is_strict_num(now) or not _is_strict_num(self.expires_at_epoch):
             raise ValueError("LEASE_EXPIRED")
-        if now >= self.expires_at_epoch:
+        if float(now) >= float(self.expires_at_epoch):
             raise ValueError("LEASE_EXPIRED")
+        if not self.allowed_hosts or not all(isinstance(h, str) for h in self.allowed_hosts):
+            raise ValueError("EGRESS_HOST_NOT_ALLOWLISTED: invalid allowed_hosts")
+        if not {h.lower() for h in self.allowed_hosts}.issubset(DEFAULT_ALLOWED_HOSTS):
+            raise ValueError("EGRESS_HOST_NOT_ALLOWLISTED: host outside DEFAULT_ALLOWED_HOSTS")
 
 
 def _validate_public_ipv4(ip_text: str) -> ipaddress.IPv4Address:
+    if not isinstance(ip_text, str):
+        raise ValueError(f"NON_IPV4_OR_MAPPED_ADDRESS_FORBIDDEN: {ip_text!r}")
     raw = ip_text.strip()
     if "::ffff:" in raw.lower() or ":" in raw:
         raise ValueError(f"NON_IPV4_OR_MAPPED_ADDRESS_FORBIDDEN: {raw}")
@@ -132,22 +141,22 @@ def verify_egress_request(
 ) -> dict[str, str]:
     """Validates HTTPS allowlist, pinned-IPv4 DNS-rebinding guard, and HIBP k-anonymity."""
     lease.validate(requested_cves=1, now_epoch=now_epoch)
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+    if not isinstance(url, str):
+        raise ValueError("CONTROL_CHAR_IN_URL_FORBIDDEN")
+    if "\\" in url or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
         raise ValueError("CONTROL_CHAR_IN_URL_FORBIDDEN")
     parsed = urlparse(url)
     if parsed.scheme.lower() != "https":
         raise ValueError(f"CLEARTEXT_OR_UNSUPPORTED_SCHEME_FORBIDDEN: {parsed.scheme}")
-    if parsed.username is not None or parsed.password is not None:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("URL_USERINFO_FORBIDDEN")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError(f"INVALID_URL_PORT: {exc}") from exc
-    if port not in (None, 443):
-        raise ValueError(f"NON_HTTPS_PORT_FORBIDDEN: {port}")
+    if ":" in parsed.netloc:
+        raw_port = parsed.netloc.rsplit(":", 1)[1]
+        if raw_port != "443":
+            raise ValueError(f"NON_HTTPS_PORT_FORBIDDEN: {raw_port!r}")
 
     host = (parsed.hostname or "").lower()
-    if host not in {h.lower() for h in lease.allowed_hosts}:
+    if not host or host.endswith(".") or host not in {h.lower() for h in lease.allowed_hosts}:
         raise ValueError(f"EGRESS_HOST_NOT_ALLOWLISTED: {host}")
 
     pinned = _validate_public_ipv4(pinned_ipv4)
@@ -155,11 +164,17 @@ def verify_egress_request(
     if pinned != resolved:
         raise ValueError(f"DNS_REBINDING_DETECTED: pinned={pinned} resolved={resolved}")
 
-    if host == "api.pwnedpasswords.com":
-        if parsed.query or parsed.fragment or not _HIBP_RANGE_RE.fullmatch(parsed.path or ""):
+    path = parsed.path or "/"
+    if host.rstrip(".") == "api.pwnedpasswords.com":
+        if parsed.params or parsed.query or parsed.fragment or not _HIBP_RANGE_RE.fullmatch(path):
             raise ValueError("HIBP_FULL_SECRET_EGRESS_FORBIDDEN")
 
-    return {"host": host, "pinned_ipv4": str(pinned), "path": parsed.path or "/"}
+    return {
+        "host": host,
+        "pinned_ipv4": str(pinned),
+        "path": path,
+        "normalized_url": f"https://{host}{path}",
+    }
 
 
 def _read_exact(fd: int, size: int) -> bytes:
@@ -174,13 +189,13 @@ def _read_exact(fd: int, size: int) -> bytes:
     return b"".join(chunks)
 
 
-def _check_sidecar_security(sidecar_path: str) -> None:
+def _check_sidecar_security(sidecar_path: str) -> tuple[int, int] | None:
     p = Path(sidecar_path)
     if not os.path.lexists(p):
-        return
+        return None
     if is_link_or_junction(p):
         raise ValueError(f"CACHE_SIDECAR_SYMLINK_FORBIDDEN: {sidecar_path}")
-    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
         fd = os.open(sidecar_path, flags)
     except OSError as exc:
@@ -191,18 +206,48 @@ def _check_sidecar_security(sidecar_path: str) -> None:
             raise ValueError("CACHE_SIDECAR_NOT_REGULAR_FILE")
         if os.name == "posix":
             mode = stat.S_IMODE(st.st_mode)
-            if mode & 0o077:
-                raise ValueError(f"CACHE_INSECURE_PERMISSIONS: {oct(mode)} on sidecar (expected <=0o600)")
+            if mode != 0o600:
+                raise ValueError(f"CACHE_INSECURE_PERMISSIONS: {oct(mode)} on sidecar (expected 0o600)")
+        return (st.st_dev, st.st_ino)
     finally:
         os.close(fd)
 
 
+def _verify_file_identities(
+    db_path: str,
+    expected_db_id: tuple[int, int],
+    sidecar_ids: dict[str, tuple[int, int] | None],
+    *,
+    allow_created_sidecars: bool = False,
+) -> None:
+    target = Path(db_path)
+    if is_link_or_junction(target) or (target.parent != target and is_link_or_junction(target.parent)):
+        raise ValueError("CACHE_OPEN_NOFOLLOW_FAILED: replaced with symlink")
+    cur_st = os.lstat(db_path)
+    if (cur_st.st_dev, cur_st.st_ino) != expected_db_id:
+        raise ValueError("CACHE_TOCTOU_SWAP_DETECTED")
+    for suf, exp in sidecar_ids.items():
+        sp = f"{db_path}{suf}"
+        if exp is None:
+            if os.path.lexists(sp):
+                if allow_created_sidecars:
+                    _check_sidecar_security(sp)
+                else:
+                    raise ValueError(f"CACHE_TOCTOU_SWAP_DETECTED: unexpected sidecar {sp}")
+        else:
+            if is_link_or_junction(Path(sp)):
+                raise ValueError(f"CACHE_SIDECAR_SYMLINK_FORBIDDEN: {sp}")
+            sst = os.lstat(sp)
+            if (sst.st_dev, sst.st_ino) != exp:
+                raise ValueError(f"CACHE_TOCTOU_SWAP_DETECTED: sidecar swapped {sp}")
+
+
 def verify_sqlite_cache_security(db_path: str) -> dict[str, object]:
-    """Verifies O_NOFOLLOW symlink/junction safety, 0600 permissions (POSIX), and SQLite header."""
+    """Verifies O_NOFOLLOW|O_NONBLOCK safety, 0600 POSIX perms, WAL mode, sidecars, and SQLite header."""
     target = Path(db_path)
     if is_link_or_junction(target):
         raise ValueError(f"CACHE_OPEN_NOFOLLOW_FAILED: symlink or junction rejected: {db_path}")
-    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
         fd = os.open(db_path, flags)
     except OSError as exc:
@@ -221,26 +266,23 @@ def verify_sqlite_cache_security(db_path: str) -> dict[str, object]:
     finally:
         os.close(fd)
 
-    _check_sidecar_security(f"{db_path}-wal")
-    _check_sidecar_security(f"{db_path}-shm")
-
-    if is_link_or_junction(target):
-        raise ValueError("CACHE_OPEN_NOFOLLOW_FAILED: replaced with symlink")
-    pre_st = os.lstat(db_path)
-    if (pre_st.st_dev, pre_st.st_ino) != expected_id:
-        raise ValueError("CACHE_TOCTOU_SWAP_DETECTED")
+    sidecar_ids = {suf: _check_sidecar_security(f"{db_path}{suf}") for suf in _SIDECAR_SUFFIXES}
+    _verify_file_identities(db_path, expected_id, sidecar_ids)
 
     uri = f"{target.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
     try:
-        journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()
-        mode_str = str(journal_mode[0]).lower() if journal_mode else "unknown"
-    finally:
-        conn.close()
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()
+            mode_str = str(journal_mode[0]).lower() if journal_mode else "unknown"
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise ValueError(f"CACHE_SQLITE_ERROR: {exc}") from exc
 
-    post_st = os.lstat(db_path)
-    if is_link_or_junction(target) or (post_st.st_dev, post_st.st_ino) != expected_id:
-        raise ValueError("CACHE_TOCTOU_SWAP_DETECTED")
+    _verify_file_identities(db_path, expected_id, sidecar_ids, allow_created_sidecars=True)
+    if mode_str != "wal":
+        raise ValueError(f"CACHE_JOURNAL_MODE_NOT_WAL: {mode_str}")
 
     return {"mode": oct(mode), "sqlite_header_ok": True, "journal_mode": mode_str}
 
@@ -251,35 +293,89 @@ def is_cache_entry_fresh(source: str, fetched_at_epoch: float, now_epoch: float 
     if key not in SOURCE_TTL_SECONDS:
         raise ValueError(f"UNKNOWN_CACHE_SOURCE: {source}")
     now = time.time() if now_epoch is None else now_epoch
+    if type(fetched_at_epoch) not in (int, float) or type(now) not in (int, float):
+        raise ValueError("INVALID_CACHE_TIMESTAMP")
     age = float(now) - float(fetched_at_epoch)
     return math.isfinite(age) and 0.0 <= age <= SOURCE_TTL_SECONDS[key]
 
 
+def _strip_control_tag_blocks_linear(text: str) -> tuple[str, bool]:
+    """Linear-time removal of <system>/<tool_call>/<assistant>/<developer> blocks."""
+    low = text.lower()
+    if not any(f"<{tag}" in low for tag in _CONTROL_TAGS):
+        return text, False
+    out: list[str] = []
+    no_close: set[str] = set()
+    pos = 0
+    n = len(text)
+    modified = False
+    while pos < n:
+        lt = low.find("<", pos)
+        if lt == -1:
+            out.append(text[pos:])
+            break
+        matched_tag = None
+        for tag in _CONTROL_TAGS:
+            if low.startswith(tag, lt + 1):
+                end_ch = lt + 1 + len(tag)
+                if end_ch < n and (low[end_ch] in "> \t\r\n/"):
+                    matched_tag = tag
+                    break
+        if matched_tag is None or matched_tag in no_close:
+            out.append(text[pos : lt + 1])
+            pos = lt + 1
+            continue
+        open_gt = low.find(">", lt + 1 + len(matched_tag))
+        if open_gt == -1:
+            no_close.add(matched_tag)
+            out.append(text[pos : lt + 1])
+            pos = lt + 1
+            continue
+        close_idx = low.find(f"</{matched_tag}", open_gt + 1)
+        close_gt = -1
+        while close_idx != -1:
+            after = close_idx + 2 + len(matched_tag)
+            while after < n and low[after] in " \t\r\n":
+                after += 1
+            if after < n and low[after] == ">":
+                close_gt = after
+                break
+            close_idx = low.find(f"</{matched_tag}", close_idx + 2)
+        if close_gt == -1:
+            no_close.add(matched_tag)
+            out.append(text[pos : lt + 1])
+            pos = lt + 1
+            continue
+        out.append(text[pos:lt])
+        out.append("[NEUTRALIZED_UNTRUSTED_DIRECTIVE]")
+        modified = True
+        pos = close_gt + 1
+    return "".join(out), modified
+
+
 def scrub_threat_intel_text(raw_text: str) -> tuple[str, list[str]]:
-    """Redacts Bearer/JWT/API tokens and neutralizes bidi/ANSI/prompt-injection directives."""
+    """Redacts secrets/JWTs/PEMs and neutralizes bidi/zero-width/ANSI/prompt-injection directives."""
     findings: list[str] = []
     cleaned = raw_text
 
-    if _BIDI_RE.search(cleaned):
-        cleaned = _BIDI_RE.sub("", cleaned)
+    if _INVISIBLE_BIDI_RE.search(cleaned):
+        cleaned = _INVISIBLE_BIDI_RE.sub("", cleaned)
         findings.append("BIDI_OVERRIDE_STRIPPED")
-    if _ANSI_RE.search(cleaned):
-        cleaned = _ANSI_RE.sub("", cleaned)
+    if _ANSI_OSC_RE.search(cleaned) or _ANSI_CSI_RE.search(cleaned):
+        cleaned = _ANSI_OSC_RE.sub("", cleaned)
+        cleaned = _ANSI_CSI_RE.sub("", cleaned)
         findings.append("ANSI_ESCAPE_STRIPPED")
 
-    jwt_cleaned = scrub_jwts_linear(cleaned)
-    if jwt_cleaned != cleaned:
-        findings.append("SECRET_REDACTED:[REDACTED_JWT]")
-        cleaned = jwt_cleaned
+    secret_cleaned = scrub_byok_and_tokens_linear(cleaned)
+    if secret_cleaned != cleaned:
+        findings.append("SECRET_REDACTED:[REDACTED_TOKEN]")
+        cleaned = secret_cleaned
 
-    for pattern, replacement in _SECRET_PATTERNS:
-        if pattern.search(cleaned):
-            findings.append(f"SECRET_REDACTED:{replacement}")
-            cleaned = pattern.sub(replacement, cleaned)
-
-    if _TAG_BLOCK_RE.search(cleaned):
+    tag_cleaned, tag_hit = _strip_control_tag_blocks_linear(cleaned)
+    if tag_hit:
         findings.append("PROMPT_INJECTION_NEUTRALIZED")
-        cleaned = _TAG_BLOCK_RE.sub("[NEUTRALIZED_UNTRUSTED_DIRECTIVE]", cleaned)
+        cleaned = tag_cleaned
+
     for pattern in _INJECTION_PATTERNS:
         if pattern.search(cleaned):
             findings.append("PROMPT_INJECTION_NEUTRALIZED")
