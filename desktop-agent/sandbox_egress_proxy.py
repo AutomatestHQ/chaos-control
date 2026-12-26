@@ -14,11 +14,13 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import socket
 import socketserver
 import stat
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -34,14 +36,36 @@ except ImportError:  # pragma: no cover
 
 EGRESS_DENIED = "EGRESS_DENIED"
 MAX_HEAD_BYTES = 16384
+CONNECT_ATTEMPT_TIMEOUT_S = 4.0
+MAX_CONNECT_TIMEOUT_S = 30.0
+MAX_TOTAL_CONNECT_TIMEOUT_S = 8.0
 _LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 _BUF = 65536
 
 
+def _validate_connect_timeout(val: Any) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"connect_timeout_s must be a finite number in (0, {MAX_CONNECT_TIMEOUT_S}]")
+    try:
+        fval = float(val)
+    except OverflowError:
+        raise ValueError(f"connect_timeout_s must be a finite number in (0, {MAX_CONNECT_TIMEOUT_S}]") from None
+    if not math.isfinite(fval) or not (0.0 < fval <= MAX_CONNECT_TIMEOUT_S):
+        raise ValueError(f"connect_timeout_s must be a finite number in (0, {MAX_CONNECT_TIMEOUT_S}]")
+    return fval
+
+
 class EgressPolicy:
-    def __init__(self, allowed_domains: Iterable[str], *, resolver: Callable[..., Any] = socket.getaddrinfo) -> None:
+    def __init__(
+        self,
+        allowed_domains: Iterable[str],
+        *,
+        resolver: Callable[..., Any] = socket.getaddrinfo,
+        prefer_ipv4: bool = True,
+    ) -> None:
         self.allowed_domains = tuple(str(d).strip().lower() for d in allowed_domains if str(d).strip())
         self._resolve = resolver
+        self.prefer_ipv4 = bool(prefer_ipv4)
 
     def check(self, host: str, port: int) -> dict[str, Any]:
         host = str(host or "").strip()
@@ -85,17 +109,26 @@ class EgressPolicy:
             infos = self._resolve(bare, int(port), type=socket.SOCK_STREAM)
         except OSError:
             return {"ok": False, "error_code": EGRESS_DENIED, "reason": "resolve"}
-        addrs = []
+        addrs: list[tuple[int, Any]] = []
+        seen_addrs: set[tuple[int, Any]] = set()
         for info in infos:
-            ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+            raw_addr_ip = str(info[4][0])
+            if "%" in raw_addr_ip:
+                return {"ok": False, "error_code": EGRESS_DENIED, "reason": "ipv6_zone"}
+            ip = ipaddress.ip_address(raw_addr_ip)
             internal = ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_unspecified or ip.is_multicast
             if internal and bare.lower() not in _LOOPBACK_NAMES:
                 return {"ok": False, "error_code": EGRESS_DENIED, "reason": "rebind_internal"}
             if not deny_host_gateway_egress(str(ip)).get("ok"):
                 return {"ok": False, "error_code": EGRESS_DENIED, "reason": "host_gateway"}
-            addrs.append((info[0], info[4]))
+            pair = (info[0], info[4])
+            if pair not in seen_addrs:
+                seen_addrs.add(pair)
+                addrs.append(pair)
         if not addrs:
             return {"ok": False, "error_code": EGRESS_DENIED, "reason": "resolve"}
+        if self.prefer_ipv4:
+            addrs.sort(key=lambda item: 0 if item[0] == socket.AF_INET else 1)
         return {"ok": True, "host": bare, "port": int(port), "addrs": addrs}
 
 
@@ -203,16 +236,36 @@ class _Handler(socketserver.BaseRequestHandler):
         if not verdict.get("ok"):
             self._deny(str(verdict.get("reason")))
             return
+        attempt_timeout = _validate_connect_timeout(
+            getattr(self.server, "connect_timeout_s", CONNECT_ATTEMPT_TIMEOUT_S)
+        )
+        deadline = time.monotonic() + max(attempt_timeout, MAX_TOTAL_CONNECT_TIMEOUT_S)
         upstream = None
         for family, addr in verdict["addrs"]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            cand: socket.socket | None = None
             try:
-                upstream = socket.socket(family, socket.SOCK_STREAM)
-                upstream.settimeout(30)
-                upstream.connect(addr)
+                cand = socket.socket(family, socket.SOCK_STREAM)
+                cand.settimeout(min(attempt_timeout, remaining))
+                cand.connect(addr)
+                upstream = cand
                 break
             except OSError:
-                upstream.close()
+                if cand is not None:
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
                 upstream = None
+            except BaseException:
+                if cand is not None:
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+                raise
         if upstream is None:
             try:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -221,18 +274,32 @@ class _Handler(socketserver.BaseRequestHandler):
             return
         client.settimeout(None)
         upstream.settimeout(None)
-        if method.upper() == "CONNECT":
-            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            if rest:
-                upstream.sendall(rest)
-        else:
-            upstream.sendall(forward)
+        try:
+            if method.upper() == "CONNECT":
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                if rest:
+                    upstream.sendall(rest)
+            else:
+                upstream.sendall(forward)
+        except OSError:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+            return
+        except BaseException:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+            raise
         self.server.allowed.append(f"{verdict['host']}:{verdict['port']}")
         relay_half_close(client, upstream)
 
 
 class _ServerMixin:
     policy: EgressPolicy
+    connect_timeout_s: float
     denials: list[str]
     allowed: list[str]
 
@@ -249,9 +316,17 @@ class _UnixServer(socketserver.ThreadingUnixStreamServer, _ServerMixin):
 class EgressProxy:
     """Start/stop wrapper. ``unix_path`` must live in a ``0700`` directory owned by this user."""
 
-    def __init__(self, allowed_domains: Iterable[str], *, unix_path: str | os.PathLike[str] | None = None,
-                 resolver: Callable[..., Any] = socket.getaddrinfo) -> None:
-        self.policy = EgressPolicy(allowed_domains, resolver=resolver)
+    def __init__(
+        self,
+        allowed_domains: Iterable[str],
+        *,
+        unix_path: str | os.PathLike[str] | None = None,
+        resolver: Callable[..., Any] = socket.getaddrinfo,
+        prefer_ipv4: bool = True,
+        connect_timeout_s: float = CONNECT_ATTEMPT_TIMEOUT_S,
+    ) -> None:
+        self.connect_timeout_s = _validate_connect_timeout(connect_timeout_s)
+        self.policy = EgressPolicy(allowed_domains, resolver=resolver, prefer_ipv4=prefer_ipv4)
         self.unix_path = Path(unix_path) if unix_path is not None else None
         self._server: Any = None
         self._thread: threading.Thread | None = None
@@ -275,6 +350,7 @@ class EgressProxy:
         else:
             srv = _TcpServer(("127.0.0.1", 0), _Handler)
         srv.policy = self.policy
+        srv.connect_timeout_s = self.connect_timeout_s
         srv.denials = []
         srv.allowed = []
         self._server = srv

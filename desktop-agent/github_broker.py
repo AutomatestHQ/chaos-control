@@ -67,16 +67,19 @@ _GRAPHQL_MUTATION_SCHEMAS: dict[str, dict[str, Any]] = {
     "updateIssue": {
         "allowed_keys": frozenset({"id", "issueTypeId"}),
         "id_keys": ("id",),
+        "peer_id_keys": (),
         "query": "mutation($id:ID!,$issueTypeId:ID){updateIssue(input:{id:$id,issueTypeId:$issueTypeId}){issue{id}}}",
     },
     "addBlockedBy": {
         "allowed_keys": frozenset({"issueId", "blockingIssueId"}),
         "id_keys": ("issueId", "blockingIssueId"),
+        "peer_id_keys": ("blockingIssueId",),
         "query": "mutation($issueId:ID!,$blockingIssueId:ID!){addBlockedBy(input:{issueId:$issueId,blockingIssueId:$blockingIssueId}){issue{id}}}",
     },
     "addSubIssue": {
         "allowed_keys": frozenset({"issueId", "subIssueId"}),
         "id_keys": ("issueId", "subIssueId"),
+        "peer_id_keys": (),
         "query": "mutation($issueId:ID!,$subIssueId:ID!){addSubIssue(input:{issueId:$issueId,subIssueId:$subIssueId}){issue{id}}}",
     },
 }
@@ -704,8 +707,8 @@ class GitHubHostBroker:
         atomic_write_regular_file(backup_path, payload, mode=0o600, parent_mode=0o700)
         return backup_path
 
-    def _assert_graphql_node_in_repo(self, node_id: str, expected_slug: str) -> None:
-        """Pre-query GraphQL issue node ownership to block cross-repo GraphQL mutations."""
+    def _fetch_graphql_issue_repo_meta(self, node_id: str, context_slug: str) -> dict[str, Any]:
+        """Pre-query GraphQL issue node ownership and return its repository metadata dict."""
         st, resp = self._request_json(
             "POST",
             "/graphql",
@@ -723,9 +726,22 @@ class GitHubHostBroker:
         if not isinstance(repo_meta, dict):
             raise GitHubBrokerError(
                 GITHUB_OPERATION_FORBIDDEN,
-                f"GraphQL node {node_id!r} is not an Issue in {expected_slug!r}",
+                f"GraphQL node {node_id!r} is not an Issue in {context_slug!r}",
                 status_code=403,
             )
+        return repo_meta
+
+    def _assert_repo_meta_writable(self, repo_meta: Mapping[str, Any], node_id: str, actual_slug: str) -> None:
+        if repo_meta.get("isArchived") is not False or repo_meta.get("isFork") is not False:
+            raise GitHubBrokerError(
+                GITHUB_REPO_NOT_WRITABLE,
+                f"GraphQL node {node_id!r} targets archived, fork, or unverified repo {actual_slug!r}",
+                status_code=403,
+            )
+
+    def _assert_graphql_node_in_repo(self, node_id: str, expected_slug: str) -> None:
+        """Pre-query GraphQL issue node ownership to pin mutated nodes to expected_slug."""
+        repo_meta = self._fetch_graphql_issue_repo_meta(node_id, expected_slug)
         actual_slug = str(repo_meta.get("nameWithOwner") or "").strip().lower()
         if actual_slug != expected_slug.lower():
             raise GitHubBrokerError(
@@ -733,12 +749,46 @@ class GitHubHostBroker:
                 f"GraphQL node {node_id!r} belongs to {actual_slug!r}, expected {expected_slug!r}",
                 status_code=403,
             )
-        if repo_meta.get("isArchived") is True or repo_meta.get("isFork") is True:
+        self._assert_repo_meta_writable(repo_meta, node_id, actual_slug)
+
+    def _assert_graphql_node_allowlisted_peer(
+        self,
+        node_id: str,
+        *,
+        expected_slug: str,
+        peer_patterns: Sequence[str],
+    ) -> None:
+        """Validate cross-repo peer blocker nodes against broker allowlist and immutable lease peer scope."""
+        repo_meta = self._fetch_graphql_issue_repo_meta(node_id, expected_slug)
+        raw_name = repo_meta.get("nameWithOwner")
+        if not isinstance(raw_name, str):
             raise GitHubBrokerError(
-                GITHUB_REPO_NOT_WRITABLE,
-                f"GraphQL node {node_id!r} targets archived or fork repo {actual_slug!r}",
+                GITHUB_REPO_NOT_ALLOWLISTED,
+                f"GraphQL peer node {node_id!r} has invalid repository nameWithOwner",
                 status_code=403,
             )
+        try:
+            owner_part, repo_part = raw_name.split("/")
+            canonical_slug = validate_repo_slug(owner_part, repo_part)
+            if canonical_slug != raw_name:
+                raise ValueError("slug whitespace or format mismatch")
+        except (ValueError, GitHubBrokerError):
+            raise GitHubBrokerError(
+                GITHUB_REPO_NOT_ALLOWLISTED,
+                f"GraphQL peer node {node_id!r} belongs to unallowlisted repo {raw_name.strip().lower()!r}",
+                status_code=403,
+            ) from None
+        actual_slug = canonical_slug.lower()
+        if (
+            not is_repo_allowlisted(canonical_slug, self.allowed_targets)
+            or not is_repo_allowlisted(canonical_slug, peer_patterns)
+        ):
+            raise GitHubBrokerError(
+                GITHUB_REPO_NOT_ALLOWLISTED,
+                f"GraphQL peer node {node_id!r} belongs to unallowlisted repo {actual_slug!r}",
+                status_code=403,
+            )
+        self._assert_repo_meta_writable(repo_meta, node_id, actual_slug)
 
     def repo_metadata(
         self,
@@ -791,7 +841,7 @@ class GitHubHostBroker:
                 else:
                     num = _require_pos_int(issue_number, "issue_number")
                     gql = {
-                        "query": "query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){blockedBy(first:50){nodes{number title}}}}}",
+                        "query": "query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){issue(number:$num){blockedBy(first:50){totalCount nodes{id number title repository{nameWithOwner}}}}}}",
                         "variables": {"owner": o_slug, "name": r_slug, "num": num},
                     }
                 st, data = self._request_json("POST", "/graphql", body=gql)
@@ -805,7 +855,7 @@ class GitHubHostBroker:
         slug: str,
         operations: Sequence[Mapping[str, Any]],
         lease: Mapping[str, Any] | None,
-    ) -> None:
+    ) -> tuple[str, ...]:
         if not isinstance(lease, Mapping):
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "Signed CampaignApprovalLease required", status_code=403)
         if not lease.get("signature_b64") and not lease.get("sig"):
@@ -817,12 +867,38 @@ class GitHubHostBroker:
         if expires_at_ms is None or isinstance(expires_at_ms, bool) or not isinstance(expires_at_ms, int) or expires_at_ms < int(time.time() * 1000):
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "CampaignApprovalLease missing or expired", status_code=403)
         lease_repos = lease.get("allowed_repos")
-        if not isinstance(lease_repos, (list, tuple)) or not is_repo_allowlisted(slug, [str(x) for x in lease_repos]):
+        if not isinstance(lease_repos, (list, tuple)):
             raise GitHubBrokerError(
                 UNLEASED_MUTATION_FORBIDDEN,
                 f"Repository {slug!r} not pinned in CampaignApprovalLease.allowed_repos",
                 status_code=403,
             )
+        allowed_repos_tuple = tuple(lease_repos)
+        if not is_repo_allowlisted(slug, [str(x) for x in allowed_repos_tuple]):
+            raise GitHubBrokerError(
+                UNLEASED_MUTATION_FORBIDDEN,
+                f"Repository {slug!r} not pinned in CampaignApprovalLease.allowed_repos",
+                status_code=403,
+            )
+        had_peer_key = "allowed_peer_repos" in lease
+        if had_peer_key:
+            raw_peer_repos = lease.get("allowed_peer_repos")
+            if not isinstance(raw_peer_repos, (list, tuple)):
+                raise GitHubBrokerError(
+                    UNLEASED_MUTATION_FORBIDDEN,
+                    "CampaignApprovalLease.allowed_peer_repos must be a non-empty list of repo patterns",
+                    status_code=403,
+                )
+            peer_tuple = tuple(raw_peer_repos)
+            if not peer_tuple or not all(isinstance(x, str) and x.strip() for x in peer_tuple):
+                raise GitHubBrokerError(
+                    UNLEASED_MUTATION_FORBIDDEN,
+                    "CampaignApprovalLease.allowed_peer_repos must be a non-empty list of repo patterns",
+                    status_code=403,
+                )
+            peer_patterns: tuple[str, ...] = tuple(x.strip() for x in peer_tuple)
+        else:
+            peer_patterns = (slug,)
         raw_max_ops = lease.get("max_operations", MAX_BATCH_OPERATIONS)
         if isinstance(raw_max_ops, bool) or not isinstance(raw_max_ops, int) or raw_max_ops <= 0:
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "Invalid lease max_operations", status_code=403)
@@ -840,6 +916,30 @@ class GitHubHostBroker:
             )
         if not self._lease_verifier(lease):
             raise GitHubBrokerError(UNLEASED_MUTATION_FORBIDDEN, "CampaignApprovalLease signature invalid", status_code=403)
+        post_repos = lease.get("allowed_repos")
+        if not isinstance(post_repos, (list, tuple)) or tuple(post_repos) != allowed_repos_tuple:
+            raise GitHubBrokerError(
+                UNLEASED_MUTATION_FORBIDDEN,
+                "CampaignApprovalLease.allowed_repos mutated during verification",
+                status_code=403,
+            )
+        if ("allowed_peer_repos" in lease) != had_peer_key:
+            raise GitHubBrokerError(
+                UNLEASED_MUTATION_FORBIDDEN,
+                "CampaignApprovalLease.allowed_peer_repos mutated during verification",
+                status_code=403,
+            )
+        if had_peer_key:
+            post_peers = lease.get("allowed_peer_repos")
+            if not isinstance(post_peers, (list, tuple)) or tuple(
+                x.strip() if isinstance(x, str) else x for x in post_peers
+            ) != peer_patterns:
+                raise GitHubBrokerError(
+                    UNLEASED_MUTATION_FORBIDDEN,
+                    "CampaignApprovalLease.allowed_peer_repos mutated during verification",
+                    status_code=403,
+                )
+        return peer_patterns
 
     def _validate_operations_upfront(self, operations: Sequence[Mapping[str, Any]]) -> None:
         for idx, op in enumerate(operations):
@@ -925,7 +1025,7 @@ class GitHubHostBroker:
         slug = self._assert_repo_allowed(owner, repo)
         if not isinstance(operations, Sequence) or isinstance(operations, (str, bytes)) or not operations:
             raise GitHubBrokerError(GITHUB_BROKER_INVALID_ARG, "operations must be a non-empty list", status_code=400)
-        self._verify_mutation_lease(slug, operations, lease)
+        peer_patterns = self._verify_mutation_lease(slug, operations, lease)
         self._validate_operations_upfront(operations)
 
         # Fail closed unless repo metadata confirms HTTP 200 non-archived non-fork repository.
@@ -992,8 +1092,18 @@ class GitHubHostBroker:
                     mut_name = str(op["mutation"]).strip()
                     schema = _GRAPHQL_MUTATION_SCHEMAS[mut_name]
                     variables = {k: op["variables"][k] for k in schema["allowed_keys"] if k in op["variables"]}
+                    peer_keys = frozenset(schema.get("peer_id_keys") or ())
                     for id_key in schema["id_keys"]:
-                        self._assert_graphql_node_in_repo(str(variables[id_key]).strip(), slug)
+                        node_val = str(variables[id_key]).strip()
+                        variables[id_key] = node_val
+                        if id_key in peer_keys:
+                            self._assert_graphql_node_allowlisted_peer(
+                                node_val,
+                                expected_slug=slug,
+                                peer_patterns=peer_patterns,
+                            )
+                        else:
+                            self._assert_graphql_node_in_repo(node_val, slug)
                     st, resp = self._request_json(
                         "POST",
                         "/graphql",
