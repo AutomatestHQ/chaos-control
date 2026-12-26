@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 
 import org.json.JSONObject;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -394,6 +395,31 @@ final class ChaosConfigStore {
         }
     }
 
+    static boolean isValidRelayWsUrl(String wsUrl) {
+        String url = wsUrl == null ? "" : wsUrl.trim();
+        if (url.isEmpty()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost();
+            int port = uri.getPort();
+            if (host == null || host.isEmpty() || uri.getRawUserInfo() != null
+                    || uri.getRawFragment() != null
+                    || (port != -1 && (port < 1 || port > 65535))) {
+                return false;
+            }
+            if ("wss".equals(scheme)) {
+                return true;
+            }
+            return "ws".equals(scheme)
+                    && ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host));
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
     static boolean isValidRelaySecretHex(String secretHex) {
         if (secretHex == null) {
             return false;
@@ -420,12 +446,13 @@ final class ChaosConfigStore {
             String url = obj.optString("relay_ws_url", "").trim();
             if (url.isEmpty()) {
                 String httpUrl = obj.optString("relay_http_url", "").trim();
-                if (httpUrl.startsWith("https://")) {
+                String httpLower = httpUrl.toLowerCase(Locale.ROOT);
+                if (httpLower.startsWith("https://") && httpUrl.indexOf('?') < 0 && httpUrl.indexOf('#') < 0) {
                     url = "wss://" + httpUrl.substring("https://".length()).replaceAll("/+$", "") + "/ws";
                 }
             }
             String sec = obj.optString("relay_secret_hex", "").trim();
-            if (url.isEmpty() || !isValidRelaySecretHex(sec)) {
+            if (!isValidRelayWsUrl(url) || !isValidRelaySecretHex(sec)) {
                 return false;
             }
             final boolean keyPresent = obj.has("e2ee_master_key_hex");

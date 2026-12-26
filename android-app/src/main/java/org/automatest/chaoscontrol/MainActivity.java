@@ -689,27 +689,43 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     static String resolveRelayHttpBaseUrl(String rawWsUrl) {
         if (rawWsUrl == null) return "";
         String clean = rawWsUrl.trim();
+        String lower = clean.toLowerCase(Locale.ROOT);
+        String wsCandidate;
+        boolean tls;
+        if (lower.startsWith("wss://")) {
+            wsCandidate = clean;
+            tls = true;
+        } else if (lower.startsWith("ws://")) {
+            wsCandidate = clean;
+            tls = false;
+        } else if (lower.startsWith("https://")) {
+            wsCandidate = "wss://" + clean.substring("https://".length());
+            tls = true;
+        } else if (lower.startsWith("http://")) {
+            wsCandidate = "ws://" + clean.substring("http://".length());
+            tls = false;
+        } else {
+            return "";
+        }
+        if (!ChaosConfigStore.isValidRelayWsUrl(wsCandidate)) {
+            return "";
+        }
         int qIdx = clean.indexOf('?');
         if (qIdx >= 0) {
             clean = clean.substring(0, qIdx);
         }
-        if (clean.startsWith("wss://")) {
-            clean = "https://" + clean.substring("wss://".length());
-        } else if (clean.startsWith("ws://")) {
-            clean = "http://" + clean.substring("ws://".length());
-        } else if (!clean.startsWith("https://") && !clean.startsWith("http://")) {
-            return "";
+        int schemeIdx = clean.indexOf("://");
+        String rest = clean.substring(schemeIdx + 3);
+        while (rest.endsWith("/")) {
+            rest = rest.substring(0, rest.length() - 1);
         }
-        while (clean.endsWith("/")) {
-            clean = clean.substring(0, clean.length() - 1);
+        if (rest.endsWith("/ws")) {
+            rest = rest.substring(0, rest.length() - "/ws".length());
         }
-        if (clean.endsWith("/ws")) {
-            clean = clean.substring(0, clean.length() - "/ws".length());
+        while (rest.endsWith("/")) {
+            rest = rest.substring(0, rest.length() - 1);
         }
-        while (clean.endsWith("/")) {
-            clean = clean.substring(0, clean.length() - 1);
-        }
-        return clean;
+        return (tls ? "https://" : "http://") + rest;
     }
 
     private String activeWsUrlCandidate() {
@@ -1162,8 +1178,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
         String url = wsUrlInput.getText().toString().trim();
         String sec = secretInput.getText().toString().trim();
-        if (!url.startsWith("wss://") && !url.startsWith("ws://127.0.0.1")) {
-            Toast.makeText(this, "Enter a valid wss:// Relay WebSocket URL", Toast.LENGTH_SHORT).show();
+        if (!ChaosConfigStore.isValidRelayWsUrl(url)) {
+            Toast.makeText(this, "Enter a valid wss:// (or loopback ws://) Relay WebSocket URL", Toast.LENGTH_SHORT).show();
             return;
         }
         if (!ChaosConfigStore.isValidRelaySecretHex(sec)) {

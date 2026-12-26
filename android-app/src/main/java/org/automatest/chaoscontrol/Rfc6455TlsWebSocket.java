@@ -60,21 +60,27 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
 
     public void connect(int connectTimeoutMs) throws IOException {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-        boolean tls = "wss".equals(scheme) || "https".equals(scheme);
+        boolean tls = "wss".equals(scheme);
         if (!tls && !"ws".equals(scheme)) {
             throw new IOException("Unsupported WebSocket scheme: " + scheme);
         }
         String host = uri.getHost();
-        if (host == null || host.isEmpty()) {
-            throw new IOException("Missing host in WebSocket URI: " + uri);
+        int rawPort = uri.getPort();
+        if (host == null || host.isEmpty() || uri.getRawUserInfo() != null
+                || uri.getRawFragment() != null
+                || (rawPort != -1 && (rawPort < 1 || rawPort > 65535))) {
+            throw new IOException("Invalid WebSocket URI: " + uri);
         }
         if (!tls && !("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))) {
             throw new IOException("Cleartext ws:// is forbidden for non-loopback hosts.");
         }
-        int port = uri.getPort() > 0 ? uri.getPort() : (tls ? 443 : 80);
+        int port = rawPort != -1 ? rawPort : (tls ? 443 : 80);
+        String socketHost = (host.startsWith("[") && host.endsWith("]") && host.length() > 2)
+                ? host.substring(1, host.length() - 1)
+                : host;
 
         Socket tcp = new Socket();
-        tcp.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+        tcp.connect(new InetSocketAddress(socketHost, port), connectTimeoutMs);
         tcp.setTcpNoDelay(true);
         tcp.setKeepAlive(true);
 
@@ -82,10 +88,10 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
             SSLSocketFactory factory = customSslFactory != null
                     ? customSslFactory
                     : (SSLSocketFactory) SSLSocketFactory.getDefault();
-            SSLSocket ssl = (SSLSocket) factory.createSocket(tcp, host, port, true);
+            SSLSocket ssl = (SSLSocket) factory.createSocket(tcp, socketHost, port, true);
             SSLParameters params = ssl.getSSLParameters();
-            if (!host.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) {
-                params.setServerNames(Collections.singletonList(new SNIHostName(host)));
+            if (!socketHost.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") && !socketHost.contains(":")) {
+                params.setServerNames(Collections.singletonList(new SNIHostName(socketHost)));
             }
             if (customSslFactory == null) {
                 params.setEndpointIdentificationAlgorithm("HTTPS");

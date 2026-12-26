@@ -91,6 +91,17 @@ class Pdca225RegressionTests(unittest.TestCase):
                         "    public Intent setAction(String action) { this.action = action; return this; }\n"
                         "}\n"
                     )
+                if rel == "org/json/JSONObject.java":
+                    content = content.replace(
+                        "public JSONObject(String raw) throws JSONException {}",
+                        (
+                            "public JSONObject(String raw) throws JSONException {\n"
+                            "        java.util.regex.Matcher m = java.util.regex.Pattern\n"
+                            "            .compile(\"\\\"([^\\\"]+)\\\"\\\\s*:\\\\s*\\\"([^\\\"]*)\\\"\").matcher(raw);\n"
+                            "        while (m.find()) map.put(m.group(1), m.group(2));\n"
+                            "    }"
+                        ),
+                    )
                 fp = stubs_dir / rel
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_text(content, encoding="utf-8")
@@ -165,8 +176,20 @@ public final class ReceiverHarness {
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, false, true, "wss://r.example.com/ws", sec), "invalid seal");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, false, "wss://r.example.com/ws", sec), "pref false");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "http://r.example.com/ws", sec), "http scheme");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "https://r.example.com/ws", sec), "https scheme");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://r.example.com/ws", sec), "non-loopback ws");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://127.0.0.1.evil.com/ws", sec), "spoof loopback");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://user@127.0.0.1:8080/ws", sec), "userinfo");
+        check(!PackageReplacedReceiver.hasValidRelayConfig("wss://r.example.com/ws\\r\\nX:1", sec), "embedded crlf in url");
+        check(!PackageReplacedReceiver.hasValidRelayConfig("ws://[::1]:8443/ws", sec), "ipv6 loopback ws");
+        check(!PackageReplacedReceiver.hasValidRelayConfig("wss://@r.example.com/ws", sec), "empty userinfo");
+        check(!PackageReplacedReceiver.hasValidRelayConfig("wss://r.example.com/ws#", sec), "empty fragment");
+        check(!PackageReplacedReceiver.hasValidRelayConfig("wss://r.example.com:65536/ws", sec), "port 65536");
+        check(PackageReplacedReceiver.hasValidRelayConfig("WSS://r.example.com/ws", sec), "uppercase WSS scheme");
+        check(PackageReplacedReceiver.hasValidRelayConfig("wss://[::1]/ws", sec), "ipv6 wss");
+        check(PackageReplacedReceiver.hasValidRelayConfig("wss://r.example.com:65535/ws", sec), "port 65535");
+        check(PackageReplacedReceiver.hasValidRelayConfig("  ws://localhost:8443/ws  ", sec), "trimmed localhost loopback");
+        check(PackageReplacedReceiver.hasValidRelayConfig("ws://127.0.0.1:8443/ws?foo=bar", sec), "loopback with query");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws", "short"), "short secret");
         check(ChaosConfigStore.MIN_RELAY_SECRET_HEX_LENGTH == 32, "unified min secret length 32");
         check(!ChaosConfigStore.isValidRelaySecretHex(null), "null secret");
@@ -226,6 +249,17 @@ public final class ReceiverHarness {
         int idxSec = orderedCtx.prefs.applyOrder.indexOf("secret_hex");
         int idxEnabled = orderedCtx.prefs.applyOrder.indexOf(ChaosConfigStore.KEY_RELAY_ENABLED);
         check(idxUrl >= 0 && idxSec >= 0 && idxEnabled > idxUrl && idxEnabled > idxSec, "updateConnection must apply before relay_enabled=true");
+
+        // ChaosConfigStore.importVaultJson parity: reject cleartext non-loopback ws:// and bad relay_http_url.
+        FakeContext vaultCtx = new FakeContext();
+        ChaosConfigStore vaultStore = new ChaosConfigStore(vaultCtx.prefs);
+        check(!vaultStore.importVaultJson("{\\"relay_ws_url\\":\\"ws://attacker.example/ws\\",\\"relay_secret_hex\\":\\"" + sec + "\\"}"), "vault rejects non-loopback ws");
+        check(!vaultStore.importVaultJson("{\\"relay_ws_url\\":\\"wss://r.example.com/ws#frag\\",\\"relay_secret_hex\\":\\"" + sec + "\\"}"), "vault rejects fragment");
+        check(!vaultStore.importVaultJson("{\\"relay_http_url\\":\\"https://r.example.com?x=1\\",\\"relay_secret_hex\\":\\"" + sec + "\\"}"), "vault rejects query in relay_http_url");
+        check(vaultStore.importVaultJson("{\\"relay_http_url\\":\\"HTTPS://r.example.com/\\",\\"relay_secret_hex\\":\\"" + sec + "\\"}"), "vault accepts uppercase HTTPS relay_http_url");
+        check("wss://r.example.com/ws".equals(vaultStore.wsUrl()), "vault normalizes relay_http_url to wss://.../ws");
+        check(ChaosConfigStore.isValidRelayWsUrl("wss://r.example.com/ws"), "isValidRelayWsUrl accepts wss");
+        check(!ChaosConfigStore.isValidRelayWsUrl("ws://attacker.example/ws"), "isValidRelayWsUrl rejects non-loopback ws");
 
         PackageReplacedReceiver rx = new PackageReplacedReceiver();
         FakeContext ctx = new FakeContext();
@@ -319,7 +353,7 @@ public final class ReceiverHarness {
             self.assertEqual(_compile_and_run(True, False, "sealed_valid"), "SEALED_VALID_OK")
 
         # Verify ChaosRelayService persists relay_enabled via generation-guarded transitions
-        # and all Android relay secret checks share ChaosConfigStore.isValidRelaySecretHex.
+        # and all Android relay URL/secret checks share canonical validators.
         import re as _re
         svc_src = (pkg_dir / "ChaosRelayService.java").read_text(encoding="utf-8")
         ma_src = (pkg_dir / "MainActivity.java").read_text(encoding="utf-8")
@@ -329,8 +363,17 @@ public final class ReceiverHarness {
         self.assertIn("cfg.setRelayEnabled(true)", svc_src)
         self.assertIn("ChaosConfigStore.get(this).setRelayEnabled(false);", svc_src)
         self.assertIn("cfg.setRelayEnabled(false)", svc_src)
-        self.assertIn("ChaosConfigStore.isValidRelaySecretHex(secret)", svc_src)
-        self.assertIn("ChaosConfigStore.isValidRelaySecretHex(sec)", rx_src)
+        self.assertIn("PackageReplacedReceiver.hasValidRelayConfig(url, secret)", svc_src)
+        self.assertNotIn("url.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)", svc_src)
+        self.assertIn("ChaosConfigStore.isValidRelayWsUrl(url)", ma_src)
+        self.assertNotIn('url.startsWith("wss://")', ma_src)
+        self.assertIn("ChaosConfigStore.isValidRelayWsUrl(wsCandidate)", ma_src)
+        self.assertIn("clean.toLowerCase(Locale.ROOT)", ma_src)
+        ws_src = (pkg_dir / "Rfc6455TlsWebSocket.java").read_text(encoding="utf-8")
+        self.assertIn('!socketHost.contains(":")', ws_src)
+        self.assertIn('host.startsWith("[") && host.endsWith("]")', ws_src)
+        self.assertIn("ChaosConfigStore.isValidRelayWsUrl(wsUrl)", rx_src)
+        self.assertIn("ChaosConfigStore.isValidRelaySecretHex(secretHex)", rx_src)
         self.assertIn("PackageReplacedReceiver.hasValidRelayConfig(ws, sec)", ma_src)
         self.assertNotIn("secret.length() < 16", svc_src)
         self.assertNotIn("secret.length() < 16", ma_src)

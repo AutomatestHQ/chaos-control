@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Standalone stdlib CI validator for Caliber Design System v2.0 theme compliance."""
+"""Standalone stdlib + JDK 17 AST CI validator for Caliber Design System v2.0 theme compliance."""
 
 from __future__ import annotations
 
+import atexit
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -17,7 +22,7 @@ FORBIDDEN_HEXES = (
     "0EA5E9", "14B8A6", "111827",
 )
 _HEX_TOKEN_RE = re.compile(
-    r"(?:#([0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{3})\b|0[xX](?:[0-9A-Fa-f]{2})?([0-9A-Fa-f]{6})\b)"
+    r"(?:#([0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{3})\b|0[xX]([0-9A-Fa-f](?:_?[0-9A-Fa-f]){5,7})\b)"
 )
 _COLOR_RGB_RE = re.compile(
     r"(?:Color\.(?:argb\(\s*(?:0[xX][0-9A-Fa-f]+|\d+)\s*,\s*|rgb\(\s*)|(?<![A-Za-z0-9_])rgb\(\s*)"
@@ -25,251 +30,1026 @@ _COLOR_RGB_RE = re.compile(
 )
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 
+_AST_HELPER_JAVA = r"""
+import com.sun.source.tree.*;
+import com.sun.source.util.JavacTask;
+import com.sun.source.util.TreeScanner;
 
-def _strip_java_comments_and_strings(src: str) -> str:
-    """Single-pass lexer replacing Java comments and string/char literals with neutral tokens."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            i += 2
-            while i < n and src[i] != "\n":
-                i += 1
-        elif ch == "/" and nxt == "*":
-            i += 2
-            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
-                if src[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i += 2
-            out.append(" ")
-        elif src.startswith('"""', i):
-            i += 3
-            while i < n:
-                if src[i] == "\\":
-                    i += 2
-                    continue
-                if src.startswith('"""', i):
-                    i += 3
-                    break
-                if src[i] == "\n":
-                    out.append("\n")
-                i += 1
-            out.append('""')
-        elif ch in ('"', "'"):
-            quote = ch
-            i += 1
-            while i < n:
-                cur = src[i]
-                if cur == "\\":
-                    i += 2
-                    continue
-                if cur == quote:
-                    i += 1
-                    break
-                i += 1
-            out.append(quote + quote)
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.*;
+import javax.lang.model.element.Modifier;
+import javax.lang.model.type.TypeKind;
+import javax.tools.Diagnostic;
+import javax.tools.DiagnosticCollector;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.ToolProvider;
+
+public final class CaliberThemeAstCheck {
+    private static final Set<String> SAFE_DRAWABLE_SETTERS = Set.of("setColor", "setCornerRadius");
+
+    private static final String[] PALETTE_FIELD_NAMES = {
+        "dark", "bgPage", "bgCard", "bgInput", "bgConsole", "border",
+        "textPrimary", "textSecondary", "accentPrimary", "accentOnPrimary",
+        "pillOkBg", "pillOkFg", "pillWarnBg", "pillWarnFg", "pillErrBg", "pillErrFg",
+        "consoleFg", "btnSecondaryBg", "btnSecondaryStroke", "btnSecondaryFg",
+        "ctBtnBg", "ctBtnStroke", "ctBtnFg",
+        "hudPillBg", "hudPillFg", "hudLabelStroke"
+    };
+
+    private static String sanitizeMsg(String msg) {
+        if (msg == null) {
+            return "unknown error";
+        }
+        StringBuilder sb = new StringBuilder(msg.length());
+        for (int i = 0; i < msg.length(); i++) {
+            char c = msg.charAt(i);
+            if (c < 0x20 || c == 0x7F || c == '\u0085' || c == '\u2028' || c == '\u2029') {
+                sb.append(' ');
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static final class DrawableState {
+        boolean strokeValid;
+        String darkToken;
+        boolean tainted;
+    }
+
+    private static final class MethodState {
+        final String targetParam;
+        final String palParam;
+        final Set<String> allowedTokens;
+        final Set<String> declaredNames = new HashSet<>();
+        final Map<String, DrawableState> drawables = new HashMap<>();
+        final Map<String, String> colorBindings = new HashMap<>();
+        int attachCount;
+        String attachedVar;
+        String attachedToken;
+
+        MethodState(String targetParam, String palParam, Set<String> allowedTokens) {
+            this.targetParam = targetParam;
+            this.palParam = palParam;
+            this.allowedTokens = allowedTokens;
+            this.declaredNames.add(targetParam);
+            this.declaredNames.add(palParam);
+        }
+
+        void invalidateDrawable(DrawableState ds, String name) {
+            ds.strokeValid = false;
+            ds.darkToken = null;
+            if (name.equals(attachedVar)) {
+                attachedToken = null;
+            }
+        }
+    }
+
+    private static final class CheckFailure extends RuntimeException {
+        CheckFailure(String message) {
+            super(message);
+        }
+    }
+
+    private static CompilationUnitTree parseFile(
+            JavaCompiler compiler, StandardJavaFileManager fm, Path file) throws IOException {
+        DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+        Iterable<? extends JavaFileObject> units = fm.getJavaFileObjectsFromPaths(List.of(file));
+        JavacTask task = (JavacTask) compiler.getTask(
+                null, fm, diags, List.of("--release", "17", "-encoding", "UTF-8"), null, units);
+        Iterable<? extends CompilationUnitTree> parsed = task.parse();
+        List<CompilationUnitTree> list = new ArrayList<>();
+        for (CompilationUnitTree cu : parsed) {
+            list.add(cu);
+        }
+        for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
+            if (d.getKind() == Diagnostic.Kind.ERROR) {
+                throw new CheckFailure("Java parse error at line " + d.getLineNumber() + ": " + d.getMessage(Locale.ROOT));
+            }
+        }
+        if (list.size() != 1) {
+            throw new CheckFailure("Expected 1 compilation unit, got " + list.size());
+        }
+        return list.get(0);
+    }
+
+    private static ClassTree findUniqueTopLevelClass(CompilationUnitTree cu, String name) {
+        ClassTree match = null;
+        for (Tree decl : cu.getTypeDecls()) {
+            if (decl instanceof ClassTree) {
+                ClassTree ct = (ClassTree) decl;
+                if (ct.getKind() == Tree.Kind.CLASS && name.equals(ct.getSimpleName().toString())) {
+                    if (match != null) {
+                        throw new CheckFailure("Duplicate top-level class " + name);
+                    }
+                    match = ct;
+                }
+            }
+        }
+        if (match == null) {
+            throw new CheckFailure("Missing top-level class " + name);
+        }
+        return match;
+    }
+
+    private static String treeName(Tree t) {
+        if (t instanceof IdentifierTree) {
+            return ((IdentifierTree) t).getName().toString();
+        }
+        if (t instanceof MemberSelectTree) {
+            MemberSelectTree ms = (MemberSelectTree) t;
+            String expr = treeName(ms.getExpression());
+            return expr == null ? null : expr + "." + ms.getIdentifier().toString();
+        }
+        return null;
+    }
+
+    private static boolean typeMatches(Tree typeTree, String simple, String qualified) {
+        String name = treeName(typeTree);
+        return simple.equals(name) || qualified.equals(name);
+    }
+
+    private static MethodTree findUniqueMethod(
+            ClassTree ct, String methodName, List<String[]> paramTypes, boolean requireStatic) {
+        MethodTree match = null;
+        for (Tree member : ct.getMembers()) {
+            if (!(member instanceof MethodTree)) {
+                continue;
+            }
+            MethodTree mt = (MethodTree) member;
+            if (!methodName.equals(mt.getName().toString())) {
+                continue;
+            }
+            if (requireStatic && !mt.getModifiers().getFlags().contains(Modifier.STATIC)) {
+                continue;
+            }
+            List<? extends VariableTree> params = mt.getParameters();
+            if (params.size() != paramTypes.size()) {
+                continue;
+            }
+            boolean ok = true;
+            for (int i = 0; i < params.size(); i++) {
+                if (!typeMatches(params.get(i).getType(), paramTypes.get(i)[0], paramTypes.get(i)[1])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) {
+                continue;
+            }
+            if (match != null) {
+                throw new CheckFailure("Duplicate/ambiguous method " + ct.getSimpleName() + "." + methodName);
+            }
+            match = mt;
+        }
+        if (match == null) {
+            throw new CheckFailure("Missing method " + ct.getSimpleName() + "." + methodName);
+        }
+        return match;
+    }
+
+    private static ExpressionTree unwrapParens(ExpressionTree expr) {
+        ExpressionTree cur = expr;
+        while (cur instanceof ParenthesizedTree) {
+            cur = ((ParenthesizedTree) cur).getExpression();
+        }
+        return cur;
+    }
+
+    private static boolean isDarkFlagExpr(ExpressionTree expr, String palParam) {
+        ExpressionTree e = unwrapParens(expr);
+        if (e instanceof MemberSelectTree) {
+            MemberSelectTree ms = (MemberSelectTree) e;
+            return palParam.equals(treeName(ms.getExpression()))
+                    && "dark".equals(ms.getIdentifier().toString());
+        }
+        return false;
+    }
+
+    private static boolean isTrueLiteral(ExpressionTree expr) {
+        ExpressionTree e = unwrapParens(expr);
+        return e instanceof LiteralTree
+                && e.getKind() == Tree.Kind.BOOLEAN_LITERAL
+                && Boolean.TRUE.equals(((LiteralTree) e).getValue());
+    }
+
+    private static boolean isDarkCondition(ExpressionTree expr, String palParam) {
+        return isDarkFlagExpr(expr, palParam) || isTrueLiteral(expr);
+    }
+
+    private static boolean isNewGradientDrawable(ExpressionTree expr) {
+        ExpressionTree e = unwrapParens(expr);
+        if (!(e instanceof NewClassTree)) {
+            return false;
+        }
+        NewClassTree nc = (NewClassTree) e;
+        return nc.getClassBody() == null
+                && nc.getEnclosingExpression() == null
+                && nc.getArguments().isEmpty()
+                && typeMatches(
+                        nc.getIdentifier(),
+                        "GradientDrawable",
+                        "android.graphics.drawable.GradientDrawable");
+    }
+
+    private static boolean isGradientDrawableType(Tree t, ExpressionTree init) {
+        if (t == null) {
+            // In JDK 17 JavacTask.parse(), local `var` declarations have getType() == null.
+            return init != null && isNewGradientDrawable(init);
+        }
+        return typeMatches(t, "GradientDrawable", "android.graphics.drawable.GradientDrawable");
+    }
+
+    private static boolean isIntType(Tree t) {
+        return t instanceof PrimitiveTypeTree
+                && ((PrimitiveTypeTree) t).getPrimitiveTypeKind() == TypeKind.INT;
+    }
+
+    private static boolean isPositiveStrokeWidth(ExpressionTree expr) {
+        ExpressionTree e = unwrapParens(expr);
+        if (e instanceof LiteralTree) {
+            Tree.Kind kind = e.getKind();
+            if (kind == Tree.Kind.INT_LITERAL
+                    || kind == Tree.Kind.LONG_LITERAL
+                    || kind == Tree.Kind.FLOAT_LITERAL
+                    || kind == Tree.Kind.DOUBLE_LITERAL) {
+                Object val = ((LiteralTree) e).getValue();
+                if (val instanceof Number) {
+                    double d = ((Number) val).doubleValue();
+                    return Double.isFinite(d) && d >= 1.0;
+                }
+            }
+            return false;
+        }
+        if (e instanceof MethodInvocationTree) {
+            MethodInvocationTree mi = (MethodInvocationTree) e;
+            String sel = treeName(mi.getMethodSelect());
+            List<? extends ExpressionTree> args = mi.getArguments();
+            if ("Math.max".equals(sel) || "java.lang.Math.max".equals(sel)) {
+                if (args.size() == 2) {
+                    return isPositiveStrokeWidth(args.get(0)) || isPositiveStrokeWidth(args.get(1));
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String resolveDarkColorToken(ExpressionTree expr, MethodState st) {
+        ExpressionTree e = unwrapParens(expr);
+        if (e instanceof MemberSelectTree) {
+            MemberSelectTree ms = (MemberSelectTree) e;
+            if (st.palParam.equals(treeName(ms.getExpression()))) {
+                String field = ms.getIdentifier().toString();
+                if (st.allowedTokens.contains(field)) {
+                    return field;
+                }
+            }
+            return null;
+        }
+        if (e instanceof ConditionalExpressionTree) {
+            ConditionalExpressionTree ce = (ConditionalExpressionTree) e;
+            if (isDarkCondition(ce.getCondition(), st.palParam)) {
+                return resolveDarkColorToken(ce.getTrueExpression(), st);
+            }
+            return null;
+        }
+        if (e instanceof IdentifierTree) {
+            return st.colorBindings.get(((IdentifierTree) e).getName().toString());
+        }
+        return null;
+    }
+
+    private static void checkNoMathShadow(CompilationUnitTree cu) {
+        for (ImportTree imp : cu.getImports()) {
+            String qn = imp.getQualifiedIdentifier().toString();
+            if (imp.isStatic()) {
+                if (qn.endsWith(".Math.*") && !"java.lang.Math.*".equals(qn)) {
+                    throw new CheckFailure("Static import shadowing java.lang.Math disallowed: " + qn);
+                }
+                if ("Math".equals(qn) || (qn.endsWith(".Math") && !"java.lang.Math".equals(qn))) {
+                    throw new CheckFailure("Static import shadowing Math disallowed: " + qn);
+                }
+            } else if ("Math".equals(qn) || (qn.endsWith(".Math") && !"java.lang.Math".equals(qn))) {
+                throw new CheckFailure("Import shadowing java.lang.Math disallowed: " + qn);
+            }
+        }
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitClass(ClassTree t, Void p) {
+                if ("Math".equals(t.getSimpleName().toString())) {
+                    throw new CheckFailure("Shadowing of java.lang.Math class disallowed");
+                }
+                return super.visitClass(t, p);
+            }
+
+            @Override
+            public Void visitVariable(VariableTree t, Void p) {
+                if ("Math".equals(t.getName().toString())) {
+                    throw new CheckFailure("Shadowing of java.lang.Math variable disallowed");
+                }
+                return super.visitVariable(t, p);
+            }
+        }.scan(cu, null);
+    }
+
+    private static boolean isAllowedTargetMethod(String mName, int argCount) {
+        return ("getContext".equals(mName) && argCount == 0)
+                || ("setTextColor".equals(mName) && argCount == 1);
+    }
+
+    private static boolean isIncOrDec(Tree.Kind kind) {
+        return kind == Tree.Kind.PREFIX_INCREMENT
+                || kind == Tree.Kind.POSTFIX_INCREMENT
+                || kind == Tree.Kind.PREFIX_DECREMENT
+                || kind == Tree.Kind.POSTFIX_DECREMENT;
+    }
+
+    private static String rootIdent(ExpressionTree expr) {
+        ExpressionTree e = unwrapParens(expr);
+        if (e instanceof IdentifierTree) {
+            return ((IdentifierTree) e).getName().toString();
+        }
+        if (e instanceof MemberSelectTree) {
+            return rootIdent(((MemberSelectTree) e).getExpression());
+        }
+        if (e instanceof ArrayAccessTree) {
+            return rootIdent(((ArrayAccessTree) e).getExpression());
+        }
+        return null;
+    }
+
+    private static void scanSubExpr(Tree node, MethodState st) {
+        if (node == null) {
+            return;
+        }
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitLambdaExpression(LambdaExpressionTree t, Void p) {
+                throw new CheckFailure("Lambda disallowed inside dark stroke method");
+            }
+
+            @Override
+            public Void visitNewClass(NewClassTree t, Void p) {
+                if (t.getClassBody() != null) {
+                    throw new CheckFailure("Anonymous class disallowed inside dark stroke method");
+                }
+                return super.visitNewClass(t, p);
+            }
+
+            @Override
+            public Void visitAssignment(AssignmentTree t, Void p) {
+                String root = rootIdent(t.getVariable());
+                if (root != null && st.declaredNames.contains(root)) {
+                    throw new CheckFailure("Mutation of tracked variable " + root);
+                }
+                return super.visitAssignment(t, p);
+            }
+
+            @Override
+            public Void visitCompoundAssignment(CompoundAssignmentTree t, Void p) {
+                String root = rootIdent(t.getVariable());
+                if (root != null && st.declaredNames.contains(root)) {
+                    throw new CheckFailure("Compound mutation of tracked variable " + root);
+                }
+                return super.visitCompoundAssignment(t, p);
+            }
+
+            @Override
+            public Void visitUnary(UnaryTree t, Void p) {
+                if (isIncOrDec(t.getKind())) {
+                    String root = rootIdent(t.getExpression());
+                    if (root != null && st.declaredNames.contains(root)) {
+                        throw new CheckFailure("Inc/dec mutation of tracked variable " + root);
+                    }
+                }
+                return super.visitUnary(t, p);
+            }
+
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree t, Void p) {
+                if (t.getMethodSelect() instanceof MemberSelectTree) {
+                    MemberSelectTree ms = (MemberSelectTree) t.getMethodSelect();
+                    String recv = treeName(ms.getExpression());
+                    String mName = ms.getIdentifier().toString();
+                    if (recv != null && st.targetParam.equals(recv)) {
+                        if (!isAllowedTargetMethod(mName, t.getArguments().size())) {
+                            throw new CheckFailure("Disallowed method call on " + recv + "." + mName);
+                        }
+                        scan(t.getArguments(), p);
+                        return null;
+                    }
+                    if (recv != null && st.drawables.containsKey(recv)) {
+                        throw new CheckFailure("Drawable call disallowed in sub-expression: " + recv + "." + mName);
+                    }
+                    // Only field reads on palParam are exempted (in visitMemberSelect); any method call fails closed.
+                    scan(t.getArguments(), p);
+                    scan(ms.getExpression(), p);
+                    return null;
+                }
+                return super.visitMethodInvocation(t, p);
+            }
+
+            @Override
+            public Void visitMemberSelect(MemberSelectTree t, Void p) {
+                String recv = treeName(t.getExpression());
+                if (recv != null && st.palParam.equals(recv)) {
+                    // Pure palette field read is safe.
+                    return null;
+                }
+                return super.visitMemberSelect(t, p);
+            }
+
+            @Override
+            public Void visitIdentifier(IdentifierTree t, Void p) {
+                String name = t.getName().toString();
+                if (st.drawables.containsKey(name)) {
+                    DrawableState ds = st.drawables.get(name);
+                    ds.tainted = true;
+                    st.invalidateDrawable(ds, name);
+                    throw new CheckFailure("Drawable " + name + " escaped or aliased");
+                }
+                if (st.targetParam.equals(name) || st.palParam.equals(name)) {
+                    throw new CheckFailure("Parameter " + name + " escaped or aliased");
+                }
+                return null;
+            }
+        }.scan(node, null);
+    }
+
+    private static void execExprStmt(ExpressionTree expr, MethodState st, int ifDepth) {
+        if (expr instanceof MethodInvocationTree) {
+            MethodInvocationTree mi = (MethodInvocationTree) expr;
+            if (mi.getMethodSelect() instanceof MemberSelectTree) {
+                MemberSelectTree ms = (MemberSelectTree) mi.getMethodSelect();
+                String recv = treeName(ms.getExpression());
+                String method = ms.getIdentifier().toString();
+                List<? extends ExpressionTree> args = mi.getArguments();
+
+                if (recv != null && st.drawables.containsKey(recv)) {
+                    DrawableState ds = st.drawables.get(recv);
+                    for (ExpressionTree arg : args) {
+                        scanSubExpr(arg, st);
+                    }
+                    if ("setStroke".equals(method)) {
+                        if (args.size() == 2 && isPositiveStrokeWidth(args.get(0))) {
+                            String tok = resolveDarkColorToken(args.get(1), st);
+                            if (tok != null && !ds.tainted) {
+                                ds.strokeValid = true;
+                                ds.darkToken = tok;
+                                if (recv.equals(st.attachedVar)) {
+                                    st.attachedToken = tok;
+                                }
+                            } else {
+                                st.invalidateDrawable(ds, recv);
+                            }
+                        } else {
+                            st.invalidateDrawable(ds, recv);
+                        }
+                        return;
+                    }
+                    if (SAFE_DRAWABLE_SETTERS.contains(method) && args.size() == 1) {
+                        return;
+                    }
+                    ds.tainted = true;
+                    st.invalidateDrawable(ds, recv);
+                    throw new CheckFailure("Unsafe drawable method " + recv + "." + method);
+                }
+
+                if (recv != null && st.targetParam.equals(recv) && "setBackground".equals(method)) {
+                    if (ifDepth != 0) {
+                        throw new CheckFailure("setBackground must be unconditional");
+                    }
+                    st.attachCount++;
+                    if (st.attachCount != 1) {
+                        st.attachedToken = null;
+                        st.attachedVar = null;
+                        throw new CheckFailure("Expected exactly 1 setBackground call");
+                    }
+                    if (args.size() != 1) {
+                        throw new CheckFailure("setBackground must take 1 argument");
+                    }
+                    ExpressionTree arg0 = unwrapParens(args.get(0));
+                    if (!(arg0 instanceof IdentifierTree)) {
+                        throw new CheckFailure("setBackground argument must be a tracked drawable variable");
+                    }
+                    String dName = ((IdentifierTree) arg0).getName().toString();
+                    DrawableState ds = st.drawables.get(dName);
+                    if (ds == null || ds.tainted || !ds.strokeValid || ds.darkToken == null) {
+                        throw new CheckFailure("setBackground drawable lacks valid dark stroke");
+                    }
+                    st.attachedVar = dName;
+                    st.attachedToken = ds.darkToken;
+                    return;
+                }
+
+                if (recv != null && st.targetParam.equals(recv) && method.startsWith("setBackground")) {
+                    throw new CheckFailure("Unexpected background call " + recv + "." + method);
+                }
+            } else if (mi.getMethodSelect() instanceof IdentifierTree) {
+                throw new CheckFailure(
+                        "Unqualified helper call disallowed in dark stroke method: "
+                                + ((IdentifierTree) mi.getMethodSelect()).getName());
+            }
+            scanSubExpr(mi, st);
+            return;
+        }
+        if (expr instanceof AssignmentTree) {
+            AssignmentTree at = (AssignmentTree) expr;
+            String root = rootIdent(at.getVariable());
+            if (root != null && st.drawables.containsKey(root)) {
+                DrawableState ds = st.drawables.get(root);
+                ds.tainted = true;
+                st.invalidateDrawable(ds, root);
+                throw new CheckFailure("Reassignment of drawable " + root);
+            }
+            if (root != null && st.colorBindings.containsKey(root)) {
+                st.colorBindings.remove(root);
+                throw new CheckFailure("Reassignment of bound color variable " + root);
+            }
+            if (root != null && (st.targetParam.equals(root) || st.palParam.equals(root))) {
+                throw new CheckFailure("Reassignment of parameter " + root);
+            }
+            scanSubExpr(at.getVariable(), st);
+            scanSubExpr(at.getExpression(), st);
+            return;
+        }
+        if (expr instanceof CompoundAssignmentTree) {
+            CompoundAssignmentTree cat = (CompoundAssignmentTree) expr;
+            String root = rootIdent(cat.getVariable());
+            if (root != null && st.declaredNames.contains(root)) {
+                st.colorBindings.remove(root);
+                throw new CheckFailure("Compound mutation of tracked variable " + root);
+            }
+            scanSubExpr(cat.getVariable(), st);
+            scanSubExpr(cat.getExpression(), st);
+            return;
+        }
+        if (expr instanceof UnaryTree && isIncOrDec(expr.getKind())) {
+            UnaryTree ut = (UnaryTree) expr;
+            String root = rootIdent(ut.getExpression());
+            if (root != null && st.declaredNames.contains(root)) {
+                st.colorBindings.remove(root);
+                throw new CheckFailure("Inc/dec mutation of tracked variable " + root);
+            }
+            scanSubExpr(ut.getExpression(), st);
+            return;
+        }
+        throw new CheckFailure("Unsupported expression statement kind: " + expr.getKind());
+    }
+
+    private static void execStmt(
+            StatementTree stmt,
+            MethodState st,
+            int ifDepth,
+            Set<String> scopeDrawables,
+            Set<String> scopeColors) {
+        if (stmt instanceof EmptyStatementTree) {
+            return;
+        }
+        if (stmt instanceof BlockTree) {
+            Set<String> innerD = new HashSet<>();
+            Set<String> innerC = new HashSet<>();
+            for (StatementTree inner : ((BlockTree) stmt).getStatements()) {
+                execStmt(inner, st, ifDepth, innerD, innerC);
+            }
+            for (String d : innerD) {
+                st.drawables.remove(d);
+            }
+            for (String c : innerC) {
+                st.colorBindings.remove(c);
+            }
+            return;
+        }
+        if (stmt instanceof VariableTree) {
+            VariableTree vt = (VariableTree) stmt;
+            String name = vt.getName().toString();
+            if (st.declaredNames.contains(name)) {
+                throw new CheckFailure("Variable shadowing disallowed: " + name);
+            }
+            st.declaredNames.add(name);
+            ExpressionTree init = vt.getInitializer();
+            if (isGradientDrawableType(vt.getType(), init)) {
+                if (init != null && isNewGradientDrawable(init)) {
+                    st.drawables.put(name, new DrawableState());
+                    scopeDrawables.add(name);
+                    return;
+                }
+                if (init != null) {
+                    scanSubExpr(init, st);
+                }
+                return;
+            }
+            if (isIntType(vt.getType())) {
+                if (init != null) {
+                    scanSubExpr(init, st);
+                    String tok = resolveDarkColorToken(init, st);
+                    if (tok != null) {
+                        st.colorBindings.put(name, tok);
+                        scopeColors.add(name);
+                    }
+                }
+                return;
+            }
+            if (init != null) {
+                scanSubExpr(init, st);
+            }
+            return;
+        }
+        if (stmt instanceof IfTree) {
+            IfTree it = (IfTree) stmt;
+            if (it.getElseStatement() != null) {
+                throw new CheckFailure("else branch disallowed in dark stroke method");
+            }
+            if (!isDarkCondition(it.getCondition(), st.palParam)) {
+                throw new CheckFailure("Non-dark if condition disallowed in dark stroke method");
+            }
+            Set<String> innerD = new HashSet<>();
+            Set<String> innerC = new HashSet<>();
+            execStmt(it.getThenStatement(), st, ifDepth + 1, innerD, innerC);
+            for (String d : innerD) {
+                st.drawables.remove(d);
+            }
+            for (String c : innerC) {
+                st.colorBindings.remove(c);
+            }
+            return;
+        }
+        if (stmt instanceof ExpressionStatementTree) {
+            execExprStmt(((ExpressionStatementTree) stmt).getExpression(), st, ifDepth);
+            return;
+        }
+        throw new CheckFailure("Disallowed control-flow statement kind: " + stmt.getKind());
+    }
+
+    private static String verifyDarkStrokeMethod(
+            CompilationUnitTree cu,
+            String className,
+            String methodName,
+            String targetTypeSimple,
+            String targetTypeQualified,
+            Set<String> allowedTokens) {
+        checkNoMathShadow(cu);
+        ClassTree ct = findUniqueTopLevelClass(cu, className);
+        MethodTree mt = findUniqueMethod(
+                ct,
+                methodName,
+                List.of(
+                        new String[]{targetTypeSimple, targetTypeQualified},
+                        new String[]{"ThemePalette", "org.automatest.chaoscontrol.ThemePalette"}),
+                false);
+        BlockTree body = mt.getBody();
+        if (body == null) {
+            throw new CheckFailure("Method has no body: " + className + "." + methodName);
+        }
+        String targetParam = mt.getParameters().get(0).getName().toString();
+        String palParam = mt.getParameters().get(1).getName().toString();
+        MethodState st = new MethodState(targetParam, palParam, allowedTokens);
+        Set<String> rootD = new HashSet<>();
+        Set<String> rootC = new HashSet<>();
+        for (StatementTree stmt : body.getStatements()) {
+            execStmt(stmt, st, 0, rootD, rootC);
+        }
+        if (st.attachCount != 1 || st.attachedVar == null || st.attachedToken == null) {
+            throw new CheckFailure("Method does not unconditionally attach dark-stroked drawable");
+        }
+        DrawableState ds = st.drawables.get(st.attachedVar);
+        if (ds == null || ds.tainted || !ds.strokeValid) {
+            throw new CheckFailure("Attached drawable invalid at method exit");
+        }
+        return st.attachedToken;
+    }
+
+    private static boolean isPrimitiveKind(Tree t, TypeKind expected) {
+        return t instanceof PrimitiveTypeTree && ((PrimitiveTypeTree) t).getPrimitiveTypeKind() == expected;
+    }
+
+    private static void verifyPaletteStructure(ClassTree ct) {
+        Map<String, VariableTree> instanceFields = new HashMap<>();
+        MethodTree ctor = null;
+        for (Tree member : ct.getMembers()) {
+            if (member instanceof VariableTree) {
+                VariableTree vt = (VariableTree) member;
+                Set<Modifier> mods = vt.getModifiers().getFlags();
+                if (!mods.contains(Modifier.STATIC)) {
+                    String fName = vt.getName().toString();
+                    if (!mods.contains(Modifier.FINAL)) {
+                        throw new CheckFailure("ThemePalette field must be final: " + fName);
+                    }
+                    if (instanceFields.put(fName, vt) != null) {
+                        throw new CheckFailure("Duplicate ThemePalette field: " + fName);
+                    }
+                }
+            } else if (member instanceof MethodTree && ((MethodTree) member).getReturnType() == null) {
+                if (ctor != null) {
+                    throw new CheckFailure("Duplicate ThemePalette constructor");
+                }
+                ctor = (MethodTree) member;
+            }
+        }
+        if (instanceFields.size() != PALETTE_FIELD_NAMES.length) {
+            throw new CheckFailure("ThemePalette must declare exactly 26 final instance fields");
+        }
+        for (int i = 0; i < PALETTE_FIELD_NAMES.length; i++) {
+            String fName = PALETTE_FIELD_NAMES[i];
+            VariableTree f = instanceFields.get(fName);
+            TypeKind expectKind = (i == 0) ? TypeKind.BOOLEAN : TypeKind.INT;
+            if (f == null || !isPrimitiveKind(f.getType(), expectKind)) {
+                throw new CheckFailure("ThemePalette field " + fName + " missing or wrong type");
+            }
+        }
+        if (ctor == null || ctor.getBody() == null) {
+            throw new CheckFailure("Missing ThemePalette constructor");
+        }
+        List<? extends VariableTree> params = ctor.getParameters();
+        List<? extends StatementTree> stmts = ctor.getBody().getStatements();
+        if (params.size() != 26 || stmts.size() != 26) {
+            throw new CheckFailure("ThemePalette constructor must have 26 params and 26 direct field assignments");
+        }
+        for (int i = 0; i < 26; i++) {
+            String expectedName = PALETTE_FIELD_NAMES[i];
+            TypeKind expectKind = (i == 0) ? TypeKind.BOOLEAN : TypeKind.INT;
+            VariableTree param = params.get(i);
+            String pName = param.getName().toString();
+            if (!expectedName.equals(pName) || !isPrimitiveKind(param.getType(), expectKind)) {
+                throw new CheckFailure("ThemePalette constructor param " + i + " must be " + expectKind + " " + expectedName);
+            }
+            StatementTree st = stmts.get(i);
+            if (!(st instanceof ExpressionStatementTree)
+                    || !(((ExpressionStatementTree) st).getExpression() instanceof AssignmentTree)) {
+                throw new CheckFailure("ThemePalette constructor statement " + i + " must be field assignment");
+            }
+            AssignmentTree at = (AssignmentTree) ((ExpressionStatementTree) st).getExpression();
+            ExpressionTree lhs = unwrapParens(at.getVariable());
+            ExpressionTree rhs = unwrapParens(at.getExpression());
+            boolean lhsOk = lhs instanceof MemberSelectTree
+                    && "this".equals(treeName(((MemberSelectTree) lhs).getExpression()))
+                    && expectedName.equals(((MemberSelectTree) lhs).getIdentifier().toString());
+            boolean rhsOk = rhs instanceof IdentifierTree
+                    && expectedName.equals(((IdentifierTree) rhs).getName().toString());
+            if (!lhsOk || !rhsOk) {
+                throw new CheckFailure("ThemePalette constructor arg " + i + " (" + expectedName + ") must assign verbatim");
+            }
+        }
+    }
+
+    private static void inspectPalette(CompilationUnitTree cu) {
+        for (ImportTree imp : cu.getImports()) {
+            String qn = imp.getQualifiedIdentifier().toString();
+            if (qn.startsWith("android.")) {
+                System.out.println("PALETTE_ANDROID_IMPORT:" + sanitizeMsg(qn));
+            }
+        }
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitCompilationUnit(CompilationUnitTree node, Void p) {
+                scan(node.getTypeDecls(), p);
+                return null;
+            }
+
+            @Override
+            public Void visitMemberSelect(MemberSelectTree node, Void p) {
+                String root = rootIdent(node);
+                if ("android".equals(root)) {
+                    String qn = treeName(node);
+                    System.out.println("PALETTE_ANDROID_IMPORT:" + sanitizeMsg(qn == null ? "android.*" : qn));
+                    return null;
+                }
+                return super.visitMemberSelect(node, p);
+            }
+        }.scan(cu, null);
+        ClassTree ct = findUniqueTopLevelClass(cu, "ThemePalette");
+        verifyPaletteStructure(ct);
+        for (String[] spec : new String[][]{{"dark", "true"}, {"light", "false"}}) {
+            String fn = spec[0];
+            boolean expectDark = Boolean.parseBoolean(spec[1]);
+            try {
+                MethodTree mt = findUniqueMethod(ct, fn, List.of(), true);
+                if (mt.getBody() == null || mt.getBody().getStatements().size() != 1) {
+                    throw new CheckFailure(fn + "() must contain a single return statement");
+                }
+                StatementTree st = mt.getBody().getStatements().get(0);
+                if (!(st instanceof ReturnTree)) {
+                    throw new CheckFailure(fn + "() must return new ThemePalette(...)");
+                }
+                ExpressionTree ret = unwrapParens(((ReturnTree) st).getExpression());
+                if (!(ret instanceof NewClassTree)) {
+                    throw new CheckFailure(fn + "() return expression must be new ThemePalette(...)");
+                }
+                NewClassTree nc = (NewClassTree) ret;
+                if (nc.getClassBody() != null || !"ThemePalette".equals(treeName(nc.getIdentifier()))) {
+                    throw new CheckFailure(fn + "() must construct ThemePalette directly");
+                }
+                List<? extends ExpressionTree> args = nc.getArguments();
+                if (args.size() != 26) {
+                    throw new CheckFailure(fn + "() expected 26 constructor args, got " + args.size());
+                }
+                ExpressionTree flag = unwrapParens(args.get(0));
+                if (!(flag instanceof LiteralTree)
+                        || flag.getKind() != Tree.Kind.BOOLEAN_LITERAL
+                        || !Boolean.valueOf(expectDark).equals(((LiteralTree) flag).getValue())) {
+                    throw new CheckFailure(fn + "() dark boolean flag must be " + expectDark);
+                }
+                List<String> tokens = new ArrayList<>(25);
+                for (int i = 1; i < 26; i++) {
+                    ExpressionTree tokExpr = unwrapParens(args.get(i));
+                    if (!(tokExpr instanceof LiteralTree) || tokExpr.getKind() != Tree.Kind.INT_LITERAL) {
+                        throw new CheckFailure(fn + "() arg " + i + " must be an int literal");
+                    }
+                    int val = ((Number) ((LiteralTree) tokExpr).getValue()).intValue();
+                    tokens.add(String.format(Locale.ROOT, "%08X", val));
+                }
+                System.out.println("PALETTE_" + fn.toUpperCase(Locale.ROOT) + ":" + String.join(",", tokens));
+            } catch (CheckFailure cf) {
+                System.out.println("PALETTE_ERR:" + sanitizeMsg(cf.getMessage()));
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length == 0 || (args.length % 2) != 0) {
+            System.err.println("Invalid arguments: expected pairs of --palette|--guide|--main <path>");
+            System.exit(2);
+        }
+        String palettePath = null;
+        String guidePath = null;
+        String mainPath = null;
+        for (int i = 0; i < args.length; i += 2) {
+            if ("--palette".equals(args[i])) {
+                if (palettePath != null) {
+                    System.err.println("Duplicate flag: --palette");
+                    System.exit(2);
+                }
+                palettePath = args[i + 1];
+            } else if ("--guide".equals(args[i])) {
+                if (guidePath != null) {
+                    System.err.println("Duplicate flag: --guide");
+                    System.exit(2);
+                }
+                guidePath = args[i + 1];
+            } else if ("--main".equals(args[i])) {
+                if (mainPath != null) {
+                    System.err.println("Duplicate flag: --main");
+                    System.exit(2);
+                }
+                mainPath = args[i + 1];
+            } else {
+                System.err.println("Unknown flag: " + sanitizeMsg(args[i]));
+                System.exit(2);
+            }
+        }
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) {
+            System.err.println("System JavaCompiler unavailable");
+            System.exit(2);
+        }
+        try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, Locale.ROOT, StandardCharsets.UTF_8)) {
+            if (palettePath != null) {
+                try {
+                    inspectPalette(parseFile(compiler, fm, Path.of(palettePath)));
+                } catch (CheckFailure cf) {
+                    System.out.println("PALETTE_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+            }
+            if (guidePath != null) {
+                try {
+                    String tok = verifyDarkStrokeMethod(
+                            parseFile(compiler, fm, Path.of(guidePath)),
+                            "ChaosGuideOverlayManager",
+                            "styleStopPill",
+                            "TextView",
+                            "android.widget.TextView",
+                            Set.of("hudLabelStroke"));
+                    System.out.println("GUIDE_OK:" + tok);
+                } catch (CheckFailure cf) {
+                    System.out.println("GUIDE_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+            }
+            if (mainPath != null) {
+                try {
+                    String tok = verifyDarkStrokeMethod(
+                            parseFile(compiler, fm, Path.of(mainPath)),
+                            "MainActivity",
+                            "stylePrimaryButton",
+                            "Button",
+                            "android.widget.Button",
+                            Set.of("border", "accentOnPrimary"));
+                    System.out.println("MAIN_OK:" + tok);
+                } catch (CheckFailure cf) {
+                    System.out.println("MAIN_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+            }
+        }
+    }
+}
+"""
+
+_AST_LOCK = threading.Lock()
+_AST_DIR: tempfile.TemporaryDirectory[str] | None = None
+_AST_JAVA_BIN: str | None = None
+_AST_ATEXIT_REGISTERED = False
 
 
-def _extract_java_method_body(src: str, signature_re: str) -> str | None:
-    clean = _strip_java_comments_and_strings(src)
-    m = re.search(signature_re, clean)
-    if not m:
-        return None
-    brace = clean.find("{", m.end() - 1)
-    if brace < 0:
-        return None
-    depth = 0
-    for idx in range(brace, len(clean)):
-        ch = clean[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return clean[brace + 1 : idx]
-    return None
+def _cleanup_ast_helper() -> None:
+    global _AST_DIR, _AST_JAVA_BIN
+    with _AST_LOCK:
+        if _AST_DIR is not None:
+            _AST_DIR.cleanup()
+            _AST_DIR = None
+        _AST_JAVA_BIN = None
 
 
-def _find_java_calls(code: str, call_re: str) -> list[tuple[int, int, list[str]]]:
-    calls: list[tuple[int, int, list[str]]] = []
-    for m in re.finditer(call_re, code):
-        open_idx = m.end() - 1
-        depth = 0
-        arg_start = open_idx + 1
-        args: list[str] = []
-        end_idx = -1
-        for idx in range(open_idx, len(code)):
-            ch = code[idx]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    arg = code[arg_start:idx].strip()
-                    if arg or args:
-                        args.append(arg)
-                    end_idx = idx + 1
-                    break
-            elif ch == "," and depth == 1:
-                args.append(code[arg_start:idx].strip())
-                arg_start = idx + 1
-        if end_idx != -1:
-            calls.append((m.start(), end_idx, args))
-    return calls
-
-
-def _strip_outer_parens(expr: str) -> str:
-    s = expr.strip()
-    while s.startswith("(") and s.endswith(")"):
-        depth = 0
-        wraps_all = True
-        for idx, ch in enumerate(s):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and idx < len(s) - 1:
-                    wraps_all = False
-                    break
-        if not wraps_all:
-            break
-        s = s[1:-1].strip()
-    return s
-
-
-def _is_positive_stroke_width(expr: str) -> bool:
-    s = _strip_outer_parens(expr)
-    num_m = re.fullmatch(r"(0[xX][0-9A-Fa-f]+|\d+(?:\.\d+)?)[lLfFdD]?", s)
-    if num_m:
-        raw = num_m.group(1)
-        val = float(int(raw, 16)) if raw.lower().startswith("0x") else float(raw)
-        return val >= 1.0
-    dp_calls = _find_java_calls(s, r"\bdp\s*\(")
-    if len(dp_calls) == 1 and dp_calls[0][0] == 0 and dp_calls[0][1] == len(s) and len(dp_calls[0][2]) == 1:
-        return _is_positive_stroke_width(dp_calls[0][2][0])
-    dppx_calls = _find_java_calls(s, r"\bdpPx\s*\(")
-    if len(dppx_calls) == 1 and dppx_calls[0][0] == 0 and dppx_calls[0][1] == len(s) and len(dppx_calls[0][2]) == 2:
-        return _is_positive_stroke_width(dppx_calls[0][2][1])
-    max_calls = _find_java_calls(s, r"\bMath\.max\s*\(")
-    if len(max_calls) == 1 and max_calls[0][0] == 0 and max_calls[0][1] == len(s) and len(max_calls[0][2]) == 2:
-        return any(_is_positive_stroke_width(a) for a in max_calls[0][2])
-    return False
-
-
-_DISALLOWED_FLOW_RE = re.compile(r"\b(?:else|return|throw|for|while|do|switch|try|catch|break|continue)\b")
-
-
-def _is_mutated(code: str, ident: str) -> bool:
-    esc = re.escape(ident)
-    return bool(
-        re.search(
-            rf"(?:(?<![=!<>])\b{esc}\s*(?:<<=|>>=|>>>=|[+\-*/%&|^]?=(?!=))|\b{esc}\s*(?:\+\+|--)|(?:\+\+|--)\s*{esc}\b)",
-            code,
+def _ensure_ast_helper_locked() -> tuple[Path | None, str | None, str]:
+    global _AST_DIR, _AST_JAVA_BIN, _AST_ATEXIT_REGISTERED
+    if _AST_DIR is not None and _AST_JAVA_BIN is not None:
+        return Path(_AST_DIR.name), _AST_JAVA_BIN, ""
+    javac = shutil.which("javac")
+    java = shutil.which("java")
+    if not javac or not java:
+        return None, None, "JDK 17+ (javac/java) not found on PATH for Caliber AST verification"
+    td = tempfile.TemporaryDirectory(prefix="cc-caliber-ast-")
+    try:
+        helper_src = Path(td.name) / "CaliberThemeAstCheck.java"
+        helper_src.write_text(_AST_HELPER_JAVA, encoding="utf-8")
+        proc = subprocess.run(
+            [
+                javac,
+                "--release",
+                "17",
+                "-encoding",
+                "UTF-8",
+                "-Xlint:-options",
+                "-d",
+                td.name,
+                str(helper_src),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
         )
-    )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        td.cleanup()
+        return None, None, f"Failed to execute javac for CaliberThemeAstCheck: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        td.cleanup()
+        return None, None, f"Failed to compile CaliberThemeAstCheck: {detail}"
+    _AST_DIR = td
+    _AST_JAVA_BIN = java
+    if not _AST_ATEXIT_REGISTERED:
+        atexit.register(_cleanup_ast_helper)
+        _AST_ATEXIT_REGISTERED = True
+    return Path(td.name), java, ""
 
 
-def _enclosing_if_conditions(code: str, pos: int) -> list[str]:
-    conds: list[str] = []
-    for m in re.finditer(r"\bif\s*\(", code[:pos]):
-        open_idx = m.end() - 1
-        depth = 0
-        close_idx = -1
-        for idx in range(open_idx, len(code)):
-            if code[idx] == "(":
-                depth += 1
-            elif code[idx] == ")":
-                depth -= 1
-                if depth == 0:
-                    close_idx = idx
-                    break
-        if close_idx == -1:
-            continue
-        cond_text = code[open_idx + 1 : close_idx].strip()
-        rest = code[close_idx + 1 :].lstrip()
-        rest_off = len(code[close_idx + 1 :]) - len(rest)
-        body_start = close_idx + 1 + rest_off
-        if rest.startswith("{"):
-            bdepth = 0
-            body_end = -1
-            for idx in range(body_start, len(code)):
-                if code[idx] == "{":
-                    bdepth += 1
-                elif code[idx] == "}":
-                    bdepth -= 1
-                    if bdepth == 0:
-                        body_end = idx + 1
-                        break
-            if body_end != -1 and body_start < pos < body_end:
-                conds.append(cond_text)
-        else:
-            semi = code.find(";", body_start)
-            if semi != -1 and body_start <= pos <= semi:
-                conds.append(cond_text)
-    return conds
-
-
-def _all_enclosing_ifs_allow_dark(code: str, pos: int, dark_flag: str) -> bool:
-    if _DISALLOWED_FLOW_RE.search(code[:pos]):
-        return False
-    for cond in _enclosing_if_conditions(code, pos):
-        if _strip_outer_parens(cond) not in (dark_flag, "true"):
-            return False
-    return True
-
-
-def _resolve_bound_color_expr(code: str, expr: str, call_start: int, dark_flag: str) -> str:
-    s = _strip_outer_parens(expr)
-    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", s):
-        decl = re.search(rf"\b(?:final\s+)?int\s+{re.escape(s)}\s*=\s*([^;]+);", code[:call_start])
-        if not decl:
-            return s
-        if not _all_enclosing_ifs_allow_dark(code, decl.start(), dark_flag):
-            return ""
-        # Reject any reassignment or compound/inc/dec mutation anywhere after declaration.
-        if _is_mutated(code[decl.end() :], s):
-            return ""
-        return _strip_outer_parens(decl.group(1))
-    return s
-
-
-def _verify_dark_stroke_method(
-    body: str | None,
+def _run_ast_check(
     *,
-    target_var: str,
-    drawable_var: str,
-    dark_flag: str,
-) -> str | None:
-    """Return bound color RHS if body unconditionally strokes drawable_var in dark mode and attaches it."""
-    if not body:
-        return None
-    stroke_calls = _find_java_calls(body, rf"\b{re.escape(drawable_var)}\.setStroke\s*\(")
-    if not stroke_calls:
-        return None
-    s_start, s_end, s_args = stroke_calls[-1]
-    if len(s_args) != 2 or not _is_positive_stroke_width(s_args[0]):
-        return None
-    if not _all_enclosing_ifs_allow_dark(body, s_start, dark_flag):
-        return None
-    if _is_mutated(body[s_start:], drawable_var):
-        return None
-    bg_calls = _find_java_calls(body, rf"\b{re.escape(target_var)}\.setBackground\s*\(")
-    if len(bg_calls) != 1:
-        return None
-    bg_start, _bg_end, bg_args = bg_calls[0]
-    if bg_start < s_end or len(bg_args) != 1 or _strip_outer_parens(bg_args[0]) != drawable_var:
-        return None
-    if _DISALLOWED_FLOW_RE.search(body[:bg_start]) or _enclosing_if_conditions(body, bg_start):
-        return None
-    return _resolve_bound_color_expr(body, s_args[1], s_start, dark_flag)
+    tp_path: Path | None,
+    gm_path: Path | None,
+    ma_path: Path | None,
+) -> tuple[dict[str, list[str]], str]:
+    args: list[str] = []
+    if tp_path is not None:
+        args.extend(["--palette", str(tp_path)])
+    if gm_path is not None:
+        args.extend(["--guide", str(gm_path)])
+    if ma_path is not None:
+        args.extend(["--main", str(ma_path)])
+    if not args:
+        return {}, ""
+    with _AST_LOCK:
+        helper_dir, java_bin, init_err = _ensure_ast_helper_locked()
+        if init_err or helper_dir is None or java_bin is None:
+            return {}, init_err
+        try:
+            proc = subprocess.run(
+                [java_bin, "-cp", str(helper_dir), "CaliberThemeAstCheck", *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=60,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return {}, f"Failed to execute CaliberThemeAstCheck: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        return {}, f"CaliberThemeAstCheck exited {proc.returncode}: {detail}"
+    out: dict[str, list[str]] = {}
+    for raw_line in proc.stdout.split("\n"):
+        line = raw_line.rstrip("\r")
+        if ":" in line:
+            key, val = line.split(":", 1)
+            out.setdefault(key, []).append(val)
+    return out, ""
 
 
 def _expand_hex(raw: str) -> str:
@@ -318,7 +1098,10 @@ def _scan_forbidden_colors(txt: str, label: str, forbidden_set: set[str], errs: 
         raw = m.group(1) or m.group(2)
         if not raw:
             continue
-        hx = _expand_hex(raw)
+        norm = raw.replace("_", "")
+        if len(norm) not in (3, 4, 6, 8):
+            continue
+        hx = _expand_hex(norm)
         if hx in forbidden_set:
             errs.append(f"{label}: forbidden hex #{hx}")
     for m in _COLOR_RGB_RE.finditer(txt):
@@ -333,6 +1116,9 @@ def check_repo(repo_root: Path) -> list[str]:
     errs: list[str] = []
     java_dir = repo_root / "android-app/src/main/java"
     java_files = sorted(java_dir.rglob("*.java")) if java_dir.is_dir() else []
+    for jf in java_files:
+        if jf.name == "Math.java":
+            errs.append(f"Shadowing java.lang.Math forbidden: {jf.relative_to(repo_root)}")
     res_dir = repo_root / "android-app/src/main/res"
     xml_files = sorted(
         [
@@ -358,27 +1144,42 @@ def check_repo(repo_root: Path) -> list[str]:
 
     pkg_dir = repo_root / "android-app/src/main/java/org/automatest/chaoscontrol"
     tp_path = pkg_dir / "ThemePalette.java"
+    gm_path = pkg_dir / "ChaosGuideOverlayManager.java"
+    ma_path = pkg_dir / "MainActivity.java"
+
+    ast_res, ast_err = _run_ast_check(
+        tp_path=tp_path if tp_path.is_file() else None,
+        gm_path=gm_path if gm_path.is_file() else None,
+        ma_path=ma_path if ma_path.is_file() else None,
+    )
+    if ast_err:
+        errs.append(ast_err)
+
     palettes: dict[str, dict[str, str]] = {}
     if not tp_path.is_file():
         errs.append("Missing required UI file: android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java")
-    else:
-        tp_txt = tp_path.read_text(encoding="utf-8")
-        if "import android." in tp_txt:
+    elif not ast_err:
+        if ast_res.get("PALETTE_ANDROID_IMPORT"):
             errs.append("ThemePalette.java must remain pure-JDK (zero android.* imports)")
-        for req in ("0xFFF2F7FC", "0xFF181D27", "0xFF0F172A", "0xFF64748B"):
-            if req.upper() not in tp_txt.upper():
-                errs.append(f"ThemePalette.java missing Caliber v2.0 token {req}")
-        if re.search(r"0xFF0A2239\b", tp_txt, re.I):
-            errs.append("ThemePalette.java must use Obsidian #1E293B instead of #0A2239 for dark ctBtnBg")
+        for pe in ast_res.get("PALETTE_ERR", []):
+            errs.append(f"ThemePalette.java: {pe}")
+        all_tokens: set[str] = set()
         for fn_name in ("dark", "light"):
-            fm = re.search(rf"static\s+ThemePalette\s+{fn_name}\(\)\s*\{{[^}}]*?new\s+ThemePalette\s*\((.*?)\);", tp_txt, re.S)
-            if not fm:
-                errs.append(f"ThemePalette.java: could not parse {fn_name}() palette definition")
+            rows = ast_res.get(f"PALETTE_{fn_name.upper()}", [])
+            if len(rows) != 1:
+                if not ast_res.get("PALETTE_ERR"):
+                    errs.append(f"ThemePalette.java: missing {fn_name}() palette output")
                 continue
-            argb = [h.upper() for h in re.findall(r"0[xX]([0-9A-Fa-f]{8})", fm.group(1))]
+            argb = [h.upper() for h in rows[0].split(",") if h]
             if len(argb) != 25:
                 errs.append(f"ThemePalette.java: expected 25 ARGB tokens in {fn_name}(), got {len(argb)}")
                 continue
+            for idx, tok in enumerate(argb):
+                if idx != 22 and not tok.startswith("FF"):
+                    errs.append(f"ThemePalette.java: {fn_name}() token[{idx}] must be opaque (0xFF alpha), got 0x{tok}")
+                if tok[-6:] in forbidden_set:
+                    errs.append(f"ThemePalette.java: {fn_name}() forbidden hex #{tok[-6:]}")
+            all_tokens.update(argb)
             hexes = [f"#{h[-6:]}" for h in argb]
             (
                 bg_page, bg_card, bg_input, bg_console, border,
@@ -388,6 +1189,8 @@ def check_repo(repo_root: Path) -> list[str]:
                 ct_bg, ct_st, ct_fg,
                 _hud_bg_rgb, hud_fg, hud_st,
             ) = hexes
+            if fn_name == "dark" and ct_bg.upper() == "#0A2239":
+                errs.append("ThemePalette.java must use Obsidian #1E293B instead of #0A2239 for dark ctBtnBg")
             # Worst-case alpha-composited HUD pill background (dark over #FFFFFF, light over #000000).
             hud_bg_worst = _composite_hex(argb[22], "#FFFFFF" if fn_name == "dark" else "#000000")
             palettes[fn_name] = {
@@ -433,8 +1236,11 @@ def check_repo(repo_root: Path) -> list[str]:
                 ratio = _contrast(fg, bg)
                 if ratio < min_r:
                     errs.append(f"WCAG contrast fail for {label}: {fg} on {bg} = {ratio:.2f}:1 < {min_r}:1")
+        if all_tokens:
+            for req in ("FFF2F7FC", "FF181D27", "FF0F172A", "FF64748B"):
+                if req not in all_tokens:
+                    errs.append(f"ThemePalette.java missing Caliber v2.0 token 0x{req}")
 
-    gm_path = pkg_dir / "ChaosGuideOverlayManager.java"
     if not gm_path.is_file():
         errs.append("Missing required UI file: android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java")
     else:
@@ -445,22 +1251,12 @@ def check_repo(repo_root: Path) -> list[str]:
         if re.search(r"0xDD0F172A\b", gm_txt, re.I):
             errs.append("ChaosGuideOverlayManager.java still hardcodes 0xDD0F172A Stop Guide pill")
         dark_pal = palettes.get("dark")
-        if dark_pal and _contrast(dark_pal["accentPrimary"], dark_pal["hudPillBgWorst"]) < 3.0:
-            pill_body = _extract_java_method_body(gm_txt, r"void\s+styleStopPill\s*\([^)]*\)\s*\{")
-            color_rhs = _verify_dark_stroke_method(
-                pill_body, target_var="pill", drawable_var="pillBg", dark_flag="pal.dark"
-            )
-            uses_dark_stroke = bool(
-                color_rhs is not None
-                and (
-                    color_rhs == "pal.hudLabelStroke"
-                    or re.fullmatch(r"pal\.dark\s*\?\s*pal\.hudLabelStroke\s*:\s*.+", color_rhs)
-                )
-            )
-            if not uses_dark_stroke:
+        if not ast_err and dark_pal and _contrast(dark_pal["accentPrimary"], dark_pal["hudPillBgWorst"]) < 3.0:
+            if ast_res.get("GUIDE_ERR") or ast_res.get("GUIDE_OK") != ["hudLabelStroke"]:
+                detail = "; ".join(ast_res.get("GUIDE_ERR", [])) or "AST check did not confirm hudLabelStroke"
                 errs.append(
                     "ChaosGuideOverlayManager.styleStopPill() must frame dark Stop Guide pill with "
-                    "pal.hudLabelStroke (dark accentPrimary/hudPillBg < 3.0:1)"
+                    f"pal.hudLabelStroke (dark accentPrimary/hudPillBg < 3.0:1): {detail}"
                 )
 
     gh_path = repo_root / "desktop-agent/guide_hud.py"
@@ -521,7 +1317,6 @@ def check_repo(repo_root: Path) -> list[str]:
         if not canvas_ok:
             errs.append("docs/brand/lockup-dark.svg root canvas rect must be 2400x1024 #0F172A Stealth Obsidian")
 
-    ma_path = pkg_dir / "MainActivity.java"
     if not ma_path.is_file():
         errs.append("Missing required UI file: android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java")
     else:
@@ -534,27 +1329,21 @@ def check_repo(repo_root: Path) -> list[str]:
         if refresh_calls < 3:
             errs.append(f"MainActivity.java expected >=3 refreshTheme() call sites, found {refresh_calls}")
         dark_pal = palettes.get("dark")
-        if dark_pal and (
+        if not ast_err and dark_pal and (
             _contrast(dark_pal["accentPrimary"], dark_pal["bgCard"]) < 3.0
             or _contrast(dark_pal["accentPrimary"], dark_pal["bgPage"]) < 3.0
         ):
-            btn_body = _extract_java_method_body(ma_txt, r"void\s+stylePrimaryButton\s*\([^)]*\)\s*\{")
-            color_rhs = _verify_dark_stroke_method(
-                btn_body, target_var="b", drawable_var="gd", dark_flag="p.dark"
+            main_ok = ast_res.get("MAIN_OK", [])
+            matched_tok = (
+                main_ok[0]
+                if not ast_res.get("MAIN_ERR") and len(main_ok) == 1 and main_ok[0] in ("border", "accentOnPrimary")
+                else None
             )
-            matched_tok: str | None = None
-            if color_rhs is not None:
-                tok_m = re.fullmatch(r"p\.(border|accentOnPrimary)", color_rhs)
-                if tok_m:
-                    matched_tok = tok_m.group(1)
-                else:
-                    tern_m = re.fullmatch(r"p\.dark\s*\?\s*p\.(border|accentOnPrimary)\s*:\s*.+", color_rhs)
-                    if tern_m:
-                        matched_tok = tern_m.group(1)
             if not matched_tok:
+                detail = "; ".join(ast_res.get("MAIN_ERR", [])) or "AST check did not confirm border/accentOnPrimary"
                 errs.append(
                     "MainActivity.stylePrimaryButton() must frame dark primary button with "
-                    "p.border or p.accentOnPrimary (dark accentPrimary/bgCard|bgPage < 3.0:1)"
+                    f"p.border or p.accentOnPrimary (dark accentPrimary/bgCard|bgPage < 3.0:1): {detail}"
                 )
             else:
                 tok_hex = dark_pal[matched_tok]

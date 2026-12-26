@@ -77,6 +77,8 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             "#059F",
             "#FF005596",
             "0x005596",
+            "0xFF00_5596",
+            "0xFF_00_55_96",
             "Color.rgb(0, 85, 150)",
             "Color.argb(0xFF, 0x00, 0x55, 0x96)",
             "rgb(0, 85, 150)",
@@ -105,13 +107,15 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
 
             ma_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java"
             orig_ma = ma_p.read_text(encoding="utf-8")
+            pb_anchor = "gd.setCornerRadius(dp(10));\n        b.setBackground(gd);\n        b.setTextColor(p.accentOnPrimary);"
+            self.assertIn(pb_anchor, orig_ma)
             for bad_ma in (
                 orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", ""),
                 orig_ma.replace("if (p.dark) {", "if (!p.dark) {"),
                 orig_ma.replace("if (p.dark) {", "if (false) {"),
                 orig_ma.replace("Math.max(1, dp(1))", "0"),
                 orig_ma.replace("Math.max(1, dp(1))", "dpPx(b.getContext(), 0.1f)"),
-                orig_ma.replace("b.setBackground(gd);", "gd.setStroke(0, 0);\n        b.setBackground(gd);"),
+                orig_ma.replace(pb_anchor, "gd.setStroke(0, 0);\n        " + pb_anchor),
                 orig_ma.replace("if (p.dark) {", "if (p.dark) {} else {"),
                 orig_ma.replace("if (p.dark) {", "if (p.dark) { if (!(p.dark)) {").replace(
                     "gd.setStroke(Math.max(1, dp(1)), p.border);",
@@ -122,16 +126,77 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                     "gd.setStroke(Math.max(1, dp(1)), p.border);\n            gd = new GradientDrawable();",
                 ),
                 orig_ma.replace(
-                    "b.setBackground(gd);",
-                    "b.setBackground(gd);\n        b.setBackground(null);",
+                    pb_anchor,
+                    pb_anchor + "\n        b.setBackground(null);",
                 ),
                 orig_ma.replace(
                     "if (p.dark) {\n            gd.setStroke(Math.max(1, dp(1)), p.border);\n        }",
                     'String fake = """\n            gd.setStroke(Math.max(1, dp(1)), p.border);\n            """;',
                 ),
+                # AST-specific bypasses: unicode escape, drawable aliasing, helper taint, post-attach override,
+                # setBackgroundColor override, nested variable shadowing, duplicate overload, getBackground escape,
+                # AssignmentTree/CompoundAssignmentTree/UnaryTree LHS escape, Math shadowing, import Math,
+                # raw dp(1) without Math.max, unqualified helper call, palParam method call.
+                orig_ma.replace("if (p.dark) {", r"\u0069f (!p.dark) {"),
+                orig_ma.replace(
+                    "gd.setStroke(Math.max(1, dp(1)), p.border);",
+                    "gd.setStroke(Math.max(1, dp(1)), p.border);\n            GradientDrawable alias = gd;\n            alias.setStroke(0, 0);",
+                ),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        clear(gd);"),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        gd.setStroke(0, 0);"),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        b.setBackgroundColor(0);"),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        ((GradientDrawable) b.getBackground()).setStroke(0, 0);"),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        leak(gd).x = 1;"),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        arr[leak(gd)] = 1;"),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        leak(gd).x += 1;"),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        leak(gd).x++;"),
+                orig_ma.replace("Math.max(1, dp(1))", "dp(1)"),
+                orig_ma.replace(pb_anchor, pb_anchor + "\n        mutatePrimaryButtons();"),
+                orig_ma.replace("if (p.dark) {", "p.clearStroke();\n        if (p.dark) {"),
+                orig_ma.replace(
+                    "if (p.dark) {",
+                    "int shadow = p.border;\n        { int shadow = p.accentPrimary; }\n        if (p.dark) {",
+                ),
+                orig_ma.replace(
+                    "private void stylePrimaryButton(Button b, ThemePalette p) {",
+                    "private void stylePrimaryButton(android.widget.Button b, ThemePalette p) {}\n    private void stylePrimaryButton(Button b, ThemePalette p) {",
+                ),
+                orig_ma.replace(
+                    "private void stylePrimaryButton(Button b, ThemePalette p) {",
+                    "static final class Math { static int max(int a, int b) { return 0; } }\n    private void stylePrimaryButton(Button b, ThemePalette p) {",
+                ),
+                "import org.automatest.chaoscontrol.Helper.Math;\n" + orig_ma,
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "gd.mutate();"),
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "gd.setStroke(Math.max(1, dp(1)), p.border);\n            gd.setAlpha(0);"),
             ):
                 ma_p.write_text(bad_ma, encoding="utf-8")
                 self.assertTrue(any("stylePrimaryButton" in e for e in gate.check_repo(root)), f"bypass missed: {bad_ma[:80]}")
+            # JDK 17 local `var` declaration for GradientDrawable parses with getType() == null and passes.
+            ma_p.write_text(
+                orig_ma.replace(
+                    "private void stylePrimaryButton(Button b, ThemePalette p) {\n        GradientDrawable gd = new GradientDrawable();",
+                    "private void stylePrimaryButton(Button b, ThemePalette p) {\n        var gd = new GradientDrawable();",
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(gate.check_repo(root), [])
+            # Sibling Math.java in package fails closed.
+            sibling_math = root / "android-app/src/main/java/org/automatest/chaoscontrol/Math.java"
+            sibling_math.write_text("package org.automatest.chaoscontrol;\npublic final class Math {}\n", encoding="utf-8")
+            self.assertTrue(any("Math.java" in e for e in gate.check_repo(root)))
+            sibling_math.unlink()
+            ma_p.write_text(orig_ma, encoding="utf-8")
+            # Post-attach valid token swap updates MAIN_OK to the final rendered token (accentOnPrimary).
+            ma_p.write_text(
+                orig_ma.replace(
+                    pb_anchor,
+                    pb_anchor + "\n        gd.setStroke(Math.max(1, dp(1)), p.accentOnPrimary);",
+                ),
+                encoding="utf-8",
+            )
+            ast_out, ast_err = gate._run_ast_check(tp_path=None, gm_path=None, ma_path=ma_p)
+            self.assertEqual(ast_err, "")
+            self.assertEqual(ast_out.get("MAIN_OK"), ["accentOnPrimary"])
             # String literal containing braces/comments inside stylePrimaryButton must not corrupt extraction.
             ma_p.write_text(
                 orig_ma.replace(
@@ -189,6 +254,60 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             self.assertTrue(any("light.accentPrimary/hudPillBgWorst" in e for e in tp_errs))
             tp_p.unlink()
             self.assertTrue(any("ThemePalette.java" in e for e in gate.check_repo(root)))
+            tp_p.write_text(
+                orig_tp.replace("import java.util.Locale;", "import static android.graphics.Color.*;\nimport java.util.Locale;"),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("android.* imports" in e for e in gate.check_repo(root)))
+            tp_p.write_text(orig_tp.replace("0xFF0F172A", "0xFF162033") + "\n// 0xFF0F172A\n", encoding="utf-8")
+            self.assertTrue(any("0xFF0F172A" in e for e in gate.check_repo(root)))
+            tp_p.write_text(
+                orig_tp.replace("0xFF181D27, 0xFF475569", "0x00181D27, 0xFF475569"),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("must be opaque" in e for e in gate.check_repo(root)))
+            tp_p.write_text(
+                orig_tp.replace("this.bgCard = bgCard;", "this.bgCard = bgPage;"),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("constructor arg" in e for e in gate.check_repo(root)))
+            # Swapping bgPage and border in constructor params AND assignments must fail closed.
+            swapped_tp = (
+                orig_tp.replace("int bgPage, int bgCard, int bgInput, int bgConsole, int border,", "int border, int bgCard, int bgInput, int bgConsole, int bgPage,")
+                .replace("this.bgPage = bgPage;", "this.__TMP__ = border;")
+                .replace("this.border = border;", "this.bgPage = bgPage;")
+                .replace("this.__TMP__ = border;", "this.border = border;")
+            )
+            tp_p.write_text(swapped_tp, encoding="utf-8")
+            self.assertTrue(any("constructor param" in e for e in gate.check_repo(root)))
+            # Dropping `final` from a ThemePalette field must fail closed.
+            tp_p.write_text(orig_tp.replace("final int border;", "int border;"), encoding="utf-8")
+            self.assertTrue(any("must be final" in e for e in gate.check_repo(root)))
+            # Forbidden hex disguised with underscore literal separator must fail closed.
+            tp_p.write_text(orig_tp.replace("0xFF1E293B", "0xFF00_5596"), encoding="utf-8")
+            self.assertTrue(any("005596" in e for e in gate.check_repo(root)))
+            tp_p.write_text(
+                orig_tp.replace("return MODE_SYSTEM;", "int x = android.graphics.Color.WHITE;\n        return MODE_SYSTEM;"),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("android.* imports" in e for e in gate.check_repo(root)))
+            tp_p.write_text(orig_tp, encoding="utf-8")
+            # Duplicate CLI flag fails closed with exit code 2.
+            with gate._AST_LOCK:
+                helper_dir, java_bin, init_err = gate._ensure_ast_helper_locked()
+            self.assertEqual(init_err, "")
+            dup = subprocess.run(
+                [java_bin, "-cp", str(helper_dir), "CaliberThemeAstCheck", "--main", str(ma_p), "--main", str(ma_p)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dup.returncode, 2)
+            with mock.patch.object(gate.subprocess, "run", side_effect=subprocess.TimeoutExpired(["java"], 60)):
+                self.assertTrue(any("Failed to execute CaliberThemeAstCheck" in e for e in gate.check_repo(root)))
+            with mock.patch.object(gate.shutil, "which", return_value=None):
+                gate._cleanup_ast_helper()
+                self.assertTrue(any("JDK 17+" in e for e in gate.check_repo(root)))
 
     def test_theme_palette_e2_fields_and_wcag_contrast(self) -> None:
         tp_java = REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java"
