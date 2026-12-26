@@ -1,12 +1,12 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/lockup-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/brand/lockup-light.svg">
-    <img alt="ChaosControl Caliber Design System v2.0 horizontal lockup" src="docs/brand/lockup-light.svg" width="720">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/chaos-control-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/chaos-control-lockup-light.svg">
+    <img alt="Chaos Control Caliber Design System v2.0 wide-header lockup" src="assets/brand/chaos-control-lockup-light.svg" width="720" height="160">
   </picture>
 </p>
 
-# ChaosControl v4.0.2 (by Automatest)
+# Chaos Control v4.0.2 (by Automatest)
 
 Zero-trust, multi-device, zero-popup background automation monorepo (`AutomatestHQ/chaos-control`) for **Android 12–17+ (`VirtualDisplay` via Shizuku `uid 2000` + hybrid `AccessibilityService` fallback)** and **Standalone Linux / Windows / macOS Desktops (`AT-SPI2` / `UIA` / `AX` + `shaft-cli`)**, protected by owner-locked `ChaosEnvelope v3` (`ECDSA-P256 + HKDF-SHA256 + AES-256-GCM`), **Two-Gate Approval UX ([ADR-005](docs/ADR-005-two-gate-approval-and-byok-providers.md))**, a unified multi-assistant tool gateway (`core/tool_registry.py`, `mcp_server.py`), and client-side 6-provider BYOK planning (`core/planner_adapter.py`).
 
@@ -15,7 +15,7 @@ Zero-trust, multi-device, zero-popup background automation monorepo (`Automatest
 ## Architecture Overview (`v4.0.2` + `Relay v1.3.0`)
 
 <p align="center">
-  <img src="docs/brand/bridge-architecture.svg" alt="ChaosControl v4.0.2 Zero-Trust Multi-Device E2EE Relay and Drive Queue Bus Architecture" width="920">
+  <img src="docs/brand/bridge-architecture.svg" alt="Chaos Control v4.0.2 Zero-Trust Multi-Device E2EE Relay and Drive Queue Bus Architecture" width="920">
 </p>
 
 ```text
@@ -74,7 +74,7 @@ export CHAOS_RELAY_SECRET="<your-64-hex-relay-hmac-secret>"
 # Enroll a Linux, Windows, or macOS workstation with live relay presence
 ./chaos-control enroll-desktop --nickname desktop --platform linux --relay-url "$CHAOS_RELAY_URL" --aliases pc,workstation --install-service
 
-# Re-enable a desktop after disconnecting it from the ChaosControl mobile app
+# Re-enable a desktop after disconnecting it from the Chaos Control mobile app
 ./chaos-control reconnect-desktop --relay-url "$CHAOS_RELAY_URL"
 
 # Inspect active slots & diagnostics
@@ -99,6 +99,7 @@ See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for Option A (c
 | `security/chaos_crypto.py` | Zero-Trust Crypto Engine (`v2` + `v3`) | `ChaosEnvelope v2/v3`, `BatchApprovalLease`, `CampaignApprovalLease`, slot-aware allowlists, taint wrapping, Zero-PC pairing crypto. |
 | `mcp_server.py` | MCP Gateway | Fail-closed `stdio` (default) or loopback `127.0.0.1` HTTP server exposing Phase 0 read-only tools and signed campaign execution. |
 | `android-app/` | Android Shizuku Agent (`v4.0.2`) | `org.automatest.chaoscontrol` (`versionCode=37`), Caliber v2.0 adaptive/monochrome/status icons, hybrid a11y fallback, Display-0 foreground attach, `OwnerPolicy` + Quick Settings pause epoch revocation, `build-apk.sh --verify-only`, `shizuku-13.1.5.sha256`, unsealed templates. |
+| `assets/brand/` & `assets/fonts/caliber-duo/` | Caliber Duo v1.0.0 Assets (`#233`) | Verified `chaos-control-lockup-{light,dark}.svg` (`1077.8x240`, `caliber-v1`), `CaliberDisplay-SemiBold.woff2`, `CaliberText-{Medium,Regular}.woff2`, `caliber-duo.css`, and `caliber-duo-font-manifest.json` (`CaliberDisplay-Bold.woff2` and Android `.ttf` masters omitted as `pendingUpstream`). |
 | `docs/brand/` | Caliber v2.0 Brand Registry (`caliber-v1`) | Canonical `symbol-primary.svg`, `lockup-light.svg`, `lockup-dark.svg`, `favicon.svg`, `play-store-512.png`, animated `bridge-architecture.svg`, `BRAND.md`, and SHA-256 `brand-manifest.json`. |
 | `desktop-agent/` | Standalone Desktop & iOS Companion (`v4.0.0`) | `chaos_desktop_daemon.py`, `shaft_mcp_client.py` (`ShaftMcpClient`), `shaft_mcp_bridge.py`, `guide_hud.py`, `ios_companion.py`, `install_service.py` (least-privilege Linux/Windows/macOS manifests). |
 | `gemini-client/` | Offline Drive Sealer | `offline_drive_sealer.py` and Drive Queue Bus client helpers. |
@@ -123,7 +124,7 @@ Deploy `relay-server/` directly from this monorepo using `relay-server/render.ya
   - [ADR-003: Hard Single-Upfront-Approval Law (`MAX_APPROVALS = 1`)](docs/ADR-003-single-upfront-approval-law.md)
   - [ADR-004: Full Desktop + Android Autonomy](docs/ADR-004-v3-2-full-autonomy-cleanroom-parity.md)
   - [ADR-005: Two-Gate Approval UX & 6-Provider BYOK](docs/ADR-005-two-gate-approval-and-byok-providers.md)
-  - [ADR-006: ChaosControl <-> ChaosTerminal Session Handoff](docs/ADR-006-chaos-terminal-handoff.md)
+  - [ADR-006: Chaos Control <-> Chaos Terminal Session Handoff](docs/ADR-006-chaos-terminal-handoff.md)
 - **Brand Identity:** [docs/brand/BRAND.md](docs/brand/BRAND.md) | [docs/brand/brand-manifest.json](docs/brand/brand-manifest.json)
 - **Strategy & Release:** [COMPETITOR_MATRIX.md](docs/COMPETITOR_MATRIX.md) | [RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md)
 
