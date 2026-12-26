@@ -72,23 +72,16 @@ class TestMcpVfsMountAndWikiGuard(unittest.TestCase):
                 materialized_snapshot=True,
             )
         )
-        with self.assertRaises(McpVfsGuardError) as ctx:
-            audit_mount_security(
-                MountSecurityConfig(endpoint_url="http://mcp.example.com/v1", has_bearer_token=True)
-            )
-        self.assertEqual(ctx.exception.code, CLEARTEXT_HTTP_BEARER_FORBIDDEN)
-
-        with self.assertRaises(McpVfsGuardError) as ctx_ws:
-            audit_mount_security(
-                MountSecurityConfig(endpoint_url="ws://mcp.example.com/v1", has_bearer_token=True)
-            )
-        self.assertEqual(ctx_ws.exception.code, CLEARTEXT_HTTP_BEARER_FORBIDDEN)
-
-        with self.assertRaises(McpVfsGuardError) as ctx_ui:
-            audit_mount_security(
-                MountSecurityConfig(endpoint_url="https://user:pass@mcp.example.com/v1", has_bearer_token=True)
-            )
-        self.assertEqual(ctx_ui.exception.code, CLEARTEXT_HTTP_BEARER_FORBIDDEN)
+        for bad_url in (
+            "http://mcp.example.com/v1",
+            "ws://mcp.example.com/v1",
+            "https://user:pass@mcp.example.com/v1",
+            "https://@mcp.example.com/v1",
+            "https://:@mcp.example.com/v1",
+        ):
+            with self.assertRaises(McpVfsGuardError, msg=bad_url) as ctx:
+                audit_mount_security(MountSecurityConfig(endpoint_url=bad_url, has_bearer_token=True))
+            self.assertEqual(ctx.exception.code, CLEARTEXT_HTTP_BEARER_FORBIDDEN)
 
         with self.assertRaises(McpVfsGuardError) as ctx2:
             audit_mount_security(
@@ -128,7 +121,7 @@ class TestMcpVfsMountAndWikiGuard(unittest.TestCase):
             discover_servers_isolated({"bad": lambda _t: {"byte_size": -1, "node_count": 1}}, lease)
         self.assertEqual(neg_ctx.exception.code, CATALOG_BUDGET_EXCEEDED)
 
-        tiny_lease = McpVfsMountLease(lease_id="disc-tiny", catalog_budget_bytes=100, projected_node_cap=1)
+        tiny_lease = McpVfsMountLease(lease_id="disc-tiny", catalog_budget_bytes=100, projected_node_cap=2)
         with self.assertRaises(McpVfsGuardError) as lie_ctx:
             discover_servers_isolated(
                 {"liar": lambda _t: {"byte_size": 0, "node_count": 0, "blob": "x" * 200}},
@@ -136,11 +129,28 @@ class TestMcpVfsMountAndWikiGuard(unittest.TestCase):
             )
         self.assertEqual(lie_ctx.exception.code, CATALOG_BUDGET_EXCEEDED)
 
+        with self.assertRaises(McpVfsGuardError) as mv_ctx:
+            discover_servers_isolated(
+                {"mv": lambda _t: {"byte_size": 0, "node_count": 1, "buf": memoryview(b"A" * 200)}},
+                tiny_lease,
+            )
+        self.assertEqual(mv_ctx.exception.code, CATALOG_BUDGET_EXCEEDED)
+
+        dag: list[object] = []
+        for _ in range(20):
+            dag = [dag, dag]
+        with self.assertRaises(McpVfsGuardError):
+            discover_servers_isolated(
+                {"dag": lambda _t: {"byte_size": 0, "node_count": 0, "x": dag}},
+                McpVfsMountLease(lease_id="disc-dag"),
+            )
+
         with self.assertRaises(McpVfsGuardError) as node_ctx:
             discover_servers_isolated(
                 {
-                    "a": lambda _t: {"byte_size": 1, "node_count": 0},
-                    "b": lambda _t: {"byte_size": 1, "node_count": 0},
+                    "a": lambda _t: {"byte_size": 1, "node_count": 1},
+                    "b": lambda _t: {"byte_size": 1, "node_count": 1},
+                    "c": lambda _t: {"byte_size": 1, "node_count": 1},
                 },
                 tiny_lease,
             )
@@ -200,18 +210,23 @@ class TestMcpVfsMountAndWikiGuard(unittest.TestCase):
             self.assertEqual(len(unchanged2), 1)
             self.assertEqual(int(unchanged2[0].stat().st_mtime), 1700000000)
 
-            outside = root / "outside"
-            outside.mkdir()
-            sym_parent = root / "sym_parent"
-            sym_parent.symlink_to(outside)
-            with self.assertRaises(McpVfsGuardError) as pctx:
+            with self.assertRaises(McpVfsGuardError) as col_ctx:
                 materialize_snapshot_tree(
-                    sym_parent / "new_snap",
-                    {"a.md": b"nope"},
+                    root / "snap_col",
+                    {"a": b"1", "a/b": b"2"},
                     lease,
                     file_mode=0o600,
                 )
-            self.assertEqual(pctx.exception.code, WIKI_PATH_TRAVERSAL_FORBIDDEN)
+            self.assertEqual(col_ctx.exception.code, WIKI_PATH_TRAVERSAL_FORBIDDEN)
+
+            outside = root / "outside"
+            (outside / "existing_snap").mkdir(parents=True)
+            sym_parent = root / "sym_parent"
+            sym_parent.symlink_to(outside)
+            for bad_root in (sym_parent / "new_snap", sym_parent / "existing_snap"):
+                with self.assertRaises(McpVfsGuardError, msg=str(bad_root)) as pctx:
+                    materialize_snapshot_tree(bad_root, {"a.md": b"nope"}, lease, file_mode=0o600)
+                self.assertEqual(pctx.exception.code, WIKI_PATH_TRAVERSAL_FORBIDDEN)
 
             sym_dir = root / "snap" / "servers" / "evil"
             sym_dir.symlink_to(outside)
@@ -239,14 +254,18 @@ class TestMcpVfsMountAndWikiGuard(unittest.TestCase):
             for sample, leaked in (
                 ("\u0130" * 10 + "Authorization: Bearer uni_secret", "uni_secret"),
                 ('{"Authorization": "Bearer json_secret"}', "json_secret"),
+                ('{"headers": "{\\"Authorization\\": \\"Bearer escaped_secret\\"}"}', "escaped_secret"),
                 ("Authorization: Bearer\ttab_secret", "tab_secret"),
+                ("Authorization: Bearer\n  nl_secret", "nl_secret"),
+                ("Authorization: Bearer\fFF_secret", "FF_secret"),
+                ('Authorization: Bearer "quoted_secret"', "quoted_secret"),
                 ("Authorization: Basic basic_secret", "basic_secret"),
                 ("Authorization:\n  Bearer split_secret", "split_secret"),
                 ("Authorization: Bearer tok_a; Authorization: Bearer tok_b", "tok_b"),
             ):
                 scrubbed = scrub_wiki_secrets(sample)
-                self.assertNotIn(leaked, scrubbed)
-                self.assertIn("[REDACTED_TOKEN]", scrubbed)
+                self.assertNotIn(leaked, scrubbed, sample)
+                self.assertIn("[REDACTED_TOKEN]", scrubbed, sample)
 
             os.utime(note_path, (1700000000, 1700000000))
             _, changed2 = write_wiki_note_safe(

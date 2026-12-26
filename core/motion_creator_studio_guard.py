@@ -13,6 +13,7 @@ import ipaddress
 import os
 from pathlib import Path
 import stat
+import sys
 import time
 import urllib.parse
 
@@ -54,7 +55,9 @@ _NON_GLOBAL_NETS = (
     ipaddress.ip_network("64:ff9b:1::/48"),
     ipaddress.ip_network("::/96"),
 )
-_LOCAL_SUFFIXES = (".localhost", ".local", ".internal")
+_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".localtest.me", ".nip.io", ".sslip.io", ".xip.io")
+_LOCAL_EXACT = frozenset({"localhost", "localtest.me"})
+_MACOS_OS_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -96,6 +99,23 @@ def _is_link_or_junction(path: Path) -> bool:
         if stat.S_ISLNK(st.st_mode):
             return True
         if int(getattr(st, "st_file_attributes", 0)) & _FILE_ATTR_REPARSE_POINT:
+            return True
+    return False
+
+
+def _has_non_os_symlink_component(path: Path) -> bool:
+    cur = path if path.is_absolute() else (Path.cwd() / path)
+    chain: list[Path] = []
+    node = cur
+    while True:
+        chain.append(node)
+        if node.parent == node:
+            break
+        node = node.parent
+    for comp in reversed(chain):
+        if _is_link_or_junction(comp):
+            if sys.platform == "darwin" and str(comp) in _MACOS_OS_SYMLINKS:
+                continue
             return True
     return False
 
@@ -193,7 +213,7 @@ def assert_offline_asset_url_allowed(raw_url: str) -> str:
     raw_host = parsed.hostname or ""
     if "%" in raw_host or not raw_host.isascii():
         raise CreatorStudioSecurityError("ASSET_SCHEME_FORBIDDEN", "Encoded or non-ASCII hostname forbidden")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise CreatorStudioSecurityError("ASSET_SCHEME_FORBIDDEN", "Embedded URL userinfo forbidden")
     host = raw_host.lower().rstrip(".")
     if scheme in ("javascript", "data", "vbscript"):
@@ -208,10 +228,15 @@ def assert_offline_asset_url_allowed(raw_url: str) -> str:
         if host not in ("", "localhost") or parsed.path.startswith("//"):
             raise CreatorStudioSecurityError("ASSET_SCHEME_FORBIDDEN", f"Remote file URI host '{host}' denied")
         decoded_path = urllib.parse.unquote(parsed.path)
-        if ".." in decoded_path.split("/") or "\x00" in decoded_path:
-            raise CreatorStudioSecurityError("ASSET_SCHEME_FORBIDDEN", "Traversal forbidden in file URI path")
+        if (
+            "\\" in decoded_path
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded_path)
+            or decoded_path.startswith("//")
+            or ".." in decoded_path.split("/")
+        ):
+            raise CreatorStudioSecurityError("ASSET_SCHEME_FORBIDDEN", "Unsafe encoded path forbidden in file URI")
     if scheme == "https":
-        if not host or host == "localhost" or host.endswith(_LOCAL_SUFFIXES) or _is_blocked_ip_literal(host):
+        if not host or host in _LOCAL_EXACT or host.endswith(_LOCAL_SUFFIXES) or _is_blocked_ip_literal(host):
             raise CreatorStudioSecurityError("TELEMETRY_OR_CDN_BLOCKED", f"Non-public HTTPS host '{host}' denied")
     return cleaned
 
@@ -247,14 +272,19 @@ def read_confined_media_asset(
 ) -> bytes:
     if not _is_strict_int(max_bytes) or not (0 <= max_bytes <= MAX_MEDIA_ASSET_BYTES):
         raise CreatorStudioSecurityError("ASSET_SIZE_CAP_EXCEEDED", f"max_bytes must be within [0, {MAX_MEDIA_ASSET_BYTES}]")
-    raw_asset = os.fspath(asset_path)
-    raw_root_str = os.fspath(workspace_root)
+    try:
+        raw_asset = os.fspath(asset_path)
+        raw_root_str = os.fspath(workspace_root)
+    except TypeError as exc:
+        raise CreatorStudioSecurityError("ASSET_ROOT_ESCAPE", "Media paths must be str or PathLike[str]") from exc
     if not isinstance(raw_asset, str) or not isinstance(raw_root_str, str):
         raise CreatorStudioSecurityError("ASSET_ROOT_ESCAPE", "Media paths must be str or PathLike[str]")
     if "\x00" in raw_asset or "\x00" in raw_root_str:
         raise CreatorStudioSecurityError("ASSET_ROOT_ESCAPE", "NUL byte forbidden in media asset path")
 
     raw_root = Path(raw_root_str)
+    if _has_non_os_symlink_component(raw_root):
+        raise CreatorStudioSecurityError("SYMLINK_ASSET_REJECTED", "Symlink workspace root or ancestor rejected")
     root = raw_root.resolve()
     parts = _resolve_relative_parts(Path(raw_asset), raw_root, root)
 
@@ -275,7 +305,7 @@ def read_confined_media_asset(
                     if not is_sym and exc.errno == errno.ENOTDIR:
                         try:
                             is_sym = stat.S_ISLNK(os.stat(seg, dir_fd=cur_fd, follow_symlinks=False).st_mode)
-                        except OSError:
+                        except (OSError, NotImplementedError):
                             pass
                     if is_sym:
                         raise CreatorStudioSecurityError(

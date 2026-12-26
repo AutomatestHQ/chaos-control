@@ -15,6 +15,8 @@ import ipaddress
 import os
 import re
 import stat
+import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -45,8 +47,10 @@ FORBIDDEN_HOST_BROWSER_TOKENS = (
     "library/cookies",
     "cookies.sqlite",
     "network/cookies",
-    "opera",
-    "vivaldi",
+    "opera software",
+    "/opera/",
+    "vivaldi/user data",
+    "/vivaldi/",
     "browser-cookie3",
     "browser_cookie3",
     "browser_cookie",
@@ -60,12 +64,15 @@ _NON_GLOBAL_NETS = (
     ipaddress.ip_network("64:ff9b:1::/48"),
     ipaddress.ip_network("::/96"),
 )
-_LOCAL_DNS_SUFFIXES = (".localhost", ".local", ".internal", ".nip.io", ".sslip.io", ".xip.io")
+_LOCAL_DNS_SUFFIXES = (".localhost", ".local", ".internal", ".localtest.me", ".nip.io", ".sslip.io", ".xip.io")
 _LOCAL_DNS_EXACT = frozenset({"localtest.me"})
 _MACOS_OS_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _JINA_404_RE = re.compile(r"\A[\s\S]{0,600}?\bWarning:\s*Target URL returned error\s*:?\s*(?:404|410)\b", re.I)
 _BLOCK_MARKERS = ("whoa there, pardner!", "blocked by network security")
-_INVISIBLE_CMD_CHARS = frozenset("\ufeff\u200b\u200c\u200d\u2060")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_ELOOP = getattr(errno, "ELOOP", None)
 _IS_JUNCTION = getattr(os.path, "isjunction", None)
 _FILE_ATTR_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
@@ -110,7 +117,7 @@ def _has_non_os_symlink_component(vpath: Path) -> bool:
         node = node.parent
     for comp in reversed(checked):
         if _is_link_or_junction(comp):
-            if os.name == "posix" and str(comp) in _MACOS_OS_SYMLINKS:
+            if sys.platform == "darwin" and str(comp) in _MACOS_OS_SYMLINKS:
                 continue
             return True
     return False
@@ -160,11 +167,33 @@ def verify_isolated_channel_vault(
     if _has_non_os_symlink_component(vpath):
         raise PermissionError(f"SYMLINK_VAULT_FORBIDDEN:{vpath}")
 
-    st = os.lstat(vpath)
-    if stat.S_ISLNK(st.st_mode):
-        raise PermissionError(f"SYMLINK_VAULT_FORBIDDEN:{vpath}")
-    if not stat.S_ISDIR(st.st_mode):
-        raise PermissionError(f"NON_DIR_CHANNEL_VAULT:{vpath}")
+    if os.name == "posix" and _O_DIRECTORY and _O_NOFOLLOW:
+        try:
+            dfd = os.open(vpath, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if exc.errno == _ELOOP:
+                raise PermissionError(f"SYMLINK_VAULT_FORBIDDEN:{vpath}") from exc
+            if exc.errno == errno.ENOTDIR:
+                try:
+                    lst = os.lstat(vpath)
+                except OSError:
+                    raise PermissionError(f"NON_DIR_CHANNEL_VAULT:{vpath}") from exc
+                if stat.S_ISLNK(lst.st_mode):
+                    raise PermissionError(f"SYMLINK_VAULT_FORBIDDEN:{vpath}") from exc
+                raise PermissionError(f"NON_DIR_CHANNEL_VAULT:{vpath}") from exc
+            raise
+        try:
+            st = os.fstat(dfd)
+        finally:
+            os.close(dfd)
+    else:
+        st = os.lstat(vpath)
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"SYMLINK_VAULT_FORBIDDEN:{vpath}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"NON_DIR_CHANNEL_VAULT:{vpath}")
 
     resolved_str = str(vpath.resolve()).replace("\\", "/").lower()
     if any(tok in resolved_str for tok in FORBIDDEN_HOST_BROWSER_TOKENS):
@@ -205,13 +234,13 @@ def validate_readonly_channel_fetch(
 
     if not isinstance(url, str) or _has_control_or_backslash(url):
         raise PermissionError("NON_HTTP_CHANNEL_SCHEME_FORBIDDEN:invalid_url")
-    if isinstance(pinned_shortlink_hosts, (str, bytes)):
-        raise PermissionError("SHORTLINK_HOST_MISMATCH:bare_string_forbidden")
+    if isinstance(pinned_shortlink_hosts, (str, bytes, bytearray, Mapping)):
+        raise PermissionError("SHORTLINK_HOST_MISMATCH:invalid_shortlink_hosts")
     parsed = urlparse(url.strip())
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise PermissionError(f"NON_HTTP_CHANNEL_SCHEME_FORBIDDEN:{scheme}")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise PermissionError("NON_HTTP_CHANNEL_SCHEME_FORBIDDEN:userinfo_forbidden")
 
     raw_host = parsed.hostname or ""
@@ -253,7 +282,10 @@ def validate_readonly_channel_fetch(
             or host.endswith(".redd.it")
         )
         if not is_reddit_target and is_jina:
-            proxied = urlparse(parsed.path.lstrip("/"))
+            raw_proxied = parsed.path.lstrip("/")
+            if raw_proxied and "://" not in raw_proxied:
+                raw_proxied = "https://" + raw_proxied
+            proxied = urlparse(raw_proxied)
             phost = (proxied.hostname or "").strip().lower().rstrip(".")
             is_reddit_target = (
                 phost == "reddit.com"
@@ -279,10 +311,10 @@ def fence_dast_and_viewer_scope(
     clean_viewer = viewer_host.strip().lower()
     if clean_viewer not in LOOPBACK_HOSTS:
         raise PermissionError(f"VIEWER_NON_LOOPBACK_FORBIDDEN:{viewer_host}")
-    if isinstance(dast_targets, (str, bytes)):
-        raise PermissionError("DAST_NON_LOOPBACK_OR_UNLEASED_FORBIDDEN:bare_string_targets")
-    if isinstance(leased_staging_hosts, (str, bytes)):
-        raise PermissionError("DAST_NON_LOOPBACK_OR_UNLEASED_FORBIDDEN:bare_string_leased_hosts")
+    if isinstance(dast_targets, (str, bytes, bytearray, Mapping)):
+        raise PermissionError("DAST_NON_LOOPBACK_OR_UNLEASED_FORBIDDEN:invalid_targets")
+    if isinstance(leased_staging_hosts, (str, bytes, bytearray, Mapping)):
+        raise PermissionError("DAST_NON_LOOPBACK_OR_UNLEASED_FORBIDDEN:invalid_leased_hosts")
 
     leased: set[str] = set()
     for raw_h in leased_staging_hosts:
@@ -303,7 +335,12 @@ def fence_dast_and_viewer_scope(
         clean_tgt = tgt.strip()
         parsed = urlparse(clean_tgt)
         scheme = (parsed.scheme or "").lower()
-        if scheme not in ("http", "https") or parsed.username or parsed.password:
+        if (
+            scheme not in ("http", "https")
+            or parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+        ):
             raise PermissionError(f"DAST_NON_LOOPBACK_OR_UNLEASED_FORBIDDEN:{clean_tgt}")
         raw_host = parsed.hostname or ""
         if not raw_host.isascii() or "%" in raw_host:
@@ -327,6 +364,13 @@ def fence_dast_and_viewer_scope(
     }
 
 
+def _has_forbidden_cmd_char(cmd: str) -> bool:
+    for ch in cmd:
+        if ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf"):
+            return True
+    return False
+
+
 def goldfish_audit_batch_plan(
     *,
     target_slot: str,
@@ -334,7 +378,7 @@ def goldfish_audit_batch_plan(
     dispatched_steps: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Stateless Goldfish check of dispatched batch steps against approved commands & slot law."""
-    slot = target_slot.strip().lower() if isinstance(target_slot, str) else ""
+    slot = target_slot.lower() if isinstance(target_slot, str) else ""
     if slot not in VALID_SLOTS:
         return {
             "ok": False,
@@ -343,29 +387,32 @@ def goldfish_audit_batch_plan(
             "mid_run_prompts": MID_RUN_APPROVALS_ALLOWED,
             "drift": [f"INVALID_TARGET_SLOT:{slot}"],
         }
-    if isinstance(approved_cmds, (str, bytes, Mapping)):
+    if isinstance(approved_cmds, (str, bytes, bytearray, Mapping)):
         raise TypeError("approved_cmds must be a sequence of command strings")
-    if isinstance(dispatched_steps, (str, bytes, Mapping)):
+    if isinstance(dispatched_steps, (str, bytes, bytearray, Mapping)):
         raise TypeError("dispatched_steps must be a sequence of step mappings")
 
-    approved_set = {c.strip() for c in approved_cmds if isinstance(c, str) and c.strip()}
+    approved_set = {
+        c
+        for c in approved_cmds
+        if isinstance(c, str) and c and not _has_forbidden_cmd_char(c)
+    }
     drift: list[str] = []
     for idx, step in enumerate(dispatched_steps):
         if not isinstance(step, Mapping):
             drift.append(f"step[{idx}]:INVALID_STEP")
             continue
         raw_cmd = step.get("cmd")
-        cmd = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
-        if not cmd:
+        if not isinstance(raw_cmd, str) or not raw_cmd:
             drift.append(f"step[{idx}]:MISSING_CMD")
             continue
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _INVISIBLE_CMD_CHARS or ch.isspace() for ch in cmd):
-            drift.append(f"step[{idx}]:INVALID_CMD:{cmd}")
+        if _has_forbidden_cmd_char(raw_cmd):
+            drift.append(f"step[{idx}]:INVALID_CMD:{raw_cmd!r}")
             continue
-        if slot == "mobile" and cmd.lower().startswith(DESKTOP_ONLY_PREFIXES):
-            drift.append(f"step[{idx}]:SLOT_CMD_FORBIDDEN:{cmd}")
-        if cmd not in approved_set:
-            drift.append(f"step[{idx}]:UNAPPROVED_CMD:{cmd}")
+        if slot == "mobile" and raw_cmd.lower().startswith(DESKTOP_ONLY_PREFIXES):
+            drift.append(f"step[{idx}]:SLOT_CMD_FORBIDDEN:{raw_cmd}")
+        if raw_cmd not in approved_set:
+            drift.append(f"step[{idx}]:UNAPPROVED_CMD:{raw_cmd}")
 
     if drift:
         return {

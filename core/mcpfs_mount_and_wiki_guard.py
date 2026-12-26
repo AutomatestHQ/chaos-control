@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import math
 import os
 import stat
 import string
+import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -64,10 +66,14 @@ _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _IS_JUNCTION = getattr(os.path, "isjunction", None)
 _FILE_ATTR_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_MACOS_OS_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _BEARER_DELIMS = frozenset(" \t\r\n\v\f\u00a0\"',;)}]>")
+_WS_NO_NL = frozenset(" \t\u00a0")
+_WS_ALL = frozenset(" \t\u00a0\r\n\v\f")
 _AUTH_HEADER_NAMES = ("proxy-authorization", "authorization")
-_AUTH_SCHEMES = ("bearer", "basic", "token", "apikey")
+_AUTH_SCHEMES = ("bearer", "basic", "token", "api-key", "apikey", "digest", "negotiate")
+_MAX_ESTIMATE_VISITS = 50_000
 _NON_REGULAR_ERRNOS = frozenset(
     e
     for e in (
@@ -122,38 +128,84 @@ def _is_link_or_junction_compat(path: str | Path) -> bool:
     return False
 
 
-def _estimate_payload_bytes(obj: Any, budget_left: int, _depth: int = 0) -> int:
-    """Bounded recursive byte estimate stopping once budget_left is exceeded."""
-    if budget_left < 0:
-        return 1
-    if _depth > 32:
-        return budget_left + 1
+def _has_non_os_symlink_component(path: Path) -> bool:
+    cur = path if path.is_absolute() else (Path.cwd() / path)
+    chain: list[Path] = []
+    node = cur
+    while True:
+        chain.append(node)
+        if node.parent == node:
+            break
+        node = node.parent
+    for comp in reversed(chain):
+        if _is_link_or_junction_compat(comp):
+            if sys.platform == "darwin" and str(comp) in _MACOS_OS_SYMLINKS:
+                continue
+            return True
+    return False
+
+
+def _estimate_payload_metrics(
+    obj: Any,
+    byte_budget_left: int,
+    node_budget_left: int,
+    _state: list[int] | None = None,
+    _depth: int = 0,
+) -> tuple[int, int]:
+    """Bounded recursive (byte_count, node_count) estimator safe against DAGs and huge strings/buffers."""
+    if _state is None:
+        _state = [0, 0]
+    _state[0] += 1
+    if byte_budget_left < 0 or _depth > 32 or _state[0] > _MAX_ESTIMATE_VISITS:
+        return max(byte_budget_left + 1, 1), _state[1]
     if obj is None or isinstance(obj, bool):
-        return 5
-    if isinstance(obj, (int, float)):
-        return len(str(obj))
+        return 5, _state[1]
+    if isinstance(obj, int):
+        return max(1, (abs(obj).bit_length() + 3) // 3), _state[1]
+    if isinstance(obj, float):
+        return len(repr(obj)), _state[1]
     if isinstance(obj, (bytes, bytearray)):
-        return len(obj)
+        return len(obj), _state[1]
+    if isinstance(obj, memoryview):
+        return obj.nbytes, _state[1]
     if isinstance(obj, str):
-        return len(obj.encode("utf-8", errors="replace")) + 2
+        if len(obj) + 2 > byte_budget_left:
+            return len(obj) + 2, _state[1]
+        return len(obj.encode("utf-8", errors="replace")) + 2, _state[1]
     if isinstance(obj, Mapping):
+        _state[1] += 1
+        if _state[1] > node_budget_left:
+            return 2, _state[1]
         total = 2
         for k, v in obj.items():
-            total += _estimate_payload_bytes(k, budget_left - total, _depth + 1)
-            if total > budget_left:
-                return total
-            total += _estimate_payload_bytes(v, budget_left - total, _depth + 1)
-            if total > budget_left:
-                return total
-        return total
+            kb, _ = _estimate_payload_metrics(k, byte_budget_left - total, node_budget_left, _state, _depth + 1)
+            total += kb
+            if total > byte_budget_left or _state[1] > node_budget_left:
+                return total, _state[1]
+            vb, _ = _estimate_payload_metrics(v, byte_budget_left - total, node_budget_left, _state, _depth + 1)
+            total += vb
+            if total > byte_budget_left or _state[1] > node_budget_left:
+                return total, _state[1]
+        return total, _state[1]
     if isinstance(obj, (list, tuple, set, frozenset)):
+        _state[1] += 1
+        if _state[1] > node_budget_left:
+            return 2, _state[1]
         total = 2
         for item in obj:
-            total += _estimate_payload_bytes(item, budget_left - total, _depth + 1)
-            if total > budget_left:
-                return total
-        return total
-    return len(str(obj).encode("utf-8", errors="replace"))
+            ib, _ = _estimate_payload_metrics(item, byte_budget_left - total, node_budget_left, _state, _depth + 1)
+            total += ib
+            if total > byte_budget_left or _state[1] > node_budget_left:
+                return total, _state[1]
+        return total, _state[1]
+    try:
+        with memoryview(obj) as mv:
+            return mv.nbytes, _state[1]
+    except TypeError:
+        s = repr(obj)
+        if len(s) > byte_budget_left:
+            return len(s), _state[1]
+        return len(s.encode("utf-8", errors="replace")), _state[1]
 
 
 @dataclass(frozen=True)
@@ -239,7 +291,7 @@ def audit_mount_security(config: MountSecurityConfig) -> None:
     if "\\" in config.endpoint_url or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in config.endpoint_url):
         raise McpVfsGuardError(CLEARTEXT_HTTP_BEARER_FORBIDDEN, "Control characters or backslashes forbidden in URL")
     parsed = urlsplit(config.endpoint_url.strip())
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise McpVfsGuardError(CLEARTEXT_HTTP_BEARER_FORBIDDEN, "Embedded URL userinfo forbidden")
     scheme = parsed.scheme.lower()
     if config.has_bearer_token and (scheme not in ("https", "wss") or not parsed.hostname):
@@ -286,8 +338,9 @@ def discover_servers_isolated(
                 )
             if not isinstance(payload, Mapping):
                 raise TypeError("discovery payload must be a mapping")
-            raw_bytes = payload.get("byte_size", 0)
-            raw_nodes = payload.get("node_count", 0)
+            snap = dict(payload)
+            raw_bytes = snap.get("byte_size", 0)
+            raw_nodes = snap.get("node_count", 0)
             if not _is_strict_int(raw_bytes) or raw_bytes < 0:
                 raise McpVfsGuardError(
                     CATALOG_BUDGET_EXCEEDED,
@@ -298,10 +351,11 @@ def discover_servers_isolated(
                     PROJECTED_NODE_CAP_EXCEEDED,
                     f"server={server_id} returned invalid node_count={raw_nodes!r}",
                 )
-            remaining = lease.catalog_budget_bytes - total_bytes
-            measured_bytes = _estimate_payload_bytes(payload, remaining)
+            remaining_bytes = lease.catalog_budget_bytes - total_bytes
+            remaining_nodes = lease.projected_node_cap - total_nodes
+            measured_bytes, measured_nodes = _estimate_payload_metrics(snap, remaining_bytes, remaining_nodes)
             est_bytes = max(raw_bytes, measured_bytes)
-            est_nodes = max(raw_nodes, 1)
+            est_nodes = max(raw_nodes, measured_nodes, 1)
             if total_bytes + est_bytes > lease.catalog_budget_bytes:
                 raise McpVfsGuardError(
                     CATALOG_BUDGET_EXCEEDED,
@@ -314,7 +368,7 @@ def discover_servers_isolated(
                 )
             total_bytes += est_bytes
             total_nodes += est_nodes
-            catalog[server_id] = dict(payload)
+            catalog[server_id] = snap
         except McpVfsGuardError:
             raise
         except Exception as exc:
@@ -324,9 +378,9 @@ def discover_servers_isolated(
 
 
 def _ensure_real_dir_nofollow(root: Path) -> None:
-    """Create missing root segments without following symlinked/junctioned leaf ancestors."""
-    if _is_link_or_junction_compat(root):
-        raise McpVfsGuardError(WIKI_PATH_TRAVERSAL_FORBIDDEN, f"Root cannot be symlink: {root}")
+    """Create missing root segments without following any non-OS symlink/junction ancestor."""
+    if _has_non_os_symlink_component(root):
+        raise McpVfsGuardError(WIKI_PATH_TRAVERSAL_FORBIDDEN, f"Root or ancestor cannot be symlink: {root}")
     missing: list[Path] = []
     cur = root
     while not os.path.lexists(cur):
@@ -404,17 +458,23 @@ def materialize_snapshot_tree(
     parsed_entries: list[tuple[tuple[str, ...], bytes]] = []
     total_bytes = 0
     unique_nodes: set[tuple[str, ...]] = set()
-    folded_paths: set[tuple[str, ...]] = set()
+    file_paths: set[tuple[str, ...]] = set()
+    dir_prefixes: set[tuple[str, ...]] = set()
     for rel_path, data in sorted(files.items()):
         if not isinstance(data, bytes):
             raise McpVfsGuardError(APPROVAL_LAW_VIOLATION, f"Snapshot value for {rel_path!r} must be bytes")
         parts = _safe_subpath_parts(rel_path)
         folded = tuple(p.casefold() for p in parts)
-        if folded in folded_paths:
-            raise McpVfsGuardError(WIKI_PATH_TRAVERSAL_FORBIDDEN, f"Case-colliding snapshot path: {rel_path!r}")
-        folded_paths.add(folded)
-        for i in range(1, len(parts) + 1):
+        if folded in file_paths or folded in dir_prefixes:
+            raise McpVfsGuardError(WIKI_PATH_TRAVERSAL_FORBIDDEN, f"Colliding snapshot path: {rel_path!r}")
+        for i in range(1, len(parts)):
+            prefix = folded[:i]
+            if prefix in file_paths:
+                raise McpVfsGuardError(WIKI_PATH_TRAVERSAL_FORBIDDEN, f"File/dir collision in snapshot: {rel_path!r}")
+            dir_prefixes.add(prefix)
             unique_nodes.add(parts[:i])
+        file_paths.add(folded)
+        unique_nodes.add(parts)
         total_bytes += len(data)
         parsed_entries.append((parts, data))
 
@@ -483,29 +543,45 @@ def execute_tool_guarded(
         }
     except TimeoutError as exc:
         if mutating:
+            payload = json.dumps([lease.lease_id, tool_name, time.monotonic_ns()], separators=(",", ":")).encode(
+                "utf-8"
+            )
             return {
                 "status": REMOTE_SIDE_EFFECT_UNCERTAIN,
                 "tool_name": tool_name,
                 "mutating": True,
                 "timeout_seconds": lease.tool_timeout_seconds,
                 "error": scrub_wiki_secrets(str(exc)),
-                "receipt_hash": hashlib.sha256(
-                    f"{lease.lease_id}:{tool_name}:{time.monotonic_ns()}".encode("utf-8")
-                ).hexdigest(),
+                "receipt_hash": hashlib.sha256(payload).hexdigest(),
             }
         raise
 
 
-def _skip_ws_and_quotes(text: str, pos: int, *, allow_newlines: bool) -> int:
+def _skip_optional_escaped_quote(text: str, pos: int) -> int:
     n = len(text)
-    ws = " \t\u00a0\r\n\v\f" if allow_newlines else " \t\u00a0"
-    while pos < n and text[pos] in ws + "\"'":
-        pos += 1
+    if pos + 1 < n and text[pos] == "\\" and text[pos + 1] in ("\"", "'"):
+        return pos + 2
+    if pos < n and text[pos] in ("\"", "'"):
+        return pos + 1
+    return pos
+
+
+def _skip_ws_and_quotes(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        if text[pos] in _WS_ALL:
+            pos += 1
+            continue
+        nxt = _skip_optional_escaped_quote(text, pos)
+        if nxt != pos:
+            pos = nxt
+            continue
+        break
     return pos
 
 
 def _scrub_auth_headers_linear(text: str) -> str:
-    """Strictly O(n) 1:1 ASCII-case-insensitive scrubber for Authorization headers."""
+    """Strictly O(n) 1:1 ASCII-case-insensitive scrubber for Authorization credentials."""
     lower = text.translate(_ASCII_LOWER)
     if "authorization" not in lower:
         return text
@@ -523,21 +599,19 @@ def _scrub_auth_headers_linear(text: str) -> str:
         if best_idx == -1:
             out.append(text[pos:])
             break
-        cur = best_idx + best_len
-        if cur < n and text[cur] in ("\"", "'"):
-            cur += 1
-        while cur < n and text[cur] in " \t":
+        cur = _skip_optional_escaped_quote(text, best_idx + best_len)
+        while cur < n and text[cur] in _WS_NO_NL:
             cur += 1
         if cur >= n or text[cur] != ":":
             out.append(text[pos:best_idx + best_len])
             pos = best_idx + best_len
             continue
-        cur = _skip_ws_and_quotes(text, cur + 1, allow_newlines=True)
+        cur = _skip_ws_and_quotes(text, cur + 1)
         matched_scheme = ""
         for scheme in _AUTH_SCHEMES:
             if lower.startswith(scheme, cur):
                 after = cur + len(scheme)
-                if after < n and text[after] in " \t\u00a0\v":
+                if after < n and text[after] in _WS_ALL:
                     matched_scheme = scheme
                     break
         if not matched_scheme:
@@ -545,10 +619,15 @@ def _scrub_auth_headers_linear(text: str) -> str:
             pos = cur
             continue
         tok_start = cur + len(matched_scheme)
-        while tok_start < n and text[tok_start] in " \t\u00a0\v":
+        while tok_start < n and text[tok_start] in _WS_ALL:
             tok_start += 1
+        tok_start = _skip_optional_escaped_quote(text, tok_start)
         tok_end = tok_start
-        while tok_end < n and text[tok_end] not in _BEARER_DELIMS:
+        while tok_end < n:
+            if text[tok_end] in _BEARER_DELIMS:
+                break
+            if text[tok_end] == "\\" and tok_end + 1 < n and text[tok_end + 1] in ("\"", "'"):
+                break
             tok_end += 1
         if tok_end == tok_start:
             out.append(text[pos:tok_start])
@@ -577,7 +656,7 @@ def write_wiki_note_safe(
 
     Returns ``(path, changed)`` and preserves mtime when scrubbed bytes and mode are identical.
     """
-    if pillar not in WIKI_PILLARS:
+    if not isinstance(pillar, str) or pillar not in WIKI_PILLARS:
         raise McpVfsGuardError(
             WIKI_PILLAR_INVALID,
             f"Pillar '{pillar}' not in {WIKI_PILLARS}",
@@ -589,7 +668,7 @@ def write_wiki_note_safe(
 
     base = Path(wiki_root)
     pillar_dir = base / pillar
-    if _is_link_or_junction_compat(base) or _is_link_or_junction_compat(pillar_dir):
+    if _has_non_os_symlink_component(base) or _is_link_or_junction_compat(pillar_dir):
         raise McpVfsGuardError(WIKI_PATH_TRAVERSAL_FORBIDDEN, "Symlinked wiki directory forbidden")
     _ensure_real_dir_nofollow(base)
 
@@ -620,6 +699,15 @@ def _safe_subpath_parts(rel_path: str) -> tuple[str, ...]:
 
 
 def _write_under_root_guarded(base: Path, parts: tuple[str, ...], payload: bytes, *, mode: int) -> None:
+    if _has_non_os_symlink_component(base):
+        raise McpVfsGuardError(WIKI_PATH_TRAVERSAL_FORBIDDEN, f"Symlink/junction blocked: {base}")
+    cur = base
+    for seg in parts:
+        cur = cur / seg
+        if _is_link_or_junction_compat(cur):
+            raise McpVfsGuardError(WIKI_PATH_TRAVERSAL_FORBIDDEN, f"Symlink/junction blocked: {seg}")
+    if os.name == "nt" and mode == 0o444 and cur.exists():
+        os.chmod(cur, 0o600)
     try:
         atomic_write_under_root(base, parts, payload, mode=mode, parent_mode=0o700)
     except OSError as exc:

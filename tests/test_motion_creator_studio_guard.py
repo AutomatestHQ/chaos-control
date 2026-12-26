@@ -76,9 +76,14 @@ class MotionCreatorStudioGuardTests(unittest.TestCase):
             "https://analytics.tldraw.com/v1/events",
             "https://169.254.169.254/latest/meta-data/",
             "https://127.0.0.1:8080/internal",
+            "https://127.0.0.1.nip.io/",
+            "https://@example.com/a",
             "file://attacker.example/share/scene.excalidraw",
             "file:////attacker.example/share/scene.excalidraw",
+            "file:///%2f%2fattacker.example/share/scene.excalidraw",
             "file:///workspace/../../etc/passwd",
+            "file:///workspace/%2e%2e%5cetc/passwd",
+            "file:///workspace/a%0d%0ab",
             "\r\nfile:///workspace/a\r\n",
         ):
             with self.assertRaises(CreatorStudioSecurityError, msg=bad_url):
@@ -90,26 +95,35 @@ class MotionCreatorStudioGuardTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            real_file = root / "peaks.json"
+            real_ws = root / "ws"
+            real_ws.mkdir()
+            real_file = real_ws / "peaks.json"
             real_file.write_bytes(b'{"peaks":[0.25,0.75]}')
-            self.assertEqual(read_confined_media_asset(real_file, root), b'{"peaks":[0.25,0.75]}')
+            self.assertEqual(read_confined_media_asset(real_file, real_ws), b'{"peaks":[0.25,0.75]}')
+
+            sym_ws = root / "sym_ws"
+            sym_ws.symlink_to(real_ws)
+            with self.assertRaises(CreatorStudioSecurityError) as ws_ctx:
+                read_confined_media_asset("peaks.json", sym_ws)
+            self.assertEqual(ws_ctx.exception.code, "SYMLINK_ASSET_REJECTED")
+
             with self.assertRaises(CreatorStudioSecurityError) as ads_ctx:
-                read_confined_media_asset("peaks.json:stream", root)
+                read_confined_media_asset("peaks.json:stream", real_ws)
             self.assertEqual(ads_ctx.exception.code, "ASSET_ROOT_ESCAPE")
-            sym = root / "link.json"
+            sym = real_ws / "link.json"
             sym.symlink_to(real_file)
             with self.assertRaises(CreatorStudioSecurityError) as sctx:
-                read_confined_media_asset(sym, root)
+                read_confined_media_asset(sym, real_ws)
             self.assertEqual(sctx.exception.code, "SYMLINK_ASSET_REJECTED")
 
-            sub = root / "sub"
+            sub = real_ws / "sub"
             sub.mkdir()
             inner = sub / "item.json"
             inner.write_bytes(b"{}")
-            sym_dir = root / "sym_dir"
+            sym_dir = real_ws / "sym_dir"
             sym_dir.symlink_to(sub)
             with self.assertRaises(CreatorStudioSecurityError) as dctx:
-                read_confined_media_asset(sym_dir / "item.json", root)
+                read_confined_media_asset(sym_dir / "item.json", real_ws)
             self.assertEqual(dctx.exception.code, "SYMLINK_ASSET_REJECTED")
 
 
