@@ -41,6 +41,7 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
             String host = uri.getHost();
             int port = uri.getPort();
             if (host == null || host.isEmpty() || uri.getRawUserInfo() != null
+                    || uri.getRawFragment() != null
                     || (port != -1 && (port < 1 || port > 65535))) {
                 return false;
             }

@@ -470,10 +470,10 @@ class GitHubHostBroker:
                 try:
                     conn.request(method, path, body=raw_body, headers=headers)
                     resp = conn.getresponse()
-                    raw = resp.read(2 * 1024 * 1024)
-                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
                     if int(resp.status) == 401 and token:
                         self._clear_cached_token(expected_token=token)
+                    raw = resp.read(2 * 1024 * 1024)
+                    parsed = json.loads(raw.decode("utf-8")) if raw else {}
                     return int(resp.status), _redact_token(parsed, token)
                 except (http.client.HTTPException, OSError):
                     self.close()

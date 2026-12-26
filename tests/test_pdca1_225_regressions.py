@@ -129,6 +129,7 @@ import java.util.Map;
 public final class ReceiverHarness {
     static final class MemPrefs implements SharedPreferences {
         final Map<String, Object> map = new HashMap<>();
+        final java.util.List<String> applyOrder = new java.util.ArrayList<>();
         @Override public synchronized String getString(String k, String d) {
             return map.containsKey(k) ? String.valueOf(map.get(k)) : d;
         }
@@ -141,7 +142,10 @@ public final class ReceiverHarness {
                 @Override public Editor putString(String k, String v) { staged.put(k, v); return this; }
                 @Override public Editor putBoolean(String k, boolean v) { staged.put(k, v); return this; }
                 @Override public void apply() {
-                    synchronized (MemPrefs.this) { map.putAll(staged); }
+                    synchronized (MemPrefs.this) {
+                        map.putAll(staged);
+                        applyOrder.addAll(staged.keySet());
+                    }
                 }
             };
         }
@@ -166,11 +170,12 @@ public final class ReceiverHarness {
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws", "short"), "short secret");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com:0/ws", sec), "port 0");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com:70000/ws", sec), "port overflow");
+        check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws#frag", sec), "url fragment");
         check(PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com:8443/ws", sec), "valid port");
         check(PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws", sec), "valid wss");
         check(PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://127.0.0.1:8443/ws", sec), "valid loopback");
 
-        // Behavioral race check: stale remote_disconnect must not overwrite newer ACTION_START generation.
+        // Behavioral race check: stale remote_disconnect must not overwrite explicit OR START_STICKY restarts.
         RelayReconnectStateMachine sm = new RelayReconnectStateMachine();
         RelayReconnectStateMachine.StartDecision s1 = sm.onActionStart(true, 1);
         Thread fakeLoop = new Thread("fake");
@@ -185,6 +190,31 @@ public final class ReceiverHarness {
         check(sm.runIfCurrentGeneration(s2.explicitReconnectGen, () -> persisted[0] = true), "new start persists true");
         check(!sm.runIfCurrentGeneration(dp.disconnectGen, () -> persisted[0] = false), "stale disconnect must not run");
         check(persisted[0], "relay_enabled must remain true after stale disconnect");
+
+        // START_STICKY redelivery (isExplicitStartAction=false) must also invalidate stale disconnect plan.
+        RelayReconnectStateMachine smSticky = new RelayReconnectStateMachine();
+        RelayReconnectStateMachine.StartDecision st1 = smSticky.onActionStart(true, 1);
+        Thread stickyLoop = new Thread("sticky-fake");
+        check(smSticky.onLoopThreadCreated(stickyLoop, st1.loopGen), "sticky loop bind");
+        Object stickySock = new Object();
+        check(smSticky.onSocketCreated(stickyLoop, stickySock), "sticky sock bind");
+        RelayReconnectStateMachine.DisconnectPlan dpSticky = smSticky.onRemoteDisconnect(stickySock);
+        check(dpSticky.shouldStop, "sticky disconnect stops active socket");
+        RelayReconnectStateMachine.StartDecision st2 = smSticky.onActionStart(false, 2);
+        check(st2.shouldStartLoop, "START_STICKY restarts loop");
+        check(!st2.explicitReconnectPending, "START_STICKY must not set explicitReconnectPending");
+        check(!smSticky.isCurrentGeneration(dpSticky.disconnectGen), "START_STICKY must invalidate stale disconnectGen");
+        check(!smSticky.runIfCurrentGeneration(dpSticky.disconnectGen, () -> { throw new AssertionError("stale sticky ran"); }), "stale disconnect callback blocked");
+
+        // QueuedWork FIFO ordering: updateConnection() applies ws_url/secret_hex synchronously before setRelayEnabled(true).
+        FakeContext orderedCtx = new FakeContext();
+        ChaosConfigStore orderedStore = new ChaosConfigStore(orderedCtx.prefs);
+        orderedStore.updateConnection("wss://ordered.example.com/ws", sec, false);
+        orderedStore.setRelayEnabled(true);
+        int idxUrl = orderedCtx.prefs.applyOrder.indexOf("ws_url");
+        int idxSec = orderedCtx.prefs.applyOrder.indexOf("secret_hex");
+        int idxEnabled = orderedCtx.prefs.applyOrder.indexOf(ChaosConfigStore.KEY_RELAY_ENABLED);
+        check(idxUrl >= 0 && idxSec >= 0 && idxEnabled > idxUrl && idxEnabled > idxSec, "updateConnection must apply before relay_enabled=true");
 
         PackageReplacedReceiver rx = new PackageReplacedReceiver();
         FakeContext ctx = new FakeContext();
@@ -444,6 +474,26 @@ public final class ReceiverHarness {
         race_cache.clear(expected_token="tok_new")
         self.assertEqual(race_cache.token, "")
 
+        # Non-JSON / bad-UTF-8 HTTP 401 MUST still evict cached token immediately
+        nonjson_cache = gb.GitHubTokenCache()
+        nonjson_cache.token = "tok_revoked_html"
+        nonjson_cache.token_until = time.monotonic() + 300.0
+        broker_html_401 = gb.GitHubHostBroker(token_cache=nonjson_cache)
+        fake_conn_401 = mock.Mock(
+            request=mock.Mock(),
+            getresponse=mock.Mock(return_value=mock.Mock(status=401, read=mock.Mock(return_value=b"\xff<html>401</html>"))),
+            close=mock.Mock(),
+        )
+        with mock.patch.dict(
+            os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}, clear=False
+        ), mock.patch.object(
+            gb.GitHubHostBroker, "_ensure_conn", return_value=fake_conn_401
+        ):
+            with self.assertRaises(gb.GitHubBrokerError) as ctx_err:
+                broker_html_401._request_json("GET", "/repos/AutomatestHQ/chaos-control")
+        self.assertEqual(ctx_err.exception.code, "GITHUB_TRANSPORT_ERROR")
+        self.assertEqual(nonjson_cache.token, "")
+
     @unittest.skipUnless(shutil.which("javac"), "JDK 17+ required")
     def test_ci_android_stubs_compile_and_sc1411_doc_note(self) -> None:
         stubs_mod = _load("check_android_stubs_compile_ci", "scripts/ci/check_android_stubs_compile.py")
@@ -453,15 +503,27 @@ public final class ReceiverHarness {
         self.assertIn("ChaosConfigStore.java", names)
         self.assertIn("ChaosEnvelopeVerifier.java", names)
 
-        # Negative test: broken Java fails closed
+        # Negative test: broken Java fails closed; ACTION_START stub drift fails closed
         with tempfile.TemporaryDirectory() as td:
             bad_pkg = Path(td) / "android-app/src/main/java/org/automatest/chaoscontrol"
             bad_pkg.mkdir(parents=True)
+            (bad_pkg / "ChaosRelayService.java").write_text(
+                'class ChaosRelayService { static final String ACTION_START = "org.automatest.chaoscontrol.START_RELAY"; }\n',
+                encoding="utf-8",
+            )
             for fname in ("ChaosConfigStore.java", "ChaosEnvelopeVerifier.java", "PackageReplacedReceiver.java"):
                 (bad_pkg / fname).write_text("class Broken { ;\n", encoding="utf-8")
             bad_ok, _names, bad_detail = stubs_mod.check_android_stubs_compile(Path(td))
             self.assertFalse(bad_ok)
             self.assertTrue(bad_detail)
+
+            (bad_pkg / "ChaosRelayService.java").write_text(
+                'class ChaosRelayService { private static final String ACTION_START = "wrong"; }\n',
+                encoding="utf-8",
+            )
+            drift_ok, _names, drift_detail = stubs_mod.check_android_stubs_compile(Path(td))
+            self.assertFalse(drift_ok)
+            self.assertIn("ACTION_START", drift_detail)
 
         ci_txt = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("python3 scripts/ci/check_caliber_ui_theme.py", ci_txt)

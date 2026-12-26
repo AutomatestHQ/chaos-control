@@ -101,7 +101,7 @@ final class ChaosConfigStore {
                 }
                 final SharedPreferences.Editor migrationEditor = editor;
                 synchronized (WRITE_LOCK) {
-                    IO_EXEC.execute(migrationEditor::apply);
+                    migrationEditor.apply();
                 }
             }
         }
@@ -324,12 +324,12 @@ final class ChaosConfigStore {
             this.secretHex = cleanSec;
             this.e2eeKeyHex = cleanE2ee;
             this.allowMainDisplay = allowMain;
-            IO_EXEC.execute(() -> prefs.edit()
+            prefs.edit()
                     .putString("ws_url", cleanUrl)
                     .putString("secret_hex", cleanSec)
                     .putString("e2ee_key_hex", cleanE2ee)
                     .putBoolean("allow_main_display", allowMain)
-                    .apply());
+                    .apply();
         }
     }
 
@@ -342,12 +342,12 @@ final class ChaosConfigStore {
             this.secretHex = cleanSec;
             this.e2eeKeyHex = cleanE2ee;
             this.allowMainDisplay = allowMain;
-            IO_EXEC.execute(() -> prefs.edit()
+            prefs.edit()
                     .putString("ws_url", cleanUrl)
                     .putString("secret_hex", cleanSec)
                     .putString("e2ee_key_hex", cleanE2ee)
                     .putBoolean("allow_main_display", allowMain)
-                    .apply());
+                    .apply();
         }
     }
 
@@ -431,18 +431,16 @@ final class ChaosConfigStore {
                     this.deviceSpkiSha256 = cleanSpki;
                 }
                 final String persistedNick = this.deviceNickname;
-                IO_EXEC.execute(() -> {
-                    SharedPreferences.Editor ed = prefs.edit()
-                            .putString("ws_url", cleanUrl)
-                            .putString("secret_hex", cleanSec)
-                            .putString("e2ee_key_hex", effE2ee)
-                            .putBoolean("allow_main_display", allowMain);
-                    if (hasIdentity) {
-                        ed.putString("device_nickname", persistedNick)
-                                .putString("device_spki_sha256", cleanSpki);
-                    }
-                    ed.apply();
-                });
+                SharedPreferences.Editor ed = prefs.edit()
+                        .putString("ws_url", cleanUrl)
+                        .putString("secret_hex", cleanSec)
+                        .putString("e2ee_key_hex", effE2ee)
+                        .putBoolean("allow_main_display", allowMain);
+                if (hasIdentity) {
+                    ed.putString("device_nickname", persistedNick)
+                            .putString("device_spki_sha256", cleanSpki);
+                }
+                ed.apply();
             }
             return true;
         } catch (Exception e) {

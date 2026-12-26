@@ -62,6 +62,12 @@ STUB_FILES: dict[str, str] = {
         "    public static int w(String tag, String msg) { return 0; }\n"
         "}\n"
     ),
+    "org/json/JSONException.java": (
+        "package org.json;\n"
+        "public class JSONException extends Exception {\n"
+        "    public JSONException(String message) { super(message); }\n"
+        "}\n"
+    ),
     "org/json/JSONArray.java": (
         "package org.json;\n"
         "import java.util.ArrayList;\n"
@@ -75,7 +81,11 @@ STUB_FILES: dict[str, str] = {
         "        Object v = opt(i);\n"
         "        return (v instanceof JSONObject) ? (JSONObject) v : null;\n"
         "    }\n"
-        "    public JSONObject getJSONObject(int i) { return optJSONObject(i); }\n"
+        "    public JSONObject getJSONObject(int i) throws JSONException {\n"
+        "        JSONObject o = optJSONObject(i);\n"
+        "        if (o == null) throw new JSONException(\"not JSONObject\");\n"
+        "        return o;\n"
+        "    }\n"
         "    public String optString(int i, String d) {\n"
         "        Object v = opt(i);\n"
         "        return v == null ? d : String.valueOf(v);\n"
@@ -90,19 +100,22 @@ STUB_FILES: dict[str, str] = {
         "public class JSONObject {\n"
         "    private final Map<String, Object> map = new LinkedHashMap<>();\n"
         "    public JSONObject() {}\n"
-        "    public JSONObject(String raw) {}\n"
+        "    public JSONObject(String raw) throws JSONException {}\n"
         "    public boolean has(String k) { return map.containsKey(k); }\n"
         "    public boolean isNull(String k) { return map.get(k) == null; }\n"
         "    public Iterator<String> keys() { return map.keySet().iterator(); }\n"
         "    public Object opt(String k) { return map.get(k); }\n"
-        "    public Object get(String k) { return map.get(k); }\n"
-        "    public String getString(String k) { return String.valueOf(map.get(k)); }\n"
+        "    public Object get(String k) throws JSONException {\n"
+        "        if (!map.containsKey(k)) throw new JSONException(\"missing key\");\n"
+        "        return map.get(k);\n"
+        "    }\n"
+        "    public String getString(String k) throws JSONException { return String.valueOf(get(k)); }\n"
         "    public String optString(String k) { return optString(k, \"\"); }\n"
         "    public String optString(String k, String d) {\n"
         "        Object v = map.get(k);\n"
         "        return v == null ? d : String.valueOf(v);\n"
         "    }\n"
-        "    public long getLong(String k) { return ((Number) map.get(k)).longValue(); }\n"
+        "    public long getLong(String k) throws JSONException { return ((Number) get(k)).longValue(); }\n"
         "    public long optLong(String k, long d) {\n"
         "        Object v = map.get(k);\n"
         "        return (v instanceof Number) ? ((Number) v).longValue() : d;\n"
@@ -116,15 +129,19 @@ STUB_FILES: dict[str, str] = {
         "        Object v = map.get(k);\n"
         "        return (v instanceof JSONArray) ? (JSONArray) v : null;\n"
         "    }\n"
-        "    public JSONArray getJSONArray(String k) { return optJSONArray(k); }\n"
+        "    public JSONArray getJSONArray(String k) throws JSONException {\n"
+        "        JSONArray a = optJSONArray(k);\n"
+        "        if (a == null) throw new JSONException(\"not JSONArray\");\n"
+        "        return a;\n"
+        "    }\n"
         "    public JSONObject optJSONObject(String k) {\n"
         "        Object v = map.get(k);\n"
         "        return (v instanceof JSONObject) ? (JSONObject) v : null;\n"
         "    }\n"
-        "    public JSONObject put(String k, Object v) { map.put(k, v); return this; }\n"
-        "    public JSONObject put(String k, boolean v) { map.put(k, v); return this; }\n"
-        "    public JSONObject put(String k, int v) { map.put(k, v); return this; }\n"
-        "    public JSONObject put(String k, long v) { map.put(k, v); return this; }\n"
+        "    public JSONObject put(String k, Object v) throws JSONException { map.put(k, v); return this; }\n"
+        "    public JSONObject put(String k, boolean v) throws JSONException { map.put(k, v); return this; }\n"
+        "    public JSONObject put(String k, int v) throws JSONException { map.put(k, v); return this; }\n"
+        "    public JSONObject put(String k, long v) throws JSONException { map.put(k, v); return this; }\n"
         "}\n"
     ),
     "org/automatest/chaoscontrol/ChaosRelayService.java": (
@@ -140,6 +157,10 @@ EXTRA_STUBBED_SOURCES: tuple[str, ...] = (
     "ChaosEnvelopeVerifier.java",
     "PackageReplacedReceiver.java",
 )
+_ACTION_START_RE = re.compile(
+    r'^\s*(?:public\s+)?static\s+final\s+String\s+ACTION_START\s*=\s*"org\.automatest\.chaoscontrol\.START_RELAY"\s*;',
+    re.M,
+)
 
 
 def check_android_stubs_compile(repo_root: Path) -> tuple[bool, list[str], str]:
@@ -149,6 +170,12 @@ def check_android_stubs_compile(repo_root: Path) -> tuple[bool, list[str], str]:
     pkg_dir = repo_root / "android-app/src/main/java/org/automatest/chaoscontrol"
     if not pkg_dir.is_dir():
         return False, [], f"Missing Java source directory: {pkg_dir}"
+
+    svc_path = pkg_dir / "ChaosRelayService.java"
+    if not svc_path.is_file():
+        return False, [], "Missing ChaosRelayService.java for ACTION_START stub parity check"
+    if not _ACTION_START_RE.search(svc_path.read_text(encoding="utf-8")):
+        return False, [], "ChaosRelayService.java ACTION_START visibility or value drifted from stub"
 
     pure_jdk = sorted(
         p for p in pkg_dir.glob("*.java")
