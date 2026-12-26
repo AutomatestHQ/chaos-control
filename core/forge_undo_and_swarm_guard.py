@@ -12,7 +12,6 @@ digest. Callers enforcing a trust boundary MUST verify it against an approval st
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import hmac
 import json
@@ -23,6 +22,7 @@ import re
 import shlex
 import shutil
 import stat
+import string
 import sys
 import time
 from dataclasses import dataclass
@@ -48,12 +48,14 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _CASE_INSENSITIVE_FS = os.name == "nt" or sys.platform == "darwin"
+_ASCII_LOWER_TRANS = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_BAD_REF_CHARS = frozenset(" ~^:?*[\\")
 
-_SECRET_DIR_NAMES = frozenset({".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", "secrets"})
+_SECRET_DIR_NAMES = frozenset({".git", ".ssh", ".aws", ".gnupg", ".kube", ".docker", "secrets", "secret"})
 _SECRET_EXACT_NAMES = frozenset(
     {
         ".git",
@@ -75,7 +77,17 @@ _SECRET_EXACT_NAMES = frozenset(
     }
 )
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".tfstate")
-_SECRET_PREFIXES = (".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "secrets.", "secret.")
+_SECRET_PREFIXES = (
+    ".env.",
+    ".env_",
+    "terraform.tfstate.",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "secrets.",
+    "secret.",
+)
 
 _READONLY_BUILTIN_TOOLS = frozenset({"read_file", "search_files", "list_dir", "grep", "glob"})
 _MUTATING_BUILTIN_TOOLS = frozenset(
@@ -95,23 +107,144 @@ _GREP_READ_FLAGS = frozenset(
 )
 _GREP_VALUE_FLAGS = frozenset({"-e", "--include", "--exclude", "--exclude-dir"})
 _HEAD_TAIL_VALUE_FLAGS = frozenset({"-n", "-c", "--lines", "--bytes"})
-_GIT_READ_SUBCOMMANDS = frozenset({"status", "diff", "log", "show", "rev-parse", "ls-files", "grep", "branch", "tag"})
-_GIT_BRANCH_READ_FLAGS = frozenset(
-    {"--list", "-l", "--show-current", "-a", "--all", "-v", "-vv", "-r", "--remotes", "--merged", "--no-merged"}
-)
-_GIT_TAG_READ_FLAGS = frozenset({"--list", "-l", "-n"})
-_GIT_FORBIDDEN_SUB_FLAGS = (
-    "--output",
-    "--ext-diff",
-    "--textconv",
-    "--exec",
-    "--open-files-in-pager",
-    "--paginate",
-    "--upload-pack",
-    "--receive-pack",
-    "--set-upstream-to",
-    "--unset-upstream",
-)
+
+_GIT_READ_FLAGS: dict[str, frozenset[str]] = {
+    "status": frozenset(
+        {
+            "-s",
+            "--short",
+            "-b",
+            "--branch",
+            "--porcelain",
+            "-u",
+            "-uno",
+            "-unormal",
+            "-uall",
+            "--untracked-files=no",
+            "--untracked-files=normal",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+        }
+    ),
+    "diff": frozenset(
+        {
+            "--stat",
+            "--numstat",
+            "--shortstat",
+            "--name-only",
+            "--name-status",
+            "--cached",
+            "--staged",
+            "--check",
+            "--summary",
+            "--patch",
+            "-p",
+            "-u",
+            "-w",
+            "--no-color",
+            "--color=never",
+            "--exit-code",
+            "--",
+        }
+    ),
+    "log": frozenset(
+        {
+            "--oneline",
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--graph",
+            "--decorate",
+            "--all",
+            "--no-merges",
+            "--merges",
+            "--first-parent",
+            "--patch",
+            "-p",
+            "--no-color",
+            "--color=never",
+            "--",
+        }
+    ),
+    "show": frozenset(
+        {
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--summary",
+            "--patch",
+            "-p",
+            "--no-color",
+            "--color=never",
+            "--no-patch",
+            "-s",
+            "--",
+        }
+    ),
+    "rev-parse": frozenset(
+        {
+            "--show-toplevel",
+            "--abbrev-ref",
+            "--short",
+            "--verify",
+            "--is-inside-work-tree",
+            "--git-dir",
+            "--git-common-dir",
+            "--",
+        }
+    ),
+    "ls-files": frozenset(
+        {
+            "-c",
+            "--cached",
+            "-o",
+            "--others",
+            "-m",
+            "--modified",
+            "-d",
+            "--deleted",
+            "-s",
+            "--stage",
+            "-i",
+            "--ignored",
+            "--exclude-standard",
+            "--",
+        }
+    ),
+    "grep": frozenset(
+        {
+            "-n",
+            "-i",
+            "-l",
+            "-L",
+            "-c",
+            "-v",
+            "-E",
+            "-F",
+            "-w",
+            "-I",
+            "-h",
+            "-H",
+            "-q",
+            "--name-only",
+            "--files-with-matches",
+            "--line-number",
+            "--ignore-case",
+            "--fixed-strings",
+            "--extended-regexp",
+            "--word-regexp",
+            "--count",
+            "--no-color",
+            "--color=never",
+            "--",
+        }
+    ),
+    "branch": frozenset(
+        {"--list", "-l", "--show-current", "-a", "--all", "-v", "-vv", "-r", "--remotes", "--merged", "--no-merged"}
+    ),
+    "tag": frozenset({"--list", "-l", "-n"}),
+}
 
 _KEY_PREFIXES = (
     "sk-ant-",
@@ -129,6 +262,10 @@ _KEY_PREFIXES = (
     "glpat-",
     "xoxb-",
     "xoxp-",
+    "xoxr-",
+    "xapp-",
+    "npm_",
+    "pypi-",
     "hf_",
     "AKIA",
     "ASIA",
@@ -136,11 +273,12 @@ _KEY_PREFIXES = (
 )
 _KEY_CHARSET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _HEADER_SECRET_RE = re.compile(
-    r"(?i)(['\"]?(?:authorization|x-api-key)['\"]?\s*[:=]\s*['\"]?(?:(?:bearer|basic)\s+)?|"
-    r"\b(?:bearer|basic)\s+['\"]?)[A-Za-z0-9._~+/=-]+"
+    r"(?i)(['\"]?(?:authorization|x-api-key|x-auth-token|private-token|api[-_]key|cookie)['\"]?\s*[:=]\s*['\"]?"
+    r"(?:(?:bearer|basic|token|apikey|digest)\s+)?|\b(?:bearer|basic|apikey|digest)\s+['\"]?)"
+    r"[^\s'\"`,;}{]+"
 )
-_PEM_BEGIN = "-----BEGIN "
-_PEM_END = "-----END "
+_PEM_BEGIN = "-----begin "
+_PEM_END = "-----end "
 
 
 class ForgeGuardError(ValueError):
@@ -156,7 +294,12 @@ def _is_strict_int(val: Any) -> bool:
 
 
 def _is_strict_num(val: Any) -> bool:
-    return type(val) in (int, float) and math.isfinite(float(val))
+    if type(val) not in (int, float):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
 
 
 def _canonical_rel_prefix(raw: str, *, allow_empty: bool = False) -> str:
@@ -545,6 +688,8 @@ def _fchmod_regular_nofollow(target: Path, mode: int) -> None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ForgeGuardError("SYMLINK_TARGET_FORBIDDEN", f"Refusing chmod on non-regular file: {target}")
+        if st.st_nlink > 1:
+            raise ForgeGuardError("UNDO_HARDLINK_FORBIDDEN", f"Refusing chmod on hardlinked file: {target}")
         os.fchmod(fd, mode)
     finally:
         os.close(fd)
@@ -639,6 +784,8 @@ def _load_and_validate_manifest(
     root_resolved: Path,
     sdir_resolved: Path,
     snapshot_id: str,
+    *,
+    max_blob_bytes: int,
 ) -> tuple[dict[str, dict[str, Any]], set[str], int]:
     manifest_path = sdir_resolved / f"snapshot-{snapshot_id}.json"
     raw, status, _ = _read_regular_nofollow(manifest_path, MAX_UNDO_BLOB_BYTES)
@@ -652,12 +799,34 @@ def _load_and_validate_manifest(
         raise ForgeGuardError("INVALID_MANIFEST", "Manifest root must be an object")
     if manifest.get("workspace_root") != str(root_resolved):
         raise ForgeGuardError("INVALID_MANIFEST", "Manifest workspace_root mismatch")
-    snap_files = manifest.get("files")
-    if not isinstance(snap_files, dict):
+    raw_files = manifest.get("files")
+    if not isinstance(raw_files, dict):
         raise ForgeGuardError("INVALID_MANIFEST", "Manifest files must be an object")
     raw_max = manifest.get("max_blob_bytes", MAX_UNDO_BLOB_BYTES)
-    if not _is_strict_int(raw_max) or raw_max < 1:
-        raise ForgeGuardError("INVALID_MANIFEST", "Manifest max_blob_bytes must be int >= 1")
+    if not _is_strict_int(raw_max) or raw_max < 1 or raw_max > max_blob_bytes:
+        raise ForgeGuardError("INVALID_MANIFEST", "Manifest max_blob_bytes out of allowed range")
+
+    canon_files: dict[str, dict[str, Any]] = {}
+    for raw_rel, meta in sorted(raw_files.items()):
+        if not isinstance(meta, dict):
+            raise ForgeGuardError("INVALID_MANIFEST", f"Manifest entry for {raw_rel!r} must be an object")
+        rel = _canonical_rel_prefix(raw_rel)
+        if rel in canon_files:
+            raise ForgeGuardError("INVALID_MANIFEST", f"Duplicate canonical manifest path: {rel!r}")
+        canon_files[rel] = meta
+
+    # Reject file/directory prefix overlap inside the manifest (e.g. "a" and "a/b").
+    keys_sorted = sorted(canon_files)
+    seen_dirs: set[str] = set()
+    for rel in keys_sorted:
+        if rel in seen_dirs:
+            raise ForgeGuardError("INVALID_MANIFEST", f"Manifest file/dir collision at {rel!r}")
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            anc = "/".join(parts[:i])
+            if anc in canon_files:
+                raise ForgeGuardError("INVALID_MANIFEST", f"Manifest file/dir collision: {anc!r} vs {rel!r}")
+            seen_dirs.add(anc)
 
     excluded_set: set[str] = set()
     for key in ("excluded_secrets", "excluded_oversize", "excluded_symlinks", "excluded_hardlinks"):
@@ -665,38 +834,46 @@ def _load_and_validate_manifest(
         if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
             raise ForgeGuardError("INVALID_MANIFEST", f"Manifest {key} must be a list of strings")
         excluded_set.update(vals)
-    return snap_files, excluded_set, max(MAX_UNDO_BLOB_BYTES, raw_max)
+    return canon_files, excluded_set, raw_max
 
 
 def restore_workspace_undo_snapshot(
     workspace_root: str | Path,
     state_dir: str | Path,
     snapshot_id: str,
+    *,
+    max_blob_bytes: int = MAX_UNDO_BLOB_BYTES,
 ) -> dict[str, Any]:
-    """Two-phase restore: validate manifest, paths, and all blobs BEFORE unlinking or writing."""
+    """Two-phase restore: validate manifest, paths, ancestors, and all blobs BEFORE mutating."""
     if not isinstance(snapshot_id, str) or not _SAFE_ID_RE.fullmatch(snapshot_id):
         raise ForgeGuardError("INVALID_SNAPSHOT_ID", f"Invalid snapshot_id: {snapshot_id!r}")
+    if not _is_strict_int(max_blob_bytes) or max_blob_bytes < 1:
+        raise ForgeGuardError("INVALID_UNDO_OPTIONS", "max_blob_bytes must be an int >= 1")
     root_resolved, sdir_resolved = _validate_undo_dirs(workspace_root, state_dir)
     blobs_dir = sdir_resolved / "blobs"
-    snap_files, excluded_set, max_blob_bytes = _load_and_validate_manifest(root_resolved, sdir_resolved, snapshot_id)
+    snap_files, excluded_set, blob_cap = _load_and_validate_manifest(
+        root_resolved, sdir_resolved, snapshot_id, max_blob_bytes=max_blob_bytes
+    )
 
-    # Phase 1: preflight every manifest entry and verify every needed blob BEFORE any mutation.
+    # Phase 1: preflight every canonical entry, ancestor dir type, and blob hash BEFORE any unlink/write.
     restore_plan: list[tuple[str, str, Path, bytes | None, int]] = []
     skipped_symlink = 0
-    for raw_rel, meta in sorted(snap_files.items()):
-        if not isinstance(meta, dict):
-            raise ForgeGuardError("INVALID_MANIFEST", f"Manifest entry for {raw_rel!r} must be an object")
-        rel = _canonical_rel_prefix(raw_rel)
+    for rel, meta in sorted(snap_files.items()):
         if _is_secret_relative_path(rel):
             raise ForgeGuardError("INVALID_MANIFEST", f"Manifest entry targets secret path: {rel!r}")
         target = root_resolved / rel
         if _is_inside(target.resolve(strict=False), sdir_resolved):
             raise ForgeGuardError("INVALID_MANIFEST", f"Manifest entry targets state_dir: {rel!r}")
         if not _is_inside(target.resolve(strict=False), root_resolved):
-            raise ForgeGuardError("INVALID_PATH_PREFIX", f"Manifest entry escapes workspace: {raw_rel!r}")
+            raise ForgeGuardError("INVALID_PATH_PREFIX", f"Manifest entry escapes workspace: {rel!r}")
         if _has_link_component(root_resolved, target):
             skipped_symlink += 1
             continue
+        cur = root_resolved
+        for part in rel.split("/")[:-1]:
+            cur = cur / part
+            if os.path.lexists(cur) and not stat.S_ISDIR(os.lstat(cur).st_mode):
+                raise ForgeGuardError("UNDO_DIR_COLLISION", f"Ancestor is not a directory: {cur}")
         expected_sha = meta.get("sha256")
         raw_mode = meta.get("mode", 0o600)
         restore_mode = (raw_mode & 0o777) if _is_strict_int(raw_mode) else 0o600
@@ -704,16 +881,16 @@ def restore_workspace_undo_snapshot(
             st = os.lstat(target)
             if stat.S_ISDIR(st.st_mode):
                 raise ForgeGuardError("UNDO_DIR_COLLISION", f"Regular file replaced by directory: {rel!r}")
-            cur_bytes, cur_status, cur_mode = _read_regular_nofollow(target, max_blob_bytes)
+            cur_bytes, cur_status, cur_mode = _read_regular_nofollow(target, blob_cap, reject_hardlinks=True)
             if cur_status == "ok" and cur_bytes is not None:
                 if hashlib.sha256(cur_bytes).hexdigest() == expected_sha:
                     if os.name == "posix" and cur_mode != restore_mode:
                         restore_plan.append(("chmod", rel, target, None, restore_mode))
                     continue
-            blob_bytes = _read_verified_blob(blobs_dir, expected_sha, max_bytes=max_blob_bytes)
+            blob_bytes = _read_verified_blob(blobs_dir, expected_sha, max_bytes=blob_cap)
             restore_plan.append(("modify", rel, target, blob_bytes, restore_mode))
         else:
-            blob_bytes = _read_verified_blob(blobs_dir, expected_sha, max_bytes=max_blob_bytes)
+            blob_bytes = _read_verified_blob(blobs_dir, expected_sha, max_bytes=blob_cap)
             restore_plan.append(("create", rel, target, blob_bytes, restore_mode))
 
     # Phase 2: remove post-snapshot eligible regular files, then apply verified restores.
@@ -780,7 +957,7 @@ def restore_workspace_undo_snapshot(
     }
 
 
-def _check_git_readonly(argv: list[str]) -> None:
+def _check_git_readonly(argv: list[str], *, trusted_git_root: str | Path | None = None) -> None:
     idx = 1
     while idx < len(argv):
         tok = argv[idx]
@@ -790,6 +967,12 @@ def _check_git_readonly(argv: list[str]) -> None:
         if tok == "-C":
             if idx + 1 >= len(argv):
                 raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "git -C missing directory")
+            if trusted_git_root is None:
+                raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "git -C requires trusted_git_root in plan mode")
+            root_res = Path(trusted_git_root).resolve()
+            cand_res = Path(argv[idx + 1]).resolve()
+            if not _is_inside(cand_res, root_res):
+                raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "git -C target outside trusted_git_root")
             idx += 2
             continue
         if tok.startswith("-"):
@@ -799,24 +982,42 @@ def _check_git_readonly(argv: list[str]) -> None:
         raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "Git invocation missing subcommand")
     sub = argv[idx]
     rest = argv[idx + 1 :]
-    if sub not in _GIT_READ_SUBCOMMANDS:
+    allowed_flags = _GIT_READ_FLAGS.get(sub)
+    if allowed_flags is None:
         raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"Git subcommand {sub!r} forbidden in read-only plan mode")
-    for arg in rest:
-        if any(arg == bad or arg.startswith(bad + "=") for bad in _GIT_FORBIDDEN_SUB_FLAGS):
-            raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"Git flag {arg!r} forbidden in read-only plan mode")
-    if sub == "branch":
-        if rest and not all(a in _GIT_BRANCH_READ_FLAGS for a in rest):
-            raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "git branch allows read-only list flags only")
-    elif sub == "tag":
-        if rest and not all(a in _GIT_TAG_READ_FLAGS for a in rest):
-            raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "git tag allows read-only list flags only")
-    elif sub == "grep":
-        for arg in rest:
-            if arg in ("-O", "-f") or arg.startswith(("-O", "-f")):
-                raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"git grep flag {arg!r} forbidden in plan mode")
+    i = 0
+    after_dd = False
+    while i < len(rest):
+        arg = rest[i]
+        if after_dd:
+            i += 1
+            continue
+        if arg == "--":
+            after_dd = True
+            i += 1
+            continue
+        if sub == "grep" and arg == "-e":
+            if i + 1 >= len(rest):
+                raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "git grep -e missing pattern")
+            i += 2
+            continue
+        if sub == "log" and arg == "-n":
+            if i + 1 >= len(rest) or not rest[i + 1].isdigit():
+                raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "git log -n requires integer")
+            i += 2
+            continue
+        if sub == "log" and arg.startswith("-") and arg[1:].isdigit():
+            i += 1
+            continue
+        if arg.startswith("-"):
+            if arg not in allowed_flags:
+                raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"Git {sub} flag {arg!r} not in read-only allowlist")
+        elif sub in ("branch", "tag"):
+            raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"Git {sub} positional args forbidden in plan mode")
+        i += 1
 
 
-def _validate_readonly_segment(argv: list[str]) -> None:
+def _validate_readonly_segment(argv: list[str], *, trusted_git_root: str | Path | None = None) -> None:
     if not argv:
         return
     exe = argv[0]
@@ -826,7 +1027,7 @@ def _validate_readonly_segment(argv: list[str]) -> None:
         raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"Executable {exe!r} not in read-only plan allowlist")
     rest = argv[1:]
     if exe == "git":
-        _check_git_readonly(argv)
+        _check_git_readonly(argv, trusted_git_root=trusted_git_root)
     elif exe == "ls":
         for a in rest:
             if a.startswith("-") and a != "--" and a not in _LS_READ_FLAGS:
@@ -858,8 +1059,10 @@ def _validate_readonly_segment(argv: list[str]) -> None:
         while i < len(rest):
             a = rest[i]
             if a in _GREP_VALUE_FLAGS:
+                if i + 1 >= len(rest):
+                    raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"grep {a!r} missing value")
                 i += 2
-            elif a.startswith("--include=") or a.startswith("--exclude=") or a.startswith("--exclude-dir="):
+            elif a.startswith(("--include=", "--exclude=", "--exclude-dir=")):
                 i += 1
             elif a == "--":
                 break
@@ -875,11 +1078,15 @@ def _validate_readonly_segment(argv: list[str]) -> None:
         raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"{exe} takes no args in plan mode")
 
 
-def _classify_readonly_command(command: str) -> None:
-    if any(ch in command for ch in ("\n", "\r", "\x00", "`")) or "$(" in command or "<(" in command or ">(" in command:
-        raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "Multiline or substitution syntax forbidden in plan mode")
+def _classify_readonly_command(command: str, *, trusted_git_root: str | Path | None = None) -> None:
+    if any(ch in command for ch in ("\n", "\r", "\x00", "`", "$")) or "<(" in command or ">(" in command:
+        raise ForgeGuardError(
+            "PLAN_MODE_MUTATION_FORBIDDEN",
+            "Multiline, expansion, or substitution syntax forbidden in plan mode",
+        )
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
     lexer.whitespace_split = True
+    lexer.commenters = ""
     try:
         tokens = list(lexer)
     except ValueError as exc:
@@ -888,7 +1095,7 @@ def _classify_readonly_command(command: str) -> None:
     segments: list[list[str]] = []
     cur: list[str] = []
     for tok in tokens:
-        if any(op in tok for op in (";", "&", "|", "<", ">")) and set(tok) <= set(";&|<>"):
+        if set(tok) <= set(";&|<>") and tok:
             if tok not in _READONLY_SHELL_OPS:
                 raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", f"Shell operator {tok!r} forbidden in plan mode")
             if not cur:
@@ -897,13 +1104,14 @@ def _classify_readonly_command(command: str) -> None:
             cur = []
         else:
             cur.append(tok)
-    if cur:
-        segments.append(cur)
+    if not cur:
+        raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "Trailing shell operator or empty command forbidden")
+    segments.append(cur)
 
     for seg in segments:
         if "=" in seg[0] and not seg[0].startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[0]):
             raise ForgeGuardError("PLAN_MODE_MUTATION_FORBIDDEN", "Inline environment assignment forbidden in plan mode")
-        _validate_readonly_segment(seg)
+        _validate_readonly_segment(seg, trusted_git_root=trusted_git_root)
 
 
 def verify_plan_mode_readonly_step(
@@ -912,6 +1120,7 @@ def verify_plan_mode_readonly_step(
     plan_mode: bool,
     command: str = "",
     allowed_readonly_mcp_tools: Sequence[str] = (),
+    trusted_git_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Mechanically enforce read-only purity in plan / Phase-0 mode (including mcp__* tools)."""
     if type(plan_mode) is not bool:
@@ -928,7 +1137,7 @@ def verify_plan_mode_readonly_step(
             f"Tool {norm!r} is forbidden in read-only plan mode",
         )
     if command:
-        _classify_readonly_command(command)
+        _classify_readonly_command(command, trusted_git_root=trusted_git_root)
     if norm.startswith("mcp__"):
         if norm not in set(allowed_readonly_mcp_tools):
             raise ForgeGuardError(
@@ -947,11 +1156,20 @@ def verify_plan_mode_readonly_step(
 
 def _normalize_branch(raw: str) -> str:
     b = raw.strip()
-    if b.startswith("refs/heads/"):
-        b = b[len("refs/heads/") :]
-    if not b or b.startswith("-") or ".." in b or "\x00" in b:
+    if b[:11].lower() == "refs/heads/":
+        b = b[11:]
+    if (
+        not b
+        or b.startswith(("-", "/"))
+        or b.endswith(("/", "."))
+        or "//" in b
+        or ".." in b
+        or "@{" in b
+        or ".lock" in b
+        or any(ch in _BAD_REF_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in b)
+    ):
         raise ForgeGuardError("SWARM_BRANCH_COLLISION_FORBIDDEN", f"Invalid branch name: {raw!r}")
-    return b.lower() if _CASE_INSENSITIVE_FS else b
+    return b.lower()
 
 
 def _check_branch_collision(branch: str, seen_branches: set[str]) -> None:
@@ -979,10 +1197,18 @@ def validate_swarm_worktree_plan(
     """Validate isolated /swarm worktree placement, scope disjointness, branch uniqueness, and disk floor."""
     if not _is_strict_int(max_workers) or max_workers < 1:
         raise ForgeGuardError("INVALID_SWARM_PLAN", "max_workers must be >= 1")
+    if not _is_strict_int(min_free_bytes) or min_free_bytes < 0 or not _is_strict_int(min_free_inodes) or min_free_inodes < 0:
+        raise ForgeGuardError("INVALID_SWARM_PLAN", "min_free_bytes and min_free_inodes must be ints >= 0")
     if not _is_strict_num(min_free_ratio) or not (0.0 <= float(min_free_ratio) <= 1.0):
         raise ForgeGuardError("INVALID_SWARM_PLAN", "min_free_ratio must be finite in [0.0, 1.0]")
     if (free_bytes_override is None) != (total_bytes_override is None):
         raise ForgeGuardError("INVALID_SWARM_PLAN", "Provide both free_bytes_override and total_bytes_override or neither")
+    if free_bytes_override is not None and (not _is_strict_int(free_bytes_override) or not _is_strict_int(total_bytes_override)):
+        raise ForgeGuardError("INVALID_SWARM_PLAN", "byte overrides must be strict ints")
+    if free_inodes_override is not None and not _is_strict_int(free_inodes_override):
+        raise ForgeGuardError("INVALID_SWARM_PLAN", "free_inodes_override must be a strict int")
+    if isinstance(existing_branches, (str, bytes)):
+        raise ForgeGuardError("INVALID_SWARM_PLAN", "existing_branches must be a sequence, not str")
     if len(workers) > max_workers:
         raise ForgeGuardError(
             "SWARM_WORKER_CAP_EXCEEDED",
@@ -998,7 +1224,7 @@ def validate_swarm_worktree_plan(
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     if free_bytes_override is not None and total_bytes_override is not None:
-        free_b, total_b = int(free_bytes_override), int(total_bytes_override)
+        free_b, total_b = free_bytes_override, total_bytes_override
     else:
         usage = shutil.disk_usage(probe)
         free_b, total_b = int(usage.free), int(usage.total)
@@ -1012,8 +1238,8 @@ def validate_swarm_worktree_plan(
 
     free_inodes: int | None = None
     if free_inodes_override is not None:
-        free_inodes = int(free_inodes_override)
-    elif free_bytes_override is None and hasattr(os, "statvfs"):
+        free_inodes = free_inodes_override
+    elif hasattr(os, "statvfs"):
         free_inodes = int(os.statvfs(str(probe)).f_favail)
     if free_inodes is not None and free_inodes < min_free_inodes:
         raise ForgeGuardError(
@@ -1028,7 +1254,10 @@ def validate_swarm_worktree_plan(
     validated_paths: list[str] = []
 
     for w in workers:
-        wid = str(w.get("id", "")).strip()
+        raw_id = w.get("id")
+        if not isinstance(raw_id, str):
+            raise ForgeGuardError("INVALID_SWARM_PLAN", f"Worker id must be str: {raw_id!r}")
+        wid = raw_id.strip()
         if not _SAFE_ID_RE.fullmatch(wid) or wid in seen_ids:
             raise ForgeGuardError("INVALID_SWARM_PLAN", f"Invalid or duplicate worker id: {wid!r}")
         seen_ids.add(wid)
@@ -1041,10 +1270,13 @@ def validate_swarm_worktree_plan(
             _check_branch_collision(bname, seen_branches)
             seen_branches.add(bname)
 
-        raw_wt = str(w.get("worktree_path", "")).strip()
-        if not raw_wt or ".." in raw_wt.replace("\\", "/").split("/"):
+        raw_wt = w.get("worktree_path")
+        if not isinstance(raw_wt, str) or "\x00" in raw_wt or not raw_wt.strip():
             raise ForgeGuardError("SWARM_WORKTREE_ESCAPE_FORBIDDEN", f"Unsafe or empty worktree for {wid}")
-        wt = Path(raw_wt)
+        raw_wt_s = raw_wt.strip()
+        if ".." in raw_wt_s.replace("\\", "/").split("/"):
+            raise ForgeGuardError("SWARM_WORKTREE_ESCAPE_FORBIDDEN", f"Traversal in worktree for {wid}")
+        wt = Path(raw_wt_s)
         wt_full = wt if wt.is_absolute() else (Path.cwd() / wt)
         cur = wt_full
         while True:
@@ -1095,37 +1327,31 @@ def validate_swarm_worktree_plan(
 
 
 def _scrub_pem_blocks_linear(text: str) -> str:
-    """Linear-time redaction of PEM private keys and PGP private key blocks."""
-    if _PEM_BEGIN not in text:
+    """Linear-time redaction of PEM/PGP private and secret key blocks (case-insensitive ASCII)."""
+    low = text.translate(_ASCII_LOWER_TRANS)
+    if _PEM_BEGIN not in low:
+        return text
+    if "private key" not in low and "secret key" not in low:
         return text
     out: list[str] = []
     pos = 0
     n = len(text)
-    next_priv = text.find("PRIVATE KEY", 0)
-    if next_priv == -1:
-        return text
     while pos < n:
-        start = text.find(_PEM_BEGIN, pos)
+        start = low.find(_PEM_BEGIN, pos)
         if start == -1:
             out.append(text[pos:])
             break
-        if next_priv < start:
-            next_priv = text.find("PRIVATE KEY", start)
-            if next_priv == -1:
-                out.append(text[pos:])
-                break
-        hdr_end = text.find("-----", start + len(_PEM_BEGIN))
-        if hdr_end == -1 or hdr_end - start > 80:
-            out.append(text[pos : start + len(_PEM_BEGIN)])
-            pos = start + len(_PEM_BEGIN)
-            continue
-        label = text[start + len(_PEM_BEGIN) : hdr_end]
-        if "PRIVATE KEY" not in label:
-            out.append(text[pos : hdr_end + 5])
-            pos = hdr_end + 5
+        hdr_end = low.find("-----", start + len(_PEM_BEGIN))
+        if hdr_end == -1:
+            out.append(text[pos:])
+            break
+        label = low[start + len(_PEM_BEGIN) : hdr_end]
+        if "private key" not in label and "secret key" not in label:
+            out.append(text[pos:hdr_end])
+            pos = hdr_end
             continue
         close_marker = f"{_PEM_END}{label}-----"
-        end_pos = text.find(close_marker, hdr_end + 5)
+        end_pos = low.find(close_marker, hdr_end + 5)
         out.append(text[pos:start])
         out.append(REDACTION)
         if end_pos == -1:
@@ -1135,7 +1361,7 @@ def _scrub_pem_blocks_linear(text: str) -> str:
 
 
 def _scrub_prefixed_keys_linear(text: str) -> str:
-    """Linear-time scrubber for provider BYOK keys and AWS/GitHub/GitLab/Slack/HF prefixes."""
+    """Linear-time scrubber for provider BYOK keys and AWS/GitHub/GitLab/Slack/npm/PyPI/HF prefixes."""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -1160,7 +1386,7 @@ def _scrub_prefixed_keys_linear(text: str) -> str:
 
 
 def scrub_byok_and_tokens_linear(text: str) -> str:
-    """Scrub JWTs, PEM/PGP private keys, Bearer/Basic/API-key headers, and BYOK prefixes in O(n)."""
+    """Scrub JWTs, PEM/PGP private keys, auth headers, and BYOK prefixes in O(n)."""
     if not isinstance(text, str) or not text:
         return text
     step0 = _scrub_pem_blocks_linear(text)
@@ -1193,10 +1419,10 @@ def write_interrupt_checkpoint_safe(
     if is_link_or_junction(sdir):
         raise ForgeGuardError("SYMLINK_STATE_DIR_FORBIDDEN", f"State dir cannot be a symlink: {sdir}")
     cur = sdir if sdir.is_absolute() else (Path.cwd() / sdir)
-    # Reject symlink/junction segments beneath the deepest existing ancestor inside cwd/parent.
-    if cur.exists() and os.path.abspath(cur) != str(cur.resolve()):
-        if sdir.parent.exists() and is_link_or_junction(sdir.parent):
-            raise ForgeGuardError("SYMLINK_STATE_DIR_FORBIDDEN", f"State dir parent cannot be a symlink: {sdir.parent}")
+    while cur != cur.parent:
+        if cur.exists() and is_link_or_junction(cur) and str(cur) not in ("/var", "/tmp", "/etc"):
+            raise ForgeGuardError("SYMLINK_STATE_DIR_FORBIDDEN", f"State dir ancestor cannot be a symlink: {cur}")
+        cur = cur.parent
 
     payload = {
         "session_id": session_id,

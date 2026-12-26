@@ -210,16 +210,43 @@ class ForgeUndoAndSwarmGuardTest(unittest.TestCase):
             self.assertEqual(ctx_corrupt.exception.code, "UNDO_BLOB_CORRUPT")
             self.assertTrue(post_file.exists())
 
-            # Traversal manifest AND secret-path manifest MUST fail BEFORE deleting post_file.txt!
+            # Traversal, secret, non-canonical duplicate, and file/dir collision manifests MUST fail before delete
             mpath = state / "snapshot-nested1.json"
-            for bad_key, exp_code in (("../escape.txt", "INVALID_PATH_PREFIX"), (".env", "INVALID_MANIFEST")):
+            for bad_files, exp_code in (
+                ({"../escape.txt": {"sha256": hashlib.sha256(b"x").hexdigest(), "size": 1}}, "INVALID_PATH_PREFIX"),
+                ({".env": {"sha256": hashlib.sha256(b"x").hexdigest(), "size": 1}}, "INVALID_MANIFEST"),
+                (
+                    {
+                        "a.txt": {"sha256": sha, "size": 6},
+                        "./a.txt": {"sha256": sha, "size": 6},
+                    },
+                    "INVALID_MANIFEST",
+                ),
+                (
+                    {
+                        "sub": {"sha256": sha, "size": 6},
+                        "sub/child.txt": {"sha256": sha, "size": 6},
+                    },
+                    "INVALID_MANIFEST",
+                ),
+            ):
                 bad_manifest = dict(manifest)
-                bad_manifest["files"] = {bad_key: {"sha256": hashlib.sha256(b"x").hexdigest(), "size": 1}}
+                bad_manifest["files"] = bad_files
                 mpath.write_text(json.dumps(bad_manifest), encoding="utf-8")
                 with self.assertRaises(ForgeGuardError) as ctx_bad:
                     restore_workspace_undo_snapshot(ws, state, "nested1")
                 self.assertEqual(ctx_bad.exception.code, exp_code)
                 self.assertTrue(post_file.exists())
+
+            # Non-canonical single key "./a.txt" must NOT delete a.txt during restore
+            canon_manifest = dict(manifest)
+            canon_manifest["files"] = {"./a.txt": {"sha256": sha, "size": 6, "mode": manifest["files"]["a.txt"]["mode"]}}
+            (state / "blobs" / sha).write_bytes(b"hello\n")
+            (ws / "a.txt").write_text("hello\n", encoding="utf-8")
+            post_file.unlink()
+            mpath.write_text(json.dumps(canon_manifest), encoding="utf-8")
+            restore_workspace_undo_snapshot(ws, state, "nested1")
+            self.assertTrue((ws / "a.txt").exists())
 
     def test_plan_mode_purity_blocks_mcp_and_mutating_shell(self) -> None:
         self.assertTrue(verify_plan_mode_readonly_step("read_file", plan_mode=True)["allowed"])
@@ -237,8 +264,20 @@ class ForgeUndoAndSwarmGuardTest(unittest.TestCase):
                 verify_plan_mode_readonly_step("bash", plan_mode=True, command=cmd)
             self.assertEqual(ctx.exception.code, "PLAN_MODE_MUTATION_FORBIDDEN")
 
-        # Strict allowlist blocks all Review #1 bypasses
+        # Strict allowlist blocks all Review #1 and Review #2 bypasses
         for bad_cmd in (
+            "echo ok#; id",
+            "echo ok# && id",
+            "echo ok# > /dev/null",
+            "git diff a#b --output=/dev/null",
+            "git grep -iOtrue pattern",
+            'git grep --open-f="sh -c id" APP_VERSION',
+            "git grep -if /etc/hostname pattern",
+            "echo ok &&",
+            "echo ok |",
+            "echo $API_KEY",
+            "git diff $OPTS",
+            "git -C /tmp/untrusted status",
             "echo ok\nrm -rf /tmp/x",
             "echo ok & rm -rf /tmp/x",
             "echo pwned 1>/tmp/evil",
@@ -274,7 +313,7 @@ class ForgeUndoAndSwarmGuardTest(unittest.TestCase):
             with self.assertRaises(ForgeGuardError, msg=bad_cmd):
                 verify_plan_mode_readonly_step("read_file", plan_mode=True, command=bad_cmd)
 
-        # Read-only allowlisted commands pass
+        # Read-only allowlisted commands pass (git -C only within trusted_git_root)
         for ok_cmd in (
             "git -C /repo status",
             "git branch --list",
@@ -282,7 +321,12 @@ class ForgeUndoAndSwarmGuardTest(unittest.TestCase):
             "echo ok && git log",
         ):
             self.assertTrue(
-                verify_plan_mode_readonly_step("read_file", plan_mode=True, command=ok_cmd)["allowed"],
+                verify_plan_mode_readonly_step(
+                    "read_file",
+                    plan_mode=True,
+                    command=ok_cmd,
+                    trusted_git_root="/repo",
+                )["allowed"],
                 msg=ok_cmd,
             )
 
@@ -367,8 +411,14 @@ class ForgeUndoAndSwarmGuardTest(unittest.TestCase):
                 )
             self.assertEqual(ctx_wt.exception.code, "SWARM_WORKTREE_COLLISION_FORBIDDEN")
 
-            for branch, existing in (("refs/heads/main", ("main",)), ("feat/a/sub", ("feat/a",))):
-                with self.assertRaises(ForgeGuardError) as ctx_br:
+            for branch, existing in (
+                ("refs/heads/main", ("main",)),
+                ("REFS/HEADS/main", ("main",)),
+                ("feat/a/sub", ("feat/a",)),
+                ("feat/a.lock", ()),
+                ("a//b", ()),
+            ):
+                with self.assertRaises(ForgeGuardError, msg=branch) as ctx_br:
                     validate_swarm_worktree_plan(
                         wt_root,
                         [{"id": "w1", "branch": branch, "worktree_path": str(wt_root / "w1"), "scope_prefixes": ["a"]}],
@@ -378,6 +428,15 @@ class ForgeUndoAndSwarmGuardTest(unittest.TestCase):
                         total_bytes_override=100 * 1024**3,
                     )
                 self.assertEqual(ctx_br.exception.code, "SWARM_BRANCH_COLLISION_FORBIDDEN")
+
+            with self.assertRaises(ForgeGuardError):
+                validate_swarm_worktree_plan(
+                    wt_root,
+                    [{"id": None, "worktree_path": str(wt_root / "w1"), "scope_prefixes": ["core"]}],
+                    max_workers=2,
+                    free_bytes_override=10 * 1024**3,
+                    total_bytes_override=100 * 1024**3,
+                )
 
             with self.assertRaises(ForgeGuardError):
                 validate_swarm_worktree_plan(
@@ -413,13 +472,15 @@ class ForgeUndoAndSwarmGuardTest(unittest.TestCase):
         fake_or = "sk-" + "or-" + "v1-99887766554433"
         fake_jwt = "eyJ" + "a" * 16 + "." + "b" * 16 + "." + "c" * 16
         fake_pem = "-----BEGIN " + "PRIVATE KEY-----\nFAKEBODY\n-----END " + "PRIVATE KEY-----"
+        fake_overlap = "-----BEGIN X-----BEGIN " + "PRIVATE KEY-----\nOVERLAPSECRET\n-----END " + "PRIVATE KEY-----"
         fake_pgp = "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----\nPGPBODY\n-----END " + "PGP PRIVATE KEY BLOCK-----"
         fake_pat = "github_" + "pat_" + "1234567890abcdef"
         fake_asia = "ASIA" + "1234567890ABCDEF"
         raw = (
             f"keys: MY_{fake_ant} {fake_or} {fake_pat} {fake_asia} jwt={fake_jwt} "
+            f"Authorization: Token tok_secret_123456 Authorization: Bearer abc:def$123456 "
             f'Bearer baretoken_123456 Authorization: Basic Zm9vOmJhcg== {{"x-api-key": "quoted_val_1234"}} '
-            f"{fake_pem} {fake_pgp}"
+            f"{fake_pem} {fake_overlap} {fake_pgp}"
         )
 
         scrubbed = scrub_byok_and_tokens_linear(raw)
@@ -429,10 +490,13 @@ class ForgeUndoAndSwarmGuardTest(unittest.TestCase):
             fake_pat,
             fake_asia,
             fake_jwt,
+            "tok_secret_123456",
+            "abc:def$123456",
             "baretoken_123456",
             "Zm9vOmJhcg==",
             "quoted_val_1234",
             "FAKEBODY",
+            "OVERLAPSECRET",
             "PGPBODY",
         ):
             self.assertNotIn(secret, scrubbed)

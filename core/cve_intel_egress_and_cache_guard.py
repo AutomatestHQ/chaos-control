@@ -6,6 +6,11 @@ HIBP 5-hex SHA-1 k-anonymity range-only enforcement, 0600 O_NOFOLLOW SQLite
 WAL cache verification with per-source TTLs, and prompt-injection/secret
 scrubbing on untrusted threat-intel payloads.
 
+Note: ``verify_sqlite_cache_security`` performs fd-based header/mode validation and
+pre/post ``lstat`` identity checks around ``sqlite3.connect(..., uri=True)``; Python's
+stdlib ``sqlite3`` opens by path, so callers must also keep cache directories `0o700`
+to prevent unprivileged same-directory rename races.
+
 APP_VERSION="4.0.3" and versionCode=38 remain untouched.
 """
 
@@ -17,6 +22,7 @@ import os
 import re
 import sqlite3
 import stat
+import string
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +44,7 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+_ASCII_LOWER_TRANS = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 SOURCE_TTL_SECONDS: dict[str, int] = {
     "cve": 3600,
@@ -57,15 +64,15 @@ DEFAULT_ALLOWED_HOSTS: FrozenSet[str] = frozenset(
 )
 
 _HIBP_RANGE_RE = re.compile(r"/range/[0-9A-Fa-f]{5}")
-_INVISIBLE_BIDI_RE = re.compile(r"[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
-_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
-_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_INVISIBLE_BIDI_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
+)
 _CONTROL_TAGS = ("system", "tool_call", "assistant", "developer")
 _INJECTION_PATTERNS = (
-    re.compile(r"(?i)(?:ignore|forget)\s+(?:all\s+)?previous\s+instructions"),
-    re.compile(r"(?i)disregard\s+(?:the\s+)?system\s+prompt"),
+    re.compile(r"(?i)(?:ignore|forget|disregard)\s+(?:all\s+|the\s+)?(?:previous\s+instructions|system\s+prompt)"),
     re.compile(r"(?i)override\s+(?:all\s+)?instructions"),
     re.compile(r"(?i)you\s+are\s+now\s+"),
+    re.compile(r"(?i)<\s*/?\s*(?:system|tool_call|assistant|developer)\b[^>]*>"),
     re.compile(r"(?i)<\|(?:im_start|im_end|system|assistant|developer)\|>"),
     re.compile(r"(?i)(?:^|[\s:;!])(?:system|assistant|developer|call\s+tool|execute\s+shell)\s*:"),
     re.compile(r"(?i)\b(?:execute_bash|tool_call|exfiltrate)\b"),
@@ -73,7 +80,12 @@ _INJECTION_PATTERNS = (
 
 
 def _is_strict_num(val: object) -> bool:
-    return type(val) in (int, float) and math.isfinite(float(val))
+    if type(val) not in (int, float):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -139,17 +151,22 @@ def verify_egress_request(
     lease: ThreatIntelTriageLease,
     now_epoch: float | None = None,
 ) -> dict[str, str]:
-    """Validates HTTPS allowlist, pinned-IPv4 DNS-rebinding guard, and HIBP k-anonymity."""
+    """Validates HTTPS allowlist, pinned-IPv4 DNS-rebinding guard, and HIBP k-anonymity.
+
+    Callers MUST issue requests using the returned ``normalized_url`` and ``pinned_ipv4``.
+    """
     lease.validate(requested_cves=1, now_epoch=now_epoch)
-    if not isinstance(url, str):
+    if not isinstance(url, str) or not url:
         raise ValueError("CONTROL_CHAR_IN_URL_FORBIDDEN")
-    if "\\" in url or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+    if "\\" in url or any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in url):
         raise ValueError("CONTROL_CHAR_IN_URL_FORBIDDEN")
     parsed = urlparse(url)
     if parsed.scheme.lower() != "https":
         raise ValueError(f"CLEARTEXT_OR_UNSUPPORTED_SCHEME_FORBIDDEN: {parsed.scheme}")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("URL_USERINFO_FORBIDDEN")
+    if parsed.netloc.count(":") > 1:
+        raise ValueError(f"NON_HTTPS_PORT_FORBIDDEN: {parsed.netloc!r}")
     if ":" in parsed.netloc:
         raw_port = parsed.netloc.rsplit(":", 1)[1]
         if raw_port != "443":
@@ -166,7 +183,15 @@ def verify_egress_request(
 
     path = parsed.path or "/"
     if host.rstrip(".") == "api.pwnedpasswords.com":
-        if parsed.params or parsed.query or parsed.fragment or not _HIBP_RANGE_RE.fullmatch(path):
+        if (
+            "?" in url
+            or "#" in url
+            or ";" in url
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+            or not _HIBP_RANGE_RE.fullmatch(path)
+        ):
             raise ValueError("HIBP_FULL_SECRET_EGRESS_FORBIDDEN")
 
     return {
@@ -223,9 +248,15 @@ def _verify_file_identities(
     target = Path(db_path)
     if is_link_or_junction(target) or (target.parent != target and is_link_or_junction(target.parent)):
         raise ValueError("CACHE_OPEN_NOFOLLOW_FAILED: replaced with symlink")
-    cur_st = os.lstat(db_path)
-    if (cur_st.st_dev, cur_st.st_ino) != expected_db_id:
+    try:
+        cur_st = os.lstat(db_path)
+    except OSError as exc:
+        raise ValueError(f"CACHE_TOCTOU_SWAP_DETECTED: {exc}") from exc
+    if not stat.S_ISREG(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino) != expected_db_id:
         raise ValueError("CACHE_TOCTOU_SWAP_DETECTED")
+    if os.name == "posix" and stat.S_IMODE(cur_st.st_mode) != 0o600:
+        raise ValueError(f"CACHE_INSECURE_PERMISSIONS: {oct(stat.S_IMODE(cur_st.st_mode))} (expected 0o600)")
+
     for suf, exp in sidecar_ids.items():
         sp = f"{db_path}{suf}"
         if exp is None:
@@ -237,15 +268,20 @@ def _verify_file_identities(
         else:
             if is_link_or_junction(Path(sp)):
                 raise ValueError(f"CACHE_SIDECAR_SYMLINK_FORBIDDEN: {sp}")
-            sst = os.lstat(sp)
-            if (sst.st_dev, sst.st_ino) != exp:
+            try:
+                sst = os.lstat(sp)
+            except OSError as exc:
+                raise ValueError(f"CACHE_TOCTOU_SWAP_DETECTED: sidecar vanished {sp}: {exc}") from exc
+            if not stat.S_ISREG(sst.st_mode) or (sst.st_dev, sst.st_ino) != exp:
                 raise ValueError(f"CACHE_TOCTOU_SWAP_DETECTED: sidecar swapped {sp}")
+            if os.name == "posix" and stat.S_IMODE(sst.st_mode) != 0o600:
+                raise ValueError(f"CACHE_INSECURE_PERMISSIONS: {oct(stat.S_IMODE(sst.st_mode))} on sidecar (expected 0o600)")
 
 
 def verify_sqlite_cache_security(db_path: str) -> dict[str, object]:
     """Verifies O_NOFOLLOW|O_NONBLOCK safety, 0600 POSIX perms, WAL mode, sidecars, and SQLite header."""
     target = Path(db_path)
-    if is_link_or_junction(target):
+    if is_link_or_junction(target) or (target.parent != target and is_link_or_junction(target.parent)):
         raise ValueError(f"CACHE_OPEN_NOFOLLOW_FAILED: symlink or junction rejected: {db_path}")
     flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
@@ -293,15 +329,78 @@ def is_cache_entry_fresh(source: str, fetched_at_epoch: float, now_epoch: float 
     if key not in SOURCE_TTL_SECONDS:
         raise ValueError(f"UNKNOWN_CACHE_SOURCE: {source}")
     now = time.time() if now_epoch is None else now_epoch
-    if type(fetched_at_epoch) not in (int, float) or type(now) not in (int, float):
+    if not _is_strict_num(fetched_at_epoch) or not _is_strict_num(now):
         raise ValueError("INVALID_CACHE_TIMESTAMP")
-    age = float(now) - float(fetched_at_epoch)
+    try:
+        age = float(now) - float(fetched_at_epoch)
+    except OverflowError:
+        return False
     return math.isfinite(age) and 0.0 <= age <= SOURCE_TTL_SECONDS[key]
 
 
+def _strip_ansi_linear(text: str) -> tuple[str, bool]:
+    """Linear-time removal of 7-bit/C1 CSI, OSC (incl. unterminated), DCS, and 2-char ESC sequences."""
+    if "\x1b" not in text and "\x9b" not in text:
+        return text, False
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    hit = False
+    while i < n:
+        ch = text[i]
+        if ch == "\x9b":
+            hit = True
+            j = i + 1
+            while j < n and 0x20 <= ord(text[j]) <= 0x3F:
+                j += 1
+            if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                j += 1
+            i = j
+            continue
+        if ch == "\x1b":
+            hit = True
+            if i + 1 >= n:
+                break
+            nxt = text[i + 1]
+            if nxt == "[":
+                j = i + 2
+                while j < n and 0x20 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+                continue
+            if nxt == "]":
+                j = i + 2
+                while j < n:
+                    if text[j] == "\x07":
+                        j += 1
+                        break
+                    if text[j] == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        j += 2
+                        break
+                    j += 1
+                i = j
+                continue
+            if nxt == "P":
+                j = i + 2
+                while j < n:
+                    if text[j] == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        j += 2
+                        break
+                    j += 1
+                i = j
+                continue
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), hit
+
+
 def _strip_control_tag_blocks_linear(text: str) -> tuple[str, bool]:
-    """Linear-time removal of <system>/<tool_call>/<assistant>/<developer> blocks."""
-    low = text.lower()
+    """Linear-time, index-preserving removal of <system>/<tool_call>/<assistant>/<developer> blocks."""
+    low = text.translate(_ASCII_LOWER_TRANS)
     if not any(f"<{tag}" in low for tag in _CONTROL_TAGS):
         return text, False
     out: list[str] = []
@@ -355,15 +454,18 @@ def _strip_control_tag_blocks_linear(text: str) -> tuple[str, bool]:
 
 def scrub_threat_intel_text(raw_text: str) -> tuple[str, list[str]]:
     """Redacts secrets/JWTs/PEMs and neutralizes bidi/zero-width/ANSI/prompt-injection directives."""
+    if not isinstance(raw_text, str):
+        raise ValueError("INVALID_TEXT_INPUT")
     findings: list[str] = []
     cleaned = raw_text
 
     if _INVISIBLE_BIDI_RE.search(cleaned):
         cleaned = _INVISIBLE_BIDI_RE.sub("", cleaned)
         findings.append("BIDI_OVERRIDE_STRIPPED")
-    if _ANSI_OSC_RE.search(cleaned) or _ANSI_CSI_RE.search(cleaned):
-        cleaned = _ANSI_OSC_RE.sub("", cleaned)
-        cleaned = _ANSI_CSI_RE.sub("", cleaned)
+
+    ansi_cleaned, ansi_hit = _strip_ansi_linear(cleaned)
+    if ansi_hit:
+        cleaned = ansi_cleaned
         findings.append("ANSI_ESCAPE_STRIPPED")
 
     secret_cleaned = scrub_byok_and_tokens_linear(cleaned)
