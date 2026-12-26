@@ -140,6 +140,8 @@ RUNTIME_PYTHON_FILES = (
     "core/mcpfs_mount_and_wiki_guard.py",
     "core/motion_creator_studio_guard.py",
     "core/seg_runtime_channel_and_dast_guard.py",
+    "core/forge_undo_and_swarm_guard.py",
+    "core/cve_intel_egress_and_cache_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
