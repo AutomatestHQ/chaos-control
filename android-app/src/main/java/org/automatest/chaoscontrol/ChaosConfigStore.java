@@ -27,6 +27,7 @@ final class ChaosConfigStore {
     static final String KEY_SEALED_DEFAULTS_SHA256 = "sealed_defaults_sha256";
     static final String KEY_BLOCKED_PACKAGES = "blocked_packages_csv";
     static final String KEY_PAUSED = "owner_paused";
+    static final String KEY_RELAY_ENABLED = "relay_enabled";
     static final String THEME_SYSTEM = "system";
     static final String THEME_LIGHT = "light";
     static final String THEME_DARK = "dark";
@@ -46,6 +47,7 @@ final class ChaosConfigStore {
     private volatile String themeMode; // "system" | "dark" | "light"
     private volatile Set<String> blockedPackages;
     private volatile boolean paused;
+    private volatile boolean relayEnabled;
 
     private ChaosConfigStore(Context appCtx) {
         this(appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE));
@@ -99,7 +101,7 @@ final class ChaosConfigStore {
                 }
                 final SharedPreferences.Editor migrationEditor = editor;
                 synchronized (WRITE_LOCK) {
-                    IO_EXEC.execute(migrationEditor::apply);
+                    migrationEditor.apply();
                 }
             }
         }
@@ -118,6 +120,7 @@ final class ChaosConfigStore {
         this.themeMode = normalizeThemeMode(prefs.getString("theme_mode", THEME_SYSTEM));
         this.blockedPackages = parseBlockedPackages(prefs.getString(KEY_BLOCKED_PACKAGES, ""));
         this.paused = prefs.getBoolean(KEY_PAUSED, false);
+        this.relayEnabled = prefs.getBoolean(KEY_RELAY_ENABLED, false);
     }
 
     private static boolean isNonEmpty(String s) {
@@ -203,6 +206,7 @@ final class ChaosConfigStore {
     String themeMode() { return normalizeThemeMode(themeMode); }
     Set<String> blockedPackages() { return blockedPackages; }
     boolean isPaused() { return paused; }
+    boolean relayEnabled() { return relayEnabled; }
 
     void setBlockedPackages(Collection<String> packages) {
         Set<String> normalized = normalizeBlockedPackages(packages);
@@ -217,6 +221,14 @@ final class ChaosConfigStore {
         synchronized (WRITE_LOCK) {
             this.paused = isPaused;
             IO_EXEC.execute(() -> prefs.edit().putBoolean(KEY_PAUSED, isPaused).apply());
+        }
+    }
+
+    void setRelayEnabled(boolean enabled) {
+        synchronized (WRITE_LOCK) {
+            this.relayEnabled = enabled;
+            // Enqueue directly in Android QueuedWork so stopSelf()/process kill flushes it.
+            prefs.edit().putBoolean(KEY_RELAY_ENABLED, enabled).apply();
         }
     }
 
@@ -312,12 +324,12 @@ final class ChaosConfigStore {
             this.secretHex = cleanSec;
             this.e2eeKeyHex = cleanE2ee;
             this.allowMainDisplay = allowMain;
-            IO_EXEC.execute(() -> prefs.edit()
+            prefs.edit()
                     .putString("ws_url", cleanUrl)
                     .putString("secret_hex", cleanSec)
                     .putString("e2ee_key_hex", cleanE2ee)
                     .putBoolean("allow_main_display", allowMain)
-                    .apply());
+                    .apply();
         }
     }
 
@@ -330,12 +342,12 @@ final class ChaosConfigStore {
             this.secretHex = cleanSec;
             this.e2eeKeyHex = cleanE2ee;
             this.allowMainDisplay = allowMain;
-            IO_EXEC.execute(() -> prefs.edit()
+            prefs.edit()
                     .putString("ws_url", cleanUrl)
                     .putString("secret_hex", cleanSec)
                     .putString("e2ee_key_hex", cleanE2ee)
                     .putBoolean("allow_main_display", allowMain)
-                    .apply());
+                    .apply();
         }
     }
 
@@ -419,18 +431,16 @@ final class ChaosConfigStore {
                     this.deviceSpkiSha256 = cleanSpki;
                 }
                 final String persistedNick = this.deviceNickname;
-                IO_EXEC.execute(() -> {
-                    SharedPreferences.Editor ed = prefs.edit()
-                            .putString("ws_url", cleanUrl)
-                            .putString("secret_hex", cleanSec)
-                            .putString("e2ee_key_hex", effE2ee)
-                            .putBoolean("allow_main_display", allowMain);
-                    if (hasIdentity) {
-                        ed.putString("device_nickname", persistedNick)
-                                .putString("device_spki_sha256", cleanSpki);
-                    }
-                    ed.apply();
-                });
+                SharedPreferences.Editor ed = prefs.edit()
+                        .putString("ws_url", cleanUrl)
+                        .putString("secret_hex", cleanSec)
+                        .putString("e2ee_key_hex", effE2ee)
+                        .putBoolean("allow_main_display", allowMain);
+                if (hasIdentity) {
+                    ed.putString("device_nickname", persistedNick)
+                            .putString("device_spki_sha256", cleanSpki);
+                }
+                ed.apply();
             }
             return true;
         } catch (Exception e) {

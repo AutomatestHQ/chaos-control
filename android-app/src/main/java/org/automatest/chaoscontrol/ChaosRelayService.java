@@ -60,6 +60,7 @@ public final class ChaosRelayService extends Service {
         if (ACTION_STOP.equals(action)) {
             ShizukuBridgeManager.get(this).appendLog("Stopping Gemini Relay & releasing background screen...");
             stopEverything();
+            ChaosConfigStore.get(this).setRelayEnabled(false);
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -75,8 +76,16 @@ public final class ChaosRelayService extends Service {
         }
 
         promoteToForeground("Connecting outbound WSS to Gemini Relay...");
+        boolean explicitStart = intent != null && ACTION_START.equals(action);
         RelayReconnectStateMachine.StartDecision decision =
-                reconnectState.onActionStart(intent != null && ACTION_START.equals(action), startId);
+                reconnectState.onActionStart(explicitStart, startId);
+        if (explicitStart) {
+            ChaosConfigStore cfg = ChaosConfigStore.get(this);
+            if (PackageReplacedReceiver.hasValidRelayConfig(cfg.wsUrl(), cfg.secretHex())) {
+                reconnectState.runIfCurrentGeneration(
+                        decision.explicitReconnectGen, () -> cfg.setRelayEnabled(true));
+            }
+        }
         if (decision.shouldStartLoop) {
             acquireWakeLock();
             ShizukuBridgeManager.get(this).ensureBoundAsync();
@@ -200,6 +209,8 @@ public final class ChaosRelayService extends Service {
                     if ("mobile".equals(slot)) {
                         RelayReconnectStateMachine.DisconnectPlan plan = reconnectState.onRemoteDisconnect(ws);
                         if (plan.shouldStop) {
+                            reconnectState.runIfCurrentGeneration(
+                                    plan.disconnectGen, () -> cfg.setRelayEnabled(false));
                             mgr.appendLog("Disconnected from mobile device manager.");
                             closeAndInterrupt(plan.socketToClose, plan.threadToInterrupt);
                             new Handler(Looper.getMainLooper()).post(() -> {

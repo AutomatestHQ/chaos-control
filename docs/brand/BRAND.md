@@ -11,11 +11,12 @@ The pure-symbol **ChaosControl Mark** pairs an **Anodized Titanium (`#526378`)**
 | Calm Canvas | `#FFFFFF` | — | Universal opaque icon tile & `108x108dp` Android adaptive background |
 | Tile Keyline | `#CBD5E1` | — | Light-surface tile border and `favicon.svg` keyline stroke |
 | Deep Navy | `#00335C` | `12.90:1` AAA | Shared structural steel (lower mobile clasp) |
-| Cyber Garnet | `#C4162A` | `6.04:1` AA | AI Signature — central `45°` diamond lock (`Chaos*` + `Automatest` only) |
+| Cyber Garnet | `#C4162A` | `6.01:1` AA | AI Signature — central `45°` diamond lock (`Chaos*` + `Automatest` only) |
 | Anodized Titanium | `#526378` | `5.98:1` AA | Chaos secondary machined metal (upper workstation clasp) |
-| Stealth Obsidian | `#0F172A` | `17.40:1` AAA | Dark canvas background for dark lockups and architecture diagrams |
+| Stealth Obsidian | `#0F172A` | `17.85:1` AAA | Dark canvas background for dark lockups and architecture diagrams |
 
 - **Forbidden in `ChaosControl`:** `#005596` Krypton Sapphire (`SHAFT` / `Automatest` exclusive) and legacy Quantum Mandate hexes (`#06080D`, `#10141C`, `#FF3B4D`).
+- **WCAG 2.2 SC 1.4.11 Contrast Governance (Cyber Garnet `#C4162A`):** Locked `#C4162A` retains `6.01:1` AA on `#FFFFFF` and with `#FFFFFF` label text, but standalone `#C4162A` strokes on Stealth Obsidian `#0F172A` (`2.97:1`) and elevated `#162033` (`2.71:1`) sit marginally below the `3.0:1` non-text UI boundary threshold. Do **not** mutate the locked brand token; pair critical interactive boundaries on dark surfaces with neutral `#64748B` (`3.75:1` on `#0F172A`, `3.42:1` on `#162033`) or `#FFFFFF` (`17.85:1` on `#0F172A`) framing. Audited Garnet surfaces: `docs/brand/bridge-architecture.svg` (`.card-core` / `.bus-garnet`, static non-interactive diagram), `ChaosGuideOverlayManager.java` target-highlight outline (transient), the persistent **Stop Guide** pill stroke (`styleStopPill()` uses `pal.accentPrimary` `#C4162A` on translucent `0xEE0F172A`, worst-case `#1F2638` over `#FFFFFF` = `2.51:1`; canvas annotation label pills use `ThemePalette.hudLabelStroke` `#64748B`), and stroke-less `#C4162A` primary buttons (`MainActivity.stylePrimaryButton` on dark `bgCard` `#162033`, `2.71:1`). Any follow-up framing of those interactive dark-surface controls should pair `#64748B` / `#FFFFFF`.
 
 ## Asset Map
 

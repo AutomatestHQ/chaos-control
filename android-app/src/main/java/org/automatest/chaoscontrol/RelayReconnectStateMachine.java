@@ -86,10 +86,12 @@ final class RelayReconnectStateMachine {
     StartDecision onActionStart(boolean isExplicitStartAction, int startId) {
         synchronized (lock) {
             latestStartId = startId;
+            boolean bumped = false;
             if (isExplicitStartAction) {
                 if (activeSocket == null || activeSocket != authedSocket) {
                     explicitReconnectGen++;
                     explicitReconnectPending = true;
+                    bumped = true;
                 }
             }
             boolean shouldStart = !running;
@@ -97,6 +99,10 @@ final class RelayReconnectStateMachine {
                 running = true;
                 loopThread = null;
                 loopGen++;
+                if (!bumped) {
+                    // Invalidate stale disconnect/stop generations on START_STICKY restarts too.
+                    explicitReconnectGen++;
+                }
             }
             return new StartDecision(shouldStart, explicitReconnectPending, explicitReconnectGen, loopGen);
         }
@@ -239,6 +245,18 @@ final class RelayReconnectStateMachine {
     boolean isCurrentGeneration(long expectedGen) {
         synchronized (lock) {
             return explicitReconnectGen == expectedGen;
+        }
+    }
+
+    boolean runIfCurrentGeneration(long expectedGen, Runnable action) {
+        synchronized (lock) {
+            if (explicitReconnectGen != expectedGen) {
+                return false;
+            }
+            if (action != null) {
+                action.run();
+            }
+            return true;
         }
     }
 
