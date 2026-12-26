@@ -418,6 +418,237 @@ class GitHubHostBrokerTests(unittest.TestCase):
             finally:
                 exe._active_lease = None
 
+    def test_token_cache_negative_ttl_preservation_respawn_cooldown_and_env_key_isolation(self) -> None:
+        from unittest import mock
+
+        class _FakePopen:
+            def __init__(self, stdout: str) -> None:
+                self._stdout = stdout
+                self.returncode = 0
+                self.pid = 55555
+                self.stdout = None
+                self.stderr = None
+
+            def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+                return (self._stdout, "")
+
+            def kill(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        cache = gb.GitHubTokenCache()
+        env_a = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "HOME": "/tmp/home-a", "XDG_CONFIG_HOME": "/tmp/xdg-a", "GH_CONFIG_DIR": "/tmp/gh-a"}
+        env_b = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "HOME": "/tmp/home-a", "XDG_CONFIG_HOME": "/tmp/xdg-a", "GH_CONFIG_DIR": "/tmp/gh-b"}
+        env_c = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "HOME": "/tmp/home-b", "XDG_CONFIG_HOME": "/tmp/xdg-a", "GH_CONFIG_DIR": "/tmp/gh-a"}
+        env_d = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "HOME": "/tmp/home-a", "XDG_CONFIG_HOME": "/tmp/xdg-b", "GH_CONFIG_DIR": "/tmp/gh-a"}
+        env_unset = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "HOME": "/tmp/home-a"}
+        env_empty = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "HOME": "/tmp/home-a", "XDG_CONFIG_HOME": "", "GH_CONFIG_DIR": ""}
+
+        # Negative TTL preserved across clear() and clear(expected_token=...), reset only with reset_backoff=True.
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            cache.token = "tok_a"
+            cache.token_until = 9e18
+            cache.fail_until = 9e18
+            cache.clear(expected_token="", reset_backoff=True)
+            self.assertEqual(cache.token, "tok_a")
+            self.assertEqual(cache.fail_until, 9e18)
+
+            cache.clear(expected_token="tok_a")
+            self.assertEqual(cache.token, "")
+            self.assertEqual(cache.fail_until, 9e18)
+
+            cache.token = "tok_a2"
+            cache.clear()
+            self.assertEqual(cache.token, "")
+            self.assertEqual(cache.fail_until, 9e18)
+
+            cache.clear(reset_backoff=True)
+            self.assertEqual(cache.fail_until, 0.0)
+
+        # Distinct (HOME, XDG_CONFIG_HOME, GH_CONFIG_DIR) keys never collide, and unset != "".
+        keys = set()
+        for env_map, tok in (
+            (env_a, "tok_env_a"),
+            (env_b, "tok_env_b"),
+            (env_c, "tok_env_c"),
+            (env_d, "tok_env_d"),
+            (env_unset, "tok_env_unset"),
+            (env_empty, "tok_env_empty"),
+        ):
+            with mock.patch.dict(os.environ, env_map, clear=True):
+                keys.add(cache.current_key())
+                cache.token = tok
+                cache.token_until = 9e18
+                cache.fail_until = 123.0 if tok == "tok_env_a" else 0.0
+        self.assertEqual(len(keys), 6)
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            cache.clear(cache_key=cache.current_key())
+            self.assertEqual(cache.token, "")
+            self.assertEqual(cache.fail_until, 123.0)
+        for env_map, tok in (
+            (env_b, "tok_env_b"),
+            (env_c, "tok_env_c"),
+            (env_d, "tok_env_d"),
+            (env_unset, "tok_env_unset"),
+            (env_empty, "tok_env_empty"),
+        ):
+            with mock.patch.dict(os.environ, env_map, clear=True):
+                self.assertEqual(cache.token, tok)
+                self.assertEqual(cache.fail_until, 0.0)
+
+        # Revoked-token respawn cooldown: same revoked token returned by gh triggers 10s fail_until backoff.
+        storm_cache = gb.GitHubTokenCache()
+        fake_st = os.stat_result((0o100755, 1, 1, 1, 0, 0, 100, 0, 0, 0))
+        fake_dir_st = os.stat_result((0o040755, 1, 1, 1, 0, 0, 100, 0, 0, 0))
+        statuses = [401, 401]
+        seen_auth: list[str] = []
+
+        def _transport(_m, _p, _b, headers):
+            seen_auth.append(headers.get("Authorization", ""))
+            return (statuses.pop(0) if statuses else 401), {"message": "bad creds"}
+
+        broker = gb.GitHubHostBroker(token_cache=storm_cache, transport=_transport)
+        with mock.patch.dict(os.environ, env_a, clear=True), mock.patch.object(
+            gb.shutil, "which", return_value="/usr/bin/gh"
+        ), mock.patch.object(gb.os.path, "realpath", return_value="/usr/bin/gh"), mock.patch.object(
+            gb.os.path, "isfile", return_value=True
+        ), mock.patch.object(gb.os, "access", return_value=True), mock.patch.object(
+            gb.os, "stat", side_effect=lambda p, **_kw: fake_st if str(p).endswith("gh") else fake_dir_st
+        ), mock.patch.object(gb.os, "lstat", return_value=fake_dir_st), mock.patch.object(
+            gb.subprocess, "Popen", side_effect=lambda *_a, **_kw: _FakePopen("tok_revoked_storm\n")
+        ) as mock_popen:
+            self.assertEqual(broker._request_json("GET", "/repos/AutomatestHQ/chaos-control")[0], 401)
+            self.assertEqual(storm_cache.token, "")
+            # 1st retry checks rotation; seeing the same revoked token refuses it and activates fail_until cooldown.
+            self.assertEqual(broker._request_json("GET", "/repos/AutomatestHQ/chaos-control")[0], 401)
+            self.assertEqual(mock_popen.call_count, 2)
+            self.assertEqual(seen_auth, ["Bearer tok_revoked_storm", ""])
+            self.assertGreater(storm_cache.fail_until, time.monotonic())
+            # 3rd call does NOT respawn gh during cooldown; clear() preserves cooldown.
+            broker._clear_cached_token()
+            self.assertEqual(broker._request_json("GET", "/repos/AutomatestHQ/chaos-control")[0], 401)
+            self.assertEqual(mock_popen.call_count, 2)
+
+            # Distinct env_b is unaffected by env_a's revoked token or fail_until cooldown.
+            with mock.patch.dict(os.environ, env_b, clear=True):
+                self.assertEqual(broker._resolve_token(), "tok_revoked_storm")
+
+        # Multi-token revoked storm (3 distinct evicted tokens) also engages fail_until backoff.
+        multi_cache = gb.GitHubTokenCache()
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            for idx in range(3):
+                tok = f"tok_multi_rev_{idx}"
+                multi_cache.token = tok
+                multi_cache.token_until = 9e18
+                multi_cache.clear(expected_token=tok)
+            self.assertGreater(multi_cache.fail_until, time.monotonic())
+
+        # Env switch between _resolve_token_with_key() and 401 evicts ONLY the captured key.
+        switch_cache = gb.GitHubTokenCache()
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            switch_cache.token = "tok_switch_a"
+            switch_cache.token_until = 9e18
+        with mock.patch.dict(os.environ, env_b, clear=True):
+            switch_cache.token = "tok_switch_b"
+            switch_cache.token_until = 9e18
+
+        def _switching_transport(_m, _p, _b, _h):
+            os.environ["GH_CONFIG_DIR"] = "/tmp/gh-b"
+            return 401, {"message": "revoked"}
+
+        switch_broker = gb.GitHubHostBroker(token_cache=switch_cache, transport=_switching_transport)
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            self.assertEqual(switch_broker._request_json("GET", "/repos/AutomatestHQ/chaos-control")[0], 401)
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            self.assertEqual(switch_cache.token, "")
+        with mock.patch.dict(os.environ, env_b, clear=True):
+            self.assertEqual(switch_cache.token, "tok_switch_b")
+
+        # Concurrent clear() (without reset_backoff) between resolve and 401 MUST still record revoked digest.
+        conc_clear_cache = gb.GitHubTokenCache()
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            conc_clear_cache.token = "tok_conc_revoked"
+            conc_clear_cache.token_until = 9e18
+            key_a = conc_clear_cache.current_key()
+
+            def _clearing_transport(_m, _p, _b, _h):
+                conc_clear_cache.clear(cache_key=key_a)
+                return 401, {"message": "revoked"}
+
+            conc_broker = gb.GitHubHostBroker(token_cache=conc_clear_cache, transport=_clearing_transport)
+            self.assertEqual(conc_broker._request_json("GET", "/repos/AutomatestHQ/chaos-control")[0], 401)
+            with conc_clear_cache.lock:
+                self.assertTrue(
+                    conc_clear_cache.is_revoked_locked(
+                        conc_clear_cache.entry_locked(key_a), "tok_conc_revoked", time.monotonic()
+                    )
+                )
+
+        # Windows profile env vars (USERPROFILE/APPDATA/LOCALAPPDATA) isolate distinct profiles when HOME/XDG/GH unset.
+        win_a = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "USERPROFILE": r"C:\Users\alice", "APPDATA": r"C:\Users\alice\AppData\Roaming"}
+        win_b = {"GH_TOKEN": "", "GITHUB_TOKEN": "", "USERPROFILE": r"C:\Users\bob", "APPDATA": r"C:\Users\bob\AppData\Roaming"}
+        win_cache = gb.GitHubTokenCache()
+        with mock.patch.dict(os.environ, win_a, clear=True):
+            win_cache.token = "tok_win_a"
+            key_wa = win_cache.current_key()
+        with mock.patch.dict(os.environ, win_b, clear=True):
+            win_cache.token = "tok_win_b"
+            key_wb = win_cache.current_key()
+        self.assertNotEqual(key_wa, key_wb)
+        with mock.patch.dict(os.environ, win_a, clear=True):
+            self.assertEqual(win_cache.token, "tok_win_a")
+        with mock.patch.dict(os.environ, win_b, clear=True):
+            self.assertEqual(win_cache.token, "tok_win_b")
+
+        # Whitespace-only expected_token must not trip revoked-token storm backoff.
+        ws_cache = gb.GitHubTokenCache()
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            ws_key = ws_cache.current_key()
+            ws_cache.token = ""
+            for bad_tok in (" ", "  ", "   "):
+                ws_cache.clear(expected_token=bad_tok, cache_key=ws_key)
+            self.assertEqual(ws_cache.fail_until, 0.0)
+            with ws_cache.lock:
+                self.assertEqual(ws_cache._entries[ws_key].revoked_until_by_digest, {})
+
+        # Linux keyring env vars (XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS) isolate cache entries.
+        dbus_a = {**env_a, "XDG_RUNTIME_DIR": "/run/user/1000", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"}
+        dbus_b = {**env_a, "XDG_RUNTIME_DIR": "/run/user/1001", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1001/bus"}
+        dbus_cache = gb.GitHubTokenCache()
+        with mock.patch.dict(os.environ, dbus_a, clear=True):
+            dbus_cache.token = "tok_dbus_a"
+        with mock.patch.dict(os.environ, dbus_b, clear=True):
+            dbus_cache.token = "tok_dbus_b"
+        with mock.patch.dict(os.environ, dbus_a, clear=True):
+            self.assertEqual(dbus_cache.token, "tok_dbus_a")
+        with mock.patch.dict(os.environ, dbus_b, clear=True):
+            self.assertEqual(dbus_cache.token, "tok_dbus_b")
+
+        # Entry eviction preserves active revoked_until_by_digest and active fail_until over idle/expired entries.
+        evict_cache = gb.GitHubTokenCache()
+        with mock.patch.dict(os.environ, env_a, clear=True):
+            revoked_key = evict_cache.current_key()
+            evict_cache.token = "tok_keep_revoked"
+            evict_cache.token_until = 9e18
+            evict_cache.clear(expected_token="tok_keep_revoked")
+        with mock.patch.dict(os.environ, env_b, clear=True):
+            backoff_key = evict_cache.current_key()
+            evict_cache.fail_until = 9e18
+        for i in range(gb._MAX_CACHE_ENTRIES):
+            with mock.patch.dict(os.environ, {**env_a, "GH_CONFIG_DIR": f"/tmp/ephemeral-{i}"}, clear=True):
+                evict_cache.token = f"tok_eph_{i}"
+                evict_cache.token_until = 0.0
+        with evict_cache.lock:
+            self.assertIn(revoked_key, evict_cache._entries)
+            self.assertIn(backoff_key, evict_cache._entries)
+            self.assertTrue(
+                evict_cache.is_revoked_locked(
+                    evict_cache._entries[revoked_key], "tok_keep_revoked", time.monotonic()
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

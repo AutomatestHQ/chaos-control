@@ -168,6 +168,17 @@ public final class ReceiverHarness {
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://127.0.0.1.evil.com/ws", sec), "spoof loopback");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "ws://user@127.0.0.1:8080/ws", sec), "userinfo");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws", "short"), "short secret");
+        check(ChaosConfigStore.MIN_RELAY_SECRET_HEX_LENGTH == 32, "unified min secret length 32");
+        check(!ChaosConfigStore.isValidRelaySecretHex(null), "null secret");
+        check(!ChaosConfigStore.isValidRelaySecretHex("0123456789abcdef"), "16-char secret rejected");
+        check(!ChaosConfigStore.isValidRelaySecretHex("0123456789abcdef0123456789abcde"), "31-char secret rejected");
+        check(!ChaosConfigStore.isValidRelaySecretHex("g".repeat(32)), "non-hex g rejected");
+        check(!ChaosConfigStore.isValidRelaySecretHex("0123456789abcdef 123456789abcdef"), "space in secret rejected");
+        check(!ChaosConfigStore.isValidRelaySecretHex("\u0660".repeat(32)), "non-ASCII digits rejected");
+        check(ChaosConfigStore.isValidRelaySecretHex("0123456789abcdefABCDEF0123456789"), "32 mixed-case hex accepted");
+        check(!PackageReplacedReceiver.hasValidRelayConfig("wss://r.example.com/ws", "z".repeat(32)), "hasValidRelayConfig rejects non-hex");
+        check(!PackageReplacedReceiver.hasValidRelayConfig("wss://r.example.com/ws", "0123456789abcdef0123456789abcde"), "hasValidRelayConfig rejects 31 hex");
+        check(PackageReplacedReceiver.hasValidRelayConfig("wss://r.example.com/ws", sec.toUpperCase(java.util.Locale.ROOT)), "hasValidRelayConfig accepts uppercase hex");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com:0/ws", sec), "port 0");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com:70000/ws", sec), "port overflow");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, true, "wss://r.example.com/ws#frag", sec), "url fragment");
@@ -238,7 +249,7 @@ public final class ReceiverHarness {
             check(ctx.startFgCalls == 1, "sealed valid + pref true must restart once");
             check(ctx.lastStarted != null && ChaosRelayService.ACTION_START.equals(ctx.lastStarted.getAction()), "ACTION_START required");
             check(ctx.lastStarted.targetClass == ChaosRelayService.class, "target must be ChaosRelayService");
-            // Invalid URL / short secret with sealed_valid + pref true must block restart.
+            // Invalid URL / short secret / non-hex secret with sealed_valid + pref true must block restart.
             FakeContext badUrl = new FakeContext();
             badUrl.prefs.map.put("ws_url", "http://relay.example.com/ws");
             badUrl.prefs.map.put("secret_hex", sec);
@@ -253,6 +264,13 @@ public final class ReceiverHarness {
             ChaosConfigStore.resetInstanceForTest();
             rx.onReceive(badSec, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
             check(badSec.startFgCalls == 0, "short secret must block restart");
+            FakeContext nonHexSec = new FakeContext();
+            nonHexSec.prefs.map.put("ws_url", "wss://relay.example.com/ws");
+            nonHexSec.prefs.map.put("secret_hex", "z".repeat(32));
+            nonHexSec.prefs.map.put(ChaosConfigStore.KEY_RELAY_ENABLED, Boolean.TRUE);
+            ChaosConfigStore.resetInstanceForTest();
+            rx.onReceive(nonHexSec, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
+            check(nonHexSec.startFgCalls == 0, "non-hex secret must block restart");
 
             // Disable pref and verify persistence across ChaosConfigStore.resetInstanceForTest().
             ChaosConfigStore.resetInstanceForTest();
@@ -301,11 +319,33 @@ public final class ReceiverHarness {
             self.assertEqual(_compile_and_run(True, False, "sealed_valid"), "SEALED_VALID_OK")
 
         # Verify ChaosRelayService persists relay_enabled via generation-guarded transitions
+        # and all Android relay secret checks share ChaosConfigStore.isValidRelaySecretHex.
+        import re as _re
         svc_src = (pkg_dir / "ChaosRelayService.java").read_text(encoding="utf-8")
+        ma_src = (pkg_dir / "MainActivity.java").read_text(encoding="utf-8")
+        rx_src = (pkg_dir / "PackageReplacedReceiver.java").read_text(encoding="utf-8")
+        cs_src = (pkg_dir / "ChaosConfigStore.java").read_text(encoding="utf-8")
         self.assertIn("reconnectState.runIfCurrentGeneration(", svc_src)
         self.assertIn("cfg.setRelayEnabled(true)", svc_src)
         self.assertIn("ChaosConfigStore.get(this).setRelayEnabled(false);", svc_src)
         self.assertIn("cfg.setRelayEnabled(false)", svc_src)
+        self.assertIn("ChaosConfigStore.isValidRelaySecretHex(secret)", svc_src)
+        self.assertIn("ChaosConfigStore.isValidRelaySecretHex(sec)", rx_src)
+        self.assertIn("PackageReplacedReceiver.hasValidRelayConfig(ws, sec)", ma_src)
+        self.assertNotIn("secret.length() < 16", svc_src)
+        self.assertNotIn("secret.length() < 16", ma_src)
+        self.assertNotIn("sec.length() < 32", ma_src)
+        self.assertNotIn("sec.length() < 32", rx_src)
+        for label, src in (
+            ("ChaosRelayService.java", svc_src),
+            ("MainActivity.java", ma_src),
+            ("PackageReplacedReceiver.java", rx_src),
+            ("ChaosConfigStore.java", cs_src),
+        ):
+            self.assertIsNone(
+                _re.search(r"\b(?:sec|secret)\w*\.length\(\)\s*(?:<|<=|>|>=)\s*(?:16|31|32)\b", src),
+                f"Direct secret length literal found in {label}",
+            )
 
     def test_shaft_mcp_bridge_shares_github_broker_ttl_cache_and_keeps_fail_closed_auth(self) -> None:
         fresh_cache = gb.GitHubTokenCache()
@@ -367,7 +407,9 @@ public final class ReceiverHarness {
             ), mock.patch.object(
                 gb.os, "lstat", return_value=fake_dir_st
             ), mock.patch.object(
-                gb.subprocess, "Popen", return_value=_FakePopen(stdout="tok_shared_ttl_1\n")
+                gb.subprocess,
+                "Popen",
+                side_effect=[_FakePopen(stdout="tok_shared_ttl_1\n"), _FakePopen(stdout="tok_shared_ttl_2\n")],
             ) as mock_popen, mock.patch.object(
                 gb.GitHubHostBroker, "_ensure_conn", return_value=_FakeConn()
             ):
@@ -379,7 +421,7 @@ public final class ReceiverHarness {
                 self.assertEqual(mock_popen.call_count, 1)
                 self.assertEqual(seen_auth, ["Bearer tok_shared_ttl_1", "Bearer tok_shared_ttl_1"])
 
-                # 401 immediately evicts the shared cached token so the next call re-fetches
+                # 401 immediately evicts the shared cached token so the next call re-fetches rotated token
                 r3 = exe1.execute_step(meta_step)
                 self.assertEqual(r3["data"]["repo"]["status"], 401)
                 self.assertEqual(fresh_cache.token, "")
@@ -412,7 +454,7 @@ public final class ReceiverHarness {
                 self.assertTrue(leased_res["ok"])
                 self.assertTrue(leased_res["dry_run"])
                 self.assertEqual(mock_popen.call_count, 2)
-                self.assertEqual(seen_auth[-1], "Bearer tok_shared_ttl_1")
+                self.assertEqual(seen_auth[-1], "Bearer tok_shared_ttl_2")
                 # Next unleased call fails closed (no verifier leaked via shared cache)
                 with self.assertRaises(cc.ChaosSecurityError):
                     exe1.execute_step(batch_step)

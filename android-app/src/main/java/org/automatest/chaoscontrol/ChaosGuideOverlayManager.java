@@ -281,7 +281,8 @@ final class ChaosGuideOverlayManager {
         pill.setTextColor(pal.hudPillFg);
         android.graphics.drawable.GradientDrawable pillBg = new android.graphics.drawable.GradientDrawable();
         pillBg.setColor(pal.hudPillBg);
-        pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), pal.accentPrimary);
+        int strokeColor = pal.dark ? pal.hudLabelStroke : pal.accentPrimary;
+        pillBg.setStroke(Math.max(2, dpPx(pill.getContext(), 1.5f)), strokeColor);
         pillBg.setCornerRadius(999f);
         pill.setBackground(pillBg);
     }

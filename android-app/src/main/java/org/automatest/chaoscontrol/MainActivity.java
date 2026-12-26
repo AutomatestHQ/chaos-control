@@ -731,7 +731,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private JSONObject executeRelayRestCall(String method, String endpointPath, JSONObject bodyObj) throws Exception {
         String baseUrl = resolveRelayHttpBaseUrl(activeWsUrlCandidate());
         String secret = activeSecretCandidate();
-        if (baseUrl.isEmpty() || secret.length() < 16) {
+        if (baseUrl.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
             throw new IllegalStateException("Relay URL or Pairing Secret not configured");
         }
         HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + endpointPath).openConnection();
@@ -774,7 +774,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void fetchConnectedDevicesAsync(boolean userInitiated) {
         final String baseUrl = resolveRelayHttpBaseUrl(activeWsUrlCandidate());
         final String secret = activeSecretCandidate();
-        if (baseUrl.isEmpty() || secret.length() < 16) {
+        if (baseUrl.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
             hasServerSnapshot = false;
             renderConnectedDevicesUi();
             return;
@@ -1166,8 +1166,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             Toast.makeText(this, "Enter a valid wss:// Relay WebSocket URL", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (sec.length() < 32) {
-            Toast.makeText(this, "Pairing Secret must be at least 32 hex chars", Toast.LENGTH_SHORT).show();
+        if (!ChaosConfigStore.isValidRelaySecretHex(sec)) {
+            Toast.makeText(this, "Pairing Secret must be at least " + ChaosConfigStore.MIN_RELAY_SECRET_HEX_LENGTH + " hex chars", Toast.LENGTH_SHORT).show();
             return;
         }
         cfg.updateConnection(url, sec, allowMainSwitch.isChecked());
@@ -1225,10 +1225,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if ("chaoscontrol".equals(u.getScheme()) && "pair".equals(u.getHost())) {
             String ws = u.getQueryParameter("ws");
             String sec = u.getQueryParameter("secret");
-            if (ws != null && sec != null && sec.length() >= 32) {
-                ChaosConfigStore.get(this).updateConnection(ws, sec, false);
-                if (wsUrlInput != null) wsUrlInput.setText(ws);
-                if (secretInput != null) secretInput.setText(sec);
+            if (PackageReplacedReceiver.hasValidRelayConfig(ws, sec)) {
+                String cleanWs = ws.trim();
+                String cleanSec = sec.trim();
+                ChaosConfigStore.get(this).updateConnection(cleanWs, cleanSec, false);
+                if (wsUrlInput != null) wsUrlInput.setText(cleanWs);
+                if (secretInput != null) secretInput.setText(cleanSec);
                 ShizukuBridgeManager.get(this).appendLog("Paired via chaoscontrol:// deep link.");
             }
         }
@@ -1522,6 +1524,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void stylePrimaryButton(Button b, ThemePalette p) {
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(p.accentPrimary);
+        if (p.dark) {
+            gd.setStroke(Math.max(1, dp(1)), p.border);
+        }
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
         b.setTextColor(p.accentOnPrimary);
