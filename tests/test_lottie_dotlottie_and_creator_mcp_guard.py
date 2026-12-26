@@ -174,6 +174,37 @@ class LottieDotLottieAndCreatorMcpGuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             guard.compute_ui_settle_wait_ms(True)  # type: ignore[arg-type]
 
+    def test_r2_forged_cd_compress_size_nested_url_and_case_x_blocked(self) -> None:
+        raw_payload = json.dumps({"v": "5.12.2", "layers": [0] * 15000}).encode()
+        raw_zip = _make_dotlottie({
+            "manifest.json": b'{"version":"2","animations":[{"id":"a"}]}',
+            "a/a.json": raw_payload,
+        })
+        # Forge Central Directory compress_size for a/a.json to equal file_size
+        cd_pos = raw_zip.find(b"PK\x01\x02")
+        while cd_pos >= 0:
+            fname_len = int.from_bytes(raw_zip[cd_pos + 28 : cd_pos + 30], "little")
+            name = raw_zip[cd_pos + 46 : cd_pos + 46 + fname_len]
+            if name == b"a/a.json":
+                file_sz = raw_zip[cd_pos + 24 : cd_pos + 28]
+                raw_zip = raw_zip[: cd_pos + 20] + file_sz + raw_zip[cd_pos + 24 :]
+                break
+            cd_pos = raw_zip.find(b"PK\x01\x02", cd_pos + 4)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_forged = pathlib.Path(td) / "forged.lottie"
+            p_forged.write_bytes(raw_zip)
+            # Python 3.12 zipfile rejects overlapped forged CD headers as BadZipFile -> fail-closed
+            # archive error; valid deflate bombs still trip DOTLOTTIE_COMPRESSION_RATIO_BOMB above.
+            self.assertEqual(guard.inspect_lottie_or_dotlottie_file(p_forged), ["DOTLOTTIE_INVALID_ARCHIVE"])
+
+            nested = {"assets": [{"p": [["http://169.254.169.254/"]]}], "layers": [{"X": "this['ev'+'al']('1')"}]}
+            p_nested = pathlib.Path(td) / "nested.json"
+            p_nested.write_text(json.dumps(nested), encoding="utf-8")
+            findings = guard.inspect_lottie_or_dotlottie_file(p_nested)
+            self.assertIn("LOTTIE_EXTERNAL_URL_SSRF_BLOCKED", findings)
+            self.assertIn("LOTTIE_CWE95_EXPRESSION_BLOCKED", findings)
+
 
 if __name__ == "__main__":
     unittest.main()

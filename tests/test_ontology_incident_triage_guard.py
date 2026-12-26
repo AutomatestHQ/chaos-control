@@ -131,6 +131,40 @@ class TestOntologyIncidentTriageGuard(unittest.TestCase):
             with self.assertRaises(OSError):
                 guard.write_turtle_snapshot_0600(os.path.join(sym_dir, "nested.ttl"), "evil")
 
+            sub = os.path.join(tmp, "sub")
+            os.mkdir(sub)
+            with self.assertRaises(OSError):
+                guard.write_turtle_snapshot_0600(os.path.join(sym_dir, "sub", "escaped.ttl"), "evil")
+
+    def test_r2_getopt_abbrev_rg_file_grep_nvidia_and_mismatched_end_pem(self) -> None:
+        lease = guard.IncidentGraphTriageLease("l-r2", 1000)
+        for bad_cmd in (
+            "ss --ki dst 192.0.2.1:1",
+            "ss --fi=/tmp/f",
+            "ss -N net1",
+            "date --se=invalid",
+            "date --fi=/tmp/f",
+            "dmesg --cl",
+            "dmesg --read-cl",
+            "dmesg --console-l=1",
+            "journalctl --rot",
+            "journalctl --vacuum-s=1M",
+            "journalctl --upd",
+            "journalctl --set",
+            "rg --hostname-bin=id pat .",
+            "file -C -m /tmp/magic",
+            "grep -rf /etc/passwd pat .",
+            "grep --fi=/etc/passwd pat .",
+            "nvidia-smi -i --gpu-reset",
+            "nvidia-smi --query-gpu --gpu-reset",
+        ):
+            with self.assertRaisesRegex(guard.RemediationFirewallError, "PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN", msg=bad_cmd):
+                lease.assert_command_read_only(bad_cmd)
+
+        fake_pem = "-----" + "BEGIN RSA " + "PRIVATE KEY-----\nMIIE_TOP_SECRET\n-----" + "END OTHER-----\n-----" + "END RSA " + "PRIVATE KEY-----"
+        out = guard.scrub_incident_chat_and_dual_fingerprint(fake_pem)
+        self.assertNotIn("MIIE_TOP_SECRET", out["scrubbed_text"])
+
 
 if __name__ == "__main__":
     unittest.main()

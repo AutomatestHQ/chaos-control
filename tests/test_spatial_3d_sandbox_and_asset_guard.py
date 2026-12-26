@@ -240,6 +240,39 @@ class Spatial3dSandboxAndAssetGuardTests(unittest.TestCase):
                 guard.inspect_confined_spatial_asset(lease, bad_vox)
             self.assertEqual(vox_err.exception.code, "VOX_MAIN_INVALID")
 
+    def test_r2_alias_intermediate_symlink_fullwidth_spdx_copyright_and_base64_uri(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            root.mkdir()
+            secret_dir = root / "secret_dir" / "inner"
+            secret_dir.mkdir(parents=True)
+            (secret_dir / "a.glb").write_bytes(_pack_glb({"asset": {"version": "2.0"}}))
+            sym_inside = root / "sym_dir"
+            os.symlink(root / "secret_dir", sym_inside)
+            alias = Path(tmp) / "alias"
+            os.symlink(root, alias)
+            lease = guard.Spatial3dSandboxLease("camp-r2", str(root))
+
+            with self.assertRaises(guard.SpatialGuardError) as alias_err:
+                guard.inspect_confined_spatial_asset(lease, alias / "sym_dir" / "inner" / "a.glb")
+            self.assertEqual(alias_err.exception.code, "ASSET_OPEN_DENIED")
+
+            with self.assertRaises(guard.SpatialGuardError) as alias_dot_err:
+                guard.inspect_confined_spatial_asset(lease, alias / "secret_dir" / ".." / "secret_dir" / "inner" / "a.glb")
+            self.assertEqual(alias_dot_err.exception.code, "ASSET_ROOT_ESCAPE")
+
+            for fname, doc, expected in (
+                ("root_spdx.glb", {"asset": {"version": "2.0"}, "spdx": "GPL-3.0"}, "GLTF_SPDX_FORBIDDEN"),
+                ("copy_spdx.glb", {"asset": {"version": "2.0", "copyright": "AGPL-3.0-only"}}, "GLTF_SPDX_FORBIDDEN"),
+                ("fw_spdx.glb", {"asset": {"version": "2.0", "extras": {"spdx": "\uff27\uff30\uff2c-3.0"}}}, "GLTF_SPDX_FORBIDDEN"),
+                ("bad_b64.glb", {"asset": {"version": "2.0"}, "buffers": [{"byteLength": 4, "uri": "data:application/octet-stream;base64,http://evil/<script>"}]}, "GLTF_EXTERNAL_URI_SSRF_BLOCKED"),
+            ):
+                p = root / fname
+                p.write_bytes(_pack_glb(doc))
+                with self.assertRaises(guard.SpatialGuardError) as err:
+                    guard.inspect_confined_spatial_asset(lease, p)
+                self.assertEqual(err.exception.code, expected, fname)
+
 
 if __name__ == "__main__":
     unittest.main()

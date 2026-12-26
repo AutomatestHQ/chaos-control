@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 from typing import Any, Mapping
@@ -29,6 +30,7 @@ FROZEN_VERSION_CODE = 38
 MAX_SPATIAL_ASSET_BYTES = 16 * 1024 * 1024
 MAX_CSG_WORK_UNITS = 24_000_000
 MAX_JSON_NODES = 200_000
+MAX_JSON_DEPTH = 128
 MAX_VOX_CHUNKS = 16_384
 GLB_MAGIC = 0x46546C67
 GLB_CHUNK_JSON = 0x4E4F534A
@@ -38,7 +40,7 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-_ALLOWED_GLB_DATA_URI_PREFIX = "data:application/octet-stream;base64,"
+_ALLOWED_GLB_DATA_URI_RE = re.compile(r"data:application/octet-stream;base64,[A-Za-z0-9+/=]+", re.IGNORECASE)
 _FORBIDDEN_SPDX_TOKENS = ("GPL", "AGPL", "LGPL", "BLENDER", "CC-BY-NC")
 _URI_KEYS = frozenset({
     "uri",
@@ -52,7 +54,7 @@ _URI_KEYS = frozenset({
     "textureuri",
     "uritemplate",
 })
-_SPDX_KEYS = frozenset({"spdx", "license"})
+_SPDX_KEYS = frozenset({"spdx", "license", "copyright", "spdxid", "spdx_id", "licenseid", "license_id"})
 
 
 class SpatialGuardError(PermissionError):
@@ -154,6 +156,8 @@ def _extract_confined_rel_parts(root_dir: Path, raw_path: Path) -> tuple[Path, t
     cand_str = os.fspath(raw_path)
     if not root_str or "\x00" in root_str or "\x00" in cand_str:
         raise SpatialGuardError("ASSET_ROOT_ESCAPE", "Null byte or empty path rejected", status_code=403)
+    if ".." in raw_path.parts:
+        raise SpatialGuardError("ASSET_ROOT_ESCAPE", "Traversal component rejected", status_code=403)
 
     real_root = Path(os.path.realpath(root_dir))
     if not real_root.is_dir():
@@ -168,12 +172,13 @@ def _extract_confined_rel_parts(root_dir: Path, raw_path: Path) -> tuple[Path, t
             except ValueError:
                 continue
         if rel is None:
-            resolved_parent = Path(os.path.realpath(raw_path.parent))
-            if resolved_parent != real_root and real_root not in resolved_parent.parents:
+            # Resolve only ancestor root-alias prefixes; never resolve symlinks below real_root.
+            for ancestor in raw_path.parents:
+                if Path(os.path.realpath(ancestor)) == real_root:
+                    rel = raw_path.relative_to(ancestor)
+                    break
+            if rel is None:
                 raise SpatialGuardError("ASSET_ROOT_ESCAPE", "Asset escapes confined workspace root", status_code=403)
-            if is_link_or_junction(raw_path.parent):
-                raise SpatialGuardError("ASSET_OPEN_DENIED", "Symlink parent directory rejected", status_code=403)
-            rel = Path(os.path.realpath(raw_path.parent)).relative_to(real_root) / raw_path.name
     else:
         if raw_path.drive or raw_path.root or raw_path.anchor or cand_str.startswith(("/", "\\")):
             raise SpatialGuardError("ASSET_ROOT_ESCAPE", "Drive-relative or root-relative path rejected", status_code=403)
@@ -276,8 +281,8 @@ def _read_confined_regular_bytes(root_dir: Path, rel_or_abs_path: Path, max_byte
         os.close(file_fd)
 
 
-def _strip_cf(text: str) -> str:
-    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+def _strip_cf_nfkc(text: str) -> str:
+    return unicodedata.normalize("NFKC", "".join(ch for ch in text if unicodedata.category(ch) != "Cf"))
 
 
 def _check_uri_value(uri: Any, label: str) -> None:
@@ -289,7 +294,7 @@ def _check_uri_value(uri: Any, label: str) -> None:
         raise SpatialGuardError("GLTF_EXTERNAL_URI_SSRF_BLOCKED", f"Non-string {label} rejected", status_code=403)
     if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) == "Cf" for ch in uri):
         raise SpatialGuardError("GLTF_EXTERNAL_URI_SSRF_BLOCKED", f"Control or whitespace char in {label}", status_code=403)
-    if not uri.lower().startswith(_ALLOWED_GLB_DATA_URI_PREFIX):
+    if _ALLOWED_GLB_DATA_URI_RE.fullmatch(uri) is None:
         raise SpatialGuardError(
             "GLTF_EXTERNAL_URI_SSRF_BLOCKED",
             f"External or unsafe {label} blocked in self-contained GLB",
@@ -300,7 +305,7 @@ def _check_uri_value(uri: Any, label: str) -> None:
 def _check_spdx_value(value: Any, label: str) -> None:
     if value is None:
         return
-    spdx = _strip_cf(str(value)).upper()
+    spdx = _strip_cf_nfkc(str(value)).upper()
     if any(bad in spdx for bad in _FORBIDDEN_SPDX_TOKENS):
         raise SpatialGuardError("GLTF_SPDX_FORBIDDEN", f"Forbidden embedded SPDX in {label}", status_code=403)
 
@@ -322,37 +327,37 @@ def _validate_gltf_uri_safety(gltf_json: Mapping[str, Any], *, allow_taint: bool
             if not isinstance(item, Mapping):
                 raise SpatialGuardError("GLTF_SCHEMA_INVALID", f"{section}[{idx}] must be an object", status_code=400)
 
-    # Single case-folded walk over the entire document to block URI smuggling,
-    # boolean_approximate taint, and forbidden SPDX tokens everywhere.
-    stack: list[tuple[Any, str, bool]] = [(gltf_json, "$", False)]
+    # Single case-folded NFKC walk with depth/node caps and bounded labels (no quadratic path concat).
+    stack: list[tuple[Any, int]] = [(gltf_json, 0)]
     visited = 0
     while stack:
-        cur, label, in_extras = stack.pop()
+        cur, depth = stack.pop()
+        if depth > MAX_JSON_DEPTH:
+            raise SpatialGuardError("GLTF_SCHEMA_INVALID", "glTF JSON nesting cap exceeded", status_code=400)
         visited += 1
         if visited > MAX_JSON_NODES:
             raise SpatialGuardError("GLTF_SCHEMA_INVALID", "glTF JSON node cap exceeded", status_code=400)
         if isinstance(cur, Mapping):
             for k, v in cur.items():
-                key_norm = _strip_cf(str(k)).strip().lower()
-                child_label = f"{label}.{k}"
-                child_extras = in_extras or key_norm == "extras"
+                key_norm = _strip_cf_nfkc(str(k)).strip().lower()
+                short_key = key_norm[:64]
                 if key_norm == "boolean_approximate" and not allow_taint:
                     if v is not None and v is not False:
                         raise SpatialGuardError(
                             "GLTF_APPROXIMATE_TAINT_REJECTED",
-                            f"boolean_approximate taint forbidden at {child_label}",
+                            f"boolean_approximate taint forbidden at {short_key}",
                             status_code=400,
                         )
-                if key_norm in _SPDX_KEYS and (child_extras or label == "$.asset"):
-                    _check_spdx_value(v, child_label)
+                if key_norm in _SPDX_KEYS:
+                    _check_spdx_value(v, short_key)
                 if key_norm in _URI_KEYS and v is not None:
-                    _check_uri_value(v, child_label)
+                    _check_uri_value(v, short_key)
                 if isinstance(v, (Mapping, list)):
-                    stack.append((v, child_label, child_extras))
+                    stack.append((v, depth + 1))
         elif isinstance(cur, list):
-            for idx, item in enumerate(cur):
+            for item in cur:
                 if isinstance(item, (Mapping, list)):
-                    stack.append((item, f"{label}[{idx}]", in_extras))
+                    stack.append((item, depth + 1))
 
 
 def _reject_json_constant(token: str) -> Any:

@@ -15,7 +15,6 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from core.safe_fs import (
-    _ensure_parent_dirfd,
     _ensure_parent_no_dirfd,
     _fsync_dir_fd,
     _supports_posix_dirfd,
@@ -32,7 +31,9 @@ POST_RUN_APPROVALS_ALLOWED = 0
 ROG_MAX_VRAM_MIB = 4740
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_SYSTEM_SYMLINK_ROOTS = frozenset({"/var", "/tmp", "/etc"})
 
 BLOCKED_CLOUD_KEYS = frozenset({
     "MODELSCOPE_API_KEY",
@@ -52,56 +53,87 @@ _EXTRA_BLOCKED_CLOUD_KEYS = frozenset({
 
 _ALLOWED_BIN_PREFIXES = ("/bin/", "/usr/bin/")
 _READONLY_BINARIES = frozenset({
-    "ls",
-    "cat",
-    "head",
-    "tail",
-    "grep",
-    "rg",
-    "wc",
-    "stat",
-    "file",
-    "ps",
-    "df",
-    "free",
-    "uptime",
-    "uname",
-    "pwd",
-    "whoami",
-    "id",
-    "date",
-    "du",
-    "find",
-    "ss",
-    "ip",
-    "journalctl",
-    "dmesg",
-    "nvidia-smi",
-    "echo",
-    "git",
+    "ls", "cat", "head", "tail", "grep", "rg", "wc", "stat", "file",
+    "ps", "df", "free", "uptime", "uname", "pwd", "whoami", "id",
+    "date", "du", "find", "ss", "ip", "journalctl", "dmesg",
+    "nvidia-smi", "echo", "git",
 })
+_SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9.,:_%+/=@-]+$")
 _READONLY_GIT_SUBCMDS = frozenset({"status", "log", "diff", "show", "rev-parse"})
 _READONLY_GIT_BRANCH_FLAGS = frozenset({
     "--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--show-current", "--no-color",
 })
 _DANGEROUS_GIT_FLAGS = frozenset({
-    "-c", "--config-env", "--exec", "--exec-path", "--ext-diff", "--git-dir", "--no-index",
+    "-c", "-C", "--config-env", "--exec", "--exec-path", "--ext-diff", "--git-dir", "--no-index",
     "-O", "--orderfile", "--output", "--pager", "--textconv", "--upload-pack", "--work-tree",
 })
 _READONLY_IP_OBJECTS = frozenset({"addr", "address", "link", "route", "rule", "neigh", "neighbor", "maddr", "tunnel"})
 _READONLY_IP_VERBS = frozenset({"show", "list", "ls", "get"})
 _READONLY_IP_FLAGS = frozenset({"-4", "-6", "-j", "-json", "-br", "-brief", "-s", "-stats", "-d", "-details", "-o", "-oneline", "-r", "-resolve"})
-_DANGEROUS_FIND_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"})
-_DANGEROUS_JOURNAL_PREFIXES = (
-    "--vacuum", "--rotate", "--sync", "--flush", "--relinquish", "--smart-relinquish",
-    "--update-catalog", "--setup-keys",
-)
+_SAFE_FIND_FLAGS = frozenset({
+    "-name", "-iname", "-type", "-maxdepth", "-mindepth", "-size", "-mtime", "-mmin",
+    "-newer", "-empty", "-print", "-print0", "-ls", "-path", "-ipath", "-not",
+    "-and", "-or", "-o", "-a", "-prune", "-perm", "-user", "-group",
+})
+_SS_LONG_ALLOW = frozenset({
+    "--all", "--listening", "--tcp", "--udp", "--raw", "--unix", "--vsock",
+    "--numeric", "--processes", "--summary", "--info", "--memory", "--extended",
+    "--ipv4", "--ipv6", "--no-header", "--oneline", "--help", "--version",
+})
+_SS_SHORT_ALLOW = frozenset("altruxwSnHpmie46Ovh")
+_DATE_LONG_ALLOW = frozenset({"--utc", "--universal", "--rfc-email", "--rfc-3339", "--iso-8601", "--help", "--version"})
+_DATE_SHORT_ALLOW = frozenset("uRI")
+_DMESG_LONG_ALLOW = frozenset({
+    "--ctime", "--human", "--color", "--decode", "--facility", "--level",
+    "--nopager", "--raw", "--reltime", "--show-delta", "--time-format",
+    "--notime", "--userspace", "--kernel", "--help", "--version",
+})
+_DMESG_SHORT_ALLOW = frozenset("THxdrtPuklVh")
+_JOURNAL_LONG_ALLOW = frozenset({
+    "--unit", "--since", "--until", "--lines", "--no-pager", "--output",
+    "--priority", "--boot", "--utc", "--reverse", "--quiet", "--kernel",
+    "--user", "--system", "--list-boots", "--disk-usage", "--grep",
+    "--identifier", "--help", "--version",
+})
+_JOURNAL_SHORT_ALLOW = frozenset("uSUnobrqkeshpt")
+_JOURNAL_VAL_FLAGS = frozenset({"-u", "--unit", "-S", "--since", "-U", "--until", "-n", "--lines", "-o", "--output", "-p", "--priority", "-t", "--identifier", "-g", "--grep"})
+_RG_LONG_ALLOW = frozenset({
+    "--files", "--files-with-matches", "--files-without-match", "--count",
+    "--ignore-case", "--smart-case", "--case-sensitive", "--fixed-strings",
+    "--line-number", "--no-heading", "--with-filename", "--no-filename",
+    "--hidden", "--no-ignore", "--glob", "--type", "--type-not", "--max-count",
+    "--max-depth", "--context", "--before-context", "--after-context",
+    "--json", "--stats", "--color", "--version", "--help",
+    "--word-regexp", "--line-regexp", "--invert-match", "--only-matching",
+})
+_RG_SHORT_ALLOW = frozenset("liFsSnHhuwgvtCmABxo")
+_RG_VAL_FLAGS = frozenset({"-g", "--glob", "-t", "--type", "-T", "--type-not", "-m", "--max-count", "-C", "--context", "-A", "--after-context", "-B", "--before-context", "--max-depth", "--color"})
+_GREP_LONG_ALLOW = frozenset({
+    "--ignore-case", "--invert-match", "--line-number", "--count",
+    "--files-with-matches", "--files-without-match", "--recursive",
+    "--dereference-recursive", "--extended-regexp", "--fixed-strings",
+    "--basic-regexp", "--perl-regexp", "--word-regexp", "--line-regexp",
+    "--only-matching", "--with-filename", "--no-filename", "--quiet",
+    "--silent", "--no-messages", "--max-count", "--after-context",
+    "--before-context", "--context", "--include", "--exclude",
+    "--exclude-dir", "--color", "--help", "--version",
+})
+_GREP_SHORT_ALLOW = frozenset("ivncLlRrEFGwxoHhqsmABC")
+_GREP_VAL_FLAGS = frozenset({"-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context", "--include", "--exclude", "--exclude-dir", "--color"})
+_FILE_LONG_ALLOW = frozenset({"--brief", "--mime", "--mime-type", "--mime-encoding", "--dereference", "--no-dereference", "--keep-going", "--help", "--version"})
+_FILE_SHORT_ALLOW = frozenset("biLhkr")
 _READONLY_NVIDIA_FLAGS = frozenset({
     "-q", "--query", "--query-gpu", "--query-apps", "--query-compute-apps",
     "--query-accounted-apps", "--query-retired-pages", "--query-remapped-rows",
     "--query-supported-clocks", "--format", "-L", "--list-gpus", "-i", "--id",
     "--version", "-h", "--help", "-x", "--xml-format", "-d", "--display",
     "-l", "--loop", "-lms", "--loop-ms",
+})
+_NVIDIA_VAL_FLAGS = frozenset({
+    "-i", "--id", "-d", "--display", "-l", "--loop", "-lms", "--loop-ms",
+    "--format", "--query-gpu", "--query-apps", "--query-compute-apps",
+    "--query-accounted-apps", "--query-retired-pages", "--query-remapped-rows",
+    "--query-supported-clocks",
 })
 _SHELL_META_RE = re.compile(r"[;&|`<>]|\$|[\r\n\x00]")
 _MUTATING_CMD_RE = re.compile(
@@ -115,7 +147,7 @@ _MUTATING_CMD_RE = re.compile(
 # Built via concatenation so Zero-PII static scanner never self-matches. Linear non-backtracking scan.
 _PRIV_KEY_RE = re.compile(
     "-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----(?:[^-]|-(?!----END |----BEGIN ))*(?:-----END "
-    + r"[A-Z0-9 ]*PRIVATE KEY-----|(?=-----BEGIN )|\Z)"
+    + r"[A-Z0-9 ]*PRIVATE KEY-----|(?=-----BEGIN )|(?=-----END )|\Z)"
 )
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _AUTH_HEADER_RE = re.compile(
@@ -145,49 +177,87 @@ class CanaryLeakError(RuntimeError):
     """Raised when a post-T0 canary observation leaks across desktop/mobile slots."""
 
 
+def _is_safe_flag_value(val: str) -> bool:
+    return bool(val) and not val.startswith("-") and _SAFE_VALUE_RE.fullmatch(val) is not None
+
+
+def _check_allowlisted_flags(
+    args: list[str],
+    *,
+    long_allow: frozenset[str],
+    short_allow: frozenset[str],
+    val_flags: frozenset[str] = frozenset(),
+) -> bool:
+    idx = 0
+    after_dd = False
+    while idx < len(args):
+        tok = args[idx]
+        if after_dd:
+            idx += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            flag, has_eq, val = tok.partition("=")
+            if flag not in long_allow:
+                return False
+            if has_eq and not val:
+                return False
+            if not has_eq and flag in val_flags:
+                if idx + 1 >= len(args) or not _is_safe_flag_value(args[idx + 1]):
+                    return False
+                idx += 1
+            idx += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            chars = tok[1:]
+            if not all(ch in short_allow for ch in chars):
+                return False
+            last_flag = f"-{chars[-1]}"
+            if last_flag in val_flags:
+                if idx + 1 >= len(args) or not _is_safe_flag_value(args[idx + 1]):
+                    return False
+                idx += 1
+            idx += 1
+            continue
+        idx += 1
+    return True
+
+
 def _validate_binary_args(binary: str, args: list[str]) -> bool:
     if binary == "find":
-        return not any(tok.startswith(tuple(_DANGEROUS_FIND_FLAGS)) for tok in args)
+        return not any(tok.startswith("-") and tok not in _SAFE_FIND_FLAGS for tok in args)
     if binary == "rg":
-        return not any(tok.split("=", 1)[0] in ("--pre", "--pre-glob") for tok in args)
+        return _check_allowlisted_flags(args, long_allow=_RG_LONG_ALLOW, short_allow=_RG_SHORT_ALLOW, val_flags=_RG_VAL_FLAGS)
     if binary == "grep":
-        return not any(
-            tok in ("-f", "--file") or tok.startswith("--file=") or (tok.startswith("-f") and len(tok) > 2)
-            for tok in args
-        )
+        return _check_allowlisted_flags(args, long_allow=_GREP_LONG_ALLOW, short_allow=_GREP_SHORT_ALLOW, val_flags=_GREP_VAL_FLAGS)
+    if binary == "file":
+        return _check_allowlisted_flags(args, long_allow=_FILE_LONG_ALLOW, short_allow=_FILE_SHORT_ALLOW)
     if binary == "ss":
-        for tok in args:
-            if tok in ("--kill", "--diag", "--filter") or tok.startswith(("--diag=", "--filter=")):
-                return False
-            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in "KDF"):
-                return False
-        return True
+        return _check_allowlisted_flags(args, long_allow=_SS_LONG_ALLOW, short_allow=_SS_SHORT_ALLOW)
     if binary == "date":
-        for tok in args:
-            if tok in ("--set", "--file") or tok.startswith(("--set=", "--file=")):
-                return False
-            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in "sf"):
-                return False
-        return True
-    if binary == "journalctl":
-        return not any(tok.split("=", 1)[0].startswith(_DANGEROUS_JOURNAL_PREFIXES) for tok in args)
+        return _check_allowlisted_flags(args, long_allow=_DATE_LONG_ALLOW, short_allow=_DATE_SHORT_ALLOW)
     if binary == "dmesg":
-        for tok in args:
-            if tok in ("--clear", "--read-clear", "--console-level", "--console-off", "--console-on") or tok.startswith("--console-level="):
-                return False
-            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in "cCnDEF"):
-                return False
-        return True
+        return _check_allowlisted_flags(args, long_allow=_DMESG_LONG_ALLOW, short_allow=_DMESG_SHORT_ALLOW)
+    if binary == "journalctl":
+        return _check_allowlisted_flags(args, long_allow=_JOURNAL_LONG_ALLOW, short_allow=_JOURNAL_SHORT_ALLOW, val_flags=_JOURNAL_VAL_FLAGS)
     if binary == "nvidia-smi":
         idx = 0
         while idx < len(args):
             tok = args[idx]
             if not tok.startswith("-"):
                 return False
-            flag = tok.split("=", 1)[0]
+            flag, has_eq, val = tok.partition("=")
             if flag not in _READONLY_NVIDIA_FLAGS:
                 return False
-            if "=" not in tok and flag in ("-i", "--id", "-d", "--display", "-l", "--loop", "-lms", "--loop-ms", "--format", "--query-gpu"):
+            if has_eq:
+                if not _is_safe_flag_value(val):
+                    return False
+            elif flag in _NVIDIA_VAL_FLAGS:
+                if idx + 1 >= len(args) or not _is_safe_flag_value(args[idx + 1]):
+                    return False
                 idx += 1
             idx += 1
         return True
@@ -215,7 +285,12 @@ def _validate_binary_args(binary: str, args: list[str]) -> bool:
             return False
         for tok in rest:
             flag = tok.split("=", 1)[0]
-            if flag in _DANGEROUS_GIT_FLAGS or (tok.startswith("-O") and len(tok) > 2) or (tok.startswith("-c") and len(tok) > 2):
+            if (
+                flag in _DANGEROUS_GIT_FLAGS
+                or (tok.startswith("-O") and len(tok) > 2)
+                or (tok.startswith("-c") and len(tok) > 2)
+                or (tok.startswith("-C") and len(tok) > 2)
+            ):
                 return False
         return True
     return True
@@ -355,6 +430,40 @@ def _assert_not_symlink_or_nonregular(name_or_path: str, *, dir_fd: int | None =
         raise OSError("Refusing to overwrite symlink or non-regular file")
 
 
+def _open_parent_dirfd_no_symlinks(parent: Path, dir_mode: int = 0o700) -> int:
+    abs_parent = Path(os.path.abspath(str(parent)))
+    parts = abs_parent.parts
+    if not parts or parts[0] != "/":
+        raise OSError(f"Invalid POSIX parent path: {abs_parent}")
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    cur_fd = os.open("/", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    try:
+        for idx, seg in enumerate(parts[1:]):
+            if idx == 0 and f"/{seg}" in _SYSTEM_SYMLINK_ROOTS and os.path.islink(f"/{seg}"):
+                next_fd = os.open(os.path.realpath(f"/{seg}"), dir_flags)
+            else:
+                created = False
+                try:
+                    os.mkdir(seg, dir_mode, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                if created:
+                    try:
+                        os.fchmod(next_fd, dir_mode)
+                    except BaseException:
+                        os.close(next_fd)
+                        raise
+            prev_fd = cur_fd
+            cur_fd = next_fd
+            os.close(prev_fd)
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
 def write_turtle_snapshot_0600(target_path: str, content: str) -> str:
     if not isinstance(target_path, str) or not target_path.strip() or "\x00" in target_path:
         raise ValueError("Invalid target_path")
@@ -366,7 +475,7 @@ def write_turtle_snapshot_0600(target_path: str, content: str) -> str:
     data = content.encode("utf-8")
 
     if _supports_posix_dirfd():
-        dfd = _ensure_parent_dirfd(target.parent, 0o700)
+        dfd = _open_parent_dirfd_no_symlinks(target.parent, 0o700)
         tmp_name: str | None = None
         try:
             _assert_not_symlink_or_nonregular(target.name, dir_fd=dfd)
@@ -405,7 +514,6 @@ def write_turtle_snapshot_0600(target_path: str, content: str) -> str:
             os.close(dfd)
         return target_path
 
-    # Non-dirfd fallback (Windows): check every existing ancestor before creating missing dirs.
     parent = Path(os.path.abspath(os.path.dirname(target_path)))
     cur = parent
     while True:

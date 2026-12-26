@@ -37,6 +37,7 @@ MAX_JSON_DEPTH = 128
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _SYSTEM_SYMLINK_ROOTS = frozenset({"/var", "/tmp", "/etc"})
 
@@ -103,6 +104,41 @@ class LocalVectorMotionExportLease:
             raise PermissionError("LOTTIE_RUN_EXPRESSIONS_MUST_BE_DISABLED")
 
 
+def _open_regular_nofollow_posix_dirfd(path: Path) -> int:
+    # Reject symlinked PWD for relative paths before anchoring.
+    if not path.is_absolute():
+        pwd_env = os.environ.get("PWD")
+        if pwd_env:
+            pwd_p = Path(pwd_env)
+            if is_link_or_junction(pwd_p):
+                raise OSError(f"SYMLINK_PARENT_REJECTED:{pwd_p.name}")
+        abs_path = Path(os.path.abspath(str(path)))
+    else:
+        abs_path = path
+    if ".." in abs_path.parts:
+        raise OSError("PATH_TRAVERSAL_REJECTED")
+    parts = abs_path.parts
+    if not parts or parts[0] != "/" or len(parts) < 2:
+        raise OSError(f"INVALID_PATH:{abs_path}")
+
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    cur_fd = os.open("/", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    try:
+        segs = parts[1:-1]
+        for idx, seg in enumerate(segs):
+            if idx == 0 and f"/{seg}" in _SYSTEM_SYMLINK_ROOTS and os.path.islink(f"/{seg}"):
+                real_top = os.path.realpath(f"/{seg}")
+                next_fd = os.open(real_top, dir_flags)
+            else:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            prev_fd = cur_fd
+            cur_fd = next_fd
+            os.close(prev_fd)
+        return os.open(parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, dir_fd=cur_fd)
+    finally:
+        os.close(cur_fd)
+
+
 def _check_parent_chain_no_links(path: Path) -> None:
     if is_link_or_junction(path):
         raise OSError(f"SYMLINK_OR_JUNCTION_REJECTED:{path.name}")
@@ -120,9 +156,17 @@ def _check_parent_chain_no_links(path: Path) -> None:
 def _read_regular_file_nofollow(path: Path, max_bytes: int) -> bytes:
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("max_bytes must be a positive integer")
-    _check_parent_chain_no_links(path)
-    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
-    fd = os.open(str(path), flags)
+    supports_dirfd = (
+        os.name == "posix"
+        and os.open in os.supports_dir_fd
+        and _O_DIRECTORY != 0
+        and _O_NOFOLLOW != 0
+    )
+    if supports_dirfd:
+        fd = _open_regular_nofollow_posix_dirfd(path)
+    else:
+        _check_parent_chain_no_links(Path(os.path.abspath(str(path))))
+        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -154,8 +198,6 @@ def _is_unsafe_url(raw: str) -> bool:
         return True
     if _SAFE_RASTER_DATA_URI_RE.fullmatch(raw):
         return False
-    # Strict allowlist: reject any scheme/colon, drive letter, backslash, leading slash/tilde,
-    # traversal, or percent-encoded separator/dotdot.
     if (
         ":" in raw
         or "\\" in raw
@@ -167,34 +209,36 @@ def _is_unsafe_url(raw: str) -> bool:
     return False
 
 
-def _scan_lottie_json_tree(root: Any, findings: set[str]) -> None:
-    stack: list[tuple[Any, int]] = [(root, 0)]
-    visited = 0
+def _scan_lottie_json_tree(
+    root: Any,
+    findings: set[str],
+    *,
+    node_budget: list[int] | None = None,
+) -> None:
+    budget = node_budget if node_budget is not None else [0]
+    # Stack entries: (value, depth, in_url_field)
+    stack: list[tuple[Any, int, bool]] = [(root, 0, False)]
     while stack:
-        node, depth = stack.pop()
+        node, depth, in_url = stack.pop()
         if depth > MAX_JSON_DEPTH:
             findings.add("LOTTIE_INVALID_JSON")
             return
-        visited += 1
-        if visited > MAX_JSON_NODES:
+        budget[0] += 1
+        if budget[0] > MAX_JSON_NODES:
             findings.add("LOTTIE_JSON_COMPLEXITY_EXCEEDED")
             return
         if isinstance(node, dict):
-            expr = node.get("x")
-            if isinstance(expr, str) and expr.strip():
-                findings.add("LOTTIE_CWE95_EXPRESSION_BLOCKED")
             for k, val in node.items():
                 key_norm = _strip_cf(str(k)).strip().lower()
-                if key_norm in _URL_KEYS:
-                    if isinstance(val, str) and _is_unsafe_url(val):
-                        findings.add("LOTTIE_EXTERNAL_URL_SSRF_BLOCKED")
-                    elif isinstance(val, list) and any(isinstance(v, str) and _is_unsafe_url(v) for v in val):
-                        findings.add("LOTTIE_EXTERNAL_URL_SSRF_BLOCKED")
-                stack.append((val, depth + 1))
+                if key_norm == "x" and isinstance(val, str) and val.strip():
+                    findings.add("LOTTIE_CWE95_EXPRESSION_BLOCKED")
+                stack.append((val, depth + 1, in_url or (key_norm in _URL_KEYS)))
         elif isinstance(node, list):
             for item in node:
-                stack.append((item, depth + 1))
+                stack.append((item, depth + 1, in_url))
         elif isinstance(node, str):
+            if in_url and _is_unsafe_url(node):
+                findings.add("LOTTIE_EXTERNAL_URL_SSRF_BLOCKED")
             clean = _strip_cf(node)
             if _CWE95_EXPR_RE.search(clean):
                 findings.add("LOTTIE_CWE95_EXPRESSION_BLOCKED")
@@ -238,10 +282,14 @@ def _read_zip_entry_bounded(
     zf: zipfile.ZipFile,
     info: zipfile.ZipInfo,
     remaining_budget: int,
+    *,
+    archive_compressed_len: int,
+    total_actual_so_far: int,
 ) -> tuple[bytes | None, str | None]:
     chunks: list[bytes] = []
     actual = 0
     cap = remaining_budget + 1
+    archive_ratio_cap = MAX_COMPRESSION_RATIO * max(1, archive_compressed_len)
     with zf.open(info, "r") as stream:
         while actual < cap:
             buf = stream.read(min(65536, cap - actual))
@@ -251,6 +299,10 @@ def _read_zip_entry_bounded(
             actual += len(buf)
             if actual > remaining_budget:
                 return None, "DOTLOTTIE_UNCOMPRESSED_CAP_EXCEEDED"
+            # Archive-level ratio defeats forged per-entry CD compress_size headers.
+            running_total = total_actual_so_far + actual
+            if running_total > 4096 and running_total > archive_ratio_cap:
+                return None, "DOTLOTTIE_COMPRESSION_RATIO_BOMB"
     comp_size = max(1, info.compress_size)
     if (actual / comp_size) > MAX_COMPRESSION_RATIO and actual > 4096:
         return None, "DOTLOTTIE_COMPRESSION_RATIO_BOMB"
@@ -339,14 +391,19 @@ def inspect_lottie_or_dotlottie_file(
         if "manifest.json" not in seen_names:
             return ["DOTLOTTIE_MANIFEST_MISSING"]
 
-        # Measure actual decompressed bytes for every entry to defeat forged ZIP headers.
         total_actual = 0
         json_payloads: dict[str, bytes] = {}
         try:
             for info in infos:
                 if info.is_dir():
                     continue
-                payload, err = _read_zip_entry_bounded(zf, info, MAX_UNCOMPRESSED_BYTES - total_actual)
+                payload, err = _read_zip_entry_bounded(
+                    zf,
+                    info,
+                    MAX_UNCOMPRESSED_BYTES - total_actual,
+                    archive_compressed_len=len(raw),
+                    total_actual_so_far=total_actual,
+                )
                 if err is not None or payload is None:
                     return [err or "DOTLOTTIE_UNCOMPRESSED_CAP_EXCEEDED"]
                 total_actual += len(payload)
@@ -367,6 +424,7 @@ def inspect_lottie_or_dotlottie_file(
         except (UnicodeDecodeError, ValueError, RecursionError):
             return ["DOTLOTTIE_V2_MANIFEST_INVALID"]
 
+        shared_budget = [0]
         if not isinstance(manifest, dict):
             findings.add("DOTLOTTIE_V2_MANIFEST_INVALID")
         else:
@@ -379,7 +437,7 @@ def inspect_lottie_or_dotlottie_file(
                 or not all(isinstance(a, dict) and _is_valid_animation_id(a.get("id")) for a in animations)
             ):
                 findings.add("DOTLOTTIE_V2_MANIFEST_INVALID")
-            _scan_lottie_json_tree(manifest, findings)
+            _scan_lottie_json_tree(manifest, findings, node_budget=shared_budget)
 
         for fname, payload in json_payloads.items():
             if fname == "manifest.json":
@@ -393,7 +451,7 @@ def inspect_lottie_or_dotlottie_file(
             except (UnicodeDecodeError, ValueError, RecursionError):
                 findings.add("DOTLOTTIE_INVALID_JSON_ENTRY")
                 continue
-            _scan_lottie_json_tree(doc, findings)
+            _scan_lottie_json_tree(doc, findings, node_budget=shared_budget)
 
     return sorted(findings)
 
