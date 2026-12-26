@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import atexit
+import base64
+import collections
+import queue
 import re
 import shutil
 import subprocess
@@ -870,79 +873,131 @@ public final class CaliberThemeAstCheck {
         }
     }
 
-    public static void main(String[] args) throws Exception {
-        if (args.length == 0 || (args.length % 2) != 0) {
-            System.err.println("Invalid arguments: expected pairs of --palette|--guide|--main <path>");
-            System.exit(2);
+    private static void runCheck(
+            JavaCompiler compiler,
+            StandardJavaFileManager fm,
+            String palettePath,
+            String guidePath,
+            String mainPath) throws IOException {
+        if (palettePath != null) {
+            try {
+                inspectPalette(parseFile(compiler, fm, Path.of(palettePath)));
+            } catch (CheckFailure cf) {
+                System.out.println("PALETTE_ERR:" + sanitizeMsg(cf.getMessage()));
+            }
+        }
+        if (guidePath != null) {
+            try {
+                String tok = verifyDarkStrokeMethod(
+                        parseFile(compiler, fm, Path.of(guidePath)),
+                        "ChaosGuideOverlayManager",
+                        "styleStopPill",
+                        "TextView",
+                        "android.widget.TextView",
+                        Set.of("hudLabelStroke"));
+                System.out.println("GUIDE_OK:" + tok);
+            } catch (CheckFailure cf) {
+                System.out.println("GUIDE_ERR:" + sanitizeMsg(cf.getMessage()));
+            }
+        }
+        if (mainPath != null) {
+            try {
+                String tok = verifyDarkStrokeMethod(
+                        parseFile(compiler, fm, Path.of(mainPath)),
+                        "MainActivity",
+                        "stylePrimaryButton",
+                        "Button",
+                        "android.widget.Button",
+                        Set.of("border", "accentOnPrimary"));
+                System.out.println("MAIN_OK:" + tok);
+            } catch (CheckFailure cf) {
+                System.out.println("MAIN_ERR:" + sanitizeMsg(cf.getMessage()));
+            }
+        }
+    }
+
+    private static String[] parseSpec(String[] parts, boolean b64Paths) {
+        if (parts.length == 0 || (parts.length % 2) != 0) {
+            return null;
         }
         String palettePath = null;
         String guidePath = null;
         String mainPath = null;
-        for (int i = 0; i < args.length; i += 2) {
-            if ("--palette".equals(args[i])) {
-                if (palettePath != null) {
-                    System.err.println("Duplicate flag: --palette");
-                    System.exit(2);
+        Base64.Decoder dec = b64Paths ? Base64.getDecoder() : null;
+        for (int i = 0; i < parts.length; i += 2) {
+            String rawVal = parts[i + 1];
+            String val;
+            if (dec != null) {
+                try {
+                    val = new String(dec.decode(rawVal), StandardCharsets.UTF_8);
+                } catch (IllegalArgumentException badB64) {
+                    return null;
                 }
-                palettePath = args[i + 1];
-            } else if ("--guide".equals(args[i])) {
-                if (guidePath != null) {
-                    System.err.println("Duplicate flag: --guide");
-                    System.exit(2);
-                }
-                guidePath = args[i + 1];
-            } else if ("--main".equals(args[i])) {
-                if (mainPath != null) {
-                    System.err.println("Duplicate flag: --main");
-                    System.exit(2);
-                }
-                mainPath = args[i + 1];
             } else {
-                System.err.println("Unknown flag: " + sanitizeMsg(args[i]));
-                System.exit(2);
+                val = rawVal;
+            }
+            if ("--palette".equals(parts[i])) {
+                if (palettePath != null) {
+                    return null;
+                }
+                palettePath = val;
+            } else if ("--guide".equals(parts[i])) {
+                if (guidePath != null) {
+                    return null;
+                }
+                guidePath = val;
+            } else if ("--main".equals(parts[i])) {
+                if (mainPath != null) {
+                    return null;
+                }
+                mainPath = val;
+            } else {
+                return null;
             }
         }
+        return new String[]{palettePath, guidePath, mainPath};
+    }
+
+    public static void main(String[] args) throws Exception {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
             System.err.println("System JavaCompiler unavailable");
             System.exit(2);
         }
+        if (args.length == 1 && "--batch".equals(args[0])) {
+            try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, Locale.ROOT, StandardCharsets.UTF_8);
+                 java.io.BufferedReader br = new java.io.BufferedReader(
+                         new java.io.InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty()) {
+                        System.out.println("BATCH_ERR:empty request");
+                        System.out.println("END");
+                        System.out.flush();
+                        continue;
+                    }
+                    String[] spec = parseSpec(trimmed.split(" "), true);
+                    if (spec == null) {
+                        System.out.println("BATCH_ERR:invalid request");
+                        System.out.println("END");
+                        System.out.flush();
+                        continue;
+                    }
+                    runCheck(compiler, fm, spec[0], spec[1], spec[2]);
+                    System.out.println("END");
+                    System.out.flush();
+                }
+            }
+            return;
+        }
+        String[] spec = parseSpec(args, false);
+        if (spec == null) {
+            System.err.println("Invalid arguments: expected unique pairs of --palette|--guide|--main <path> or --batch");
+            System.exit(2);
+        }
         try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, Locale.ROOT, StandardCharsets.UTF_8)) {
-            if (palettePath != null) {
-                try {
-                    inspectPalette(parseFile(compiler, fm, Path.of(palettePath)));
-                } catch (CheckFailure cf) {
-                    System.out.println("PALETTE_ERR:" + sanitizeMsg(cf.getMessage()));
-                }
-            }
-            if (guidePath != null) {
-                try {
-                    String tok = verifyDarkStrokeMethod(
-                            parseFile(compiler, fm, Path.of(guidePath)),
-                            "ChaosGuideOverlayManager",
-                            "styleStopPill",
-                            "TextView",
-                            "android.widget.TextView",
-                            Set.of("hudLabelStroke"));
-                    System.out.println("GUIDE_OK:" + tok);
-                } catch (CheckFailure cf) {
-                    System.out.println("GUIDE_ERR:" + sanitizeMsg(cf.getMessage()));
-                }
-            }
-            if (mainPath != null) {
-                try {
-                    String tok = verifyDarkStrokeMethod(
-                            parseFile(compiler, fm, Path.of(mainPath)),
-                            "MainActivity",
-                            "stylePrimaryButton",
-                            "Button",
-                            "android.widget.Button",
-                            Set.of("border", "accentOnPrimary"));
-                    System.out.println("MAIN_OK:" + tok);
-                } catch (CheckFailure cf) {
-                    System.out.println("MAIN_ERR:" + sanitizeMsg(cf.getMessage()));
-                }
-            }
+            runCheck(compiler, fm, spec[0], spec[1], spec[2]);
         }
     }
 }
@@ -951,12 +1006,71 @@ public final class CaliberThemeAstCheck {
 _AST_LOCK = threading.Lock()
 _AST_DIR: tempfile.TemporaryDirectory[str] | None = None
 _AST_JAVA_BIN: str | None = None
+_AST_PROC: subprocess.Popen[str] | None = None
+_AST_STDERR_THREAD: threading.Thread | None = None
+_AST_STDERR_TAIL: collections.deque[str] = collections.deque(maxlen=64)
 _AST_ATEXIT_REGISTERED = False
+_AST_BATCH_TIMEOUT_SEC = 60.0
+_XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+
+def _format_stderr_tail() -> str:
+    if not _AST_STDERR_TAIL:
+        return ""
+    joined = " | ".join(line for line in _AST_STDERR_TAIL if line).strip()
+    if len(joined) > 1024:
+        joined = joined[-1024:]
+    return f" (stderr: {joined})" if joined else ""
+
+
+def _drain_stderr(stream, tail: collections.deque[str]) -> None:
+    try:
+        while True:
+            line = stream.readline()
+            if not line:
+                return
+            tail.append(line.rstrip("\r\n"))
+    except (OSError, ValueError):
+        return
+
+
+def _stop_ast_worker_locked() -> None:
+    global _AST_PROC, _AST_STDERR_THREAD
+    proc = _AST_PROC
+    err_thread = _AST_STDERR_THREAD
+    _AST_PROC = None
+    _AST_STDERR_THREAD = None
+    if proc is None:
+        return
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+    except OSError:
+        pass
+    if err_thread is not None:
+        err_thread.join(timeout=1.0)
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def _cleanup_ast_helper() -> None:
     global _AST_DIR, _AST_JAVA_BIN
     with _AST_LOCK:
+        _stop_ast_worker_locked()
         if _AST_DIR is not None:
             _AST_DIR.cleanup()
             _AST_DIR = None
@@ -1009,43 +1123,101 @@ def _ensure_ast_helper_locked() -> tuple[Path | None, str | None, str]:
     return Path(td.name), java, ""
 
 
+def _ensure_ast_worker_locked() -> tuple[subprocess.Popen[str] | None, str]:
+    global _AST_PROC, _AST_STDERR_THREAD
+    if _AST_PROC is not None and _AST_PROC.poll() is None:
+        return _AST_PROC, ""
+    _stop_ast_worker_locked()
+    helper_dir, java_bin, init_err = _ensure_ast_helper_locked()
+    if init_err or helper_dir is None or java_bin is None:
+        return None, init_err
+    _AST_STDERR_TAIL.clear()
+    try:
+        proc = subprocess.Popen(
+            [java_bin, "-cp", str(helper_dir), "CaliberThemeAstCheck", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        _AST_PROC = proc
+        if proc.stderr is not None:
+            t = threading.Thread(target=_drain_stderr, args=(proc.stderr, _AST_STDERR_TAIL), daemon=True)
+            t.start()
+            _AST_STDERR_THREAD = t
+    except OSError as exc:
+        _stop_ast_worker_locked()
+        return None, f"Failed to execute CaliberThemeAstCheck: {exc}"
+    return _AST_PROC, ""
+
+
+def _read_batch_response(proc: subprocess.Popen[str], timeout: float) -> list[str]:
+    assert proc.stdout is not None
+    result_q: queue.Queue[tuple[list[str] | None, Exception | None]] = queue.Queue(maxsize=1)
+
+    def _reader() -> None:
+        lines: list[str] = []
+        try:
+            while True:
+                raw = proc.stdout.readline()  # type: ignore[union-attr]
+                if raw == "":
+                    raise EOFError("CaliberThemeAstCheck batch worker exited unexpectedly")
+                line = raw.rstrip("\r\n")
+                if line == "END":
+                    result_q.put((lines, None))
+                    return
+                lines.append(line)
+        except Exception as exc:
+            result_q.put((None, exc))
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    try:
+        lines, err = result_q.get(timeout=timeout)
+    except queue.Empty as exc:
+        raise subprocess.TimeoutExpired(["java", "CaliberThemeAstCheck", "--batch"], timeout) from exc
+    if err is not None:
+        raise err
+    assert lines is not None
+    return lines
+
+
 def _run_ast_check(
     *,
     tp_path: Path | None,
     gm_path: Path | None,
     ma_path: Path | None,
 ) -> tuple[dict[str, list[str]], str]:
-    args: list[str] = []
-    if tp_path is not None:
-        args.extend(["--palette", str(tp_path)])
-    if gm_path is not None:
-        args.extend(["--guide", str(gm_path)])
-    if ma_path is not None:
-        args.extend(["--main", str(ma_path)])
-    if not args:
+    tokens: list[str] = []
+    for flag, path in (("--palette", tp_path), ("--guide", gm_path), ("--main", ma_path)):
+        if path is not None:
+            encoded = base64.b64encode(str(path).encode("utf-8")).decode("ascii")
+            tokens.extend([flag, encoded])
+    if not tokens:
         return {}, ""
+    req_line = " ".join(tokens) + "\n"
     with _AST_LOCK:
-        helper_dir, java_bin, init_err = _ensure_ast_helper_locked()
-        if init_err or helper_dir is None or java_bin is None:
+        proc, init_err = _ensure_ast_worker_locked()
+        if init_err or proc is None or proc.stdin is None:
             return {}, init_err
         try:
-            proc = subprocess.run(
-                [java_bin, "-cp", str(helper_dir), "CaliberThemeAstCheck", *args],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=60,
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            return {}, f"Failed to execute CaliberThemeAstCheck: {exc}"
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
-        return {}, f"CaliberThemeAstCheck exited {proc.returncode}: {detail}"
+            proc.stdin.write(req_line)
+            proc.stdin.flush()
+            lines = _read_batch_response(proc, _AST_BATCH_TIMEOUT_SEC)
+        except (subprocess.TimeoutExpired, OSError, EOFError) as exc:
+            _stop_ast_worker_locked()
+            detail = _format_stderr_tail()
+            return {}, f"Failed to execute CaliberThemeAstCheck: {exc}{detail}"
+        except BaseException:
+            _stop_ast_worker_locked()
+            raise
     out: dict[str, list[str]] = {}
-    for raw_line in proc.stdout.split("\n"):
-        line = raw_line.rstrip("\r")
+    for line in lines:
+        if line.startswith("BATCH_ERR:"):
+            return {}, f"CaliberThemeAstCheck batch protocol error: {line.split(':', 1)[1]}"
         if ":" in line:
             key, val = line.split(":", 1)
             out.setdefault(key, []).append(val)
@@ -1124,6 +1296,7 @@ def check_repo(repo_root: Path) -> list[str]:
         [
             *(res_dir.glob("drawable/*.xml") if (res_dir / "drawable").is_dir() else []),
             *(res_dir.glob("values*/styles.xml") if res_dir.is_dir() else []),
+            *(res_dir.glob("values*/colors.xml") if res_dir.is_dir() else []),
             *(res_dir.glob("values/strings.xml") if res_dir.is_dir() else []),
         ]
     )
@@ -1283,26 +1456,46 @@ def check_repo(repo_root: Path) -> list[str]:
     # Dark SVG checks: strip CSS comments, check grouped selectors, inline style/fill (attr-order independent)
     arch_svg = repo_root / "docs/brand/bridge-architecture.svg"
     if arch_svg.is_file():
-        arch_txt = _CSS_COMMENT_RE.sub("", arch_svg.read_text(encoding="utf-8"))
-        for cls in (".card", ".card-core", ".badge-navy"):
+        arch_txt = _XML_COMMENT_RE.sub("", arch_svg.read_text(encoding="utf-8"))
+        css_chunks = []
+        for m in re.finditer(r"<style\b[^>]*>(.*?)</style>", arch_txt, re.I | re.S):
+            chunk = m.group(1).replace("<![CDATA[", "").replace("]]>", "")
+            css_chunks.append(_CSS_COMMENT_RE.sub("", chunk))
+        css_txt = "\n".join(css_chunks)
+        for cls in (".bg", ".card", ".card-core", ".badge-navy"):
             found_fills: list[str] = []
-            for rm in re.finditer(r"([^{}]+)\{([^{}]+)\}", arch_txt):
+            for rm in re.finditer(r"([^{}]+)\{([^{}]+)\}", css_txt):
                 sels = [s.strip() for s in rm.group(1).split(",")]
                 if cls in sels:
-                    for fm in re.finditer(r"fill\s*:\s*([^;\s}]+)", rm.group(2), re.I):
-                        found_fills.append(fm.group(1).strip())
+                    for fm in re.finditer(r"fill\s*:\s*([^;}]+)", rm.group(2), re.I):
+                        val = re.sub(r"\s*!important\s*$", "", fm.group(1).strip(), flags=re.I)
+                        found_fills.append(val)
             if not found_fills:
                 errs.append(f"docs/brand/bridge-architecture.svg: missing fill rule for {cls}")
             else:
                 last_fill = found_fills[-1].upper()
+                if cls == ".bg" and last_fill != "#0F172A":
+                    errs.append(f"docs/brand/bridge-architecture.svg: .bg must be #0F172A Stealth Obsidian, got {last_fill}")
                 if "00335C" in last_fill or re.search(r"rgb\(\s*0\s*,\s*51\s*,\s*92\s*\)", last_fill, re.I):
                     errs.append(f"docs/brand/bridge-architecture.svg: {cls} must use Obsidian fill, not #00335C")
         for rm in re.finditer(r"<rect\b([^>]*)>", arch_txt, re.I):
             attrs = rm.group(1)
             cm = re.search(r'''class\s*=\s*["']([^"']+)["']''', attrs, re.I)
-            if cm and set(cm.group(1).split()) & {"card", "card-core", "badge-navy"}:
-                if re.search(r"(?:00335C|rgb\(\s*0\s*,\s*51\s*,\s*92\s*\))", attrs, re.I):
-                    errs.append("docs/brand/bridge-architecture.svg: inline #00335C fill on dark card/badge rect")
+            if cm:
+                classes = set(cm.group(1).split())
+                if classes & {"bg", "card", "card-core", "badge-navy"}:
+                    if re.search(r"(?:00335C|rgb\(\s*0\s*,\s*51\s*,\s*92\s*\))", attrs, re.I):
+                        errs.append("docs/brand/bridge-architecture.svg: inline #00335C fill on dark card/badge rect")
+                if "bg" in classes:
+                    inline_fill = re.search(r'''\bfill\s*=\s*["']([^"']+)["']''', attrs, re.I)
+                    if inline_fill and inline_fill.group(1).strip().upper() != "#0F172A":
+                        errs.append(f"docs/brand/bridge-architecture.svg: inline .bg fill must be #0F172A, got {inline_fill.group(1).strip()}")
+                    style_attr = re.search(r'''\bstyle\s*=\s*["']([^"']+)["']''', attrs, re.I)
+                    if style_attr:
+                        for sm in re.finditer(r"fill\s*:\s*([^;}]+)", style_attr.group(1), re.I):
+                            sval = re.sub(r"\s*!important\s*$", "", sm.group(1).strip(), flags=re.I)
+                            if sval.upper() != "#0F172A":
+                                errs.append(f"docs/brand/bridge-architecture.svg: inline .bg style fill must be #0F172A, got {sval}")
     lockup_svg = repo_root / "docs/brand/lockup-dark.svg"
     if lockup_svg.is_file():
         lockup_root = ET.fromstring(lockup_svg.read_text(encoding="utf-8"))

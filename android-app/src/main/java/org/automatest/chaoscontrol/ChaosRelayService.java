@@ -17,9 +17,13 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -38,6 +42,58 @@ public final class ChaosRelayService extends Service {
     static final String ACTION_STOP = "org.automatest.chaoscontrol.STOP_RELAY";
     private static final String CHANNEL_ID = "chaos_control_bridge";
     private static final int NOTIF_ID = 7101;
+    private static final Set<String> CANONICAL_RELAY_QUERY_KEYS = new HashSet<>(
+            Arrays.asList("role", "slot", "nickname", "platform", "reconnect"));
+
+    static String buildRelayWsUrl(String rawUrl, String nickname, boolean sendReconnect)
+            throws java.io.UnsupportedEncodingException {
+        if (rawUrl == null) {
+            throw new IllegalArgumentException("Relay URL must not be null");
+        }
+        String trimmed = rawUrl.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("Relay URL must not be blank");
+        }
+        if (trimmed.indexOf('#') >= 0) {
+            throw new IllegalArgumentException("Fragment forbidden in relay URL");
+        }
+        int qIdx = trimmed.indexOf('?');
+        String base = qIdx >= 0 ? trimmed.substring(0, qIdx) : trimmed;
+        String rawQuery = qIdx >= 0 ? trimmed.substring(qIdx + 1) : "";
+        StringBuilder query = new StringBuilder();
+        if (!rawQuery.isEmpty()) {
+            for (String part : rawQuery.split("&")) {
+                if (part.isEmpty()) {
+                    continue;
+                }
+                int eqIdx = part.indexOf('=');
+                String rawKey = eqIdx >= 0 ? part.substring(0, eqIdx) : part;
+                String decodedKey;
+                try {
+                    decodedKey = URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name());
+                } catch (IllegalArgumentException ignored) {
+                    decodedKey = rawKey;
+                }
+                if (CANONICAL_RELAY_QUERY_KEYS.contains(decodedKey.toLowerCase(Locale.ROOT))) {
+                    continue;
+                }
+                if (query.length() > 0) {
+                    query.append('&');
+                }
+                query.append(part);
+            }
+        }
+        String safeNick = nickname == null ? "" : nickname;
+        String encNick = URLEncoder.encode(safeNick, StandardCharsets.UTF_8.name());
+        if (query.length() > 0) {
+            query.append('&');
+        }
+        query.append("role=phone&slot=mobile&nickname=").append(encNick).append("&platform=android");
+        if (sendReconnect) {
+            query.append("&reconnect=1");
+        }
+        return base + "?" + query;
+    }
 
     private final RelayReconnectStateMachine reconnectState = new RelayReconnectStateMachine();
     private final ExecutorService rpcPool = Executors.newFixedThreadPool(2);
@@ -122,12 +178,9 @@ public final class ChaosRelayService extends Service {
                     mgr.setRelayState("CONNECTING");
                     updateNotification("Connecting to Gemini Relay...");
                     String nick = cfg.deviceNickname();
-                    String encNick = URLEncoder.encode(nick, StandardCharsets.UTF_8.name());
-                    String sep = url.contains("?") ? "&" : "?";
                     RelayReconnectStateMachine.ConnectParams connectParams = reconnectState.beginConnectAttempt();
                     final long authReconnectGen = connectParams.authReconnectGen;
-                    String wsUrl = url + sep + "role=phone&slot=mobile&nickname=" + encNick
-                            + "&platform=android" + (connectParams.sendReconnect ? "&reconnect=1" : "");
+                    String wsUrl = buildRelayWsUrl(url, nick, connectParams.sendReconnect);
                     URI uri = URI.create(wsUrl);
                     Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
                     if (!reconnectState.onSocketCreated(self, ws)) {

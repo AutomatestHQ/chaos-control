@@ -137,6 +137,9 @@ RUNTIME_PYTHON_FILES = (
     "core/nvme_kv_slot_guard.py",
     "core/voice_worker_and_mcp_guard.py",
     "core/codegraph_phase0_guard.py",
+    "core/mcpfs_mount_and_wiki_guard.py",
+    "core/motion_creator_studio_guard.py",
+    "core/seg_runtime_channel_and_dast_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
