@@ -203,6 +203,7 @@ class YouTubeStudioDraftLease:
 
 
 def assert_offline_asset_url_allowed(raw_url: str) -> str:
+    """Validate offline asset URLs syntactically; HTTP callers MUST pin resolved IPs at connect time."""
     if not isinstance(raw_url, str):
         raise CreatorStudioSecurityError("ASSET_SCHEME_FORBIDDEN", "Asset URL must be a string")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url) or "\\" in raw_url:

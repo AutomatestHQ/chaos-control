@@ -31,8 +31,43 @@ class LinearJwtScrubberTests(unittest.TestCase):
         self.assertEqual(out, f"header: {REDACTION}; next")
 
     def test_short_segments_and_plain_text_untouched(self) -> None:
-        for raw in ("eyJabc.def.ghi", "hello world", "a.b.c", "eyJ" + "x" * 20 + ".short.tooshort"):
+        for raw in (
+            "eyJabc.def.ghi",
+            "hello world",
+            "a.b.c",
+            "eyJ" + "x" * 20 + ".short.tooshort",
+            "eyJ" + "x" * 20 + "." + "y" * 20,
+            _b64({"alg": "HS256", "typ": "JWT"}) + "." + _b64({"sub": "unit-test-subject"}),
+        ):
             self.assertEqual(scrub_jwts_linear(raw), raw)
+
+    def test_redacts_padded_and_two_segment_alg_none_jwts(self) -> None:
+        padded_hdr = base64.urlsafe_b64encode(json.dumps({"alg": "HS256"}).encode()).decode()
+        padded_pay = base64.urlsafe_b64encode(json.dumps({"sub": "padded-user-1"}).encode()).decode()
+        padded_sig = "sig" + "Q" * 19 + "=="
+        padded_jwt = f"{padded_hdr}.{padded_pay}.{padded_sig}"
+        self.assertIn("=", padded_hdr)
+        self.assertEqual(scrub_jwts_linear(f"auth={padded_jwt}; end"), f"auth={REDACTION}; end")
+
+        unsigned_2seg = ".".join([_b64({"alg": "none", "typ": "JWT"}), _b64({"sub": "unsigned-user"})])
+        self.assertEqual(scrub_jwts_linear(f"Bearer {unsigned_2seg} ok"), f"Bearer {REDACTION} ok")
+        self.assertEqual(scrub_jwts_linear(f"Bearer {unsigned_2seg}. ok"), f"Bearer {REDACTION} ok")
+
+        padded_none_hdr = base64.urlsafe_b64encode(json.dumps({"alg": "NONE"}).encode()).decode()
+        padded_none_pay = base64.urlsafe_b64encode(json.dumps({"sub": "unsigned-pad"}).encode()).decode()
+        self.assertEqual(
+            scrub_jwts_linear(f"tok {padded_none_hdr}.{padded_none_pay}"),
+            f"tok {REDACTION}",
+        )
+
+        # Internal '=' inside segment must not swallow following valid JWT.
+        self.assertEqual(
+            scrub_jwts_linear(f"eyJabc={unsigned_2seg}"),
+            f"eyJabc={REDACTION}",
+        )
+        # Excessive padding (>2 '=') is not treated as a JWT segment.
+        bad_pad = f"{padded_hdr}.{padded_pay}.{padded_sig}="
+        self.assertEqual(scrub_jwts_linear(bad_pad), bad_pad)
 
     def test_multiple_tokens_in_one_run(self) -> None:
         out = scrub_jwts_linear(f"{JWT}.{JWT}")

@@ -21,6 +21,7 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _IS_JUNCTION = getattr(os.path, "isjunction", None)
+_FILE_ATTR_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 
 def is_link_or_junction(path: str | Path) -> bool:
@@ -35,6 +36,17 @@ def is_link_or_junction(path: str | Path) -> bool:
             if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
                 return False
             raise
+    if os.name == "nt":
+        try:
+            st = os.lstat(raw)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EINVAL):
+                return False
+            raise
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        if int(getattr(st, "st_file_attributes", 0)) & _FILE_ATTR_REPARSE_POINT:
+            return True
     return False
 
 
@@ -269,6 +281,7 @@ def _supports_posix_dirfd() -> bool:
     return (
         os.name == "posix"
         and os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
         and os.rename in os.supports_dir_fd
         and os.unlink in os.supports_dir_fd
         and os.stat in os.supports_dir_fd
@@ -728,11 +741,23 @@ WINDOWS_RESERVED_DEVICE_STEMS: frozenset[str] = frozenset({
     "PRN",
     "AUX",
     "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "CLOCK$",
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 })
 MAX_SAFE_FILENAME_UTF8_BYTES = 240
 _SAFE_FILENAME_FORBIDDEN_CHARS = frozenset('<>:"/\\|?*')
+_BIDI_CONTROL_CODEPOINTS = frozenset({0x061C, 0x200E, 0x200F})
+
+
+def _is_bidi_control(code_pt: int) -> bool:
+    return (
+        code_pt in _BIDI_CONTROL_CODEPOINTS
+        or 0x202A <= code_pt <= 0x202E
+        or 0x2066 <= code_pt <= 0x2069
+    )
 
 
 class UnsafeFilenameError(ValueError):
@@ -744,7 +769,7 @@ class UnsafeFilenameError(ValueError):
 
 
 def validate_safe_filename(filename: str) -> str:
-    """Validate a single basename across POSIX and Windows (reserved stems, ADS, control chars, <= 240 UTF-8 bytes)."""
+    """Validate a single basename across POSIX and Windows (reserved stems, ADS, control/bidi chars, <= 240 UTF-8 bytes)."""
     if not isinstance(filename, str):
         raise UnsafeFilenameError("FILENAME_NOT_STRING", "Filename must be a string")
     if not filename or filename in (".", ".."):
@@ -757,6 +782,8 @@ def validate_safe_filename(filename: str) -> str:
         code_pt = ord(ch)
         if code_pt < 0x20 or code_pt == 0x7F:
             raise UnsafeFilenameError("FILENAME_CONTROL_CHAR", f"ASCII control char forbidden in {filename!r}")
+        if _is_bidi_control(code_pt):
+            raise UnsafeFilenameError("FILENAME_BIDI_CONTROL", f"Bidi override/control char forbidden in {filename!r}")
         if ch in _SAFE_FILENAME_FORBIDDEN_CHARS:
             raise UnsafeFilenameError("FILENAME_FORBIDDEN_CHAR", f"Forbidden character {ch!r} in {filename!r}")
     if filename.endswith(".") or filename.endswith(" "):

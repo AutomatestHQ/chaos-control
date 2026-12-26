@@ -303,11 +303,22 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(dup.returncode, 2)
-            with mock.patch.object(gate.subprocess, "run", side_effect=subprocess.TimeoutExpired(["java"], 60)):
+            with mock.patch.object(
+                gate, "_read_batch_response", side_effect=subprocess.TimeoutExpired(["java"], 60)
+            ):
                 self.assertTrue(any("Failed to execute CaliberThemeAstCheck" in e for e in gate.check_repo(root)))
+                self.assertIsNone(gate._AST_PROC)
+            # Worker restarts cleanly after a batch timeout.
+            self.assertEqual(gate.check_repo(root), [])
             with mock.patch.object(gate.shutil, "which", return_value=None):
                 gate._cleanup_ast_helper()
                 self.assertTrue(any("JDK 17+" in e for e in gate.check_repo(root)))
+            # Dark SVG obsidian regression: #00335C background canvas fails closed.
+            arch_p = root / "docs/brand/bridge-architecture.svg"
+            orig_arch = arch_p.read_text(encoding="utf-8")
+            arch_p.write_text(orig_arch.replace(".bg { fill: #0F172A; }", ".bg { fill: #00335C; }"), encoding="utf-8")
+            self.assertTrue(any(".bg must be #0F172A" in e for e in gate.check_repo(root)))
+            arch_p.write_text(orig_arch, encoding="utf-8")
 
     def test_theme_palette_e2_fields_and_wcag_contrast(self) -> None:
         tp_java = REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java"
@@ -383,10 +394,15 @@ public final class PaletteE2Harness {
         self.assertGreaterEqual(_contrast(gh.HUD_PILL_FG_LIGHT, gh.HUD_PILL_BG_LIGHT), 16.0)
 
         arch = (REPO_ROOT / "docs/brand/bridge-architecture.svg").read_text(encoding="utf-8")
+        self.assertIn(".bg { fill: #0F172A;", arch)
         self.assertIn(".card { fill: #162033;", arch)
         self.assertIn(".badge-navy { fill: #1E293B;", arch)
         self.assertIn("v4.0.3", arch)
         self.assertIn("code 38", arch)
+        lockup = (REPO_ROOT / "docs/brand/lockup-dark.svg").read_text(encoding="utf-8")
+        self.assertIn('fill="#0F172A"', lockup)
+        self.assertEqual(lockup.upper().count("#00335C"), 1)
+        self.assertEqual(arch.upper().count("#00335C"), 1)
 
     def test_github_broker_gh_auth_token_fallback_sanitized_env_symlink_and_fail_closed(self) -> None:
         gb = _load("github_broker_e2_test", "desktop-agent/github_broker.py")
