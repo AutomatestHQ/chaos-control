@@ -69,6 +69,21 @@ class LinearJwtScrubberTests(unittest.TestCase):
         bad_pad = f"{padded_hdr}.{padded_pay}.{padded_sig}="
         self.assertEqual(scrub_jwts_linear(bad_pad), bad_pad)
 
+        # Delimiter '=' suffixes after 3-seg and 2-seg alg:none JWTs still redact without leaking tokens.
+        j1 = ".".join([_b64({"alg": "HS256", "typ": "JWT"}), _b64({"sub": "unit-one"}), "sig" + "A" * 20])
+        j2 = ".".join([_b64({"alg": "HS256", "typ": "JWT"}), _b64({"sub": "unit-two"}), "sig" + "B" * 20])
+        self.assertEqual(scrub_jwts_linear(f"{j1}=ok"), f"{REDACTION}=ok")
+        self.assertEqual(scrub_jwts_linear(f"{j1}={j2}"), f"{REDACTION}={REDACTION}")
+        self.assertEqual(scrub_jwts_linear(f"{j1}==ok"), f"{REDACTION}==ok")
+        self.assertEqual(scrub_jwts_linear(f"{unsigned_2seg}=ok"), f"{REDACTION}=ok")
+        self.assertEqual(scrub_jwts_linear(f"{unsigned_2seg}={j2}"), f"{REDACTION}={REDACTION}")
+
+        # Repeated 'eyJ=' before '.' remains strictly linear (GHSA-5m5q-5qj4-gx9h).
+        adv = ("eyJ=" * 32_000) + ".aaaaaaaaaa.bbbbbbbbbb"
+        t0 = time.perf_counter()
+        self.assertEqual(scrub_jwts_linear(adv), adv)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
     def test_multiple_tokens_in_one_run(self) -> None:
         out = scrub_jwts_linear(f"{JWT}.{JWT}")
         self.assertEqual(out.count(REDACTION), 2)

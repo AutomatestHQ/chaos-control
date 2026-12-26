@@ -19,38 +19,39 @@ _B64URL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456
 _RUN = _B64URL | {".", "="}
 
 
-def _b64url_body(seg: str) -> str | None:
-    """Return unpadded base64url body if valid (0-2 trailing '=', len >= MIN_SEGMENT)."""
-    stripped = seg.rstrip("=")
-    pad = len(seg) - len(stripped)
-    if pad > 2 or "=" in stripped or len(stripped) < MIN_SEGMENT:
+def _b64url_prefix(seg: str, *, allow_suffix: bool) -> int | None:
+    """Return consumed prefix length of a base64url segment (0-2 trailing '=', body >= MIN_SEGMENT).
+
+    When ``allow_suffix`` is True and '=' is followed by non-'=' characters (e.g. ``sig=ok`` or
+    ``sig=eyJ...``), return the index of the '=' delimiter so the trailing text is preserved/rescanned.
+    Pure trailing padding of 3+ '=' remains rejected.
+    """
+    eq = seg.find("=")
+    if eq == -1:
+        return len(seg) if len(seg) >= MIN_SEGMENT else None
+    if eq < MIN_SEGMENT:
         return None
-    return stripped
+    eq_end = eq
+    n = len(seg)
+    while eq_end < n and seg[eq_end] == "=":
+        eq_end += 1
+    if eq_end == n:
+        return n if (eq_end - eq) <= 2 else None
+    return eq if allow_suffix else None
 
 
 def _find_header_start(seg: str) -> tuple[int, str] | None:
-    """Find first valid eyJ-led base64url header segment in O(len(seg))."""
-    search_from = 0
-    while True:
-        pos = seg.find("eyJ", search_from)
-        if pos == -1:
-            return None
-        part = seg[pos:]
-        stripped = part.rstrip("=")
-        pad = len(part) - len(stripped)
-        if pad > 2:
-            eq_idx = seg.find("=", pos)
-            if eq_idx == -1:
-                return None
-            search_from = eq_idx + 1
-            continue
-        eq_in_body = stripped.find("=")
-        if eq_in_body != -1:
-            search_from = pos + eq_in_body + 1
-            continue
-        if len(stripped) - 3 >= MIN_SEGMENT:
-            return pos, stripped
+    """Find last valid eyJ-led base64url header segment (0-2 trailing '=') in O(len(seg))."""
+    end = len(seg)
+    while end > 0 and seg[end - 1] == "=":
+        end -= 1
+    if len(seg) - end > 2:
         return None
+    last_eq = seg.rfind("=", 0, end)
+    pos = seg.find("eyJ", last_eq + 1, end)
+    if pos == -1 or end - pos - 3 < MIN_SEGMENT:
+        return None
+    return pos, seg[pos:end]
 
 
 def _is_alg_none_header(header_body: str) -> bool:
@@ -78,21 +79,38 @@ def _redact_run(run: str) -> str:
         hdr = _find_header_start(seg) if i + 1 < n and "eyJ" in seg else None
         if hdr is not None:
             pos, hdr_body = hdr
-            if (
-                i + 2 < n
-                and _b64url_body(segs[i + 1]) is not None
-                and _b64url_body(segs[i + 2]) is not None
-            ):
+            if i + 2 < n and _b64url_prefix(segs[i + 1], allow_suffix=False) is not None:
+                sig_len = _b64url_prefix(segs[i + 2], allow_suffix=True)
+                if sig_len is not None:
+                    out.append(seg[:pos] + REDACTION)
+                    if sig_len < len(segs[i + 2]):
+                        segs[i + 2] = segs[i + 2][sig_len:]
+                        i += 2
+                    else:
+                        if i + 3 < n:
+                            out.append(".")
+                        i += 3
+                    continue
+            pay_len = _b64url_prefix(segs[i + 1], allow_suffix=True)
+            if pay_len is not None and _is_alg_none_header(hdr_body):
                 out.append(seg[:pos] + REDACTION)
-                i += 3
-                continue
-            if _b64url_body(segs[i + 1]) is not None and _is_alg_none_header(hdr_body):
-                out.append(seg[:pos] + REDACTION)
-                i += 3 if (i + 2 < n and segs[i + 2] == "") else 2
+                if pay_len < len(segs[i + 1]):
+                    segs[i + 1] = segs[i + 1][pay_len:]
+                    i += 1
+                elif i + 2 < n and segs[i + 2] == "":
+                    if i + 3 < n:
+                        out.append(".")
+                    i += 3
+                else:
+                    if i + 2 < n:
+                        out.append(".")
+                    i += 2
                 continue
         out.append(seg)
+        if i + 1 < n:
+            out.append(".")
         i += 1
-    return ".".join(out)
+    return "".join(out)
 
 
 def scrub_jwts_linear(text: str) -> str:

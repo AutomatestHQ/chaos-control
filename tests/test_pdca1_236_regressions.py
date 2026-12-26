@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -81,6 +82,13 @@ class RelayUrlAndIpv6TlsHarnessTests(unittest.TestCase):
         m_valid = _extract_method(cs_src, "static boolean isValidRelayWsUrl(String wsUrl)")
         m_build = _extract_method(svc_src, "static String buildRelayWsUrl(")
         m_http = _extract_method(ma_src, "static String resolveRelayHttpBaseUrl(String rawWsUrl)")
+        m_keys = re.search(
+            r"private static final Set<String> CANONICAL_RELAY_QUERY_KEYS =.*?;",
+            svc_src,
+            flags=re.S,
+        )
+        assert m_keys is not None, "CANONICAL_RELAY_QUERY_KEYS not found in ChaosRelayService.java"
+        canonical_keys_decl = m_keys.group(0)
         self.assertIn("buildRelayWsUrl(url, nick, connectParams.sendReconnect)", svc_src)
 
         with tempfile.TemporaryDirectory() as td:
@@ -106,27 +114,35 @@ class RelayUrlAndIpv6TlsHarnessTests(unittest.TestCase):
                 "import java.util.Locale;\n"
                 "import java.util.Set;\n"
                 "public final class RelayUrlHarness {\n"
-                '    private static final Set<String> CANONICAL_RELAY_QUERY_KEYS = new HashSet<>(Arrays.asList("role", "slot", "nickname", "platform", "reconnect"));\n'
+                f"    {canonical_keys_decl}\n"
                 f"    {m_build}\n"
                 f"    {m_http}\n"
                 "    private static void eq(String got, String exp) {\n"
                 '        if (!exp.equals(got)) throw new AssertionError("Expected [" + exp + "] got [" + got + "]");\n'
                 "    }\n"
+                "    private static void expectIAE(String url, String nick) {\n"
+                "        boolean rejected = false;\n"
+                "        try { buildRelayWsUrl(url, nick, false); } catch (IllegalArgumentException ok) { rejected = true; } catch (Exception e) { throw new AssertionError(e); }\n"
+                '        if (!rejected) throw new AssertionError("expected IllegalArgumentException for " + url);\n'
+                "    }\n"
                 "    public static void main(String[] args) throws Exception {\n"
                 '        eq(buildRelayWsUrl("wss://relay.example/ws", "s25 ultra", false), "wss://relay.example/ws?role=phone&slot=mobile&nickname=s25+ultra&platform=android");\n'
+                '        eq(buildRelayWsUrl("wss://relay.example/ws", null, false), "wss://relay.example/ws?role=phone&slot=mobile&nickname=&platform=android");\n'
+                '        eq(buildRelayWsUrl("wss://relay.example/ws", "", false), "wss://relay.example/ws?role=phone&slot=mobile&nickname=&platform=android");\n'
                 '        eq(buildRelayWsUrl("wss://relay.example/ws?", "s25", false), "wss://relay.example/ws?role=phone&slot=mobile&nickname=s25&platform=android");\n'
                 '        eq(buildRelayWsUrl("wss://relay.example/ws?&", "s25", true), "wss://relay.example/ws?role=phone&slot=mobile&nickname=s25&platform=android&reconnect=1");\n'
                 '        eq(buildRelayWsUrl("wss://relay.example/ws?keep=1&role=evil&slot=desktop&%72ole=spoof&%73lot=pc&nickname=x&platform=win&reconnect=1&", "phone-1", false), "wss://relay.example/ws?keep=1&role=phone&slot=mobile&nickname=phone-1&platform=android");\n'
+                '        eq(buildRelayWsUrl("wss://relay.example/ws?role%ZZ=1&keep=2", "phone-1", false), "wss://relay.example/ws?role%ZZ=1&keep=2&role=phone&slot=mobile&nickname=phone-1&platform=android");\n'
                 '        eq(buildRelayWsUrl("wss://relay.example/ws?keep=1&role=evil", "phone-1", true), "wss://relay.example/ws?keep=1&role=phone&slot=mobile&nickname=phone-1&platform=android&reconnect=1");\n'
-                "        boolean fragRejected = false;\n"
-                '        try { buildRelayWsUrl("wss://relay.example/ws#bad", "s25", false); } catch (IllegalArgumentException ok) { fragRejected = true; }\n'
-                '        if (!fragRejected) throw new AssertionError("fragment not rejected");\n'
+                '        expectIAE("wss://relay.example/ws#bad", "s25");\n'
+                '        expectIAE(null, "s25");\n'
+                '        expectIAE("   ", "s25");\n'
                 '        eq(resolveRelayHttpBaseUrl("wss://relay.example/ws?role=phone"), "https://relay.example");\n'
                 '        eq(resolveRelayHttpBaseUrl("https://relay.example/ws/"), "https://relay.example");\n'
                 '        eq(resolveRelayHttpBaseUrl("ws://127.0.0.1:8765/ws"), "http://127.0.0.1:8765");\n'
                 '        eq(resolveRelayHttpBaseUrl("http://localhost:8765/ws/"), "http://localhost:8765");\n'
                 '        eq(resolveRelayHttpBaseUrl("ws://evil.example/ws"), "");\n'
-                '        eq(resolveRelayHttpBaseUrl("wss://user:pass@relay.example/ws"), "");\n'
+                '        eq(resolveRelayHttpBaseUrl("wss://user:pass@example.com/ws"), "");\n'
                 '        eq(resolveRelayHttpBaseUrl("wss://relay.example/ws#frag"), "");\n'
                 '        System.out.println("RELAY_URL_OK");\n'
                 "    }\n"
@@ -166,33 +182,35 @@ class RelayUrlAndIpv6TlsHarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             ks_path = td_p / "test.p12"
-            subprocess.run(
-                [
-                    "keytool",
-                    "-genkeypair",
-                    "-alias",
-                    "ipv6test",
-                    "-keyalg",
-                    "EC",
-                    "-groupname",
-                    "secp256r1",
-                    "-validity",
-                    "2",
-                    "-storetype",
-                    "PKCS12",
-                    "-keystore",
-                    str(ks_path),
-                    "-storepass",
-                    "changeit",
-                    "-dname",
-                    "CN=localhost",
-                    "-ext",
-                    "SAN=IP:::1",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            bad_ks_path = td_p / "bad-san.p12"
+            for kp, san in ((ks_path, "SAN=IP:::1"), (bad_ks_path, "SAN=IP:127.0.0.1")):
+                subprocess.run(
+                    [
+                        "keytool",
+                        "-genkeypair",
+                        "-alias",
+                        "ipv6test",
+                        "-keyalg",
+                        "EC",
+                        "-groupname",
+                        "secp256r1",
+                        "-validity",
+                        "2",
+                        "-storetype",
+                        "PKCS12",
+                        "-keystore",
+                        str(kp),
+                        "-storepass",
+                        "changeit",
+                        "-dname",
+                        "CN=localhost",
+                        "-ext",
+                        san,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
             harness = td_p / "Ipv6TlsHarness.java"
             harness.write_text(
                 """package org.automatest.chaoscontrol;
@@ -207,6 +225,26 @@ import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.*;
 
 public final class Ipv6TlsHarness {
+    private static final class HttpsVerifySocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+        HttpsVerifySocketFactory(SSLSocketFactory delegate) { this.delegate = delegate; }
+        private Socket enableHttpsId(Socket s) {
+            if (s instanceof SSLSocket) {
+                SSLSocket ssl = (SSLSocket) s;
+                SSLParameters params = ssl.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(params);
+            }
+            return s;
+        }
+        @Override public String[] getDefaultCipherSuites() { return delegate.getDefaultCipherSuites(); }
+        @Override public String[] getSupportedCipherSuites() { return delegate.getSupportedCipherSuites(); }
+        @Override public Socket createSocket(Socket s, String h, int p, boolean a) throws IOException { return enableHttpsId(delegate.createSocket(s, h, p, a)); }
+        @Override public Socket createSocket(String h, int p) throws IOException { return enableHttpsId(delegate.createSocket(h, p)); }
+        @Override public Socket createSocket(String h, int p, InetAddress lh, int lp) throws IOException { return enableHttpsId(delegate.createSocket(h, p, lh, lp)); }
+        @Override public Socket createSocket(InetAddress h, int p) throws IOException { return enableHttpsId(delegate.createSocket(h, p)); }
+        @Override public Socket createSocket(InetAddress a, int p, InetAddress la, int lp) throws IOException { return enableHttpsId(delegate.createSocket(a, p, la, lp)); }
+    }
     private static String readLine(InputStream in) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         int prev = -1;
@@ -221,9 +259,9 @@ public final class Ipv6TlsHarness {
             prev = c;
         }
     }
-    public static void main(String[] args) throws Exception {
+    private static SSLContext loadCtx(String path) throws Exception {
         KeyStore ks = KeyStore.getInstance("PKCS12");
-        try (FileInputStream fis = new FileInputStream(args[0])) {
+        try (FileInputStream fis = new FileInputStream(path)) {
             ks.load(fis, "changeit".toCharArray());
         }
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
@@ -232,6 +270,9 @@ public final class Ipv6TlsHarness {
         tmf.init(ks);
         SSLContext ctx = SSLContext.getInstance("TLS");
         ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
+        return ctx;
+    }
+    private static void runCase(SSLContext ctx, boolean expectSanFailure) throws Exception {
         SSLServerSocket server;
         try {
             server = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket(0, 1, InetAddress.getByName("::1"));
@@ -239,11 +280,16 @@ public final class Ipv6TlsHarness {
             System.out.println("SKIP_IPV6:" + bindErr.getMessage());
             return;
         }
+        server.setSoTimeout(5000);
         int port = server.getLocalPort();
         AtomicReference<String> serverSeenHost = new AtomicReference<>("");
         CountDownLatch gotMsg = new CountDownLatch(1);
         Thread srvThread = new Thread(() -> {
             try (SSLSocket s = (SSLSocket) server.accept()) {
+                if (expectSanFailure) {
+                    s.startHandshake();
+                    return;
+                }
                 InputStream in = s.getInputStream();
                 OutputStream out = s.getOutputStream();
                 String key = "";
@@ -274,22 +320,50 @@ public final class Ipv6TlsHarness {
             }
         });
         srvThread.setDaemon(true);
-        srvThread.start();
+        try {
+            srvThread.start();
+        } catch (Throwable t) {
+            try { server.close(); } catch (IOException ignored) {}
+            throw t;
+        }
+        SSLSocketFactory verifyingFactory = new HttpsVerifySocketFactory(ctx.getSocketFactory());
+        if (expectSanFailure) {
+            boolean rejected = false;
+            try (Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(
+                    URI.create("wss://[::1]:" + port + "/ws?role=phone"), verifyingFactory)) {
+                ws.connect(5000);
+            } catch (SSLHandshakeException ok) {
+                rejected = true;
+            } finally {
+                srvThread.join(3000);
+                try { server.close(); } catch (IOException ignored) {}
+            }
+            if (!rejected) throw new AssertionError("Mismatched IPv6 SAN was not rejected");
+            return;
+        }
         AtomicReference<String> received = new AtomicReference<>("");
+        Thread reader = null;
         try (Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(
-                URI.create("wss://[::1]:" + port + "/ws?role=phone"), ctx.getSocketFactory())) {
+                URI.create("wss://[::1]:" + port + "/ws?role=phone"), verifyingFactory)) {
             ws.connect(5000);
-            Thread reader = new Thread(() -> ws.readLoop(new Rfc6455TlsWebSocket.Listener() {
+            reader = new Thread(() -> ws.readLoop(new Rfc6455TlsWebSocket.Listener() {
                 @Override public void onTextMessage(String text) { received.set(text); gotMsg.countDown(); ws.close(); }
                 @Override public void onClosed(String reason) { gotMsg.countDown(); }
             }));
             reader.setDaemon(true);
             reader.start();
             if (!gotMsg.await(5, TimeUnit.SECONDS)) throw new AssertionError("Timed out awaiting IPv6 WS frame");
+        } finally {
+            if (reader != null) reader.join(3000);
+            srvThread.join(3000);
+            try { server.close(); } catch (IOException ignored) {}
         }
-        srvThread.join(3000);
         if (!"ipv6-ok".equals(received.get())) throw new AssertionError("Bad payload: " + received.get());
         if (!("[::1]:" + port).equals(serverSeenHost.get())) throw new AssertionError("Bad Host header: " + serverSeenHost.get());
+    }
+    public static void main(String[] args) throws Exception {
+        runCase(loadCtx(args[0]), false);
+        runCase(loadCtx(args[1]), true);
         System.out.println("IPV6_TLS_OK");
     }
 }
@@ -305,7 +379,7 @@ public final class Ipv6TlsHarness {
                 text=True,
             )
             out = subprocess.run(
-                ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.Ipv6TlsHarness", str(ks_path)],
+                ["java", "-cp", str(cls_dir), "org.automatest.chaoscontrol.Ipv6TlsHarness", str(ks_path), str(bad_ks_path)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -320,6 +394,7 @@ class CaliberAstBatchParityTests(unittest.TestCase):
         if not shutil.which("javac") or not shutil.which("java"):
             self.skipTest("JDK 17 unavailable")
         gate = _load("check_caliber_ui_theme_parity", "scripts/ci/check_caliber_ui_theme.py")
+        self.addCleanup(gate._cleanup_ast_helper)
         tp = JAVA_DIR / "ThemePalette.java"
         gm = JAVA_DIR / "ChaosGuideOverlayManager.java"
         ma = JAVA_DIR / "MainActivity.java"
@@ -329,11 +404,11 @@ class CaliberAstBatchParityTests(unittest.TestCase):
         assert helper_dir is not None and java_bin is not None
 
         with tempfile.TemporaryDirectory() as td:
+            orig_ma = ma.read_text(encoding="utf-8")
+            bad_src = orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "")
+            self.assertNotEqual(bad_src, orig_ma)
             bad_ma = Path(td) / "MainActivity.java"
-            bad_ma.write_text(
-                ma.read_text(encoding="utf-8").replace("gd.setStroke(Math.max(1, dp(1)), p.border);", ""),
-                encoding="utf-8",
-            )
+            bad_ma.write_text(bad_src, encoding="utf-8")
             for label, paths in (
                 ("pass", (tp, gm, ma)),
                 ("fail", (tp, gm, bad_ma)),

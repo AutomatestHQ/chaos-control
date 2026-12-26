@@ -313,11 +313,17 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             with mock.patch.object(gate.shutil, "which", return_value=None):
                 gate._cleanup_ast_helper()
                 self.assertTrue(any("JDK 17+" in e for e in gate.check_repo(root)))
-            # Dark SVG obsidian regression: #00335C background canvas fails closed.
+            # Dark SVG obsidian regressions: #00335C background, spaced rgb(0, 51, 92), CDATA, and inline .bg override fail closed.
             arch_p = root / "docs/brand/bridge-architecture.svg"
             orig_arch = arch_p.read_text(encoding="utf-8")
             arch_p.write_text(orig_arch.replace(".bg { fill: #0F172A; }", ".bg { fill: #00335C; }"), encoding="utf-8")
             self.assertTrue(any(".bg must be #0F172A" in e for e in gate.check_repo(root)))
+            arch_p.write_text(orig_arch.replace(".card { fill: #162033;", ".card { fill: rgb(0, 51, 92);"), encoding="utf-8")
+            self.assertTrue(any(".card must use Obsidian fill" in e for e in gate.check_repo(root)))
+            arch_p.write_text(orig_arch.replace("<style>", "<style><![CDATA[").replace("</style>", "]]></style>"), encoding="utf-8")
+            self.assertEqual(gate.check_repo(root), [])
+            arch_p.write_text(orig_arch.replace('<rect class="bg" width="960"', '<rect class="bg" fill="#FFFFFF" width="960"'), encoding="utf-8")
+            self.assertTrue(any("inline .bg fill must be #0F172A" in e for e in gate.check_repo(root)))
             arch_p.write_text(orig_arch, encoding="utf-8")
 
     def test_theme_palette_e2_fields_and_wcag_contrast(self) -> None:

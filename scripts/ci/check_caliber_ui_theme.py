@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import collections
 import queue
 import re
 import shutil
@@ -1006,14 +1007,39 @@ _AST_LOCK = threading.Lock()
 _AST_DIR: tempfile.TemporaryDirectory[str] | None = None
 _AST_JAVA_BIN: str | None = None
 _AST_PROC: subprocess.Popen[str] | None = None
+_AST_STDERR_THREAD: threading.Thread | None = None
+_AST_STDERR_TAIL: collections.deque[str] = collections.deque(maxlen=64)
 _AST_ATEXIT_REGISTERED = False
 _AST_BATCH_TIMEOUT_SEC = 60.0
+_XML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+
+
+def _format_stderr_tail() -> str:
+    if not _AST_STDERR_TAIL:
+        return ""
+    joined = " | ".join(line for line in _AST_STDERR_TAIL if line).strip()
+    if len(joined) > 1024:
+        joined = joined[-1024:]
+    return f" (stderr: {joined})" if joined else ""
+
+
+def _drain_stderr(stream, tail: collections.deque[str]) -> None:
+    try:
+        while True:
+            line = stream.readline()
+            if not line:
+                return
+            tail.append(line.rstrip("\r\n"))
+    except (OSError, ValueError):
+        return
 
 
 def _stop_ast_worker_locked() -> None:
-    global _AST_PROC
+    global _AST_PROC, _AST_STDERR_THREAD
     proc = _AST_PROC
+    err_thread = _AST_STDERR_THREAD
     _AST_PROC = None
+    _AST_STDERR_THREAD = None
     if proc is None:
         return
     try:
@@ -1031,6 +1057,8 @@ def _stop_ast_worker_locked() -> None:
                 proc.wait(timeout=2)
     except OSError:
         pass
+    if err_thread is not None:
+        err_thread.join(timeout=1.0)
     for stream in (proc.stdout, proc.stderr):
         if stream is not None:
             try:
@@ -1096,15 +1124,16 @@ def _ensure_ast_helper_locked() -> tuple[Path | None, str | None, str]:
 
 
 def _ensure_ast_worker_locked() -> tuple[subprocess.Popen[str] | None, str]:
-    global _AST_PROC
+    global _AST_PROC, _AST_STDERR_THREAD
     if _AST_PROC is not None and _AST_PROC.poll() is None:
         return _AST_PROC, ""
     _stop_ast_worker_locked()
     helper_dir, java_bin, init_err = _ensure_ast_helper_locked()
     if init_err or helper_dir is None or java_bin is None:
         return None, init_err
+    _AST_STDERR_TAIL.clear()
     try:
-        _AST_PROC = subprocess.Popen(
+        proc = subprocess.Popen(
             [java_bin, "-cp", str(helper_dir), "CaliberThemeAstCheck", "--batch"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1114,8 +1143,13 @@ def _ensure_ast_worker_locked() -> tuple[subprocess.Popen[str] | None, str]:
             errors="replace",
             bufsize=1,
         )
+        _AST_PROC = proc
+        if proc.stderr is not None:
+            t = threading.Thread(target=_drain_stderr, args=(proc.stderr, _AST_STDERR_TAIL), daemon=True)
+            t.start()
+            _AST_STDERR_THREAD = t
     except OSError as exc:
-        _AST_PROC = None
+        _stop_ast_worker_locked()
         return None, f"Failed to execute CaliberThemeAstCheck: {exc}"
     return _AST_PROC, ""
 
@@ -1175,7 +1209,11 @@ def _run_ast_check(
             lines = _read_batch_response(proc, _AST_BATCH_TIMEOUT_SEC)
         except (subprocess.TimeoutExpired, OSError, EOFError) as exc:
             _stop_ast_worker_locked()
-            return {}, f"Failed to execute CaliberThemeAstCheck: {exc}"
+            detail = _format_stderr_tail()
+            return {}, f"Failed to execute CaliberThemeAstCheck: {exc}{detail}"
+        except BaseException:
+            _stop_ast_worker_locked()
+            raise
     out: dict[str, list[str]] = {}
     for line in lines:
         if line.startswith("BATCH_ERR:"):
@@ -1418,15 +1456,20 @@ def check_repo(repo_root: Path) -> list[str]:
     # Dark SVG checks: strip CSS comments, check grouped selectors, inline style/fill (attr-order independent)
     arch_svg = repo_root / "docs/brand/bridge-architecture.svg"
     if arch_svg.is_file():
-        arch_txt = _CSS_COMMENT_RE.sub("", arch_svg.read_text(encoding="utf-8"))
-        css_txt = "\n".join(m.group(1) for m in re.finditer(r"<style[^>]*>(.*?)</style>", arch_txt, re.I | re.S))
+        arch_txt = _XML_COMMENT_RE.sub("", arch_svg.read_text(encoding="utf-8"))
+        css_chunks = []
+        for m in re.finditer(r"<style\b[^>]*>(.*?)</style>", arch_txt, re.I | re.S):
+            chunk = m.group(1).replace("<![CDATA[", "").replace("]]>", "")
+            css_chunks.append(_CSS_COMMENT_RE.sub("", chunk))
+        css_txt = "\n".join(css_chunks)
         for cls in (".bg", ".card", ".card-core", ".badge-navy"):
             found_fills: list[str] = []
             for rm in re.finditer(r"([^{}]+)\{([^{}]+)\}", css_txt):
                 sels = [s.strip() for s in rm.group(1).split(",")]
                 if cls in sels:
-                    for fm in re.finditer(r"fill\s*:\s*([^;\s}]+)", rm.group(2), re.I):
-                        found_fills.append(fm.group(1).strip())
+                    for fm in re.finditer(r"fill\s*:\s*([^;}]+)", rm.group(2), re.I):
+                        val = re.sub(r"\s*!important\s*$", "", fm.group(1).strip(), flags=re.I)
+                        found_fills.append(val)
             if not found_fills:
                 errs.append(f"docs/brand/bridge-architecture.svg: missing fill rule for {cls}")
             else:
@@ -1438,9 +1481,21 @@ def check_repo(repo_root: Path) -> list[str]:
         for rm in re.finditer(r"<rect\b([^>]*)>", arch_txt, re.I):
             attrs = rm.group(1)
             cm = re.search(r'''class\s*=\s*["']([^"']+)["']''', attrs, re.I)
-            if cm and set(cm.group(1).split()) & {"bg", "card", "card-core", "badge-navy"}:
-                if re.search(r"(?:00335C|rgb\(\s*0\s*,\s*51\s*,\s*92\s*\))", attrs, re.I):
-                    errs.append("docs/brand/bridge-architecture.svg: inline #00335C fill on dark card/badge rect")
+            if cm:
+                classes = set(cm.group(1).split())
+                if classes & {"bg", "card", "card-core", "badge-navy"}:
+                    if re.search(r"(?:00335C|rgb\(\s*0\s*,\s*51\s*,\s*92\s*\))", attrs, re.I):
+                        errs.append("docs/brand/bridge-architecture.svg: inline #00335C fill on dark card/badge rect")
+                if "bg" in classes:
+                    inline_fill = re.search(r'''\bfill\s*=\s*["']([^"']+)["']''', attrs, re.I)
+                    if inline_fill and inline_fill.group(1).strip().upper() != "#0F172A":
+                        errs.append(f"docs/brand/bridge-architecture.svg: inline .bg fill must be #0F172A, got {inline_fill.group(1).strip()}")
+                    style_attr = re.search(r'''\bstyle\s*=\s*["']([^"']+)["']''', attrs, re.I)
+                    if style_attr:
+                        for sm in re.finditer(r"fill\s*:\s*([^;}]+)", style_attr.group(1), re.I):
+                            sval = re.sub(r"\s*!important\s*$", "", sm.group(1).strip(), flags=re.I)
+                            if sval.upper() != "#0F172A":
+                                errs.append(f"docs/brand/bridge-architecture.svg: inline .bg style fill must be #0F172A, got {sval}")
     lockup_svg = repo_root / "docs/brand/lockup-dark.svg"
     if lockup_svg.is_file():
         lockup_root = ET.fromstring(lockup_svg.read_text(encoding="utf-8"))
