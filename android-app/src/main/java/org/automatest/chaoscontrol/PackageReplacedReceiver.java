@@ -5,9 +5,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
 
-import java.net.URI;
-import java.util.Locale;
-
 /**
  * Non-exported MY_PACKAGE_REPLACED receiver that restarts ChaosRelayService after an APK
  * self-update only when SealedConfig is valid, relay_enabled is persisted true, and a valid
@@ -30,29 +27,8 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
     }
 
     static boolean hasValidRelayConfig(String wsUrl, String secretHex) {
-        String url = wsUrl == null ? "" : wsUrl.trim();
-        String sec = secretHex == null ? "" : secretHex.trim();
-        if (url.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(sec)) {
-            return false;
-        }
-        try {
-            URI uri = URI.create(url);
-            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-            String host = uri.getHost();
-            int port = uri.getPort();
-            if (host == null || host.isEmpty() || uri.getRawUserInfo() != null
-                    || uri.getRawFragment() != null
-                    || (port != -1 && (port < 1 || port > 65535))) {
-                return false;
-            }
-            if ("wss".equals(scheme)) {
-                return true;
-            }
-            return "ws".equals(scheme)
-                    && ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host));
-        } catch (IllegalArgumentException ignored) {
-            return false;
-        }
+        return ChaosConfigStore.isValidRelayWsUrl(wsUrl)
+                && ChaosConfigStore.isValidRelaySecretHex(secretHex);
     }
 
     static boolean shouldRestartRelay(
