@@ -1,5 +1,6 @@
 package org.automatest.chaoscontrol;
 
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -40,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class ChaosRelayService extends Service {
     static final String ACTION_START = "org.automatest.chaoscontrol.START_RELAY";
     static final String ACTION_STOP = "org.automatest.chaoscontrol.STOP_RELAY";
+    static final String ACTION_SYNC_SCREEN_WAKE = "org.automatest.chaoscontrol.SYNC_SCREEN_WAKE";
     private static final String CHANNEL_ID = "chaos_control_bridge";
     private static final int NOTIF_ID = 7101;
     private static final Set<String> CANONICAL_RELAY_QUERY_KEYS = new HashSet<>(
@@ -101,6 +103,64 @@ public final class ChaosRelayService extends Service {
     private final ChaosEnvelopeVerifier envelopeVerifier = new ChaosEnvelopeVerifier();
 
     private PowerManager.WakeLock wakeLock;
+    private PowerManager.WakeLock screenWakeLock;
+    private final Object screenWakeLockGuard = new Object();
+    private final ScreenWakeHoldPolicy screenWakePolicy = new ScreenWakeHoldPolicy(
+            new ScreenWakeHoldPolicy.WakeBackend() {
+                @Override
+                public boolean isDeviceAwakeAndUnlocked() {
+                    try {
+                        PowerManager pm = getSystemService(PowerManager.class);
+                        KeyguardManager km = getSystemService(KeyguardManager.class);
+                        if (pm == null || !pm.isInteractive()) {
+                            return false;
+                        }
+                        if (km != null && (km.isKeyguardLocked() || km.isDeviceLocked())) {
+                            return false;
+                        }
+                        return true;
+                    } catch (Throwable ignored) {
+                        return false;
+                    }
+                }
+
+                @Override
+                @SuppressWarnings("deprecation")
+                public void acquireScreenHold(long boundedTimeoutMs) {
+                    synchronized (screenWakeLockGuard) {
+                        try {
+                            PowerManager pm = getSystemService(PowerManager.class);
+                            if (pm == null) {
+                                return;
+                            }
+                            if (screenWakeLock == null) {
+                                // SCREEN_DIM_WAKE_LOCK without ACQUIRE_CAUSES_WAKEUP or ON_AFTER_RELEASE:
+                                // keeps an already-awake screen lit while active, never wakes/unlocks,
+                                // and allows normal display sleep immediately on release.
+                                screenWakeLock = pm.newWakeLock(
+                                        PowerManager.SCREEN_DIM_WAKE_LOCK,
+                                        "ChaosControl::ActiveSessionScreenWake");
+                                screenWakeLock.setReferenceCounted(false);
+                            }
+                            screenWakeLock.acquire(boundedTimeoutMs);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+
+                @Override
+                public void releaseScreenHold() {
+                    synchronized (screenWakeLockGuard) {
+                        try {
+                            if (screenWakeLock != null && screenWakeLock.isHeld()) {
+                                screenWakeLock.release();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+    );
 
     @Override
     public void onCreate() {
@@ -118,6 +178,13 @@ public final class ChaosRelayService extends Service {
             stopEverything();
             ChaosConfigStore.get(this).setRelayEnabled(false);
             stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (ACTION_SYNC_SCREEN_WAKE.equals(action)) {
+            screenWakePolicy.onSettingChanged(ChaosConfigStore.get(this).keepScreenAwakeDuringSession());
+            if (!reconnectState.isRunning()) {
+                stopSelf(startId);
+            }
             return START_NOT_STICKY;
         }
 
@@ -215,6 +282,7 @@ public final class ChaosRelayService extends Service {
                         mgr.appendLog("Relay connect error: " + e.getMessage());
                     }
                 } finally {
+                    screenWakePolicy.onDisconnect();
                     if (pinger != null) pinger.cancel(true);
                     Rfc6455TlsWebSocket toClose =
                             (Rfc6455TlsWebSocket) reconnectState.onLoopIterationExit(createdWs);
@@ -356,7 +424,11 @@ public final class ChaosRelayService extends Service {
 
             if (SealedConfig.SEALED_MODE && envV3 == null && envV2 == null) {
                 if ("stop_bg".equals(payload.optString("cmd", ""))) {
-                    return mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+                    try {
+                        return mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+                    } finally {
+                        screenWakePolicy.onSessionEnd("stop_bg");
+                    }
                 }
                 mgr.appendLog("BLOCKED unencrypted RPC in SEALED_MODE.");
                 return new JSONObject()
@@ -466,9 +538,36 @@ public final class ChaosRelayService extends Service {
             }
         }
         long entryEpoch = mgr.currentGenerationEpoch();
-        JSONObject rawRes = mgr.executeRpc(normalized);
+        long nowMs = System.currentTimeMillis();
+        boolean keepAwakeEnabled = cfg.keepScreenAwakeDuringSession();
+        if ("start_bg".equals(cmd)) {
+            screenWakePolicy.onSessionStart("start_bg", keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        } else if (!isTeardown && !"ping".equals(cmd) && !"device.capabilities".equals(cmd) && !"device.guide".equals(cmd)) {
+            // Refresh an already-active session hold without acquiring a fresh 15-min hold on standalone reads.
+            screenWakePolicy.onSessionActivity(keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        }
+        if ("device.capabilities".equals(cmd)) {
+            normalized.put("keep_screen_awake_during_session", keepAwakeEnabled);
+            normalized.put("screen_wake_hold_active", screenWakePolicy.isHoldActive(nowMs));
+        }
+        JSONObject rawRes = null;
+        try {
+            rawRes = mgr.executeRpc(normalized);
+        } finally {
+            if (isTeardown || "stop_bg".equals(cmd)
+                    || ("start_bg".equals(cmd) && (rawRes == null || !rawRes.optBoolean("ok", false)))) {
+                screenWakePolicy.onSessionEnd("stop_bg");
+            }
+        }
         if (!isTeardown && mgr.isBatchCancelled(entryEpoch)) {
             ensureStopBgSafe(mgr);
+        }
+        if ("device.capabilities".equals(cmd)) {
+            JSONObject caps = rawRes.optJSONObject("capabilities");
+            if (caps != null) {
+                caps.put("keep_screen_awake_during_session", cfg.keepScreenAwakeDuringSession());
+                caps.put("screen_wake_hold_active", screenWakePolicy.isHoldActive(System.currentTimeMillis()));
+            }
         }
         if ("tree".equals(cmd) || "ui.observe_state".equals(cmd)) {
             return new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawRes.toString()));
@@ -575,6 +674,12 @@ public final class ChaosRelayService extends Service {
 
         final long startEpoch = mgr.beginBatchGeneration(requiredEpoch);
         boolean batchCompletedNormally = false;
+        ChaosConfigStore batchCfg = ChaosConfigStore.get(this);
+        screenWakePolicy.onSessionStart(
+                "batch",
+                batchCfg.keepScreenAwakeDuringSession(),
+                System.currentTimeMillis(),
+                ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
         try {
             mgr.beginBatchLease();
             if (prevalidatedGroups != null) {
@@ -727,6 +832,9 @@ public final class ChaosRelayService extends Service {
             batchCompletedNormally = true;
             return out;
         } finally {
+            if (stopBg || !batchCompletedNormally) {
+                screenWakePolicy.onSessionEnd("batch_complete");
+            }
             if (!batchCompletedNormally) {
                 mgr.clearBatchLeaseState();
             }
@@ -845,6 +953,7 @@ public final class ChaosRelayService extends Service {
         } catch (Throwable ignored) {
             return false;
         } finally {
+            screenWakePolicy.onSessionEnd("ensure_stop_bg");
             mgr.clearBatchLeaseState();
         }
     }
@@ -941,6 +1050,7 @@ public final class ChaosRelayService extends Service {
     }
 
     private void releaseWakeLock() {
+        screenWakePolicy.onDisconnect();
         try {
             if (wakeLock != null && wakeLock.isHeld()) {
                 wakeLock.release();
@@ -951,6 +1061,7 @@ public final class ChaosRelayService extends Service {
 
     @Override
     public void onDestroy() {
+        screenWakePolicy.onDestroy();
         stopEverything();
         rpcPool.shutdownNow();
         heartbeatExec.shutdownNow();

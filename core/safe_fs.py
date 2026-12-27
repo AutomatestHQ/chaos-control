@@ -231,19 +231,24 @@ def read_contained_regular_file(
     return data
 
 
-def read_regular_file(path: str | Path, limit: int = 65536) -> bytes | None:
+def read_regular_file(path: str | Path, limit: int = 65536, *, missing_ok: bool = True) -> bytes | None:
     """Read up to `limit` bytes from a regular file without following symlinks or blocking.
 
-    Returns `None` when the file is missing, non-regular (symlink/FIFO/dir/device),
-    or exceeds `limit` bytes.
+    Returns `None` when the file is missing (if `missing_ok=True`), non-regular
+    (symlink/FIFO/dir/device), or exceeds `limit` bytes. Raises `FileNotFoundError`
+    when `missing_ok=False` and `os.open` reports `ENOENT`.
     """
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise ValueError("limit must be a non-negative integer")
     target = Path(path)
+    if os.name == "nt" and is_link_or_junction(target):
+        return None
     open_flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
         fd = os.open(target, open_flags)
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return None
     except OSError as exc:
         if exc.errno in _NON_REGULAR_OPEN_ERRNOS:

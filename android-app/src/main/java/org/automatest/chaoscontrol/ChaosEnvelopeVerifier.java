@@ -161,6 +161,7 @@ public final class ChaosEnvelopeVerifier {
             new HashSet<>(Arrays.asList(
                     "app.deeplink",
                     "app.launch",
+                    "clipboard.set",
                     "deeplink",
                     "device.capabilities",
                     "device.guide",
@@ -322,6 +323,8 @@ public final class ChaosEnvelopeVerifier {
     private int ringCursor = 0;
     private final Map<String, Long> sessionLastSeq;
     private final Map<String, CampaignBudgetRecord> activeCampaignBudgetCache;
+    public static final int COMPLETED_CAMPAIGN_REPLAY_CAPACITY = 2048;
+    private final LinkedHashMap<String, Long> completedCampaignReplayCache;
 
     private static final class CampaignBudgetRecord {
         final String planDigestSha256;
@@ -373,6 +376,7 @@ public final class ChaosEnvelopeVerifier {
             }
         };
         this.activeCampaignBudgetCache = new LinkedHashMap<String, CampaignBudgetRecord>(64, 0.75f, false);
+        this.completedCampaignReplayCache = new LinkedHashMap<String, Long>(256, 0.75f, false);
     }
 
     public static boolean isChaosEnvelopeV2(JSONObject obj) {
@@ -1097,11 +1101,28 @@ public final class ChaosEnvelopeVerifier {
                 it.remove();
             }
         }
+        java.util.Iterator<Map.Entry<String, Long>> compIt = completedCampaignReplayCache.entrySet().iterator();
+        while (compIt.hasNext()) {
+            if (nowMs > compIt.next().getValue()) {
+                compIt.remove();
+            }
+        }
+
+        if (completedCampaignReplayCache.containsKey(cid)) {
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: duplicate or non-monotonic wave/approval registration for " + cid);
+        }
 
         CampaignBudgetRecord existing = activeCampaignBudgetCache.get(cid);
         if (existing == null) {
             if (waveIndex != 0) {
                 throw new SecurityException("CAMPAIGN_LEASE_INVALID: first wave must have wave_index == 0, got " + waveIndex);
+            }
+            // Single-wave (max_waves == 1) leases complete immediately on wave 0: move directly
+            // into the bounded completed replay cache instead of pinning a slot in the 128-entry
+            // active multi-wave cache (#282).
+            if (maxWaves == 1) {
+                recordCompletedCampaignLocked(cid, expiresAtMs);
+                return;
             }
             if (activeCampaignBudgetCache.size() >= 128) {
                 throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: active campaign lease capacity reached");
@@ -1124,6 +1145,31 @@ public final class ChaosEnvelopeVerifier {
         }
         existing.seenWaves.add(waveIndex);
         existing.lastWaveIndex = waveIndex;
+        if (waveIndex == existing.maxWaves - 1) {
+            activeCampaignBudgetCache.remove(cid);
+            recordCompletedCampaignLocked(cid, existing.expiresAtMs);
+        }
+    }
+
+    private void recordCompletedCampaignLocked(String cid, long expiresAtMs) {
+        completedCampaignReplayCache.remove(cid);
+        if (completedCampaignReplayCache.size() >= COMPLETED_CAMPAIGN_REPLAY_CAPACITY) {
+            // Fail closed: never silently evict unexpired completed leases within their TTL window.
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: completed campaign replay capacity reached");
+        }
+        completedCampaignReplayCache.put(cid, expiresAtMs);
+    }
+
+    public int activeCampaignCacheSize() {
+        synchronized (replayLock) {
+            return activeCampaignBudgetCache.size();
+        }
+    }
+
+    public int completedCampaignReplaySize() {
+        synchronized (replayLock) {
+            return completedCampaignReplayCache.size();
+        }
     }
 
     static String validateReadOnlySwipe(Map<String, Object> step) {
@@ -1193,6 +1239,13 @@ public final class ChaosEnvelopeVerifier {
     }
 
     public void verifyCampaignLeaseOnly(Map<String, Object> leaseMap, String payloadStepsSha256, long nowMs) {
+        if (leaseMap == null) {
+            throw new SecurityException("CAMPAIGN_LEASE_INVALID: missing campaign_lease");
+        }
+        String leaseStepsSha = strVal(leaseMap.get("steps_sha256"), "").trim().toLowerCase(Locale.ROOT);
+        if (payloadStepsSha256 != null && !payloadStepsSha256.isEmpty() && leaseStepsSha.isEmpty()) {
+            throw new SecurityException("STEPS_DIGEST_MISMATCH: campaign_lease missing steps_sha256");
+        }
         synchronized (replayLock) {
             registerOrVerifyCampaignLeaseLocked(leaseMap, payloadStepsSha256 == null ? "" : payloadStepsSha256, nowMs);
         }

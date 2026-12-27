@@ -297,11 +297,72 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
             self.assertFalse(res["resolved"], (phrase, cands))
             self.assertEqual(res["code"], "AMBIGUOUS_TARGET_REFERENCE", (phrase, cands))
 
-        epic_a = {"name": "Epic A"}
+        epic_a = {"name": "Epic A", "meta": {"nested": [1, 2]}}
         uniq = mod.check_ambiguous_target_reference("epic  a", [epic_a, {"name": "Epic B"}])
         self.assertTrue(uniq["resolved"])
         self.assertEqual(uniq["code"], "UNIQUE_MATCH")
         self.assertIsNot(uniq["target"], epic_a)
+        self.assertIsNot(uniq["target"]["meta"], epic_a["meta"])
+        uniq["target"]["meta"]["nested"].append(99)
+        self.assertEqual(epic_a["meta"]["nested"], [1, 2])
+
+    def test_pdca1_283_p3_hardening(self):
+        # 1. Cf-only / invisible-filler / mixed-Cf action_id rejected in gate_scheduled_action
+        for bad_action_id in ("\u200b", "\u200b\u200c\u2060", "\u3164", "\u2800", " \u202e ", "a1\u200b", "a\x001"):
+            res = mod.gate_scheduled_action(
+                action_id=bad_action_id,
+                scheduled_iso="2026-12-28T10:00:00Z",
+                owner_confirmed=True,
+            )
+            self.assertEqual(res["status"], "INVALID_SCHEDULED_ACTION", repr(bad_action_id))
+            self.assertFalse(res["execute"])
+            self.assertIsNone(res["action_id"])
+
+        # 2. Non-ASCII digits rejected by re.ASCII on _ISO_AWARE_RE
+        arabic_iso = mod.gate_scheduled_action(
+            action_id="a1",
+            scheduled_iso="\u0662\u0660\u0662\u0666-12-28T10:00:00Z",
+            owner_confirmed=True,
+        )
+        self.assertEqual(arabic_iso["status"], "INVALID_SCHEDULED_ACTION")
+        self.assertFalse(arabic_iso["execute"])
+
+        # 3. Redactor edge leaks + benign bidi/ZWJ preservation outside redacted tokens
+        pan19 = "-".join(("6011", "1111", "1111", "1111", "111"))
+        sk_b64 = "sk" + "-" + "live-0123456789abcdef+/=TAIL"
+        sk_upper = "SK" + "-" + "LIVE-0123456789ABCDEF"
+        sk_uhyphen = "sk\u2010live\u20100123456789abcdef"
+        aiza_long = "AIza" + "0123456789abcdef0123456789abcdef012EXTRA99"
+        bidi_prefix = "\u2066\u0645\u0631\u062d\u0628\u0627\u200f\u2069"
+        zwj_emoji = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
+        sample = f"{bidi_prefix} {zwj_emoji} {pan19} {sk_b64} {sk_upper} {sk_uhyphen} {aiza_long} caf\u00e9"
+        red = mod.redact_blind_vault_and_payment_tokens(sample)
+        self.assertEqual(red["redactions"], 5)
+        for leaked in ("6011", "-111", "TAIL", "0123456789ABCDEF", "EXTRA99"):
+            self.assertNotIn(leaked, red["redacted_text"])
+        self.assertIn(bidi_prefix, red["redacted_text"])
+        self.assertIn(zwj_emoji, red["redacted_text"])
+        self.assertIn("caf\u00e9", red["redacted_text"])
+
+        # 4. PR 2 vs PR 2.0 / PR 2-1 / PR 2-rc1 / PR 2.a boundaries and "other" deictic
+        for phrase, cands in (
+            ("PR 2", [{"name": "PR 2.0"}]),
+            ("PR 2", [{"name": "PR 2-1"}]),
+            ("PR 2", [{"name": "PR 2_1"}]),
+            ("PR 2", [{"name": "PR 2-rc1"}]),
+            ("PR 2", [{"name": "PR 2.a"}]),
+            ("other", [{"name": "other"}]),
+            ("other one", [{"name": "other one"}]),
+            ("the other", [{"name": "the other"}]),
+            ("another", [{"name": "another"}]),
+        ):
+            res = mod.check_ambiguous_target_reference(phrase, cands)
+            self.assertFalse(res["resolved"], (phrase, cands))
+            self.assertEqual(res["code"], "AMBIGUOUS_TARGET_REFERENCE")
+
+        exact_ver = mod.check_ambiguous_target_reference("PR 2.0", [{"name": "PR 2.0"}, {"name": "PR 2"}])
+        self.assertTrue(exact_ver["resolved"])
+        self.assertEqual(exact_ver["target"]["name"], "PR 2.0")
 
 
 if __name__ == "__main__":

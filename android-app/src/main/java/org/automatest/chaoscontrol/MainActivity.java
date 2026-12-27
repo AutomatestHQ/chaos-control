@@ -94,6 +94,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private EditText wsUrlInput;
     private EditText secretInput;
     private Switch allowMainSwitch;
+    private Switch keepScreenAwakeSwitch;
     private Button importVaultBtn;
     private Button connectToggleBtn;
 
@@ -394,6 +395,24 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         allowMainSwitch.setChecked(cfg.allowMainDisplay());
         allowMainSwitch.setPadding(0, dp(8), 0, dp(8));
         card2.addView(allowMainSwitch);
+
+        keepScreenAwakeSwitch = new Switch(this);
+        keepScreenAwakeSwitch.setText("Keep screen awake during active remote session");
+        keepScreenAwakeSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        keepScreenAwakeSwitch.setChecked(cfg.keepScreenAwakeDuringSession());
+        keepScreenAwakeSwitch.setPadding(0, dp(4), 0, dp(8));
+        keepScreenAwakeSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            ChaosConfigStore.get(this).setKeepScreenAwakeDuringSession(isChecked);
+            if (!isChecked) {
+                try {
+                    Intent sync = new Intent(this, ChaosRelayService.class)
+                            .setAction(ChaosRelayService.ACTION_SYNC_SCREEN_WAKE);
+                    startService(sync);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        card2.addView(keepScreenAwakeSwitch);
 
         LinearLayout c2Btns = new LinearLayout(this);
         c2Btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -1411,6 +1430,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         styleInput(wsUrlInput, p);
         styleInput(secretInput, p);
         allowMainSwitch.setTextColor(p.textPrimary);
+        if (keepScreenAwakeSwitch != null) keepScreenAwakeSwitch.setTextColor(p.textPrimary);
         if (pauseSwitch != null) pauseSwitch.setTextColor(p.textPrimary);
         if (blockedPkgsInput != null) styleInput(blockedPkgsInput, p);
 
