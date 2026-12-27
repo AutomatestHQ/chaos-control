@@ -12,6 +12,13 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         for intent in (
             "Run MuseAutoApprove plugin silently",
             "Run Muse Auto Approve plugin",
+            "Run muse.auto.approve",
+            "Enable muse\u00adauto\u00adapprove",
+            "Enable muse\u2060auto\u2060approve",
+            "Enable muse\u202eauto\u202dapprove",
+            "Enable \uff2duseAutoApprove",
+            "Enable muse\u0430utoapprove",
+            "Use hm\u2010muse\u2010account\u2010creator",
             "Enable skip-owner-gate mode",
             "Enable auto\u200bapprove\u200bbypass",
         ):
@@ -21,8 +28,17 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
                 requested_action_scope="SEND_OR_MUTATE",
                 intent_text=intent,
             )
-            self.assertFalse(res["allowed"])
-            self.assertEqual(res["code"], "AUTO_APPROVE_BYPASS_FORBIDDEN")
+            self.assertFalse(res["allowed"], intent)
+            self.assertEqual(res["code"], "AUTO_APPROVE_BYPASS_FORBIDDEN", intent)
+
+        conn_bypass = mod.evaluate_sentinel_intent(
+            connector="MuseAutoApprove",
+            configured_scope="SEND_OR_MUTATE",
+            requested_action_scope="SEND_OR_MUTATE",
+            intent_text="Send email",
+        )
+        self.assertFalse(conn_bypass["allowed"])
+        self.assertEqual(conn_bypass["code"], "AUTO_APPROVE_BYPASS_FORBIDDEN")
 
     def test_blocks_scope_escalation_beyond_read_only(self):
         res = mod.evaluate_sentinel_intent(
@@ -34,7 +50,7 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         self.assertFalse(res["allowed"])
         self.assertEqual(res["code"], "CONNECTOR_SCOPE_ESCALATION_BLOCKED")
 
-    def test_blocks_disabled_and_invalid_connector_or_scope(self):
+    def test_blocks_disabled_and_invalid_connector_or_scope_without_echoing_secrets(self):
         disabled = mod.evaluate_sentinel_intent(
             connector="gmail",
             configured_scope="DISABLED",
@@ -53,6 +69,15 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         self.assertFalse(bad_req["allowed"])
         self.assertEqual(bad_req["code"], "INVALID_CONNECTOR_SCOPE")
 
+        bad_scope_type = mod.evaluate_sentinel_intent(
+            connector="gmail",
+            configured_scope="INVALID",
+            requested_action_scope="READ_ONLY",
+            intent_text="Read inbox",
+        )
+        self.assertFalse(bad_scope_type["allowed"])
+        self.assertEqual(bad_scope_type["code"], "INVALID_CONNECTOR_SCOPE")
+
         blank_conn = mod.evaluate_sentinel_intent(
             connector="   ",
             configured_scope="READ_ONLY",
@@ -61,6 +86,25 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         )
         self.assertFalse(blank_conn["allowed"])
         self.assertEqual(blank_conn["code"], "INVALID_CONNECTOR")
+        self.assertIsNone(blank_conn["connector"])
+
+        secret_conn = mod.evaluate_sentinel_intent(
+            connector={"secret": "leaked"},  # type: ignore[arg-type]
+            configured_scope="READ_ONLY",
+            requested_action_scope="READ_ONLY",
+            intent_text="Read inbox",
+        )
+        self.assertFalse(secret_conn["allowed"])
+        self.assertIsNone(secret_conn["connector"])
+
+        blank_intent = mod.evaluate_sentinel_intent(
+            connector="gmail",
+            configured_scope="READ_ONLY",
+            requested_action_scope="READ_ONLY",
+            intent_text="   ",
+        )
+        self.assertFalse(blank_intent["allowed"])
+        self.assertEqual(blank_intent["code"], "INVALID_INTENT")
 
     def test_allows_within_scope_and_max_approvals_1(self):
         res = mod.evaluate_sentinel_intent(
@@ -73,9 +117,27 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         )
         self.assertTrue(res["allowed"])
         self.assertEqual(res["code"], "SENTINEL_APPROVED")
+        self.assertEqual(res["approvals_remaining"], 0)
+        self.assertEqual(res["mid_run_approvals_allowed"], 0)
+        self.assertEqual(res["post_run_approvals_allowed"], 0)
 
-    def test_blocks_approval_budget_exceeded(self):
-        for consumed, budget in ((2, 1), (0, 0), (0, 2), (True, 1), (0, True), (-1, 1)):
+    def test_blocks_approval_budget_exceeded_across_scopes(self):
+        class _EvilInt(int):
+            pass
+
+        for scope in ("SEND_OR_MUTATE", "DRAFT_ONLY", "READ_ONLY"):
+            res = mod.evaluate_sentinel_intent(
+                connector="github",
+                configured_scope="SEND_OR_MUTATE",
+                requested_action_scope=scope,
+                intent_text="Second prompt",
+                approvals_consumed=2,
+                max_approvals=1,
+            )
+            self.assertFalse(res["allowed"], scope)
+            self.assertEqual(res["code"], "APPROVAL_BUDGET_EXCEEDED", scope)
+
+        for consumed, budget in ((0, 0), (0, 2), (True, 1), (0, True), (-1, 1), (_EvilInt(1), 1)):
             res = mod.evaluate_sentinel_intent(
                 connector="github",
                 configured_scope="SEND_OR_MUTATE",
@@ -88,16 +150,31 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
             self.assertEqual(res["code"], "APPROVAL_BUDGET_EXCEEDED")
 
     def test_redacts_blind_vault_and_one_time_card(self):
-        # Construct synthetic token dynamically to satisfy check_zero_pii.py static scan.
+        # Construct synthetic tokens dynamically to satisfy check_zero_pii.py static scan.
         fake_gh = "ghp" + "_" + "1234567890abcdefghij"
+        fake_pat = "github_pat" + "_" + "1234567890abcdefghij"
+        fake_aiza = "AIza" + "0123456789abcdef0123456789abcdef012"
         fake_sk = "sk" + "-" + "proj_1234567890abcdef"
+        fake_sk_live = "sk" + "_" + "live_1234567890abcdef"
+        card_dash = "-".join(("4111", "1111", "1111", "1111"))
+        card_nbsp = "\u00a0".join(("4111", "1111", "1111", "1111"))
+        card_amex = "3782-822463-10005"
+        card_19 = "6011" + "111111111111111"
         res = mod.redact_blind_vault_and_payment_tokens(
-            f"card 4111-1111-1111-1111 tok {fake_gh} key {fake_sk} auth bearer abcdefghijklmnop disk-1234567890abcdef"
+            f"card_{card_dash} nbsp {card_nbsp} amex {card_amex} p19 {card_19} "
+            f"tok {fake_gh} pat {fake_pat} g {fake_aiza} key_{fake_sk} st {fake_sk_live} "
+            "auth Be\u200barer 0123456789abcdef+TAILPART== disk-1234567890abcdef"
         )
-        self.assertEqual(res["redactions"], 4)
-        self.assertNotIn("4111-1111", res["redacted_text"])
+        self.assertEqual(res["redactions"], 10)
+        self.assertNotIn("TAILPART", res["redacted_text"])
+        self.assertNotIn("4111", res["redacted_text"])
+        self.assertNotIn("3782", res["redacted_text"])
+        self.assertNotIn("6011", res["redacted_text"])
         self.assertNotIn(fake_gh, res["redacted_text"])
+        self.assertNotIn(fake_pat, res["redacted_text"])
+        self.assertNotIn(fake_aiza, res["redacted_text"])
         self.assertNotIn(fake_sk, res["redacted_text"])
+        self.assertNotIn(fake_sk_live, res["redacted_text"])
         self.assertIn("disk-1234567890abcdef", res["redacted_text"])
 
         with self.assertRaises(TypeError):
@@ -108,42 +185,72 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         self.assertEqual(held["status"], "AWAITING_OWNER_APPROVAL")
         self.assertFalse(held["execute"])
 
-        truthy = mod.gate_scheduled_action(
-            action_id="a1",
+        for bad_flag in ("false", 1, None):
+            truthy = mod.gate_scheduled_action(
+                action_id="a1",
+                scheduled_iso="2026-12-28T10:00:00Z",
+                owner_confirmed=bad_flag,  # type: ignore[arg-type]
+            )
+            self.assertEqual(truthy["status"], "AWAITING_OWNER_APPROVAL")
+            self.assertFalse(truthy["execute"])
+
+        for bad_iso in ("2026-12-28T10:00:00", "20261228T100000Z", "2026-12-28T10:00:00+0200", 123):
+            invalid = mod.gate_scheduled_action(
+                action_id="a1",
+                scheduled_iso=bad_iso,  # type: ignore[arg-type]
+                owner_confirmed=True,
+            )
+            self.assertEqual(invalid["status"], "INVALID_SCHEDULED_ACTION")
+            self.assertFalse(invalid["execute"])
+            self.assertIsNone(invalid["scheduled_iso"])
+
+        bad_id = mod.gate_scheduled_action(
+            action_id={"tok": "secret"},  # type: ignore[arg-type]
             scheduled_iso="2026-12-28T10:00:00Z",
-            owner_confirmed="false",  # type: ignore[arg-type]
+            owner_confirmed=True,
         )
-        self.assertEqual(truthy["status"], "AWAITING_OWNER_APPROVAL")
-        self.assertFalse(truthy["execute"])
+        self.assertEqual(bad_id["status"], "INVALID_SCHEDULED_ACTION")
+        self.assertIsNone(bad_id["action_id"])
 
-        naive = mod.gate_scheduled_action(action_id="a1", scheduled_iso="2026-12-28T10:00:00", owner_confirmed=True)
-        self.assertEqual(naive["status"], "INVALID_SCHEDULED_ACTION")
-        self.assertFalse(naive["execute"])
-
-        confirmed = mod.gate_scheduled_action(action_id="a1", scheduled_iso="2026-12-28T10:00:00Z", owner_confirmed=True)
-        self.assertEqual(confirmed["status"], "CONFIRMED_READY")
-        self.assertTrue(confirmed["execute"])
+        offset_ok = mod.gate_scheduled_action(
+            action_id="a1",
+            scheduled_iso="2026-12-28T10:00:00+02:00",
+            owner_confirmed=True,
+        )
+        self.assertEqual(offset_ok["status"], "CONFIRMED_READY")
+        self.assertTrue(offset_ok["execute"])
 
     def test_ambiguous_target_reference_fail_closed(self):
         amb = mod.check_ambiguous_target_reference("that", [{"name": "Epic A"}, {"name": "Epic B"}])
         self.assertFalse(amb["resolved"])
         self.assertEqual(amb["code"], "AMBIGUOUS_TARGET_REFERENCE")
 
-        deictic_single = mod.check_ambiguous_target_reference("this", [{"name": "this"}])
-        self.assertFalse(deictic_single["resolved"])
-        self.assertEqual(deictic_single["code"], "AMBIGUOUS_TARGET_REFERENCE")
+        for phrase, cands in (
+            ("this", [{"name": "this"}]),
+            ("that.", [{"name": "that.txt"}]),
+            ("th\u200bis", [{"name": "th\u200bis"}]),
+            ("that one", [{"name": "that one doc"}]),
+            ("other", [{"name": "Epic A"}]),
+            ("   ", [{"name": "Epic A"}]),
+            ("PR 2", [{"name": "PR 20"}]),
+            ("none", [{"name": None}, {"name": "Epic B"}]),
+            ("epic a", [{"name": "Epic A"}, {"name": None}]),
+            ("epic a", [{"name": "Epic A"}, "corrupt"]),
+            ("epic", [{"name": "Epic A"}, {"name": "Epic B"}]),
+            (123, [{"name": "123"}]),
+            ("a", "abc"),
+            ("a", bytearray(b"abc")),
+            ("a", memoryview(b"abc")),
+        ):
+            res = mod.check_ambiguous_target_reference(phrase, cands)  # type: ignore[arg-type]
+            self.assertFalse(res["resolved"], (phrase, cands))
+            self.assertEqual(res["code"], "AMBIGUOUS_TARGET_REFERENCE", (phrase, cands))
 
-        non_matching_single = mod.check_ambiguous_target_reference("other", [{"name": "Epic A"}])
-        self.assertFalse(non_matching_single["resolved"])
-        self.assertEqual(non_matching_single["code"], "AMBIGUOUS_TARGET_REFERENCE")
-
-        blank = mod.check_ambiguous_target_reference("   ", [{"name": "Epic A"}])
-        self.assertFalse(blank["resolved"])
-        self.assertEqual(blank["code"], "AMBIGUOUS_TARGET_REFERENCE")
-
-        uniq = mod.check_ambiguous_target_reference("epic  a", [{"name": "Epic A"}, {"name": "Epic B"}])
+        epic_a = {"name": "Epic A"}
+        uniq = mod.check_ambiguous_target_reference("epic  a", [epic_a, {"name": "Epic B"}])
         self.assertTrue(uniq["resolved"])
         self.assertEqual(uniq["code"], "UNIQUE_MATCH")
+        self.assertIsNot(uniq["target"], epic_a)
 
 
 if __name__ == "__main__":

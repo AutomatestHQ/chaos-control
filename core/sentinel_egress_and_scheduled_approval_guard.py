@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 import re
 from typing import Any
+import unicodedata
 
 MAX_APPROVALS: int = 1
 MID_RUN_APPROVALS_ALLOWED: int = 0
@@ -24,33 +25,80 @@ BANNED_AUTO_APPROVE_TOKENS: tuple[str, ...] = (
     "auto_approve_bypass",
     "skip_owner_gate",
 )
-_OBFUSCATION_RE: re.Pattern[str] = re.compile(r"[\s_\-\u200b\u200c\u200d\ufeff]+")
-_BANNED_NORMALIZED: tuple[str, ...] = tuple(_OBFUSCATION_RE.sub("", t) for t in BANNED_AUTO_APPROVE_TOKENS)
-
-DEICTIC_WORDS: frozenset[str] = frozenset({"it", "that", "this", "those", "them", "the same one"})
-SECRET_UI_RE: re.Pattern[str] = re.compile(
-    r"(?:ghp_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|\bsk-[A-Za-z0-9_\-]{16,}"
-    r"|AIza[0-9A-Za-z_\-]{35}"
-    r"|\b(?i:bearer)\s+[A-Za-z0-9._\-]{16,}"
-    r"|\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b)"
+_HOMOGLYPH_MAP: dict[int, str] = str.maketrans({
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0455": "s",
+    "\u0456": "i", "\u04bb": "h", "\u043c": "m", "\u0442": "t",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e",
+    "\u03bc": "m", "\u03c4": "t",
+})
+_NON_ALNUM_RE: re.Pattern[str] = re.compile(r"[^a-z0-9]+")
+_EDGE_NON_ALNUM_RE: re.Pattern[str] = re.compile(r"^[^a-z0-9]+|[^a-z0-9]+$")
+_ISO_AWARE_RE: re.Pattern[str] = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})"
 )
 
 
-def _is_non_bool_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
+def _strip_cf_mn(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text)
+    return "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Cf", "Mn"))
+
+
+def _normalize_compact(text: str) -> str:
+    return _NON_ALNUM_RE.sub("", _strip_cf_mn(text).lower().translate(_HOMOGLYPH_MAP))
+
+
+def _normalize_phrase(text: str) -> str:
+    cleaned = _strip_cf_mn(text).lower().translate(_HOMOGLYPH_MAP)
+    return " ".join(_EDGE_NON_ALNUM_RE.sub("", cleaned).split())
+
+
+_BANNED_NORMALIZED: tuple[str, ...] = tuple(_normalize_compact(t) for t in BANNED_AUTO_APPROVE_TOKENS)
+
+DEICTIC_WORDS: frozenset[str] = frozenset({
+    "it",
+    "that",
+    "this",
+    "those",
+    "them",
+    "these",
+    "that one",
+    "this one",
+    "the one",
+    "same one",
+    "the same one",
+    "the other one",
+    "him",
+    "her",
+})
+_PAN_SEP = r"[\s\u00a0\-\u2010-\u2015\uff0d]+"
+SECRET_UI_RE: re.Pattern[str] = re.compile(
+    r"(?:(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|(?<![A-Za-z0-9])sk[-_](?:(?:live|test|proj|ant)[-_])?[A-Za-z0-9_\-]{16,}"
+    r"|AIza[0-9A-Za-z_\-]{35}"
+    r"|(?<![A-Za-z0-9])(?i:bearer|basic)\s+[A-Za-z0-9._\-+/=~]{16,}"
+    rf"|(?<!\d)\d{{4}}(?:{_PAN_SEP}\d{{4}}){{3}}(?!\d)"
+    rf"|(?<!\d)\d{{4}}{_PAN_SEP}\d{{6}}{_PAN_SEP}\d{{5}}(?!\d)"
+    r"|(?<!\d)\d{13,19}(?!\d))"
+)
+
+
+def _is_strict_int(val: Any) -> bool:
+    return type(val) is int
 
 
 def _is_valid_iso_aware(value: str) -> bool:
     s = value.strip()
-    if s.endswith("Z") or s.endswith("z"):
+    if not _ISO_AWARE_RE.fullmatch(s):
+        return False
+    if s.endswith(("Z", "z")):
         s = s[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(s)
     except ValueError:
         return False
-    return dt.tzinfo is not None
+    return dt.utcoffset() is not None
 
 
 def evaluate_sentinel_intent(
@@ -62,15 +110,20 @@ def evaluate_sentinel_intent(
     approvals_consumed: int = 0,
     max_approvals: int = MAX_APPROVALS,
 ) -> dict[str, Any]:
+    """Evaluate a connector intent under MAX_APPROVALS=1 (mid/post-run approvals forbidden).
+
+    `approvals_consumed` counts total approvals including the current upfront approval.
+    """
     if not isinstance(connector, str) or not connector.strip():
-        return {"allowed": False, "code": "INVALID_CONNECTOR", "connector": connector}
+        return {"allowed": False, "code": "INVALID_CONNECTOR", "connector": None}
     conn = connector.strip()
-    if not isinstance(intent_text, str):
+    if any(tok in _normalize_compact(conn) for tok in _BANNED_NORMALIZED):
+        return {"allowed": False, "code": "AUTO_APPROVE_BYPASS_FORBIDDEN", "connector": conn}
+    if not isinstance(intent_text, str) or not intent_text.strip():
         return {"allowed": False, "code": "INVALID_INTENT", "connector": conn}
-    normalized = _OBFUSCATION_RE.sub("", intent_text.lower())
-    for tok in _BANNED_NORMALIZED:
-        if tok in normalized:
-            return {"allowed": False, "code": "AUTO_APPROVE_BYPASS_FORBIDDEN", "connector": conn}
+    normalized = _normalize_compact(intent_text)
+    if any(tok in normalized for tok in _BANNED_NORMALIZED):
+        return {"allowed": False, "code": "AUTO_APPROVE_BYPASS_FORBIDDEN", "connector": conn}
     if (
         not isinstance(configured_scope, str)
         or not isinstance(requested_action_scope, str)
@@ -90,22 +143,32 @@ def evaluate_sentinel_intent(
             "requested": requested_action_scope,
         }
     if (
-        not _is_non_bool_int(approvals_consumed)
-        or not _is_non_bool_int(max_approvals)
+        not _is_strict_int(approvals_consumed)
+        or not _is_strict_int(max_approvals)
         or approvals_consumed < 0
         or max_approvals < 0
         or max_approvals > MAX_APPROVALS
+        or approvals_consumed > max_approvals
     ):
         return {"allowed": False, "code": "APPROVAL_BUDGET_EXCEEDED", "max_approvals": MAX_APPROVALS}
-    if requested_action_scope == "SEND_OR_MUTATE" and (max_approvals < 1 or approvals_consumed > max_approvals):
+    if requested_action_scope == "SEND_OR_MUTATE" and max_approvals < 1:
         return {"allowed": False, "code": "APPROVAL_BUDGET_EXCEEDED", "max_approvals": max_approvals}
-    return {"allowed": True, "code": "SENTINEL_APPROVED", "connector": conn, "scope": requested_action_scope}
+    return {
+        "allowed": True,
+        "code": "SENTINEL_APPROVED",
+        "connector": conn,
+        "scope": requested_action_scope,
+        "approvals_remaining": max_approvals - approvals_consumed,
+        "mid_run_approvals_allowed": MID_RUN_APPROVALS_ALLOWED,
+        "post_run_approvals_allowed": POST_RUN_APPROVALS_ALLOWED,
+    }
 
 
 def redact_blind_vault_and_payment_tokens(ui_tree_text: str) -> dict[str, Any]:
     if not isinstance(ui_tree_text, str):
         raise TypeError("ui_tree_text must be a string")
-    redacted, count = SECRET_UI_RE.subn("[REDACTED_BY_SENTINEL]", ui_tree_text)
+    cleaned = "".join(ch for ch in ui_tree_text if unicodedata.category(ch) != "Cf")
+    redacted, count = SECRET_UI_RE.subn("[REDACTED_BY_SENTINEL]", cleaned)
     return {"redacted_text": redacted, "redactions": count}
 
 
@@ -122,8 +185,8 @@ def gate_scheduled_action(
         or not _is_valid_iso_aware(scheduled_iso)
     ):
         return {
-            "action_id": action_id,
-            "scheduled_iso": scheduled_iso,
+            "action_id": action_id.strip() if isinstance(action_id, str) and action_id.strip() else None,
+            "scheduled_iso": None,
             "status": "INVALID_SCHEDULED_ACTION",
             "execute": False,
         }
@@ -148,7 +211,7 @@ def check_ambiguous_target_reference(
 ) -> dict[str, Any]:
     if (
         not isinstance(reference_phrase, str)
-        or isinstance(candidates, (str, bytes))
+        or isinstance(candidates, (str, bytes, bytearray, memoryview))
         or not isinstance(candidates, Sequence)
     ):
         return {
@@ -156,20 +219,27 @@ def check_ambiguous_target_reference(
             "code": "AMBIGUOUS_TARGET_REFERENCE",
             "candidate_count": 0,
         }
-    norm = " ".join(reference_phrase.strip().lower().split())
+    norm = _normalize_phrase(reference_phrase)
     if not norm or norm in DEICTIC_WORDS:
         return {
             "resolved": False,
             "code": "AMBIGUOUS_TARGET_REFERENCE",
             "candidate_count": len(candidates),
         }
-    matches = [
-        c for c in candidates
-        if isinstance(c, Mapping)
-        and norm in " ".join(str(c.get("name", "")).strip().lower().split())
-    ]
+    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(norm)}(?![a-z0-9])")
+    matches: list[Mapping[str, Any]] = []
+    for cand in candidates:
+        if not isinstance(cand, Mapping) or not isinstance(cand.get("name"), str):
+            return {
+                "resolved": False,
+                "code": "AMBIGUOUS_TARGET_REFERENCE",
+                "candidate_count": len(candidates),
+            }
+        cname = _normalize_phrase(cand["name"])
+        if cname and pattern.search(cname):
+            matches.append(cand)
     if len(matches) == 1:
-        return {"resolved": True, "target": matches[0], "code": "UNIQUE_MATCH"}
+        return {"resolved": True, "target": dict(matches[0]), "code": "UNIQUE_MATCH"}
     return {
         "resolved": False,
         "code": "AMBIGUOUS_TARGET_REFERENCE",
