@@ -159,6 +159,7 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/cross_os_media_input_bridge.py",
     "core/kmp_shared_ui_shell_contract.py",
     "core/fleet_sync_clipboard_and_vault_plane.py",
+    "core/kid_game_sandbox_and_playtest_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

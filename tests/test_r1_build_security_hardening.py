@@ -171,7 +171,7 @@ class BuildApkHardeningTests(unittest.TestCase):
             "elif args and args[0] == 'link':\n"
             "    out = args[args.index('-o') + 1]\n"
             "    with zipfile.ZipFile(out, 'w') as zf:\n"
-            "        zf.writestr('AndroidManifest.xml', b'xml')\n",
+            "        zf.writestr(zipfile.ZipInfo('AndroidManifest.xml', (2024, 1, 1, 0, 0, 0)), b'xml')\n",
         )
         _write_exec(
             path_bin / "javac",
@@ -386,10 +386,23 @@ class BuildApkHardeningTests(unittest.TestCase):
             calls_path = fx["log_dir"] / "apksigner_calls.jsonl"
             apksigner_spy = (
                 "#!/usr/bin/env python3\n"
-                "import json, os, pathlib, sys\n"
+                "import json, os, pathlib, signal, stat, sys, time\n"
                 "args = sys.argv[1:]\n"
+                "ks_mode = None\n"
+                "ks_arg = ''\n"
+                "if '--ks' in args:\n"
+                "    ks_arg = args[args.index('--ks') + 1]\n"
+                "    try:\n"
+                "        ks_mode = stat.S_IMODE(os.stat(ks_arg).st_mode)\n"
+                "    except OSError:\n"
+                "        ks_mode = None\n"
                 f"with open({str(calls_path)!r}, 'a', encoding='utf-8') as fh:\n"
-                "    fh.write(json.dumps({'args': args, 'has_pass': bool(os.environ.get('SIGNING_KS_PASS'))}) + '\\n')\n"
+                "    fh.write(json.dumps({'args': args, 'ks_arg': ks_arg, 'ks_mode': ks_mode, 'has_pass': bool(os.environ.get('SIGNING_KS_PASS'))}) + '\\n')\n"
+                "if os.environ.get('FAKE_APKSIGNER_FAIL') == '1':\n"
+                "    sys.exit(7)\n"
+                "if os.environ.get('FAKE_APKSIGNER_SIGTERM') == '1':\n"
+                "    os.kill(os.getppid(), signal.SIGTERM)\n"
+                "    time.sleep(0.5)\n"
                 "if '--out' in args:\n"
                 "    pathlib.Path(args[args.index('--out') + 1]).write_bytes(b'signed-apk')\n"
             )
@@ -415,6 +428,7 @@ class BuildApkHardeningTests(unittest.TestCase):
             base_env.pop("SIGNING_P12_PATH", None)
             base_env.pop("SIGNING_KS_PASS", None)
             base_env.pop("SIGNING_KS_ALIAS", None)
+            base_env.pop("JAVA_HOME", None)
             base_env["XDG_CONFIG_HOME"] = str(xdg)
             base_env["ANDROID_BUILD_TOOLS_DIR"] = str(fx["bt_dir"])
             base_env["ANDROID_PLATFORM_JAR"] = str(fx["plat_jar"])
@@ -431,16 +445,36 @@ class BuildApkHardeningTests(unittest.TestCase):
             self.assertIn("sign", calls[0]["args"])
             self.assertIn("cc-test", calls[0]["args"])
             self.assertTrue(calls[0]["has_pass"])
+            self.assertTrue(calls[0]["ks_arg"].startswith(str(fx["build_dir"]) + os.sep))
+            self.assertEqual(calls[0]["ks_mode"], 0o400)
+            self.assertFalse(Path(calls[0]["ks_arg"]).exists())
+            self.assertEqual(list(fx["build_dir"].glob(".signing-p12-*.p12")), [])
             self.assertEqual(calls[1]["args"][0], "-J-enable-native-access=ALL-UNNAMED")
             self.assertIn("verify", calls[1]["args"])
             self.assertIn("--min-sdk-version", calls[1]["args"])
             self.assertFalse(calls[1]["has_pass"])
 
-            # Half-set env (either var alone, or alias alone) must fail closed without mixing canonical secrets.
+            # apksigner CalledProcessError propagates nonzero exit and still unlinks staged p12.
+            env_fail = dict(base_env)
+            env_fail["FAKE_APKSIGNER_FAIL"] = "1"
+            p_fail = subprocess.run(["bash", str(fx["script"])], env=env_fail, capture_output=True, text=True)
+            self.assertEqual(p_fail.returncode, 7)
+            self.assertEqual(list(fx["build_dir"].glob(".signing-p12-*.p12")), [])
+
+            # SIGTERM during apksigner triggers finally unlink of staged p12.
+            env_term = dict(base_env)
+            env_term["FAKE_APKSIGNER_SIGTERM"] = "1"
+            p_term = subprocess.run(["bash", str(fx["script"])], env=env_term, capture_output=True, text=True)
+            self.assertEqual(p_term.returncode, 143)
+            self.assertEqual(list(fx["build_dir"].glob(".signing-p12-*.p12")), [])
+
+            # Half-set env (either var alone, or alias alone) and bad explicit alias must fail closed.
             for env_patch, expected_err in (
                 ({"SIGNING_P12_PATH": str(p12)}, "SIGNING_KS_PASS is required"),
                 ({"SIGNING_KS_PASS": "explicit-pass"}, "SIGNING_P12_PATH is required"),
                 ({"SIGNING_KS_ALIAS": "stale-alias"}, "SIGNING_KS_ALIAS requires explicit"),
+                ({"SIGNING_P12_PATH": str(p12), "SIGNING_KS_PASS": "explicit-pass", "SIGNING_KS_ALIAS": "--evil"}, "Invalid SIGNING_KS_ALIAS"),
+                ({"SIGNING_P12_PATH": str(p12), "SIGNING_KS_PASS": "explicit-pass", "SIGNING_KS_ALIAS": "a\nb"}, "Invalid SIGNING_KS_ALIAS"),
             ):
                 env_bad = dict(base_env)
                 env_bad.update(env_patch)
@@ -449,16 +483,32 @@ class BuildApkHardeningTests(unittest.TestCase):
                 self.assertIn(expected_err, p_bad.stderr)
                 self.assertNotIn(secret_val, p_bad.stderr)
 
-            # Relative XDG_CONFIG_HOME is ignored (falls back to HOME); unset HOME with no XDG fails cleanly.
-            env_rel = dict(base_env)
-            env_rel["XDG_CONFIG_HOME"] = "relative-xdg"
-            env_rel.pop("HOME", None)
-            p_rel = subprocess.run(["bash", str(fx["script"])], env=env_rel, capture_output=True, text=True)
-            self.assertNotEqual(p_rel.returncode, 0)
-            self.assertIn("no absolute XDG_CONFIG_HOME or HOME available", p_rel.stderr)
-            self.assertNotIn("unbound variable", p_rel.stderr)
+            # Relative XDG_CONFIG_HOME is ignored and relative HOME is rejected cleanly.
+            for bad_home in (None, "relative-home"):
+                env_rel = dict(base_env)
+                env_rel["XDG_CONFIG_HOME"] = "relative-xdg"
+                if bad_home is None:
+                    env_rel.pop("HOME", None)
+                else:
+                    env_rel["HOME"] = bad_home
+                p_rel = subprocess.run(["bash", str(fx["script"])], env=env_rel, capture_output=True, text=True)
+                self.assertNotEqual(p_rel.returncode, 0)
+                self.assertIn("no absolute XDG_CONFIG_HOME or HOME available", p_rel.stderr)
+                self.assertNotIn("unbound variable", p_rel.stderr)
 
-            # Insecure 0755 dir and 0644 file permissions must fail closed.
+            # Insecure 0775 parent_dir, 0775 ancestor xdg, 0755 sec_dir, and 0644 file permissions fail closed.
+            sec_dir.parent.chmod(0o775)
+            p_pperm = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_pperm.returncode, 0)
+            self.assertIn("Insecure writable permissions", p_pperm.stderr)
+            sec_dir.parent.chmod(0o755)
+
+            xdg.chmod(0o775)
+            p_aperm = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_aperm.returncode, 0)
+            self.assertIn("Insecure writable permissions", p_aperm.stderr)
+            xdg.chmod(0o755)
+
             sec_dir.chmod(0o755)
             p_dperm = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
             self.assertNotEqual(p_dperm.returncode, 0)
@@ -472,37 +522,134 @@ class BuildApkHardeningTests(unittest.TestCase):
             self.assertNotIn(secret_val, p_perm.stderr)
             meta.chmod(0o600)
 
-            # Duplicate JSON key and dash-prefixed alias must fail closed.
-            meta.write_text('{"keystore_password": "a", "keystore_password": "b"}', encoding="utf-8")
-            p_dup = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
-            self.assertNotEqual(p_dup.returncode, 0)
-            self.assertIn("Duplicate JSON key", p_dup.stderr)
-            meta.write_text(json.dumps({"keystore_password": secret_val, "key_alias": "--evil"}), encoding="utf-8")
-            p_alias = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
-            self.assertNotEqual(p_alias.returncode, 0)
-            self.assertIn("Invalid key_alias", p_alias.stderr)
-            self.assertNotIn(secret_val, p_alias.stderr)
+            # Duplicate JSON key, NaN, conflicting key_alias+alias, ctl chars in pwd/alias, and dash-prefixed alias fail closed.
+            for bad_meta, expected_err in (
+                ('{"keystore_password": "a", "keystore_password": "b"}', "Duplicate JSON key"),
+                ('{"keystore_password": "a", "x": NaN}', "Non-finite JSON constant"),
+                (json.dumps({"keystore_password": secret_val, "key_alias": "a", "alias": "b"}), "Conflicting key_alias and alias"),
+                (json.dumps({"keystore_password": "a\x00b", "key_alias": "cc-test"}), "Missing or invalid keystore_password"),
+                (json.dumps({"keystore_password": secret_val, "key_alias": "cc\ntest"}), "Invalid key_alias"),
+                (json.dumps({"keystore_password": secret_val, "key_alias": "--evil"}), "Invalid key_alias"),
+            ):
+                meta.write_text(bad_meta, encoding="utf-8")
+                meta.chmod(0o600)
+                p_meta = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+                self.assertNotEqual(p_meta.returncode, 0)
+                self.assertIn(expected_err, p_meta.stderr)
+                self.assertNotIn(secret_val, p_meta.stderr)
             meta.write_text(json.dumps({"keystore_password": secret_val, "key_alias": "cc-test"}), encoding="utf-8")
             meta.chmod(0o600)
 
-            # JDK 17 must omit -J-enable-native-access=ALL-UNNAMED.
+            # $JAVA_HOME/bin/java takes precedence over PATH java.
             calls_path.unlink()
+            jh_dir = root / "jdk25" / "bin"
+            jh_dir.mkdir(parents=True)
+            jh_java = jh_dir / "java"
+            jh_java.write_text("#!/bin/sh\necho 'openjdk version \"25.0.5\"' >&2\n", encoding="utf-8")
+            jh_java.chmod(0o755)
             java_stub.write_text("#!/bin/sh\necho 'Picked up JAVA_TOOL_OPTIONS: -Xmx1g' >&2\necho 'openjdk version \"17.0.12\"' >&2\n", encoding="utf-8")
             java_stub.chmod(0o755)
+            env_jh = dict(base_env)
+            env_jh["JAVA_HOME"] = str(root / "jdk25")
+            p_jh = subprocess.run(["bash", str(fx["script"])], env=env_jh, capture_output=True, text=True)
+            self.assertEqual(p_jh.returncode, 0, msg=p_jh.stderr)
+            jh_calls = [json.loads(ln) for ln in calls_path.read_text(encoding="utf-8").splitlines()]
+            self.assertIn("-J-enable-native-access=ALL-UNNAMED", jh_calls[0]["args"])
+
+            calls_path.unlink()
             p_jdk17 = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
             self.assertEqual(p_jdk17.returncode, 0, msg=p_jdk17.stderr)
             jdk17_calls = [json.loads(ln) for ln in calls_path.read_text(encoding="utf-8").splitlines()]
             self.assertNotIn("-J-enable-native-access=ALL-UNNAMED", jdk17_calls[0]["args"])
             self.assertNotIn("-J-enable-native-access=ALL-UNNAMED", jdk17_calls[1]["args"])
 
-            # Symlinked metadata must fail closed.
+            # java OSError (absolute JAVA_HOME binary with broken shebang) and mocked TimeoutExpired safely return 0.
+            bad_jh = root / "bad_jdk" / "bin"
+            bad_jh.mkdir(parents=True)
+            bad_jh_java = bad_jh / "java"
+            bad_jh_java.write_text("#!/nonexistent/interp\n", encoding="utf-8")
+            bad_jh_java.chmod(0o755)
+            env_badjava = dict(base_env)
+            env_badjava["JAVA_HOME"] = str(root / "bad_jdk")
+            calls_path.unlink()
+            p_badjava = subprocess.run(["bash", str(fx["script"])], env=env_badjava, capture_output=True, text=True)
+            self.assertEqual(p_badjava.returncode, 0, msg=p_badjava.stderr)
+            badjava_calls = [json.loads(ln) for ln in calls_path.read_text(encoding="utf-8").splitlines()]
+            self.assertNotIn("-J-enable-native-access=ALL-UNNAMED", badjava_calls[0]["args"])
+
+            script_src = fx["script"].read_text(encoding="utf-8")
+            self.assertLess(script_src.index("if detect_jdk_major() >= 24:"), script_src.index("staged_build_dfd, staged_leaf_name, ks_path = _stage_verified_p12"))
+            self.assertLess(script_src.index("prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)"), script_src.index("staged_build_dfd, staged_leaf_name, ks_path = _stage_verified_p12"))
+            fn_match = re.search(r"(def detect_jdk_major\(\) -> int:\n(?:    .*\n|\n)+)", script_src)
+            assert fn_match is not None
+            ns: dict[str, object] = {"os": os, "re": re, "Path": Path, "subprocess": subprocess}
+            exec(fn_match.group(1), ns)
+            det = ns["detect_jdk_major"]
+            with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("java", 15)):
+                self.assertEqual(det(), 0)
+            with mock.patch.object(subprocess, "run", side_effect=OSError("boom")):
+                self.assertEqual(det(), 0)
+
+            # Symlinked metadata with missing p12 must surface meta error (not missing p12).
             real_meta = root / "real_meta.json"
             shutil.move(str(meta), str(real_meta))
             meta.symlink_to(real_meta)
+            real_p12_tmp = root / "real_p12_tmp.p12"
+            shutil.move(str(p12), str(real_p12_tmp))
+            p_sym_miss = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_sym_miss.returncode, 0)
+            self.assertIn("Canonical signing auto-load failed", p_sym_miss.stderr)
+            self.assertIn(os.strerror(errno.ELOOP), p_sym_miss.stderr)
+            self.assertNotIn(str(p12), p_sym_miss.stderr)
+            shutil.move(str(real_p12_tmp), str(p12))
+
             p_sym = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
             self.assertNotEqual(p_sym.returncode, 0)
             self.assertIn("Canonical signing auto-load failed", p_sym.stderr)
+            self.assertNotIn("not found", p_sym.stderr)
             self.assertNotIn(secret_val, p_sym.stderr)
+            meta.unlink()
+            shutil.move(str(real_meta), str(meta))
+
+            real_p12 = root / "real_p12.p12"
+            shutil.move(str(p12), str(real_p12))
+            p12.symlink_to(real_p12)
+            p_sym_p12 = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_sym_p12.returncode, 0)
+            self.assertIn("Canonical signing auto-load failed", p_sym_p12.stderr)
+            self.assertNotIn("not found", p_sym_p12.stderr)
+            p12.unlink()
+            shutil.move(str(real_p12), str(p12))
+
+            real_sec_dir = root / "real_sec_dir"
+            shutil.move(str(sec_dir), str(real_sec_dir))
+            sec_dir.symlink_to(real_sec_dir)
+            p_sym_dir = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_sym_dir.returncode, 0)
+            self.assertIn("Canonical signing auto-load failed", p_sym_dir.stderr)
+            self.assertNotIn("not found", p_sym_dir.stderr)
+            sec_dir.unlink()
+            sec_dir.write_text("not-a-dir", encoding="utf-8")
+            p_ndir = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_ndir.returncode, 0)
+            self.assertIn("Canonical signing auto-load failed", p_ndir.stderr)
+            self.assertNotIn("not found", p_ndir.stderr)
+            sec_dir.unlink()
+            shutil.move(str(real_sec_dir), str(sec_dir))
+
+            # Spoofed build-tools symlink (35.0.0 -> 34.0.0) triggers override warning.
+            old_bt = root / "build-tools" / "34.0.0"
+            spoof_bt = root / "spoof" / "build-tools" / "35.0.0"
+            old_bt.mkdir(parents=True)
+            spoof_bt.parent.mkdir(parents=True)
+            for tool in ("aidl", "aapt2", "d8", "zipalign", "apksigner"):
+                shutil.copy2(fx["bt_dir"] / tool, old_bt / tool)
+            spoof_bt.symlink_to(old_bt)
+            env_spoof = dict(base_env)
+            env_spoof["ANDROID_BUILD_TOOLS_DIR"] = str(spoof_bt)
+            p_spoof = subprocess.run(["bash", str(fx["script"]), "--verify-only"], env=env_spoof, capture_output=True, text=True)
+            self.assertEqual(p_spoof.returncode, 0, msg=p_spoof.stderr)
+            self.assertIn("[WARN] Using overridden ANDROID_BUILD_TOOLS_DIR=", p_spoof.stderr)
 
 
 class RelayContainerTests(unittest.TestCase):

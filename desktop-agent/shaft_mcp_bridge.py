@@ -3100,6 +3100,9 @@ class BrowserSessionManager:
         user_data_dir: str | Path | None = None,
         require_self_healing: bool = False,
         require_visual_oculix: bool = False,
+        viewport_width: int | None = None,
+        viewport_height: int | None = None,
+        root_font_scale_pct: int | None = None,
     ) -> dict[str, Any]:
         from browser_bridge import (
             BrowserBridgeError,
@@ -3297,22 +3300,26 @@ class BrowserSessionManager:
                         )
                     )
             if self._worker_adapter is not None:
-                res = self._worker_adapter.call(
-                    "browser.open",
-                    {
-                        "mode": eff_mode,
-                        "headless": self.headless,
-                        "ws_url": clean_attach,
-                        "browser_channel": browser_channel,
-                        "tab_policy": eff_tab_policy,
-                        "profile_name": clean_profile_name,
-                        "allowed_domains": self.allowed_domains,
-                        "prohibited_domains": self.prohibited_domains,
-                        "blocked_apps": sorted(self.blocked_apps),
-                        "allowed_workspace_roots": [str(r) for r in self.allowed_workspace_roots],
-                        "storage_state_path": str(self.storage_state_path) if self.storage_state_path else "",
-                    },
-                )
+                open_params: dict[str, Any] = {
+                    "mode": eff_mode,
+                    "headless": self.headless,
+                    "ws_url": clean_attach,
+                    "browser_channel": browser_channel,
+                    "tab_policy": eff_tab_policy,
+                    "profile_name": clean_profile_name,
+                    "allowed_domains": self.allowed_domains,
+                    "prohibited_domains": self.prohibited_domains,
+                    "blocked_apps": sorted(self.blocked_apps),
+                    "allowed_workspace_roots": [str(r) for r in self.allowed_workspace_roots],
+                    "storage_state_path": str(self.storage_state_path) if self.storage_state_path else "",
+                }
+                if viewport_width is not None:
+                    open_params["viewport_width"] = viewport_width
+                if viewport_height is not None:
+                    open_params["viewport_height"] = viewport_height
+                if root_font_scale_pct is not None:
+                    open_params["root_font_scale_pct"] = root_font_scale_pct
+                res = self._worker_adapter.call("browser.open", open_params)
                 self._backend_kind = "playwright-worker"
                 self.active = True
                 self._owns_browser = eff_mode != "live_attach"
@@ -3331,6 +3338,17 @@ class BrowserSessionManager:
                     "Playwright not available. Run: ./chaos-control browser-setup --install-playwright",
                 ) from exc
             try:
+                try:
+                    for label, raw in (("viewport_width", viewport_width), ("viewport_height", viewport_height), ("root_font_scale_pct", root_font_scale_pct)):
+                        if raw is not None and isinstance(raw, bool):
+                            raise ValueError(f"{label} must be an integer, not bool")
+                    vp = {
+                        "width": max(320, min(3840, int(1440 if viewport_width is None else viewport_width))),
+                        "height": max(320, min(2400, int(900 if viewport_height is None else viewport_height))),
+                    }
+                    inproc_font_scale = max(50, min(200, int(100 if root_font_scale_pct is None else root_font_scale_pct)))
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Invalid viewport/scale parameter: {exc}") from exc
                 loaded_state: dict[str, Any] | None = None
                 if eff_mode == "isolated" and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
                     loaded_state = _load_storage_state_dict(self.storage_state_path)
@@ -3350,7 +3368,7 @@ class BrowserSessionManager:
                         self._context = self._browser.contexts[0]
                         self._owns_context = False
                     else:
-                        self._context = self._browser.new_context(viewport={"width": 1440, "height": 900})
+                        self._context = self._browser.new_context(viewport=dict(vp))
                         self._owns_context = True
                     try:
                         self._browser_cdp = self._browser.new_browser_cdp_session()
@@ -3413,7 +3431,7 @@ class BrowserSessionManager:
                     assert resolved_profile_dir is not None
                     ctx_kwargs: dict[str, Any] = {
                         "headless": self.headless,
-                        "viewport": {"width": 1440, "height": 900},
+                        "viewport": dict(vp),
                     }
                     if self._domain_policy_active():
                         ctx_kwargs["service_workers"] = "block"
@@ -3427,7 +3445,7 @@ class BrowserSessionManager:
                 else:
                     self._browser = self._pw.chromium.launch(headless=self.headless)
                     self._owns_browser = True
-                    ctx_kwargs = {"viewport": {"width": 1440, "height": 900}}
+                    ctx_kwargs = {"viewport": dict(vp)}
                     if loaded_state is not None:
                         ctx_kwargs["storage_state"] = loaded_state
                     if self._domain_policy_active():
@@ -3436,8 +3454,15 @@ class BrowserSessionManager:
                     self._owns_context = True
                     self._page = self._context.new_page()
                     self._owns_page = True
+                if inproc_font_scale != 100 and self._context is not None and eff_mode != "live_attach":
+                    self._context.add_init_script(
+                        f"document.addEventListener('DOMContentLoaded', () => {{ "
+                        f"if (document.documentElement) document.documentElement.style.fontSize = '{int(inproc_font_scale)}%'; }});"
+                    )
                 self._install_worker_domain_guard()
                 self.current_url = str(self._page.url or "about:blank")
+                self._viewport = dict(vp)
+                self._root_font_scale_pct = inproc_font_scale
                 self._backend_kind = "playwright"
                 self.active = True
                 self.last_activity_monotonic = time.monotonic()
@@ -3742,7 +3767,7 @@ class BrowserSessionManager:
             "url": scrub_oauth_url_params(self.current_url),
         }
 
-    def dom_snapshot(self, max_elements: int = 100) -> dict[str, Any]:
+    def dom_snapshot(self, max_elements: int = 100, *, include_layout_qc: bool = False) -> dict[str, Any]:
         bounded = max(10, min(500, int(max_elements)))
         if not self.active and not self.mock_backend:
             raise cc.ChaosSecurityError("BROWSER_NOT_OPEN", "No active browser session")
@@ -3750,7 +3775,10 @@ class BrowserSessionManager:
 
         self.last_activity_monotonic = time.monotonic()
         if self._backend_kind == "playwright-worker" and self._worker_adapter is not None:
-            return self._worker_adapter.call("browser.dom", {"max_elements": bounded})
+            dom_params: dict[str, Any] = {"max_elements": bounded}
+            if include_layout_qc:
+                dom_params["include_layout_qc"] = True
+            return self._worker_adapter.call("browser.dom", dom_params)
         if self._backend_kind == "shaft-mcp" and self.shaft_client is not None:
             adapter = ShaftMcpBrowserAdapter(self.shaft_client, session_name=self.session_name)
             res = adapter.call(
@@ -3790,14 +3818,90 @@ class BrowserSessionManager:
                 }""",
                 bounded,
             )
-            return scrub_sensitive_telemetry({
+            res_doc = {
                 "ok": True,
                 "cmd": "browser.dom",
                 "url": scrub_oauth_url_params(self.current_url),
                 "max_elements": bounded,
                 "elements": elements if isinstance(elements, list) else [],
                 "fields": {},
-            })
+            }
+            if include_layout_qc:
+                raw_qc = self._page.evaluate(
+                    """() => {
+                        const og = {};
+                        let ogCount = 0;
+                        for (const m of document.querySelectorAll('meta[property^="og:"],meta[name^="twitter:"]')) {
+                            if (ogCount >= 24) break;
+                            const k = (m.getAttribute('property') || m.getAttribute('name') || '').slice(0, 128);
+                            if (k && !(k in og)) {
+                                og[k] = (m.getAttribute('content') || '').slice(0, 512);
+                                ogCount += 1;
+                            }
+                        }
+                        const fe = [];
+                        for (const b of document.querySelectorAll('.fe-block')) {
+                            if (fe.length >= 64) break;
+                            const r = b.getBoundingClientRect();
+                            fe.push({id: (b.id || '').slice(0, 128), w: r.width, h: r.height, ratio: window.innerWidth ? r.width / window.innerWidth : 0});
+                        }
+                        const docEl = document.documentElement;
+                        return {document_title: (document.title || '').slice(0, 512), dir: docEl?.dir || '', og_meta: og,
+                                viewport: {w: window.innerWidth, h: window.innerHeight}, scroll_width: docEl?.scrollWidth || 0, fe_blocks: fe};
+                    }"""
+                )
+                if isinstance(raw_qc, dict):
+                    raw_qc = dict(raw_qc)
+                    if isinstance(raw_qc.get("og_meta"), dict):
+                        cleaned_og: dict[str, str] = {}
+                        for idx, (k, v) in enumerate(raw_qc["og_meta"].items()):
+                            if idx >= 24:
+                                break
+                            ck = str(k)[:128]
+                            cv = str(v)[:512]
+                            if ck.lower().endswith("url") or cv.lstrip().lower().startswith(("http://", "https://")):
+                                cv = scrub_oauth_url_params(cv)
+                            cleaned_og[ck] = cv
+                        raw_qc["og_meta"] = cleaned_og
+                    if isinstance(raw_qc.get("fe_blocks"), list):
+                        cleaned_fe: list[dict[str, Any]] = []
+                        for item in raw_qc["fe_blocks"][:64]:
+                            if isinstance(item, dict):
+                                cleaned_fe.append({
+                                    "id": str(item.get("id") or "")[:128],
+                                    "w": item.get("w", 0),
+                                    "h": item.get("h", 0),
+                                    "ratio": item.get("ratio", 0),
+                                })
+                        raw_qc["fe_blocks"] = cleaned_fe
+                    if "dir" in raw_qc:
+                        raw_qc["dir"] = str(raw_qc["dir"])[:32]
+                    if "document_title" in raw_qc:
+                        ct = str(raw_qc["document_title"])[:512]
+                        raw_qc["document_title"] = scrub_oauth_url_params(ct) if "://" in ct else ct
+                res_doc["layout_qc"] = raw_qc
+            out_doc = scrub_sensitive_telemetry(res_doc)
+            encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            max_dom_bytes = 48 * 1024
+            if len(encoded) > max_dom_bytes and isinstance(out_doc.get("elements"), list):
+                while len(encoded) > max_dom_bytes and out_doc["elements"]:
+                    out_doc["elements"].pop()
+                    out_doc["truncated"] = True
+                    encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if len(encoded) > max_dom_bytes and isinstance(out_doc.get("layout_qc"), dict):
+                qc = out_doc["layout_qc"]
+                if isinstance(qc.get("fe_blocks"), list):
+                    while len(encoded) > max_dom_bytes and qc["fe_blocks"]:
+                        qc["fe_blocks"].pop()
+                        out_doc["truncated"] = True
+                        encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                if isinstance(qc.get("og_meta"), dict):
+                    while len(encoded) > max_dom_bytes and qc["og_meta"]:
+                        last_k = next(reversed(qc["og_meta"]))
+                        qc["og_meta"].pop(last_k, None)
+                        out_doc["truncated"] = True
+                        encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            return out_doc
         if self._backend_kind == "shaft-cli":
             dom_res = self._run_shaft_cli(
                 [
@@ -4388,7 +4492,7 @@ class BrowserSessionManager:
             if self._backend_kind == "playwright" and self._browser is not None and self.mode == "isolated":
                 # Create new context+page and install domain guards BEFORE closing old ones so failure preserves active session.
                 ctx_kwargs: dict[str, Any] = {
-                    "viewport": {"width": 1440, "height": 900},
+                    "viewport": dict(getattr(self, "_viewport", {"width": 1440, "height": 900})),
                     "storage_state": state_doc,
                 }
                 if self._domain_policy_active():
@@ -4406,6 +4510,12 @@ class BrowserSessionManager:
                     self._page = new_page
                     self._worker_guard_cdp = None
                     self._worker_guard_cdps = []
+                    cur_font_scale = int(getattr(self, "_root_font_scale_pct", 100))
+                    if cur_font_scale != 100 and self._context is not None and self.mode != "live_attach":
+                        self._context.add_init_script(
+                            f"document.addEventListener('DOMContentLoaded', () => {{ "
+                            f"if (document.documentElement) document.documentElement.style.fontSize = '{cur_font_scale}%'; }});"
+                        )
                     self._install_worker_domain_guard()
                 except Exception:
                     for cdp_sess in list(self._worker_guard_cdps):
@@ -6024,7 +6134,10 @@ class DesktopBatchExecutor:
             )
             return scrub_sensitive_telemetry(res)
         if cmd == "browser.open":
-            blk = self._blocked_app_response(cmd, step)
+            clean_attach = str(step.get("ws_url") or step.get("attach_url") or "").strip()
+            eff_mode = str(step.get("mode") or "").strip().lower() or ("live_attach" if clean_attach else "isolated")
+            is_headless_bg = (step.get("headless", True) is True) and eff_mode != "live_attach"
+            blk = self._blocked_app_response(cmd, step, check_live=not is_headless_bg)
             if blk is not None:
                 return blk
             self.browser.blocked_apps = self.blocked_apps
@@ -6043,6 +6156,9 @@ class DesktopBatchExecutor:
                 session_name=str(step.get("session_name", "")),
                 require_self_healing=bool(step.get("require_self_healing", False)),
                 require_visual_oculix=bool(step.get("require_visual_oculix", False)),
+                viewport_width=step.get("viewport_width"),
+                viewport_height=step.get("viewport_height"),
+                root_font_scale_pct=step.get("root_font_scale_pct"),
             )
         if cmd == "browser.tabs":
             blk = self._blocked_app_response(cmd, step)
@@ -6067,7 +6183,10 @@ class DesktopBatchExecutor:
                 return blk
             self.browser._has_lease = self._batch_preauthorized
             return wrap_untrusted_screen_content(
-                self.browser.dom_snapshot(int(step.get("max_elements", step.get("max_nodes", 100)))),
+                self.browser.dom_snapshot(
+                    int(step.get("max_elements", step.get("max_nodes", 100))),
+                    include_layout_qc=bool(step.get("include_layout_qc", False)),
+                ),
                 content_origin="browser_dom",
             )
         if cmd == "browser.act":
@@ -6161,6 +6280,8 @@ class DesktopBatchExecutor:
                 raise cc.ChaosSecurityError("IGNORE_DENIED", "File path is ignored or escapes the workspace")
             path = Path(confined["path"])
             if cmd == "file.read":
+                if not os.path.lexists(path):
+                    raise cc.ChaosSecurityError("FILE_NOT_FOUND", "Confined file does not exist")
                 raw = read_regular_file(path, limit=65_536)
                 if raw is None:
                     raise cc.ChaosSecurityError("FILE_UNREADABLE", "File could not be read")
@@ -6200,7 +6321,7 @@ class DesktopBatchExecutor:
                 return blk
             return self.browser.close_session()
         if cmd == "cli.exec_scoped":
-            blk = self._blocked_app_response(cmd, step)
+            blk = self._blocked_app_response(cmd, step, check_live=False)
             if blk is not None:
                 return blk
             acp_profile = self._acp_profile_for_argv(step.get("argv"))

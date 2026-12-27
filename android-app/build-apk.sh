@@ -618,13 +618,15 @@ OUT_APK="${OUTPUT_APK_PATH:-$BUILD_DIR/chaos-control-v${APP_VERSION}.apk}"
 CANONICAL_SECRETS_DIR=""
 if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
   CANONICAL_SECRETS_DIR="${XDG_CONFIG_HOME%/}/chaos-control/.secrets"
-elif [[ -n "${HOME:-}" ]]; then
+elif [[ "${HOME:-}" == /* ]]; then
   CANONICAL_SECRETS_DIR="${HOME%/}/.config/chaos-control/.secrets"
 fi
-python3 - "$APKSIGNER_BIN" "$OUT_APK" "$BUILD_DIR/aligned.apk" "$CANONICAL_SECRETS_DIR" <<'PY'
+python3 - "$APKSIGNER_BIN" "$OUT_APK" "$BUILD_DIR/aligned.apk" "$CANONICAL_SECRETS_DIR" "$BUILD_DIR" <<'PY'
 import json
 import os
 import re
+import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -634,6 +636,7 @@ apksigner_bin = sys.argv[1]
 out_apk = sys.argv[2]
 aligned_apk = sys.argv[3]
 canonical_dir_raw = sys.argv[4]
+build_dir_raw = sys.argv[5]
 
 o_nofollow = getattr(os, "O_NOFOLLOW", 0)
 o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -641,9 +644,19 @@ o_cloexec = getattr(os, "O_CLOEXEC", 0)
 o_directory = getattr(os, "O_DIRECTORY", 0)
 
 
+def _has_ctl_or_nul(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def detect_jdk_major() -> int:
+    java_home = os.environ.get("JAVA_HOME", "")
+    java_bin = "java"
+    if java_home:
+        cand = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")
+        if cand.is_absolute() and cand.is_file() and os.access(cand, os.X_OK):
+            java_bin = str(cand)
     try:
-        proc = subprocess.run(["java", "-version"], capture_output=True, text=True, check=False, timeout=15)
+        proc = subprocess.run([java_bin, "-version"], capture_output=True, text=True, check=False, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return 0
     raw = (proc.stderr or "") + "\n" + (proc.stdout or "")
@@ -678,12 +691,61 @@ def _check_owner(st: os.stat_result, label: object) -> None:
         raise ValueError(f"Unexpected owner uid {st.st_uid} on {label} (expected {os.geteuid()})")
 
 
+def _open_verified_canonical_dir(canonical_dir: Path) -> int:
+    if not canonical_dir.is_absolute():
+        raise ValueError(f"Canonical secrets directory must be absolute: {canonical_dir}")
+    parts = [p for p in canonical_dir.parts if p not in ("", "/")]
+    if len(parts) < 2 or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Invalid canonical secrets directory: {canonical_dir}")
+    if os.name != "posix":
+        return os.open(canonical_dir, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+    cur_fd = os.open("/", os.O_RDONLY | o_directory | o_cloexec)
+    cur_path = Path("/")
+    try:
+        cst = os.fstat(cur_fd)
+        cmode = stat.S_IMODE(cst.st_mode)
+        if hasattr(os, "geteuid") and cst.st_uid not in (0, os.geteuid()):
+            raise ValueError(f"Unexpected owner uid {cst.st_uid} on /")
+        if (cmode & 0o022) and not (cst.st_uid == 0 and (cmode & stat.S_ISVTX)):
+            raise ValueError(f"Insecure writable permissions {oct(cmode)} on /")
+        for idx, part in enumerate(parts):
+            cur_path = cur_path / part
+            nxt_fd = os.open(part, os.O_RDONLY | o_directory | o_nofollow | o_cloexec, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Not a directory: {cur_path}")
+            mode = stat.S_IMODE(st.st_mode)
+            if idx == len(parts) - 1:
+                _check_owner(st, cur_path)
+                if mode & 0o077:
+                    raise ValueError(
+                        f"Insecure permissions {oct(mode)} on {cur_path}; run chmod 700 {cur_path}"
+                    )
+            elif idx == len(parts) - 2:
+                _check_owner(st, cur_path)
+                if mode & 0o022:
+                    raise ValueError(f"Insecure writable permissions {oct(mode)} on {cur_path}")
+            else:
+                if hasattr(os, "geteuid") and st.st_uid not in (0, os.geteuid()):
+                    raise ValueError(f"Unexpected owner uid {st.st_uid} on {cur_path}")
+                if (mode & 0o022) and not (st.st_uid == 0 and (mode & stat.S_ISVTX)):
+                    raise ValueError(f"Insecure writable permissions {oct(mode)} on {cur_path}")
+        out_fd = cur_fd
+        cur_fd = -1
+        return out_fd
+    finally:
+        if cur_fd >= 0:
+            os.close(cur_fd)
+
+
 def check_private_regular(
     leaf_name: str,
     *,
     dir_fd: int,
     display_path: Path,
-    max_bytes: int | None = None,
+    max_bytes: int,
 ) -> bytes:
     fd = os.open(leaf_name, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec, dir_fd=dir_fd)
     try:
@@ -695,8 +757,6 @@ def check_private_regular(
             raise ValueError(
                 f"Insecure permissions {oct(stat.S_IMODE(st.st_mode))} on {display_path}; run chmod 600 {display_path}"
             )
-        if max_bytes is None:
-            return b""
         if st.st_size > max_bytes:
             raise ValueError(f"File exceeds {max_bytes} bytes: {display_path}")
         chunks: list[bytes] = []
@@ -714,10 +774,65 @@ def check_private_regular(
         os.close(fd)
 
 
+def _stage_verified_p12(build_dir: Path, p12_bytes: bytes) -> tuple[int, str, str]:
+    if not p12_bytes:
+        raise ValueError("Canonical PKCS#12 keystore is empty")
+    build_dfd = os.open(build_dir, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+    staged_leaf = f".signing-p12-{secrets.token_hex(16)}.p12"
+    sfd = -1
+    created = False
+    try:
+        bst = os.fstat(build_dfd)
+        _check_owner(bst, build_dir)
+        if os.name == "posix" and (stat.S_IMODE(bst.st_mode) & 0o077):
+            raise ValueError(f"Insecure permissions {oct(stat.S_IMODE(bst.st_mode))} on {build_dir}")
+        sfd = os.open(
+            staged_leaf,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_cloexec,
+            0o400,
+            dir_fd=build_dfd,
+        )
+        created = True
+        view = memoryview(p12_bytes)
+        written = 0
+        while written < len(view):
+            n = os.write(sfd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write staging keystore in {build_dir}")
+            written += n
+        if os.name == "posix":
+            os.fchmod(sfd, 0o400)
+        os.fsync(sfd)
+        os.close(sfd)
+        sfd = -1
+        out_dfd = build_dfd
+        build_dfd = -1
+        return out_dfd, staged_leaf, str(build_dir / staged_leaf)
+    finally:
+        orig_term = signal.signal(signal.SIGTERM, signal.SIG_IGN) if hasattr(signal, "SIGTERM") else None
+        try:
+            if sfd >= 0:
+                os.close(sfd)
+            if created and build_dfd >= 0:
+                try:
+                    os.unlink(staged_leaf, dir_fd=build_dfd)
+                except FileNotFoundError:
+                    pass
+            if build_dfd >= 0:
+                os.close(build_dfd)
+        finally:
+            if orig_term is not None:
+                signal.signal(signal.SIGTERM, orig_term)
+
+
 explicit_p12 = os.environ.get("SIGNING_P12_PATH", "")
 explicit_pass = os.environ.get("SIGNING_KS_PASS", "")
 ks_alias = os.environ.get("SIGNING_KS_ALIAS", "")
 child_env = dict(os.environ)
+staged_build_dfd = -1
+staged_leaf_name = ""
+prev_sigterm = None
+jvm_args: list[str] = []
 
 if explicit_p12 or explicit_pass:
     if not explicit_p12:
@@ -726,7 +841,15 @@ if explicit_p12 or explicit_pass:
     if not explicit_pass:
         print("[ERROR] SIGNING_KS_PASS is required when SIGNING_P12_PATH is set", file=sys.stderr)
         sys.exit(1)
+    if ks_alias:
+        stripped_alias = ks_alias.strip()
+        if not stripped_alias or stripped_alias.startswith("-") or _has_ctl_or_nul(ks_alias):
+            print("[ERROR] Invalid SIGNING_KS_ALIAS", file=sys.stderr)
+            sys.exit(1)
+        ks_alias = stripped_alias
     ks_path = explicit_p12
+    if detect_jdk_major() >= 24:
+        jvm_args.append("-J-enable-native-access=ALL-UNNAMED")
 else:
     if ks_alias:
         print(
@@ -740,36 +863,54 @@ else:
     canonical_dir = Path(canonical_dir_raw)
     canonical_p12 = canonical_dir / "chaos-control-release-signing.p12"
     canonical_meta = canonical_dir / "chaos-control-release-signing.json"
-    if not os.path.lexists(canonical_p12) and not os.path.lexists(canonical_meta):
-        print(
-            f"[ERROR] SIGNING_P12_PATH is required (canonical signing files not found in {canonical_dir})",
-            file=sys.stderr,
-        )
-        sys.exit(1)
     try:
-        parent_dir = canonical_dir.parent
-        pfd = os.open(parent_dir, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
         try:
-            pst = os.fstat(pfd)
-            _check_owner(pst, parent_dir)
-            if os.name == "posix" and (stat.S_IMODE(pst.st_mode) & 0o022):
-                raise ValueError(
-                    f"Insecure writable permissions {oct(stat.S_IMODE(pst.st_mode))} on {parent_dir}"
-                )
-            dfd = os.open(canonical_dir.name, os.O_RDONLY | o_directory | o_nofollow | o_cloexec, dir_fd=pfd)
-        finally:
-            os.close(pfd)
-        try:
-            dst = os.fstat(dfd)
-            _check_owner(dst, canonical_dir)
-            if os.name == "posix" and (stat.S_IMODE(dst.st_mode) & 0o077):
-                raise ValueError(
-                    f"Insecure permissions {oct(stat.S_IMODE(dst.st_mode))} on {canonical_dir}; run chmod 700 {canonical_dir}"
-                )
-            check_private_regular(canonical_p12.name, dir_fd=dfd, display_path=canonical_p12)
-            meta_raw = check_private_regular(
-                canonical_meta.name, dir_fd=dfd, display_path=canonical_meta, max_bytes=65_536
+            dfd = _open_verified_canonical_dir(canonical_dir)
+        except FileNotFoundError:
+            print(
+                f"[ERROR] SIGNING_P12_PATH is required (canonical signing files not found in {canonical_dir})",
+                file=sys.stderr,
             )
+            sys.exit(1)
+        try:
+            p12_missing = False
+            meta_missing = False
+            p12_err: Exception | None = None
+            meta_err: Exception | None = None
+            p12_bytes = b""
+            meta_raw = b""
+            try:
+                p12_bytes = check_private_regular(
+                    canonical_p12.name, dir_fd=dfd, display_path=canonical_p12, max_bytes=1024 * 1024
+                )
+            except FileNotFoundError as exc:
+                p12_missing = True
+                p12_err = exc
+            except (OSError, ValueError) as exc:
+                p12_err = exc
+            try:
+                meta_raw = check_private_regular(
+                    canonical_meta.name, dir_fd=dfd, display_path=canonical_meta, max_bytes=65_536
+                )
+            except FileNotFoundError as exc:
+                meta_missing = True
+                meta_err = exc
+            except (OSError, ValueError) as exc:
+                meta_err = exc
+            if p12_missing and meta_missing:
+                print(
+                    f"[ERROR] SIGNING_P12_PATH is required (canonical signing files not found in {canonical_dir})",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if p12_err is not None and not isinstance(p12_err, FileNotFoundError):
+                raise p12_err
+            if meta_err is not None and not isinstance(meta_err, FileNotFoundError):
+                raise meta_err
+            if p12_err is not None:
+                raise p12_err
+            if meta_err is not None:
+                raise meta_err
         finally:
             os.close(dfd)
         meta = json.loads(
@@ -780,25 +921,35 @@ else:
         if not isinstance(meta, dict):
             raise ValueError(f"Signing metadata must be a JSON object: {canonical_meta}")
         pwd = meta.get("keystore_password")
-        if not isinstance(pwd, str) or not pwd:
-            raise ValueError(f"Missing keystore_password in {canonical_meta}")
+        if not isinstance(pwd, str) or not pwd or _has_ctl_or_nul(pwd):
+            raise ValueError(f"Missing or invalid keystore_password in {canonical_meta}")
+        if "key_alias" in meta and "alias" in meta:
+            raise ValueError(f"Conflicting key_alias and alias keys in {canonical_meta}")
         alias_key = "key_alias" if "key_alias" in meta else ("alias" if "alias" in meta else "")
         if alias_key:
             meta_alias = meta[alias_key]
-            if not isinstance(meta_alias, str) or not meta_alias.strip() or meta_alias.strip().startswith("-"):
+            if (
+                not isinstance(meta_alias, str)
+                or not meta_alias.strip()
+                or meta_alias.strip().startswith("-")
+                or _has_ctl_or_nul(meta_alias)
+            ):
                 raise ValueError(f"Invalid {alias_key} in {canonical_meta}")
             ks_alias = meta_alias.strip()
-        ks_path = str(canonical_p12)
+        # Detect JDK major BEFORE staging the keystore so SIGTERM during `java -version` never leaves a p12 copy.
+        if detect_jdk_major() >= 24:
+            # Android SDK apksigner wrapper strips "-J" and prepends a single "-", so "-J-enable-native-access=..."
+            # becomes "--enable-native-access=ALL-UNNAMED" for the child JVM.
+            jvm_args.append("-J-enable-native-access=ALL-UNNAMED")
+        if hasattr(signal, "SIGTERM"):
+            def _on_sigterm(_signum: int, _frame: object) -> None:
+                raise SystemExit(143)
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        staged_build_dfd, staged_leaf_name, ks_path = _stage_verified_p12(Path(build_dir_raw), p12_bytes)
         child_env["SIGNING_KS_PASS"] = pwd
     except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"[ERROR] Canonical signing auto-load failed: {exc}", file=sys.stderr)
         sys.exit(1)
-
-jvm_args: list[str] = []
-if detect_jdk_major() >= 24:
-    # Android SDK apksigner wrapper strips "-J" and prepends a single "-", so "-J-enable-native-access=..."
-    # becomes "--enable-native-access=ALL-UNNAMED" for the child JVM.
-    jvm_args.append("-J-enable-native-access=ALL-UNNAMED")
 
 sign_cmd = [
     apksigner_bin,
@@ -825,9 +976,23 @@ sign_cmd.extend([
     aligned_apk,
 ])
 try:
-    subprocess.run(sign_cmd, env=child_env, check=True)
-except subprocess.CalledProcessError as exc:
-    sys.exit(exc.returncode or 1)
+    try:
+        subprocess.run(sign_cmd, env=child_env, check=True)
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode or 1)
+finally:
+    if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if staged_build_dfd >= 0:
+        try:
+            if staged_leaf_name:
+                os.unlink(staged_leaf_name, dir_fd=staged_build_dfd)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(staged_build_dfd)
+    if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 # Verify with --min-sdk-version 24 so apksigner validates both v2 (API 24-27) and v3 (API 28+)
 # signing blocks rather than skipping v2 at minSdkVersion=31; strip password env from verify child.

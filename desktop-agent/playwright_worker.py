@@ -503,6 +503,8 @@ class PlaywrightWorkerRuntime:
         self.prohibited_domains: list[str] | None = None
         self.blocked_apps: tuple[str, ...] = ()
         self.allowed_workspace_roots: list[Path] = []
+        self._viewport: dict[str, int] = {"width": 1440, "height": 900}
+        self._root_font_scale_pct: int = 100
         self._guarded_target_ids: set[str] = set()
         self._closeable_target_ids: set[str] = set()
         self._owned_target_ids: set[str] = self._closeable_target_ids
@@ -813,6 +815,18 @@ class PlaywrightWorkerRuntime:
         ws_url = str(params.get("ws_url") or params.get("attach_url") or "").strip()
         allowed_domains = params.get("allowed_domains")
         prohibited_domains = params.get("prohibited_domains")
+        raw_vp_w = params.get("viewport_width")
+        raw_vp_h = params.get("viewport_height")
+        raw_scale = params.get("root_font_scale_pct")
+        try:
+            for label, raw in (("viewport_width", raw_vp_w), ("viewport_height", raw_vp_h), ("root_font_scale_pct", raw_scale)):
+                if raw is not None and isinstance(raw, bool):
+                    raise ValueError(f"{label} must be an integer, not bool")
+            vp_w = max(320, min(3840, int(1440 if raw_vp_w is None else raw_vp_w)))
+            vp_h = max(320, min(2400, int(900 if raw_vp_h is None else raw_vp_h)))
+            root_scale = max(50, min(200, int(100 if raw_scale is None else raw_scale)))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise WorkerError("PAYLOAD_INVALID", f"Invalid viewport/scale parameter: {exc}") from exc
         blocked_apps = params.get("blocked_apps") or ()
         roots = params.get("allowed_workspace_roots") or ()
 
@@ -832,6 +846,8 @@ class PlaywrightWorkerRuntime:
         if self.active and not self.mock_mode:
             self.cmd_close()
 
+        self._viewport = {"width": vp_w, "height": vp_h}
+        self._root_font_scale_pct = root_scale
         self.mode = mode
         self.tab_policy = tab_policy
         self.headless = headless
@@ -953,7 +969,7 @@ class PlaywrightWorkerRuntime:
                 self._context = (
                     self._browser.contexts[0]
                     if self._browser.contexts
-                    else self._browser.new_context(viewport={"width": 1440, "height": 900})
+                    else self._browser.new_context(viewport=dict(self._viewport))
                 )
                 self._owns_context = not bool(self._browser.contexts)
                 try:
@@ -1023,7 +1039,7 @@ class PlaywrightWorkerRuntime:
                     raise WorkerError("PROFILE_LOCKED", f"Profile locked by pid {lock.get('pid')}")
                 launch_kwargs: dict[str, Any] = {
                     "headless": self.headless,
-                    "viewport": {"width": 1440, "height": 900},
+                    "viewport": dict(self._viewport),
                 }
                 if has_domain_policy(self.allowed_domains, self.prohibited_domains):
                     launch_kwargs["service_workers"] = "block"
@@ -1043,7 +1059,7 @@ class PlaywrightWorkerRuntime:
                         storage_state_doc = json.loads(raw_bytes.decode("utf-8"))
                 self._browser = self._pw.chromium.launch(headless=self.headless)
                 self._owns_browser = True
-                ctx_kwargs: dict[str, Any] = {"viewport": {"width": 1440, "height": 900}}
+                ctx_kwargs: dict[str, Any] = {"viewport": dict(self._viewport)}
                 if storage_state_doc is not None:
                     ctx_kwargs["storage_state"] = storage_state_doc
                 if has_domain_policy(self.allowed_domains, self.prohibited_domains):
@@ -1054,6 +1070,11 @@ class PlaywrightWorkerRuntime:
                 self._owns_page = True
                 self._attach_watchdog()
 
+            if self._root_font_scale_pct != 100 and self._context is not None and self.mode != "live_attach":
+                self._context.add_init_script(
+                    f"document.addEventListener('DOMContentLoaded', () => {{ "
+                    f"if (document.documentElement) document.documentElement.style.fontSize = '{int(self._root_font_scale_pct)}%'; }});"
+                )
             self._install_domain_guards()
             self.current_url = str(self._page.url or "about:blank")
             self.active = True
@@ -1222,12 +1243,81 @@ class PlaywrightWorkerRuntime:
                 "fields": dict(self._mock_dom_fields),
             }
         )
+        if params.get("include_layout_qc") and not self.mock_mode and self._page is not None:
+            raw_qc = self._page.evaluate(
+                """() => {
+                    const og = {};
+                    let ogCount = 0;
+                    for (const m of document.querySelectorAll('meta[property^="og:"],meta[name^="twitter:"]')) {
+                        if (ogCount >= 24) break;
+                        const k = (m.getAttribute('property') || m.getAttribute('name') || '').slice(0, 128);
+                        if (k && !(k in og)) {
+                            og[k] = (m.getAttribute('content') || '').slice(0, 512);
+                            ogCount += 1;
+                        }
+                    }
+                    const fe = [];
+                    for (const b of document.querySelectorAll('.fe-block')) {
+                        if (fe.length >= 64) break;
+                        const r = b.getBoundingClientRect();
+                        fe.push({id: (b.id || '').slice(0, 128), w: r.width, h: r.height, ratio: window.innerWidth ? r.width / window.innerWidth : 0});
+                    }
+                    const docEl = document.documentElement;
+                    return {document_title: (document.title || '').slice(0, 512), dir: docEl?.dir || '', og_meta: og,
+                            viewport: {w: window.innerWidth, h: window.innerHeight}, scroll_width: docEl?.scrollWidth || 0, fe_blocks: fe};
+                }"""
+            )
+            if isinstance(raw_qc, dict):
+                raw_qc = dict(raw_qc)
+                og_raw = raw_qc.get("og_meta")
+                if isinstance(og_raw, dict):
+                    cleaned_og: dict[str, str] = {}
+                    for idx, (k, v) in enumerate(og_raw.items()):
+                        if idx >= 24:
+                            break
+                        ck = str(k)[:128]
+                        cv = str(v)[:512]
+                        if ck.lower().endswith("url") or cv.lstrip().lower().startswith(("http://", "https://")):
+                            cv = scrub_oauth_url_params(cv)
+                        cleaned_og[ck] = cv
+                    raw_qc["og_meta"] = cleaned_og
+                fe_raw = raw_qc.get("fe_blocks")
+                if isinstance(fe_raw, list):
+                    cleaned_fe: list[dict[str, Any]] = []
+                    for item in fe_raw[:64]:
+                        if isinstance(item, dict):
+                            cleaned_fe.append({
+                                "id": str(item.get("id") or "")[:128],
+                                "w": item.get("w", 0),
+                                "h": item.get("h", 0),
+                                "ratio": item.get("ratio", 0),
+                            })
+                    raw_qc["fe_blocks"] = cleaned_fe
+                if "dir" in raw_qc:
+                    raw_qc["dir"] = str(raw_qc["dir"])[:32]
+                if "document_title" in raw_qc:
+                    ct = str(raw_qc["document_title"])[:512]
+                    raw_qc["document_title"] = scrub_oauth_url_params(ct) if "://" in ct else ct
+            payload["layout_qc"] = scrub_sensitive_telemetry(raw_qc)
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         if len(encoded) > _MAX_DOM_INLINE_BYTES and isinstance(payload.get("elements"), list):
             while len(encoded) > _MAX_DOM_INLINE_BYTES and payload["elements"]:
                 payload["elements"].pop()
                 payload["truncated"] = True
                 encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded) > _MAX_DOM_INLINE_BYTES and isinstance(payload.get("layout_qc"), dict):
+            qc = payload["layout_qc"]
+            if isinstance(qc.get("fe_blocks"), list):
+                while len(encoded) > _MAX_DOM_INLINE_BYTES and qc["fe_blocks"]:
+                    qc["fe_blocks"].pop()
+                    payload["truncated"] = True
+                    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if isinstance(qc.get("og_meta"), dict):
+                while len(encoded) > _MAX_DOM_INLINE_BYTES and qc["og_meta"]:
+                    last_k = next(reversed(qc["og_meta"]))
+                    qc["og_meta"].pop(last_k, None)
+                    payload["truncated"] = True
+                    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         return payload
 
     def _resolve_locator(self, selector: str = "", ref: str = "", role: str = "", name: str = "") -> str:
@@ -1451,7 +1541,7 @@ class PlaywrightWorkerRuntime:
             raise WorkerError("STORAGE_STATE_INVALID", "Storage state JSON must be an object")
         if not self.mock_mode and self._browser is not None and self.mode == "isolated":
             ctx_kwargs: dict[str, Any] = {
-                "viewport": {"width": 1440, "height": 900},
+                "viewport": dict(self._viewport),
                 "storage_state": state_doc,
             }
             if has_domain_policy(self.allowed_domains, self.prohibited_domains):
@@ -1469,6 +1559,11 @@ class PlaywrightWorkerRuntime:
                 self._page = new_page
                 self._worker_guard_cdp = None
                 self._worker_guard_cdps = []
+                if self._root_font_scale_pct != 100 and self._context is not None and self.mode != "live_attach":
+                    self._context.add_init_script(
+                        f"document.addEventListener('DOMContentLoaded', () => {{ "
+                        f"if (document.documentElement) document.documentElement.style.fontSize = '{int(self._root_font_scale_pct)}%'; }});"
+                    )
                 self._install_domain_guards()
             except Exception:
                 for cdp_sess in list(self._worker_guard_cdps):
