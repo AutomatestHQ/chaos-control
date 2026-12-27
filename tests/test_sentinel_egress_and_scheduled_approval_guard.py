@@ -308,7 +308,7 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
 
     def test_pdca1_283_p3_hardening(self):
         # 1. Cf-only / invisible-filler / mixed-Cf action_id rejected in gate_scheduled_action
-        for bad_action_id in ("\u200b", "\u200b\u200c\u2060", "\u3164", " \u202e ", "a1\u200b", "a\x001"):
+        for bad_action_id in ("\u200b", "\u200b\u200c\u2060", "\u3164", "\u2800", " \u202e ", "a1\u200b", "a\x001"):
             res = mod.gate_scheduled_action(
                 action_id=bad_action_id,
                 scheduled_iso="2026-12-28T10:00:00Z",
@@ -352,6 +352,7 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
             ("PR 2", [{"name": "PR 2-rc1"}]),
             ("PR 2", [{"name": "PR 2.a"}]),
             ("other", [{"name": "other"}]),
+            ("other one", [{"name": "other one"}]),
             ("the other", [{"name": "the other"}]),
             ("another", [{"name": "another"}]),
         ):

@@ -36,7 +36,7 @@ _HOMOGLYPH_MAP: dict[int, str] = str.maketrans({
 _NON_ALNUM_RE: re.Pattern[str] = re.compile(r"[^a-z0-9]+")
 _PHRASE_TOKEN_RE: re.Pattern[str] = re.compile(r"[a-z0-9]+(?:[.\-_][a-z0-9]+)*", re.ASCII)
 _CONNECTOR_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9._\-:/]+")
-_INVISIBLE_FILLERS: frozenset[str] = frozenset({"\u3164", "\u115f", "\u1160", "\uffa0"})
+_INVISIBLE_FILLERS: frozenset[str] = frozenset({"\u3164", "\u115f", "\u1160", "\uffa0", "\u2800"})
 _ISO_AWARE_RE: re.Pattern[str] = re.compile(
     r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})",
     re.ASCII,
@@ -83,6 +83,7 @@ DEICTIC_WORDS: frozenset[str] = frozenset({
     "them",
     "these",
     "other",
+    "other one",
     "the other",
     "another",
     "another one",

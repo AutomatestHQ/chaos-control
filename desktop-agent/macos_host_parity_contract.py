@@ -129,8 +129,9 @@ def compile_macos_seatbelt_scoped_profile(isolated_tmp_dir: str) -> str:
         raise ValueError(f"Unsafe isolated temp workdir for Seatbelt sandbox: {isolated_tmp_dir!r}")
     if segments[:2] == ["private", "tmp"] and len(segments) < 3:
         raise ValueError(f"Unsafe isolated temp workdir for Seatbelt sandbox: {isolated_tmp_dir!r}")
-    if segments[:2] == ["var", "folders"] and len(segments) < 4:
+    if segments[:2] == ["var", "folders"] and (len(segments) < 6 or segments[4] != "T"):
         raise ValueError(f"Unsafe isolated temp workdir for Seatbelt sandbox: {isolated_tmp_dir!r}")
+    canonical_tmp = f"/private{tmp}" if segments[0] == "tmp" else tmp
     return (
         "(version 1)\n"
         "(deny default)\n"
@@ -138,7 +139,7 @@ def compile_macos_seatbelt_scoped_profile(isolated_tmp_dir: str) -> str:
         "(allow process-exec process-fork sysctl-read)\n"
         '(allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/System") '
         '(subpath "/Library/Frameworks") (subpath "/Library/Apple") (subpath "/opt/homebrew"))\n'
-        f'(allow file-read* file-write* (subpath "{tmp}"))\n'
+        f'(allow file-read* file-write* (subpath "{canonical_tmp}"))\n'
     )
 
 

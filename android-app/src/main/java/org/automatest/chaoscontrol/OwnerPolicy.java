@@ -212,13 +212,16 @@ final class OwnerPolicy {
         String normCmd = cmd.trim().toLowerCase(Locale.ROOT);
         if (("key".equals(normCmd) || "ui.key".equals(normCmd)) && keycode != null) {
             String rawKey = keycode.trim().toUpperCase(Locale.ROOT);
+            if (rawKey.startsWith("KEYCODE_")) {
+                rawKey = rawKey.substring("KEYCODE_".length());
+            }
             if (rawKey.matches("^\\d{1,4}$")) {
                 rawKey = String.valueOf(Integer.parseInt(rawKey));
             }
-            if ("HOME".equals(rawKey) || "KEYCODE_HOME".equals(rawKey) || "3".equals(rawKey)) {
+            if ("HOME".equals(rawKey) || "3".equals(rawKey)) {
                 return "home";
             }
-            if ("BACK".equals(rawKey) || "KEYCODE_BACK".equals(rawKey) || "4".equals(rawKey)) {
+            if ("BACK".equals(rawKey) || "4".equals(rawKey)) {
                 return "back";
             }
         }

@@ -75,6 +75,10 @@ class MacOsHostParityContractTests(unittest.TestCase):
         sb = mhpc.compile_macos_seatbelt_scoped_profile("/private/tmp/chaos-scoped-01")
         self.assertIn("(deny network*)", sb)
         self.assertNotIn('(subpath "/Library")', sb)
+        sb_tmp = mhpc.compile_macos_seatbelt_scoped_profile("/tmp/chaos-scoped-02")
+        self.assertIn('(subpath "/private/tmp/chaos-scoped-02")', sb_tmp)
+        sb_vf = mhpc.compile_macos_seatbelt_scoped_profile("/var/folders/ab/cdef1234/T/chaos-task-01")
+        self.assertIn('(subpath "/var/folders/ab/cdef1234/T/chaos-task-01")', sb_vf)
         for unsafe_dir in (
             "/tmp/../etc",
             "/tmp//etc",
@@ -82,6 +86,9 @@ class MacOsHostParityContractTests(unittest.TestCase):
             "/private/tmp/.",
             "/var/folders/.",
             "/var/folders/ab",
+            "/var/folders/ab/cdef1234",
+            "/var/folders/ab/cdef1234/T",
+            "/var/folders/ab/cdef1234/C/task1",
             "/tmp/scoped/",
         ):
             with self.assertRaises(ValueError, msg=unsafe_dir):

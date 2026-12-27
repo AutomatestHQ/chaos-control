@@ -639,7 +639,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     String fgPkg = queryForegroundPackageOnDisplay(displayId);
                     if (inTabAddressBar && ChromeVirtualDisplayHelper.isChromePackage(fgPkg)) {
                         pulseIfManaged(displayId);
-                        if (navigateActiveChromeTabViaAddressBar(displayId, uri)) {
+                        if (navigateActiveChromeTabViaAddressBar(displayId, uri, ownerPolicy)) {
                             return attachPostStateIfRequested(
                                     new JSONObject()
                                             .put("ok", true)
@@ -881,7 +881,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 JSONArray focusXy = req.optJSONArray("focus_xy");
                 JSONObject res = injectFocusedUnicodeText(
                         displayId, text, replaceAll, preferPaste, fallbackKeyPaste, preserveClipboard, submit,
-                        focusResourceId, autoFocusSingle, focusXy);
+                        focusResourceId, autoFocusSingle, focusXy, ownerPolicy);
                 return attachPostStateIfRequested(res, req, displayId, ownerPolicy);
             }
 
@@ -895,6 +895,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 int delayMs = parsedDelay.intValue();
                 boolean forbidRootBack = req.optBoolean("forbid_root_back", false);
+                final long keyDeadlineMs = SystemClock.uptimeMillis() + 14_000L;
                 JSONArray sequence = req.optJSONArray("sequence");
                 if (sequence != null) {
                     if (sequence.length() == 0 || sequence.length() > ShaftMcpMobileAdapter.MAX_KEY_SEQUENCE_STEPS) {
@@ -930,20 +931,30 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         if (displayId != 0 && "3".equals(code)) {
                             return err("HOME has no launcher on an isolated background VirtualDisplay; use launch <package>.");
                         }
-                        if ("4".equals(code) && (forbidRootBack || item.optBoolean("forbid_root_back", false))) {
-                            if (isRootActivityOnDisplay(displayId)) {
-                                return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
-                            }
+                        boolean itemForbidBack = forbidRootBack || item.optBoolean("forbid_root_back", false);
+                        if ("4".equals(code) && itemForbidBack && isRootActivityOnDisplay(displayId)) {
+                            return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
                         }
                         int metaState = parseKeyModifiersMetaState(item, itemSelAll || "SELECT_ALL".equals(rawKey));
-                        plan.add(new int[]{Integer.parseInt(code), metaState, parsedRep.intValue()});
+                        plan.add(new int[]{Integer.parseInt(code), metaState, parsedRep.intValue(), itemForbidBack ? 1 : 0});
                         totalPlanned += parsedRep.intValue();
+                    }
+                    if ((long) Math.max(0, totalPlanned - 1) * delayMs > 8_000L) {
+                        return errWithCode(cmd, "PAYLOAD_INVALID",
+                                "Planned key sequence delay exceeds 8000ms budget.");
                     }
                     pulseIfManaged(displayId);
                     int totalDispatched = 0;
                     for (int i = 0; i < plan.size(); i++) {
                         int[] entry = plan.get(i);
                         for (int r = 0; r < entry[2]; r++) {
+                            if (SystemClock.uptimeMillis() > keyDeadlineMs) {
+                                return errWithCode(cmd, "KEY_BUDGET_TIMEOUT",
+                                        "Key sequence exceeded 14s wall-clock budget at sequence[" + i + "]");
+                            }
+                            if (entry[0] == 4 && entry[3] == 1 && isRootActivityOnDisplay(displayId)) {
+                                return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
+                            }
                             if (!injectKeyWithModifiers(displayId, entry[0], entry[1])) {
                                 return errWithCode(cmd, "KEY_INJECT_FAILED",
                                         "Key injection failed at sequence[" + i + "] on display " + displayId);
@@ -973,6 +984,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             "key repeat must be in [1, " + ShaftMcpMobileAdapter.MAX_KEY_REPEAT + "]");
                 }
                 int repeat = parsedRepeat.intValue();
+                if ((long) Math.max(0, repeat - 1) * delayMs > 8_000L) {
+                    return errWithCode(cmd, "PAYLOAD_INVALID", "Planned key repeat delay exceeds 8000ms budget.");
+                }
                 boolean selectAll = req.optBoolean("select_all", false);
                 String rawKey = selectAll
                         ? "SELECT_ALL"
@@ -984,13 +998,16 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (displayId != 0 && "3".equals(code)) {
                     return err("HOME has no launcher on an isolated background VirtualDisplay; use launch <package>.");
                 }
-                if ("4".equals(code) && forbidRootBack && isRootActivityOnDisplay(displayId)) {
-                    return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
-                }
                 int metaState = parseKeyModifiersMetaState(req, selectAll || "SELECT_ALL".equals(rawKey));
                 int keyCodeInt = Integer.parseInt(code);
                 pulseIfManaged(displayId);
                 for (int r = 0; r < repeat; r++) {
+                    if (SystemClock.uptimeMillis() > keyDeadlineMs) {
+                        return errWithCode(cmd, "KEY_BUDGET_TIMEOUT", "Key repeat exceeded 14s wall-clock budget.");
+                    }
+                    if (keyCodeInt == 4 && forbidRootBack && isRootActivityOnDisplay(displayId)) {
+                        return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
+                    }
                     if (!injectKeyWithModifiers(displayId, keyCodeInt, metaState)) {
                         return errWithCode(cmd, "KEY_INJECT_FAILED", "Key injection failed on display " + displayId);
                     }
@@ -2340,7 +2357,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return ChromeVirtualDisplayHelper.defaultBottomGestureInsetPx(dpi);
     }
 
-    private boolean navigateActiveChromeTabViaAddressBar(int displayId, String uri) {
+    private boolean navigateActiveChromeTabViaAddressBar(int displayId, String uri, OwnerPolicy ownerPolicy) {
         try {
             if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_L,
                     KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON)) {
@@ -2348,7 +2365,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
             Thread.sleep(100L);
             boolean uriSensitive = TextInsertPolicy.containsSensitive(uri);
-            JSONObject pasteRes = pasteViaClipboardKeyChord(displayId, uri, true, uriSensitive, true);
+            JSONObject pasteRes = pasteViaClipboardKeyChord(displayId, uri, true, uriSensitive, true, ownerPolicy);
             if (!pasteRes.optBoolean("ok", false)) {
                 return false;
             }
@@ -2409,8 +2426,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         .put("method", "a11y_node")
                         .put("tap", new JSONArray().put(target[0]).put(target[1]));
             }
-            injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_L,
+            boolean focusedOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_L,
                     KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+            if (!focusedOk) {
+                return errWithCode("deeplink", "KEY_INJECT_FAILED",
+                        "Failed to dispatch Ctrl+L address bar focus on display " + displayId);
+            }
             return new JSONObject()
                     .put("ok", true)
                     .put("cmd", "deeplink")
@@ -2460,6 +2481,11 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             if (itemPt == null) {
                 return errWithCode("deeplink", "DESKTOP_SITE_ITEM_NOT_FOUND",
                         "Chrome Desktop site menu item not visible on display " + displayId);
+            }
+            if (current == null
+                    && ("desktop_site_enable".equals(chromeAction) || "desktop_site_disable".equals(chromeAction))) {
+                return errWithCode("deeplink", "DESKTOP_SITE_STATE_UNKNOWN",
+                        "Chrome Desktop site checkbox state unavailable; refusing blind toggle.");
             }
             boolean wantToggle = "desktop_site_toggle".equals(chromeAction)
                     || ("desktop_site_enable".equals(chromeAction) && !Boolean.TRUE.equals(current))
@@ -2959,7 +2985,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             boolean submit
     ) throws Exception {
         return injectFocusedUnicodeText(
-                displayId, text, replaceAll, preferPaste, preferPaste, true, submit, "", false, null);
+                displayId, text, replaceAll, preferPaste, preferPaste, true, submit, "", false, null, null);
     }
 
     static int[] parseNonNegativeFocusXy(JSONArray focusXy) {
@@ -2981,18 +3007,188 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return new int[]{(int) dx, (int) dy};
     }
 
+    private JSONObject injectFocusedUnicodeText(
+            int displayId,
+            String text,
+            boolean replaceAll,
+            boolean preferPaste,
+            boolean fallbackKeyPaste,
+            boolean preserveClipboard,
+            boolean submit,
+            String focusResourceId,
+            boolean autoFocusSingle,
+            JSONArray focusXy,
+            OwnerPolicy ownerPolicy
+    ) throws Exception {
+        int[] parsedFocusXy = parseNonNegativeFocusXy(focusXy);
+        if (parsedFocusXy != null) {
+            boolean hasFocus = Boolean.TRUE.equals(withDisplayWindows(displayId, w -> findFocusedEditableExpanded(w) != null));
+            if (!hasFocus) {
+                execTap(displayId, parsedFocusXy[0], parsedFocusXy[1]);
+                try {
+                    Thread.sleep(120L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        return withDisplayWindows(displayId, windows -> {
+            JSONObject res = new JSONObject().put("display_id", displayId);
+            AccessibilityNodeInfo target = findFocusedEditableExpanded(windows);
+            if (target == null && ((focusResourceId != null && !focusResourceId.isEmpty()) || autoFocusSingle)) {
+                target = tryResolveFallbackEditable(windows, focusResourceId, autoFocusSingle);
+            }
+            if (target == null) {
+                if (preferPaste && fallbackKeyPaste) {
+                    // Conservatively mark clipboard sensitive when no accessibility node can confirm non-password focus.
+                    JSONObject keyPasteRes = pasteViaClipboardKeyChord(
+                            displayId, text, replaceAll, true, preserveClipboard, ownerPolicy);
+                    if (keyPasteRes.optBoolean("ok", false) && submit) {
+                        boolean enterOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
+                        keyPasteRes.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", enterOk);
+                    }
+                    return keyPasteRes;
+                }
+                return res.put("ok", false)
+                        .put("typed", false)
+                        .put("committed", false)
+                        .put("stage", TextInsertPolicy.STAGE_FOCUS)
+                        .put("method", "none")
+                        .put("reason", "No editable field holds focus on display " + displayId);
+            }
+
+            boolean isPw = target.isPassword();
+            boolean isEditable = isEditableNode(target);
+            CharSequence hintCs = null;
+            try {
+                hintCs = target.getHintText();
+            } catch (Throwable ignored) {
+            }
+            boolean hintSensitive = TextInsertPolicy.hintLooksSensitive(hintCs == null ? "" : hintCs.toString());
+            boolean suppressVerify = isPw || hintSensitive;
+            boolean isSensitive = suppressVerify || TextInsertPolicy.containsSensitive(text);
+            boolean inserted = false;
+            String usedMethod = "none";
+            String pasteFailReason = "";
+
+            for (String method : TextInsertPolicy.planMethods(isEditable, preferPaste)) {
+                if ("set_text".equals(method)) {
+                    final int lo;
+                    final String merged;
+                    if (replaceAll || !TextInsertPolicy.canRewrite(suppressVerify, isEditable)) {
+                        lo = 0;
+                        merged = text;
+                    } else {
+                        CharSequence cur = target.getText();
+                        String before = (cur == null || target.isShowingHintText()) ? "" : cur.toString();
+                        int s = target.getTextSelectionStart();
+                        int e = target.getTextSelectionEnd();
+                        if (s < 0 || e < 0 || s > before.length() || e > before.length()) {
+                            s = before.length();
+                            e = before.length();
+                        }
+                        lo = Math.min(s, e);
+                        int hi = Math.max(s, e);
+                        merged = before.substring(0, lo) + text + before.substring(hi);
+                    }
+                    Bundle args = new Bundle();
+                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged);
+                    if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                        int caret = replaceAll ? text.length() : (lo + text.length());
+                        Bundle sel = new Bundle();
+                        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caret);
+                        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caret);
+                        target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
+                        inserted = true;
+                        usedMethod = "set_text";
+                        break;
+                    }
+                } else if ("paste".equals(method)) {
+                    PasteResult pr = pasteViaClipboard(target, text, isSensitive, suppressVerify, replaceAll);
+                    if (pr.ok) {
+                        inserted = true;
+                        usedMethod = "paste";
+                        break;
+                    }
+                    if (fallbackKeyPaste && ("ACTION_PASTE rejected".equals(pr.reason)
+                            || pr.reason.startsWith("ACTION_SET_SELECTION rejected"))) {
+                        JSONObject kp = pasteViaClipboardKeyChord(
+                                displayId, text, replaceAll, isSensitive, preserveClipboard, ownerPolicy);
+                        if (kp.optBoolean("ok", false)) {
+                            inserted = true;
+                            usedMethod = "clipboard_key_paste";
+                            break;
+                        }
+                        String kpErr = kp.optString("error", "");
+                        String kpCode = kp.optString("error_code", "");
+                        if (!kpErr.isEmpty() || !kpCode.isEmpty()) {
+                            pasteFailReason = (!kpCode.isEmpty() ? kpCode + ": " : "") + kpErr;
+                            continue;
+                        }
+                    }
+                    pasteFailReason = pr.reason;
+                } else if ("ime".equals(method)) {
+                    if (!isPw && !hintSensitive && !TextInsertPolicy.containsSensitive(text) && isSafeAsciiImeText(text)) {
+                        ProcResult pr = execProcessResult(Arrays.asList(
+                                "/system/bin/input", "-d", String.valueOf(displayId), "text", text), 6_000L);
+                        if (!pr.timedOut && pr.exitCode == 0) {
+                            inserted = true;
+                            usedMethod = "ime";
+                            break;
+                        }
+                    }
+                }
+            }
+
+            boolean canVerify = !suppressVerify && target.refresh();
+            CharSequence after = canVerify ? target.getText() : null;
+            String afterStr = after == null ? "" : after.toString();
+            boolean matched = canVerify && afterStr.contains(text);
+            TextInsertPolicy.InsertOutcome outcome = TextInsertPolicy.evaluatePostInsert(
+                    inserted, canVerify, matched, suppressVerify, afterStr, usedMethod);
+
+            res.put("ok", outcome.ok)
+                    .put("typed", inserted)
+                    .put("committed", outcome.committed)
+                    .put("outcome", outcome.outcome)
+                    .put("stage", outcome.stage)
+                    .put("method", outcome.method)
+                    .put("verified", suppressVerify ? JSONObject.NULL : Boolean.valueOf(matched));
+            if (!isSensitive) {
+                res.put("value", TextInsertPolicy.redactEcho(outcome.value, false));
+            }
+            String reason = (!inserted && !pasteFailReason.isEmpty()) ? pasteFailReason : outcome.reason;
+            if (!reason.isEmpty()) {
+                res.put("reason", reason);
+            }
+            if (inserted && submit) {
+                boolean imeEntered = performImeEnterOrFallback(displayId, target);
+                res.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", imeEntered);
+            }
+            return res;
+        });
+    }
+
     private JSONObject pasteViaClipboardKeyChord(
             int displayId,
             String text,
             boolean selectAllFirst,
             boolean isSensitive,
-            boolean preserveClipboard
+            boolean preserveClipboard,
+            OwnerPolicy ownerPolicy
     ) throws Exception {
         byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
         String sha256Hex = sha256HexUtf8(utf8);
         synchronized (CLIPBOARD_LOCK) {
             if (shellCtx == null) {
                 return errWithCode("ui.paste_text", "CLIPBOARD_UNAVAILABLE", "Shell context unavailable");
+            }
+            if (ownerPolicy != null && !ownerPolicy.blockedPackages().isEmpty()) {
+                Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
+                if (mainVis == null || ownerPolicy.blocksAny(mainVis)) {
+                    return errWithCode("ui.paste_text", "BLOCKED_APP_VISIBLE",
+                            "Clipboard key paste denied while owner-blocked or unknown app is visible on Display 0.");
+                }
             }
             boolean deviceLocked = isDeviceLockedSafe(shellCtx);
             if (deviceLocked) {
@@ -3083,161 +3279,6 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
             }
         }
-    }
-
-    private JSONObject injectFocusedUnicodeText(
-            int displayId,
-            String text,
-            boolean replaceAll,
-            boolean preferPaste,
-            boolean fallbackKeyPaste,
-            boolean preserveClipboard,
-            boolean submit,
-            String focusResourceId,
-            boolean autoFocusSingle,
-            JSONArray focusXy
-    ) throws Exception {
-        int[] parsedFocusXy = parseNonNegativeFocusXy(focusXy);
-        if (parsedFocusXy != null) {
-            boolean hasFocus = Boolean.TRUE.equals(withDisplayWindows(displayId, w -> findFocusedEditableExpanded(w) != null));
-            if (!hasFocus) {
-                execTap(displayId, parsedFocusXy[0], parsedFocusXy[1]);
-                try {
-                    Thread.sleep(120L);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-        }
-        return withDisplayWindows(displayId, windows -> {
-            JSONObject res = new JSONObject().put("display_id", displayId);
-            AccessibilityNodeInfo target = findFocusedEditableExpanded(windows);
-            if (target == null && ((focusResourceId != null && !focusResourceId.isEmpty()) || autoFocusSingle)) {
-                target = tryResolveFallbackEditable(windows, focusResourceId, autoFocusSingle);
-            }
-            if (target == null) {
-                if (preferPaste && fallbackKeyPaste) {
-                    // Conservatively mark clipboard sensitive when no accessibility node can confirm non-password focus.
-                    JSONObject keyPasteRes = pasteViaClipboardKeyChord(
-                            displayId, text, replaceAll, true, preserveClipboard);
-                    if (keyPasteRes.optBoolean("ok", false) && submit) {
-                        boolean enterOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
-                        keyPasteRes.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", enterOk);
-                    }
-                    return keyPasteRes;
-                }
-                return res.put("ok", false)
-                        .put("typed", false)
-                        .put("committed", false)
-                        .put("stage", TextInsertPolicy.STAGE_FOCUS)
-                        .put("method", "none")
-                        .put("reason", "No editable field holds focus on display " + displayId);
-            }
-
-            boolean isPw = target.isPassword();
-            boolean isEditable = isEditableNode(target);
-            CharSequence hintCs = null;
-            try {
-                hintCs = target.getHintText();
-            } catch (Throwable ignored) {
-            }
-            boolean hintSensitive = TextInsertPolicy.hintLooksSensitive(hintCs == null ? "" : hintCs.toString());
-            boolean suppressVerify = isPw || hintSensitive;
-            boolean isSensitive = suppressVerify || TextInsertPolicy.containsSensitive(text);
-            boolean inserted = false;
-            String usedMethod = "none";
-            String pasteFailReason = "";
-
-            for (String method : TextInsertPolicy.planMethods(isEditable, preferPaste)) {
-                if ("set_text".equals(method)) {
-                    final int lo;
-                    final String merged;
-                    if (replaceAll || !TextInsertPolicy.canRewrite(suppressVerify, isEditable)) {
-                        lo = 0;
-                        merged = text;
-                    } else {
-                        CharSequence cur = target.getText();
-                        String before = (cur == null || target.isShowingHintText()) ? "" : cur.toString();
-                        int s = target.getTextSelectionStart();
-                        int e = target.getTextSelectionEnd();
-                        if (s < 0 || e < 0 || s > before.length() || e > before.length()) {
-                            s = before.length();
-                            e = before.length();
-                        }
-                        lo = Math.min(s, e);
-                        int hi = Math.max(s, e);
-                        merged = before.substring(0, lo) + text + before.substring(hi);
-                    }
-                    Bundle args = new Bundle();
-                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, merged);
-                    if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                        int caret = replaceAll ? text.length() : (lo + text.length());
-                        Bundle sel = new Bundle();
-                        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, caret);
-                        sel.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, caret);
-                        target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, sel);
-                        inserted = true;
-                        usedMethod = "set_text";
-                        break;
-                    }
-                } else if ("paste".equals(method)) {
-                    PasteResult pr = pasteViaClipboard(target, text, isSensitive, suppressVerify, replaceAll);
-                    if (pr.ok) {
-                        inserted = true;
-                        usedMethod = "paste";
-                        break;
-                    }
-                    if (fallbackKeyPaste && ("ACTION_PASTE rejected".equals(pr.reason)
-                            || pr.reason.startsWith("ACTION_SET_SELECTION rejected"))) {
-                        JSONObject kp = pasteViaClipboardKeyChord(
-                                displayId, text, replaceAll, isSensitive, preserveClipboard);
-                        if (kp.optBoolean("ok", false)) {
-                            inserted = true;
-                            usedMethod = "clipboard_key_paste";
-                            break;
-                        }
-                    }
-                    pasteFailReason = pr.reason;
-                } else if ("ime".equals(method)) {
-                    if (!isPw && !hintSensitive && !TextInsertPolicy.containsSensitive(text) && isSafeAsciiImeText(text)) {
-                        ProcResult pr = execProcessResult(Arrays.asList(
-                                "/system/bin/input", "-d", String.valueOf(displayId), "text", text), 6_000L);
-                        if (!pr.timedOut && pr.exitCode == 0) {
-                            inserted = true;
-                            usedMethod = "ime";
-                            break;
-                        }
-                    }
-                }
-            }
-
-            boolean canVerify = !suppressVerify && target.refresh();
-            CharSequence after = canVerify ? target.getText() : null;
-            String afterStr = after == null ? "" : after.toString();
-            boolean matched = canVerify && afterStr.contains(text);
-            TextInsertPolicy.InsertOutcome outcome = TextInsertPolicy.evaluatePostInsert(
-                    inserted, canVerify, matched, suppressVerify, afterStr, usedMethod);
-
-            res.put("ok", outcome.ok)
-                    .put("typed", inserted)
-                    .put("committed", outcome.committed)
-                    .put("outcome", outcome.outcome)
-                    .put("stage", outcome.stage)
-                    .put("method", outcome.method)
-                    .put("verified", suppressVerify ? JSONObject.NULL : Boolean.valueOf(matched));
-            if (!isSensitive) {
-                res.put("value", TextInsertPolicy.redactEcho(outcome.value, false));
-            }
-            String reason = (!inserted && !pasteFailReason.isEmpty()) ? pasteFailReason : outcome.reason;
-            if (!reason.isEmpty()) {
-                res.put("reason", reason);
-            }
-            if (inserted && submit) {
-                boolean imeEntered = performImeEnterOrFallback(displayId, target);
-                res.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", imeEntered);
-            }
-            return res;
-        });
     }
 
     private static AccessibilityNodeInfo findFocusedEditableExpanded(List<AccessibilityWindowInfo> windows) {

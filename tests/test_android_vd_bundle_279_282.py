@@ -341,10 +341,12 @@ public final class AndroidVdBundleHarness {
         capVerifier.verifyCampaignLeaseOnly(makeLease("cap-after-ttl", dummySha, 0, 1, now + 400_000L), dummySha, now + 400_000L);
         check(capVerifier.completedCampaignReplaySize() == 1, "expired replay entries pruned cleanly");
 
-        // Leading-zero HOME/BACK canonicalization (Adv R1 P1 #2)
+        // Leading-zero & KEYCODE_-prefixed HOME/BACK canonicalization (Adv R1 P1 #2 + Adv R2 P1 #1)
         check("home".equals(OwnerPolicy.resolvePolicyCommand("key", "03")), "OwnerPolicy canonicalizes 03 -> home");
+        check("home".equals(OwnerPolicy.resolvePolicyCommand("key", "KEYCODE_03")), "OwnerPolicy canonicalizes KEYCODE_03 -> home");
         check("back".equals(OwnerPolicy.resolvePolicyCommand("ui.key", "004")), "OwnerPolicy canonicalizes 004 -> back");
-        for (String sneakyHome : new String[]{"03", "003", "0003"}) {
+        check("back".equals(OwnerPolicy.resolvePolicyCommand("ui.key", "KEYCODE_04")), "OwnerPolicy canonicalizes KEYCODE_04 -> back");
+        for (String sneakyHome : new String[]{"03", "003", "0003", "KEYCODE_3", "KEYCODE_03"}) {
             Map<String, Object> sneaky = new LinkedHashMap<>();
             sneaky.put("cmd", "key");
             sneaky.put("keycode", sneakyHome);

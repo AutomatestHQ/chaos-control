@@ -628,6 +628,9 @@ public final class ShaftMcpMobileAdapter {
 
     private static String canonicalizeKeyToken(String kc) {
         String clean = kc == null ? "" : kc.trim().toUpperCase(Locale.ROOT);
+        if (clean.startsWith("KEYCODE_")) {
+            clean = clean.substring("KEYCODE_".length());
+        }
         if (clean.matches("^\\d{1,4}$")) {
             return String.valueOf(Integer.parseInt(clean));
         }
@@ -636,7 +639,7 @@ public final class ShaftMcpMobileAdapter {
 
     private static void checkNotBgHome(String kc, String screen) {
         String canon = canonicalizeKeyToken(kc);
-        if (!"main".equals(screen) && ("HOME".equals(canon) || "KEYCODE_HOME".equals(canon) || "3".equals(canon))) {
+        if (!"main".equals(screen) && ("HOME".equals(canon) || "3".equals(canon))) {
             throw new SecurityException("HOME_FORBIDDEN_ON_BG_DISPLAY: use app.launch instead of HOME");
         }
     }
