@@ -160,6 +160,7 @@ RUNTIME_PYTHON_FILES = (
     "core/kmp_shared_ui_shell_contract.py",
     "core/fleet_sync_clipboard_and_vault_plane.py",
     "core/kid_game_sandbox_and_playtest_guard.py",
+    "core/sentinel_egress_and_scheduled_approval_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
