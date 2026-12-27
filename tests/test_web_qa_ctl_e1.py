@@ -234,6 +234,114 @@ class TestWebQaCtlE1(unittest.TestCase):
                 exe.execute_step({"cmd": "file.read", "path": "dangling.txt"})
             self.assertEqual(sym_ctx.exception.code, "FILE_NOT_FOUND")
 
+    def test_discover_linux_display_env_prefers_wayland_then_x11(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            x11 = root / "x11"
+            x11.mkdir()
+            home = root / "home"
+            home.mkdir()
+            (home / ".Xauthority").write_text("cookie", encoding="utf-8")
+            (runtime / "wayland-0.lock").write_text("", encoding="utf-8")
+            (runtime / "wayland-1").write_text("", encoding="utf-8")
+            (x11 / "X0").write_text("", encoding="utf-8")
+            env = {"INVOCATION_ID": "abc"}
+            found = bridge._discover_linux_display_env(
+                environ=env,
+                uid=1000,
+                runtime_dir=runtime,
+                x11_dir=x11,
+                home=home,
+                systemd_user=True,
+            )
+            self.assertEqual(found.get("WAYLAND_DISPLAY"), "wayland-1")
+            self.assertNotIn("DISPLAY", found)
+            self.assertEqual(found.get("XAUTHORITY"), str(home / ".Xauthority"))
+
+            (runtime / "wayland-1").unlink()
+            x11_found = bridge._discover_linux_display_env(
+                environ=env,
+                uid=1000,
+                runtime_dir=runtime,
+                x11_dir=x11,
+                home=home,
+                systemd_user=True,
+            )
+            self.assertEqual(x11_found.get("DISPLAY"), ":0")
+            self.assertNotIn("WAYLAND_DISPLAY", x11_found)
+            self.assertEqual(x11_found.get("XAUTHORITY"), str(home / ".Xauthority"))
+
+    def test_discover_linux_display_env_skips_when_already_set_or_no_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            x11 = root / "x11"
+            x11.mkdir()
+            home = root / "home"
+            home.mkdir()
+            already = bridge._discover_linux_display_env(
+                environ={"INVOCATION_ID": "abc", "DISPLAY": ":1"},
+                uid=1000,
+                runtime_dir=runtime,
+                x11_dir=x11,
+                home=home,
+                systemd_user=True,
+            )
+            self.assertEqual(already, {})
+            no_socket = bridge._discover_linux_display_env(
+                environ={"INVOCATION_ID": "abc"},
+                uid=1000,
+                runtime_dir=runtime,
+                x11_dir=x11,
+                home=home,
+                systemd_user=True,
+            )
+            self.assertEqual(no_socket, {})
+            (x11 / "X0").write_text("", encoding="utf-8")
+            not_systemd = bridge._discover_linux_display_env(
+                environ={},
+                uid=1000,
+                runtime_dir=runtime,
+                x11_dir=x11,
+                home=home,
+                systemd_user=False,
+            )
+            self.assertEqual(not_systemd, {})
+
+    def test_exec_validated_argv_injects_display_env_extra(self) -> None:
+        host_plat = bridge.detect_desktop_platform()
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "fake_launcher"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_bin, 0o755)
+            exe = bridge.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="d" * 64,
+                allowed_workspace_roots=[td],
+                platform_name=host_plat,
+                which_fn=lambda b: str(fake_bin) if b == "fake_launcher" else None,
+            )
+            captured: dict[str, object] = {}
+
+            def _capture(argv, **kwargs):
+                captured["argv"] = list(argv)
+                captured["env_extra"] = kwargs.get("env_extra")
+                return {"returncode": 0, "stdout": "", "stderr": ""}
+
+            import unittest.mock as _mock
+
+            with _mock.patch.object(
+                bridge,
+                "_discover_linux_display_env",
+                return_value={"DISPLAY": ":0", "XAUTHORITY": "/tmp/fake-xauth"},
+            ), _mock.patch.object(bridge, "_default_subprocess_runner", side_effect=_capture):
+                res = exe._exec_validated_argv("app.launch", ["fake_launcher", "org.example.App"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(captured["env_extra"], {"DISPLAY": ":0", "XAUTHORITY": "/tmp/fake-xauth"})
+
 
 if __name__ == "__main__":
     unittest.main()

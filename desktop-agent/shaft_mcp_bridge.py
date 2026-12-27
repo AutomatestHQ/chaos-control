@@ -1660,6 +1660,102 @@ _MACOS_AX_SCRIPT = (
 )
 
 
+def _linux_systemd_user_session(environ: dict[str, str] | None = None) -> bool:
+    """True when this process is running under a systemd --user session."""
+    env = os.environ if environ is None else environ
+    if str(env.get("INVOCATION_ID") or "").strip():
+        return True
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        return False
+    runtime = Path(str(env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"))
+    return runtime.is_dir() and Path("/run/systemd").exists()
+
+
+def _first_existing_file(candidates: Iterable[Path]) -> Path | None:
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _discover_linux_display_env(
+    *,
+    environ: dict[str, str] | None = None,
+    uid: int | None = None,
+    runtime_dir: Path | None = None,
+    x11_dir: Path | None = None,
+    home: Path | None = None,
+    systemd_user: bool | None = None,
+) -> dict[str, str]:
+    """Recover DISPLAY/WAYLAND_DISPLAY/XAUTHORITY dropped by systemd --user.
+
+    Probe live sockets only. Never invent DISPLAY=:0 without an X11 socket.
+    """
+    if sys.platform != "linux":
+        return {}
+    env = os.environ if environ is None else environ
+    if str(env.get("DISPLAY") or "").strip() or str(env.get("WAYLAND_DISPLAY") or "").strip():
+        return {}
+    under_systemd = _linux_systemd_user_session(env) if systemd_user is None else bool(systemd_user)
+    if not under_systemd:
+        return {}
+    try:
+        resolved_uid = os.getuid() if uid is None else int(uid)
+    except (AttributeError, TypeError, ValueError):
+        return {}
+    runtime = runtime_dir if runtime_dir is not None else Path(str(env.get("XDG_RUNTIME_DIR") or f"/run/user/{resolved_uid}"))
+    extra: dict[str, str] = {}
+    try:
+        wayland_socks = sorted(
+            (
+                p
+                for p in runtime.glob("wayland-*")
+                if p.name.startswith("wayland-") and not p.name.endswith(".lock") and p.exists()
+            ),
+            key=lambda p: p.name,
+        )
+    except OSError:
+        wayland_socks = []
+    if wayland_socks:
+        extra["WAYLAND_DISPLAY"] = wayland_socks[0].name
+    else:
+        unix_dir = x11_dir if x11_dir is not None else Path("/tmp/.X11-unix")
+        x_socks: list[tuple[int, Path]] = []
+        try:
+            if unix_dir.is_dir():
+                for sock in unix_dir.iterdir():
+                    name = sock.name
+                    if name.startswith("X") and name[1:].isdigit() and sock.exists():
+                        x_socks.append((int(name[1:]), sock))
+        except OSError:
+            x_socks = []
+        if x_socks:
+            extra["DISPLAY"] = f":{sorted(x_socks)[0][0]}"
+    if not extra:
+        return {}
+    home_dir = home if home is not None else Path.home()
+    xauth_candidates: list[Path] = []
+    env_xauth = str(env.get("XAUTHORITY") or "").strip()
+    if env_xauth:
+        xauth_candidates.append(Path(env_xauth))
+    xauth_candidates.append(home_dir / ".Xauthority")
+    xauth_candidates.append(runtime / "gdm" / "Xauthority")
+    try:
+        xauth_candidates.extend(sorted(runtime.glob(".mutter-Xwaylandauth*")))
+        xauth_candidates.extend(sorted(runtime.glob("mutter-Xwaylandauth*")))
+    except OSError:
+        pass
+    found = _first_existing_file(xauth_candidates)
+    if found is not None:
+        extra["XAUTHORITY"] = str(found)
+    return extra
+
+
 def _default_subprocess_runner(
     argv: list[str],
     *,
@@ -5145,7 +5241,12 @@ class DesktopBatchExecutor:
                 "driver": self.ui_adapter.backend_driver,
             }
         try:
-            res = _default_subprocess_runner(argv, extra_scrub_env=self.ui_adapter._extra_scrub_env)
+            display_extra = _discover_linux_display_env()
+            res = _default_subprocess_runner(
+                argv,
+                extra_scrub_env=self.ui_adapter._extra_scrub_env,
+                env_extra=display_extra or None,
+            )
         except FileNotFoundError:
             return {
                 "ok": False,
