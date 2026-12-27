@@ -299,6 +299,7 @@ public class R3JavaHarness {
             java_files = [
                 str(JAVA_DIR / "SealedConfig.java"),
                 str(JAVA_DIR / "SwipeValidator.java"),
+                str(JAVA_DIR / "MobileCommandHints.java"),
                 str(JAVA_DIR / "ShaftMcpMobileAdapter.java"),
                 str(JAVA_DIR / "ZeroPcPairingManager.java"),
                 str(src_file),

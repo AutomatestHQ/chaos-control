@@ -317,6 +317,7 @@ public final class Wave2FgCheck {
             srcs = [
                 str(java_dir / "ShaftMcpMobileAdapter.java"),
                 str(java_dir / "SwipeValidator.java"),
+                str(java_dir / "MobileCommandHints.java"),
                 str(harness),
             ]
             out = compile_cached_java(srcs, extra_args=("-encoding", "UTF-8"))

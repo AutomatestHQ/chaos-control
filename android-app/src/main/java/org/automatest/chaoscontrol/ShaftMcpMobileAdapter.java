@@ -152,17 +152,15 @@ public final class ShaftMcpMobileAdapter {
     private ShaftMcpMobileAdapter() {}
 
     public static String mobileCommandHint(String cmd) {
-        if (cmd == null) {
+        return MobileCommandHints.mobileCommandHint(cmd);
+    }
+
+    private static String extractTrimmedNonEmpty(Map<String, Object> map, String field) {
+        if (map == null) {
             return "";
         }
-        switch (cmd.trim().toLowerCase(Locale.ROOT)) {
-            case "long_press":
-                return "Use cmd='tap' with long_press_ms in [0, 5000]";
-            case "replace_text":
-                return "Use cmd='type' with replace_existing=true (or ui.replace_text)";
-            default:
-                return "";
-        }
+        Object val = map.get(field);
+        return val == null ? "" : String.valueOf(val).trim();
     }
 
     public static String classifyA11yFallbackException(Throwable t) {
@@ -707,8 +705,11 @@ public final class ShaftMcpMobileAdapter {
                     throw new SecurityException("PAYLOAD_INVALID: key sequence[" + i + "] 'select_all' must be boolean");
                 }
                 boolean selAll = Boolean.TRUE.equals(item.get("select_all"));
-                Object rawKcObj = item.containsKey("keycode") ? item.get("keycode") : item.get("key");
-                String rawKc = rawKcObj == null ? "" : String.valueOf(rawKcObj).trim().toUpperCase(Locale.ROOT);
+                String rawKc = extractTrimmedNonEmpty(item, "keycode");
+                if (rawKc.isEmpty()) {
+                    rawKc = extractTrimmedNonEmpty(item, "key");
+                }
+                rawKc = rawKc.toUpperCase(Locale.ROOT);
                 if (selAll || "SELECT_ALL".equals(rawKc)) {
                     item.put("keycode", "A");
                     item.put("modifiers", Collections.singletonList("CTRL"));
@@ -747,8 +748,11 @@ public final class ShaftMcpMobileAdapter {
         }
 
         boolean selectAll = Boolean.TRUE.equals(out.get("select_all"));
-        Object rawKcObj = out.containsKey("keycode") ? out.get("keycode") : out.get("key");
-        String kc = rawKcObj == null ? "" : String.valueOf(rawKcObj).trim().toUpperCase(Locale.ROOT);
+        String kc = extractTrimmedNonEmpty(out, "keycode");
+        if (kc.isEmpty()) {
+            kc = extractTrimmedNonEmpty(out, "key");
+        }
+        kc = kc.toUpperCase(Locale.ROOT);
         if (selectAll || "SELECT_ALL".equals(kc)) {
             out.put("keycode", "A");
             out.put("modifiers", Collections.singletonList("CTRL"));

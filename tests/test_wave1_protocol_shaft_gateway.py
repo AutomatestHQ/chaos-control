@@ -533,6 +533,7 @@ public final class Wave1JdkCheck {
                 str(java_dir / "ChaosEnvelopeVerifier.java"),
                 str(java_dir / "ShaftMcpMobileAdapter.java"),
                 str(java_dir / "SwipeValidator.java"),
+                str(java_dir / "MobileCommandHints.java"),
                 str(java_dir / "SealedConfig.java"),
                 str(harness),
             ]

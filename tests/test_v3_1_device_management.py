@@ -1446,6 +1446,7 @@ public final class UpgradeSyncHarness {
                     str(src_dir / "SealedPairingDefaults.java"),
                     str(pkg_orig / "ChaosConfigStore.java"),
                     str(pkg_orig / "SwipeValidator.java"),
+                    str(pkg_orig / "MobileCommandHints.java"),
                     str(pkg_orig / "ShaftMcpMobileAdapter.java"),
                     str(pkg_orig / "ChaosEnvelopeVerifier.java"),
                     str(harness_src),

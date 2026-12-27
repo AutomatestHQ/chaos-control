@@ -128,6 +128,18 @@ public final class ChromeVirtualDisplayHelper {
         return null;
     }
 
+    public static boolean isDesktopSiteMenuVisible(List<Map<String, Object>> nodes) {
+        if (nodes == null || nodes.isEmpty()) {
+            return false;
+        }
+        for (Map<String, Object> node : nodes) {
+            if (node != null && matchesDesktopSiteNode(node)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static boolean matchesDesktopSiteNode(Map<String, Object> node) {
         if (node == null) {
             return false;

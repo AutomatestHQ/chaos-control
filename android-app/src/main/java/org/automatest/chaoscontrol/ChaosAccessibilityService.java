@@ -314,7 +314,7 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                     String kcVal = optNonNullString(req, "keycode");
                     String kc = (!kcVal.isEmpty() ? kcVal : optNonNullString(req, "key")).toUpperCase(Locale.ROOT);
                     if (kc.isEmpty()) {
-                        resp = errJson("MISSING_FIELD", "key requires 'keycode' (or 'select_all': true).")
+                        resp = errJson("MISSING_FIELD", "key requires 'keycode' (accessibility fallback supports global action keycodes only).")
                                 .put("missing_field", "keycode");
                         break;
                     }

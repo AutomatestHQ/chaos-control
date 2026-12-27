@@ -34,6 +34,10 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import hmac
 import importlib.util
@@ -232,6 +236,119 @@ def _safe_bus_task_path(bus_root: Path, subpath: str, raw_task_id: str) -> Path:
 def _write_0600(path: Path, data: bytes | str) -> None:
     raw = data.encode("utf-8") if isinstance(data, str) else data
     atomic_write_regular_file(path, raw, mode=0o600)
+
+
+_CAMPAIGN_SEQ_STATE_FILE = "campaign_seq.json"
+_CAMPAIGN_SEQ_LOCK_FILE = ".campaign_seq.lock"
+_CAMPAIGN_SEQ_MAX_SESSIONS = 1024
+_CAMPAIGN_SEQ_READ_LIMIT = 262_144
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _next_campaign_seq(
+    secrets_dir: Path,
+    *,
+    target_nickname: str,
+    session_id: str,
+    explicit_seq: int | None = None,
+    now_ms: int | None = None,
+) -> int:
+    """Allocate and persist a monotonic per-(nickname, session_id) envelope sequence number."""
+    if explicit_seq is not None and not _is_nonneg_int(explicit_seq):
+        raise ValueError("seq must be a non-negative integer")
+
+    state_path = secrets_dir / _CAMPAIGN_SEQ_STATE_FILE
+    lock_path = secrets_dir / _CAMPAIGN_SEQ_LOCK_FILE
+    lock_flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    lock_fd = -1
+    try:
+        try:
+            lock_fd = os.open(lock_path, lock_flags, 0o600)
+        except OSError as exc:
+            if exc.errno in (
+                getattr(errno, "ELOOP", None),
+                getattr(errno, "ENXIO", None),
+                getattr(errno, "EISDIR", None),
+                getattr(errno, "ENOTDIR", None),
+            ):
+                raise PermissionError(f"Refusing non-regular sequence lock file: {lock_path}") from exc
+            raise
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            raise PermissionError(f"Refusing non-regular sequence lock file: {lock_path}")
+        if os.name == "posix":
+            os.fchmod(lock_fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        raw_state = read_regular_file(state_path, limit=_CAMPAIGN_SEQ_READ_LIMIT)
+        if raw_state is None and os.path.lexists(state_path):
+            raise PermissionError(f"Refusing non-regular or oversized sequence state: {state_path}")
+
+        global_last = 0
+        sessions: dict[str, int] = {}
+        if raw_state is not None:
+            try:
+                parsed = json.loads(raw_state.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                raw_global = parsed.get("last_seq", 0)
+                if _is_nonneg_int(raw_global):
+                    global_last = int(raw_global)
+                raw_sessions = parsed.get("sessions")
+                if isinstance(raw_sessions, dict):
+                    for k, v in raw_sessions.items():
+                        if isinstance(k, str) and _is_nonneg_int(v):
+                            sessions[k] = int(v)
+
+        clean_nick = (target_nickname or "").strip().lower()
+        clean_session = (session_id or "default").strip() or "default"
+        key = f"{clean_nick}:{clean_session}"
+        key_last = sessions.get(key, 0)
+        wall_ms = max(1, int(now_ms if now_ms is not None else round(time.time() * 1000)))
+
+        if explicit_seq is not None:
+            chosen_seq = explicit_seq
+            new_global = max(global_last, chosen_seq)
+            new_key = max(key_last, chosen_seq)
+        else:
+            prev = max(global_last, key_last)
+            chosen_seq = max(prev + 1, wall_ms)
+            new_global = chosen_seq
+            new_key = chosen_seq
+
+        sessions.pop(key, None)
+        sessions[key] = new_key
+        while len(sessions) > _CAMPAIGN_SEQ_MAX_SESSIONS:
+            sessions.pop(next(iter(sessions)), None)
+
+        payload = (
+            json.dumps(
+                {"version": 1, "last_seq": new_global, "sessions": sessions},
+                indent=2,
+                sort_keys=False,
+                ensure_ascii=True,
+            )
+            + "\n"
+        )
+        atomic_write_regular_file(state_path, payload.encode("utf-8"), mode=0o600)
+        return chosen_seq
+    finally:
+        if lock_fd >= 0:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
 
 def _resolve_signing_keystore(
@@ -698,6 +815,7 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
                 str(pkg_dir / "SealedConfig.java"),
                 str(pkg_dir / "ZeroPcPairingManager.java"),
                 str(pkg_dir / "SwipeValidator.java"),
+                str(pkg_dir / "MobileCommandHints.java"),
                 str(pkg_dir / "ShaftMcpMobileAdapter.java"),
             ],
             capture_output=True,
@@ -779,6 +897,7 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
             str(pkg_dir / "ChaosConfigStore.java"),
             str(pkg_dir / "ZeroPcPairingManager.java"),
             str(pkg_dir / "SwipeValidator.java"),
+            str(pkg_dir / "MobileCommandHints.java"),
             str(pkg_dir / "ShaftMcpMobileAdapter.java"),
             str(pkg_dir / "ChaosEnvelopeVerifier.java"),
         ]
@@ -3082,6 +3201,13 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             enforce_heartbeat=False,
         )
         cc.validate_phase0_investigate_steps(spec, slot=resolved_dev["slot"])
+        session_id = str(getattr(args, "session_id", "") or spec.get("session_id") or "default").strip() or "default"
+        seq = _next_campaign_seq(
+            secrets_dir,
+            target_nickname=resolved_dev["nickname"],
+            session_id=session_id,
+            explicit_seq=getattr(args, "seq", None),
+        )
         env_v3 = cc.seal_task_envelope_v3(
             spec,
             vault,
@@ -3090,6 +3216,8 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             target_device_spki_sha256=resolved_dev["spki_sha256"],
             batch_preauthorized=False,
             phase="INVESTIGATE",
+            session_id=session_id,
+            seq=seq,
             strict_cmd_check=True,
         )
         if args.bus_root:
@@ -3138,6 +3266,14 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             target_device_spki_sha256=resolved_dev["spki_sha256"],
             owner_kid=str(vault["kid"]),
         )
+        session_id = str(getattr(args, "session_id", "") or plan.get("session_id") or "default").strip() or "default"
+        seq = _next_campaign_seq(
+            secrets_dir,
+            target_nickname=resolved_dev["nickname"],
+            session_id=session_id,
+            explicit_seq=getattr(args, "seq", None),
+            now_ms=lease.issued_at_ms,
+        )
         envelope_v3 = cc.seal_task_envelope_v3(
             plan,
             vault,
@@ -3147,6 +3283,8 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             batch_preauthorized=True,
             phase="EXECUTE_SILENTLY",
             campaign_lease=lease,
+            session_id=session_id,
+            seq=seq,
             ttl_ms=max(1000, lease.expires_at_ms - lease.issued_at_ms),
             now_ms=lease.issued_at_ms,
             strict_cmd_check=True,
@@ -3248,19 +3386,31 @@ def cmd_campaign(args: argparse.Namespace) -> int:
                     "Mobile CampaignApprovalLease requires --bus-root or --relay-url; "
                     "refusing to run mobile actions on DesktopBatchExecutor"
                 )
-            env_out = envelope_v3 or cc.seal_task_envelope_v3(
-                plan,
-                vault,
-                target_nickname=lease.target_nickname or "phone",
-                target_slot="mobile",
-                target_device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
-                batch_preauthorized=True,
-                phase="EXECUTE_SILENTLY",
-                campaign_lease=lease,
-                ttl_ms=max(1000, lease.expires_at_ms - lease.issued_at_ms),
-                now_ms=lease.issued_at_ms,
-                strict_cmd_check=True,
-            )
+            if envelope_v3 is not None:
+                env_out = envelope_v3
+            else:
+                exec_session_id = str(plan.get("session_id") or "default").strip() or "default"
+                exec_seq = _next_campaign_seq(
+                    secrets_dir,
+                    target_nickname=lease.target_nickname or "phone",
+                    session_id=exec_session_id,
+                    now_ms=lease.issued_at_ms,
+                )
+                env_out = cc.seal_task_envelope_v3(
+                    plan,
+                    vault,
+                    target_nickname=lease.target_nickname or "phone",
+                    target_slot="mobile",
+                    target_device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
+                    batch_preauthorized=True,
+                    phase="EXECUTE_SILENTLY",
+                    campaign_lease=lease,
+                    session_id=exec_session_id,
+                    seq=exec_seq,
+                    ttl_ms=max(1000, lease.expires_at_ms - lease.issued_at_ms),
+                    now_ms=lease.issued_at_ms,
+                    strict_cmd_check=True,
+                )
             mobile_session = None
             mobile_teardown = None
             out_res: dict[str, Any] = {"ok": False, "error_code": "MOBILE_CAMPAIGN_INCOMPLETE"}
@@ -3565,6 +3715,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cinv.add_argument("--ephemeral-bg", action="store_true", help="Auto-close background session after investigation")
     p_cinv.add_argument("--bus-root", default="", help="Optional bus root to queue signed Phase 0 envelope")
     p_cinv.add_argument("--output", default="", help="Optional 0600 output path for InvestigationSnapshot JSON")
+    p_cinv.add_argument("--seq", type=int, default=None, help="Optional explicit non-negative envelope sequence number (default: auto-monotonic)")
+    p_cinv.add_argument("--session-id", default="", help="Optional replay session ID (default: 'default')")
     p_cinv.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
     p_cseal = camp_sub.add_parser("seal-lease", help="Phase 1 single upfront CampaignApprovalLease mint (MAX_APPROVALS=1).")
@@ -3572,6 +3724,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cseal.add_argument("--plan", required=True, help="Path to approved campaign plan JSON")
     p_cseal.add_argument("--target", default="", help="Optional target nickname override")
     p_cseal.add_argument("--output", default="", help="Optional 0600 output path for sealed lease JSON")
+    p_cseal.add_argument("--seq", type=int, default=None, help="Optional explicit non-negative envelope sequence number (default: auto-monotonic)")
+    p_cseal.add_argument("--session-id", default="", help="Optional replay session ID (default: 'default')")
     p_cseal.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
     p_cexe = camp_sub.add_parser("execute", help="Phase 2+3 single-process multi-wave executor with guaranteed stop_bg.")
