@@ -160,7 +160,20 @@ public final class ShaftMcpMobileAdapter {
             return "";
         }
         Object val = map.get(field);
-        return val == null ? "" : String.valueOf(val).trim();
+        if (val == null) {
+            return "";
+        }
+        if (val instanceof String) {
+            return ((String) val).trim();
+        }
+        if (val instanceof Number) {
+            Long parsed = SwipeValidator.parseStrictIntegralLongOrNull(val, false);
+            if (parsed != null) {
+                return String.valueOf(parsed);
+            }
+            throw new SecurityException("PAYLOAD_INVALID: key '" + field + "' must be a string or integer");
+        }
+        throw new SecurityException("PAYLOAD_INVALID: key '" + field + "' must be a string or integer");
     }
 
     public static String classifyA11yFallbackException(Throwable t) {

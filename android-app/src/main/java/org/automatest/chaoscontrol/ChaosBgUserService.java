@@ -4479,12 +4479,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private boolean safeDismissChromeMenu(int displayId) {
         try {
+            boolean menuObservedBefore = ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(
+                    snapshotTreeNodesAsMaps(displayId));
             if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0)) {
+                return false;
+            }
+            if (!menuObservedBefore) {
                 return false;
             }
             Thread.sleep(150L);
             List<Map<String, Object>> postNodes = snapshotTreeNodesAsMaps(displayId);
-            return !postNodes.isEmpty() && !ChromeVirtualDisplayHelper.isDesktopSiteMenuVisible(postNodes);
+            return !postNodes.isEmpty() && !ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(postNodes);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             return false;

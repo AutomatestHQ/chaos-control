@@ -104,7 +104,8 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn("private boolean safeDismissChromeMenu(int displayId)", bg_src)
         self.assertNotIn("tryA11yClickWithAncestor(", bg_src)
         dismiss_body = bg_src.split("private boolean safeDismissChromeMenu(int displayId)")[1].split("private static boolean isTargetBlockedByOwner(")[0]
-        self.assertIn("ChromeVirtualDisplayHelper.isDesktopSiteMenuVisible", dismiss_body)
+        self.assertIn("ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible", dismiss_body)
+        self.assertIn("menuObservedBefore", dismiss_body)
         self.assertIn("private static boolean isTargetBlockedByOwner(OwnerPolicy ownerPolicy, String target)", bg_src)
         self.assertIn("rolloverTracker.onBackgroundDeeplinked(displayId,", bg_src)
         self.assertIn('return new A11yClickResult(false, "ACTION_CLICK_RETURNED_FALSE");', bg_src)
@@ -580,6 +581,64 @@ public final class AndroidVdBundleHarness {
                 "isDesktopSiteMenuVisible false on empty list");
         check(!ChromeVirtualDisplayHelper.isDesktopSiteMenuVisible(null),
                 "isDesktopSiteMenuVisible false on null list");
+
+        // --- Adv R1: strict keycode/key types + Chrome overflow menu visibility ---
+        List<Object> badKeyValues = Arrays.<Object>asList(
+                Boolean.TRUE,
+                Collections.singletonList("ENTER"),
+                Collections.singletonMap("a", "b"),
+                Double.valueOf(66.5)
+        );
+        for (String badField : Arrays.asList("keycode", "key")) {
+            for (Object badVal : badKeyValues) {
+                Map<String, Object> badTop = new LinkedHashMap<>();
+                badTop.put("cmd", "key");
+                badTop.put(badField, badVal);
+                expectSec("top-level non-string/non-int " + badField + "=" + badVal, "PAYLOAD_INVALID",
+                        () -> ShaftMcpMobileAdapter.normalizeStepMap(badTop));
+
+                Map<String, Object> badSeq = new LinkedHashMap<>();
+                badSeq.put("cmd", "key");
+                Map<String, Object> badSeqEntry = new LinkedHashMap<>();
+                badSeqEntry.put(badField, badVal);
+                badSeq.put("sequence", Collections.singletonList(badSeqEntry));
+                expectSec("sequence non-string/non-int " + badField + "=" + badVal, "PAYLOAD_INVALID",
+                        () -> ShaftMcpMobileAdapter.normalizeStepMap(badSeq));
+            }
+        }
+
+        Map<String, Object> intKeyStep = new LinkedHashMap<>();
+        intKeyStep.put("cmd", "key");
+        intKeyStep.put("keycode", Integer.valueOf(66));
+        Map<String, Object> normIntKey = ShaftMcpMobileAdapter.normalizeStepMap(intKeyStep);
+        check("66".equals(normIntKey.get("keycode")), "integral keycode=66 normalizes to \"66\"");
+
+        Map<String, Object> menuListNode = new LinkedHashMap<>();
+        menuListNode.put("id", "com.android.chrome:id/app_menu_list");
+        Map<String, Object> downloadsMenuNode = new LinkedHashMap<>();
+        downloadsMenuNode.put("resource_id", "com.android.chrome:id/downloads_menu_id");
+        Map<String, Object> desktopRidNode = new LinkedHashMap<>();
+        desktopRidNode.put("id", "com.android.chrome:id/request_desktop_site_id");
+        check(ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.singletonList(menuListNode)),
+                "isChromeOverflowMenuVisible true for app_menu_list");
+        check(ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.singletonList(downloadsMenuNode)),
+                "isChromeOverflowMenuVisible true for downloads_menu_id");
+        check(ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.singletonList(desktopRidNode)),
+                "isChromeOverflowMenuVisible true for request_desktop_site");
+
+        Map<String, Object> toolbarMenuBtn = new LinkedHashMap<>();
+        toolbarMenuBtn.put("id", "com.android.chrome:id/menu_button");
+        Map<String, Object> toolbarUrlBar = new LinkedHashMap<>();
+        toolbarUrlBar.put("id", "com.android.chrome:id/url_bar");
+        Map<String, Object> toolbarTabSwitcher = new LinkedHashMap<>();
+        toolbarTabSwitcher.put("id", "com.android.chrome:id/tab_switcher_button");
+        List<Map<String, Object>> staticToolbarNodes = Arrays.asList(toolbarMenuBtn, toolbarUrlBar, toolbarTabSwitcher);
+        check(!ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(staticToolbarNodes),
+                "isChromeOverflowMenuVisible false for static toolbar nodes");
+        check(!ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.emptyList()),
+                "isChromeOverflowMenuVisible false on empty list");
+        check(!ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(null),
+                "isChromeOverflowMenuVisible false on null list");
 
         // VirtualDisplayWatchdog.RolloverTracker
         VirtualDisplayWatchdog.RolloverTracker rt = new VirtualDisplayWatchdog.RolloverTracker();

@@ -242,10 +242,36 @@ _CAMPAIGN_SEQ_STATE_FILE = "campaign_seq.json"
 _CAMPAIGN_SEQ_LOCK_FILE = ".campaign_seq.lock"
 _CAMPAIGN_SEQ_MAX_SESSIONS = 1024
 _CAMPAIGN_SEQ_READ_LIMIT = 262_144
+_MAX_ENVELOPE_SEQ = (1 << 63) - 1
+_MAX_CAMPAIGN_SESSION_ID_LEN = 128
 
 
-def _is_nonneg_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+def _is_valid_seq(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= _MAX_ENVELOPE_SEQ
+
+
+def _resolve_campaign_session_id(cli_session_id: Any, payload: dict[str, Any]) -> str:
+    if cli_session_id is not None:
+        if not isinstance(cli_session_id, str):
+            raise ValueError("session_id must be a string")
+        cli_clean = cli_session_id.strip()
+    else:
+        cli_clean = ""
+
+    if cli_clean:
+        sid = cli_clean
+    else:
+        raw_payload = payload.get("session_id")
+        if raw_payload is None:
+            sid = "default"
+        elif not isinstance(raw_payload, str):
+            raise ValueError("session_id must be a string")
+        else:
+            sid = raw_payload.strip() or "default"
+
+    if len(sid) > _MAX_CAMPAIGN_SESSION_ID_LEN:
+        raise ValueError(f"session_id length must not exceed {_MAX_CAMPAIGN_SESSION_ID_LEN}")
+    return sid
 
 
 def _next_campaign_seq(
@@ -257,8 +283,13 @@ def _next_campaign_seq(
     now_ms: int | None = None,
 ) -> int:
     """Allocate and persist a monotonic per-(nickname, session_id) envelope sequence number."""
-    if explicit_seq is not None and not _is_nonneg_int(explicit_seq):
-        raise ValueError("seq must be a non-negative integer")
+    if explicit_seq is not None and not _is_valid_seq(explicit_seq):
+        raise ValueError(f"seq must be an integer in [0, {_MAX_ENVELOPE_SEQ}]")
+    if not isinstance(session_id, str):
+        raise ValueError("session_id must be a string")
+    clean_session = session_id.strip() or "default"
+    if len(clean_session) > _MAX_CAMPAIGN_SESSION_ID_LEN:
+        raise ValueError(f"session_id length must not exceed {_MAX_CAMPAIGN_SESSION_ID_LEN}")
 
     state_path = secrets_dir / _CAMPAIGN_SEQ_STATE_FILE
     lock_path = secrets_dir / _CAMPAIGN_SEQ_LOCK_FILE
@@ -269,10 +300,32 @@ def _next_campaign_seq(
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
+    dir_fd = -1
     lock_fd = -1
+    locked = False
     try:
+        use_dir_fd = os.name == "posix" and os.open in os.supports_dir_fd and bool(getattr(os, "O_DIRECTORY", 0))
+        if use_dir_fd:
+            dir_flags = (
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                dir_fd = os.open(secrets_dir, dir_flags)
+            except OSError as exc:
+                if exc.errno in (
+                    getattr(errno, "ELOOP", None),
+                    getattr(errno, "ENOTDIR", None),
+                ):
+                    raise PermissionError(f"Refusing non-directory or symlinked secrets dir: {secrets_dir}") from exc
+                raise
         try:
-            lock_fd = os.open(lock_path, lock_flags, 0o600)
+            if dir_fd >= 0:
+                lock_fd = os.open(_CAMPAIGN_SEQ_LOCK_FILE, lock_flags, 0o600, dir_fd=dir_fd)
+            else:
+                lock_fd = os.open(lock_path, lock_flags, 0o600)
         except OSError as exc:
             if exc.errno in (
                 getattr(errno, "ELOOP", None),
@@ -288,6 +341,7 @@ def _next_campaign_seq(
             os.fchmod(lock_fd, 0o600)
         if fcntl is not None:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            locked = True
 
         raw_state = read_regular_file(state_path, limit=_CAMPAIGN_SEQ_READ_LIMIT)
         if raw_state is None and os.path.lexists(state_path):
@@ -302,17 +356,16 @@ def _next_campaign_seq(
                 parsed = None
             if isinstance(parsed, dict):
                 raw_global = parsed.get("last_seq", 0)
-                if _is_nonneg_int(raw_global):
+                if _is_valid_seq(raw_global):
                     global_last = int(raw_global)
                 raw_sessions = parsed.get("sessions")
                 if isinstance(raw_sessions, dict):
                     for k, v in raw_sessions.items():
-                        if isinstance(k, str) and _is_nonneg_int(v):
+                        if isinstance(k, str) and _is_valid_seq(v):
                             sessions[k] = int(v)
 
         clean_nick = (target_nickname or "").strip().lower()
-        clean_session = (session_id or "default").strip() or "default"
-        key = f"{clean_nick}:{clean_session}"
+        key = hashlib.sha256(f"{clean_nick}:{clean_session}".encode("utf-8")).hexdigest()
         key_last = sessions.get(key, 0)
         wall_ms = max(1, int(now_ms if now_ms is not None else round(time.time() * 1000)))
 
@@ -322,6 +375,8 @@ def _next_campaign_seq(
             new_key = max(key_last, chosen_seq)
         else:
             prev = max(global_last, key_last)
+            if prev >= _MAX_ENVELOPE_SEQ or wall_ms > _MAX_ENVELOPE_SEQ:
+                raise OverflowError("Campaign sequence counter exhausted signed 64-bit limit")
             chosen_seq = max(prev + 1, wall_ms)
             new_global = chosen_seq
             new_key = chosen_seq
@@ -331,24 +386,33 @@ def _next_campaign_seq(
         while len(sessions) > _CAMPAIGN_SEQ_MAX_SESSIONS:
             sessions.pop(next(iter(sessions)), None)
 
-        payload = (
-            json.dumps(
-                {"version": 1, "last_seq": new_global, "sessions": sessions},
-                indent=2,
-                sort_keys=False,
-                ensure_ascii=True,
-            )
-            + "\n"
-        )
-        atomic_write_regular_file(state_path, payload.encode("utf-8"), mode=0o600)
+        def _encode_state() -> bytes:
+            return (
+                json.dumps(
+                    {"version": 1, "last_seq": new_global, "sessions": sessions},
+                    indent=2,
+                    sort_keys=False,
+                    ensure_ascii=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+
+        payload_bytes = _encode_state()
+        while len(payload_bytes) > _CAMPAIGN_SEQ_READ_LIMIT and len(sessions) > 1:
+            sessions.pop(next(iter(sessions)), None)
+            payload_bytes = _encode_state()
+
+        atomic_write_regular_file(state_path, payload_bytes, mode=0o600)
         return chosen_seq
     finally:
         if lock_fd >= 0:
             try:
-                if fcntl is not None:
+                if locked and fcntl is not None:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
             finally:
                 os.close(lock_fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
 
 
 def _resolve_signing_keystore(
@@ -3201,7 +3265,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             enforce_heartbeat=False,
         )
         cc.validate_phase0_investigate_steps(spec, slot=resolved_dev["slot"])
-        session_id = str(getattr(args, "session_id", "") or spec.get("session_id") or "default").strip() or "default"
+        session_id = _resolve_campaign_session_id(getattr(args, "session_id", None), spec)
         seq = _next_campaign_seq(
             secrets_dir,
             target_nickname=resolved_dev["nickname"],
@@ -3266,7 +3330,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             target_device_spki_sha256=resolved_dev["spki_sha256"],
             owner_kid=str(vault["kid"]),
         )
-        session_id = str(getattr(args, "session_id", "") or plan.get("session_id") or "default").strip() or "default"
+        session_id = _resolve_campaign_session_id(getattr(args, "session_id", None), plan)
         seq = _next_campaign_seq(
             secrets_dir,
             target_nickname=resolved_dev["nickname"],
@@ -3389,7 +3453,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             if envelope_v3 is not None:
                 env_out = envelope_v3
             else:
-                exec_session_id = str(plan.get("session_id") or "default").strip() or "default"
+                exec_session_id = _resolve_campaign_session_id(getattr(args, "session_id", ""), plan)
                 exec_seq = _next_campaign_seq(
                     secrets_dir,
                     target_nickname=lease.target_nickname or "phone",
@@ -3735,6 +3799,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cexe.add_argument("--workspace-root", default="", help="Allowed workspace root for desktop execution")
     p_cexe.add_argument("--bus-root", default="", help="Optional bus root for mobile target_slot dispatch")
     p_cexe.add_argument("--relay-url", default="", help="Optional relay HTTP URL for mobile target_slot dispatch")
+    p_cexe.add_argument("--session-id", default="", help="Optional replay session ID for mobile fallback sealing (default: 'default')")
     p_cexe.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
     return p
 
