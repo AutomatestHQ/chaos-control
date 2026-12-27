@@ -26,7 +26,8 @@ class KmpSharedUiShellContractTests(unittest.TestCase):
         self.assertEqual(dark["tokens"]["border_keyline"], "#526378")
         self.assertEqual(dark["tokens"]["interactive_focus_stroke"], "#64748B")
         self.assertEqual(dark["typography"]["mono_font"], "IBM Plex Mono")
-        self.assertEqual(dark["typography"]["custom_display_asset"]["status"], "pendingUpstream")
+        self.assertEqual(dark["typography"]["custom_display_asset"]["status"], "verified")
+        self.assertEqual(dark["typography"]["custom_display_asset"]["bytes"], 3504)
         self.assertIn("#FFB547", BANNED_CHAOS_UI_HEXES)
         self.assertIn("#4CC2FF", BANNED_CHAOS_UI_HEXES)
         for val in dark["tokens"].values():

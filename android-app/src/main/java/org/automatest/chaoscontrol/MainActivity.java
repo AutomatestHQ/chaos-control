@@ -279,8 +279,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         titleCol.setLayoutParams(titleLp);
 
-        TextView title = makeText("ChaosControl", 24, true, true);
+        TextView title = makeText("Chaos Control", 24, true, true);
+        try {
+            title.setTypeface(getResources().getFont(R.font.caliber_display_bold));
+        } catch (Throwable ignored) {
+            // Keep DEFAULT_BOLD fallback if resource font cannot load on host stubs.
+        }
         TextView subtitle = makeText("by Automatest  •  Shizuku Background Screen for Gemini", 12, false, false);
+        try {
+            subtitle.setTypeface(getResources().getFont(R.font.caliber_text_regular));
+        } catch (Throwable ignored) {
+            // Keep system sans fallback if resource font cannot load on host stubs.
+        }
         titleCol.addView(title);
         titleCol.addView(subtitle);
 
@@ -1352,6 +1362,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         return sb.toString();
     }
 
+    @SuppressWarnings("deprecation")
+    private static void applyLegacySystemBarColors(Window w, int color) {
+        if (Build.VERSION.SDK_INT < 35) {
+            w.setStatusBarColor(color);
+            w.setNavigationBarColor(color);
+        }
+    }
+
     private void applyThemeInPlace() {
         ThemePalette p = currentPalette();
         if (themeBtn != null) {
@@ -1362,8 +1380,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         Window w = getWindow();
         if (w != null) {
-            w.setStatusBarColor(p.bgPage);
-            w.setNavigationBarColor(p.bgPage);
+            applyLegacySystemBarColors(w, p.bgPage);
             WindowInsetsController insetsController = w.getInsetsController();
             if (insetsController != null) {
                 int lightBarsMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS

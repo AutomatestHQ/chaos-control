@@ -8,7 +8,7 @@ Guarantees:
 - Caliber Design System v2.0 (`caliber-v1`, `docs/brand/BRAND.md`) Dark/Light live theme parity
   (`0% #005596` Sapphire in Chaos UI, `0` `Activity.recreate()` drops on theme flip).
 - Typography anchored on `IBM Plex Sans` and `IBM Plex Mono` matching `docs/brand/*.svg`
-  (`CaliberDisplay-Bold.woff2` marked `pendingUpstream`, zero broken local asset paths).
+  (with verified `CaliberDisplay-Bold.woff2` bundled in `assets/fonts/caliber-duo/`).
 - Adaptive Fleet Drawer layout (`< 600dp` slide-over drawer vs `>= 600dp` persistent Fleet Rail)
   with 4-state health badges and Multi-View Thumbnail Wall (`4 fps`).
 - Cross-form-factor gesture & input translation (Mobile->Desktop Direct Touch vs Precision Trackpad;
@@ -35,7 +35,9 @@ TYPOGRAPHY_TOKENS: dict[str, Any] = {
     "mono_font": "IBM Plex Mono",
     "custom_display_asset": {
         "name": "CaliberDisplay-Bold.woff2",
-        "status": "pendingUpstream",
+        "status": "verified",
+        "bytes": 3504,
+        "sha256": "d3b3cecc85144a915fd491552df144804591939157b4354d8febcc92c3b3ce31",
     },
 }
 
