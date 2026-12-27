@@ -400,8 +400,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bump", choices=("patch", "minor", "major"), default=None)
     parser.add_argument("--set", dest="set_version", default=None)
     parser.add_argument("--version-code", type=int, default=None)
+    parser.add_argument(
+        "--derive-from-git",
+        action="store_true",
+        help="Derive ChaosEngine <MAJOR>.<YYYYMMDD>.<INDEX> version from git history",
+    )
+    parser.add_argument(
+        "--write-release-meta",
+        type=Path,
+        default=None,
+        help="Write derived RELEASE_META.json to path without dirtying tracked files",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
+
+    if args.derive_from_git or args.write_release_meta is not None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from core import safe_fs, version_resolver  # noqa: PLC0415
+
+        meta = version_resolver.derive_from_git(args.root.resolve())
+        if args.write_release_meta is not None:
+            if safe_fs.is_link_or_junction(args.write_release_meta):
+                raise ValueError(f"Refusing symlink --write-release-meta path: {args.write_release_meta}")
+            payload = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            safe_fs.atomic_write_regular_file(args.write_release_meta, payload, mode=0o644)
+        print(json.dumps(meta, indent=2, sort_keys=True))
+        return 0
 
     if args.bump or args.set_version:
         result = bump_release_version(
