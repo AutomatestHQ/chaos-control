@@ -38,19 +38,102 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PINNED_BUILD_TOOLS_VERSION="35.0.0"
 PINNED_PLATFORM_VERSION="android-35"
 
-SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/tmp/android-sdk}}"
+SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+if [[ -z "$SDK_ROOT" ]]; then
+  for cand in "$HOME/Android/Sdk" "/opt/android-sdk" "/usr/local/lib/android/sdk" "/tmp/android-sdk"; do
+    if [[ -d "$cand/build-tools" && -d "$cand/platforms" ]]; then
+      SDK_ROOT="$cand"
+      break
+    fi
+  done
+  SDK_ROOT="${SDK_ROOT:-/tmp/android-sdk}"
+fi
+
+is_sdk_ver_ge35() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+
+kind, name = sys.argv[1], sys.argv[2]
+if kind == "build-tools":
+    if not re.fullmatch(r"\d+(?:\.\d+)*", name):
+        sys.exit(1)
+    ver = tuple(int(p) for p in name.split("."))
+    sys.exit(0 if ver >= (35,) else 1)
+m = re.fullmatch(r"android-(\d+)(?:\.(\d+))?", name)
+sys.exit(0 if (m and int(m.group(1)) >= 35) else 1)
+PY
+}
+
 if [[ -n "${ANDROID_BUILD_TOOLS_DIR:-}" ]]; then
   BT_DIR="$ANDROID_BUILD_TOOLS_DIR"
-  echo "[WARN] Using overridden ANDROID_BUILD_TOOLS_DIR=$BT_DIR (pinned default: build-tools/$PINNED_BUILD_TOOLS_VERSION)" >&2
+  if ! is_sdk_ver_ge35 "build-tools" "$(basename "$BT_DIR")"; then
+    echo "[WARN] Using overridden ANDROID_BUILD_TOOLS_DIR=$BT_DIR (pinned default: build-tools/$PINNED_BUILD_TOOLS_VERSION)" >&2
+  fi
 else
-  BT_DIR="$SDK_ROOT/build-tools/$PINNED_BUILD_TOOLS_VERSION"
+  if [[ -d "$SDK_ROOT/build-tools/$PINNED_BUILD_TOOLS_VERSION" ]]; then
+    BT_DIR="$SDK_ROOT/build-tools/$PINNED_BUILD_TOOLS_VERSION"
+  else
+    DISCOVERED_BT="$(python3 - "$SDK_ROOT/build-tools" <<'PY'
+import os, pathlib, re, sys
+
+bt_root = pathlib.Path(sys.argv[1])
+if not bt_root.is_dir():
+    sys.exit(1)
+cands = []
+for entry in bt_root.iterdir():
+    if not entry.is_dir() or not re.fullmatch(r"\d+(?:\.\d+)*", entry.name):
+        continue
+    ver = tuple(int(p) for p in entry.name.split("."))
+    if ver < (35,):
+        continue
+    if not all((entry / t).is_file() and os.access(entry / t, os.X_OK) for t in ("aidl", "aapt2", "d8")):
+        continue
+    has_all = int(all((entry / t).is_file() and os.access(entry / t, os.X_OK) for t in ("zipalign", "apksigner")))
+    cands.append((has_all, ver, str(entry)))
+if not cands:
+    sys.exit(1)
+cands.sort()
+print(cands[-1][2])
+PY
+    )" || true
+    BT_DIR="${DISCOVERED_BT:-$SDK_ROOT/build-tools/$PINNED_BUILD_TOOLS_VERSION}"
+  fi
 fi
 
 if [[ -n "${ANDROID_PLATFORM_JAR:-}" ]]; then
   PLAT_JAR="$ANDROID_PLATFORM_JAR"
-  echo "[WARN] Using overridden ANDROID_PLATFORM_JAR=$PLAT_JAR (pinned default: platforms/$PINNED_PLATFORM_VERSION/android.jar)" >&2
+  if ! is_sdk_ver_ge35 "platforms" "$(basename "$(dirname "$PLAT_JAR")")"; then
+    echo "[WARN] Using overridden ANDROID_PLATFORM_JAR=$PLAT_JAR (pinned default: platforms/$PINNED_PLATFORM_VERSION/android.jar)" >&2
+  fi
 else
-  PLAT_JAR="$SDK_ROOT/platforms/$PINNED_PLATFORM_VERSION/android.jar"
+  if [[ -f "$SDK_ROOT/platforms/$PINNED_PLATFORM_VERSION/android.jar" ]]; then
+    PLAT_JAR="$SDK_ROOT/platforms/$PINNED_PLATFORM_VERSION/android.jar"
+  else
+    DISCOVERED_PLAT="$(python3 - "$SDK_ROOT/platforms" <<'PY'
+import pathlib, re, sys
+
+plat_root = pathlib.Path(sys.argv[1])
+if not plat_root.is_dir():
+    sys.exit(1)
+cands = []
+for entry in plat_root.iterdir():
+    jar = entry / "android.jar"
+    if not entry.is_dir() or not jar.is_file():
+        continue
+    m = re.fullmatch(r"android-(\d+)(?:\.(\d+))?", entry.name)
+    if not m:
+        continue
+    major, minor = int(m.group(1)), int(m.group(2) or 0)
+    if major >= 35:
+        cands.append(((major, minor), str(jar)))
+if not cands:
+    sys.exit(1)
+cands.sort()
+print(cands[-1][1])
+PY
+    )" || true
+    PLAT_JAR="${DISCOVERED_PLAT:-$SDK_ROOT/platforms/$PINNED_PLATFORM_VERSION/android.jar}"
+  fi
 fi
 
 SHIZUKU_LIBS="${SHIZUKU_LIBS_DIR:-/tmp/shizuku-libs}"
@@ -373,6 +456,69 @@ echo "[2/6] Compiling resources & linking base APK with aapt2..."
   "$BUILD_DIR/res.zip"
 
 echo "[3/6] Compiling Java sources (--release 17) against android.jar + Shizuku 13.1.5..."
+COMPILE_STUB_SRC="$BUILD_DIR/compile-stubs"
+COMPILE_STUB_CLS="$BUILD_DIR/compile-stubs-classes"
+mkdir -m 0700 -p "$COMPILE_STUB_SRC/androidx/annotation" "$COMPILE_STUB_CLS"
+cat > "$COMPILE_STUB_SRC/androidx/annotation/NonNull.java" <<'JAVA'
+package androidx.annotation;
+
+import java.lang.annotation.Documented;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+@Documented
+@Retention(RetentionPolicy.CLASS)
+@Target({ElementType.METHOD, ElementType.PARAMETER, ElementType.FIELD, ElementType.LOCAL_VARIABLE, ElementType.TYPE_USE})
+public @interface NonNull {}
+JAVA
+cat > "$COMPILE_STUB_SRC/androidx/annotation/Nullable.java" <<'JAVA'
+package androidx.annotation;
+
+import java.lang.annotation.Documented;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+@Documented
+@Retention(RetentionPolicy.CLASS)
+@Target({ElementType.METHOD, ElementType.PARAMETER, ElementType.FIELD, ElementType.LOCAL_VARIABLE, ElementType.TYPE_USE})
+public @interface Nullable {}
+JAVA
+cat > "$COMPILE_STUB_SRC/androidx/annotation/RestrictTo.java" <<'JAVA'
+package androidx.annotation;
+
+import java.lang.annotation.Documented;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+@Documented
+@Retention(RetentionPolicy.CLASS)
+@Target({ElementType.ANNOTATION_TYPE, ElementType.TYPE, ElementType.METHOD, ElementType.CONSTRUCTOR, ElementType.FIELD, ElementType.PACKAGE})
+public @interface RestrictTo {
+    Scope[] value();
+
+    enum Scope {
+        LIBRARY,
+        LIBRARY_GROUP,
+        LIBRARY_GROUP_PREFIX,
+        TESTS,
+        SUBCLASSES
+    }
+}
+JAVA
+# Compile-only stubs resolve Shizuku 13.1.5 RestrictTo/NonNull/Nullable annotations; never passed to d8.
+javac --release 17 -encoding UTF-8 -Xlint:-options \
+  -cp "$PLAT_JAR" \
+  -d "$COMPILE_STUB_CLS" \
+  "$COMPILE_STUB_SRC/androidx/annotation/NonNull.java" \
+  "$COMPILE_STUB_SRC/androidx/annotation/Nullable.java" \
+  "$COMPILE_STUB_SRC/androidx/annotation/RestrictTo.java"
+
 SHIZUKU_CP="$VERIFIED_SHIZUKU_DIR/shizuku-api.jar:$VERIFIED_SHIZUKU_DIR/shizuku-provider.jar:$VERIFIED_SHIZUKU_DIR/shizuku-shared.jar:$VERIFIED_SHIZUKU_DIR/shizuku-aidl.jar"
 JAVA_SOURCES=()
 while IFS= read -r -d '' jf; do
@@ -382,8 +528,8 @@ if [[ ${#JAVA_SOURCES[@]} -eq 0 ]]; then
   echo "[ERROR] No Java source files found to compile." >&2
   exit 1
 fi
-javac --release 17 -encoding UTF-8 -Xlint:-options \
-  -cp "$PLAT_JAR:$SHIZUKU_CP" \
+javac --release 17 -encoding UTF-8 -Xlint:-options -Xlint:deprecation \
+  -cp "$PLAT_JAR:$COMPILE_STUB_CLS:$SHIZUKU_CP" \
   -d "$BUILD_DIR/classes" \
   "${JAVA_SOURCES[@]}"
 
@@ -455,23 +601,168 @@ else
 fi
 
 echo "[6/6] Signing with RSA-4096 PKCS#12 release certificate (APK Signature Scheme v2 + v3)..."
-: "${SIGNING_P12_PATH:?SIGNING_P12_PATH is required}"
-: "${SIGNING_KS_PASS:?SIGNING_KS_PASS is required}"
 OUT_APK="${OUTPUT_APK_PATH:-$BUILD_DIR/chaos-control-v${APP_VERSION}.apk}"
-ALIAS_ARGS=()
-if [[ -n "${SIGNING_KS_ALIAS:-}" ]]; then
-  ALIAS_ARGS=(--ks-key-alias "$SIGNING_KS_ALIAS")
+if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+  CANONICAL_SECRETS_DIR="$XDG_CONFIG_HOME/chaos-control/.secrets"
+else
+  CANONICAL_SECRETS_DIR="$HOME/.config/chaos-control/.secrets"
 fi
-"$APKSIGNER_BIN" sign \
-  --ks "$SIGNING_P12_PATH" \
-  --ks-type PKCS12 \
-  "${ALIAS_ARGS[@]}" \
-  --ks-pass env:SIGNING_KS_PASS \
-  --v1-signing-enabled false \
-  --v2-signing-enabled true \
-  --v3-signing-enabled true \
-  --out "$OUT_APK" \
-  "$BUILD_DIR/aligned.apk"
+python3 - "$APKSIGNER_BIN" "$OUT_APK" "$BUILD_DIR/aligned.apk" "$CANONICAL_SECRETS_DIR" <<'PY'
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
 
-"$APKSIGNER_BIN" verify --verbose "$OUT_APK"
+apksigner_bin = sys.argv[1]
+out_apk = sys.argv[2]
+aligned_apk = sys.argv[3]
+canonical_dir = Path(sys.argv[4])
+
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_nonblock = getattr(os, "O_NONBLOCK", 0)
+o_cloexec = getattr(os, "O_CLOEXEC", 0)
+o_directory = getattr(os, "O_DIRECTORY", 0)
+
+
+def detect_jdk_major() -> int:
+    proc = subprocess.run(["java", "-version"], capture_output=True, text=True, check=False)
+    raw = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    for raw_ln in raw.splitlines():
+        ln = raw_ln.strip()
+        if not ln or re.match(r"^(?:NOTE:\s+)?Picked up\s+", ln, re.I):
+            continue
+        m = re.match(r'^(?:openjdk|java)(?:\s+version)?\s+"?(\d+)(?:\.(\d+))?', ln, re.I)
+        if m:
+            major = int(m.group(1))
+            if major == 1 and m.group(2):
+                major = int(m.group(2))
+            return major
+    return 0
+
+
+def check_private_regular(path: Path, *, max_bytes: int | None = None) -> bytes:
+    fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Not a regular file: {path}")
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
+            raise ValueError(f"Insecure permissions {oct(stat.S_IMODE(st.st_mode))} on {path}; run chmod 600 {path}")
+        if max_bytes is None:
+            return b""
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes} bytes: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"File exceeds {max_bytes} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+explicit_p12 = os.environ.get("SIGNING_P12_PATH", "")
+explicit_pass = os.environ.get("SIGNING_KS_PASS", "")
+ks_alias = os.environ.get("SIGNING_KS_ALIAS", "")
+child_env = dict(os.environ)
+
+if explicit_p12 or explicit_pass:
+    if not explicit_p12:
+        print("[ERROR] SIGNING_P12_PATH is required when SIGNING_KS_PASS is set", file=sys.stderr)
+        sys.exit(1)
+    if not explicit_pass:
+        print("[ERROR] SIGNING_KS_PASS is required when SIGNING_P12_PATH is set", file=sys.stderr)
+        sys.exit(1)
+    ks_path = explicit_p12
+else:
+    canonical_p12 = canonical_dir / "chaos-control-release-signing.p12"
+    canonical_meta = canonical_dir / "chaos-control-release-signing.json"
+    if not os.path.lexists(canonical_p12) and not os.path.lexists(canonical_meta):
+        print(
+            f"[ERROR] SIGNING_P12_PATH is required (canonical signing files not found in {canonical_dir})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        dfd = os.open(canonical_dir, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+        try:
+            dst = os.fstat(dfd)
+            if os.name == "posix" and (stat.S_IMODE(dst.st_mode) & 0o077):
+                raise ValueError(
+                    f"Insecure permissions {oct(stat.S_IMODE(dst.st_mode))} on {canonical_dir}; run chmod 700 {canonical_dir}"
+                )
+        finally:
+            os.close(dfd)
+        check_private_regular(canonical_p12)
+        meta_raw = check_private_regular(canonical_meta, max_bytes=65_536)
+        meta = json.loads(meta_raw.decode("utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError(f"Signing metadata must be a JSON object: {canonical_meta}")
+        pwd = meta.get("keystore_password")
+        if not isinstance(pwd, str) or not pwd:
+            raise ValueError(f"Missing keystore_password in {canonical_meta}")
+        if not ks_alias:
+            meta_alias = meta.get("key_alias") or meta.get("alias") or ""
+            if isinstance(meta_alias, str) and meta_alias.strip():
+                ks_alias = meta_alias.strip()
+        ks_path = str(canonical_p12)
+        child_env["SIGNING_KS_PASS"] = pwd
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"[ERROR] Canonical signing auto-load failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+jvm_args: list[str] = []
+if detect_jdk_major() >= 24:
+    # Android SDK apksigner wrapper strips "-J" and prepends a single "-", so "-J-enable-native-access=..."
+    # becomes "--enable-native-access=ALL-UNNAMED" for the child JVM.
+    jvm_args.append("-J-enable-native-access=ALL-UNNAMED")
+
+sign_cmd = [
+    apksigner_bin,
+    *jvm_args,
+    "sign",
+    "--ks",
+    ks_path,
+    "--ks-type",
+    "PKCS12",
+]
+if ks_alias:
+    sign_cmd.extend(["--ks-key-alias", ks_alias])
+sign_cmd.extend([
+    "--ks-pass",
+    "env:SIGNING_KS_PASS",
+    "--v1-signing-enabled",
+    "false",
+    "--v2-signing-enabled",
+    "true",
+    "--v3-signing-enabled",
+    "true",
+    "--out",
+    out_apk,
+    aligned_apk,
+])
+subprocess.run(sign_cmd, env=child_env, check=True)
+
+# Verify with --min-sdk-version 24 so apksigner validates both v2 (API 24-27) and v3 (API 28+)
+# signing blocks rather than skipping v2 at minSdkVersion=31.
+verify_cmd = [
+    apksigner_bin,
+    *jvm_args,
+    "verify",
+    "--verbose",
+    "--min-sdk-version",
+    "24",
+    out_apk,
+]
+subprocess.run(verify_cmd, env=child_env, check=True)
+PY
 echo "Built & verified: $OUT_APK ($(wc -c < "$OUT_APK") bytes)"

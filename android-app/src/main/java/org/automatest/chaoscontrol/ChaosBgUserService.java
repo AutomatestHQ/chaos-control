@@ -153,9 +153,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     }
 
     public ChaosBgUserService(Context ignored) {
-        if (Looper.getMainLooper() == null) {
-            Looper.prepareMainLooper();
-        }
+        prepareMainLooperIfNeeded();
         Context resolved;
         try {
             resolved = buildShellContext();
@@ -165,6 +163,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         this.shellCtx = resolved;
         startIdleDisplayReaper();
         startClientWatchdog();
+    }
+
+    // Shizuku UserService runs in a shell process without a framework-prepared main Looper.
+    @SuppressWarnings("deprecation")
+    private static void prepareMainLooperIfNeeded() {
+        if (Looper.getMainLooper() == null) {
+            Looper.prepareMainLooper();
+        }
     }
 
     /** #150: client pid liveness via kill(pid, 0); EPERM means alive, ESRCH means gone. */
@@ -2122,11 +2128,16 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         });
     }
 
+    @SuppressWarnings("deprecation")
+    private static boolean legacyIsChecked(AccessibilityNodeInfo n) {
+        return n.isChecked();
+    }
+
     static String readTriStateChecked(AccessibilityNodeInfo n) {
         if (n == null) {
             return "none";
         }
-        boolean legacyChecked = n.isChecked();
+        boolean legacyChecked = legacyIsChecked(n);
         boolean checkable = n.isCheckable();
         try {
             Method getChecked = AccessibilityNodeInfo.class.getMethod("getChecked");
@@ -2592,6 +2603,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
+    // Keep unsafeCheckOpNoThrow (deprecated in API 37) to avoid API 29-35 deprecation warnings on checkOpNoThrow.
+    @SuppressWarnings("deprecation")
+    private static int checkClipboardOpNoThrow(AppOpsManager aom, String opPkg) {
+        return aom.unsafeCheckOpNoThrow(OPSTR_READ_CLIPBOARD, android.os.Process.myUid(), opPkg);
+    }
+
     static boolean canReadClipboardOp(Context ctx) {
         if (ctx == null) {
             return false;
@@ -2608,7 +2625,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             if (opPkg == null || opPkg.trim().isEmpty()) {
                 return false;
             }
-            if (aom.unsafeCheckOpNoThrow(OPSTR_READ_CLIPBOARD, android.os.Process.myUid(), opPkg) != AppOpsManager.MODE_ALLOWED) {
+            if (checkClipboardOpNoThrow(aom, opPkg) != AppOpsManager.MODE_ALLOWED) {
                 return false;
             }
             if (ctx.checkSelfPermission(PERM_READ_CLIPBOARD_BG) == PackageManager.PERMISSION_GRANTED) {

@@ -341,6 +341,124 @@ class BuildApkHardeningTests(unittest.TestCase):
             self.assertEqual(p.returncode, 0, msg=p.stderr)
             self.assertIn("[WARN] Using overridden ZIPALIGN_BIN=", p.stderr)
 
+    def test_sdk_ge35_autodiscovery_and_no_override_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fx = self._make_stub_build_fixture(root)
+            sdk = root / "sdk"
+            bt37 = sdk / "build-tools" / "37.0.0"
+            plat37 = sdk / "platforms" / "android-37.2"
+            bt37.mkdir(parents=True)
+            plat37.mkdir(parents=True)
+            for tool in ("aidl", "aapt2", "d8", "zipalign", "apksigner"):
+                shutil.copy2(fx["bt_dir"] / tool, bt37 / tool)
+            (plat37 / "android.jar").write_bytes(b"android-jar-37")
+
+            env = dict(os.environ)
+            env.pop("ANDROID_BUILD_TOOLS_DIR", None)
+            env.pop("ANDROID_PLATFORM_JAR", None)
+            env.pop("ZIPALIGN_BIN", None)
+            env.pop("APKSIGNER_BIN", None)
+            env["ANDROID_SDK_ROOT"] = str(sdk)
+            env["SHIZUKU_LIBS_DIR"] = str(fx["libs_dir"])
+            env["PATH"] = f"{fx['path_bin']}:{env.get('PATH', '')}"
+
+            p_auto = subprocess.run(["bash", str(fx["script"]), "--verify-only"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_auto.returncode, 0, msg=p_auto.stderr)
+            self.assertNotIn("[WARN] Using overridden ANDROID_BUILD_TOOLS_DIR=", p_auto.stderr)
+            self.assertNotIn("[WARN] Using overridden ANDROID_PLATFORM_JAR=", p_auto.stderr)
+            javac_log = json.loads((fx["log_dir"] / "javac.json").read_text(encoding="utf-8"))
+            self.assertIn("compile-stubs-classes", javac_log["cp"])
+            d8_log = json.loads((fx["log_dir"] / "d8.json").read_text(encoding="utf-8"))
+            self.assertFalse(any("compile-stubs" in a for a in d8_log["args"]))
+
+            env["ANDROID_BUILD_TOOLS_DIR"] = str(bt37)
+            env["ANDROID_PLATFORM_JAR"] = str(plat37 / "android.jar")
+            p_ovr = subprocess.run(["bash", str(fx["script"]), "--verify-only"], env=env, capture_output=True, text=True)
+            self.assertEqual(p_ovr.returncode, 0, msg=p_ovr.stderr)
+            self.assertNotIn("[WARN] Using overridden ANDROID_BUILD_TOOLS_DIR=", p_ovr.stderr)
+            self.assertNotIn("[WARN] Using overridden ANDROID_PLATFORM_JAR=", p_ovr.stderr)
+
+    def test_canonical_signing_autoload_perms_symlink_and_jdk25_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fx = self._make_stub_build_fixture(root)
+            calls_path = fx["log_dir"] / "apksigner_calls.jsonl"
+            apksigner_spy = (
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                f"with open({str(calls_path)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'args': args, 'has_pass': bool(os.environ.get('SIGNING_KS_PASS'))}) + '\\n')\n"
+                "if '--out' in args:\n"
+                "    pathlib.Path(args[args.index('--out') + 1]).write_bytes(b'signed-apk')\n"
+            )
+            (fx["bt_dir"] / "apksigner").write_text(apksigner_spy, encoding="utf-8")
+            (fx["bt_dir"] / "apksigner").chmod(0o755)
+            java_stub = fx["path_bin"] / "java"
+            java_stub.write_text("#!/bin/sh\necho 'openjdk version \"25.0.5\"' >&2\n", encoding="utf-8")
+            java_stub.chmod(0o755)
+
+            xdg = root / "xdg"
+            sec_dir = xdg / "chaos-control" / ".secrets"
+            sec_dir.mkdir(parents=True, mode=0o700)
+            sec_dir.chmod(0o700)
+            p12 = sec_dir / "chaos-control-release-signing.p12"
+            meta = sec_dir / "chaos-control-release-signing.json"
+            secret_val = "s3cr3t-never-print-value"
+            p12.write_bytes(b"p12-stub")
+            p12.chmod(0o600)
+            meta.write_text(json.dumps({"keystore_password": secret_val, "key_alias": "cc-test"}), encoding="utf-8")
+            meta.chmod(0o600)
+
+            base_env = dict(os.environ)
+            base_env.pop("SIGNING_P12_PATH", None)
+            base_env.pop("SIGNING_KS_PASS", None)
+            base_env.pop("SIGNING_KS_ALIAS", None)
+            base_env["XDG_CONFIG_HOME"] = str(xdg)
+            base_env["ANDROID_BUILD_TOOLS_DIR"] = str(fx["bt_dir"])
+            base_env["ANDROID_PLATFORM_JAR"] = str(fx["plat_jar"])
+            base_env["SHIZUKU_LIBS_DIR"] = str(fx["libs_dir"])
+            base_env["PATH"] = f"{fx['path_bin']}:{base_env.get('PATH', '')}"
+
+            p_ok = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertEqual(p_ok.returncode, 0, msg=p_ok.stderr)
+            self.assertNotIn(secret_val, p_ok.stdout)
+            self.assertNotIn(secret_val, p_ok.stderr)
+            calls = [json.loads(ln) for ln in calls_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]["args"][0], "-J-enable-native-access=ALL-UNNAMED")
+            self.assertIn("sign", calls[0]["args"])
+            self.assertIn("cc-test", calls[0]["args"])
+            self.assertTrue(calls[0]["has_pass"])
+            self.assertEqual(calls[1]["args"][0], "-J-enable-native-access=ALL-UNNAMED")
+            self.assertIn("verify", calls[1]["args"])
+            self.assertIn("--min-sdk-version", calls[1]["args"])
+
+            # Half-set env must fail closed without mixing canonical keystore/password.
+            env_half = dict(base_env)
+            env_half["SIGNING_P12_PATH"] = str(p12)
+            p_half = subprocess.run(["bash", str(fx["script"])], env=env_half, capture_output=True, text=True)
+            self.assertNotEqual(p_half.returncode, 0)
+            self.assertIn("SIGNING_KS_PASS is required", p_half.stderr)
+
+            # Insecure 0644 permissions must fail closed.
+            meta.chmod(0o644)
+            p_perm = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_perm.returncode, 0)
+            self.assertIn("Insecure permissions", p_perm.stderr)
+            self.assertNotIn(secret_val, p_perm.stderr)
+            meta.chmod(0o600)
+
+            # Symlinked metadata must fail closed.
+            real_meta = root / "real_meta.json"
+            shutil.move(str(meta), str(real_meta))
+            meta.symlink_to(real_meta)
+            p_sym = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_sym.returncode, 0)
+            self.assertIn("Canonical signing auto-load failed", p_sym.stderr)
+            self.assertNotIn(secret_val, p_sym.stderr)
+
 
 class RelayContainerTests(unittest.TestCase):
     def test_dockerfile_and_dockerignore_hardened(self) -> None:
