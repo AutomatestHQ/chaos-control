@@ -95,6 +95,31 @@ class TestPdca2PythonSlice(unittest.TestCase):
         self.assertEqual(_RELAY._lease_err_code("MISSING_FIELD: x"), "MISSING_FIELD")
         self.assertEqual(_RELAY._lease_err_code("CWE78_CMD_REJECTED: bad"), "CWE78_CMD_REJECTED")
 
+    def test_phase0_rejects_auto_relaunch_and_classifies_mutating(self) -> None:
+        for bad_step in (
+            {"cmd": "tree", "auto_relaunch": True},
+            {"cmd": "screenshot", "auto_relaunch": "true"},
+            {"cmd": "tree", "auto_relaunch": 0},
+        ):
+            with self.assertRaises(chaos_crypto.ReadOnlyViolationError) as cctx:
+                chaos_crypto.validate_phase0_investigate_steps([bad_step], slot="mobile")
+            self.assertIn("auto_relaunch", str(cctx.exception))
+
+            with self.assertRaises(_RELAY.Phase0MutationForbiddenError) as rctx:
+                _RELAY._validate_phase0_step_fallback(bad_step, 0, slot="mobile")
+            self.assertIn("PHASE0_MUTATION_FORBIDDEN", str(rctx.exception))
+            self.assertIn("auto_relaunch", str(rctx.exception))
+
+            self.assertTrue(_RELAY._is_mutating_rpc_payload(bad_step, slot="mobile"))
+
+        ok_step = {"cmd": "tree", "auto_relaunch": False}
+        self.assertEqual(
+            chaos_crypto.validate_phase0_investigate_steps([ok_step], slot="mobile"),
+            [ok_step],
+        )
+        _RELAY._validate_phase0_step_fallback(ok_step, 0, slot="mobile")
+        self.assertFalse(_RELAY._is_mutating_rpc_payload(ok_step, slot="mobile"))
+
 
 if __name__ == "__main__":
     unittest.main()

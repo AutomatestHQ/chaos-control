@@ -685,20 +685,9 @@ public final class ChaosRelayService extends Service {
             boolean groupMut = ChaosEnvelopeVerifier.hasAnyMutatingJson(taskObj);
             if (!groupMut) {
                 for (java.util.Map<String, Object> grp : prevalidatedGroups) {
-                    Object gSteps = grp.get("steps");
-                    if (gSteps instanceof java.util.List) {
-                        for (Object sObj : (java.util.List<?>) gSteps) {
-                            if (sObj instanceof java.util.Map) {
-                                String sc = String.valueOf(((java.util.Map<?, ?>) sObj).getOrDefault("cmd", ""))
-                                        .trim().toLowerCase(Locale.ROOT);
-                                if ("start_bg".equals(sc) || "session.open".equals(sc)) {
-                                    groupMut = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (groupMut) {
+                    if (mapListHasSessionStart(grp.get("steps"))
+                            || mapListHasSessionStart(grp.get("recovery_nav"))) {
+                        groupMut = true;
                         break;
                     }
                 }
@@ -890,6 +879,23 @@ public final class ChaosRelayService extends Service {
                 mgr.clearBatchLeaseState();
             }
         }
+    }
+
+    private static boolean mapListHasSessionStart(Object rawList) {
+        if (!(rawList instanceof java.util.List)) {
+            return false;
+        }
+        for (Object sObj : (java.util.List<?>) rawList) {
+            if (!(sObj instanceof java.util.Map)) {
+                continue;
+            }
+            Object rawCmd = ((java.util.Map<?, ?>) sObj).get("cmd");
+            String sc = rawCmd == null ? "" : String.valueOf(rawCmd).trim().toLowerCase(Locale.ROOT);
+            if ("start_bg".equals(sc) || "session.open".equals(sc)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Long extractStrictEpochIfPresent(JSONObject obj) {

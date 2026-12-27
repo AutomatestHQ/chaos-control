@@ -2554,6 +2554,10 @@ def _validate_phase0_step_fallback(step: dict[str, Any], idx: int, *, slot: str 
     if not isinstance(step, dict):
         raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: step {idx} must be a JSON object")
     _reject_forbidden_step_keys(step, f"Phase 0 step {idx}")
+    if step.get("auto_relaunch") is not None and step.get("auto_relaunch") is not False:
+        raise Phase0MutationForbiddenError(
+            f"PHASE0_MUTATION_FORBIDDEN: auto_relaunch is forbidden in Phase 0 step {idx}"
+        )
     nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in step.keys())
     if nested:
         raise Phase0MutationForbiddenError(

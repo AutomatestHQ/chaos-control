@@ -400,7 +400,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     : lastTarget;
             boolean lastBlocked = !lastPkgOnly.isEmpty()
                     && ownerPolicy.blocksAny(Collections.singletonList(lastPkgOnly));
-            boolean autoRelaunch = req.optBoolean("auto_relaunch", false);
+            boolean autoRelaunch = Boolean.TRUE.equals(req.opt("auto_relaunch"));
             VirtualDisplayWatchdog.RolloverTracker.Evaluation rv = rolloverTracker.evaluateBackgroundAccess(
                     cmd, explicitDisplayId, requestedExists, hasAnyBg, autoRelaunch, lastBlocked);
             if (rv.decision == VirtualDisplayWatchdog.RolloverTracker.Decision.AUTO_RELAUNCH) {
@@ -985,9 +985,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                                     "Total key strokes exceed cap " + ShaftMcpMobileAdapter.MAX_KEY_REPEAT);
                         }
                         boolean itemSelAll = item.optBoolean("select_all", false);
+                        String itemKcVal = optNonNullString(item, "keycode");
                         String rawKey = itemSelAll
                                 ? "SELECT_ALL"
-                                : item.optString("keycode", item.optString("key", "")).trim().toUpperCase(Locale.ROOT);
+                                : (!itemKcVal.isEmpty() ? itemKcVal : optNonNullString(item, "key")).toUpperCase(Locale.ROOT);
                         if (rawKey.isEmpty()) {
                             return errWithCode(cmd, "MISSING_FIELD", "key sequence[" + i + "] missing required field 'keycode'.")
                                     .put("missing_field", "keycode");
@@ -1055,9 +1056,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return errWithCode(cmd, "PAYLOAD_INVALID", "Planned key repeat delay exceeds 8000ms budget.");
                 }
                 boolean selectAll = req.optBoolean("select_all", false);
+                String topKcVal = optNonNullString(req, "keycode");
                 String rawKey = selectAll
                         ? "SELECT_ALL"
-                        : req.optString("keycode", req.optString("key", "")).trim().toUpperCase(Locale.ROOT);
+                        : (!topKcVal.isEmpty() ? topKcVal : optNonNullString(req, "key")).toUpperCase(Locale.ROOT);
                 if (rawKey.isEmpty()) {
                     return errWithCode(cmd, "MISSING_FIELD", "key requires 'keycode' (or 'select_all': true).")
                             .put("missing_field", "keycode");
@@ -1142,8 +1144,26 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             .put("main_display_state", asleep.mainDisplayState)
                             .put("display_state_known", true);
                 } catch (NoFrameRenderedException noFrame) {
-                    return errWithCode(cmd, "DISPLAY_EXPIRED_RELAUNCH_REQUIRED", noFrame.getMessage())
+                    boolean stillRegistered;
+                    synchronized (screens) {
+                        stillRegistered = screens.get(displayId) == s;
+                    }
+                    if (stillRegistered && !rolloverTracker.isIdleExpired()
+                            && rolloverTracker.hasLaunchedOnDisplay(displayId)) {
+                        return errWithCode(cmd, "NO_FRAME_RENDERED_YET", noFrame.getMessage())
+                                .put("display_id", noFrame.displayId);
+                    }
+                    JSONObject exp = errWithCode(cmd, "DISPLAY_EXPIRED_RELAUNCH_REQUIRED", noFrame.getMessage())
                             .put("display_id", noFrame.displayId);
+                    int expId = rolloverTracker.lastExpiredDisplayId();
+                    if (expId > 0) {
+                        exp.put("expired_display_id", expId);
+                    }
+                    String lastPkg = rolloverTracker.lastLaunchedTarget();
+                    if (!lastPkg.isEmpty()) {
+                        exp.put("last_package", lastPkg);
+                    }
+                    return exp;
                 } catch (SecurityException se) {
                     return errWithCode(cmd, "IMAGE_READER_EMPTY_OR_SECURE",
                             "ImageReader capture blocked or empty (possibly FLAG_SECURE): " + se.getMessage())
@@ -1643,45 +1663,87 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         if (!ownerPolicy.evaluateStep("launch", pkgOnly, null, false).allowed) {
             return -1;
         }
-        if (!req.optBoolean("force_move", false)) {
-            String fg0 = queryForegroundPackageOnDisplay(0);
-            if (pkgOnly.equals(fg0)) {
+        String fg0 = queryForegroundPackageOnDisplay(0);
+        if (fg0 == null || pkgOnly.equals(fg0)) {
+            return -1;
+        }
+        synchronized (screens) {
+            if (!screens.isEmpty()) {
                 return -1;
             }
         }
-        boolean createdNew;
-        synchronized (screens) {
-            createdNew = screens.isEmpty();
-        }
+        VirtualScreen created = null;
+        boolean registered = false;
         try {
-            VirtualScreen screen = getOrCreatePrimaryBgScreen(req);
-            int group = queryDisplayGroup(screen.displayId);
+            int[] m0 = queryDisplayMetrics(0);
+            int w = req.optInt("width", m0[0]);
+            int h = req.optInt("height", m0[1]);
+            int dpi = req.optInt("dpi", m0[2]);
+            created = VirtualScreen.create(shellCtx, w, h, dpi);
+            synchronized (screens) {
+                if (!screens.isEmpty()) {
+                    registered = false;
+                } else {
+                    screens.put(created.displayId, created);
+                    primaryBgDisplayId = created.displayId;
+                    registered = true;
+                }
+            }
+            if (!registered) {
+                try {
+                    created.close();
+                } catch (Throwable ignored) {
+                }
+                return -1;
+            }
+            int group = queryDisplayGroup(created.displayId);
             int mainState = queryDisplayState(0);
             if (checkDisplayGroup0Awake(group, mainState) != null) {
-                if (createdNew) {
-                    releaseDisplaysForIdle();
-                }
+                removeAndCloseSingleScreen(created);
                 return -1;
             }
             String component = cleanTarget.contains("/") ? cleanTarget : resolveLauncherComponent(pkgOnly);
-            pulseIfManaged(screen.displayId);
+            pulseIfManaged(created.displayId);
             String out = execProcess(Arrays.asList(
-                    "/system/bin/am", "start", "--display", String.valueOf(screen.displayId), "-n", component),
+                    "/system/bin/am", "start", "--display", String.valueOf(created.displayId), "-n", component),
                     10_000L);
-            boolean ok = !out.contains("Error:") && !out.contains("Error type") && !out.contains("Exception");
+            boolean ok = !out.contains("Error:")
+                    && !out.contains("Error type")
+                    && !out.contains("Exception")
+                    && !out.contains(TRAMPOLINE_DELIVERED_WARNING);
             if (!ok) {
-                if (createdNew) {
-                    releaseDisplaysForIdle();
-                }
+                removeAndCloseSingleScreen(created);
                 return -1;
             }
-            rolloverTracker.onBackgroundLaunched(screen.displayId, cleanTarget);
-            return screen.displayId;
+            rolloverTracker.onBackgroundLaunched(created.displayId, cleanTarget);
+            return created.displayId;
         } catch (Throwable ignored) {
-            if (createdNew) {
-                releaseDisplaysForIdle();
+            if (created != null) {
+                if (registered) {
+                    removeAndCloseSingleScreen(created);
+                } else {
+                    try {
+                        created.close();
+                    } catch (Throwable closeIgnored) {
+                    }
+                }
             }
             return -1;
+        }
+    }
+
+    private void removeAndCloseSingleScreen(VirtualScreen screen) {
+        synchronized (screens) {
+            if (screens.get(screen.displayId) == screen) {
+                screens.remove(screen.displayId);
+            }
+            if (primaryBgDisplayId != null && primaryBgDisplayId.intValue() == screen.displayId) {
+                primaryBgDisplayId = null;
+            }
+        }
+        try {
+            screen.close();
+        } catch (Throwable ignored) {
         }
     }
 
@@ -2630,21 +2692,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             int[] itemPt = ChromeVirtualDisplayHelper.findToolbarNodeCenter(
                     nodes, "desktop_site", height, bottomInset, 0, safetyMargin);
             if (itemPt == null) {
-                if (openedMenu) {
-                    injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
-                }
+                boolean menuDismissed = openedMenu && injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
                 return errWithCode("deeplink", "DESKTOP_SITE_ITEM_NOT_FOUND",
                         "Chrome Desktop site menu item not visible on display " + displayId)
-                        .put("menu_dismissed", openedMenu);
+                        .put("menu_dismissed", menuDismissed);
             }
             if (current == null
                     && ("desktop_site_enable".equals(chromeAction) || "desktop_site_disable".equals(chromeAction))) {
-                if (openedMenu) {
-                    injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
-                }
+                boolean menuDismissed = openedMenu && injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
                 return errWithCode("deeplink", "DESKTOP_SITE_STATE_UNKNOWN",
                         "Chrome Desktop site checkbox state unavailable; refusing blind toggle.")
-                        .put("menu_dismissed", openedMenu);
+                        .put("menu_dismissed", menuDismissed);
             }
             boolean wantToggle = "desktop_site_toggle".equals(chromeAction)
                     || ("desktop_site_enable".equals(chromeAction) && !Boolean.TRUE.equals(current))
@@ -2654,8 +2712,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 execTap(displayId, itemPt[0], itemPt[1]);
                 Thread.sleep(200L);
             } else if (openedMenu) {
-                injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
-                menuDismissed = true;
+                menuDismissed = openedMenu && injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
             }
             Boolean after = current == null ? null : (wantToggle ? Boolean.valueOf(!current) : current);
             JSONObject desktopOut = new JSONObject()
@@ -2665,8 +2722,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     .put("chrome_action", chromeAction)
                     .put("toggled", wantToggle)
                     .put("desktop_site_enabled", after == null ? JSONObject.NULL : after);
-            if (menuDismissed) {
-                desktopOut.put("menu_dismissed", true);
+            if (openedMenu && !wantToggle) {
+                desktopOut.put("menu_dismissed", menuDismissed);
             }
             return desktopOut;
         }
@@ -3850,8 +3907,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 boolean sawClickable = false;
                 Rect scratch = new Rect();
-                for (int i = windows.size() - 1; i >= 0; i--) {
-                    AccessibilityWindowInfo w = windows.get(i);
+                List<AccessibilityWindowInfo> orderedWindows = canonicalWindowRoots(windows);
+                for (int i = 0; i < orderedWindows.size(); i++) {
+                    AccessibilityWindowInfo w = orderedWindows.get(i);
                     if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
                     AccessibilityNodeInfo root = w.getRoot();
                     if (root == null) continue;
@@ -3863,7 +3921,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                                 return new A11yClickResult(true, "");
                             }
-                            break;
+                            return new A11yClickResult(false, "ACTION_CLICK_RETURNED_FALSE");
                         }
                         cur = cur.getParent();
                     }
@@ -4405,6 +4463,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private static Throwable unwrap(Throwable t) {
         return (t instanceof InvocationTargetException && t.getCause() != null) ? t.getCause() : t;
+    }
+
+    private static String optNonNullString(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) {
+            return "";
+        }
+        Object raw = obj.opt(key);
+        if (raw == null || raw == JSONObject.NULL) {
+            return "";
+        }
+        return String.valueOf(raw).trim();
     }
 
     private static JSONObject err(String message) throws Exception {

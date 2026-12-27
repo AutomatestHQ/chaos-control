@@ -311,7 +311,8 @@ public final class ChaosAccessibilityService extends AccessibilityService {
 
                 case "key":
                 case "ui.key": {
-                    String kc = req.optString("keycode", req.optString("key", "")).trim().toUpperCase(Locale.ROOT);
+                    String kcVal = optNonNullString(req, "keycode");
+                    String kc = (!kcVal.isEmpty() ? kcVal : optNonNullString(req, "key")).toUpperCase(Locale.ROOT);
                     if (kc.isEmpty()) {
                         resp = errJson("MISSING_FIELD", "key requires 'keycode' (or 'select_all': true).")
                                 .put("missing_field", "keycode");
@@ -911,6 +912,17 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             Thread.currentThread().interrupt();
             return false;
         }
+    }
+
+    private static String optNonNullString(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) {
+            return "";
+        }
+        Object raw = obj.opt(key);
+        if (raw == null || raw == JSONObject.NULL) {
+            return "";
+        }
+        return String.valueOf(raw).trim();
     }
 
     private static JSONObject errJson(String code, String msg) {

@@ -50,7 +50,7 @@ public final class ScreenWakeHoldPolicy {
             boolean hasMutatingOrSessionStart,
             boolean stopBgOnComplete
     ) {
-        return hasMutatingOrSessionStart || stopBgOnComplete;
+        return hasMutatingOrSessionStart;
     }
 
     public boolean onSessionStart(String reason, boolean settingEnabled, long nowMs, long requestedMaxHoldMs) {

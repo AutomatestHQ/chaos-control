@@ -893,9 +893,20 @@ public final class ChaosEnvelopeVerifier {
         }
     }
 
+    private static boolean hasAutoRelaunchFlag(Map<String, Object> step) {
+        if (step == null || !step.containsKey("auto_relaunch")) {
+            return false;
+        }
+        Object raw = step.get("auto_relaunch");
+        return raw != null && !Boolean.FALSE.equals(raw);
+    }
+
     @SuppressWarnings("unchecked")
     public static boolean isMutatingStepMap(Map<String, Object> step) {
         if (step == null) return true;
+        if (hasAutoRelaunchFlag(step)) {
+            return true;
+        }
         String cmd = strVal(step.get("cmd"), "").trim().toLowerCase(Locale.ROOT);
         if (cmd.isEmpty() || MUTATING_OPS.contains(cmd) || !PHASE0_READONLY_OPS.contains(cmd)) {
             return true;
@@ -1036,6 +1047,10 @@ public final class ChaosEnvelopeVerifier {
         for (int i = 0; i < steps.size(); i++) {
             Map<String, Object> step = steps.get(i);
             checkNoForbiddenKeysMap(step);
+            if (hasAutoRelaunchFlag(step)) {
+                throw new SecurityException(
+                        "PHASE0_MUTATION_FORBIDDEN: auto_relaunch is forbidden in INVESTIGATE phase at step " + i);
+            }
             String cmd = strVal(step.get("cmd"), "").trim().toLowerCase(Locale.ROOT);
             if (cmd.isEmpty() || MUTATING_OPS.contains(cmd) || !PHASE0_READONLY_OPS.contains(cmd)) {
                 throw new SecurityException("PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly opcode '" + cmd + "' at step " + i);

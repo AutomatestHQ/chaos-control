@@ -2110,6 +2110,10 @@ def validate_phase0_investigate_steps(
     allowed_ops = MOBILE_PHASE0_READONLY_OPS if (slot or "").strip().lower() == "mobile" else PHASE0_READONLY_OPS
     for idx, step in enumerate(steps):
         _reject_forbidden_keys_recursive(step, where=f"Phase 0 step {idx}")
+        if step.get("auto_relaunch") is not None and step.get("auto_relaunch") is not False:
+            raise ReadOnlyViolationError(
+                f"auto_relaunch is forbidden in Phase 0 INVESTIGATE (step {idx})"
+            )
         cmd = str(step.get("cmd") or "").strip().lower()
         if not cmd:
             raise ReadOnlyViolationError(f"Phase 0 step {idx} missing 'cmd'")

@@ -157,6 +157,7 @@ public final class VirtualDisplayWatchdog {
 
         private final Object lock = new Object();
         private String lastLaunchedTarget = "";
+        private int lastLaunchedDisplayId = -1;
         private int lastExpiredDisplayId = -1;
         private boolean idleExpired = false;
 
@@ -168,6 +169,7 @@ public final class VirtualDisplayWatchdog {
                 if (target != null && !target.trim().isEmpty()) {
                     this.lastLaunchedTarget = target.trim();
                 }
+                this.lastLaunchedDisplayId = displayId;
                 this.lastExpiredDisplayId = -1;
                 this.idleExpired = false;
             }
@@ -186,6 +188,7 @@ public final class VirtualDisplayWatchdog {
         public void onIdleExpired(int expiredDisplayId) {
             synchronized (lock) {
                 this.idleExpired = true;
+                this.lastLaunchedDisplayId = -1;
                 if (expiredDisplayId > 0) {
                     this.lastExpiredDisplayId = expiredDisplayId;
                 }
@@ -195,8 +198,18 @@ public final class VirtualDisplayWatchdog {
         public void onExplicitStop() {
             synchronized (lock) {
                 this.lastLaunchedTarget = "";
+                this.lastLaunchedDisplayId = -1;
                 this.lastExpiredDisplayId = -1;
                 this.idleExpired = false;
+            }
+        }
+
+        public boolean hasLaunchedOnDisplay(int displayId) {
+            if (displayId <= 0) {
+                return false;
+            }
+            synchronized (lock) {
+                return !idleExpired && lastLaunchedDisplayId == displayId;
             }
         }
 
@@ -240,7 +253,8 @@ public final class VirtualDisplayWatchdog {
                     return new Evaluation(Decision.ALLOW, -1, lastLaunchedTarget);
                 }
                 int expId = staleExplicit ? requestedDisplayId : lastExpiredDisplayId;
-                if (autoRelaunch && !lastLaunchedTarget.isEmpty() && !lastTargetBlockedByOwner) {
+                if (!hasAnyActiveBgDisplay && autoRelaunch
+                        && !lastLaunchedTarget.isEmpty() && !lastTargetBlockedByOwner) {
                     return new Evaluation(Decision.AUTO_RELAUNCH, expId, lastLaunchedTarget);
                 }
                 return new Evaluation(Decision.EXPIRED_RELAUNCH_REQUIRED, expId, lastLaunchedTarget);

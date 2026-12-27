@@ -96,13 +96,26 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn('"MISSING_FIELD"', bg_src)
         self.assertIn('"missing_field", "keycode"', bg_src)
         self.assertIn("NoFrameRenderedException", bg_src)
+        self.assertIn('"NO_FRAME_RENDERED_YET"', bg_src)
+        self.assertIn("optNonNullString", bg_src)
+        self.assertIn("List<AccessibilityWindowInfo> orderedWindows = canonicalWindowRoots(windows);", bg_src)
+        self.assertIn("menuDismissed = openedMenu && injectKeyWithModifiers", bg_src)
+        self.assertIn('return new A11yClickResult(false, "ACTION_CLICK_RETURNED_FALSE");', bg_src)
+        relaunch_body = bg_src.split("private int relaunchLastTargetOnNewBgDisplay(")[1].split("private void removeAndCloseSingleScreen(")[0]
+        self.assertIn("TRAMPOLINE_DELIVERED_WARNING", relaunch_body)
+        self.assertNotIn("force_move", relaunch_body)
+        self.assertIn("fg0 == null || pkgOnly.equals(fg0)", relaunch_body)
+        self.assertIn("Boolean.TRUE.equals(req.opt(\"auto_relaunch\"))", bg_src)
 
         svc_src = (JAVA_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
         self.assertIn("ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(", svc_src)
+        self.assertIn("mapListHasSessionStart(grp.get(\"steps\"))", svc_src)
+        self.assertIn("mapListHasSessionStart(grp.get(\"recovery_nav\"))", svc_src)
         self.assertIn('"MISSING_FIELD"', svc_src)
         self.assertIn('"missing_field", "keycode"', svc_src)
 
         a11y_src = (JAVA_DIR / "ChaosAccessibilityService.java").read_text(encoding="utf-8")
+        self.assertIn("optNonNullString", a11y_src)
         self.assertIn('"MISSING_FIELD"', a11y_src)
         self.assertIn('"missing_field", "keycode"', a11y_src)
 
@@ -434,10 +447,25 @@ public final class AndroidVdBundleHarness {
         // --- #289 / #290: batch wake hold, replay cap 8192, hints, MISSING_FIELD, rollover, a11y reason ---
         check(!ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(false, false),
                 "read-only batch with stop_bg=false must not acquire wake hold");
+        check(!ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(false, true),
+                "read-only batch with stop_bg=true must not acquire wake hold");
         check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(true, false),
                 "mutating/session-start batch acquires wake hold");
-        check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(false, true),
-                "stop_bg=true batch acquires wake hold");
+        check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(true, true),
+                "mutating/session-start batch with stop_bg=true acquires wake hold");
+
+        Map<String, Object> roWithAutoRelaunch = new LinkedHashMap<>();
+        roWithAutoRelaunch.put("cmd", "tree");
+        roWithAutoRelaunch.put("auto_relaunch", Boolean.TRUE);
+        check(ChaosEnvelopeVerifier.isMutatingStepMap(roWithAutoRelaunch),
+                "auto_relaunch=true marks otherwise read-only step as mutating");
+        expectSec("auto_relaunch forbidden in INVESTIGATE", "PHASE0_MUTATION_FORBIDDEN",
+                () -> ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(roWithAutoRelaunch));
+        Map<String, Object> roWithAutoRelaunchStr = new LinkedHashMap<>();
+        roWithAutoRelaunchStr.put("cmd", "tree");
+        roWithAutoRelaunchStr.put("auto_relaunch", "true");
+        check(ChaosEnvelopeVerifier.isMutatingStepMap(roWithAutoRelaunchStr),
+                "string auto_relaunch='true' fails closed as mutating");
 
         check(ChaosEnvelopeVerifier.COMPLETED_CAMPAIGN_REPLAY_CAPACITY == 8192,
                 "COMPLETED_CAMPAIGN_REPLAY_CAPACITY must be 8192");
@@ -491,13 +519,19 @@ public final class AndroidVdBundleHarness {
                 == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
                 "initial no-expiry tap allows creation");
         rt.onBackgroundLaunched(42, "com.example.app/.Main");
+        check(rt.hasLaunchedOnDisplay(42), "hasLaunchedOnDisplay true for launched display 42");
+        check(!rt.hasLaunchedOnDisplay(99), "hasLaunchedOnDisplay false for unlaunched display 99");
         check(rt.evaluateBackgroundAccess("tap", 42, true, true, false, false).decision
                 == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
                 "active display allows access");
         check(rt.evaluateBackgroundAccess("tap", 99, false, true, false, false).decision
                 == VirtualDisplayWatchdog.RolloverTracker.Decision.EXPIRED_RELAUNCH_REQUIRED,
                 "stale explicit display_id requires relaunch");
+        check(rt.evaluateBackgroundAccess("tap", 99, false, true, true, false).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.EXPIRED_RELAUNCH_REQUIRED,
+                "stale explicit display_id with active sibling refuses auto_relaunch hijack");
         rt.onIdleExpired(42);
+        check(!rt.hasLaunchedOnDisplay(42), "hasLaunchedOnDisplay cleared on idle expiry");
         VirtualDisplayWatchdog.RolloverTracker.Evaluation expEval =
                 rt.evaluateBackgroundAccess("tap", -1, false, false, false, false);
         check(expEval.decision == VirtualDisplayWatchdog.RolloverTracker.Decision.EXPIRED_RELAUNCH_REQUIRED,
@@ -517,8 +551,8 @@ public final class AndroidVdBundleHarness {
         check(rt.evaluateBackgroundAccess("tap", -1, false, false, false, false).decision
                 == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
                 "explicit stop_bg clears expired marker");
-        check(rt.lastLaunchedTarget().isEmpty() && !rt.isIdleExpired(),
-                "explicit stop_bg clears lastLaunchedTarget and idleExpired");
+        check(rt.lastLaunchedTarget().isEmpty() && !rt.isIdleExpired() && !rt.hasLaunchedOnDisplay(42),
+                "explicit stop_bg clears lastLaunchedTarget, idleExpired, and lastLaunchedDisplayId");
 
         // classifyA11yFallbackException returns closed non-PII tokens
         check("A11Y_SECURITY_EXCEPTION".equals(
