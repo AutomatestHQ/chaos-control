@@ -13,22 +13,23 @@
     "window_list"
   ],
   "totals": {
-    "tool_specs": 90,
-    "shared_v3_commands": 39,
+    "tool_specs": 91,
+    "shared_v3_commands": 40,
     "desktop_only_v3_commands": 44,
     "campaign_tools": 7,
-    "desktop_allowed_v3_commands": 83,
+    "desktop_allowed_v3_commands": 84,
     "mobile_phase0_readonly_ops": 23,
     "desktop_readonly_extra_ops": 18,
     "phase0_readonly_ops": 41,
     "mutating_ops": 47,
     "risk_readonly_cmds": 34,
-    "legacy_denied_mutating_ops": 5
+    "legacy_denied_mutating_ops": 4
   },
   "sets": {
     "SHARED_V3_COMMANDS": [
       "app.deeplink",
       "app.launch",
+      "clipboard.set",
       "deeplink",
       "device.capabilities",
       "device.guide",
@@ -130,6 +131,7 @@
       "browser.upload_file",
       "browser.wait_for",
       "cli.exec_scoped",
+      "clipboard.set",
       "codegraph.explore",
       "deeplink",
       "desktop.act",
@@ -372,7 +374,6 @@
       "window_list"
     ],
     "LEGACY_DENIED_MUTATING_OPS": [
-      "clipboard.set",
       "file.write",
       "keyevent",
       "long_press",
@@ -616,16 +617,16 @@
     },
     {
       "name": "clipboard.set",
-      "slot_scope": "legacy_denied",
-      "in_v3_allowlist": false,
-      "in_tool_registry": false,
+      "slot_scope": "shared",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
       "phase0_readonly": false,
       "conditional_readonly_gateway": false,
       "mutating": true,
-      "idempotent_default": false,
+      "idempotent_default": true,
       "delegates_to_shaft_mcp": false,
       "risk_readonly": false,
-      "risk_tier": "high"
+      "risk_tier": "low"
     },
     {
       "name": "codegraph.explore",

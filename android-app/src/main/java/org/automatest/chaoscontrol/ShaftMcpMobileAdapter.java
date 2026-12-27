@@ -82,7 +82,27 @@ public final class ShaftMcpMobileAdapter {
             ))
     );
 
-    public static final int MAX_PASTE_TEXT_LENGTH = 65_536;
+    public static final int MAX_PASTE_TEXT_LENGTH = 131_072;
+    public static final int MAX_CLIPBOARD_TEXT_LENGTH = 131_072;
+    public static final int MAX_KEY_REPEAT = 64;
+    public static final int MAX_KEY_SEQUENCE_STEPS = 16;
+
+    public static final Set<String> ALLOWED_KEY_MODIFIERS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("CTRL", "SHIFT", "ALT", "META"))
+    );
+
+    public static final Set<String> ALLOWED_CHROME_ACTIONS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "reload",
+                    "tab_switcher",
+                    "menu",
+                    "focus_url_bar",
+                    "desktop_site_status",
+                    "desktop_site_toggle",
+                    "desktop_site_enable",
+                    "desktop_site_disable"
+            ))
+    );
 
     public static final Set<String> MOBILE_ALLOWED_V3_COMMANDS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList(
@@ -98,6 +118,7 @@ public final class ShaftMcpMobileAdapter {
                     "type",
                     "key",
                     "screenshot",
+                    "clipboard.set",
                     "session.open",
                     "session.close",
                     "app.launch",
@@ -257,9 +278,30 @@ public final class ShaftMcpMobileAdapter {
                 break;
 
             case "app.deeplink":
+            case "deeplink":
                 out.put("cmd", "deeplink");
                 if (!out.containsKey("uri") && out.containsKey("url")) {
                     out.put("uri", String.valueOf(out.get("url")).trim());
+                }
+                for (String bKey : new String[]{"reuse_active_tab", "in_tab", "in_tab_address_bar", "reload"}) {
+                    if (out.containsKey(bKey) && !(out.get(bKey) instanceof Boolean)) {
+                        throw new SecurityException("PAYLOAD_INVALID: deeplink '" + bKey + "' must be boolean");
+                    }
+                }
+                if (Boolean.TRUE.equals(out.get("in_tab"))) {
+                    out.put("reuse_active_tab", Boolean.TRUE);
+                }
+                if (out.containsKey("chrome_action") && out.get("chrome_action") != null) {
+                    if (!(out.get("chrome_action") instanceof String)) {
+                        throw new SecurityException("PAYLOAD_INVALID: deeplink 'chrome_action' must be string");
+                    }
+                    String act = ((String) out.get("chrome_action")).trim().toLowerCase(Locale.ROOT);
+                    if (!act.isEmpty() && !ALLOWED_CHROME_ACTIONS.contains(act)) {
+                        throw new SecurityException("PAYLOAD_INVALID: unsupported chrome_action '" + act + "'");
+                    }
+                    if (!act.isEmpty()) {
+                        out.put("chrome_action", act);
+                    }
                 }
                 break;
 
@@ -286,8 +328,17 @@ public final class ShaftMcpMobileAdapter {
                 }
                 break;
 
+            case "tap":
             case "ui.tap":
                 out.put("cmd", "tap");
+                for (String bKey : new String[]{"inset_safe", "toolbar_safe"}) {
+                    if (out.containsKey(bKey) && !(out.get(bKey) instanceof Boolean)) {
+                        throw new SecurityException("PAYLOAD_INVALID: tap '" + bKey + "' must be boolean");
+                    }
+                }
+                if (Boolean.TRUE.equals(out.get("toolbar_safe"))) {
+                    out.put("inset_safe", Boolean.TRUE);
+                }
                 if ((!out.containsKey("x") || !out.containsKey("y")) && out.get("bounds") instanceof List) {
                     List<?> b = (List<?>) out.get("bounds");
                     if (b.size() == 4) {
@@ -407,6 +458,27 @@ public final class ShaftMcpMobileAdapter {
                 break;
             }
 
+            case "clipboard.set": {
+                if (!out.containsKey("text") || !(out.get("text") instanceof String)) {
+                    throw new SecurityException("PAYLOAD_INVALID: clipboard.set requires string 'text'");
+                }
+                String clipText = (String) out.get("text");
+                if (clipText.length() > MAX_CLIPBOARD_TEXT_LENGTH) {
+                    throw new SecurityException(
+                            "PAYLOAD_INVALID: clipboard.set 'text' exceeds max length " + MAX_CLIPBOARD_TEXT_LENGTH);
+                }
+                if (out.containsKey("sensitive") && !(out.get("sensitive") instanceof Boolean)) {
+                    throw new SecurityException("PAYLOAD_INVALID: clipboard.set 'sensitive' must be boolean");
+                }
+                if (out.containsKey("verify") && !(out.get("verify") instanceof Boolean)) {
+                    throw new SecurityException("PAYLOAD_INVALID: clipboard.set 'verify' must be boolean");
+                }
+                validateOptionalSha256(out.get("expected_sha256"), "clipboard.set");
+                out.put("cmd", "clipboard.set");
+                out.put("text", clipText);
+                break;
+            }
+
             case "ui.paste_text": {
                 if (!out.containsKey("text") || !(out.get("text") instanceof String)) {
                     throw new SecurityException("PAYLOAD_INVALID: ui.paste_text requires string 'text'");
@@ -416,26 +488,34 @@ public final class ShaftMcpMobileAdapter {
                     throw new SecurityException(
                             "PAYLOAD_INVALID: ui.paste_text 'text' exceeds max length " + MAX_PASTE_TEXT_LENGTH);
                 }
-                if (out.containsKey("replace_existing") && !(out.get("replace_existing") instanceof Boolean)) {
-                    throw new SecurityException("PAYLOAD_INVALID: ui.paste_text 'replace_existing' must be boolean");
+                for (String bKey : new String[]{
+                        "replace_existing", "clear_first", "select_all_and_paste",
+                        "select_all", "fallback_key_paste", "preserve_clipboard"
+                }) {
+                    if (out.containsKey(bKey) && !(out.get(bKey) instanceof Boolean)) {
+                        throw new SecurityException("PAYLOAD_INVALID: ui.paste_text '" + bKey + "' must be boolean");
+                    }
                 }
-                if (out.containsKey("clear_first") && !(out.get("clear_first") instanceof Boolean)) {
-                    throw new SecurityException("PAYLOAD_INVALID: ui.paste_text 'clear_first' must be boolean");
-                }
+                validateOptionalSha256(out.get("expected_sha256"), "ui.paste_text");
                 out.put("cmd", "ui.paste_text");
                 out.put("text", pasteText);
-                if (Boolean.TRUE.equals(out.get("replace_existing"))) {
+                if (!out.containsKey("fallback_key_paste")) {
+                    out.put("fallback_key_paste", Boolean.TRUE);
+                }
+                if (Boolean.TRUE.equals(out.get("select_all_and_paste"))
+                        || Boolean.TRUE.equals(out.get("select_all"))
+                        || Boolean.TRUE.equals(out.get("replace_existing"))) {
+                    out.put("replace_existing", Boolean.TRUE);
                     out.put("clear_first", Boolean.TRUE);
+                    out.put("select_all", Boolean.TRUE);
                 }
                 break;
             }
 
+            case "key":
             case "ui.key": {
-                String kc = String.valueOf(out.getOrDefault("keycode", "")).trim().toUpperCase(Locale.ROOT);
                 String screen = String.valueOf(out.getOrDefault("screen", "background")).trim().toLowerCase(Locale.ROOT);
-                if (!"main".equals(screen) && ("HOME".equals(kc) || "KEYCODE_HOME".equals(kc) || "3".equals(kc))) {
-                    throw new SecurityException("HOME_FORBIDDEN_ON_BG_DISPLAY: use app.launch instead of HOME");
-                }
+                normalizeAndValidateKeyStep(out, screen);
                 out.put("cmd", "key");
                 break;
             }
@@ -481,6 +561,175 @@ public final class ShaftMcpMobileAdapter {
             }
         }
         return out;
+    }
+
+    private static void validateOptionalSha256(Object rawSha, String cmdName) {
+        if (rawSha == null) {
+            return;
+        }
+        if (!(rawSha instanceof String)) {
+            throw new SecurityException("PAYLOAD_INVALID: " + cmdName + " 'expected_sha256' must be 64-char hex string");
+        }
+        String s = ((String) rawSha).trim().toLowerCase(Locale.ROOT);
+        if (s.length() != 64) {
+            throw new SecurityException("PAYLOAD_INVALID: " + cmdName + " 'expected_sha256' must be 64-char hex string");
+        }
+        for (int i = 0; i < 64; i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                throw new SecurityException("PAYLOAD_INVALID: " + cmdName + " 'expected_sha256' must be 64-char hex string");
+            }
+        }
+    }
+
+    private static List<String> normalizeKeyModifiers(Object rawMods) {
+        if (rawMods == null) {
+            return Collections.emptyList();
+        }
+        List<String> tokens = new ArrayList<>();
+        if (rawMods instanceof String) {
+            String s = ((String) rawMods).trim();
+            if (!s.isEmpty()) {
+                for (String part : s.split("[,+\\s]+")) {
+                    if (!part.trim().isEmpty()) {
+                        tokens.add(part.trim());
+                    }
+                }
+            }
+        } else if (rawMods instanceof List) {
+            for (Object item : (List<?>) rawMods) {
+                if (!(item instanceof String)) {
+                    throw new SecurityException("PAYLOAD_INVALID: key modifiers must be strings");
+                }
+                String t = ((String) item).trim();
+                if (!t.isEmpty()) {
+                    tokens.add(t);
+                }
+            }
+        } else {
+            throw new SecurityException("PAYLOAD_INVALID: key modifiers must be a string or array of strings");
+        }
+        List<String> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String tok : tokens) {
+            String up = tok.toUpperCase(Locale.ROOT);
+            if ("CONTROL".equals(up)) {
+                up = "CTRL";
+            }
+            if (!ALLOWED_KEY_MODIFIERS.contains(up)) {
+                throw new SecurityException("PAYLOAD_INVALID: unsupported key modifier '" + tok + "'");
+            }
+            if (seen.add(up)) {
+                out.add(up);
+            }
+        }
+        return out;
+    }
+
+    private static void checkNotBgHome(String kc, String screen) {
+        if (!"main".equals(screen) && ("HOME".equals(kc) || "KEYCODE_HOME".equals(kc) || "3".equals(kc))) {
+            throw new SecurityException("HOME_FORBIDDEN_ON_BG_DISPLAY: use app.launch instead of HOME");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void normalizeAndValidateKeyStep(Map<String, Object> out, String screen) {
+        if (out.containsKey("select_all") && !(out.get("select_all") instanceof Boolean)) {
+            throw new SecurityException("PAYLOAD_INVALID: key 'select_all' must be boolean");
+        }
+        if (out.containsKey("repeat_delay_ms")) {
+            Long d = SwipeValidator.parseStrictIntegralLongOrNull(out.get("repeat_delay_ms"), false);
+            if (d == null || d < 0L || d > 250L) {
+                throw new SecurityException("PAYLOAD_INVALID: key 'repeat_delay_ms' must be an integer in [0, 250]");
+            }
+            out.put("repeat_delay_ms", d);
+        }
+        if (out.containsKey("sequence") && out.get("sequence") != null) {
+            Object rawSeq = out.get("sequence");
+            if (!(rawSeq instanceof List)) {
+                throw new SecurityException("PAYLOAD_INVALID: key 'sequence' must be a non-empty array");
+            }
+            List<?> seq = (List<?>) rawSeq;
+            if (seq.isEmpty() || seq.size() > MAX_KEY_SEQUENCE_STEPS) {
+                throw new SecurityException(
+                        "PAYLOAD_INVALID: key 'sequence' length must be in [1, " + MAX_KEY_SEQUENCE_STEPS + "]");
+            }
+            List<Map<String, Object>> normalizedSeq = new ArrayList<>(seq.size());
+            long totalStrokes = 0L;
+            for (int i = 0; i < seq.size(); i++) {
+                Object entryObj = seq.get(i);
+                if (!(entryObj instanceof Map)) {
+                    throw new SecurityException("PAYLOAD_INVALID: key sequence[" + i + "] must be an object");
+                }
+                Map<String, Object> item = new LinkedHashMap<>((Map<String, Object>) entryObj);
+                if (item.containsKey("select_all") && !(item.get("select_all") instanceof Boolean)) {
+                    throw new SecurityException("PAYLOAD_INVALID: key sequence[" + i + "] 'select_all' must be boolean");
+                }
+                boolean selAll = Boolean.TRUE.equals(item.get("select_all"));
+                String rawKc = String.valueOf(item.getOrDefault("keycode", item.getOrDefault("key", "")))
+                        .trim().toUpperCase(Locale.ROOT);
+                if (selAll || "SELECT_ALL".equals(rawKc)) {
+                    item.put("keycode", "A");
+                    item.put("modifiers", Collections.singletonList("CTRL"));
+                    rawKc = "A";
+                } else {
+                    if (rawKc.isEmpty()) {
+                        throw new SecurityException("PAYLOAD_INVALID: key sequence[" + i + "] missing keycode");
+                    }
+                    checkNotBgHome(rawKc, screen);
+                    item.put("keycode", rawKc);
+                    Object rawMods = item.containsKey("modifiers") ? item.get("modifiers") : item.get("meta");
+                    List<String> mods = normalizeKeyModifiers(rawMods);
+                    if (!mods.isEmpty()) {
+                        item.put("modifiers", mods);
+                    }
+                }
+                long rep = 1L;
+                if (item.containsKey("repeat")) {
+                    Long parsed = SwipeValidator.parseStrictIntegralLongOrNull(item.get("repeat"), false);
+                    if (parsed == null || parsed < 1L || parsed > MAX_KEY_REPEAT) {
+                        throw new SecurityException(
+                                "PAYLOAD_INVALID: key sequence[" + i + "] repeat must be in [1, " + MAX_KEY_REPEAT + "]");
+                    }
+                    rep = parsed;
+                }
+                totalStrokes += rep;
+                if (totalStrokes > MAX_KEY_REPEAT) {
+                    throw new SecurityException(
+                            "PAYLOAD_INVALID: total key sequence strokes exceed cap " + MAX_KEY_REPEAT);
+                }
+                item.put("repeat", rep);
+                normalizedSeq.add(item);
+            }
+            out.put("sequence", normalizedSeq);
+            return;
+        }
+
+        boolean selectAll = Boolean.TRUE.equals(out.get("select_all"));
+        String kc = String.valueOf(out.getOrDefault("keycode", out.getOrDefault("key", "")))
+                .trim().toUpperCase(Locale.ROOT);
+        if (selectAll || "SELECT_ALL".equals(kc)) {
+            out.put("keycode", "A");
+            out.put("modifiers", Collections.singletonList("CTRL"));
+            kc = "A";
+        } else {
+            checkNotBgHome(kc, screen);
+            if (!kc.isEmpty()) {
+                out.put("keycode", kc);
+            }
+            Object rawMods = out.containsKey("modifiers") ? out.get("modifiers") : out.get("meta");
+            List<String> mods = normalizeKeyModifiers(rawMods);
+            if (!mods.isEmpty()) {
+                out.put("modifiers", mods);
+            }
+        }
+        if (out.containsKey("repeat")) {
+            Long rep = SwipeValidator.parseStrictIntegralLongOrNull(out.get("repeat"), false);
+            if (rep == null || rep < 1L || rep > MAX_KEY_REPEAT) {
+                throw new SecurityException("PAYLOAD_INVALID: key 'repeat' must be an integer in [1, " + MAX_KEY_REPEAT + "]");
+            }
+            out.put("repeat", rep);
+        }
     }
 
     private static long parseExactPxCoord(Object raw, double finiteVal, String fieldName) {

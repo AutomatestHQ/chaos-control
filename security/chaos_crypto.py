@@ -1827,6 +1827,7 @@ VALID_V3_SLOTS: frozenset[str] = frozenset({"mobile", "desktop"})
 SHARED_V3_COMMANDS: frozenset[str] = frozenset({
     "app.deeplink",
     "app.launch",
+    "clipboard.set",
     "deeplink",
     "device.capabilities",
     "device.guide",

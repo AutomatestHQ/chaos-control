@@ -6381,9 +6381,10 @@ class DesktopBatchExecutor:
                 raise cc.ChaosSecurityError("IGNORE_DENIED", "File path is ignored or escapes the workspace")
             path = Path(confined["path"])
             if cmd == "file.read":
-                if not os.path.lexists(path):
-                    raise cc.ChaosSecurityError("FILE_NOT_FOUND", "Confined file does not exist")
-                raw = read_regular_file(path, limit=65_536)
+                try:
+                    raw = read_regular_file(path, limit=65_536, missing_ok=False)
+                except FileNotFoundError as exc:
+                    raise cc.ChaosSecurityError("FILE_NOT_FOUND", "Confined file does not exist") from exc
                 if raw is None:
                     raise cc.ChaosSecurityError("FILE_UNREADABLE", "File could not be read")
                 return {"ok": True, "cmd": "file.read", "path": confined["relative"], "text": raw.decode("utf-8", errors="replace")}

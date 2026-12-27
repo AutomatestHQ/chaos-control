@@ -2329,6 +2329,7 @@ _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
 
 _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset({
     "app.deeplink",
+    "clipboard.set",
     "deeplink",
     "guide.annotate",
     "guide.clear",
@@ -3941,6 +3942,53 @@ def _relay_enforce_state_slice(step: dict[str, Any], before: dict[str, Any], aft
         raise ValueError("UNDECLARED_STATE_WRITE:" + ",".join(sorted(undeclared)[:8]))
 
 
+def _attach_forwarded_step_lease(
+    step: dict[str, Any],
+    campaign_lease: dict[str, Any] | None,
+    *,
+    step_tag: str,
+) -> dict[str, Any]:
+    """Attach a per-step single-wave CampaignApprovalLease when dispatching unsealed /batch steps."""
+    if not isinstance(campaign_lease, dict) or not _is_mutating_rpc_payload(step, slot="mobile"):
+        return step
+    step_only = {k: v for k, v in step.items() if k not in ("campaign_lease", "phase")}
+    step_sha = (
+        _chaos_crypto.compute_steps_sha256([step_only])
+        if _chaos_crypto is not None
+        else _canonical_steps_sha256_fallback([step_only])
+    )
+    parent_cid = str(campaign_lease.get("campaign_id") or "").strip()
+    parent_wave = campaign_lease.get("wave_index", 0)
+    suffix = f":w{parent_wave}:{step_tag}"
+    if len(parent_cid) + len(suffix) <= 128:
+        step_cid = f"{parent_cid}{suffix}"
+    else:
+        digest16 = hashlib.sha256(f"{parent_cid}{suffix}".encode("utf-8")).hexdigest()[:16]
+        keep = max(1, 128 - len(suffix) - 17)
+        step_cid = f"{parent_cid[:keep]}-{digest16}{suffix}"
+    step_lease: dict[str, Any] = {
+        "campaign_id": step_cid,
+        "plan_digest_sha256": str(campaign_lease.get("plan_digest_sha256") or "").strip().lower(),
+        "steps_sha256": step_sha,
+        "issued_at_ms": campaign_lease.get("issued_at_ms", 0),
+        "expires_at_ms": campaign_lease.get("expires_at_ms", 0),
+        "wave_index": 0,
+        "max_waves": 1,
+        "max_approval_budget": campaign_lease.get("max_approval_budget", 1),
+        "approvals_consumed": campaign_lease.get("approvals_consumed", 1),
+        "mid_run_approval_policy": campaign_lease.get("mid_run_approval_policy", "FORBIDDEN"),
+        "post_run_approval_policy": campaign_lease.get("post_run_approval_policy", "FORBIDDEN"),
+        "unexpected_policy": campaign_lease.get("unexpected_policy", "SKIP_AND_DEFER_TO_END_REPORT"),
+    }
+    if "generation_epoch" in campaign_lease:
+        step_lease["generation_epoch"] = campaign_lease["generation_epoch"]
+    if "allowed_sub_actions" in campaign_lease:
+        step_lease["allowed_sub_actions"] = copy.deepcopy(campaign_lease["allowed_sub_actions"])
+    out = dict(step)
+    out["campaign_lease"] = step_lease
+    return out
+
+
 async def run_batch_steps(
     state: RelayState,
     steps: list[dict[str, Any]],
@@ -3995,7 +4043,8 @@ async def run_batch_steps(
                     results.append({"ok": True, "cmd": "wait_ms", "waited_ms": ms})
                     continue
 
-                res = await send_phone_action(state, raw_step, timeout_s=20.0)
+                dispatched_step = _attach_forwarded_step_lease(raw_step, campaign_lease, step_tag=f"s{idx}")
+                res = await send_phone_action(state, dispatched_step, timeout_s=20.0)
                 step_record = {"cmd": cmd, **res}
                 results.append(step_record)
                 if isinstance(res, dict) and isinstance(res.get("state"), dict):
@@ -4753,6 +4802,7 @@ async def _execute_campaign_item_groups_async(
     campaign_id: str = "",
     approvals_before: int = 1,
     stop_bg_on_complete: bool = True,
+    campaign_lease: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Execute pre-approved item_groups[] sequentially on the connected phone with
@@ -4861,7 +4911,10 @@ async def _execute_campaign_item_groups_async(
                         await asyncio.sleep(ms / 1000.0)
                         res: dict[str, Any] = {"ok": True, "cmd": "wait_ms", "waited_ms": ms}
                     else:
-                        res = await send_phone_action(state, step, timeout_s=20.0)
+                        dispatched_step = _attach_forwarded_step_lease(
+                            step, campaign_lease, step_tag=f"g{g_idx}s{s_idx}"
+                        )
+                        res = await send_phone_action(state, dispatched_step, timeout_s=20.0)
                     if not res.get("ok", False):
                         unexpected_findings.append({
                             "item_id": item_id,
@@ -7801,6 +7854,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             campaign_id=ig_cid,
                             approvals_before=approvals_before,
                             stop_bg_on_complete=stop_bg,
+                            campaign_lease=lease_obj,
                         )
                 except Phase0MutationForbiddenError as exc:
                     state.receipt_journal.record(campaign_lease_id=ig_cid, steps_sha256=ig_sha, plan_digest_sha256=ig_pdig, generation_epoch=ig_epoch, status="aborted", task_id=str(body.get("task_id") or ""))

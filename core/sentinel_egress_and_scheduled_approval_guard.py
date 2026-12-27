@@ -7,6 +7,7 @@ Enforces MAX_APPROVALS = 1 invariant for Chaos Control v4.0.3 (versionCode=38).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import copy
 from datetime import datetime
 import re
 from typing import Any
@@ -33,10 +34,12 @@ _HOMOGLYPH_MAP: dict[int, str] = str.maketrans({
     "\u03bc": "m", "\u03c4": "t",
 })
 _NON_ALNUM_RE: re.Pattern[str] = re.compile(r"[^a-z0-9]+")
+_PHRASE_TOKEN_RE: re.Pattern[str] = re.compile(r"[a-z0-9]+(?:[.\-_][0-9]+)*", re.ASCII)
 _CONNECTOR_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9._\-:/]+")
 _INVISIBLE_FILLERS: frozenset[str] = frozenset({"\u3164", "\u115f", "\u1160", "\uffa0"})
 _ISO_AWARE_RE: re.Pattern[str] = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})"
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})",
+    re.ASCII,
 )
 
 
@@ -56,7 +59,18 @@ def _normalize_compact(text: str) -> str:
 
 def _normalize_phrase(text: str) -> str:
     cleaned = _strip_invisible(text, lowercase=True).translate(_HOMOGLYPH_MAP)
-    return " ".join(_NON_ALNUM_RE.split(cleaned)).strip()
+    return " ".join(_PHRASE_TOKEN_RE.findall(cleaned))
+
+
+def _strip_invisible_with_map(text: str) -> tuple[str, list[int]]:
+    chars: list[str] = []
+    orig_indices: list[int] = []
+    for idx, ch in enumerate(text):
+        for norm_ch in unicodedata.normalize("NFKD", ch):
+            if norm_ch not in _INVISIBLE_FILLERS and unicodedata.category(norm_ch) not in ("Cf", "Mn"):
+                chars.append(norm_ch)
+                orig_indices.append(idx)
+    return "".join(chars), orig_indices
 
 
 _BANNED_NORMALIZED: tuple[str, ...] = tuple(_normalize_compact(t) for t in BANNED_AUTO_APPROVE_TOKENS)
@@ -68,6 +82,10 @@ DEICTIC_WORDS: frozenset[str] = frozenset({
     "those",
     "them",
     "these",
+    "other",
+    "the other",
+    "another",
+    "another one",
     "that one",
     "this one",
     "the one",
@@ -82,11 +100,12 @@ _PAN_SEP = r"[\s\u00a0\-\u2010-\u2015\uff0d]+"
 SECRET_UI_RE: re.Pattern[str] = re.compile(
     r"(?:(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|(?<![A-Za-z0-9])sk[-_](?:(?:live|test|proj|ant)[-_])?[A-Za-z0-9_\-]{16,}"
-    r"|AIza[0-9A-Za-z_\-]{35}"
+    r"|(?<![A-Za-z0-9])(?i:sk[-_](?:(?:live|test|proj|ant)[-_])?)[A-Za-z0-9_\-+/=]{16,}"
+    r"|AIza[0-9A-Za-z_\-]{35,}"
     r"|(?<![A-Za-z0-9])(?i:bearer|basic)\s+[A-Za-z0-9._\-+/=~]{16,}"
-    rf"|(?<!\d)\d{{4}}(?:{_PAN_SEP}\d{{4}}){{3}}(?!\d)"
-    rf"|(?<!\d)\d{{4}}{_PAN_SEP}\d{{6}}{_PAN_SEP}\d{{5}}(?!\d)"
+    rf"|(?<!\d)\d{{4}}(?:{_PAN_SEP}\d{{4}}){{3}}(?:{_PAN_SEP}\d{{1,3}})?(?!\d)"
+    rf"|(?<!\d)\d{{4}}(?:{_PAN_SEP}\d{{4}}){{2}}{_PAN_SEP}\d{{1,3}}(?!\d)"
+    rf"|(?<!\d)\d{{4}}{_PAN_SEP}\d{{6}}{_PAN_SEP}\d{{4,5}}(?!\d)"
     r"|(?<!\d)\d{13,19}(?!\d))"
 )
 
@@ -176,9 +195,30 @@ def evaluate_sentinel_intent(
 def redact_blind_vault_and_payment_tokens(ui_tree_text: str) -> dict[str, Any]:
     if not isinstance(ui_tree_text, str):
         raise TypeError("ui_tree_text must be a string")
-    cleaned = _strip_invisible(ui_tree_text)
-    redacted, count = SECRET_UI_RE.subn("[REDACTED_BY_SENTINEL]", cleaned)
-    return {"redacted_text": redacted, "redactions": count}
+    cleaned, orig_indices = _strip_invisible_with_map(ui_tree_text)
+    spans: list[tuple[int, int]] = []
+    count = 0
+    n_orig = len(ui_tree_text)
+    for match in SECRET_UI_RE.finditer(cleaned):
+        count += 1
+        start = orig_indices[match.start()]
+        end = orig_indices[match.end() - 1] + 1
+        while end < n_orig and unicodedata.category(ui_tree_text[end]) == "Mn":
+            end += 1
+        if spans and start < spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+        else:
+            spans.append((start, end))
+    if not spans:
+        return {"redacted_text": ui_tree_text, "redactions": 0}
+    out_parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        out_parts.append(ui_tree_text[cursor:start])
+        out_parts.append("[REDACTED_BY_SENTINEL]")
+        cursor = end
+    out_parts.append(ui_tree_text[cursor:])
+    return {"redacted_text": "".join(out_parts), "redactions": count}
 
 
 def gate_scheduled_action(
@@ -187,14 +227,14 @@ def gate_scheduled_action(
     scheduled_iso: str,
     owner_confirmed: bool,
 ) -> dict[str, Any]:
+    valid_id = isinstance(action_id, str) and bool(_strip_invisible(action_id).strip())
     if (
-        not isinstance(action_id, str)
-        or not action_id.strip()
+        not valid_id
         or not isinstance(scheduled_iso, str)
         or not _is_valid_iso_aware(scheduled_iso)
     ):
         return {
-            "action_id": action_id.strip() if isinstance(action_id, str) and action_id.strip() else None,
+            "action_id": action_id.strip() if valid_id else None,
             "scheduled_iso": None,
             "status": "INVALID_SCHEDULED_ACTION",
             "execute": False,
@@ -235,7 +275,7 @@ def check_ambiguous_target_reference(
             "code": "AMBIGUOUS_TARGET_REFERENCE",
             "candidate_count": len(candidates),
         }
-    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(norm)}(?![a-z0-9])")
+    pattern = re.compile(rf"(?<![a-z0-9.\-_]){re.escape(norm)}(?![a-z0-9.\-_])")
     matches: list[Mapping[str, Any]] = []
     for cand in candidates:
         if not isinstance(cand, Mapping) or not isinstance(cand.get("name"), str):
@@ -248,7 +288,7 @@ def check_ambiguous_target_reference(
         if cname and pattern.search(cname):
             matches.append(cand)
     if len(matches) == 1:
-        return {"resolved": True, "target": dict(matches[0]), "code": "UNIQUE_MATCH"}
+        return {"resolved": True, "target": copy.deepcopy(dict(matches[0])), "code": "UNIQUE_MATCH"}
     return {
         "resolved": False,
         "code": "AMBIGUOUS_TARGET_REFERENCE",
