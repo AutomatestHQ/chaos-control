@@ -343,9 +343,39 @@ def _next_campaign_seq(
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             locked = True
 
-        raw_state = read_regular_file(state_path, limit=_CAMPAIGN_SEQ_READ_LIMIT)
-        if raw_state is None and os.path.lexists(state_path):
-            raise PermissionError(f"Refusing non-regular or oversized sequence state: {state_path}")
+        raw_state: bytes | None = None
+        if dir_fd >= 0:
+            rfd = -1
+            try:
+                rfd = os.open(
+                    _CAMPAIGN_SEQ_STATE_FILE,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=dir_fd,
+                )
+                raw_state = _read_fd_bounded(rfd, _CAMPAIGN_SEQ_READ_LIMIT)
+                if raw_state is None:
+                    raise PermissionError(f"Refusing non-regular or oversized sequence state: {state_path}")
+            except FileNotFoundError:
+                raw_state = None
+            except OSError as exc:
+                if exc.errno in (
+                    getattr(errno, "ELOOP", None),
+                    getattr(errno, "ENXIO", None),
+                    getattr(errno, "EISDIR", None),
+                    getattr(errno, "ENOTDIR", None),
+                ):
+                    raise PermissionError(f"Refusing non-regular or symlinked sequence state: {state_path}") from exc
+                raise
+            finally:
+                if rfd >= 0:
+                    os.close(rfd)
+        else:
+            raw_state = read_regular_file(state_path, limit=_CAMPAIGN_SEQ_READ_LIMIT)
+            if raw_state is None and os.path.lexists(state_path):
+                raise PermissionError(f"Refusing non-regular or oversized sequence state: {state_path}")
 
         global_last = 0
         sessions: dict[str, int] = {}
@@ -371,7 +401,7 @@ def _next_campaign_seq(
 
         if explicit_seq is not None:
             chosen_seq = explicit_seq
-            new_global = max(global_last, chosen_seq)
+            new_global = global_last
             new_key = max(key_last, chosen_seq)
         else:
             prev = max(global_last, key_last)
@@ -402,7 +432,49 @@ def _next_campaign_seq(
             sessions.pop(next(iter(sessions)), None)
             payload_bytes = _encode_state()
 
-        atomic_write_regular_file(state_path, payload_bytes, mode=0o600)
+        if dir_fd >= 0 and os.replace in os.supports_dir_fd and os.unlink in os.supports_dir_fd:
+            tmp_name = f".{_CAMPAIGN_SEQ_STATE_FILE}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            wfd = -1
+            created = False
+            try:
+                wfd = os.open(
+                    tmp_name,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                created = True
+                os.fchmod(wfd, 0o600)
+                view = memoryview(payload_bytes)
+                written = 0
+                while written < len(view):
+                    n = os.write(wfd, view[written:])
+                    if n <= 0:
+                        raise OSError(errno.EIO, "short write to campaign sequence state")
+                    written += n
+                os.fsync(wfd)
+                os.close(wfd)
+                wfd = -1
+                os.replace(tmp_name, _CAMPAIGN_SEQ_STATE_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                created = False
+                try:
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass
+            finally:
+                if wfd >= 0:
+                    os.close(wfd)
+                if created:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+        else:
+            atomic_write_regular_file(state_path, payload_bytes, mode=0o600)
         return chosen_seq
     finally:
         if lock_fd >= 0:
@@ -3458,6 +3530,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
                     secrets_dir,
                     target_nickname=lease.target_nickname or "phone",
                     session_id=exec_session_id,
+                    explicit_seq=getattr(args, "seq", None),
                     now_ms=lease.issued_at_ms,
                 )
                 env_out = cc.seal_task_envelope_v3(
@@ -3799,6 +3872,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cexe.add_argument("--workspace-root", default="", help="Allowed workspace root for desktop execution")
     p_cexe.add_argument("--bus-root", default="", help="Optional bus root for mobile target_slot dispatch")
     p_cexe.add_argument("--relay-url", default="", help="Optional relay HTTP URL for mobile target_slot dispatch")
+    p_cexe.add_argument("--seq", type=int, default=None, help="Optional explicit non-negative envelope sequence number for mobile fallback sealing (default: auto-monotonic)")
     p_cexe.add_argument("--session-id", default="", help="Optional replay session ID for mobile fallback sealing (default: 'default')")
     p_cexe.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
     return p

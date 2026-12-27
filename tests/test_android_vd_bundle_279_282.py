@@ -628,6 +628,10 @@ public final class AndroidVdBundleHarness {
 
         Map<String, Object> toolbarMenuBtn = new LinkedHashMap<>();
         toolbarMenuBtn.put("id", "com.android.chrome:id/menu_button");
+        Map<String, Object> contextMenuNode = new LinkedHashMap<>();
+        contextMenuNode.put("id", "com.android.chrome:id/context_menu_list");
+        check(!ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.singletonList(contextMenuNode)),
+                "isChromeOverflowMenuVisible false for non-overflow context_menu_list");
         Map<String, Object> toolbarUrlBar = new LinkedHashMap<>();
         toolbarUrlBar.put("id", "com.android.chrome:id/url_bar");
         Map<String, Object> toolbarTabSwitcher = new LinkedHashMap<>();

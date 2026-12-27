@@ -156,7 +156,8 @@ public final class ChromeVirtualDisplayHelper {
                 rid = strLower(node.get("resource_id"));
             }
             if (rid.contains("app_menu_list")
-                    || rid.contains("menu_list")
+                    || rid.endsWith(":id/menu_list")
+                    || "menu_list".equals(rid)
                     || rid.contains("new_incognito_tab_menu_id")
                     || rid.contains("new_tab_menu_id")
                     || rid.contains("downloads_menu_id")

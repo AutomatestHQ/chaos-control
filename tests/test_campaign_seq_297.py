@@ -760,6 +760,101 @@ public final class SeqRoundtripHarness {{
         self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
         self.assertIn("JAVA_SEQ_ROUNDTRIP_OK", run_proc.stdout)
 
+    def test_dir_fd_refuses_symlinked_secrets_dir_and_fifo_state(self) -> None:
+        if os.name != "posix" or not hasattr(os, "mkfifo"):
+            self.skipTest("POSIX symlink/FIFO test")
+
+        # Symlinked secrets_dir refused via O_DIRECTORY | O_NOFOLLOW
+        real_dir = self.td / "real_sec"
+        real_dir.mkdir(mode=0o700)
+        sym_dir = self.td / "sym_sec"
+        sym_dir.symlink_to(real_dir)
+        with self.assertRaises(PermissionError):
+            ctl._next_campaign_seq(
+                sym_dir,
+                target_nickname="s26",
+                session_id="default",
+                now_ms=FIXED_NOW_MS,
+            )
+
+        # FIFO at campaign_seq.json refused via anchored dir_fd open
+        fifo_dir = self.td / "fifo_state_sec"
+        fifo_dir.mkdir(mode=0o700)
+        os.mkfifo(fifo_dir / "campaign_seq.json", 0o600)
+        with self.assertRaises(PermissionError):
+            ctl._next_campaign_seq(
+                fifo_dir,
+                target_nickname="s26",
+                session_id="default",
+                now_ms=FIXED_NOW_MS,
+            )
+
+    def test_explicit_max_seq_does_not_wedge_other_sessions_and_execute_seq_flag(self) -> None:
+        max_seq = (1 << 63) - 1
+        s_max = ctl._next_campaign_seq(
+            self.secrets_dir,
+            target_nickname="s26",
+            session_id="sess-pinned-max",
+            explicit_seq=max_seq,
+            now_ms=FIXED_NOW_MS,
+        )
+        self.assertEqual(s_max, max_seq)
+        # Same session fails closed on auto-seq
+        with self.assertRaises(OverflowError):
+            ctl._next_campaign_seq(
+                self.secrets_dir,
+                target_nickname="s26",
+                session_id="sess-pinned-max",
+                now_ms=FIXED_NOW_MS,
+            )
+        # Independent session still auto-allocates cleanly
+        s_other = ctl._next_campaign_seq(
+            self.secrets_dir,
+            target_nickname="s26",
+            session_id="sess-other",
+            now_ms=FIXED_NOW_MS,
+        )
+        self.assertGreaterEqual(s_other, FIXED_NOW_MS)
+        self.assertLess(s_other, max_seq)
+
+        # campaign execute --seq explicit override on mobile fallback
+        runner = CampaignRunner()
+        bus_root = self.td / "bus_exec_seq"
+        lease_path = self.td / "lease_exec_seq.json"
+        explicit_exec_seq = FIXED_NOW_MS + 99_999
+        with mock.patch("time.time", return_value=FIXED_NOW_S):
+            lease = runner.seal_lease(
+                self.plan_dict,
+                campaign_id="camp-seq-297",
+                target_nickname="s26",
+                target_slot="mobile",
+                target_device_spki_sha256=self.mob_spki_sha,
+                owner_kid=str(self.vault["kid"]),
+            )
+            lease_path.write_text(
+                json.dumps({
+                    "campaign_lease": lease.to_wire_dict(),
+                    "target": {
+                        "nickname": "s26",
+                        "slot": "mobile",
+                        "spki_sha256": self.mob_spki_sha,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            res = self._run_cli([
+                "campaign", "execute",
+                "--lease", str(lease_path),
+                "--plan", str(self.plan_path),
+                "--bus-root", str(bus_root),
+                "--seq", str(explicit_exec_seq),
+                "--session-id", "exec-explicit-sess",
+                "--secrets-dir", str(self.secrets_dir),
+            ])
+        env = json.loads(Path(res["queued_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(env["seq"], explicit_exec_seq)
+        self.assertEqual(env["session_id"], "exec-explicit-sess")
+
 
 if __name__ == "__main__":
     unittest.main()
