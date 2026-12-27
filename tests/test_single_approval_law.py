@@ -772,6 +772,7 @@ public final class SalJavaHarness {{
                 *sorted(stubs_dir.rglob("*.java")),
                 scratch_pkg / "SealedConfig.java",
                 java_dir / "SwipeValidator.java",
+                java_dir / "MobileCommandHints.java",
                 java_dir / "ShaftMcpMobileAdapter.java",
                 java_dir / "ChaosEnvelopeVerifier.java",
                 harness,

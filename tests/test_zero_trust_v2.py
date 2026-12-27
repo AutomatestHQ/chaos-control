@@ -886,6 +886,7 @@ public final class InteropHarness {{
                     *sorted(stubs_dir.rglob("*.java")),
                     repo_pkg / "SealedConfig.java",
                     repo_pkg / "SwipeValidator.java",
+                    repo_pkg / "MobileCommandHints.java",
                     repo_pkg / "ChaosEnvelopeVerifier.java",
                     harness_java,
                 ],

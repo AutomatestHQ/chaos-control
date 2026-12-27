@@ -102,6 +102,10 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn("for (int i = orderedWindows.size() - 1; i >= 0; i--)", bg_src)
         self.assertIn("menuDismissed = openedMenu && safeDismissChromeMenu(displayId);", bg_src)
         self.assertIn("private boolean safeDismissChromeMenu(int displayId)", bg_src)
+        self.assertNotIn("tryA11yClickWithAncestor(", bg_src)
+        dismiss_body = bg_src.split("private boolean safeDismissChromeMenu(int displayId)")[1].split("private static boolean isTargetBlockedByOwner(")[0]
+        self.assertIn("ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible", dismiss_body)
+        self.assertIn("menuObservedBefore", dismiss_body)
         self.assertIn("private static boolean isTargetBlockedByOwner(OwnerPolicy ownerPolicy, String target)", bg_src)
         self.assertIn("rolloverTracker.onBackgroundDeeplinked(displayId,", bg_src)
         self.assertIn('return new A11yClickResult(false, "ACTION_CLICK_RETURNED_FALSE");', bg_src)
@@ -126,11 +130,17 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn("optNonNullString", a11y_src)
         self.assertIn('"MISSING_FIELD"', a11y_src)
         self.assertIn('"missing_field", "keycode"', a11y_src)
+        a11y_key_block = a11y_src.split('case "ui.key":')[1].split("break;")[0]
+        self.assertNotIn("select_all", a11y_key_block)
 
         env_src = (JAVA_DIR / "ChaosEnvelopeVerifier.java").read_text(encoding="utf-8")
         self.assertIn("COMPLETED_CAMPAIGN_REPLAY_CAPACITY = 8192;", env_src)
         self.assertNotIn('"long_press"', env_src.split("ALLOWED_V3_MOBILE_COMMANDS")[1].split(");")[0])
         self.assertNotIn('"replace_text"', env_src.split("ALLOWED_V3_MOBILE_COMMANDS")[1].split(");")[0])
+        self.assertIn("MobileCommandHints.mobileCommandHint(", env_src)
+
+        adapter_src = (JAVA_DIR / "ShaftMcpMobileAdapter.java").read_text(encoding="utf-8")
+        self.assertIn("MobileCommandHints.mobileCommandHint(", adapter_src)
 
     def test_java17_real_bytecode_bundle_279_280_281_282(self) -> None:
         javac = shutil.which("javac")
@@ -453,14 +463,10 @@ public final class AndroidVdBundleHarness {
         expectSec("HOME in sequence on bg", "HOME_FORBIDDEN_ON_BG_DISPLAY", () -> ShaftMcpMobileAdapter.normalizeStepMap(homeSeq));
 
         // --- #289 / #290: batch wake hold, replay cap 8192, hints, MISSING_FIELD, rollover, a11y reason ---
-        check(!ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(false, false),
-                "read-only batch with stop_bg=false must not acquire wake hold");
-        check(!ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(false, true),
-                "read-only batch with stop_bg=true must not acquire wake hold");
-        check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(true, false),
+        check(!ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(false),
+                "read-only batch must not acquire wake hold");
+        check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(true),
                 "mutating/session-start batch acquires wake hold");
-        check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(true, true),
-                "mutating/session-start batch with stop_bg=true acquires wake hold");
 
         Map<String, Object> roWithAutoRelaunch = new LinkedHashMap<>();
         roWithAutoRelaunch.put("cmd", "tree");
@@ -520,6 +526,123 @@ public final class AndroidVdBundleHarness {
         keySeqNull.put("sequence", Collections.singletonList(badSeqItem));
         expectSec("key sequence null keycode", "MISSING_FIELD",
                 () -> ShaftMcpMobileAdapter.normalizeStepMap(keySeqNull));
+
+        // --- #296: MobileCommandHints parity, keycode/key fallback, isDesktopSiteMenuVisible ---
+        for (String hCmd : Arrays.asList(null, "", "tap", "long_press", "LONG_PRESS", "replace_text", " replace_text ")) {
+            String expectedHint = MobileCommandHints.mobileCommandHint(hCmd);
+            check(expectedHint.equals(ChaosEnvelopeVerifier.mobileCommandHint(hCmd)),
+                    "ChaosEnvelopeVerifier hint parity for " + hCmd);
+            check(expectedHint.equals(ShaftMcpMobileAdapter.mobileCommandHint(hCmd)),
+                    "ShaftMcpMobileAdapter hint parity for " + hCmd);
+        }
+
+        Map<String, Object> keyNullFallback = new LinkedHashMap<>();
+        keyNullFallback.put("cmd", "key");
+        keyNullFallback.put("keycode", null);
+        keyNullFallback.put("key", "ENTER");
+        Map<String, Object> normKeyNullFallback = ShaftMcpMobileAdapter.normalizeStepMap(keyNullFallback);
+        check("ENTER".equals(normKeyNullFallback.get("keycode")),
+                "top-level null keycode falls back to key=ENTER");
+
+        Map<String, Object> keyBlankFallback = new LinkedHashMap<>();
+        keyBlankFallback.put("cmd", "key");
+        keyBlankFallback.put("keycode", "  ");
+        keyBlankFallback.put("key", "BACK");
+        Map<String, Object> normKeyBlankFallback = ShaftMcpMobileAdapter.normalizeStepMap(keyBlankFallback);
+        check("BACK".equals(normKeyBlankFallback.get("keycode")),
+                "top-level blank keycode falls back to key=BACK");
+
+        Map<String, Object> keySeqFallback = new LinkedHashMap<>();
+        keySeqFallback.put("cmd", "key");
+        Map<String, Object> seqItemNull = new LinkedHashMap<>();
+        seqItemNull.put("keycode", null);
+        seqItemNull.put("key", "ENTER");
+        Map<String, Object> seqItemBlank = new LinkedHashMap<>();
+        seqItemBlank.put("keycode", "  ");
+        seqItemBlank.put("key", "BACK");
+        keySeqFallback.put("sequence", Arrays.asList(seqItemNull, seqItemBlank));
+        Map<String, Object> normSeqFallback = ShaftMcpMobileAdapter.normalizeStepMap(keySeqFallback);
+        List<?> normSeqItems = (List<?>) normSeqFallback.get("sequence");
+        check("ENTER".equals(((Map<?, ?>) normSeqItems.get(0)).get("keycode")),
+                "sequence[0] null keycode falls back to key=ENTER");
+        check("BACK".equals(((Map<?, ?>) normSeqItems.get(1)).get("keycode")),
+                "sequence[1] blank keycode falls back to key=BACK");
+
+        Map<String, Object> desktopNode = new LinkedHashMap<>();
+        desktopNode.put("text", "Desktop site");
+        desktopNode.put("checked", Boolean.FALSE);
+        Map<String, Object> otherNode = new LinkedHashMap<>();
+        otherNode.put("text", "Bookmarks");
+        check(ChromeVirtualDisplayHelper.isDesktopSiteMenuVisible(Arrays.asList(otherNode, desktopNode)),
+                "isDesktopSiteMenuVisible true when Desktop site node present");
+        check(!ChromeVirtualDisplayHelper.isDesktopSiteMenuVisible(Collections.singletonList(otherNode)),
+                "isDesktopSiteMenuVisible false after menu dismissed");
+        check(!ChromeVirtualDisplayHelper.isDesktopSiteMenuVisible(Collections.emptyList()),
+                "isDesktopSiteMenuVisible false on empty list");
+        check(!ChromeVirtualDisplayHelper.isDesktopSiteMenuVisible(null),
+                "isDesktopSiteMenuVisible false on null list");
+
+        // --- Adv R1: strict keycode/key types + Chrome overflow menu visibility ---
+        List<Object> badKeyValues = Arrays.<Object>asList(
+                Boolean.TRUE,
+                Collections.singletonList("ENTER"),
+                Collections.singletonMap("a", "b"),
+                Double.valueOf(66.5)
+        );
+        for (String badField : Arrays.asList("keycode", "key")) {
+            for (Object badVal : badKeyValues) {
+                Map<String, Object> badTop = new LinkedHashMap<>();
+                badTop.put("cmd", "key");
+                badTop.put(badField, badVal);
+                expectSec("top-level non-string/non-int " + badField + "=" + badVal, "PAYLOAD_INVALID",
+                        () -> ShaftMcpMobileAdapter.normalizeStepMap(badTop));
+
+                Map<String, Object> badSeq = new LinkedHashMap<>();
+                badSeq.put("cmd", "key");
+                Map<String, Object> badSeqEntry = new LinkedHashMap<>();
+                badSeqEntry.put(badField, badVal);
+                badSeq.put("sequence", Collections.singletonList(badSeqEntry));
+                expectSec("sequence non-string/non-int " + badField + "=" + badVal, "PAYLOAD_INVALID",
+                        () -> ShaftMcpMobileAdapter.normalizeStepMap(badSeq));
+            }
+        }
+
+        Map<String, Object> intKeyStep = new LinkedHashMap<>();
+        intKeyStep.put("cmd", "key");
+        intKeyStep.put("keycode", Integer.valueOf(66));
+        Map<String, Object> normIntKey = ShaftMcpMobileAdapter.normalizeStepMap(intKeyStep);
+        check("66".equals(normIntKey.get("keycode")), "integral keycode=66 normalizes to \"66\"");
+
+        Map<String, Object> menuListNode = new LinkedHashMap<>();
+        menuListNode.put("id", "com.android.chrome:id/app_menu_list");
+        Map<String, Object> downloadsMenuNode = new LinkedHashMap<>();
+        downloadsMenuNode.put("resource_id", "com.android.chrome:id/downloads_menu_id");
+        Map<String, Object> desktopRidNode = new LinkedHashMap<>();
+        desktopRidNode.put("id", "com.android.chrome:id/request_desktop_site_id");
+        check(ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.singletonList(menuListNode)),
+                "isChromeOverflowMenuVisible true for app_menu_list");
+        check(ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.singletonList(downloadsMenuNode)),
+                "isChromeOverflowMenuVisible true for downloads_menu_id");
+        check(ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.singletonList(desktopRidNode)),
+                "isChromeOverflowMenuVisible true for request_desktop_site");
+
+        Map<String, Object> toolbarMenuBtn = new LinkedHashMap<>();
+        toolbarMenuBtn.put("id", "com.android.chrome:id/menu_button");
+        Map<String, Object> contextMenuNode = new LinkedHashMap<>();
+        contextMenuNode.put("id", "com.android.chrome:id/context_menu_list");
+        check(!ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.singletonList(contextMenuNode)),
+                "isChromeOverflowMenuVisible false for non-overflow context_menu_list");
+        Map<String, Object> toolbarUrlBar = new LinkedHashMap<>();
+        toolbarUrlBar.put("id", "com.android.chrome:id/url_bar");
+        Map<String, Object> toolbarTabSwitcher = new LinkedHashMap<>();
+        toolbarTabSwitcher.put("id", "com.android.chrome:id/tab_switcher_button");
+        List<Map<String, Object>> staticToolbarNodes = Arrays.asList(toolbarMenuBtn, toolbarUrlBar, toolbarTabSwitcher);
+        check(!ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(staticToolbarNodes),
+                "isChromeOverflowMenuVisible false for static toolbar nodes");
+        check(!ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(Collections.emptyList()),
+                "isChromeOverflowMenuVisible false on empty list");
+        check(!ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(null),
+                "isChromeOverflowMenuVisible false on null list");
 
         // VirtualDisplayWatchdog.RolloverTracker
         VirtualDisplayWatchdog.RolloverTracker rt = new VirtualDisplayWatchdog.RolloverTracker();
@@ -614,6 +737,7 @@ public final class AndroidVdBundleHarness {
                 "SealedConfig.java",
                 "SealedPairingDefaults.java",
                 "SwipeValidator.java",
+                "MobileCommandHints.java",
                 "OwnerPolicy.java",
                 "ScreenWakeHoldPolicy.java",
                 "VirtualDisplayWatchdog.java",

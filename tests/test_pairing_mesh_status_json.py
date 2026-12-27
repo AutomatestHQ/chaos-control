@@ -91,6 +91,7 @@ public class DualSlotHarness {{
             out = compile_cached_java([
                 str(java_dir / "SealedConfig.java"),
                 str(java_dir / "SwipeValidator.java"),
+                str(java_dir / "MobileCommandHints.java"),
                 str(java_dir / "ShaftMcpMobileAdapter.java"),
                 str(java_dir / "ZeroPcPairingManager.java"),
                 str(src),

@@ -960,6 +960,7 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
             "AppMatcher.java",
             "OwnerPolicy.java",
             "SwipeValidator.java",
+            "MobileCommandHints.java",
             "ShaftMcpMobileAdapter.java",
         ):
             src = (JAVA_DIR / fname).read_text(encoding="utf-8")
@@ -988,6 +989,7 @@ class PureJdk17Round2HelpersTests(unittest.TestCase):
                 str(JAVA_DIR / "AppMatcher.java"),
                 str(JAVA_DIR / "OwnerPolicy.java"),
                 str(JAVA_DIR / "SwipeValidator.java"),
+                str(JAVA_DIR / "MobileCommandHints.java"),
                 str(JAVA_DIR / "ShaftMcpMobileAdapter.java"),
                 str(harness_file),
             ]

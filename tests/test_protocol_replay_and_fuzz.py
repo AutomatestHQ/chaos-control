@@ -377,6 +377,7 @@ class ProtocolReplayAndFuzzTests(unittest.TestCase):
                     stubs / "JSONArray.java",
                     JAVA_DIR / "SealedConfig.java",
                     JAVA_DIR / "SwipeValidator.java",
+                    JAVA_DIR / "MobileCommandHints.java",
                     JAVA_DIR / "ChaosEnvelopeVerifier.java",
                     JAVA_DIR / "ShaftMcpMobileAdapter.java",
                     harness,

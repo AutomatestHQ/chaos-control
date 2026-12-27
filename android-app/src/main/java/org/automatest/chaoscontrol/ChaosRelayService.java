@@ -706,7 +706,7 @@ public final class ChaosRelayService extends Service {
             batchHasMutatingOrSessionStart = stepMut;
         }
         boolean acquireBatchHold = ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(
-                batchHasMutatingOrSessionStart, stopBg);
+                batchHasMutatingOrSessionStart);
         long batchNowMs = System.currentTimeMillis();
         if (acquireBatchHold) {
             screenWakePolicy.onSessionStart(

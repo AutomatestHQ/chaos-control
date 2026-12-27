@@ -3951,10 +3951,6 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
-    private boolean tryA11yClickWithAncestor(int displayId, int x, int y, int maxLevels) {
-        return tryA11yClickWithAncestorDetailed(displayId, x, y, maxLevels).clicked;
-    }
-
     private static AccessibilityNodeInfo findDeepestNodeAt(
             AccessibilityNodeInfo n, int x, int y, Rect scratch, int depth, int[] visited) {
         if (n == null || depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) return null;
@@ -4483,7 +4479,20 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private boolean safeDismissChromeMenu(int displayId) {
         try {
-            return injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
+            boolean menuObservedBefore = ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(
+                    snapshotTreeNodesAsMaps(displayId));
+            if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0)) {
+                return false;
+            }
+            if (!menuObservedBefore) {
+                return false;
+            }
+            Thread.sleep(150L);
+            List<Map<String, Object>> postNodes = snapshotTreeNodesAsMaps(displayId);
+            return !postNodes.isEmpty() && !ChromeVirtualDisplayHelper.isChromeOverflowMenuVisible(postNodes);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
         } catch (Throwable ignored) {
             return false;
         }

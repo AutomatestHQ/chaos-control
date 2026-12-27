@@ -128,6 +128,48 @@ public final class ChromeVirtualDisplayHelper {
         return null;
     }
 
+    public static boolean isDesktopSiteMenuVisible(List<Map<String, Object>> nodes) {
+        if (nodes == null || nodes.isEmpty()) {
+            return false;
+        }
+        for (Map<String, Object> node : nodes) {
+            if (node != null && matchesDesktopSiteNode(node)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isChromeOverflowMenuVisible(List<Map<String, Object>> nodes) {
+        if (nodes == null || nodes.isEmpty()) {
+            return false;
+        }
+        for (Map<String, Object> node : nodes) {
+            if (node == null) {
+                continue;
+            }
+            if (matchesDesktopSiteNode(node)) {
+                return true;
+            }
+            String rid = strLower(node.get("id"));
+            if (rid.isEmpty()) {
+                rid = strLower(node.get("resource_id"));
+            }
+            if (rid.contains("app_menu_list")
+                    || rid.endsWith(":id/menu_list")
+                    || "menu_list".equals(rid)
+                    || rid.contains("new_incognito_tab_menu_id")
+                    || rid.contains("new_tab_menu_id")
+                    || rid.contains("downloads_menu_id")
+                    || rid.contains("open_history_menu_id")
+                    || rid.contains("all_bookmarks_menu_id")
+                    || rid.contains("preferences_id")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static boolean matchesDesktopSiteNode(Map<String, Object> node) {
         if (node == null) {
             return false;
