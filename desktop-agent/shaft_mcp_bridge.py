@@ -3460,9 +3460,9 @@ class BrowserSessionManager:
                         f"if (document.documentElement) document.documentElement.style.fontSize = '{int(inproc_font_scale)}%'; }});"
                     )
                 self._install_worker_domain_guard()
+                self.current_url = str(self._page.url or "about:blank")
                 self._viewport = dict(vp)
                 self._root_font_scale_pct = inproc_font_scale
-                self.current_url = str(self._page.url or "about:blank")
                 self._backend_kind = "playwright"
                 self.active = True
                 self.last_activity_monotonic = time.monotonic()
