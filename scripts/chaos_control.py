@@ -1015,6 +1015,12 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         scratch_core = scratch_root / "core"
         scratch_core.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / "core" / "version.py", scratch_core / "version.py")
+        version_resolver_src = REPO_ROOT / "core" / "version_resolver.py"
+        if version_resolver_src.is_file() and not version_resolver_src.is_symlink():
+            shutil.copy2(version_resolver_src, scratch_core / "version_resolver.py")
+        safe_fs_src = REPO_ROOT / "core" / "safe_fs.py"
+        if safe_fs_src.is_file() and not safe_fs_src.is_symlink():
+            shutil.copy2(safe_fs_src, scratch_core / "safe_fs.py")
 
         sealed_java_code = render_sealed_config_java(
             owner_hash=vault["owner_hash"],
@@ -1073,6 +1079,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             else:
                 env.pop("SIGNING_KS_ALIAS", None)
             env["OUTPUT_APK_PATH"] = str(output_apk)
+            env["CHAOS_CONTROL_REPO_ROOT"] = str(REPO_ROOT)
             _manifest_path = scratch_android / "src" / "main" / "AndroidManifest.xml"
             if _manifest_path.is_file():
                 _m_text = _manifest_path.read_text(encoding="utf-8")

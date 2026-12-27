@@ -153,6 +153,7 @@ class TestCcCalverVersioning(unittest.TestCase):
             rc = cc_version.main(["--repo-root", str(repo), "--write-release-meta", str(meta_path)])
             self.assertEqual(rc, 0)
             self.assertEqual(cc_version.main(["--verify-release-meta", str(meta_path)]), 0)
+            self.assertEqual(cc_version.main(["--repo-root", str(repo), "--check"]), 0)
 
             # Missing commit_sha or release_tag must fail verification.
             incomplete = Path(td) / "incomplete.json"

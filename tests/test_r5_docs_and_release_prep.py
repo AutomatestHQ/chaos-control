@@ -13,6 +13,7 @@ test_r5_docs_and_release_prep.py - Round 5 Verification Suite:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -178,7 +179,7 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
 
             names_a = sorted(p.name for p in dir_a.iterdir())
             names_b = sorted(p.name for p in dir_b.iterdir())
-            expected_names = sorted((*EXPECTED_ARCHIVES, "SHA256SUMS.txt"))
+            expected_names = sorted((*EXPECTED_ARCHIVES, "RELEASE_META.json", "SHA256SUMS.txt"))
             self.assertEqual(names_a, expected_names)
             self.assertEqual(names_b, expected_names)
 
@@ -186,7 +187,14 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             for line in sums_a.decode("utf-8").splitlines():
                 digest, fname = line.split("  ", 1)
                 parsed_sums[fname] = digest
-            self.assertEqual(sorted(parsed_sums.keys()), sorted(EXPECTED_ARCHIVES))
+            self.assertEqual(sorted(parsed_sums.keys()), sorted((*EXPECTED_ARCHIVES, "RELEASE_META.json")))
+            meta_a = (dir_a / "RELEASE_META.json").read_bytes()
+            meta_b = (dir_b / "RELEASE_META.json").read_bytes()
+            self.assertEqual(meta_a, meta_b, "RELEASE_META.json is not byte-deterministic")
+            self.assertEqual(_sha256_bytes(meta_a), parsed_sums["RELEASE_META.json"])
+            meta = json.loads(meta_a.decode("utf-8"))
+            self.assertTrue(str(meta.get("version", "")))
+            self.assertGreater(int(meta.get("android_version_code", 0)), 0)
 
             for arc_name in EXPECTED_ARCHIVES:
                 raw_a = (dir_a / arc_name).read_bytes()

@@ -453,6 +453,49 @@ print(ver)
 PY
 )"
 
+MANIFEST_FOR_LINK="$SCRIPT_DIR/src/main/AndroidManifest.xml"
+python3 - "$SCRIPT_DIR/.." "$BUILD_DIR" "$MANIFEST_FOR_LINK" <<'PY' || true
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+script_parent = Path(sys.argv[1]).resolve()
+build_dir = Path(sys.argv[2]).resolve()
+src_manifest = Path(sys.argv[3]).resolve()
+candidates: list[Path] = []
+env_root = os.environ.get("CHAOS_CONTROL_REPO_ROOT", "").strip()
+if env_root:
+    candidates.append(Path(env_root).expanduser().resolve())
+candidates.append(script_parent)
+
+meta = None
+for repo_root in candidates:
+    resolver = repo_root / "core" / "version_resolver.py"
+    if not resolver.is_file() or resolver.is_symlink():
+        continue
+    sys.path.insert(0, str(repo_root))
+    try:
+        from core import version_resolver
+        meta = version_resolver.derive_from_git(repo_root)
+        break
+    except Exception:
+        meta = None
+        continue
+if not meta:
+    raise SystemExit(0)
+xml = src_manifest.read_text(encoding="utf-8")
+xml = re.sub(r'android:versionCode="[^"]+"', f'android:versionCode="{meta["android_version_code"]}"', xml, count=1)
+xml = re.sub(r'android:versionName="[^"]+"', f'android:versionName="{meta["version"]}"', xml, count=1)
+out = build_dir / "AndroidManifest.calver.xml"
+out.write_text(xml, encoding="utf-8")
+print(json.dumps({"stamped": True, "version": meta["version"], "android_version_code": meta["android_version_code"]}))
+PY
+if [[ -f "$BUILD_DIR/AndroidManifest.calver.xml" ]]; then
+  MANIFEST_FOR_LINK="$BUILD_DIR/AndroidManifest.calver.xml"
+fi
+
 echo "[1/6] Compiling IChaosBgService.aidl..."
 "$BT_DIR/aidl" -I"$SCRIPT_DIR/src/main/aidl" -o"$BUILD_DIR/aidl-gen" \
   "$SCRIPT_DIR/src/main/aidl/org/automatest/chaoscontrol/IChaosBgService.aidl"
@@ -461,7 +504,7 @@ echo "[2/6] Compiling resources & linking base APK with aapt2..."
 "$BT_DIR/aapt2" compile --dir "$SCRIPT_DIR/src/main/res" -o "$BUILD_DIR/res.zip"
 "$BT_DIR/aapt2" link \
   -I "$PLAT_JAR" \
-  --manifest "$SCRIPT_DIR/src/main/AndroidManifest.xml" \
+  --manifest "$MANIFEST_FOR_LINK" \
   --java "$BUILD_DIR/gen" \
   --min-sdk-version 31 \
   --target-sdk-version 35 \

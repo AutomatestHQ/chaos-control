@@ -47,7 +47,12 @@ if str(REPO_ROOT) not in sys.path:
 from core.device_registry import DeviceRegistry, validate_nickname  # noqa: E402
 from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, fsync_parent_dir, read_regular_file  # noqa: E402
-from core.version import APP_VERSION  # noqa: E402
+from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
+from core.version_resolver import (  # noqa: E402
+    COMMIT_VERSION_RE,
+    resolve_runtime_version,
+    version_to_android_code,
+)
 from security import chaos_crypto as cc  # noqa: E402
 
 def _resolve_user_agent(default_ua: str) -> str:
@@ -1923,9 +1928,23 @@ def build_status_json(
     paired = bool(simulate_mobile_peer) or _paired_mobile_spki_present(
         secrets_dir or str(Path.home() / ".chaos-control" / "secrets")
     )
+    runtime = resolve_runtime_version(repo_root=REPO_ROOT)
+    runtime_version = str(runtime.get("version") or APP_VERSION)
+    try:
+        runtime_code = (
+            version_to_android_code(runtime_version)
+            if COMMIT_VERSION_RE.fullmatch(runtime_version)
+            else APP_VERSION_CODE
+        )
+    except ValueError:
+        runtime_code = APP_VERSION_CODE
     payload = {
         "ok": True,
         "schema": "chaos-desktop-status/v1",
+        "version": runtime_version,
+        "android_version_code": int(runtime_code),
+        "version_source": runtime.get("source", "fallback"),
+        "commit_sha": runtime.get("commit_sha", ""),
         "daemon_live": _daemon_process_live(),
         "nickname": nickname,
         "relay_ws_slot_desktop": False,
