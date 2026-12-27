@@ -322,6 +322,43 @@ public final class AndroidVdBundleHarness {
         expectSec("replay completed multi-wave", "APPROVAL_BUDGET_EXCEEDED", () ->
                 verifier.verifyCampaignLeaseOnly(makeLease("multi-1", dummySha, 0, 2, now), dummySha, now));
 
+        // Unsealed verifyCampaignLeaseOnly MUST reject empty steps_sha256!
+        Map<String, Object> emptyShaLease = makeLease("empty-sha-1", "", 0, 1, now);
+        expectSec("empty steps_sha256", "STEPS_DIGEST_MISMATCH", () ->
+                verifier.verifyCampaignLeaseOnly(emptyShaLease, dummySha, now));
+
+        // Fail-closed replay capacity: filling all 2048 unexpired slots rejects the 2049th instead of silent eviction!
+        ChaosEnvelopeVerifier capVerifier = new ChaosEnvelopeVerifier("0".repeat(64), "dummy", 64);
+        for (int i = 0; i < ChaosEnvelopeVerifier.COMPLETED_CAMPAIGN_REPLAY_CAPACITY; i++) {
+            capVerifier.verifyCampaignLeaseOnly(makeLease("cap-" + i, dummySha, 0, 1, now), dummySha, now);
+        }
+        expectSec("completed replay capacity full", "APPROVAL_BUDGET_EXCEEDED", () ->
+                capVerifier.verifyCampaignLeaseOnly(makeLease("cap-overflow", dummySha, 0, 1, now), dummySha, now));
+        // Still rejects replay of entry 0!
+        expectSec("cap-0 still blocked", "APPROVAL_BUDGET_EXCEEDED", () ->
+                capVerifier.verifyCampaignLeaseOnly(makeLease("cap-0", dummySha, 0, 1, now), dummySha, now));
+        // After TTL expiry, old entries prune cleanly and new leases succeed.
+        capVerifier.verifyCampaignLeaseOnly(makeLease("cap-after-ttl", dummySha, 0, 1, now + 400_000L), dummySha, now + 400_000L);
+        check(capVerifier.completedCampaignReplaySize() == 1, "expired replay entries pruned cleanly");
+
+        // Leading-zero HOME/BACK canonicalization (Adv R1 P1 #2)
+        check("home".equals(OwnerPolicy.resolvePolicyCommand("key", "03")), "OwnerPolicy canonicalizes 03 -> home");
+        check("back".equals(OwnerPolicy.resolvePolicyCommand("ui.key", "004")), "OwnerPolicy canonicalizes 004 -> back");
+        for (String sneakyHome : new String[]{"03", "003", "0003"}) {
+            Map<String, Object> sneaky = new LinkedHashMap<>();
+            sneaky.put("cmd", "key");
+            sneaky.put("keycode", sneakyHome);
+            expectSec("leading-zero HOME " + sneakyHome, "HOME_FORBIDDEN_ON_BG_DISPLAY",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(sneaky));
+            Map<String, Object> sneakySeq = new LinkedHashMap<>();
+            sneakySeq.put("cmd", "key");
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("keycode", sneakyHome);
+            sneakySeq.put("sequence", Collections.singletonList(item));
+            expectSec("leading-zero HOME in sequence " + sneakyHome, "HOME_FORBIDDEN_ON_BG_DISPLAY",
+                    () -> ShaftMcpMobileAdapter.normalizeStepMap(sneakySeq));
+        }
+
         // Key modifier chords, select_all, bounded repeat, and sequence
         Map<String, Object> selAll = new LinkedHashMap<>();
         selAll.put("cmd", "key");

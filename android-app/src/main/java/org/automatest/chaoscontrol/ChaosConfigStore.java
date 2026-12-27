@@ -30,6 +30,7 @@ final class ChaosConfigStore {
     static final String KEY_PAUSED = "owner_paused";
     static final String KEY_RELAY_ENABLED = "relay_enabled";
     static final String KEY_KEEP_SCREEN_AWAKE_DURING_SESSION = "keep_screen_awake_during_session";
+    static final boolean DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION = true;
     static final int MIN_RELAY_SECRET_HEX_LENGTH = 32;
     static final String THEME_SYSTEM = "system";
     static final String THEME_LIGHT = "light";
@@ -121,7 +122,7 @@ final class ChaosConfigStore {
         this.sealedOwnerSpkiB64 = safeTrim(resolvedOwnerSpki);
         this.allowMainDisplay = prefs.getBoolean("allow_main_display", false);
         this.keepScreenAwakeDuringSession = prefs.getBoolean(
-                KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, ScreenWakeHoldPolicy.DEFAULT_KEEP_SCREEN_AWAKE);
+                KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION);
         this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
         this.themeMode = normalizeThemeMode(prefs.getString("theme_mode", THEME_SYSTEM));
         this.blockedPackages = parseBlockedPackages(prefs.getString(KEY_BLOCKED_PACKAGES, ""));

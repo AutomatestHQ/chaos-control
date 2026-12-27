@@ -212,6 +212,9 @@ final class OwnerPolicy {
         String normCmd = cmd.trim().toLowerCase(Locale.ROOT);
         if (("key".equals(normCmd) || "ui.key".equals(normCmd)) && keycode != null) {
             String rawKey = keycode.trim().toUpperCase(Locale.ROOT);
+            if (rawKey.matches("^\\d{1,4}$")) {
+                rawKey = String.valueOf(Integer.parseInt(rawKey));
+            }
             if ("HOME".equals(rawKey) || "KEYCODE_HOME".equals(rawKey) || "3".equals(rawKey)) {
                 return "home";
             }

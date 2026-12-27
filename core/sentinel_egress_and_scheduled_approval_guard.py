@@ -34,7 +34,7 @@ _HOMOGLYPH_MAP: dict[int, str] = str.maketrans({
     "\u03bc": "m", "\u03c4": "t",
 })
 _NON_ALNUM_RE: re.Pattern[str] = re.compile(r"[^a-z0-9]+")
-_PHRASE_TOKEN_RE: re.Pattern[str] = re.compile(r"[a-z0-9]+(?:[.\-_][0-9]+)*", re.ASCII)
+_PHRASE_TOKEN_RE: re.Pattern[str] = re.compile(r"[a-z0-9]+(?:[.\-_][a-z0-9]+)*", re.ASCII)
 _CONNECTOR_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9._\-:/]+")
 _INVISIBLE_FILLERS: frozenset[str] = frozenset({"\u3164", "\u115f", "\u1160", "\uffa0"})
 _ISO_AWARE_RE: re.Pattern[str] = re.compile(
@@ -100,7 +100,7 @@ _PAN_SEP = r"[\s\u00a0\-\u2010-\u2015\uff0d]+"
 SECRET_UI_RE: re.Pattern[str] = re.compile(
     r"(?:(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|(?<![A-Za-z0-9])(?i:sk[-_](?:(?:live|test|proj|ant)[-_])?)[A-Za-z0-9_\-+/=]{16,}"
+    r"|(?<![A-Za-z0-9])(?i:sk[\-_\u2010-\u2015\uff0d](?:(?:live|test|proj|ant)[\-_\u2010-\u2015\uff0d])?)[A-Za-z0-9_\-+/=]{16,}"
     r"|AIza[0-9A-Za-z_\-]{35,}"
     r"|(?<![A-Za-z0-9])(?i:bearer|basic)\s+[A-Za-z0-9._\-+/=~]{16,}"
     rf"|(?<!\d)\d{{4}}(?:{_PAN_SEP}\d{{4}}){{3}}(?:{_PAN_SEP}\d{{1,3}})?(?!\d)"
@@ -227,14 +227,19 @@ def gate_scheduled_action(
     scheduled_iso: str,
     owner_confirmed: bool,
 ) -> dict[str, Any]:
-    valid_id = isinstance(action_id, str) and bool(_strip_invisible(action_id).strip())
+    raw_id = action_id.strip() if isinstance(action_id, str) else ""
+    has_hidden = any(
+        ch in _INVISIBLE_FILLERS or unicodedata.category(ch) in ("Cf", "Cc")
+        for ch in raw_id
+    )
+    valid_id = bool(raw_id) and not has_hidden and bool(_strip_invisible(raw_id).strip())
     if (
         not valid_id
         or not isinstance(scheduled_iso, str)
         or not _is_valid_iso_aware(scheduled_iso)
     ):
         return {
-            "action_id": action_id.strip() if valid_id else None,
+            "action_id": raw_id if valid_id else None,
             "scheduled_iso": None,
             "status": "INVALID_SCHEDULED_ACTION",
             "execute": False,

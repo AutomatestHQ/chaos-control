@@ -241,6 +241,8 @@ def read_regular_file(path: str | Path, limit: int = 65536, *, missing_ok: bool 
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise ValueError("limit must be a non-negative integer")
     target = Path(path)
+    if os.name == "nt" and is_link_or_junction(target):
+        return None
     open_flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
         fd = os.open(target, open_flags)

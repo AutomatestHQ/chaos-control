@@ -182,6 +182,9 @@ public final class ChaosRelayService extends Service {
         }
         if (ACTION_SYNC_SCREEN_WAKE.equals(action)) {
             screenWakePolicy.onSettingChanged(ChaosConfigStore.get(this).keepScreenAwakeDuringSession());
+            if (!reconnectState.isRunning()) {
+                stopSelf(startId);
+            }
             return START_NOT_STICKY;
         }
 
@@ -421,7 +424,11 @@ public final class ChaosRelayService extends Service {
 
             if (SealedConfig.SEALED_MODE && envV3 == null && envV2 == null) {
                 if ("stop_bg".equals(payload.optString("cmd", ""))) {
-                    return mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+                    try {
+                        return mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+                    } finally {
+                        screenWakePolicy.onSessionEnd("stop_bg");
+                    }
                 }
                 mgr.appendLog("BLOCKED unencrypted RPC in SEALED_MODE.");
                 return new JSONObject()
@@ -536,19 +543,19 @@ public final class ChaosRelayService extends Service {
         if ("start_bg".equals(cmd)) {
             screenWakePolicy.onSessionStart("start_bg", keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
         } else if (!isTeardown && !"ping".equals(cmd) && !"device.capabilities".equals(cmd) && !"device.guide".equals(cmd)) {
-            if (!screenWakePolicy.onSessionActivity(keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS)) {
-                screenWakePolicy.onSessionStart("rpc:" + cmd, keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
-            }
+            // Refresh an already-active session hold without acquiring a fresh 15-min hold on standalone reads.
+            screenWakePolicy.onSessionActivity(keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
         }
         if ("device.capabilities".equals(cmd)) {
             normalized.put("keep_screen_awake_during_session", keepAwakeEnabled);
             normalized.put("screen_wake_hold_active", screenWakePolicy.isHoldActive(nowMs));
         }
-        JSONObject rawRes;
+        JSONObject rawRes = null;
         try {
             rawRes = mgr.executeRpc(normalized);
         } finally {
-            if (isTeardown || "stop_bg".equals(cmd)) {
+            if (isTeardown || "stop_bg".equals(cmd)
+                    || ("start_bg".equals(cmd) && (rawRes == null || !rawRes.optBoolean("ok", false)))) {
                 screenWakePolicy.onSessionEnd("stop_bg");
             }
         }

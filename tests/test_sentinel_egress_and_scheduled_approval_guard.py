@@ -307,8 +307,8 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         self.assertEqual(epic_a["meta"]["nested"], [1, 2])
 
     def test_pdca1_283_p3_hardening(self):
-        # 1. Cf-only / invisible-filler action_id rejected in gate_scheduled_action
-        for bad_action_id in ("\u200b", "\u200b\u200c\u2060", "\u3164", " \u202e "):
+        # 1. Cf-only / invisible-filler / mixed-Cf action_id rejected in gate_scheduled_action
+        for bad_action_id in ("\u200b", "\u200b\u200c\u2060", "\u3164", " \u202e ", "a1\u200b", "a\x001"):
             res = mod.gate_scheduled_action(
                 action_id=bad_action_id,
                 scheduled_iso="2026-12-28T10:00:00Z",
@@ -331,23 +331,26 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         pan19 = "-".join(("6011", "1111", "1111", "1111", "111"))
         sk_b64 = "sk" + "-" + "live-0123456789abcdef+/=TAIL"
         sk_upper = "SK" + "-" + "LIVE-0123456789ABCDEF"
+        sk_uhyphen = "sk\u2010live\u20100123456789abcdef"
         aiza_long = "AIza" + "0123456789abcdef0123456789abcdef012EXTRA99"
         bidi_prefix = "\u2066\u0645\u0631\u062d\u0628\u0627\u200f\u2069"
         zwj_emoji = "\U0001f468\u200d\U0001f469\u200d\U0001f467"
-        sample = f"{bidi_prefix} {zwj_emoji} {pan19} {sk_b64} {sk_upper} {aiza_long} caf\u00e9"
+        sample = f"{bidi_prefix} {zwj_emoji} {pan19} {sk_b64} {sk_upper} {sk_uhyphen} {aiza_long} caf\u00e9"
         red = mod.redact_blind_vault_and_payment_tokens(sample)
-        self.assertEqual(red["redactions"], 4)
+        self.assertEqual(red["redactions"], 5)
         for leaked in ("6011", "-111", "TAIL", "0123456789ABCDEF", "EXTRA99"):
             self.assertNotIn(leaked, red["redacted_text"])
         self.assertIn(bidi_prefix, red["redacted_text"])
         self.assertIn(zwj_emoji, red["redacted_text"])
         self.assertIn("caf\u00e9", red["redacted_text"])
 
-        # 4. PR 2 vs PR 2.0 / PR 2-1 boundaries and "other" deictic even with matching candidate
+        # 4. PR 2 vs PR 2.0 / PR 2-1 / PR 2-rc1 / PR 2.a boundaries and "other" deictic
         for phrase, cands in (
             ("PR 2", [{"name": "PR 2.0"}]),
             ("PR 2", [{"name": "PR 2-1"}]),
             ("PR 2", [{"name": "PR 2_1"}]),
+            ("PR 2", [{"name": "PR 2-rc1"}]),
+            ("PR 2", [{"name": "PR 2.a"}]),
             ("other", [{"name": "other"}]),
             ("the other", [{"name": "the other"}]),
             ("another", [{"name": "another"}]),

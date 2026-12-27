@@ -134,6 +134,19 @@ class BatchLeaseForwarding279Tests(unittest.TestCase):
             step_only = {k: v for k, v in step_payload.items() if k not in ("campaign_lease", "phase")}
             self.assertEqual(sl["steps_sha256"], relay._canonical_steps_sha256_fallback([step_only]))
 
+    def test_attach_forwarded_step_lease_rejects_empty_campaign_id_or_bad_wave(self) -> None:
+        bad_cid_lease = _make_lease([{"cmd": "clipboard.set", "text": "x"}], campaign_id="   ")
+        with self.assertRaises(ValueError):
+            relay._attach_forwarded_step_lease(
+                {"cmd": "clipboard.set", "text": "x"}, bad_cid_lease, step_tag="s0"
+            )
+        bad_wave_lease = _make_lease([{"cmd": "clipboard.set", "text": "x"}], campaign_id="ok-cid")
+        bad_wave_lease["wave_index"] = True
+        with self.assertRaises(ValueError):
+            relay._attach_forwarded_step_lease(
+                {"cmd": "clipboard.set", "text": "x"}, bad_wave_lease, step_tag="s0"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

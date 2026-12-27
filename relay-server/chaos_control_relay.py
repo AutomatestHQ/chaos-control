@@ -3958,7 +3958,11 @@ def _attach_forwarded_step_lease(
         else _canonical_steps_sha256_fallback([step_only])
     )
     parent_cid = str(campaign_lease.get("campaign_id") or "").strip()
-    parent_wave = campaign_lease.get("wave_index", 0)
+    if not parent_cid:
+        raise ValueError("CAMPAIGN_LEASE_INVALID: campaign_id is required for /batch lease forwarding")
+    parent_wave = _require_strict_int(campaign_lease.get("wave_index", 0), "campaign_lease.wave_index")
+    if parent_wave < 0:
+        raise ValueError("CAMPAIGN_LEASE_INVALID: wave_index must be non-negative")
     suffix = f":w{parent_wave}:{step_tag}"
     if len(parent_cid) + len(suffix) <= 128:
         step_cid = f"{parent_cid}{suffix}"

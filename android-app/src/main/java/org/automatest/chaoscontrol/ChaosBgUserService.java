@@ -565,19 +565,34 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int displayId = resolveTargetDisplayId(req);
                 String chromeAction = req.optString("chrome_action", "").trim().toLowerCase(Locale.ROOT);
                 boolean reloadOnly = req.optBoolean("reload", false) || "reload".equals(chromeAction);
-                if (reloadOnly) {
-                    pulseIfManaged(displayId);
-                    injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_F5, 0);
-                    return attachPostStateIfRequested(
-                            new JSONObject()
-                                    .put("ok", true)
-                                    .put("cmd", cmd)
-                                    .put("display_id", displayId)
-                                    .put("chrome_action", "reload")
-                                    .put("reused_active_tab", true),
-                            req, displayId, ownerPolicy);
-                }
-                if (!chromeAction.isEmpty()) {
+                if (reloadOnly || !chromeAction.isEmpty()) {
+                    if (!ownerPolicy.blockedPackages().isEmpty()) {
+                        Set<String> visPkgs = queryVisiblePackagesOnDisplay(displayId);
+                        if (visPkgs == null || visPkgs.isEmpty() || ownerPolicy.blocksAny(visPkgs)) {
+                            return errWithCode(cmd, "BLOCKED_APP_TARGET",
+                                    "Chrome VD action denied while owner-blocked or unknown package is visible.");
+                        }
+                    }
+                    String fgPkg = queryForegroundPackageOnDisplay(displayId);
+                    if (!ChromeVirtualDisplayHelper.isChromePackage(fgPkg)) {
+                        return errWithCode(cmd, "CHROME_NOT_FOREGROUND",
+                                "Chrome VD action requires Chrome in foreground on display " + displayId);
+                    }
+                    if (reloadOnly) {
+                        pulseIfManaged(displayId);
+                        boolean okReload = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_F5, 0);
+                        if (!okReload) {
+                            return errWithCode(cmd, "KEY_INJECT_FAILED", "Failed to dispatch F5 reload on display " + displayId);
+                        }
+                        return attachPostStateIfRequested(
+                                new JSONObject()
+                                        .put("ok", true)
+                                        .put("cmd", cmd)
+                                        .put("display_id", displayId)
+                                        .put("chrome_action", "reload")
+                                        .put("reused_active_tab", true),
+                                req, displayId, ownerPolicy);
+                    }
                     JSONObject actRes = executeChromeVirtualDisplayAction(displayId, chromeAction);
                     return attachPostStateIfRequested(actRes, req, displayId, ownerPolicy);
                 }
@@ -619,7 +634,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 boolean reuseActiveTab = req.optBoolean("reuse_active_tab", false)
                         || req.optBoolean("in_tab", false);
                 boolean inTabAddressBar = req.optBoolean("in_tab_address_bar", false);
-                if (reuseActiveTab && ChromeVirtualDisplayHelper.isHttpOrHttpsUri(uri)) {
+                if (reuseActiveTab && ChromeVirtualDisplayHelper.isHttpOrHttpsUri(uri)
+                        && (pkg.isEmpty() || ChromeVirtualDisplayHelper.isChromePackage(pkg))) {
                     String fgPkg = queryForegroundPackageOnDisplay(displayId);
                     if (inTabAddressBar && ChromeVirtualDisplayHelper.isChromePackage(fgPkg)) {
                         pulseIfManaged(displayId);
@@ -809,6 +825,13 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (!req.has("text") || !(req.opt("text") instanceof String)) {
                     return errWithCode(cmd, "PAYLOAD_INVALID", "clipboard.set requires string 'text'.");
                 }
+                if (!ownerPolicy.blockedPackages().isEmpty()) {
+                    Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
+                    if (mainVis == null || ownerPolicy.blocksAny(mainVis)) {
+                        return errWithCode(cmd, "BLOCKED_APP_VISIBLE",
+                                "clipboard.set denied while owner-blocked or unknown app is visible on Display 0.");
+                    }
+                }
                 String text = req.getString("text");
                 if (text.length() > ShaftMcpMobileAdapter.MAX_CLIPBOARD_TEXT_LENGTH) {
                     return errWithCode(cmd, "PAYLOAD_INVALID",
@@ -864,29 +887,73 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
             case "key": {
                 int displayId = resolveTargetDisplayId(req);
-                int delayMs = Math.max(0, Math.min(250, req.optInt("repeat_delay_ms", 15)));
+                Long parsedDelay = req.has("repeat_delay_ms")
+                        ? SwipeValidator.parseStrictIntegralLongOrNull(req.opt("repeat_delay_ms"), false)
+                        : Long.valueOf(15L);
+                if (parsedDelay == null || parsedDelay < 0L || parsedDelay > 250L) {
+                    return errWithCode(cmd, "PAYLOAD_INVALID", "key repeat_delay_ms must be an integer in [0, 250]");
+                }
+                int delayMs = parsedDelay.intValue();
+                boolean forbidRootBack = req.optBoolean("forbid_root_back", false);
                 JSONArray sequence = req.optJSONArray("sequence");
                 if (sequence != null) {
                     if (sequence.length() == 0 || sequence.length() > ShaftMcpMobileAdapter.MAX_KEY_SEQUENCE_STEPS) {
                         return errWithCode(cmd, "PAYLOAD_INVALID",
                                 "key sequence length must be in [1, " + ShaftMcpMobileAdapter.MAX_KEY_SEQUENCE_STEPS + "]");
                     }
-                    pulseIfManaged(displayId);
-                    int totalDispatched = 0;
+                    // Pre-validate every step before dispatching step 0 (atomic validation).
+                    List<int[]> plan = new ArrayList<>(sequence.length());
+                    int totalPlanned = 0;
                     for (int i = 0; i < sequence.length(); i++) {
-                        JSONObject item = sequence.getJSONObject(i);
-                        int itemRepeat = item.optInt("repeat", 1);
-                        if (itemRepeat < 1 || itemRepeat > ShaftMcpMobileAdapter.MAX_KEY_REPEAT
-                                || totalDispatched + itemRepeat > ShaftMcpMobileAdapter.MAX_KEY_REPEAT) {
+                        JSONObject item = sequence.optJSONObject(i);
+                        if (item == null) {
+                            return errWithCode(cmd, "PAYLOAD_INVALID", "key sequence[" + i + "] must be a JSON object");
+                        }
+                        Long parsedRep = item.has("repeat")
+                                ? SwipeValidator.parseStrictIntegralLongOrNull(item.opt("repeat"), false)
+                                : Long.valueOf(1L);
+                        if (parsedRep == null || parsedRep < 1L || parsedRep > ShaftMcpMobileAdapter.MAX_KEY_REPEAT
+                                || totalPlanned + parsedRep > ShaftMcpMobileAdapter.MAX_KEY_REPEAT) {
                             return errWithCode(cmd, "PAYLOAD_INVALID",
                                     "Total key strokes exceed cap " + ShaftMcpMobileAdapter.MAX_KEY_REPEAT);
                         }
-                        JSONObject stepErr = dispatchSingleOrRepeatedKey(displayId, item, itemRepeat, delayMs);
-                        if (stepErr != null) {
-                            return stepErr;
+                        boolean itemSelAll = item.optBoolean("select_all", false);
+                        String rawKey = itemSelAll
+                                ? "SELECT_ALL"
+                                : item.optString("keycode", item.optString("key", "")).trim().toUpperCase(Locale.ROOT);
+                        if (rawKey.isEmpty()) {
+                            return errWithCode(cmd, "PAYLOAD_INVALID", "key sequence[" + i + "] missing keycode.");
                         }
-                        totalDispatched += itemRepeat;
-                        if (delayMs > 0 && i + 1 < sequence.length()) {
+                        String code = "SELECT_ALL".equals(rawKey)
+                                ? String.valueOf(KeyEvent.KEYCODE_A)
+                                : mapKeyCode(rawKey);
+                        if (displayId != 0 && "3".equals(code)) {
+                            return err("HOME has no launcher on an isolated background VirtualDisplay; use launch <package>.");
+                        }
+                        if ("4".equals(code) && (forbidRootBack || item.optBoolean("forbid_root_back", false))) {
+                            if (isRootActivityOnDisplay(displayId)) {
+                                return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
+                            }
+                        }
+                        int metaState = parseKeyModifiersMetaState(item, itemSelAll || "SELECT_ALL".equals(rawKey));
+                        plan.add(new int[]{Integer.parseInt(code), metaState, parsedRep.intValue()});
+                        totalPlanned += parsedRep.intValue();
+                    }
+                    pulseIfManaged(displayId);
+                    int totalDispatched = 0;
+                    for (int i = 0; i < plan.size(); i++) {
+                        int[] entry = plan.get(i);
+                        for (int r = 0; r < entry[2]; r++) {
+                            if (!injectKeyWithModifiers(displayId, entry[0], entry[1])) {
+                                return errWithCode(cmd, "KEY_INJECT_FAILED",
+                                        "Key injection failed at sequence[" + i + "] on display " + displayId);
+                            }
+                            totalDispatched++;
+                            if (delayMs > 0 && r + 1 < entry[2]) {
+                                Thread.sleep(delayMs);
+                            }
+                        }
+                        if (delayMs > 0 && i + 1 < plan.size()) {
                             Thread.sleep(delayMs);
                         }
                     }
@@ -894,15 +961,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             new JSONObject()
                                     .put("ok", true)
                                     .put("display_id", displayId)
-                                    .put("sequence_steps", sequence.length())
+                                    .put("sequence_steps", plan.size())
                                     .put("strokes_dispatched", totalDispatched),
                             req, displayId, ownerPolicy);
                 }
-                int repeat = req.optInt("repeat", 1);
-                if (repeat < 1 || repeat > ShaftMcpMobileAdapter.MAX_KEY_REPEAT) {
+                Long parsedRepeat = req.has("repeat")
+                        ? SwipeValidator.parseStrictIntegralLongOrNull(req.opt("repeat"), false)
+                        : Long.valueOf(1L);
+                if (parsedRepeat == null || parsedRepeat < 1L || parsedRepeat > ShaftMcpMobileAdapter.MAX_KEY_REPEAT) {
                     return errWithCode(cmd, "PAYLOAD_INVALID",
                             "key repeat must be in [1, " + ShaftMcpMobileAdapter.MAX_KEY_REPEAT + "]");
                 }
+                int repeat = parsedRepeat.intValue();
                 boolean selectAll = req.optBoolean("select_all", false);
                 String rawKey = selectAll
                         ? "SELECT_ALL"
@@ -914,22 +984,16 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (displayId != 0 && "3".equals(code)) {
                     return err("HOME has no launcher on an isolated background VirtualDisplay; use launch <package>.");
                 }
-                if ("4".equals(code) && req.optBoolean("forbid_root_back", false)) {
-                    String fg = queryForegroundPackageOnDisplay(displayId);
-                    String fgLow = fg == null ? "" : fg.trim().toLowerCase(Locale.ROOT);
-                    Set<String> dynLaunchers = queryLauncherPackages();
-                    boolean isHome = dynLaunchers.isEmpty()
-                            ? isLauncherPackage(fgLow)
-                            : isLauncherPackage(fgLow, dynLaunchers);
-                    if (fgLow.isEmpty() || isHome || "com.android.systemui".equals(fgLow)) {
-                        return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
-                    }
+                if ("4".equals(code) && forbidRootBack && isRootActivityOnDisplay(displayId)) {
+                    return err("ROOT_BACK_FORBIDDEN: BACK rejected at root activity on display " + displayId);
                 }
                 int metaState = parseKeyModifiersMetaState(req, selectAll || "SELECT_ALL".equals(rawKey));
                 int keyCodeInt = Integer.parseInt(code);
                 pulseIfManaged(displayId);
                 for (int r = 0; r < repeat; r++) {
-                    injectKeyWithModifiers(displayId, keyCodeInt, metaState);
+                    if (!injectKeyWithModifiers(displayId, keyCodeInt, metaState)) {
+                        return errWithCode(cmd, "KEY_INJECT_FAILED", "Key injection failed on display " + displayId);
+                    }
                     if (delayMs > 0 && r + 1 < repeat) {
                         Thread.sleep(delayMs);
                     }
@@ -2054,8 +2118,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (!clean.matches("^\\d{1,4}$")) {
                     throw new IllegalArgumentException("Unsupported keycode: " + name);
                 }
-                return clean;
+                return String.valueOf(Integer.parseInt(clean));
         }
+    }
+
+    private boolean isRootActivityOnDisplay(int displayId) {
+        String fg = queryForegroundPackageOnDisplay(displayId);
+        String fgLow = fg == null ? "" : fg.trim().toLowerCase(Locale.ROOT);
+        Set<String> dynLaunchers = queryLauncherPackages();
+        boolean isHome = dynLaunchers.isEmpty()
+                ? isLauncherPackage(fgLow)
+                : isLauncherPackage(fgLow, dynLaunchers);
+        return fgLow.isEmpty() || isHome || "com.android.systemui".equals(fgLow);
     }
 
     private static int parseKeyModifiersMetaState(JSONObject obj, boolean forceCtrl) {
@@ -2096,42 +2170,19 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return meta;
     }
 
-    private JSONObject dispatchSingleOrRepeatedKey(
-            int displayId,
-            JSONObject item,
-            int repeat,
-            int delayMs
-    ) throws Exception {
-        boolean selectAll = item.optBoolean("select_all", false);
-        String rawKey = selectAll
-                ? "SELECT_ALL"
-                : item.optString("keycode", item.optString("key", "")).trim().toUpperCase(Locale.ROOT);
-        if (rawKey.isEmpty()) {
-            return errWithCode("key", "PAYLOAD_INVALID", "key sequence item missing keycode.");
-        }
-        String code = "SELECT_ALL".equals(rawKey) ? String.valueOf(KeyEvent.KEYCODE_A) : mapKeyCode(rawKey);
-        if (displayId != 0 && "3".equals(code)) {
-            return err("HOME has no launcher on an isolated background VirtualDisplay; use launch <package>.");
-        }
-        int metaState = parseKeyModifiersMetaState(item, selectAll || "SELECT_ALL".equals(rawKey));
-        int keyCodeInt = Integer.parseInt(code);
-        for (int r = 0; r < repeat; r++) {
-            injectKeyWithModifiers(displayId, keyCodeInt, metaState);
-            if (delayMs > 0 && r + 1 < repeat) {
-                Thread.sleep(delayMs);
-            }
-        }
-        return null;
-    }
-
-    private void injectKeyWithModifiers(int displayId, int keyCode, int metaState) throws Exception {
+    private boolean injectKeyWithModifiers(int displayId, int keyCode, int metaState) throws Exception {
         if (metaState == 0) {
-            execProcess(Arrays.asList(
+            ProcResult pr = execProcessResult(Arrays.asList(
                     "/system/bin/input", "-d", String.valueOf(displayId), "keyevent", String.valueOf(keyCode)), 6_000L);
-            return;
+            return !pr.timedOut && pr.exitCode == 0;
         }
-        if (tryInjectKeyEventViaInputManager(displayId, keyCode, metaState)) {
-            return;
+        int imStatus = tryInjectKeyEventViaInputManager(displayId, keyCode, metaState);
+        if (imStatus == 1) {
+            return true;
+        }
+        if (imStatus == -1) {
+            // ACTION_DOWN already reached InputManager; never double-inject via shell fallback.
+            return false;
         }
         List<String> argv = new ArrayList<>();
         argv.add("/system/bin/input");
@@ -2143,16 +2194,38 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         if ((metaState & KeyEvent.META_ALT_ON) != 0) argv.add(String.valueOf(KeyEvent.KEYCODE_ALT_LEFT));
         if ((metaState & KeyEvent.META_META_ON) != 0) argv.add(String.valueOf(KeyEvent.KEYCODE_META_LEFT));
         argv.add(String.valueOf(keyCode));
-        execProcess(argv, 6_000L);
+        ProcResult pr = execProcessResult(argv, 6_000L);
+        return !pr.timedOut && pr.exitCode == 0;
     }
 
-    private boolean tryInjectKeyEventViaInputManager(int displayId, int keyCode, int metaState) {
-        try {
-            Class<?> imCls = Class.forName("android.hardware.input.InputManager");
-            Object im = imCls.getMethod("getInstance").invoke(null);
-            if (im == null) {
-                return false;
+    /**
+     * Inject a KeyEvent DOWN+UP pair via InputManagerGlobal (API 34+) or InputManager (API 31-33).
+     * Returns 1 on full success, 0 if unavailable before any event was injected, or -1 if DOWN
+     * succeeded and UP failed (after sending a best-effort recovery UP).
+     */
+    private int tryInjectKeyEventViaInputManager(int displayId, int keyCode, int metaState) {
+        Object im = null;
+        Class<?> imCls = null;
+        for (String clsName : new String[]{
+                "android.hardware.input.InputManagerGlobal",
+                "android.hardware.input.InputManager"
+        }) {
+            try {
+                Class<?> candidate = Class.forName(clsName);
+                Object inst = candidate.getMethod("getInstance").invoke(null);
+                if (inst != null) {
+                    imCls = candidate;
+                    im = inst;
+                    break;
+                }
+            } catch (Throwable ignored) {
             }
+        }
+        if (im == null || imCls == null) {
+            return 0;
+        }
+        boolean downSent = false;
+        try {
             Method inject = imCls.getMethod("injectInputEvent", android.view.InputEvent.class, int.class);
             Method setDisplayId = android.view.InputEvent.class.getMethod("setDisplayId", int.class);
             long now = SystemClock.uptimeMillis();
@@ -2163,10 +2236,21 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             setDisplayId.invoke(down, displayId);
             setDisplayId.invoke(up, displayId);
             Object okDown = inject.invoke(im, down, 2);
+            if (!Boolean.TRUE.equals(okDown)) {
+                return 0;
+            }
+            downSent = true;
             Object okUp = inject.invoke(im, up, 2);
-            return Boolean.TRUE.equals(okDown) && Boolean.TRUE.equals(okUp);
+            if (Boolean.TRUE.equals(okUp)) {
+                return 1;
+            }
+            try {
+                inject.invoke(im, up, 0);
+            } catch (Throwable ignored) {
+            }
+            return -1;
         } catch (Throwable ignored) {
-            return false;
+            return downSent ? -1 : 0;
         }
     }
 
@@ -2199,10 +2283,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 return errWithCode("clipboard.set", "CLIPBOARD_UNAVAILABLE", "ClipboardManager unavailable");
             }
             ClipData clip = ClipData.newPlainText("chaos_clipboard", text);
+            boolean sensitiveFlagApplied = false;
             if (sensitive && Build.VERSION.SDK_INT >= 33) {
                 PersistableBundle extras = new PersistableBundle();
                 extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
                 clip.getDescription().setExtras(extras);
+                sensitiveFlagApplied = true;
             }
             cm.setPrimaryClip(clip);
             Object verifiedVal = JSONObject.NULL;
@@ -2226,11 +2312,16 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     .put("chars", text.length())
                     .put("sha256", sha256Hex)
                     .put("sensitive", sensitive)
+                    .put("sensitive_flag_applied", sensitiveFlagApplied)
                     .put("verified", verifiedVal);
         }
     }
 
     private int queryBottomGestureInsetPx(int displayId, int dpi) {
+        if (displayId != 0) {
+            // Isolated VirtualDisplays use their own DPI-scaled gesture inset heuristic rather than Display 0's WindowMetrics.
+            return ChromeVirtualDisplayHelper.defaultBottomGestureInsetPx(dpi);
+        }
         try {
             if (shellCtx != null && Build.VERSION.SDK_INT >= 30) {
                 WindowManager wm = (WindowManager) shellCtx.getSystemService(Context.WINDOW_SERVICE);
@@ -2251,16 +2342,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private boolean navigateActiveChromeTabViaAddressBar(int displayId, String uri) {
         try {
-            injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_L,
-                    KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+            if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_L,
+                    KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON)) {
+                return false;
+            }
             Thread.sleep(100L);
-            JSONObject pasteRes = pasteViaClipboardKeyChord(displayId, uri, true, false, true);
+            boolean uriSensitive = TextInsertPolicy.containsSensitive(uri);
+            JSONObject pasteRes = pasteViaClipboardKeyChord(displayId, uri, true, uriSensitive, true);
             if (!pasteRes.optBoolean("ok", false)) {
                 return false;
             }
             Thread.sleep(80L);
-            injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
-            return true;
+            return injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
         } catch (Throwable ignored) {
             return false;
         }
@@ -2905,19 +2998,29 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             if (deviceLocked) {
                 return errWithCode("ui.paste_text", "DEVICE_LOCKED", CLIPBOARD_ACCESS_REFUSED_REASON);
             }
+            boolean canRead = canReadClipboardOp(shellCtx);
+            if (preserveClipboard && !canSafelyOverwriteClipboard(deviceLocked, canRead, false, true)) {
+                return errWithCode("ui.paste_text", "CLIPBOARD_PRESERVE_UNAVAILABLE", CLIPBOARD_ACCESS_REFUSED_REASON);
+            }
             ClipboardManager cm = (ClipboardManager) shellCtx.getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm == null) {
                 return errWithCode("ui.paste_text", "CLIPBOARD_UNAVAILABLE", "ClipboardManager unavailable");
             }
             boolean hadPrev = false;
+            boolean readOk = false;
             ClipData prev = null;
-            if (preserveClipboard && canReadClipboardOp(shellCtx)) {
+            if (preserveClipboard) {
                 try {
                     hadPrev = cm.hasPrimaryClip();
                     prev = hadPrev ? cm.getPrimaryClip() : null;
+                    readOk = !hadPrev || prev != null;
                 } catch (Throwable ignored) {
-                    hadPrev = false;
-                    prev = null;
+                    return errWithCode("ui.paste_text", "CLIPBOARD_PRESERVE_UNAVAILABLE",
+                            "Existing clipboard unreadable; refusing destructive paste");
+                }
+                if (!canSafelyOverwriteClipboard(deviceLocked, canRead, hadPrev, readOk)) {
+                    return errWithCode("ui.paste_text", "CLIPBOARD_PRESERVE_UNAVAILABLE",
+                            "Existing clipboard unreadable; refusing destructive paste");
                 }
             }
             boolean attemptedWrite = false;
@@ -2931,17 +3034,25 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 attemptedWrite = true;
                 cm.setPrimaryClip(clip);
                 if (selectAllFirst) {
-                    injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_A,
-                            KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+                    if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_A,
+                            KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON)) {
+                        return errWithCode("ui.paste_text", "KEY_INJECT_FAILED",
+                                "Failed to dispatch Ctrl+A select-all before paste on display " + displayId);
+                    }
                     Thread.sleep(80L);
                 }
-                injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_PASTE, 0);
+                if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_PASTE, 0)) {
+                    return errWithCode("ui.paste_text", "KEY_INJECT_FAILED",
+                            "Failed to dispatch KEYCODE_PASTE on display " + displayId);
+                }
                 Thread.sleep(220L);
+                // Without an accessible target node to read back DOM text, stay honest: UNKNOWN_NO_RETRY.
                 return new JSONObject()
                         .put("ok", true)
                         .put("typed", true)
-                        .put("committed", true)
-                        .put("outcome", "committed_key_paste")
+                        .put("committed", false)
+                        .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
+                        .put("verified", JSONObject.NULL)
                         .put("stage", "paste")
                         .put("method", "clipboard_key_paste")
                         .put("select_all", selectAllFirst)
@@ -2953,7 +3064,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 return errWithCode("ui.paste_text", "CLIPBOARD_PASTE_FAILED",
                         "Clipboard key paste failed: " + t.getClass().getSimpleName());
             } finally {
-                if (attemptedWrite && preserveClipboard) {
+                if (attemptedWrite && preserveClipboard && readOk) {
                     if (hadPrev && prev != null) {
                         try {
                             cm.setPrimaryClip(prev);
@@ -3006,12 +3117,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
             if (target == null) {
                 if (preferPaste && fallbackKeyPaste) {
-                    boolean isSensitiveFallback = TextInsertPolicy.containsSensitive(text);
+                    // Conservatively mark clipboard sensitive when no accessibility node can confirm non-password focus.
                     JSONObject keyPasteRes = pasteViaClipboardKeyChord(
-                            displayId, text, replaceAll, isSensitiveFallback, preserveClipboard);
+                            displayId, text, replaceAll, true, preserveClipboard);
                     if (keyPasteRes.optBoolean("ok", false) && submit) {
-                        injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
-                        keyPasteRes.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", true);
+                        boolean enterOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
+                        keyPasteRes.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", enterOk);
                     }
                     return keyPasteRes;
                 }
@@ -3081,11 +3192,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         JSONObject kp = pasteViaClipboardKeyChord(
                                 displayId, text, replaceAll, isSensitive, preserveClipboard);
                         if (kp.optBoolean("ok", false)) {
-                            if (submit) {
-                                injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
-                                kp.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", true);
-                            }
-                            return kp;
+                            inserted = true;
+                            usedMethod = "clipboard_key_paste";
+                            break;
                         }
                     }
                     pasteFailReason = pr.reason;

@@ -1153,13 +1153,9 @@ public final class ChaosEnvelopeVerifier {
 
     private void recordCompletedCampaignLocked(String cid, long expiresAtMs) {
         completedCampaignReplayCache.remove(cid);
-        while (completedCampaignReplayCache.size() >= COMPLETED_CAMPAIGN_REPLAY_CAPACITY) {
-            java.util.Iterator<String> oldest = completedCampaignReplayCache.keySet().iterator();
-            if (!oldest.hasNext()) {
-                break;
-            }
-            oldest.next();
-            oldest.remove();
+        if (completedCampaignReplayCache.size() >= COMPLETED_CAMPAIGN_REPLAY_CAPACITY) {
+            // Fail closed: never silently evict unexpired completed leases within their TTL window.
+            throw new SecurityException("APPROVAL_BUDGET_EXCEEDED: completed campaign replay capacity reached");
         }
         completedCampaignReplayCache.put(cid, expiresAtMs);
     }
@@ -1243,6 +1239,13 @@ public final class ChaosEnvelopeVerifier {
     }
 
     public void verifyCampaignLeaseOnly(Map<String, Object> leaseMap, String payloadStepsSha256, long nowMs) {
+        if (leaseMap == null) {
+            throw new SecurityException("CAMPAIGN_LEASE_INVALID: missing campaign_lease");
+        }
+        String leaseStepsSha = strVal(leaseMap.get("steps_sha256"), "").trim().toLowerCase(Locale.ROOT);
+        if (payloadStepsSha256 != null && !payloadStepsSha256.isEmpty() && leaseStepsSha.isEmpty()) {
+            throw new SecurityException("STEPS_DIGEST_MISMATCH: campaign_lease missing steps_sha256");
+        }
         synchronized (replayLock) {
             registerOrVerifyCampaignLeaseLocked(leaseMap, payloadStepsSha256 == null ? "" : payloadStepsSha256, nowMs);
         }
