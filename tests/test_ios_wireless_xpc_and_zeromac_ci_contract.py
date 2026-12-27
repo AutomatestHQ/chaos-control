@@ -58,6 +58,12 @@ class IosWirelessXpcAndZeroMacCiContractTests(unittest.TestCase):
                 device_udid="00008130-001A2B3C4D5E6F70",
                 tunnel_tool_name="custom-wrapper",
             )
+        with self.assertRaises(ValueError):
+            iwx.build_tier2_wireless_tunnel_plan(
+                host_platform="linux",
+                device_udid="00008130-001A2B3C4D5E6F70",
+                wda_runner_bundle_id="-evil.--bad",
+            )
 
     def test_redacts_excluded_ios_password_manager_bundles(self) -> None:
         red = iwx.filter_tier2_ios_observation("com.apple.Passwords", [{"label": "secret"}])

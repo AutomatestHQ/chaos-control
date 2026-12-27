@@ -27,7 +27,9 @@ DEFAULT_EXCLUDED_IOS_BUNDLE_IDS: frozenset[str] = frozenset(
 FIREWALLED_GPL_TOOLS: frozenset[str] = frozenset({"pymobiledevice3", "libimobiledevice", "ideviceinstaller"})
 _ALLOWED_DARWIN_TOOLS: frozenset[str] = frozenset({"go-ios", "remoted", "devicectl", "xcrun"})
 _SAFE_UDID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$|^[0-9A-Fa-f]{40}$")
-_SAFE_BUNDLE_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+_SAFE_BUNDLE_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$"
+)
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _APPLE_CALVER_RE = re.compile(r"^[1-9]\d*\.\d{8}\.(?:0|[1-9]\d*)$")
 

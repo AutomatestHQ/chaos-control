@@ -38,8 +38,11 @@ def verify_release_meta_file(path: Path) -> dict[str, Any]:
     if not isinstance(tag, str) or tag != f"v{ver}":
         raise ValueError(f"release_tag missing or mismatch for {ver}: {tag!r}")
     sha = data.get("commit_sha")
-    if not isinstance(sha, str) or not version_resolver.COMMIT_SHA_RE.fullmatch(sha.strip().lower()):
-        raise ValueError(f"Missing or invalid commit_sha in RELEASE_META.json: {sha!r}")
+    if not isinstance(sha, str) or not version_resolver.COMMIT_SHA_RE.fullmatch(sha):
+        raise ValueError(f"Missing or invalid canonical commit_sha in RELEASE_META.json: {sha!r}")
+    schema_ver = data.get("schema_version")
+    if isinstance(schema_ver, bool) or schema_ver != 1:
+        raise ValueError(f"Invalid or missing schema_version in RELEASE_META.json: {schema_ver!r}")
     return data
 
 

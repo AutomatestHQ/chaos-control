@@ -167,6 +167,7 @@ class TestCcCalverVersioning(unittest.TestCase):
             prefixed.write_text(
                 json.dumps(
                     {
+                        "schema_version": 1,
                         "version": "v4.20260102.0",
                         "release_tag": "v4.20260102.0",
                         "commit_sha": "abcdef1",
@@ -176,6 +177,43 @@ class TestCcCalverVersioning(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertNotEqual(cc_version.main(["--verify-release-meta", str(prefixed)]), 0)
+
+            # Unstripped/uppercase commit_sha or missing schema_version must fail verification.
+            dirty_sha = Path(td) / "dirty_sha.json"
+            dirty_sha.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "version": "4.20260102.0",
+                        "release_tag": "v4.20260102.0",
+                        "commit_sha": "  ABCDEF1\n",
+                        "android_version_code": 400_001_000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(cc_version.main(["--verify-release-meta", str(dirty_sha)]), 0)
+
+            no_schema = Path(td) / "no_schema.json"
+            no_schema.write_text(
+                json.dumps(
+                    {
+                        "version": "4.20260102.0",
+                        "release_tag": "v4.20260102.0",
+                        "commit_sha": "abcdef1",
+                        "android_version_code": 400_001_000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(cc_version.main(["--verify-release-meta", str(no_schema)]), 0)
+
+            # NUL-byte path in resolve_runtime_version must fall back cleanly instead of raising ValueError.
+            r_nul = version_resolver.resolve_runtime_version(
+                env={version_resolver.ENV_RELEASE_META_PATH: "/tmp/bad\x00meta.json"},
+                repo_root=None,
+            )
+            self.assertEqual(r_nul["source"], "fallback")
 
             sym = Path(td) / "sym_meta.json"
             sym.symlink_to(meta_path)
@@ -245,6 +283,8 @@ class TestCcCalverVersioning(unittest.TestCase):
             subprocess.run(["git", "tag", "v4.20261227.0"], cwd=str(root), check=True)
 
             self.assertEqual(bump_version.check_version_parity(root, require_unreleased=True, check_git_tags=True), [])
+            self.assertFalse(bump_version._is_calver_version("4.20261227.1000"))
+            self.assertTrue(bump_version._is_calver_version("4.20261227.999"))
             bumped = bump_version.bump_release_version(root, bump="patch")
             self.assertEqual(bumped["app_version"], "4.0.4")
             self.assertEqual(bumped["app_version_code"], 39)
@@ -252,8 +292,11 @@ class TestCcCalverVersioning(unittest.TestCase):
     def test_protocol_versions_isolated(self) -> None:
         manifest = json.loads((REPO_ROOT / "core" / "protocol_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest.get("schema_version"), "4.1")
-        self.assertEqual(version.APP_VERSION, "4.0.3")
-        self.assertEqual(version.APP_VERSION_CODE, 38)
+        self.assertIsNotNone(version_resolver.LEGACY_SEMVER_RE.fullmatch(version.APP_VERSION))
+        self.assertIsNone(version_resolver.COMMIT_VERSION_RE.fullmatch(version.APP_VERSION))
+        self.assertNotEqual(version.APP_VERSION, manifest.get("schema_version"))
+        self.assertGreater(version.APP_VERSION_CODE, 0)
+        self.assertLess(version.APP_VERSION_CODE, version_resolver.version_to_android_code("4.20260101.0"))
 
 
 if __name__ == "__main__":

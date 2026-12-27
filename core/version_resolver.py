@@ -13,10 +13,10 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 from typing import Any, Mapping
 
+from core import safe_fs
 from core.version import APP_VERSION, APP_VERSION_CODE
 
 MAJOR = 4
@@ -31,9 +31,6 @@ ENV_RELEASE_META_PATH = "CHAOS_CONTROL_RELEASE_META_PATH"
 COMMIT_VERSION_RE = re.compile(r"^(?P<major>[1-9]\d*)\.(?P<date>\d{8})\.(?P<index>0|[1-9]\d*)$")
 LEGACY_SEMVER_RE = re.compile(r"^(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
 def _strip_optional_v_prefix(raw: str) -> str:
@@ -184,28 +181,13 @@ def derive_from_git(
 
 def _read_regular_json_nofollow(path: Path, max_bytes: int = 65_536) -> dict[str, Any] | None:
     try:
-        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-            return None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(max_bytes + 1)
-        if len(raw) > max_bytes:
+        raw = safe_fs.read_regular_file(path, limit=max_bytes)
+        if raw is None:
             return None
         data = json.loads(raw.decode("utf-8"))
         return data if isinstance(data, dict) else None
     except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def resolve_runtime_version(

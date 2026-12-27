@@ -31,7 +31,9 @@ MIN_TRACKED_TAG = (3, 2, 0)
 def _is_calver_version(raw: str) -> bool:
     if not isinstance(raw, str) or not CALVER_TAG_RE.fullmatch(raw):
         return False
-    date_part = raw.split(".")[1]
+    _, date_part, idx_part = raw.split(".")
+    if int(idx_part) > 999:
+        return False
     try:
         from datetime import datetime
 
@@ -433,9 +435,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.derive_from_git or args.write_release_meta is not None:
-        if args.bump or args.set_version or args.check or args.check_unreleased:
+        if args.bump or args.set_version or args.version_code is not None or args.check or args.check_unreleased:
             parser.error(
-                "--derive-from-git/--write-release-meta cannot be combined with --bump/--set/--check/--check-unreleased"
+                "--derive-from-git/--write-release-meta cannot be combined with --bump/--set/--version-code/--check/--check-unreleased"
             )
         if str(REPO_ROOT) not in sys.path:
             sys.path.insert(0, str(REPO_ROOT))
