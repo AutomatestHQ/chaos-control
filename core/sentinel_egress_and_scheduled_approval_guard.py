@@ -33,24 +33,30 @@ _HOMOGLYPH_MAP: dict[int, str] = str.maketrans({
     "\u03bc": "m", "\u03c4": "t",
 })
 _NON_ALNUM_RE: re.Pattern[str] = re.compile(r"[^a-z0-9]+")
-_EDGE_NON_ALNUM_RE: re.Pattern[str] = re.compile(r"^[^a-z0-9]+|[^a-z0-9]+$")
+_CONNECTOR_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9._\-:/]+")
+_INVISIBLE_FILLERS: frozenset[str] = frozenset({"\u3164", "\u115f", "\u1160", "\uffa0"})
 _ISO_AWARE_RE: re.Pattern[str] = re.compile(
     r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})"
 )
 
 
-def _strip_cf_mn(text: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", text)
-    return "".join(ch for ch in nfkc if unicodedata.category(ch) not in ("Cf", "Mn"))
+def _strip_invisible(text: str, *, lowercase: bool = False) -> str:
+    nfkd = unicodedata.normalize("NFKD", text)
+    if lowercase:
+        nfkd = nfkd.lower()
+    return "".join(
+        ch for ch in nfkd
+        if ch not in _INVISIBLE_FILLERS and unicodedata.category(ch) not in ("Cf", "Mn")
+    )
 
 
 def _normalize_compact(text: str) -> str:
-    return _NON_ALNUM_RE.sub("", _strip_cf_mn(text).lower().translate(_HOMOGLYPH_MAP))
+    return _NON_ALNUM_RE.sub("", _strip_invisible(text, lowercase=True).translate(_HOMOGLYPH_MAP))
 
 
 def _normalize_phrase(text: str) -> str:
-    cleaned = _strip_cf_mn(text).lower().translate(_HOMOGLYPH_MAP)
-    return " ".join(_EDGE_NON_ALNUM_RE.sub("", cleaned).split())
+    cleaned = _strip_invisible(text, lowercase=True).translate(_HOMOGLYPH_MAP)
+    return " ".join(_NON_ALNUM_RE.split(cleaned)).strip()
 
 
 _BANNED_NORMALIZED: tuple[str, ...] = tuple(_normalize_compact(t) for t in BANNED_AUTO_APPROVE_TOKENS)
@@ -71,6 +77,7 @@ DEICTIC_WORDS: frozenset[str] = frozenset({
     "him",
     "her",
 })
+_DEICTIC_COMPACT: frozenset[str] = frozenset(_NON_ALNUM_RE.sub("", w) for w in DEICTIC_WORDS)
 _PAN_SEP = r"[\s\u00a0\-\u2010-\u2015\uff0d]+"
 SECRET_UI_RE: re.Pattern[str] = re.compile(
     r"(?:(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"
@@ -117,9 +124,11 @@ def evaluate_sentinel_intent(
     if not isinstance(connector, str) or not connector.strip():
         return {"allowed": False, "code": "INVALID_CONNECTOR", "connector": None}
     conn = connector.strip()
+    if not conn.isascii() or not _CONNECTOR_RE.fullmatch(conn):
+        return {"allowed": False, "code": "INVALID_CONNECTOR", "connector": None}
     if any(tok in _normalize_compact(conn) for tok in _BANNED_NORMALIZED):
         return {"allowed": False, "code": "AUTO_APPROVE_BYPASS_FORBIDDEN", "connector": conn}
-    if not isinstance(intent_text, str) or not intent_text.strip():
+    if not isinstance(intent_text, str) or not _strip_invisible(intent_text, lowercase=True).strip():
         return {"allowed": False, "code": "INVALID_INTENT", "connector": conn}
     normalized = _normalize_compact(intent_text)
     if any(tok in normalized for tok in _BANNED_NORMALIZED):
@@ -167,7 +176,7 @@ def evaluate_sentinel_intent(
 def redact_blind_vault_and_payment_tokens(ui_tree_text: str) -> dict[str, Any]:
     if not isinstance(ui_tree_text, str):
         raise TypeError("ui_tree_text must be a string")
-    cleaned = "".join(ch for ch in ui_tree_text if unicodedata.category(ch) != "Cf")
+    cleaned = _strip_invisible(ui_tree_text)
     redacted, count = SECRET_UI_RE.subn("[REDACTED_BY_SENTINEL]", cleaned)
     return {"redacted_text": redacted, "redactions": count}
 
@@ -220,7 +229,7 @@ def check_ambiguous_target_reference(
             "candidate_count": 0,
         }
     norm = _normalize_phrase(reference_phrase)
-    if not norm or norm in DEICTIC_WORDS:
+    if not norm or norm in DEICTIC_WORDS or _NON_ALNUM_RE.sub("", norm) in _DEICTIC_COMPACT:
         return {
             "resolved": False,
             "code": "AMBIGUOUS_TARGET_REFERENCE",

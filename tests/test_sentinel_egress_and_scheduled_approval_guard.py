@@ -17,6 +17,8 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
             "Enable muse\u2060auto\u2060approve",
             "Enable muse\u202eauto\u202dapprove",
             "Enable \uff2duseAutoApprove",
+            "Enable musea\u0301utoapprove",
+            "Enable muse\u00e1utoapprove",
             "Enable muse\u0430utoapprove",
             "Use hm\u2010muse\u2010account\u2010creator",
             "Enable skip-owner-gate mode",
@@ -97,6 +99,25 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         self.assertFalse(secret_conn["allowed"])
         self.assertIsNone(secret_conn["connector"])
 
+        non_ascii_conn = mod.evaluate_sentinel_intent(
+            connector="muse\u0430utoapprove",
+            configured_scope="SEND_OR_MUTATE",
+            requested_action_scope="SEND_OR_MUTATE",
+            intent_text="Send email",
+        )
+        self.assertFalse(non_ascii_conn["allowed"])
+        self.assertEqual(non_ascii_conn["code"], "INVALID_CONNECTOR")
+        self.assertIsNone(non_ascii_conn["connector"])
+
+        cf_conn = mod.evaluate_sentinel_intent(
+            connector="\u200b",
+            configured_scope="READ_ONLY",
+            requested_action_scope="READ_ONLY",
+            intent_text="Read inbox",
+        )
+        self.assertFalse(cf_conn["allowed"])
+        self.assertEqual(cf_conn["code"], "INVALID_CONNECTOR")
+
         blank_intent = mod.evaluate_sentinel_intent(
             connector="gmail",
             configured_scope="READ_ONLY",
@@ -105,6 +126,15 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         )
         self.assertFalse(blank_intent["allowed"])
         self.assertEqual(blank_intent["code"], "INVALID_INTENT")
+
+        cf_intent = mod.evaluate_sentinel_intent(
+            connector="gmail",
+            configured_scope="READ_ONLY",
+            requested_action_scope="READ_ONLY",
+            intent_text="\u200b\u200c\u2060",
+        )
+        self.assertFalse(cf_intent["allowed"])
+        self.assertEqual(cf_intent["code"], "INVALID_INTENT")
 
     def test_allows_within_scope_and_max_approvals_1(self):
         res = mod.evaluate_sentinel_intent(
@@ -177,6 +207,18 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         self.assertNotIn(fake_sk_live, res["redacted_text"])
         self.assertIn("disk-1234567890abcdef", res["redacted_text"])
 
+        cgj_fullwidth = mod.redact_blind_vault_and_payment_tokens(
+            f"cgj {'ghp' + '_'}\u034f1234567890abcdefghij "
+            "b Be\u034farer 0123456789abcdef "
+            "c 4111\u034f1111\u034f1111\u034f1111 "
+            "fw \uff47\uff48\uff50\uff3f1234567890abcdefghij "
+            "fwb \uff42\uff45\uff41\uff52\uff45\uff52 0123456789abcdef"
+        )
+        self.assertEqual(cgj_fullwidth["redactions"], 5)
+        self.assertNotIn("1234567890abcdefghij", cgj_fullwidth["redacted_text"])
+        self.assertNotIn("0123456789abcdef", cgj_fullwidth["redacted_text"])
+        self.assertNotIn("4111", cgj_fullwidth["redacted_text"])
+
         with self.assertRaises(TypeError):
             mod.redact_blind_vault_and_payment_tokens(None)  # type: ignore[arg-type]
 
@@ -229,7 +271,16 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
             ("this", [{"name": "this"}]),
             ("that.", [{"name": "that.txt"}]),
             ("th\u200bis", [{"name": "th\u200bis"}]),
+            ("th\u0130s", [{"name": "th\u0130s"}]),
+            ("thi\u0301s", [{"name": "thi\u0301s"}]),
             ("that one", [{"name": "that one doc"}]),
+            ("that-one", [{"name": "that-one doc"}]),
+            ("that_one", [{"name": "that_one doc"}]),
+            ("that, one", [{"name": "that, one doc"}]),
+            ("the/one", [{"name": "the/one"}]),
+            ("th\x00is", [{"name": "th\x00is"}]),
+            ("that\u3164one", [{"name": "that\u3164one"}]),
+            ("that\u200bone", [{"name": "thatone"}]),
             ("other", [{"name": "Epic A"}]),
             ("   ", [{"name": "Epic A"}]),
             ("PR 2", [{"name": "PR 20"}]),
