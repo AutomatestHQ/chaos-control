@@ -120,7 +120,7 @@ jobs:
         run: |
           python3 scripts/release/bump_version.py --check
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
-            python3 -c 'import os; from core.version import APP_VERSION; ref = os.environ["GITHUB_REF_NAME"]; assert ref == f"v{APP_VERSION}", f"Tag {ref} != v{APP_VERSION}"'
+            python3 -c 'import os; from core.version import APP_VERSION; from core import version_resolver; ref = os.environ["GITHUB_REF_NAME"]; raw = ref[1:]; is_calver = bool(version_resolver.COMMIT_VERSION_RE.fullmatch(raw) and version_resolver.is_valid_version(raw)); assert is_calver or ref == f"v{APP_VERSION}", f"Tag {ref} != v{APP_VERSION}"'
           fi
           python3 scripts/ci/check_zero_pii.py
           python3 scripts/ci/check_single_approval_law.py

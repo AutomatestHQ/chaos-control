@@ -20,11 +20,27 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+CALVER_TAG_RE = re.compile(r"^[1-9]\d*\.\d{8}\.(?:0|[1-9]\d*)$")
 MANIFEST_VN_RE = re.compile(r'(android:versionName\s*=\s*")([^"]+)(")')
 MANIFEST_VC_RE = re.compile(r'(android:versionCode\s*=\s*")([^"]+)(")')
 STALE_CC_VER_RE = re.compile(r"""["']version["']\s*:\s*["']3\.2(?:\.0)?["']""")
 STALE_SL_VER_RE = re.compile(r"""version\s*:\s*str\s*=\s*["']4\.0\.0["']""")
 MIN_TRACKED_TAG = (3, 2, 0)
+
+
+def _is_calver_version(raw: str) -> bool:
+    if not isinstance(raw, str) or not CALVER_TAG_RE.fullmatch(raw):
+        return False
+    _, date_part, idx_part = raw.split(".")
+    if int(idx_part) > 999:
+        return False
+    try:
+        from datetime import datetime
+
+        datetime.strptime(date_part, "%Y%m%d")
+        return True
+    except ValueError:
+        return False
 
 
 def parse_semver(value: str) -> tuple[int, int, int]:
@@ -204,6 +220,8 @@ def check_version_parity(
         parsed_tags: list[tuple[str, tuple[int, int, int]]] = []
         for t in tags:
             raw = t[1:] if t.startswith("v") else t
+            if _is_calver_version(raw):
+                continue
             try:
                 parsed_tags.append((t, parse_semver(raw)))
             except ValueError:
@@ -336,6 +354,8 @@ def bump_release_version(
     max_sv = cur_sv
     for t in _git_version_tags(base):
         raw = t[1:] if t.startswith("v") else t
+        if _is_calver_version(raw):
+            continue
         try:
             sv = parse_semver(raw)
             if sv > max_sv:
@@ -400,8 +420,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bump", choices=("patch", "minor", "major"), default=None)
     parser.add_argument("--set", dest="set_version", default=None)
     parser.add_argument("--version-code", type=int, default=None)
+    parser.add_argument(
+        "--derive-from-git",
+        action="store_true",
+        help="Derive ChaosEngine <MAJOR>.<YYYYMMDD>.<INDEX> version from git history",
+    )
+    parser.add_argument(
+        "--write-release-meta",
+        type=Path,
+        default=None,
+        help="Write derived RELEASE_META.json to path without dirtying tracked files",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
+
+    if args.derive_from_git or args.write_release_meta is not None:
+        if args.bump or args.set_version or args.version_code is not None or args.check or args.check_unreleased:
+            parser.error(
+                "--derive-from-git/--write-release-meta cannot be combined with --bump/--set/--version-code/--check/--check-unreleased"
+            )
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from core import safe_fs, version_resolver  # noqa: PLC0415
+
+        meta = version_resolver.derive_from_git(args.root.resolve())
+        if args.write_release_meta is not None:
+            if safe_fs.is_link_or_junction(args.write_release_meta):
+                raise ValueError(f"Refusing symlink --write-release-meta path: {args.write_release_meta}")
+            payload = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            safe_fs.atomic_write_regular_file(args.write_release_meta, payload, mode=0o644)
+        print(json.dumps(meta, indent=2, sort_keys=True))
+        return 0
 
     if args.bump or args.set_version:
         result = bump_release_version(
