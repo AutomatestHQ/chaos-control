@@ -33,7 +33,7 @@ _FONT_FACE_RE = re.compile(r"@font-face\s*\{([^}]*)\}", re.S)
 _FAMILY_RE = re.compile(r"font-family\s*:\s*['\"]?([^'\";]+)['\"]?")
 _SRC_URL_RE = re.compile(r"url\(\s*['\"]?\./([^'\")\s]+)['\"]?\s*\)")
 _WEIGHT_RE = re.compile(r"font-weight\s*:\s*(\d+)")
-_DRIVE_KEY_RE = re.compile(r"(?:drive(?:file)?|folder)id|gdrive", re.I)
+_DRIVE_KEY_RE = re.compile(r"(?:drive(?:_?file)?|folder)_?id|gdrive", re.I)
 _DRIVE_URL_RE = re.compile(r"drive\.google\.com|1[a-zA-Z0-9_-]{27,}", re.I)
 _README_HEADER_RE = re.compile(r"^# Chaos Control v\d+\.\d+\.\d+ \(by Automatest\)$", re.M)
 
@@ -142,6 +142,7 @@ class CaliberDuoBrandLockupTests(unittest.TestCase):
 
         for fname in expected_woff2:
             raw = (ASSETS_FONT_DIR / fname).read_bytes()
+            self.assertGreaterEqual(len(raw), 48, f"{fname} shorter than WOFF2 header")
             (
                 sig,
                 _flavor,
@@ -169,21 +170,33 @@ class CaliberDuoBrandLockupTests(unittest.TestCase):
                 self.assertEqual((meta_off, meta_len, priv_off, priv_len), (0, 0, 0, 0))
                 pos = 48
                 for _ in range(_num_tables):
+                    self.assertLess(pos, declared_len, f"{fname} truncated table directory")
                     flags = raw[pos]
                     pos += 1
                     tag_idx = flags & 0x3F
                     if tag_idx == 0x3F:
                         pos += 4
+                        self.assertLessEqual(pos, declared_len, f"{fname} truncated custom table tag")
                     tv = (flags >> 6) & 0x03
                     has_xform_len = (tag_idx in (10, 11) and tv == 0) or (tag_idx not in (10, 11) and tv != 0)
                     for _need in range(1 + int(has_xform_len)):
-                        for _step in range(5):
+                        val = 0
+                        terminated = False
+                        for step in range(5):
+                            self.assertLess(pos, declared_len, f"{fname} truncated UIntBase128")
                             b = raw[pos]
                             pos += 1
+                            if step == 0:
+                                self.assertNotEqual(b, 0x80, f"{fname} leading zero in UIntBase128")
+                            self.assertFalse(step == 4 and (val & 0xFE000000), f"{fname} UIntBase128 overflow")
+                            val = (val << 7) | (b & 0x7F)
                             if not (b & 0x80):
+                                terminated = True
                                 break
+                        self.assertTrue(terminated, f"{fname} unterminated UIntBase128")
                 pad = declared_len - (pos + total_comp)
                 self.assertIn(pad, (0, 1, 2, 3), f"{fname} invalid WOFF2 padding {pad}")
+                self.assertEqual(raw[pos + total_comp : declared_len], b"\x00" * pad, f"{fname} non-zero WOFF2 pad")
                 decomp = _brotli.decompress(raw[pos : pos + total_comp])
                 self.assertGreater(len(decomp), 0, f"{fname} empty brotli payload")
 

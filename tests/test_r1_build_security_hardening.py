@@ -434,21 +434,66 @@ class BuildApkHardeningTests(unittest.TestCase):
             self.assertEqual(calls[1]["args"][0], "-J-enable-native-access=ALL-UNNAMED")
             self.assertIn("verify", calls[1]["args"])
             self.assertIn("--min-sdk-version", calls[1]["args"])
+            self.assertFalse(calls[1]["has_pass"])
 
-            # Half-set env must fail closed without mixing canonical keystore/password.
-            env_half = dict(base_env)
-            env_half["SIGNING_P12_PATH"] = str(p12)
-            p_half = subprocess.run(["bash", str(fx["script"])], env=env_half, capture_output=True, text=True)
-            self.assertNotEqual(p_half.returncode, 0)
-            self.assertIn("SIGNING_KS_PASS is required", p_half.stderr)
+            # Half-set env (either var alone, or alias alone) must fail closed without mixing canonical secrets.
+            for env_patch, expected_err in (
+                ({"SIGNING_P12_PATH": str(p12)}, "SIGNING_KS_PASS is required"),
+                ({"SIGNING_KS_PASS": "explicit-pass"}, "SIGNING_P12_PATH is required"),
+                ({"SIGNING_KS_ALIAS": "stale-alias"}, "SIGNING_KS_ALIAS requires explicit"),
+            ):
+                env_bad = dict(base_env)
+                env_bad.update(env_patch)
+                p_bad = subprocess.run(["bash", str(fx["script"])], env=env_bad, capture_output=True, text=True)
+                self.assertNotEqual(p_bad.returncode, 0)
+                self.assertIn(expected_err, p_bad.stderr)
+                self.assertNotIn(secret_val, p_bad.stderr)
 
-            # Insecure 0644 permissions must fail closed.
+            # Relative XDG_CONFIG_HOME is ignored (falls back to HOME); unset HOME with no XDG fails cleanly.
+            env_rel = dict(base_env)
+            env_rel["XDG_CONFIG_HOME"] = "relative-xdg"
+            env_rel.pop("HOME", None)
+            p_rel = subprocess.run(["bash", str(fx["script"])], env=env_rel, capture_output=True, text=True)
+            self.assertNotEqual(p_rel.returncode, 0)
+            self.assertIn("no absolute XDG_CONFIG_HOME or HOME available", p_rel.stderr)
+            self.assertNotIn("unbound variable", p_rel.stderr)
+
+            # Insecure 0755 dir and 0644 file permissions must fail closed.
+            sec_dir.chmod(0o755)
+            p_dperm = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_dperm.returncode, 0)
+            self.assertIn("Insecure permissions", p_dperm.stderr)
+            sec_dir.chmod(0o700)
+
             meta.chmod(0o644)
             p_perm = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
             self.assertNotEqual(p_perm.returncode, 0)
             self.assertIn("Insecure permissions", p_perm.stderr)
             self.assertNotIn(secret_val, p_perm.stderr)
             meta.chmod(0o600)
+
+            # Duplicate JSON key and dash-prefixed alias must fail closed.
+            meta.write_text('{"keystore_password": "a", "keystore_password": "b"}', encoding="utf-8")
+            p_dup = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_dup.returncode, 0)
+            self.assertIn("Duplicate JSON key", p_dup.stderr)
+            meta.write_text(json.dumps({"keystore_password": secret_val, "key_alias": "--evil"}), encoding="utf-8")
+            p_alias = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_alias.returncode, 0)
+            self.assertIn("Invalid key_alias", p_alias.stderr)
+            self.assertNotIn(secret_val, p_alias.stderr)
+            meta.write_text(json.dumps({"keystore_password": secret_val, "key_alias": "cc-test"}), encoding="utf-8")
+            meta.chmod(0o600)
+
+            # JDK 17 must omit -J-enable-native-access=ALL-UNNAMED.
+            calls_path.unlink()
+            java_stub.write_text("#!/bin/sh\necho 'Picked up JAVA_TOOL_OPTIONS: -Xmx1g' >&2\necho 'openjdk version \"17.0.12\"' >&2\n", encoding="utf-8")
+            java_stub.chmod(0o755)
+            p_jdk17 = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertEqual(p_jdk17.returncode, 0, msg=p_jdk17.stderr)
+            jdk17_calls = [json.loads(ln) for ln in calls_path.read_text(encoding="utf-8").splitlines()]
+            self.assertNotIn("-J-enable-native-access=ALL-UNNAMED", jdk17_calls[0]["args"])
+            self.assertNotIn("-J-enable-native-access=ALL-UNNAMED", jdk17_calls[1]["args"])
 
             # Symlinked metadata must fail closed.
             real_meta = root / "real_meta.json"

@@ -40,7 +40,12 @@ PINNED_PLATFORM_VERSION="android-35"
 
 SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
 if [[ -z "$SDK_ROOT" ]]; then
-  for cand in "$HOME/Android/Sdk" "/opt/android-sdk" "/usr/local/lib/android/sdk" "/tmp/android-sdk"; do
+  SDK_CANDS=()
+  if [[ -n "${HOME:-}" ]]; then
+    SDK_CANDS+=("$HOME/Android/Sdk")
+  fi
+  SDK_CANDS+=("/opt/android-sdk" "/usr/local/lib/android/sdk" "/tmp/android-sdk")
+  for cand in "${SDK_CANDS[@]}"; do
     if [[ -d "$cand/build-tools" && -d "$cand/platforms" ]]; then
       SDK_ROOT="$cand"
       break
@@ -51,22 +56,30 @@ fi
 
 is_sdk_ver_ge35() {
   python3 - "$1" "$2" <<'PY'
-import re, sys
+import pathlib, re, sys
 
-kind, name = sys.argv[1], sys.argv[2]
+kind, raw_path = sys.argv[1], sys.argv[2]
+p = pathlib.Path(raw_path)
+try:
+    resolved = p.resolve(strict=False)
+except OSError:
+    sys.exit(1)
 if kind == "build-tools":
-    if not re.fullmatch(r"\d+(?:\.\d+)*", name):
+    name = resolved.name
+    if resolved.parent.name != "build-tools" or not re.fullmatch(r"\d+(?:\.\d+)*", name):
         sys.exit(1)
-    ver = tuple(int(p) for p in name.split("."))
+    ver = tuple(int(part) for part in name.split("."))
     sys.exit(0 if ver >= (35,) else 1)
-m = re.fullmatch(r"android-(\d+)(?:\.(\d+))?", name)
+if resolved.name != "android.jar" or resolved.parent.parent.name != "platforms":
+    sys.exit(1)
+m = re.fullmatch(r"android-(\d+)(?:\.(\d+))?", resolved.parent.name)
 sys.exit(0 if (m and int(m.group(1)) >= 35) else 1)
 PY
 }
 
 if [[ -n "${ANDROID_BUILD_TOOLS_DIR:-}" ]]; then
   BT_DIR="$ANDROID_BUILD_TOOLS_DIR"
-  if ! is_sdk_ver_ge35 "build-tools" "$(basename "$BT_DIR")"; then
+  if ! is_sdk_ver_ge35 "build-tools" "$BT_DIR"; then
     echo "[WARN] Using overridden ANDROID_BUILD_TOOLS_DIR=$BT_DIR (pinned default: build-tools/$PINNED_BUILD_TOOLS_VERSION)" >&2
   fi
 else
@@ -102,7 +115,7 @@ fi
 
 if [[ -n "${ANDROID_PLATFORM_JAR:-}" ]]; then
   PLAT_JAR="$ANDROID_PLATFORM_JAR"
-  if ! is_sdk_ver_ge35 "platforms" "$(basename "$(dirname "$PLAT_JAR")")"; then
+  if ! is_sdk_ver_ge35 "platforms" "$PLAT_JAR"; then
     echo "[WARN] Using overridden ANDROID_PLATFORM_JAR=$PLAT_JAR (pinned default: platforms/$PINNED_PLATFORM_VERSION/android.jar)" >&2
   fi
 else
@@ -458,7 +471,7 @@ echo "[2/6] Compiling resources & linking base APK with aapt2..."
 echo "[3/6] Compiling Java sources (--release 17) against android.jar + Shizuku 13.1.5..."
 COMPILE_STUB_SRC="$BUILD_DIR/compile-stubs"
 COMPILE_STUB_CLS="$BUILD_DIR/compile-stubs-classes"
-mkdir -m 0700 -p "$COMPILE_STUB_SRC/androidx/annotation" "$COMPILE_STUB_CLS"
+mkdir -m 0700 "$COMPILE_STUB_SRC" "$COMPILE_STUB_SRC/androidx" "$COMPILE_STUB_SRC/androidx/annotation" "$COMPILE_STUB_CLS"
 cat > "$COMPILE_STUB_SRC/androidx/annotation/NonNull.java" <<'JAVA'
 package androidx.annotation;
 
@@ -602,10 +615,11 @@ fi
 
 echo "[6/6] Signing with RSA-4096 PKCS#12 release certificate (APK Signature Scheme v2 + v3)..."
 OUT_APK="${OUTPUT_APK_PATH:-$BUILD_DIR/chaos-control-v${APP_VERSION}.apk}"
-if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-  CANONICAL_SECRETS_DIR="$XDG_CONFIG_HOME/chaos-control/.secrets"
-else
-  CANONICAL_SECRETS_DIR="$HOME/.config/chaos-control/.secrets"
+CANONICAL_SECRETS_DIR=""
+if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
+  CANONICAL_SECRETS_DIR="${XDG_CONFIG_HOME%/}/chaos-control/.secrets"
+elif [[ -n "${HOME:-}" ]]; then
+  CANONICAL_SECRETS_DIR="${HOME%/}/.config/chaos-control/.secrets"
 fi
 python3 - "$APKSIGNER_BIN" "$OUT_APK" "$BUILD_DIR/aligned.apk" "$CANONICAL_SECRETS_DIR" <<'PY'
 import json
@@ -619,7 +633,7 @@ from pathlib import Path
 apksigner_bin = sys.argv[1]
 out_apk = sys.argv[2]
 aligned_apk = sys.argv[3]
-canonical_dir = Path(sys.argv[4])
+canonical_dir_raw = sys.argv[4]
 
 o_nofollow = getattr(os, "O_NOFOLLOW", 0)
 o_nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -628,7 +642,10 @@ o_directory = getattr(os, "O_DIRECTORY", 0)
 
 
 def detect_jdk_major() -> int:
-    proc = subprocess.run(["java", "-version"], capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(["java", "-version"], capture_output=True, text=True, check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
     raw = (proc.stderr or "") + "\n" + (proc.stdout or "")
     for raw_ln in raw.splitlines():
         ln = raw_ln.strip()
@@ -643,18 +660,45 @@ def detect_jdk_major() -> int:
     return 0
 
 
-def check_private_regular(path: Path, *, max_bytes: int | None = None) -> bytes:
-    fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec)
+def _strict_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_nonfinite(tok: str) -> object:
+    raise ValueError(f"Non-finite JSON constant disallowed: {tok}")
+
+
+def _check_owner(st: os.stat_result, label: object) -> None:
+    if os.name == "posix" and hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise ValueError(f"Unexpected owner uid {st.st_uid} on {label} (expected {os.geteuid()})")
+
+
+def check_private_regular(
+    leaf_name: str,
+    *,
+    dir_fd: int,
+    display_path: Path,
+    max_bytes: int | None = None,
+) -> bytes:
+    fd = os.open(leaf_name, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Not a regular file: {path}")
+            raise ValueError(f"Not a regular file: {display_path}")
+        _check_owner(st, display_path)
         if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
-            raise ValueError(f"Insecure permissions {oct(stat.S_IMODE(st.st_mode))} on {path}; run chmod 600 {path}")
+            raise ValueError(
+                f"Insecure permissions {oct(stat.S_IMODE(st.st_mode))} on {display_path}; run chmod 600 {display_path}"
+            )
         if max_bytes is None:
             return b""
         if st.st_size > max_bytes:
-            raise ValueError(f"File exceeds {max_bytes} bytes: {path}")
+            raise ValueError(f"File exceeds {max_bytes} bytes: {display_path}")
         chunks: list[bytes] = []
         total = 0
         while total <= max_bytes:
@@ -664,7 +708,7 @@ def check_private_regular(path: Path, *, max_bytes: int | None = None) -> bytes:
             chunks.append(chunk)
             total += len(chunk)
             if total > max_bytes:
-                raise ValueError(f"File exceeds {max_bytes} bytes: {path}")
+                raise ValueError(f"File exceeds {max_bytes} bytes: {display_path}")
         return b"".join(chunks)
     finally:
         os.close(fd)
@@ -684,6 +728,16 @@ if explicit_p12 or explicit_pass:
         sys.exit(1)
     ks_path = explicit_p12
 else:
+    if ks_alias:
+        print(
+            "[ERROR] SIGNING_KS_ALIAS requires explicit SIGNING_P12_PATH and SIGNING_KS_PASS",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not canonical_dir_raw:
+        print("[ERROR] SIGNING_P12_PATH is required (no absolute XDG_CONFIG_HOME or HOME available)", file=sys.stderr)
+        sys.exit(1)
+    canonical_dir = Path(canonical_dir_raw)
     canonical_p12 = canonical_dir / "chaos-control-release-signing.p12"
     canonical_meta = canonical_dir / "chaos-control-release-signing.json"
     if not os.path.lexists(canonical_p12) and not os.path.lexists(canonical_meta):
@@ -693,27 +747,47 @@ else:
         )
         sys.exit(1)
     try:
-        dfd = os.open(canonical_dir, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+        parent_dir = canonical_dir.parent
+        pfd = os.open(parent_dir, os.O_RDONLY | o_directory | o_nofollow | o_cloexec)
+        try:
+            pst = os.fstat(pfd)
+            _check_owner(pst, parent_dir)
+            if os.name == "posix" and (stat.S_IMODE(pst.st_mode) & 0o022):
+                raise ValueError(
+                    f"Insecure writable permissions {oct(stat.S_IMODE(pst.st_mode))} on {parent_dir}"
+                )
+            dfd = os.open(canonical_dir.name, os.O_RDONLY | o_directory | o_nofollow | o_cloexec, dir_fd=pfd)
+        finally:
+            os.close(pfd)
         try:
             dst = os.fstat(dfd)
+            _check_owner(dst, canonical_dir)
             if os.name == "posix" and (stat.S_IMODE(dst.st_mode) & 0o077):
                 raise ValueError(
                     f"Insecure permissions {oct(stat.S_IMODE(dst.st_mode))} on {canonical_dir}; run chmod 700 {canonical_dir}"
                 )
+            check_private_regular(canonical_p12.name, dir_fd=dfd, display_path=canonical_p12)
+            meta_raw = check_private_regular(
+                canonical_meta.name, dir_fd=dfd, display_path=canonical_meta, max_bytes=65_536
+            )
         finally:
             os.close(dfd)
-        check_private_regular(canonical_p12)
-        meta_raw = check_private_regular(canonical_meta, max_bytes=65_536)
-        meta = json.loads(meta_raw.decode("utf-8"))
+        meta = json.loads(
+            meta_raw.decode("utf-8"),
+            object_pairs_hook=_strict_pairs_hook,
+            parse_constant=_reject_nonfinite,
+        )
         if not isinstance(meta, dict):
             raise ValueError(f"Signing metadata must be a JSON object: {canonical_meta}")
         pwd = meta.get("keystore_password")
         if not isinstance(pwd, str) or not pwd:
             raise ValueError(f"Missing keystore_password in {canonical_meta}")
-        if not ks_alias:
-            meta_alias = meta.get("key_alias") or meta.get("alias") or ""
-            if isinstance(meta_alias, str) and meta_alias.strip():
-                ks_alias = meta_alias.strip()
+        alias_key = "key_alias" if "key_alias" in meta else ("alias" if "alias" in meta else "")
+        if alias_key:
+            meta_alias = meta[alias_key]
+            if not isinstance(meta_alias, str) or not meta_alias.strip() or meta_alias.strip().startswith("-"):
+                raise ValueError(f"Invalid {alias_key} in {canonical_meta}")
+            ks_alias = meta_alias.strip()
         ks_path = str(canonical_p12)
         child_env["SIGNING_KS_PASS"] = pwd
     except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -750,10 +824,14 @@ sign_cmd.extend([
     out_apk,
     aligned_apk,
 ])
-subprocess.run(sign_cmd, env=child_env, check=True)
+try:
+    subprocess.run(sign_cmd, env=child_env, check=True)
+except subprocess.CalledProcessError as exc:
+    sys.exit(exc.returncode or 1)
 
 # Verify with --min-sdk-version 24 so apksigner validates both v2 (API 24-27) and v3 (API 28+)
-# signing blocks rather than skipping v2 at minSdkVersion=31.
+# signing blocks rather than skipping v2 at minSdkVersion=31; strip password env from verify child.
+verify_env = {k: v for k, v in child_env.items() if k != "SIGNING_KS_PASS"}
 verify_cmd = [
     apksigner_bin,
     *jvm_args,
@@ -763,6 +841,9 @@ verify_cmd = [
     "24",
     out_apk,
 ]
-subprocess.run(verify_cmd, env=child_env, check=True)
+try:
+    subprocess.run(verify_cmd, env=verify_env, check=True)
+except subprocess.CalledProcessError as exc:
+    sys.exit(exc.returncode or 1)
 PY
 echo "Built & verified: $OUT_APK ($(wc -c < "$OUT_APK") bytes)"
