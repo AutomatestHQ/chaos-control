@@ -52,6 +52,12 @@ class IosWirelessXpcAndZeroMacCiContractTests(unittest.TestCase):
                 device_udid="00008130-001A2B3C4D5E6F70",
                 local_port=8200,
             )
+        with self.assertRaises(ValueError):
+            iwx.build_tier2_wireless_tunnel_plan(
+                host_platform="darwin",
+                device_udid="00008130-001A2B3C4D5E6F70",
+                tunnel_tool_name="custom-wrapper",
+            )
 
     def test_redacts_excluded_ios_password_manager_bundles(self) -> None:
         red = iwx.filter_tier2_ios_observation("com.apple.Passwords", [{"label": "secret"}])
@@ -69,6 +75,13 @@ class IosWirelessXpcAndZeroMacCiContractTests(unittest.TestCase):
         ok = iwx.filter_tier2_ios_observation("com.apple.Preferences", [{"label": "Wi-Fi"}])
         self.assertFalse(ok["redacted"])
         self.assertEqual(len(ok["nodes"]), 1)
+
+        with self.assertRaises(ValueError):
+            iwx.filter_tier2_ios_observation(
+                "com.example.vault",
+                [{"label": "secret"}],
+                extra_excluded_bundles="com.example.vault",  # type: ignore[arg-type]
+            )
 
     def test_enforces_40sha_pins_linux_gate_and_itms90186_parity(self) -> None:
         # Mirrors CT#261 MacOsDaemonParityAndGoldenVectors CalVer golden vector (4.20261227.0 <-> 400360000).
@@ -101,6 +114,15 @@ class IosWirelessXpcAndZeroMacCiContractTests(unittest.TestCase):
                 macos_timeout_minutes=12,
                 calver_marketing="4.20261227.0",
                 calver_build_int=400_360_001,
+                extension_versions={},
+            )
+        with self.assertRaises(ValueError):
+            iwx.validate_zeromac_ci_workflow_contract(
+                action_pins={"actions/checkout": "a" * 40},
+                needs_linux_fast_gate=True,
+                macos_timeout_minutes=12,
+                calver_marketing="v4.20261227.0",
+                calver_build_int=400_360_000,
                 extension_versions={},
             )
         with self.assertRaises(ValueError):

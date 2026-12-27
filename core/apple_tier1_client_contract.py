@@ -82,15 +82,17 @@ def enroll_apple_fleet_node(
         or not hmac.compare_digest(owner_digest, cand_digest)
     ):
         raise PermissionError("FLEET_ADMISSION_DENIED: Google OIDC owner sub mismatch")
+    if not isinstance(promotion_info_plist_flag, bool):
+        raise ValueError("promotion_info_plist_flag must be a boolean")
     if secure_enclave_backed is True and app_attest_verified is True:
         tier = "secure_enclave_app_attest"
     elif secure_enclave_backed is True and plat == "macos":
         tier = "secure_enclave_macos"
-    elif is_simulator_test_build is True:
+    elif is_simulator_test_build is True and plat == "ios":
         tier = "simulator_software_tee"
     else:
         raise PermissionError("Physical Apple devices require Secure Enclave non-exportable P-256 identity")
-    if plat == "ios" and promotion_info_plist_flag is not True:
+    if plat == "ios" and not promotion_info_plist_flag:
         raise ValueError("iOS Compose/UIKit shell requires CADisableMinimumFrameDurationOnPhone=true for 120Hz")
     return AppleFleetNodeEnrollment(
         device_id=f"dev-{plat}-{spki[:12]}",
@@ -98,7 +100,7 @@ def enroll_apple_fleet_node(
         form_factor=ff,
         spki_sha256=spki,
         attestation_tier=tier,
-        promotion_120hz_enabled=bool(promotion_info_plist_flag),
+        promotion_120hz_enabled=promotion_info_plist_flag,
         paste_control_prompt_free=True,
     )
 

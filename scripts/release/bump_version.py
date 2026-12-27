@@ -20,11 +20,25 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+CALVER_TAG_RE = re.compile(r"^[1-9]\d*\.\d{8}\.(?:0|[1-9]\d*)$")
 MANIFEST_VN_RE = re.compile(r'(android:versionName\s*=\s*")([^"]+)(")')
 MANIFEST_VC_RE = re.compile(r'(android:versionCode\s*=\s*")([^"]+)(")')
 STALE_CC_VER_RE = re.compile(r"""["']version["']\s*:\s*["']3\.2(?:\.0)?["']""")
 STALE_SL_VER_RE = re.compile(r"""version\s*:\s*str\s*=\s*["']4\.0\.0["']""")
 MIN_TRACKED_TAG = (3, 2, 0)
+
+
+def _is_calver_version(raw: str) -> bool:
+    if not isinstance(raw, str) or not CALVER_TAG_RE.fullmatch(raw):
+        return False
+    date_part = raw.split(".")[1]
+    try:
+        from datetime import datetime
+
+        datetime.strptime(date_part, "%Y%m%d")
+        return True
+    except ValueError:
+        return False
 
 
 def parse_semver(value: str) -> tuple[int, int, int]:
@@ -204,6 +218,8 @@ def check_version_parity(
         parsed_tags: list[tuple[str, tuple[int, int, int]]] = []
         for t in tags:
             raw = t[1:] if t.startswith("v") else t
+            if _is_calver_version(raw):
+                continue
             try:
                 parsed_tags.append((t, parse_semver(raw)))
             except ValueError:
@@ -336,6 +352,8 @@ def bump_release_version(
     max_sv = cur_sv
     for t in _git_version_tags(base):
         raw = t[1:] if t.startswith("v") else t
+        if _is_calver_version(raw):
+            continue
         try:
             sv = parse_semver(raw)
             if sv > max_sv:
@@ -415,6 +433,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.derive_from_git or args.write_release_meta is not None:
+        if args.bump or args.set_version or args.check or args.check_unreleased:
+            parser.error(
+                "--derive-from-git/--write-release-meta cannot be combined with --bump/--set/--check/--check-unreleased"
+            )
         if str(REPO_ROOT) not in sys.path:
             sys.path.insert(0, str(REPO_ROOT))
         from core import safe_fs, version_resolver  # noqa: PLC0415

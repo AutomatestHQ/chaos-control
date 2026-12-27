@@ -23,8 +23,8 @@ def verify_release_meta_file(path: Path) -> dict[str, Any]:
     if data is None:
         raise ValueError(f"Unreadable, oversized, or non-regular RELEASE_META.json: {path}")
     ver = data.get("version")
-    if not isinstance(ver, str):
-        raise ValueError("RELEASE_META.json missing string 'version'")
+    if not isinstance(ver, str) or ver != ver.strip() or ver.startswith("v"):
+        raise ValueError(f"RELEASE_META.json 'version' must be canonical <MAJOR>.<YYYYMMDD>.<INDEX>, got {ver!r}")
     version_resolver.parse_commit_version(ver)
     vc = data.get("android_version_code")
     if isinstance(vc, bool) or not isinstance(vc, int):
@@ -32,17 +32,14 @@ def verify_release_meta_file(path: Path) -> dict[str, Any]:
     expected_vc = version_resolver.version_to_android_code(ver)
     if vc != expected_vc:
         raise ValueError(f"versionCode mismatch for {ver}: {vc} != {expected_vc}")
-    norm_ver = ver.strip().removeprefix("v")
-    if version_resolver.android_code_to_version(vc) != norm_ver:
+    if version_resolver.android_code_to_version(vc) != ver:
         raise ValueError(f"bijection failed for {ver} <-> {vc}")
     tag = data.get("release_tag")
-    if tag is not None and tag != f"v{norm_ver}":
-        raise ValueError(f"release_tag mismatch for {ver}: {tag!r}")
+    if not isinstance(tag, str) or tag != f"v{ver}":
+        raise ValueError(f"release_tag missing or mismatch for {ver}: {tag!r}")
     sha = data.get("commit_sha")
-    if sha is not None and (
-        not isinstance(sha, str) or not version_resolver.COMMIT_SHA_RE.fullmatch(sha.strip().lower())
-    ):
-        raise ValueError(f"Invalid commit_sha in RELEASE_META.json: {sha!r}")
+    if not isinstance(sha, str) or not version_resolver.COMMIT_SHA_RE.fullmatch(sha.strip().lower()):
+        raise ValueError(f"Missing or invalid commit_sha in RELEASE_META.json: {sha!r}")
     return data
 
 

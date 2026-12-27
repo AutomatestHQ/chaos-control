@@ -103,6 +103,7 @@ def validate_live_activity_guide_payload(
         {"static": dict(static_attrs), "dynamic": dict(dynamic_state)},
         separators=(",", ":"),
         allow_nan=False,
+        ensure_ascii=False,
     ).encode("utf-8")
     if len(combined) > LIVE_ACTIVITY_MAX_PAYLOAD_BYTES:
         raise ValueError(f"ActivityKit payload {len(combined)} B exceeds 4096 B authorization limit")

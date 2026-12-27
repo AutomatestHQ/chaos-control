@@ -118,6 +118,31 @@ class AppleTier1ClientContractTests(unittest.TestCase):
         )
         self.assertEqual(sim.attestation_tier, "simulator_software_tee")
 
+        with self.assertRaises(PermissionError):
+            atc.enroll_apple_fleet_node(
+                platform="macos",
+                form_factor="desktop",
+                spki_sha256_hex="d" * 64,
+                owner_sub_pbkdf2_hex="e" * 64,
+                candidate_sub_pbkdf2_hex="e" * 64,
+                pbkdf2_iterations=210_000,
+                secure_enclave_backed=False,
+                app_attest_verified=False,
+                is_simulator_test_build=True,
+            )
+        with self.assertRaises(ValueError):
+            atc.enroll_apple_fleet_node(
+                platform="macos",
+                form_factor="desktop",
+                spki_sha256_hex="d" * 64,
+                owner_sub_pbkdf2_hex="e" * 64,
+                candidate_sub_pbkdf2_hex="e" * 64,
+                pbkdf2_iterations=210_000,
+                secure_enclave_backed=True,
+                app_attest_verified=False,
+                promotion_info_plist_flag="false",  # type: ignore[arg-type]
+            )
+
     def test_enforces_direct_physical_touch_and_max_approvals_one(self) -> None:
         self.assertTrue(atc.verify_ios_physical_touch_approval("direct", False, 0))
         with self.assertRaises(PermissionError):

@@ -48,6 +48,9 @@ class IosReplayKitAndGuideHudGuardTests(unittest.TestCase):
             {"campaign": "camp-01"}, {"step": "Tap Continue", "idx": 2, "total": 5}
         )
         self.assertLess(used, 4096)
+        # UTF-8 multi-byte Arabic labels should be measured in actual UTF-8 bytes, not \\uXXXX escapes.
+        arabic_used = irg.validate_live_activity_guide_payload({"step": "ا" * 1000}, {})
+        self.assertLess(arabic_used, 2500)
         with self.assertRaises(ValueError):
             irg.validate_live_activity_guide_payload({"blob": "x" * 4200}, {})
         with self.assertRaises(ValueError):

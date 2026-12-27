@@ -46,10 +46,12 @@ jobs:
           mkdir -p "$STAGE_DIR"
           python3 scripts/release/cc_version.py --write-release-meta "$STAGE_DIR/RELEASE_META.json" > /dev/null
           python3 scripts/release/cc_version.py --verify-release-meta "$STAGE_DIR/RELEASE_META.json" > /dev/null
-          VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$STAGE_DIR/RELEASE_META.json")"
+          VERSION="$(python3 -c 'import json, sys; fh = open(sys.argv[1], encoding="utf-8"); data = json.load(fh); fh.close(); print(data["version"])' "$STAGE_DIR/RELEASE_META.json")"
+          TARGET_SHA="$(python3 -c 'import json, sys; fh = open(sys.argv[1], encoding="utf-8"); data = json.load(fh); fh.close(); print(data["commit_sha"])' "$STAGE_DIR/RELEASE_META.json")"
           TAG="v${VERSION}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
           echo "stage_dir=${STAGE_DIR}" >> "$GITHUB_OUTPUT"
 
       - name: Run All 6 ChaosControl CI Gates & Build Release Assets
@@ -70,7 +72,9 @@ jobs:
             --version "$CHAOS_CONTROL_DERIVED_VERSION"
           (
             cd "$STAGE_DIR"
-            LC_ALL=C sha256sum *.tar.gz RELEASE_META.json > SHA256SUMS.txt
+            export LC_ALL=C
+            mapfile -t ASSETS < <(printf '%s\n' *.tar.gz RELEASE_META.json | sort)
+            sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
           )
 
@@ -78,19 +82,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
+          TARGET_SHA: ${{ steps.ver.outputs.target_sha }}
           STAGE_DIR: ${{ steps.ver.outputs.stage_dir }}
           IS_PRERELEASE: ${{ inputs.prerelease == true }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if VIEW_ERR="$(gh release view "$TAG" 2>&1 >/dev/null)"; then
             echo "Release $TAG already exists; skipping duplicate daily publish."
             exit 0
+          elif ! printf '%s\n' "$VIEW_ERR" | grep -qi "release not found"; then
+            echo "Unexpected error checking existing release $TAG: $VIEW_ERR" >&2
+            exit 1
           fi
           EXTRA=()
           if [ "$IS_PRERELEASE" = "true" ]; then
             EXTRA+=("--prerelease")
           fi
           gh release create "$TAG" "$STAGE_DIR"/* \
+            --target "$TARGET_SHA" \
             --title "ChaosControl ${TAG}" \
             --generate-notes \
             "${EXTRA[@]}"

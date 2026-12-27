@@ -25,9 +25,11 @@ DEFAULT_EXCLUDED_IOS_BUNDLE_IDS: frozenset[str] = frozenset(
     }
 )
 FIREWALLED_GPL_TOOLS: frozenset[str] = frozenset({"pymobiledevice3", "libimobiledevice", "ideviceinstaller"})
+_ALLOWED_DARWIN_TOOLS: frozenset[str] = frozenset({"go-ios", "remoted", "devicectl", "xcrun"})
 _SAFE_UDID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$|^[0-9A-Fa-f]{40}$")
 _SAFE_BUNDLE_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_APPLE_CALVER_RE = re.compile(r"^[1-9]\d*\.\d{8}\.(?:0|[1-9]\d*)$")
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,8 @@ def build_tier2_wireless_tunnel_plan(
         raise ValueError(f"Unsupported Tier-2 companion host platform: {host_platform!r}")
     plat = host_platform.strip().lower()
     if plat == "darwin":
+        if tool not in _ALLOWED_DARWIN_TOOLS:
+            raise ValueError(f"Unsupported darwin Tier-2 tunnel tool: {tunnel_tool_name!r}")
         provider = "macOS.remoted"
         argv = ("xcrun", "devicectl", "device", "info", "details", "--device", udid)
     elif plat == "linux":
@@ -104,6 +108,8 @@ def filter_tier2_ios_observation(
     extra_excluded_bundles: Sequence[str] = (),
 ) -> dict[str, object]:
     """Redact password-manager/authenticator UI trees during Phase-0/Phase-2 Tier-2 iOS runs."""
+    if isinstance(extra_excluded_bundles, (str, bytes)):
+        raise ValueError("extra_excluded_bundles must be a sequence of bundle ID strings, not str/bytes")
     excluded_lower = {b.lower() for b in DEFAULT_EXCLUDED_IOS_BUNDLE_IDS} | {
         str(b).strip().lower() for b in extra_excluded_bundles if str(b).strip()
     }
@@ -136,7 +142,7 @@ def validate_zeromac_ci_workflow_contract(
     for action_name, sha in action_pins.items():
         if not isinstance(sha, str) or not _SHA40_RE.fullmatch(sha.strip()):
             raise ValueError(f"Unpinned GitHub Action {action_name!r}: 40-hex commit SHA required")
-    if not isinstance(calver_marketing, str) or len(calver_marketing) > 18:
+    if not isinstance(calver_marketing, str) or len(calver_marketing) > 18 or not _APPLE_CALVER_RE.fullmatch(calver_marketing):
         raise ValueError("Apple TN2420 bundle version length/value violation")
     if (
         isinstance(calver_build_int, bool)

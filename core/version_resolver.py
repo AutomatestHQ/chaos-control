@@ -22,6 +22,7 @@ from core.version import APP_VERSION, APP_VERSION_CODE
 MAJOR = 4
 EPOCH_DAY = date(2026, 1, 1)
 MAX_INDEX_PER_DAY = 999
+MAX_DAYS_SINCE_EPOCH = 99_999
 MAX_ANDROID_VERSION_CODE = 2_100_000_000
 
 ENV_DERIVED_VERSION = "CHAOS_CONTROL_DERIVED_VERSION"
@@ -75,8 +76,8 @@ def version_to_android_code(version: str) -> int:
     major, date_str, index = parse_commit_version(version)
     d = datetime.strptime(date_str, "%Y%m%d").date()
     days = (d - EPOCH_DAY).days
-    if days < 0:
-        raise ValueError(f"Date {date_str} precedes epoch {EPOCH_DAY.isoformat()}.")
+    if days < 0 or days > MAX_DAYS_SINCE_EPOCH:
+        raise ValueError(f"Date {date_str} outside supported epoch window ({EPOCH_DAY.isoformat()} + 0..{MAX_DAYS_SINCE_EPOCH} days).")
     code = major * 100_000_000 + days * 1_000 + index
     if code <= 0 or code > MAX_ANDROID_VERSION_CODE:
         raise ValueError(f"Derived Android versionCode {code} out of valid range.")
@@ -148,15 +149,11 @@ def derive_from_git(
                 f"HEAD timestamp {head_dt.isoformat()} is in the future relative to {ref_now.isoformat()}."
             )
     date_str = head_dt.strftime("%Y%m%d")
-    day_start = head_dt.strftime("%Y-%m-%dT00:00:00Z")
-    day_end = head_dt.strftime("%Y-%m-%dT23:59:59Z")
     log_out = _run_git(
         repo_root,
         "log",
         "--first-parent",
         "--reverse",
-        f"--since={day_start}",
-        f"--until={day_end}",
         "--format=%H %ct",
         commit_sha,
     )
@@ -251,10 +248,24 @@ def resolve_runtime_version(
     for cand in meta_candidates:
         data = _read_regular_json_nofollow(cand)
         if data and is_valid_version(data.get("version")):
+            norm_ver = _strip_optional_v_prefix(str(data["version"]))
+            if "android_version_code" in data and COMMIT_VERSION_RE.fullmatch(norm_ver):
+                vc = data.get("android_version_code")
+                if isinstance(vc, bool) or not isinstance(vc, int):
+                    continue
+                try:
+                    if vc != version_to_android_code(norm_ver):
+                        continue
+                except ValueError:
+                    continue
             commit_sha_raw = data.get("commit_sha", "")
-            commit_sha = commit_sha_raw.strip() if isinstance(commit_sha_raw, str) else ""
+            commit_sha = ""
+            if isinstance(commit_sha_raw, str):
+                cleaned_sha = commit_sha_raw.strip().lower()
+                if COMMIT_SHA_RE.fullmatch(cleaned_sha):
+                    commit_sha = cleaned_sha
             return {
-                "version": _strip_optional_v_prefix(str(data["version"])),
+                "version": norm_ver,
                 "source": "release_meta",
                 "commit_sha": commit_sha,
             }
