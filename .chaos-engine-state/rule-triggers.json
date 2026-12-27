@@ -1,0 +1,9 @@
+{
+  "rules": {
+    "relevance-floor": {
+      "count": 1,
+      "lastTriggered": "2026-12-27T07:09:32Z"
+    }
+  },
+  "schemaVersion": 1
+}

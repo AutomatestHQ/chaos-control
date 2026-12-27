@@ -3347,8 +3347,6 @@ class BrowserSessionManager:
                         "height": max(320, min(2400, int(900 if viewport_height is None else viewport_height))),
                     }
                     inproc_font_scale = max(50, min(200, int(100 if root_font_scale_pct is None else root_font_scale_pct)))
-                    self._viewport = dict(vp)
-                    self._root_font_scale_pct = inproc_font_scale
                 except (TypeError, ValueError, OverflowError) as exc:
                     raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Invalid viewport/scale parameter: {exc}") from exc
                 loaded_state: dict[str, Any] | None = None
@@ -3462,6 +3460,8 @@ class BrowserSessionManager:
                         f"if (document.documentElement) document.documentElement.style.fontSize = '{int(inproc_font_scale)}%'; }});"
                     )
                 self._install_worker_domain_guard()
+                self._viewport = dict(vp)
+                self._root_font_scale_pct = inproc_font_scale
                 self.current_url = str(self._page.url or "about:blank")
                 self._backend_kind = "playwright"
                 self.active = True
@@ -3853,15 +3853,32 @@ class BrowserSessionManager:
                 if isinstance(raw_qc, dict):
                     raw_qc = dict(raw_qc)
                     if isinstance(raw_qc.get("og_meta"), dict):
-                        raw_qc["og_meta"] = {
-                            str(k)[:128]: scrub_oauth_url_params(str(v)[:512])
-                            for idx, (k, v) in enumerate(raw_qc["og_meta"].items())
-                            if idx < 24
-                        }
+                        cleaned_og: dict[str, str] = {}
+                        for idx, (k, v) in enumerate(raw_qc["og_meta"].items()):
+                            if idx >= 24:
+                                break
+                            ck = str(k)[:128]
+                            cv = str(v)[:512]
+                            if ck.lower().endswith("url") or cv.lstrip().lower().startswith(("http://", "https://")):
+                                cv = scrub_oauth_url_params(cv)
+                            cleaned_og[ck] = cv
+                        raw_qc["og_meta"] = cleaned_og
                     if isinstance(raw_qc.get("fe_blocks"), list):
-                        raw_qc["fe_blocks"] = raw_qc["fe_blocks"][:64]
+                        cleaned_fe: list[dict[str, Any]] = []
+                        for item in raw_qc["fe_blocks"][:64]:
+                            if isinstance(item, dict):
+                                cleaned_fe.append({
+                                    "id": str(item.get("id") or "")[:128],
+                                    "w": item.get("w", 0),
+                                    "h": item.get("h", 0),
+                                    "ratio": item.get("ratio", 0),
+                                })
+                        raw_qc["fe_blocks"] = cleaned_fe
+                    if "dir" in raw_qc:
+                        raw_qc["dir"] = str(raw_qc["dir"])[:32]
                     if "document_title" in raw_qc:
-                        raw_qc["document_title"] = str(raw_qc["document_title"])[:512]
+                        ct = str(raw_qc["document_title"])[:512]
+                        raw_qc["document_title"] = scrub_oauth_url_params(ct) if "://" in ct else ct
                 res_doc["layout_qc"] = raw_qc
             out_doc = scrub_sensitive_telemetry(res_doc)
             encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

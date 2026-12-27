@@ -578,6 +578,8 @@ class BuildApkHardeningTests(unittest.TestCase):
             self.assertNotIn("-J-enable-native-access=ALL-UNNAMED", badjava_calls[0]["args"])
 
             script_src = fx["script"].read_text(encoding="utf-8")
+            self.assertLess(script_src.index("if detect_jdk_major() >= 24:"), script_src.index("staged_build_dfd, staged_leaf_name, ks_path = _stage_verified_p12"))
+            self.assertLess(script_src.index("prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)"), script_src.index("staged_build_dfd, staged_leaf_name, ks_path = _stage_verified_p12"))
             fn_match = re.search(r"(def detect_jdk_major\(\) -> int:\n(?:    .*\n|\n)+)", script_src)
             assert fn_match is not None
             ns: dict[str, object] = {"os": os, "re": re, "Path": Path, "subprocess": subprocess}

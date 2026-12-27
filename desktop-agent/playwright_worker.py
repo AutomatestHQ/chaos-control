@@ -1268,21 +1268,36 @@ class PlaywrightWorkerRuntime:
                 }"""
             )
             if isinstance(raw_qc, dict):
+                raw_qc = dict(raw_qc)
                 og_raw = raw_qc.get("og_meta")
                 if isinstance(og_raw, dict):
-                    raw_qc = dict(raw_qc)
-                    raw_qc["og_meta"] = {
-                        str(k)[:128]: scrub_oauth_url_params(str(v)[:512])
-                        for idx, (k, v) in enumerate(og_raw.items())
-                        if idx < 24
-                    }
+                    cleaned_og: dict[str, str] = {}
+                    for idx, (k, v) in enumerate(og_raw.items()):
+                        if idx >= 24:
+                            break
+                        ck = str(k)[:128]
+                        cv = str(v)[:512]
+                        if ck.lower().endswith("url") or cv.lstrip().lower().startswith(("http://", "https://")):
+                            cv = scrub_oauth_url_params(cv)
+                        cleaned_og[ck] = cv
+                    raw_qc["og_meta"] = cleaned_og
                 fe_raw = raw_qc.get("fe_blocks")
                 if isinstance(fe_raw, list):
-                    raw_qc = dict(raw_qc)
-                    raw_qc["fe_blocks"] = fe_raw[:64]
+                    cleaned_fe: list[dict[str, Any]] = []
+                    for item in fe_raw[:64]:
+                        if isinstance(item, dict):
+                            cleaned_fe.append({
+                                "id": str(item.get("id") or "")[:128],
+                                "w": item.get("w", 0),
+                                "h": item.get("h", 0),
+                                "ratio": item.get("ratio", 0),
+                            })
+                    raw_qc["fe_blocks"] = cleaned_fe
+                if "dir" in raw_qc:
+                    raw_qc["dir"] = str(raw_qc["dir"])[:32]
                 if "document_title" in raw_qc:
-                    raw_qc = dict(raw_qc)
-                    raw_qc["document_title"] = str(raw_qc["document_title"])[:512]
+                    ct = str(raw_qc["document_title"])[:512]
+                    raw_qc["document_title"] = scrub_oauth_url_params(ct) if "://" in ct else ct
             payload["layout_qc"] = scrub_sensitive_telemetry(raw_qc)
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         if len(encoded) > _MAX_DOM_INLINE_BYTES and isinstance(payload.get("elements"), list):

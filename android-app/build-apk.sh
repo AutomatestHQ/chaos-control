@@ -809,15 +809,20 @@ def _stage_verified_p12(build_dir: Path, p12_bytes: bytes) -> tuple[int, str, st
         build_dfd = -1
         return out_dfd, staged_leaf, str(build_dir / staged_leaf)
     finally:
-        if sfd >= 0:
-            os.close(sfd)
-        if created and build_dfd >= 0:
-            try:
-                os.unlink(staged_leaf, dir_fd=build_dfd)
-            except FileNotFoundError:
-                pass
-        if build_dfd >= 0:
-            os.close(build_dfd)
+        orig_term = signal.signal(signal.SIGTERM, signal.SIG_IGN) if hasattr(signal, "SIGTERM") else None
+        try:
+            if sfd >= 0:
+                os.close(sfd)
+            if created and build_dfd >= 0:
+                try:
+                    os.unlink(staged_leaf, dir_fd=build_dfd)
+                except FileNotFoundError:
+                    pass
+            if build_dfd >= 0:
+                os.close(build_dfd)
+        finally:
+            if orig_term is not None:
+                signal.signal(signal.SIGTERM, orig_term)
 
 
 explicit_p12 = os.environ.get("SIGNING_P12_PATH", "")
@@ -826,6 +831,8 @@ ks_alias = os.environ.get("SIGNING_KS_ALIAS", "")
 child_env = dict(os.environ)
 staged_build_dfd = -1
 staged_leaf_name = ""
+prev_sigterm = None
+jvm_args: list[str] = []
 
 if explicit_p12 or explicit_pass:
     if not explicit_p12:
@@ -841,6 +848,8 @@ if explicit_p12 or explicit_pass:
             sys.exit(1)
         ks_alias = stripped_alias
     ks_path = explicit_p12
+    if detect_jdk_major() >= 24:
+        jvm_args.append("-J-enable-native-access=ALL-UNNAMED")
 else:
     if ks_alias:
         print(
@@ -927,17 +936,20 @@ else:
             ):
                 raise ValueError(f"Invalid {alias_key} in {canonical_meta}")
             ks_alias = meta_alias.strip()
+        # Detect JDK major BEFORE staging the keystore so SIGTERM during `java -version` never leaves a p12 copy.
+        if detect_jdk_major() >= 24:
+            # Android SDK apksigner wrapper strips "-J" and prepends a single "-", so "-J-enable-native-access=..."
+            # becomes "--enable-native-access=ALL-UNNAMED" for the child JVM.
+            jvm_args.append("-J-enable-native-access=ALL-UNNAMED")
+        if hasattr(signal, "SIGTERM"):
+            def _on_sigterm(_signum: int, _frame: object) -> None:
+                raise SystemExit(143)
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
         staged_build_dfd, staged_leaf_name, ks_path = _stage_verified_p12(Path(build_dir_raw), p12_bytes)
         child_env["SIGNING_KS_PASS"] = pwd
     except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"[ERROR] Canonical signing auto-load failed: {exc}", file=sys.stderr)
         sys.exit(1)
-
-jvm_args: list[str] = []
-if detect_jdk_major() >= 24:
-    # Android SDK apksigner wrapper strips "-J" and prepends a single "-", so "-J-enable-native-access=..."
-    # becomes "--enable-native-access=ALL-UNNAMED" for the child JVM.
-    jvm_args.append("-J-enable-native-access=ALL-UNNAMED")
 
 sign_cmd = [
     apksigner_bin,
@@ -963,17 +975,14 @@ sign_cmd.extend([
     out_apk,
     aligned_apk,
 ])
-prev_sigterm = None
-if hasattr(signal, "SIGTERM"):
-    def _on_sigterm(_signum: int, _frame: object) -> None:
-        raise SystemExit(143)
-    prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 try:
     try:
         subprocess.run(sign_cmd, env=child_env, check=True)
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode or 1)
 finally:
+    if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if staged_build_dfd >= 0:
         try:
             if staged_leaf_name:
@@ -982,7 +991,7 @@ finally:
             pass
         finally:
             os.close(staged_build_dfd)
-    if prev_sigterm is not None:
+    if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, prev_sigterm)
 
 # Verify with --min-sdk-version 24 so apksigner validates both v2 (API 24-27) and v3 (API 28+)

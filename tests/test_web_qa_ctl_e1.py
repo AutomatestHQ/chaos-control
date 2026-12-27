@@ -49,14 +49,14 @@ class _FakePage:
         if self.big_qc:
             return {
                 "document_title": "Automatest",
-                "dir": "rtl",
+                "dir": "rtl" * 30,
                 "og_meta": {
                     "og:url": "https://automatest.org/?code=oauth_code_999&state=xyz&id_token=abc123",
-                    "og:description": "A" * 60_000,
+                    "og:description": "A? b; c? " + ("A" * 60_000),
                 },
                 "viewport": {"w": 390, "h": 844},
                 "scroll_width": 390,
-                "fe_blocks": [{"id": f"b{i}", "w": 390, "h": 100, "ratio": 1.0} for i in range(1000)],
+                "fe_blocks": [{"id": f"b{i}" + ("x" * 200), "w": 390, "h": 100, "ratio": 1.0, "junk": "z" * 500} for i in range(1000)],
             }
         return {
             "document_title": "Automatest",
@@ -189,8 +189,24 @@ class TestWebQaCtlE1(unittest.TestCase):
             raw_encoded = json.dumps(big_dom, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             self.assertLessEqual(len(raw_encoded), pw._MAX_DOM_INLINE_BYTES)
             self.assertLessEqual(len(big_dom["layout_qc"]["fe_blocks"]), 64)
+            self.assertLessEqual(len(big_dom["layout_qc"]["dir"]), 32)
+            self.assertTrue(all(len(b["id"]) <= 128 and "junk" not in b for b in big_dom["layout_qc"]["fe_blocks"]))
+            self.assertTrue(big_dom["layout_qc"]["og_meta"]["og:description"].startswith("A? b; c? "))
             self.assertNotIn("oauth_code_999", json.dumps(big_dom["layout_qc"]))
             self.assertNotIn("abc123", json.dumps(big_dom["layout_qc"]))
+
+            # Rejected in-process BrowserSessionManager.open_session must not mutate _viewport/_root_font_scale_pct.
+            mgr = bridge.BrowserSessionManager(mock_backend=False)
+            mgr._viewport = {"width": 1024, "height": 768}
+            mgr._root_font_scale_pct = 110
+            fake_pw_mod = type("FakePWMod", (), {"sync_playwright": staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("launch fail")))})()
+            import unittest.mock as _mock
+            with _mock.patch.dict(sys.modules, {"playwright": type("P", (), {})(), "playwright.sync_api": fake_pw_mod}):
+                with _mock.patch.object(mgr, "_resolve_browser_venv_python", return_value=None):
+                    with self.assertRaises(cc.ChaosSecurityError):
+                        mgr.open_session(engine="playwright", viewport_width=360, viewport_height=800, root_font_scale_pct=150)
+            self.assertEqual(mgr._viewport, {"width": 1024, "height": 768})
+            self.assertEqual(mgr._root_font_scale_pct, 110)
 
     def test_file_read_distinguishes_missing_from_non_regular_and_dangling_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:

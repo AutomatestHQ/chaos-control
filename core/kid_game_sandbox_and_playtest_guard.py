@@ -106,6 +106,51 @@ def write_pii_free_progress_0600(path: Path, record: dict[str, Any]) -> None:
     o_nonblock = getattr(os, "O_NONBLOCK", 0)
     o_cloexec = getattr(os, "O_CLOEXEC", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
+    use_dirfd = os.name == "posix" and os.open in os.supports_dir_fd and os.replace in os.supports_dir_fd
+    if not use_dirfd:
+        try:
+            existing = os.lstat(target)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                raise OSError(errno.ELOOP, f"Refusing symlink target: {target}")
+            if not stat.S_ISREG(existing.st_mode):
+                raise OSError(errno.EINVAL, f"Not a regular file: {target}")
+        tmp_path: Path | None = None
+        try:
+            for _ in range(16):
+                cand = target.parent / f".tmp-kid-progress-{secrets.token_hex(12)}"
+                try:
+                    fd = os.open(str(cand), os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock | o_cloexec, 0o600)
+                    tmp_path = cand
+                    break
+                except FileExistsError:
+                    continue
+            if tmp_path is None:
+                raise OSError(errno.EEXIST, "Failed to allocate unique temporary file")
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f"Short write to {target}")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, target)
+            tmp_path = None
+        except BaseException:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
+        return
+
     dir_flags = os.O_RDONLY | o_directory | o_nofollow | o_cloexec
     dfd = os.open(str(target.parent), dir_flags)
     tmp_name = ""
@@ -161,7 +206,11 @@ def write_pii_free_progress_0600(path: Path, record: dict[str, Any]) -> None:
         os.replace(tmp_name, target.name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp_name = ""
         if hasattr(os, "fsync"):
-            os.fsync(dfd)
+            try:
+                os.fsync(dfd)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+                    raise
     except BaseException:
         if tmp_name:
             try:
