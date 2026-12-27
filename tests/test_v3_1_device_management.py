@@ -1121,8 +1121,19 @@ public class ReconnectAndSwipeHarness {
                 text=True,
             )
             self.assertIn("package: name='org.automatest.chaoscontrol'", badging)
-            self.assertIn(f"versionCode='{APP_VERSION_CODE}'", badging)
-            self.assertIn(f"versionName='{APP_VERSION}'", badging)
+            expected_version = APP_VERSION
+            expected_code = APP_VERSION_CODE
+            try:
+                from core import version_resolver
+
+                derived = version_resolver.derive_from_git(REPO_ROOT)
+                expected_version = str(derived["version"])
+                expected_code = int(derived["android_version_code"])
+            except (OSError, RuntimeError, ValueError):
+                pass
+            self.assertIn(f"versionCode='{expected_code}'", badging)
+            self.assertIn(f"versionName='{expected_version}'", badging)
+            self.assertGreater(expected_code, 0)
             self.assertIn("targetSdkVersion:'35'", badging)
 
             xmltree = subprocess.check_output(

@@ -33,7 +33,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core import safe_fs, tool_registry  # noqa: E402
-from core.version import APP_VERSION  # noqa: E402
+from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from scripts.ci import check_zero_pii, verify_desktop_bundle  # noqa: E402
 
 DEFAULT_SOURCE_DATE_EPOCH = 315532800
@@ -694,8 +694,29 @@ def build_release_assets(
         _write_deterministic_tar_gz(out_root / schemas_name, memory_entries=schema_members, epoch=epoch)
     )
 
-    # Sorted SHA256SUMS.txt covering all 4 tarballs
-    built_sorted = sorted(built_files, key=lambda p: p.name)
+    # Commit-derived RELEASE_META.json (CalVer when git history is complete; SemVer fallback otherwise)
+    from core import version_resolver  # noqa: PLC0415
+
+    try:
+        release_meta = version_resolver.derive_from_git(src_root)
+    except (OSError, RuntimeError, ValueError):
+        release_meta = {
+            "schema_version": 1,
+            "version": version,
+            "release_tag": f"v{version}",
+            "android_version_code": APP_VERSION_CODE,
+            "fallback_version": APP_VERSION,
+            "fallback_version_code": APP_VERSION_CODE,
+            "derived_from": "fallback",
+        }
+    meta_path = out_root / "RELEASE_META.json"
+    _write_output_file(
+        meta_path,
+        (json.dumps(release_meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+
+    # Sorted SHA256SUMS.txt covering tarballs and RELEASE_META.json
+    built_sorted = sorted([*built_files, meta_path], key=lambda p: p.name)
     checksum_lines = [f"{_sha256_file(p)}  {p.name}" for p in built_sorted]
     sums_path = out_root / "SHA256SUMS.txt"
     _write_output_file(sums_path, ("\n".join(checksum_lines) + "\n").encode("utf-8"))
@@ -705,7 +726,8 @@ def build_release_assets(
         "version": version,
         "source_date_epoch": epoch,
         "output_dir": str(out_root),
-        "archives": [p.name for p in built_sorted],
+        "archives": [p.name for p in built_files],
+        "release_meta": str(meta_path),
         "sha256sums": str(sums_path),
     }
 
@@ -715,7 +737,13 @@ def main(argv: list[str] | None = None) -> int:
         description="Build deterministic, secret-free ChaosControl release tarballs and SHA256SUMS.txt"
     )
     ap.add_argument("--repo-root", default=str(REPO_ROOT), help="Repository root directory")
-    ap.add_argument("--output-dir", required=True, help="Output directory for release tarballs and SHA256SUMS.txt")
+    ap.add_argument(
+        "--output-dir",
+        "--out-dir",
+        dest="output_dir",
+        required=True,
+        help="Output directory for release tarballs, RELEASE_META.json, and SHA256SUMS.txt",
+    )
     ap.add_argument("--version", default=APP_VERSION, help="Release version string (default: core/version.py)")
     ap.add_argument(
         "--source-date-epoch",

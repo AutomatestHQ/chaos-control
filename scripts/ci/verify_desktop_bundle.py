@@ -37,6 +37,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/device_registry.py",
     "core/protocol_manifest.json",
     "core/version.py",
+    "core/version_resolver.py",
     "security/chaos_crypto.py",
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",

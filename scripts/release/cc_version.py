@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core import safe_fs, version_resolver  # noqa: E402
+from core.version import APP_VERSION_CODE  # noqa: E402
 
 
 def verify_release_meta_file(path: Path) -> dict[str, Any]:
@@ -55,10 +56,21 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--verify-release-meta", type=Path)
     mode.add_argument("--to-version-code", type=str)
     mode.add_argument("--from-version-code", type=int)
+    mode.add_argument("--check", action="store_true")
     args = p.parse_args(argv)
     try:
         if args.derive_from_git:
             res: Any = version_resolver.derive_from_git(args.repo_root.resolve())
+        elif args.check:
+            meta = version_resolver.derive_from_git(args.repo_root.resolve())
+            vc = int(meta["android_version_code"])
+            if vc <= APP_VERSION_CODE:
+                raise ValueError(
+                    f"Derived Android versionCode {vc} is not greater than fallback {APP_VERSION_CODE}."
+                )
+            if version_resolver.android_code_to_version(vc) != meta["version"]:
+                raise ValueError(f"Bijection check failed for {meta['version']} <-> {vc}")
+            res = meta
         elif args.write_release_meta is not None:
             if safe_fs.is_link_or_junction(args.write_release_meta):
                 raise ValueError(f"Refusing symlink output path: {args.write_release_meta}")
