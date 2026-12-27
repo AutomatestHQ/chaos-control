@@ -626,6 +626,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -893,6 +894,10 @@ else:
                     file=sys.stderr,
                 )
                 sys.exit(1)
+            if p12_err is not None and not isinstance(p12_err, FileNotFoundError):
+                raise p12_err
+            if meta_err is not None and not isinstance(meta_err, FileNotFoundError):
+                raise meta_err
             if p12_err is not None:
                 raise p12_err
             if meta_err is not None:
@@ -958,6 +963,11 @@ sign_cmd.extend([
     out_apk,
     aligned_apk,
 ])
+prev_sigterm = None
+if hasattr(signal, "SIGTERM"):
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        raise SystemExit(143)
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 try:
     try:
         subprocess.run(sign_cmd, env=child_env, check=True)
@@ -972,6 +982,8 @@ finally:
             pass
         finally:
             os.close(staged_build_dfd)
+    if prev_sigterm is not None:
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 # Verify with --min-sdk-version 24 so apksigner validates both v2 (API 24-27) and v3 (API 28+)
 # signing blocks rather than skipping v2 at minSdkVersion=31; strip password env from verify child.

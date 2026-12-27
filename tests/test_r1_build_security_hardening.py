@@ -386,7 +386,7 @@ class BuildApkHardeningTests(unittest.TestCase):
             calls_path = fx["log_dir"] / "apksigner_calls.jsonl"
             apksigner_spy = (
                 "#!/usr/bin/env python3\n"
-                "import json, os, pathlib, stat, sys\n"
+                "import json, os, pathlib, signal, stat, sys, time\n"
                 "args = sys.argv[1:]\n"
                 "ks_mode = None\n"
                 "ks_arg = ''\n"
@@ -400,6 +400,9 @@ class BuildApkHardeningTests(unittest.TestCase):
                 "    fh.write(json.dumps({'args': args, 'ks_arg': ks_arg, 'ks_mode': ks_mode, 'has_pass': bool(os.environ.get('SIGNING_KS_PASS'))}) + '\\n')\n"
                 "if os.environ.get('FAKE_APKSIGNER_FAIL') == '1':\n"
                 "    sys.exit(7)\n"
+                "if os.environ.get('FAKE_APKSIGNER_SIGTERM') == '1':\n"
+                "    os.kill(os.getppid(), signal.SIGTERM)\n"
+                "    time.sleep(0.5)\n"
                 "if '--out' in args:\n"
                 "    pathlib.Path(args[args.index('--out') + 1]).write_bytes(b'signed-apk')\n"
             )
@@ -456,6 +459,13 @@ class BuildApkHardeningTests(unittest.TestCase):
             env_fail["FAKE_APKSIGNER_FAIL"] = "1"
             p_fail = subprocess.run(["bash", str(fx["script"])], env=env_fail, capture_output=True, text=True)
             self.assertEqual(p_fail.returncode, 7)
+            self.assertEqual(list(fx["build_dir"].glob(".signing-p12-*.p12")), [])
+
+            # SIGTERM during apksigner triggers finally unlink of staged p12.
+            env_term = dict(base_env)
+            env_term["FAKE_APKSIGNER_SIGTERM"] = "1"
+            p_term = subprocess.run(["bash", str(fx["script"])], env=env_term, capture_output=True, text=True)
+            self.assertEqual(p_term.returncode, 143)
             self.assertEqual(list(fx["build_dir"].glob(".signing-p12-*.p12")), [])
 
             # Half-set env (either var alone, or alias alone) and bad explicit alias must fail closed.
@@ -578,10 +588,19 @@ class BuildApkHardeningTests(unittest.TestCase):
             with mock.patch.object(subprocess, "run", side_effect=OSError("boom")):
                 self.assertEqual(det(), 0)
 
-            # Symlinked metadata, symlinked p12, symlinked canonical_dir, and non-dir canonical_dir fail closed (not masked).
+            # Symlinked metadata with missing p12 must surface meta error (not missing p12).
             real_meta = root / "real_meta.json"
             shutil.move(str(meta), str(real_meta))
             meta.symlink_to(real_meta)
+            real_p12_tmp = root / "real_p12_tmp.p12"
+            shutil.move(str(p12), str(real_p12_tmp))
+            p_sym_miss = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(p_sym_miss.returncode, 0)
+            self.assertIn("Canonical signing auto-load failed", p_sym_miss.stderr)
+            self.assertIn(os.strerror(errno.ELOOP), p_sym_miss.stderr)
+            self.assertNotIn(str(p12), p_sym_miss.stderr)
+            shutil.move(str(real_p12_tmp), str(p12))
+
             p_sym = subprocess.run(["bash", str(fx["script"])], env=base_env, capture_output=True, text=True)
             self.assertNotEqual(p_sym.returncode, 0)
             self.assertIn("Canonical signing auto-load failed", p_sym.stderr)

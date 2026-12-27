@@ -825,10 +825,8 @@ class PlaywrightWorkerRuntime:
             vp_w = max(320, min(3840, int(1440 if raw_vp_w is None else raw_vp_w)))
             vp_h = max(320, min(2400, int(900 if raw_vp_h is None else raw_vp_h)))
             root_scale = max(50, min(200, int(100 if raw_scale is None else raw_scale)))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise WorkerError("PAYLOAD_INVALID", f"Invalid viewport/scale parameter: {exc}") from exc
-        self._viewport = {"width": vp_w, "height": vp_h}
-        self._root_font_scale_pct = root_scale
         blocked_apps = params.get("blocked_apps") or ()
         roots = params.get("allowed_workspace_roots") or ()
 
@@ -848,6 +846,8 @@ class PlaywrightWorkerRuntime:
         if self.active and not self.mock_mode:
             self.cmd_close()
 
+        self._viewport = {"width": vp_w, "height": vp_h}
+        self._root_font_scale_pct = root_scale
         self.mode = mode
         self.tab_policy = tab_policy
         self.headless = headless
@@ -1244,30 +1244,65 @@ class PlaywrightWorkerRuntime:
             }
         )
         if params.get("include_layout_qc") and not self.mock_mode and self._page is not None:
-            payload["layout_qc"] = scrub_sensitive_telemetry(
-                self._page.evaluate(
-                    """() => {
-                        const og = {};
-                        for (const m of document.querySelectorAll('meta[property^="og:"],meta[name^="twitter:"]')) {
-                            const k = m.getAttribute('property') || m.getAttribute('name');
-                            if (k) og[k] = m.getAttribute('content') || '';
+            raw_qc = self._page.evaluate(
+                """() => {
+                    const og = {};
+                    let ogCount = 0;
+                    for (const m of document.querySelectorAll('meta[property^="og:"],meta[name^="twitter:"]')) {
+                        if (ogCount >= 24) break;
+                        const k = (m.getAttribute('property') || m.getAttribute('name') || '').slice(0, 128);
+                        if (k && !(k in og)) {
+                            og[k] = (m.getAttribute('content') || '').slice(0, 512);
+                            ogCount += 1;
                         }
-                        const fe = [];
-                        for (const b of document.querySelectorAll('.fe-block')) {
-                            const r = b.getBoundingClientRect();
-                            fe.push({id: b.id || '', w: r.width, h: r.height, ratio: window.innerWidth ? r.width / window.innerWidth : 0});
-                        }
-                        return {document_title: document.title, dir: document.documentElement.dir || '', og_meta: og,
-                                viewport: {w: window.innerWidth, h: window.innerHeight}, scroll_width: document.documentElement.scrollWidth, fe_blocks: fe};
-                    }"""
-                )
+                    }
+                    const fe = [];
+                    for (const b of document.querySelectorAll('.fe-block')) {
+                        if (fe.length >= 64) break;
+                        const r = b.getBoundingClientRect();
+                        fe.push({id: (b.id || '').slice(0, 128), w: r.width, h: r.height, ratio: window.innerWidth ? r.width / window.innerWidth : 0});
+                    }
+                    const docEl = document.documentElement;
+                    return {document_title: (document.title || '').slice(0, 512), dir: docEl?.dir || '', og_meta: og,
+                            viewport: {w: window.innerWidth, h: window.innerHeight}, scroll_width: docEl?.scrollWidth || 0, fe_blocks: fe};
+                }"""
             )
+            if isinstance(raw_qc, dict):
+                og_raw = raw_qc.get("og_meta")
+                if isinstance(og_raw, dict):
+                    raw_qc = dict(raw_qc)
+                    raw_qc["og_meta"] = {
+                        str(k)[:128]: scrub_oauth_url_params(str(v)[:512])
+                        for idx, (k, v) in enumerate(og_raw.items())
+                        if idx < 24
+                    }
+                fe_raw = raw_qc.get("fe_blocks")
+                if isinstance(fe_raw, list):
+                    raw_qc = dict(raw_qc)
+                    raw_qc["fe_blocks"] = fe_raw[:64]
+                if "document_title" in raw_qc:
+                    raw_qc = dict(raw_qc)
+                    raw_qc["document_title"] = str(raw_qc["document_title"])[:512]
+            payload["layout_qc"] = scrub_sensitive_telemetry(raw_qc)
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         if len(encoded) > _MAX_DOM_INLINE_BYTES and isinstance(payload.get("elements"), list):
             while len(encoded) > _MAX_DOM_INLINE_BYTES and payload["elements"]:
                 payload["elements"].pop()
                 payload["truncated"] = True
                 encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded) > _MAX_DOM_INLINE_BYTES and isinstance(payload.get("layout_qc"), dict):
+            qc = payload["layout_qc"]
+            if isinstance(qc.get("fe_blocks"), list):
+                while len(encoded) > _MAX_DOM_INLINE_BYTES and qc["fe_blocks"]:
+                    qc["fe_blocks"].pop()
+                    payload["truncated"] = True
+                    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if isinstance(qc.get("og_meta"), dict):
+                while len(encoded) > _MAX_DOM_INLINE_BYTES and qc["og_meta"]:
+                    last_k = next(reversed(qc["og_meta"]))
+                    qc["og_meta"].pop(last_k, None)
+                    payload["truncated"] = True
+                    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         return payload
 
     def _resolve_locator(self, selector: str = "", ref: str = "", role: str = "", name: str = "") -> str:

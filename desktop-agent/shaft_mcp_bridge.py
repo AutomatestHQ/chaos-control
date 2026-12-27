@@ -3349,7 +3349,7 @@ class BrowserSessionManager:
                     inproc_font_scale = max(50, min(200, int(100 if root_font_scale_pct is None else root_font_scale_pct)))
                     self._viewport = dict(vp)
                     self._root_font_scale_pct = inproc_font_scale
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError) as exc:
                     raise cc.ChaosSecurityError("PAYLOAD_INVALID", f"Invalid viewport/scale parameter: {exc}") from exc
                 loaded_state: dict[str, Any] | None = None
                 if eff_mode == "isolated" and self.storage_state_path is not None and os.path.lexists(self.storage_state_path):
@@ -3827,23 +3827,64 @@ class BrowserSessionManager:
                 "fields": {},
             }
             if include_layout_qc:
-                res_doc["layout_qc"] = self._page.evaluate(
+                raw_qc = self._page.evaluate(
                     """() => {
                         const og = {};
+                        let ogCount = 0;
                         for (const m of document.querySelectorAll('meta[property^="og:"],meta[name^="twitter:"]')) {
-                            const k = m.getAttribute('property') || m.getAttribute('name');
-                            if (k) og[k] = m.getAttribute('content') || '';
+                            if (ogCount >= 24) break;
+                            const k = (m.getAttribute('property') || m.getAttribute('name') || '').slice(0, 128);
+                            if (k && !(k in og)) {
+                                og[k] = (m.getAttribute('content') || '').slice(0, 512);
+                                ogCount += 1;
+                            }
                         }
                         const fe = [];
                         for (const b of document.querySelectorAll('.fe-block')) {
+                            if (fe.length >= 64) break;
                             const r = b.getBoundingClientRect();
-                            fe.push({id: b.id || '', w: r.width, h: r.height, ratio: window.innerWidth ? r.width / window.innerWidth : 0});
+                            fe.push({id: (b.id || '').slice(0, 128), w: r.width, h: r.height, ratio: window.innerWidth ? r.width / window.innerWidth : 0});
                         }
-                        return {document_title: document.title, dir: document.documentElement.dir || '', og_meta: og,
-                                viewport: {w: window.innerWidth, h: window.innerHeight}, scroll_width: document.documentElement.scrollWidth, fe_blocks: fe};
+                        const docEl = document.documentElement;
+                        return {document_title: (document.title || '').slice(0, 512), dir: docEl?.dir || '', og_meta: og,
+                                viewport: {w: window.innerWidth, h: window.innerHeight}, scroll_width: docEl?.scrollWidth || 0, fe_blocks: fe};
                     }"""
                 )
-            return scrub_sensitive_telemetry(res_doc)
+                if isinstance(raw_qc, dict):
+                    raw_qc = dict(raw_qc)
+                    if isinstance(raw_qc.get("og_meta"), dict):
+                        raw_qc["og_meta"] = {
+                            str(k)[:128]: scrub_oauth_url_params(str(v)[:512])
+                            for idx, (k, v) in enumerate(raw_qc["og_meta"].items())
+                            if idx < 24
+                        }
+                    if isinstance(raw_qc.get("fe_blocks"), list):
+                        raw_qc["fe_blocks"] = raw_qc["fe_blocks"][:64]
+                    if "document_title" in raw_qc:
+                        raw_qc["document_title"] = str(raw_qc["document_title"])[:512]
+                res_doc["layout_qc"] = raw_qc
+            out_doc = scrub_sensitive_telemetry(res_doc)
+            encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            max_dom_bytes = 48 * 1024
+            if len(encoded) > max_dom_bytes and isinstance(out_doc.get("elements"), list):
+                while len(encoded) > max_dom_bytes and out_doc["elements"]:
+                    out_doc["elements"].pop()
+                    out_doc["truncated"] = True
+                    encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if len(encoded) > max_dom_bytes and isinstance(out_doc.get("layout_qc"), dict):
+                qc = out_doc["layout_qc"]
+                if isinstance(qc.get("fe_blocks"), list):
+                    while len(encoded) > max_dom_bytes and qc["fe_blocks"]:
+                        qc["fe_blocks"].pop()
+                        out_doc["truncated"] = True
+                        encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                if isinstance(qc.get("og_meta"), dict):
+                    while len(encoded) > max_dom_bytes and qc["og_meta"]:
+                        last_k = next(reversed(qc["og_meta"]))
+                        qc["og_meta"].pop(last_k, None)
+                        out_doc["truncated"] = True
+                        encoded = json.dumps(out_doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            return out_doc
         if self._backend_kind == "shaft-cli":
             dom_res = self._run_shaft_cli(
                 [

@@ -2,21 +2,24 @@
 """COPPA/GDPR-K Kid-Game Sandbox Fence & VirtualDisplay Playtest Guard (Wave KGS-CTL-E1).
 
 Pure-stdlib guard (zero network imports) enforcing:
-  1. Zero-egress payload scanner blocking http(s)://, ws(s)://, WebRTC ICE/STUN/TURN, CDN,
+  1. Zero-egress payload scanner blocking http(s)://, ws(s)://, WebRTC ICE/STUN/TURN(S), CDN,
      analytics, ad-SDK, chat, and IAP keys/strings.
-  2. 0600 O_NOFOLLOW local-only PII-free progress store rejecting child PII keys.
+  2. 0600 O_NOFOLLOW atomic local-only PII-free progress store rejecting child PII keys.
   3. Deterministic adult parental-gate challenge verifier.
   4. Single-approval (MAX_APPROVALS = 1) off-screen background VirtualDisplay playtest batch builder
      guaranteeing stop_bg finalization.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+import errno
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 from typing import Any
 
@@ -27,7 +30,9 @@ POST_RUN_APPROVALS_ALLOWED = 0
 _EGRESS_URL_RE = re.compile(r"(?:https?|wss?)://[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=-]+", re.IGNORECASE)
 _FORBIDDEN_SUBSTRINGS = (
     "stun:",
+    "stuns:",
     "turn:",
+    "turns:",
     "rtcpeerconnection",
     "iceservers",
     "doubleclick",
@@ -69,18 +74,18 @@ def scan_zero_egress_payload(text_or_json: str | dict[str, Any]) -> list[str]:
 
 
 def _walk_pii_keys(obj: Any, violations: list[str]) -> None:
-    if isinstance(obj, dict):
+    if isinstance(obj, Mapping):
         for k, v in obj.items():
             if str(k).strip().lower() in _CHILD_PII_KEYS:
                 violations.append(f"CHILD_PII_KEY_BLOCKED: {k}")
             _walk_pii_keys(v, violations)
-    elif isinstance(obj, list):
+    elif isinstance(obj, (list, tuple)):
         for item in obj:
             _walk_pii_keys(item, violations)
 
 
 def validate_pii_free_progress(record: dict[str, Any]) -> list[str]:
-    if not isinstance(record, dict):
+    if not isinstance(record, Mapping):
         raise ValueError("progress record must be a dict")
     violations: list[str] = []
     _walk_pii_keys(record, violations)
@@ -91,31 +96,81 @@ def write_pii_free_progress_0600(path: Path, record: dict[str, Any]) -> None:
     violations = validate_pii_free_progress(record)
     if violations:
         raise ValueError("; ".join(violations))
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_TRUNC
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    fd = os.open(str(path), flags, 0o600)
+    # Serialize before touching the filesystem so TypeError/ValueError never truncates existing state.
+    data = json.dumps(record, sort_keys=True).encode("utf-8")
+    target = Path(path)
+    if not target.name or target.name in (".", ".."):
+        raise ValueError(f"Invalid target filename: {target.name!r}")
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    dir_flags = os.O_RDONLY | o_directory | o_nofollow | o_cloexec
+    dfd = os.open(str(target.parent), dir_flags)
+    tmp_name = ""
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"Not a regular file: {path}")
-        if os.name == "posix":
-            os.fchmod(fd, 0o600)
-        data = json.dumps(record, sort_keys=True).encode("utf-8")
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError(f"Short write to {path}")
-            written += n
-        os.fsync(fd)
+        try:
+            existing = os.stat(target.name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                raise OSError(errno.ELOOP, f"Refusing symlink target: {target}")
+            if not stat.S_ISREG(existing.st_mode):
+                raise OSError(errno.EINVAL, f"Not a regular file: {target}")
+
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow | o_nonblock | o_cloexec
+        fd = -1
+        for _ in range(16):
+            cand = f".tmp-kid-progress-{secrets.token_hex(12)}"
+            try:
+                fd = os.open(cand, tmp_flags, 0o600, dir_fd=dfd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if fd < 0 or not tmp_name:
+            raise OSError(errno.EEXIST, "Failed to allocate unique temporary file")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, f"Not a regular file: {target}")
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(f"Short write to {target}")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        try:
+            pre_replace = os.stat(target.name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            pre_replace = None
+        if pre_replace is not None:
+            if stat.S_ISLNK(pre_replace.st_mode):
+                raise OSError(errno.ELOOP, f"Refusing symlink target: {target}")
+            if not stat.S_ISREG(pre_replace.st_mode):
+                raise OSError(errno.EINVAL, f"Not a regular file: {target}")
+        os.replace(tmp_name, target.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        tmp_name = ""
+        if hasattr(os, "fsync"):
+            os.fsync(dfd)
+    except BaseException:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except OSError:
+                pass
+        raise
     finally:
-        os.close(fd)
+        os.close(dfd)
 
 
 def create_parental_gate_token(question_seed: str, expected_answer: str) -> str:
@@ -124,6 +179,13 @@ def create_parental_gate_token(question_seed: str, expected_answer: str) -> str:
 
 
 def verify_parental_gate(question_seed: str, provided_answer: str, expected_token: str) -> bool:
+    if (
+        not isinstance(question_seed, str)
+        or not isinstance(provided_answer, str)
+        or not isinstance(expected_token, str)
+        or not expected_token.isascii()
+    ):
+        return False
     candidate = create_parental_gate_token(question_seed, provided_answer)
     return hmac.compare_digest(candidate, expected_token)
 
@@ -131,6 +193,9 @@ def verify_parental_gate(question_seed: str, provided_answer: str, expected_toke
 def build_virtual_display_playtest_batch(app_id: str, steps: list[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(app_id, str) or not app_id.strip():
         raise ValueError("app_id is required")
+    app_egress = scan_zero_egress_payload(app_id)
+    if app_egress:
+        raise ValueError("; ".join(app_egress))
     if not isinstance(steps, list) or not steps:
         raise ValueError("steps must be non-empty")
     for s in steps:

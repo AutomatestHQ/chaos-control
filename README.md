@@ -6,16 +6,16 @@
   </picture>
 </p>
 
-# Chaos Control v4.0.2 (by Automatest)
+# Chaos Control v4.0.3 (by Automatest)
 
 Zero-trust, multi-device, zero-popup background automation monorepo (`AutomatestHQ/chaos-control`) for **Android 12–17+ (`VirtualDisplay` via Shizuku `uid 2000` + hybrid `AccessibilityService` fallback)** and **Standalone Linux / Windows / macOS Desktops (`AT-SPI2` / `UIA` / `AX` + `shaft-cli`)**, protected by owner-locked `ChaosEnvelope v3` (`ECDSA-P256 + HKDF-SHA256 + AES-256-GCM`), **Two-Gate Approval UX ([ADR-005](docs/ADR-005-two-gate-approval-and-byok-providers.md))**, a unified multi-assistant tool gateway (`core/tool_registry.py`, `mcp_server.py`), and client-side 6-provider BYOK planning (`core/planner_adapter.py`).
 
-> **Release status:** Current codebase baseline is **`v4.0.2`** (Android `versionCode=37`), adopting the **Caliber Design System v2.0** (`caliber-v1` pure-symbol interlocking clasp + diamond lock mark; see [docs/brand/BRAND.md](docs/brand/BRAND.md)) while preserving `org.automatest.chaoscontrol` `applicationId`, RSA-4096 signing continuity, and `MAX_APPROVALS = 1`. Signed release [`v4.0.0`](https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0) (`versionCode=35`, commit `1c48df7`) remains published with GitHub Release assets and `SHA256SUMS.txt`. `#57` Render cutover is closed (archived `MohabMohie/chaos-control-relay` kept intact per owner decision 2026-12-20). The `main-protection` ruleset is active. Legacy `MohabMohie/chaos-control` stays private and is archived permanently. See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for the `#31` hardening review summary, reproducible asset checksums, and checklists.
+> **Release status:** Current codebase baseline is **`v4.0.3`** (Android `versionCode=38`), adopting the **Caliber Design System v2.0** (`caliber-v1` pure-symbol interlocking clasp + diamond lock mark; see [docs/brand/BRAND.md](docs/brand/BRAND.md)) while preserving `org.automatest.chaoscontrol` `applicationId`, RSA-4096 signing continuity, and `MAX_APPROVALS = 1`. Signed release [`v4.0.0`](https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0) (`versionCode=35`, commit `1c48df7`) remains published with GitHub Release assets and `SHA256SUMS.txt`. `#57` Render cutover is closed (archived `MohabMohie/chaos-control-relay` kept intact per owner decision 2026-12-20). The `main-protection` ruleset is active. Legacy `MohabMohie/chaos-control` stays private and is archived permanently. See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for the `#31` hardening review summary, reproducible asset checksums, and checklists.
 
-## Architecture Overview (`v4.0.2` + `Relay v1.3.0`)
+## Architecture Overview (`v4.0.3` + `Relay v1.3.0`)
 
 <p align="center">
-  <img src="docs/brand/bridge-architecture.svg" alt="Chaos Control v4.0.2 Zero-Trust Multi-Device E2EE Relay and Drive Queue Bus Architecture" width="920">
+  <img src="docs/brand/bridge-architecture.svg" alt="Chaos Control v4.0.3 Zero-Trust Multi-Device E2EE Relay and Drive Queue Bus Architecture" width="920">
 </p>
 
 ```text
@@ -30,7 +30,7 @@ Zero-trust, multi-device, zero-popup background automation monorepo (`Automatest
                                                                       +----------------------+                      +----------------------+
                                                                       v                                                                    v
                                             +--------------------------------------------------+  +--------------------------------------------------+
-                                            |  Slot 1: Sealed Android APK (v4.0.2, code 37)    |  |  Slot 2: Standalone Desktop Node (v4.0.2)        |
+                                            |  Slot 1: Sealed Android APK (v4.0.3, code 38)    |  |  Slot 2: Standalone Desktop Node (v4.0.3)        |
                                             |  org.automatest.chaoscontrol (Caliber v2.0 icon) |  |  Linux (AT-SPI2/Wayland) | Win (UIA) | macOS (AX)|
                                             |  - Hybrid a11y fallback + ui.paste_text          |  |  - Non-focus-stealing act_background + ui.drag   |
                                             |  - OwnerPolicy + blocked_packages + honest state |  |  - blocked_apps.json + 15s heartbeat + doctor    |

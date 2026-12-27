@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -36,14 +37,27 @@ class _FakeWorkerAdapter:
 
 
 class _FakePage:
-    def __init__(self) -> None:
+    def __init__(self, *, big_qc: bool = False) -> None:
         self.url = "https://automatest.org/"
         self.last_js = ""
+        self.big_qc = big_qc
 
     def evaluate(self, script: str, arg=None):
         self.last_js = script
         if arg is not None:
             return [{"tag": "h1", "id": "title", "name": "", "role": "", "aria_label": "", "text": "Hello"}]
+        if self.big_qc:
+            return {
+                "document_title": "Automatest",
+                "dir": "rtl",
+                "og_meta": {
+                    "og:url": "https://automatest.org/?code=oauth_code_999&state=xyz&id_token=abc123",
+                    "og:description": "A" * 60_000,
+                },
+                "viewport": {"w": 390, "h": 844},
+                "scroll_width": 390,
+                "fe_blocks": [{"id": f"b{i}", "w": 390, "h": 100, "ratio": 1.0} for i in range(1000)],
+            }
         return {
             "document_title": "Automatest",
             "dir": "rtl",
@@ -96,7 +110,6 @@ class TestWebQaCtlE1(unittest.TestCase):
             self.assertTrue(exe.execute_step({"cmd": "cli.exec_scoped", "argv": [sys.executable, "--version"]})["ok"])
             self.assertEqual(calls["wl"], 0)
 
-            # Live/non-headless browser.open (including ws_url without mode, and non-bool headless string) still checks window_list.
             for idx, live_step in enumerate(
                 (
                     {"cmd": "browser.open", "headless": False},
@@ -152,9 +165,15 @@ class TestWebQaCtlE1(unittest.TestCase):
             rt.cmd_open({"viewport_width": 390, "viewport_height": 844, "root_font_scale_pct": 125})
             self.assertEqual(rt._viewport, {"width": 390, "height": 844})
             self.assertEqual(rt._root_font_scale_pct, 125)
-            with self.assertRaises(pw.WorkerError) as ctx:
-                rt.cmd_open({"viewport_width": True})
-            self.assertEqual(ctx.exception.error_code, "PAYLOAD_INVALID")
+            for bad_val in (True, float("inf")):
+                with self.assertRaises(pw.WorkerError) as ctx:
+                    rt.cmd_open({"viewport_width": bad_val})
+                self.assertEqual(ctx.exception.error_code, "PAYLOAD_INVALID")
+            # Rejected cmd_open (ws_url without live_attach) must not mutate stored viewport/scale.
+            with self.assertRaises(pw.WorkerError):
+                rt.cmd_open({"viewport_width": 800, "root_font_scale_pct": 150, "ws_url": "ws://127.0.0.1:9222/x"})
+            self.assertEqual(rt._viewport, {"width": 390, "height": 844})
+            self.assertEqual(rt._root_font_scale_pct, 125)
 
             rt.mock_mode = False
             rt.active = True
@@ -165,7 +184,15 @@ class TestWebQaCtlE1(unittest.TestCase):
             self.assertEqual(qc_dom["layout_qc"]["fe_blocks"][0]["ratio"], 1.0)
             self.assertNotIn("owner@example.com", json.dumps(qc_dom["layout_qc"]))
 
-    def test_file_read_distinguishes_missing_from_dangling_symlink(self) -> None:
+            rt._page = _FakePage(big_qc=True)
+            big_dom = rt.cmd_dom({"include_layout_qc": True})
+            raw_encoded = json.dumps(big_dom, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            self.assertLessEqual(len(raw_encoded), pw._MAX_DOM_INLINE_BYTES)
+            self.assertLessEqual(len(big_dom["layout_qc"]["fe_blocks"]), 64)
+            self.assertNotIn("oauth_code_999", json.dumps(big_dom["layout_qc"]))
+            self.assertNotIn("abc123", json.dumps(big_dom["layout_qc"]))
+
+    def test_file_read_distinguishes_missing_from_non_regular_and_dangling_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             exe = bridge.DesktopBatchExecutor(
@@ -184,6 +211,12 @@ class TestWebQaCtlE1(unittest.TestCase):
             with self.assertRaises(cc.ChaosSecurityError) as dir_ctx:
                 exe.execute_step({"cmd": "file.read", "path": "subdir"})
             self.assertEqual(dir_ctx.exception.code, "FILE_UNREADABLE")
+
+            dangling = ws / "dangling.txt"
+            os.symlink(ws / "nowhere.txt", dangling)
+            with self.assertRaises(cc.ChaosSecurityError) as sym_ctx:
+                exe.execute_step({"cmd": "file.read", "path": "dangling.txt"})
+            self.assertEqual(sym_ctx.exception.code, "FILE_NOT_FOUND")
 
 
 if __name__ == "__main__":
