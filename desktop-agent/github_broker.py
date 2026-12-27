@@ -51,6 +51,7 @@ DEFAULT_ALLOWED_GITHUB_TARGETS: tuple[str, ...] = (
     "AutomatestHQ/*",
     "ShaftHQ/*",
     "MohabMohie/chaos-hub",
+    "MohabMohie/automatest-website",
 )
 MAX_ISSUE_BODY_CHARS = 65_536
 MAX_BATCH_OPERATIONS = 50

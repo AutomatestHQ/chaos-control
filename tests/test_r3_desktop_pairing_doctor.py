@@ -1083,13 +1083,21 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 {"cmd": "ui.drag", "x1": 0, "y1": 0, "x2": 200, "y2": 200, "duration_ms": 300},
                 {"cmd": "ui.double_tap", "x": 10, "y": 20},
                 {"cmd": "ui.long_press", "x": 10, "y": 20, "long_press_ms": 500},
-                {"cmd": "browser.open"},
+                {"cmd": "browser.open", "headless": False},
+                {"cmd": "browser.open", "mode": "live_attach"},
+                {"cmd": "browser.open", "ws_url": "ws://127.0.0.1:9222/devtools/browser/abc"},
                 {"cmd": "browser.navigate", "url": "https://example.com"},
-                {"cmd": "cli.exec_scoped", "argv": ["echo", "hi"]},
                 {"cmd": "guide.annotate", "label": "tip"},
                 {"cmd": "guide.clear"},
             ):
                 self.assertEqual(exe_blk.execute_step(step)["error_code"], "BLOCKED_APP_VISIBLE", msg=step)
+
+            # Headless background browser.open and cli.exec_scoped skip live window_list() on locked desktops.
+            self.assertTrue(exe_blk.execute_step({"cmd": "browser.open"})["ok"])
+            self.assertEqual(
+                exe_blk.execute_step({"cmd": "cli.exec_scoped", "argv": ["1password", "--version"]})["error_code"],
+                "BLOCKED_APP_VISIBLE",
+            )
 
             # Explicit browser.close succeeds for session teardown even when blocked app is focused,
             # while still rejecting explicit blocked fields on the step itself.

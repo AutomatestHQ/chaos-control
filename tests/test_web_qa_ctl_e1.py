@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Unit tests for WEB-QA-CTL-E1 (#271)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for p in (str(REPO_ROOT), str(REPO_ROOT / "desktop-agent")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import github_broker as gb  # noqa: E402
+import playwright_worker as pw  # noqa: E402
+import shaft_mcp_bridge as bridge  # noqa: E402
+from security import chaos_crypto as cc  # noqa: E402
+
+
+class _FakeWorkerAdapter:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    def call(self, method: str, params: dict) -> dict:
+        self.calls.append((method, dict(params)))
+        if method == "browser.open":
+            return {"ok": True, "cmd": "browser.open", "mode": params.get("mode", "isolated")}
+        if method == "browser.dom":
+            return {"ok": True, "cmd": "browser.dom", "elements": [], "layout_qc": {"document_title": "Test"}}
+        return {"ok": True, "cmd": method}
+
+    def close(self) -> None:
+        return None
+
+
+class _FakePage:
+    def __init__(self) -> None:
+        self.url = "https://automatest.org/"
+        self.last_js = ""
+
+    def evaluate(self, script: str, arg=None):
+        self.last_js = script
+        if arg is not None:
+            return [{"tag": "h1", "id": "title", "name": "", "role": "", "aria_label": "", "text": "Hello"}]
+        return {
+            "document_title": "Automatest",
+            "dir": "rtl",
+            "og_meta": {"og:title": "Automatest", "og:note": "owner@example.com"},
+            "viewport": {"w": 390, "h": 844},
+            "scroll_width": 390,
+            "fe_blocks": [{"id": "hero", "w": 390, "h": 200, "ratio": 1.0}],
+        }
+
+
+class TestWebQaCtlE1(unittest.TestCase):
+    def test_github_broker_allowlists_automatest_website(self) -> None:
+        self.assertIn("MohabMohie/automatest-website", gb.DEFAULT_ALLOWED_GITHUB_TARGETS)
+
+    def test_file_write_remains_legacy_denied(self) -> None:
+        self.assertIn("file.write", cc.MUTATING_OPS)
+        self.assertNotIn("file.write", cc.DESKTOP_ONLY_V3_COMMANDS)
+        manifest = json.loads((REPO_ROOT / "core" / "protocol_manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("file.write", manifest["sets"]["LEGACY_DENIED_MUTATING_OPS"])
+
+    def test_locked_desktop_skips_window_list_for_cli_and_headless_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sec = Path(td) / "secrets"
+            sec.mkdir(mode=0o700)
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            bridge.save_blocked_apps(sec, ["1password"])
+            calls = {"wl": 0}
+
+            def _locked_runner(_argv, *, stdin_text=None):
+                calls["wl"] += 1
+                raise AssertionError("window_list() must not be called for cli.exec_scoped or headless browser.open")
+
+            exe = bridge.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="a" * 64,
+                allowed_workspace_roots=[ws],
+                platform_name="linux",
+                ui_runner=_locked_runner,
+                secrets_dir=sec,
+                mock_backend=True,
+            )
+            self.assertTrue(exe.execute_step({"cmd": "browser.open"})["ok"])
+            self.assertEqual(calls["wl"], 0)
+            self.assertEqual(
+                exe.execute_step({"cmd": "cli.exec_scoped", "argv": ["1password", "--version"]})["error_code"],
+                "BLOCKED_APP_VISIBLE",
+            )
+            self.assertEqual(calls["wl"], 0)
+            self.assertTrue(exe.execute_step({"cmd": "cli.exec_scoped", "argv": [sys.executable, "--version"]})["ok"])
+            self.assertEqual(calls["wl"], 0)
+
+            # Live/non-headless browser.open (including ws_url without mode, and non-bool headless string) still checks window_list.
+            for idx, live_step in enumerate(
+                (
+                    {"cmd": "browser.open", "headless": False},
+                    {"cmd": "browser.open", "headless": "false"},
+                    {"cmd": "browser.open", "mode": "live_attach"},
+                    {"cmd": "browser.open", "ws_url": "ws://127.0.0.1:9222/devtools/browser/abc"},
+                ),
+                start=1,
+            ):
+                before = calls["wl"]
+                res_live = exe.execute_step(live_step)
+                self.assertEqual(calls["wl"], before + 1, msg=f"step {idx}: {live_step}")
+                self.assertEqual(res_live["error_code"], "BLOCKED_APP_VISIBLE", msg=live_step)
+
+    def test_viewport_and_layout_qc_forwarding_and_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            exe = bridge.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="b" * 64,
+                allowed_workspace_roots=[ws],
+                platform_name="linux",
+                mock_backend=False,
+            )
+            fake_worker = _FakeWorkerAdapter()
+            exe.browser._worker_adapter = fake_worker
+            exe.browser._injected_worker_client = fake_worker
+
+            for w, h, scale in ((360, 800, 100), (390, 844, 125), (768, 1024, 100), (1512, 982, 100)):
+                res = exe.execute_step(
+                    {
+                        "cmd": "browser.open",
+                        "engine": "playwright",
+                        "headless": True,
+                        "viewport_width": w,
+                        "viewport_height": h,
+                        "root_font_scale_pct": scale,
+                    }
+                )
+                self.assertTrue(res["ok"])
+                method, params = fake_worker.calls[-1]
+                self.assertEqual(method, "browser.open")
+                self.assertEqual(params["viewport_width"], w)
+                self.assertEqual(params["viewport_height"], h)
+                self.assertEqual(params["root_font_scale_pct"], scale)
+
+            dom = exe.execute_step({"cmd": "browser.dom", "max_elements": 50, "include_layout_qc": True})
+            self.assertTrue(dom["ok"])
+            self.assertEqual(fake_worker.calls[-1], ("browser.dom", {"max_elements": 50, "include_layout_qc": True}))
+            self.assertIn("layout_qc", dom)
+
+            rt = pw.PlaywrightWorkerRuntime(mock_mode=True)
+            rt.cmd_open({"viewport_width": 390, "viewport_height": 844, "root_font_scale_pct": 125})
+            self.assertEqual(rt._viewport, {"width": 390, "height": 844})
+            self.assertEqual(rt._root_font_scale_pct, 125)
+            with self.assertRaises(pw.WorkerError) as ctx:
+                rt.cmd_open({"viewport_width": True})
+            self.assertEqual(ctx.exception.error_code, "PAYLOAD_INVALID")
+
+            rt.mock_mode = False
+            rt.active = True
+            rt._page = _FakePage()
+            qc_dom = rt.cmd_dom({"include_layout_qc": True})
+            self.assertEqual(qc_dom["layout_qc"]["document_title"], "Automatest")
+            self.assertEqual(qc_dom["layout_qc"]["dir"], "rtl")
+            self.assertEqual(qc_dom["layout_qc"]["fe_blocks"][0]["ratio"], 1.0)
+            self.assertNotIn("owner@example.com", json.dumps(qc_dom["layout_qc"]))
+
+    def test_file_read_distinguishes_missing_from_dangling_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            exe = bridge.DesktopBatchExecutor(
+                nickname="rog",
+                device_spki_sha256="c" * 64,
+                allowed_workspace_roots=[ws],
+                platform_name="linux",
+                mock_backend=True,
+            )
+            with self.assertRaises(cc.ChaosSecurityError) as miss_ctx:
+                exe.execute_step({"cmd": "file.read", "path": "missing.txt"})
+            self.assertEqual(miss_ctx.exception.code, "FILE_NOT_FOUND")
+
+            sub_dir = ws / "subdir"
+            sub_dir.mkdir()
+            with self.assertRaises(cc.ChaosSecurityError) as dir_ctx:
+                exe.execute_step({"cmd": "file.read", "path": "subdir"})
+            self.assertEqual(dir_ctx.exception.code, "FILE_UNREADABLE")
+
+
+if __name__ == "__main__":
+    unittest.main()
