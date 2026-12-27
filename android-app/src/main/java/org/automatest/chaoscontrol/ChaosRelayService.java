@@ -500,6 +500,11 @@ public final class ChaosRelayService extends Service {
                 String msg = t.getMessage();
                 if (msg != null && msg.startsWith("EXCLUDE_PACKAGES_INVALID")) {
                     err.put("error_code", "EXCLUDE_PACKAGES_INVALID");
+                } else if (msg != null && msg.startsWith("MISSING_FIELD")) {
+                    err.put("error_code", "MISSING_FIELD");
+                    if (msg.contains("'keycode'")) {
+                        err.put("missing_field", "keycode");
+                    }
                 }
                 return err;
             } catch (Exception ignored) {
@@ -675,11 +680,46 @@ public final class ChaosRelayService extends Service {
         final long startEpoch = mgr.beginBatchGeneration(requiredEpoch);
         boolean batchCompletedNormally = false;
         ChaosConfigStore batchCfg = ChaosConfigStore.get(this);
-        screenWakePolicy.onSessionStart(
-                "batch",
-                batchCfg.keepScreenAwakeDuringSession(),
-                System.currentTimeMillis(),
-                ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        boolean batchHasMutatingOrSessionStart;
+        if (prevalidatedGroups != null) {
+            boolean groupMut = ChaosEnvelopeVerifier.hasAnyMutatingJson(taskObj);
+            if (!groupMut) {
+                for (java.util.Map<String, Object> grp : prevalidatedGroups) {
+                    if (mapListHasSessionStart(grp.get("steps"))
+                            || mapListHasSessionStart(grp.get("recovery_nav"))) {
+                        groupMut = true;
+                        break;
+                    }
+                }
+            }
+            batchHasMutatingOrSessionStart = groupMut;
+        } else {
+            boolean stepMut = false;
+            for (JSONObject step : prevalidatedSteps) {
+                String sc = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+                if ("start_bg".equals(sc) || "session.open".equals(sc)
+                        || ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
+                    stepMut = true;
+                    break;
+                }
+            }
+            batchHasMutatingOrSessionStart = stepMut;
+        }
+        boolean acquireBatchHold = ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(
+                batchHasMutatingOrSessionStart, stopBg);
+        long batchNowMs = System.currentTimeMillis();
+        if (acquireBatchHold) {
+            screenWakePolicy.onSessionStart(
+                    "batch",
+                    batchCfg.keepScreenAwakeDuringSession(),
+                    batchNowMs,
+                    ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        } else {
+            screenWakePolicy.onSessionActivity(
+                    batchCfg.keepScreenAwakeDuringSession(),
+                    batchNowMs,
+                    ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        }
         try {
             mgr.beginBatchLease();
             if (prevalidatedGroups != null) {
@@ -832,13 +872,30 @@ public final class ChaosRelayService extends Service {
             batchCompletedNormally = true;
             return out;
         } finally {
-            if (stopBg || !batchCompletedNormally) {
+            if (stopBg || (acquireBatchHold && !batchCompletedNormally)) {
                 screenWakePolicy.onSessionEnd("batch_complete");
             }
             if (!batchCompletedNormally) {
                 mgr.clearBatchLeaseState();
             }
         }
+    }
+
+    private static boolean mapListHasSessionStart(Object rawList) {
+        if (!(rawList instanceof java.util.List)) {
+            return false;
+        }
+        for (Object sObj : (java.util.List<?>) rawList) {
+            if (!(sObj instanceof java.util.Map)) {
+                continue;
+            }
+            Object rawCmd = ((java.util.Map<?, ?>) sObj).get("cmd");
+            String sc = rawCmd == null ? "" : String.valueOf(rawCmd).trim().toLowerCase(Locale.ROOT);
+            if ("start_bg".equals(sc) || "session.open".equals(sc)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Long extractStrictEpochIfPresent(JSONObject obj) {

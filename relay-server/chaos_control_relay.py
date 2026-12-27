@@ -51,6 +51,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 # Ensure monorepo `security.chaos_crypto` is importable even when PYTHONPATH=relay-server
@@ -2327,6 +2328,11 @@ _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
     "shaft.list_toolsets",
 })
 
+_MOBILE_CMD_ALIAS_HINTS: MappingProxyType[str, str] = MappingProxyType({
+    "long_press": "Use cmd='tap' with long_press_ms in [0, 5000]",
+    "replace_text": "Use cmd='type' with replace_existing=true (or ui.replace_text)",
+})
+
 _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset({
     "app.deeplink",
     "clipboard.set",
@@ -2472,7 +2478,11 @@ def _fallback_validate_mobile_task(doc: dict[str, Any]) -> None:
         ):
             raise ValueError(f"SLOT_CMD_FORBIDDEN: desktop command '{scmd}' forbidden on mobile slot in {label}")
         if scmd not in _FALLBACK_ALLOWED_MOBILE_V3:
-            raise ValueError(f"CWE78_CMD_REJECTED: disallowed command '{scmd}' in {label}")
+            hint = _MOBILE_CMD_ALIAS_HINTS.get(scmd_l)
+            msg = f"CWE78_CMD_REJECTED: disallowed command '{scmd}' in {label}"
+            if hint:
+                msg = f"{msg}. Hint: {hint}"
+            raise ValueError(msg)
 
     def _chk_groups(groups: Any, label: str) -> None:
         if not isinstance(groups, list) or not groups:
@@ -2544,6 +2554,10 @@ def _validate_phase0_step_fallback(step: dict[str, Any], idx: int, *, slot: str 
     if not isinstance(step, dict):
         raise Phase0MutationForbiddenError(f"PHASE0_MUTATION_FORBIDDEN: step {idx} must be a JSON object")
     _reject_forbidden_step_keys(step, f"Phase 0 step {idx}")
+    if step.get("auto_relaunch") is not None and step.get("auto_relaunch") is not False:
+        raise Phase0MutationForbiddenError(
+            f"PHASE0_MUTATION_FORBIDDEN: auto_relaunch is forbidden in Phase 0 step {idx}"
+        )
     nested = _ACTION_CONTAINER_KEYS.intersection(str(k).strip().lower() for k in step.keys())
     if nested:
         raise Phase0MutationForbiddenError(
@@ -2756,6 +2770,8 @@ def _lease_err_code(msg: str) -> str:
         return "CWE78_CMD_REJECTED"
     if "SLOT_CMD_FORBIDDEN" in msg:
         return "SLOT_CMD_FORBIDDEN"
+    if "MISSING_FIELD" in msg:
+        return "MISSING_FIELD"
     if "STEPS_DIGEST_MISMATCH" in msg or "PAYLOAD_INVALID" in msg:
         return "STEPS_DIGEST_MISMATCH"
     if "PLAN_DIGEST_MISMATCH" in msg:

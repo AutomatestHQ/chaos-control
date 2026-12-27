@@ -39,6 +39,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 ENVELOPE_VERSION = "2.0"
@@ -2109,6 +2110,10 @@ def validate_phase0_investigate_steps(
     allowed_ops = MOBILE_PHASE0_READONLY_OPS if (slot or "").strip().lower() == "mobile" else PHASE0_READONLY_OPS
     for idx, step in enumerate(steps):
         _reject_forbidden_keys_recursive(step, where=f"Phase 0 step {idx}")
+        if step.get("auto_relaunch") is not None and step.get("auto_relaunch") is not False:
+            raise ReadOnlyViolationError(
+                f"auto_relaunch is forbidden in Phase 0 INVESTIGATE (step {idx})"
+            )
         cmd = str(step.get("cmd") or "").strip().lower()
         if not cmd:
             raise ReadOnlyViolationError(f"Phase 0 step {idx} missing 'cmd'")
@@ -2206,6 +2211,12 @@ def _validate_cli_exec_scoped_step(step: dict[str, Any], idx: int) -> None:
             )
 
 
+MOBILE_CMD_ALIAS_HINTS: MappingProxyType[str, str] = MappingProxyType({
+    "long_press": "Use cmd='tap' with long_press_ms in [0, 5000]",
+    "replace_text": "Use cmd='type' with replace_existing=true (or ui.replace_text)",
+})
+
+
 def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> None:
     """
     Validate inner task commands against the slot-aware ChaosControl v3 / shaft-mcp allowlist.
@@ -2243,10 +2254,11 @@ def validate_task_commands_v3(task_dict: dict[str, Any], target_slot: str) -> No
                 f"Desktop-only command '{cmd_val}' is forbidden on mobile slot",
             )
         if cmd_val not in allowed_for_slot:
-            raise ChaosSecurityError(
-                "CWE78_CMD_REJECTED",
-                f"Command '{cmd_val}' is outside the allowlist for slot '{slot}'",
-            )
+            hint = MOBILE_CMD_ALIAS_HINTS.get(cmd_val.lower()) if slot == "mobile" else None
+            msg = f"Command '{cmd_val}' is outside the allowlist for slot '{slot}'"
+            if hint:
+                msg = f"{msg}. Hint: {hint}"
+            raise ChaosSecurityError("CWE78_CMD_REJECTED", msg)
         if cmd_val == "cli.exec_scoped":
             _validate_cli_exec_scoped_step(obj, step_idx)
 

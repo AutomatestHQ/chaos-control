@@ -85,6 +85,53 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn("keep_screen_awake_during_session", bg_src)
         self.assertIn("pasteViaClipboardKeyChord", bg_src)
 
+    def test_289_290_android_source_safety_invariants(self) -> None:
+        bg_src = (JAVA_DIR / "ChaosBgUserService.java").read_text(encoding="utf-8")
+        self.assertIn("KeyEvent.KEYCODE_ESCAPE", bg_src)
+        self.assertIn('"DESKTOP_SITE_ITEM_NOT_FOUND"', bg_src)
+        self.assertIn('"menu_dismissed"', bg_src)
+        self.assertIn('"a11y_clicked"', bg_src)
+        self.assertIn('"a11y_fallback_reason"', bg_src)
+        self.assertIn('"DISPLAY_EXPIRED_RELAUNCH_REQUIRED"', bg_src)
+        self.assertIn('"MISSING_FIELD"', bg_src)
+        self.assertIn('"missing_field", "keycode"', bg_src)
+        self.assertIn("NoFrameRenderedException", bg_src)
+        self.assertIn('"NO_FRAME_RENDERED_YET"', bg_src)
+        self.assertIn("optNonNullString", bg_src)
+        self.assertIn("List<AccessibilityWindowInfo> orderedWindows = canonicalWindowRoots(windows);", bg_src)
+        self.assertIn("for (int i = orderedWindows.size() - 1; i >= 0; i--)", bg_src)
+        self.assertIn("menuDismissed = openedMenu && safeDismissChromeMenu(displayId);", bg_src)
+        self.assertIn("private boolean safeDismissChromeMenu(int displayId)", bg_src)
+        self.assertIn("private static boolean isTargetBlockedByOwner(OwnerPolicy ownerPolicy, String target)", bg_src)
+        self.assertIn("rolloverTracker.onBackgroundDeeplinked(displayId,", bg_src)
+        self.assertIn('return new A11yClickResult(false, "ACTION_CLICK_RETURNED_FALSE");', bg_src)
+        relaunch_body = bg_src.split("private int relaunchLastTargetOnNewBgDisplay(")[1].split("private void removeAndCloseSingleScreen(")[0]
+        self.assertIn("TRAMPOLINE_DELIVERED_WARNING", relaunch_body)
+        self.assertIn("long genBefore = cancelGen.get();", relaunch_body)
+        self.assertIn("ProcResult pr = execProcessResult(", relaunch_body)
+        self.assertIn("!pr.timedOut", relaunch_body)
+        self.assertIn("pr.exitCode == 0", relaunch_body)
+        self.assertNotIn("force_move", relaunch_body)
+        self.assertIn("fg0 == null || pkgOnly.equals(fg0)", relaunch_body)
+        self.assertIn("Boolean.TRUE.equals(req.opt(\"auto_relaunch\"))", bg_src)
+
+        svc_src = (JAVA_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
+        self.assertIn("ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(", svc_src)
+        self.assertIn("mapListHasSessionStart(grp.get(\"steps\"))", svc_src)
+        self.assertIn("mapListHasSessionStart(grp.get(\"recovery_nav\"))", svc_src)
+        self.assertIn('"MISSING_FIELD"', svc_src)
+        self.assertIn('"missing_field", "keycode"', svc_src)
+
+        a11y_src = (JAVA_DIR / "ChaosAccessibilityService.java").read_text(encoding="utf-8")
+        self.assertIn("optNonNullString", a11y_src)
+        self.assertIn('"MISSING_FIELD"', a11y_src)
+        self.assertIn('"missing_field", "keycode"', a11y_src)
+
+        env_src = (JAVA_DIR / "ChaosEnvelopeVerifier.java").read_text(encoding="utf-8")
+        self.assertIn("COMPLETED_CAMPAIGN_REPLAY_CAPACITY = 8192;", env_src)
+        self.assertNotIn('"long_press"', env_src.split("ALLOWED_V3_MOBILE_COMMANDS")[1].split(");")[0])
+        self.assertNotIn('"replace_text"', env_src.split("ALLOWED_V3_MOBILE_COMMANDS")[1].split(");")[0])
+
     def test_java17_real_bytecode_bundle_279_280_281_282(self) -> None:
         javac = shutil.which("javac")
         java = shutil.which("java")
@@ -405,6 +452,141 @@ public final class AndroidVdBundleHarness {
         homeSeq.put("sequence", Collections.singletonList(badHome));
         expectSec("HOME in sequence on bg", "HOME_FORBIDDEN_ON_BG_DISPLAY", () -> ShaftMcpMobileAdapter.normalizeStepMap(homeSeq));
 
+        // --- #289 / #290: batch wake hold, replay cap 8192, hints, MISSING_FIELD, rollover, a11y reason ---
+        check(!ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(false, false),
+                "read-only batch with stop_bg=false must not acquire wake hold");
+        check(!ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(false, true),
+                "read-only batch with stop_bg=true must not acquire wake hold");
+        check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(true, false),
+                "mutating/session-start batch acquires wake hold");
+        check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(true, true),
+                "mutating/session-start batch with stop_bg=true acquires wake hold");
+
+        Map<String, Object> roWithAutoRelaunch = new LinkedHashMap<>();
+        roWithAutoRelaunch.put("cmd", "tree");
+        roWithAutoRelaunch.put("auto_relaunch", Boolean.TRUE);
+        check(ChaosEnvelopeVerifier.isMutatingStepMap(roWithAutoRelaunch),
+                "auto_relaunch=true marks otherwise read-only step as mutating");
+        expectSec("auto_relaunch forbidden in INVESTIGATE", "PHASE0_MUTATION_FORBIDDEN",
+                () -> ChaosEnvelopeVerifier.verifyReadOnlyInvestigationSteps(roWithAutoRelaunch));
+        Map<String, Object> roWithAutoRelaunchStr = new LinkedHashMap<>();
+        roWithAutoRelaunchStr.put("cmd", "tree");
+        roWithAutoRelaunchStr.put("auto_relaunch", "true");
+        check(ChaosEnvelopeVerifier.isMutatingStepMap(roWithAutoRelaunchStr),
+                "string auto_relaunch='true' fails closed as mutating");
+
+        check(ChaosEnvelopeVerifier.COMPLETED_CAMPAIGN_REPLAY_CAPACITY == 8192,
+                "COMPLETED_CAMPAIGN_REPLAY_CAPACITY must be 8192");
+
+        // Hints on disallowed mobile commands (still strictly rejected with CWE78_CMD_REJECTED)
+        Map<String, Object> badLongPress = new LinkedHashMap<>();
+        badLongPress.put("cmd", "long_press");
+        expectSec("long_press hint adapter", "Use cmd='tap' with long_press_ms in [0, 5000]",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(badLongPress));
+        expectSec("long_press rejected code", "CWE78_CMD_REJECTED",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(badLongPress));
+
+        Map<String, Object> badReplace = new LinkedHashMap<>();
+        badReplace.put("cmd", "replace_text");
+        expectSec("replace_text hint adapter", "Use cmd='type' with replace_existing=true (or ui.replace_text)",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(badReplace));
+        expectSec("replace_text rejected code", "CWE78_CMD_REJECTED",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(badReplace));
+
+        expectSec("long_press hint verifier v3", "Use cmd='tap' with long_press_ms in [0, 5000]",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(badLongPress));
+        expectSec("replace_text hint verifier v3", "Use cmd='type' with replace_existing=true (or ui.replace_text)",
+                () -> ChaosEnvelopeVerifier.validateAllowlistedV3MobileMap(badReplace));
+
+        // MISSING_FIELD for key missing keycode (wrong field 'code' or null keycode)
+        Map<String, Object> keyWrongField = new LinkedHashMap<>();
+        keyWrongField.put("cmd", "key");
+        keyWrongField.put("code", "66");
+        expectSec("key code field missing keycode", "MISSING_FIELD",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(keyWrongField));
+        expectSec("key code field names keycode", "keycode",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(keyWrongField));
+
+        Map<String, Object> keyNullField = new LinkedHashMap<>();
+        keyNullField.put("cmd", "key");
+        keyNullField.put("keycode", null);
+        expectSec("key null keycode", "MISSING_FIELD",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(keyNullField));
+
+        Map<String, Object> keySeqNull = new LinkedHashMap<>();
+        keySeqNull.put("cmd", "key");
+        Map<String, Object> badSeqItem = new LinkedHashMap<>();
+        badSeqItem.put("keycode", null);
+        keySeqNull.put("sequence", Collections.singletonList(badSeqItem));
+        expectSec("key sequence null keycode", "MISSING_FIELD",
+                () -> ShaftMcpMobileAdapter.normalizeStepMap(keySeqNull));
+
+        // VirtualDisplayWatchdog.RolloverTracker
+        VirtualDisplayWatchdog.RolloverTracker rt = new VirtualDisplayWatchdog.RolloverTracker();
+        check(rt.evaluateBackgroundAccess("tap", -1, false, false, false, false).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
+                "initial no-expiry tap allows creation");
+        rt.onBackgroundLaunched(42, "com.example.app/.Main");
+        check(rt.hasLaunchedOnDisplay(42), "hasLaunchedOnDisplay true for launched display 42");
+        check(!rt.hasLaunchedOnDisplay(99), "hasLaunchedOnDisplay false for unlaunched display 99");
+        check(rt.evaluateBackgroundAccess("tap", 42, true, true, false, false).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
+                "active display allows access");
+        check(rt.evaluateBackgroundAccess("tap", 99, false, true, false, false).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.EXPIRED_RELAUNCH_REQUIRED,
+                "stale explicit display_id requires relaunch");
+        check(rt.evaluateBackgroundAccess("tap", 99, false, true, true, false).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.EXPIRED_RELAUNCH_REQUIRED,
+                "stale explicit display_id with active sibling refuses auto_relaunch hijack");
+        rt.onIdleExpired(42);
+        check(!rt.hasLaunchedOnDisplay(42), "hasLaunchedOnDisplay cleared on idle expiry");
+        VirtualDisplayWatchdog.RolloverTracker.Evaluation expEval =
+                rt.evaluateBackgroundAccess("tap", -1, false, false, false, false);
+        check(expEval.decision == VirtualDisplayWatchdog.RolloverTracker.Decision.EXPIRED_RELAUNCH_REQUIRED,
+                "idle expiry requires relaunch");
+        check(expEval.expiredDisplayId == 42 && "com.example.app/.Main".equals(expEval.lastPackage),
+                "idle expiry reports expired_display_id and lastPackage");
+        check(rt.evaluateBackgroundAccess("tap", -1, false, false, true, false).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.AUTO_RELAUNCH,
+                "auto_relaunch=true permits relaunch when not blocked");
+        check(rt.evaluateBackgroundAccess("tap", -1, false, false, true, true).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.EXPIRED_RELAUNCH_REQUIRED,
+                "owner-blocked target blocks auto_relaunch");
+        check(rt.evaluateBackgroundAccess("tap", 0, false, false, false, false).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
+                "main display 0 bypasses bg rollover check");
+        rt.onExplicitStop();
+        check(rt.evaluateBackgroundAccess("tap", -1, false, false, false, false).decision
+                == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
+                "explicit stop_bg clears expired marker");
+        check(rt.lastLaunchedTarget().isEmpty() && !rt.isIdleExpired() && !rt.hasLaunchedOnDisplay(42),
+                "explicit stop_bg clears lastLaunchedTarget, idleExpired, and lastLaunchedDisplayId");
+
+        // onBackgroundDeeplinked updates display + target (and clears stale target when empty)
+        rt.onBackgroundLaunched(50, "com.old.app/.Main");
+        rt.onIdleExpired(50);
+        rt.onBackgroundDeeplinked(51, "com.new.app");
+        check(!rt.isIdleExpired() && rt.hasLaunchedOnDisplay(51) && "com.new.app".equals(rt.lastLaunchedTarget()),
+                "onBackgroundDeeplinked with target sets display/target and clears idleExpired");
+        rt.onIdleExpired(51);
+        rt.onBackgroundDeeplinked(52, "");
+        check(!rt.isIdleExpired() && rt.hasLaunchedOnDisplay(52) && rt.lastLaunchedTarget().isEmpty(),
+                "onBackgroundDeeplinked with empty target clears stale lastLaunchedTarget and idleExpired");
+
+        // classifyA11yFallbackException returns closed non-PII tokens
+        check("A11Y_SECURITY_EXCEPTION".equals(
+                ShaftMcpMobileAdapter.classifyA11yFallbackException(new SecurityException("secret PII token"))),
+                "SecurityException maps to non-PII code");
+        check("A11Y_ILLEGAL_STATE".equals(
+                ShaftMcpMobileAdapter.classifyA11yFallbackException(new IllegalStateException("secret user text"))),
+                "IllegalStateException maps to non-PII code");
+        check("A11Y_NULL_POINTER".equals(
+                ShaftMcpMobileAdapter.classifyA11yFallbackException(new NullPointerException("node desc"))),
+                "NullPointerException maps to non-PII code");
+        check("A11Y_RUNTIME_ERROR".equals(
+                ShaftMcpMobileAdapter.classifyA11yFallbackException(new RuntimeException("raw msg"))),
+                "RuntimeException maps to non-PII code");
+
         System.out.println("ALL_ANDROID_VD_279_282_JAVA17_OK");
     }
 }
@@ -434,6 +616,7 @@ public final class AndroidVdBundleHarness {
                 "SwipeValidator.java",
                 "OwnerPolicy.java",
                 "ScreenWakeHoldPolicy.java",
+                "VirtualDisplayWatchdog.java",
                 "ChromeVirtualDisplayHelper.java",
                 "ShaftMcpMobileAdapter.java",
                 "ChaosEnvelopeVerifier.java",

@@ -1,8 +1,12 @@
 package org.automatest.chaoscontrol;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -117,5 +121,156 @@ public final class VirtualDisplayWatchdog {
             }
         }
         return true;
+    }
+
+    /**
+     * Thread-safe state tracker for VirtualDisplay idle rollover & stale display_id handling (#290).
+     * Pure-JDK-17 so it compiles and tests identically without Android framework stubs.
+     */
+    public static final class RolloverTracker {
+        public enum Decision {
+            ALLOW,
+            AUTO_RELAUNCH,
+            EXPIRED_RELAUNCH_REQUIRED
+        }
+
+        public static final class Evaluation {
+            public final Decision decision;
+            public final int expiredDisplayId;
+            public final String lastPackage;
+
+            public Evaluation(Decision decision, int expiredDisplayId, String lastPackage) {
+                this.decision = decision;
+                this.expiredDisplayId = expiredDisplayId;
+                this.lastPackage = lastPackage == null ? "" : lastPackage;
+            }
+        }
+
+        private static final Set<String> LIFECYCLE_OR_META_CMDS = Collections.unmodifiableSet(
+                new HashSet<>(Arrays.asList(
+                        "ping", "start_bg", "create", "stop_bg", "release",
+                        "session.open", "session.close",
+                        "device.capabilities", "device.guide", "fetch_chunk",
+                        "launch", "app.launch", "clipboard.set"
+                ))
+        );
+
+        private final Object lock = new Object();
+        private String lastLaunchedTarget = "";
+        private int lastLaunchedDisplayId = -1;
+        private int lastExpiredDisplayId = -1;
+        private boolean idleExpired = false;
+
+        public void onBackgroundLaunched(int displayId, String target) {
+            if (displayId <= 0) {
+                return;
+            }
+            synchronized (lock) {
+                if (target != null && !target.trim().isEmpty()) {
+                    this.lastLaunchedTarget = target.trim();
+                }
+                this.lastLaunchedDisplayId = displayId;
+                this.lastExpiredDisplayId = -1;
+                this.idleExpired = false;
+            }
+        }
+
+        public void onBackgroundDeeplinked(int displayId, String target) {
+            if (displayId <= 0) {
+                return;
+            }
+            synchronized (lock) {
+                this.lastLaunchedTarget = (target != null && !target.trim().isEmpty()) ? target.trim() : "";
+                this.lastLaunchedDisplayId = displayId;
+                this.lastExpiredDisplayId = -1;
+                this.idleExpired = false;
+            }
+        }
+
+        public void onDisplayCreated(int displayId) {
+            if (displayId <= 0) {
+                return;
+            }
+            synchronized (lock) {
+                this.lastExpiredDisplayId = -1;
+                this.idleExpired = false;
+            }
+        }
+
+        public void onIdleExpired(int expiredDisplayId) {
+            synchronized (lock) {
+                this.idleExpired = true;
+                this.lastLaunchedDisplayId = -1;
+                if (expiredDisplayId > 0) {
+                    this.lastExpiredDisplayId = expiredDisplayId;
+                }
+            }
+        }
+
+        public void onExplicitStop() {
+            synchronized (lock) {
+                this.lastLaunchedTarget = "";
+                this.lastLaunchedDisplayId = -1;
+                this.lastExpiredDisplayId = -1;
+                this.idleExpired = false;
+            }
+        }
+
+        public boolean hasLaunchedOnDisplay(int displayId) {
+            if (displayId <= 0) {
+                return false;
+            }
+            synchronized (lock) {
+                return !idleExpired && lastLaunchedDisplayId == displayId;
+            }
+        }
+
+        public String lastLaunchedTarget() {
+            synchronized (lock) {
+                return lastLaunchedTarget;
+            }
+        }
+
+        public int lastExpiredDisplayId() {
+            synchronized (lock) {
+                return lastExpiredDisplayId;
+            }
+        }
+
+        public boolean isIdleExpired() {
+            synchronized (lock) {
+                return idleExpired;
+            }
+        }
+
+        public Evaluation evaluateBackgroundAccess(
+                String cmd,
+                int requestedDisplayId,
+                boolean requestedDisplayExists,
+                boolean hasAnyActiveBgDisplay,
+                boolean autoRelaunch,
+                boolean lastTargetBlockedByOwner
+        ) {
+            if (requestedDisplayId == 0) {
+                return new Evaluation(Decision.ALLOW, -1, "");
+            }
+            String normCmd = cmd == null ? "" : cmd.trim().toLowerCase(Locale.ROOT);
+            if (LIFECYCLE_OR_META_CMDS.contains(normCmd)) {
+                return new Evaluation(Decision.ALLOW, -1, "");
+            }
+            synchronized (lock) {
+                boolean staleExplicit = requestedDisplayId > 0 && !requestedDisplayExists;
+                boolean reapedNoDisplay = idleExpired && !hasAnyActiveBgDisplay;
+                if (!staleExplicit && !reapedNoDisplay) {
+                    return new Evaluation(Decision.ALLOW, -1, lastLaunchedTarget);
+                }
+                int expId = staleExplicit ? requestedDisplayId : lastExpiredDisplayId;
+                if (!hasAnyActiveBgDisplay && autoRelaunch
+                        && !lastLaunchedTarget.isEmpty() && !lastTargetBlockedByOwner) {
+                    return new Evaluation(Decision.AUTO_RELAUNCH, expId, lastLaunchedTarget);
+                }
+                return new Evaluation(Decision.EXPIRED_RELAUNCH_REQUIRED, expId, lastLaunchedTarget);
+            }
+        }
     }
 }

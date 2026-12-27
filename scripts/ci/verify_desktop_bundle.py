@@ -141,6 +141,10 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/nvme_kv_slot_guard.py",
     "core/voice_worker_and_mcp_guard.py",
     "core/codegraph_phase0_guard.py",
+    "core/apple_tier1_client_contract.py",
+    "core/ios_replaykit_and_guide_hud_guard.py",
+    "desktop-agent/macos_host_parity_contract.py",
+    "desktop-agent/ios_wireless_xpc_and_zeromac_ci_contract.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (

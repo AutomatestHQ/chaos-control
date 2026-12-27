@@ -161,6 +161,11 @@ RUNTIME_PYTHON_FILES = (
     "core/fleet_sync_clipboard_and_vault_plane.py",
     "core/kid_game_sandbox_and_playtest_guard.py",
     "core/sentinel_egress_and_scheduled_approval_guard.py",
+    "core/version_resolver.py",
+    "core/apple_tier1_client_contract.py",
+    "core/ios_replaykit_and_guide_hud_guard.py",
+    "desktop-agent/macos_host_parity_contract.py",
+    "desktop-agent/ios_wireless_xpc_and_zeromac_ci_contract.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

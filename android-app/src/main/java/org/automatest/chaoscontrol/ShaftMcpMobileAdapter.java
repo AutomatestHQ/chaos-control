@@ -151,6 +151,33 @@ public final class ShaftMcpMobileAdapter {
 
     private ShaftMcpMobileAdapter() {}
 
+    public static String mobileCommandHint(String cmd) {
+        if (cmd == null) {
+            return "";
+        }
+        switch (cmd.trim().toLowerCase(Locale.ROOT)) {
+            case "long_press":
+                return "Use cmd='tap' with long_press_ms in [0, 5000]";
+            case "replace_text":
+                return "Use cmd='type' with replace_existing=true (or ui.replace_text)";
+            default:
+                return "";
+        }
+    }
+
+    public static String classifyA11yFallbackException(Throwable t) {
+        if (t instanceof SecurityException) {
+            return "A11Y_SECURITY_EXCEPTION";
+        }
+        if (t instanceof IllegalStateException) {
+            return "A11Y_ILLEGAL_STATE";
+        }
+        if (t instanceof NullPointerException) {
+            return "A11Y_NULL_POINTER";
+        }
+        return "A11Y_RUNTIME_ERROR";
+    }
+
     public static void assertBlockHosts(Object raw) {
         if (raw == null) {
             return;
@@ -250,7 +277,9 @@ public final class ShaftMcpMobileAdapter {
             throw new SecurityException("SLOT_CMD_FORBIDDEN: desktop-only command '" + cmd + "' rejected on mobile");
         }
         if (!MOBILE_ALLOWED_V3_COMMANDS.contains(cmd)) {
-            throw new SecurityException("CWE78_CMD_REJECTED: disallowed mobile command '" + cmd + "'");
+            String hint = mobileCommandHint(cmd);
+            String suffix = hint.isEmpty() ? "" : ". Hint: " + hint;
+            throw new SecurityException("CWE78_CMD_REJECTED: disallowed mobile command '" + cmd + "'" + suffix);
         }
 
         assertBlockHosts(step.get("block_hosts"));
@@ -678,15 +707,15 @@ public final class ShaftMcpMobileAdapter {
                     throw new SecurityException("PAYLOAD_INVALID: key sequence[" + i + "] 'select_all' must be boolean");
                 }
                 boolean selAll = Boolean.TRUE.equals(item.get("select_all"));
-                String rawKc = String.valueOf(item.getOrDefault("keycode", item.getOrDefault("key", "")))
-                        .trim().toUpperCase(Locale.ROOT);
+                Object rawKcObj = item.containsKey("keycode") ? item.get("keycode") : item.get("key");
+                String rawKc = rawKcObj == null ? "" : String.valueOf(rawKcObj).trim().toUpperCase(Locale.ROOT);
                 if (selAll || "SELECT_ALL".equals(rawKc)) {
                     item.put("keycode", "A");
                     item.put("modifiers", Collections.singletonList("CTRL"));
                     rawKc = "A";
                 } else {
                     if (rawKc.isEmpty()) {
-                        throw new SecurityException("PAYLOAD_INVALID: key sequence[" + i + "] missing keycode");
+                        throw new SecurityException("MISSING_FIELD: key sequence[" + i + "] missing required field 'keycode'");
                     }
                     checkNotBgHome(rawKc, screen);
                     item.put("keycode", rawKc);
@@ -718,17 +747,18 @@ public final class ShaftMcpMobileAdapter {
         }
 
         boolean selectAll = Boolean.TRUE.equals(out.get("select_all"));
-        String kc = String.valueOf(out.getOrDefault("keycode", out.getOrDefault("key", "")))
-                .trim().toUpperCase(Locale.ROOT);
+        Object rawKcObj = out.containsKey("keycode") ? out.get("keycode") : out.get("key");
+        String kc = rawKcObj == null ? "" : String.valueOf(rawKcObj).trim().toUpperCase(Locale.ROOT);
         if (selectAll || "SELECT_ALL".equals(kc)) {
             out.put("keycode", "A");
             out.put("modifiers", Collections.singletonList("CTRL"));
             kc = "A";
         } else {
-            checkNotBgHome(kc, screen);
-            if (!kc.isEmpty()) {
-                out.put("keycode", kc);
+            if (kc.isEmpty()) {
+                throw new SecurityException("MISSING_FIELD: key requires 'keycode' (or 'select_all': true)");
             }
+            checkNotBgHome(kc, screen);
+            out.put("keycode", kc);
             Object rawMods = out.containsKey("modifiers") ? out.get("modifiers") : out.get("meta");
             List<String> mods = normalizeKeyModifiers(rawMods);
             if (!mods.isEmpty()) {

@@ -46,6 +46,13 @@ public final class ScreenWakeHoldPolicy {
         return Math.max(MIN_HOLD_MS, Math.min(MAX_HOLD_CEILING_MS, requestedMs));
     }
 
+    public static boolean shouldAcquireBatchWakeHold(
+            boolean hasMutatingOrSessionStart,
+            boolean stopBgOnComplete
+    ) {
+        return hasMutatingOrSessionStart;
+    }
+
     public boolean onSessionStart(String reason, boolean settingEnabled, long nowMs, long requestedMaxHoldMs) {
         synchronized (lock) {
             if (!settingEnabled) {
