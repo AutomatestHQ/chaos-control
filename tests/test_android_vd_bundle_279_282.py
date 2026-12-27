@@ -99,10 +99,18 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn('"NO_FRAME_RENDERED_YET"', bg_src)
         self.assertIn("optNonNullString", bg_src)
         self.assertIn("List<AccessibilityWindowInfo> orderedWindows = canonicalWindowRoots(windows);", bg_src)
-        self.assertIn("menuDismissed = openedMenu && injectKeyWithModifiers", bg_src)
+        self.assertIn("for (int i = orderedWindows.size() - 1; i >= 0; i--)", bg_src)
+        self.assertIn("menuDismissed = openedMenu && safeDismissChromeMenu(displayId);", bg_src)
+        self.assertIn("private boolean safeDismissChromeMenu(int displayId)", bg_src)
+        self.assertIn("private static boolean isTargetBlockedByOwner(OwnerPolicy ownerPolicy, String target)", bg_src)
+        self.assertIn("rolloverTracker.onBackgroundDeeplinked(displayId,", bg_src)
         self.assertIn('return new A11yClickResult(false, "ACTION_CLICK_RETURNED_FALSE");', bg_src)
         relaunch_body = bg_src.split("private int relaunchLastTargetOnNewBgDisplay(")[1].split("private void removeAndCloseSingleScreen(")[0]
         self.assertIn("TRAMPOLINE_DELIVERED_WARNING", relaunch_body)
+        self.assertIn("long genBefore = cancelGen.get();", relaunch_body)
+        self.assertIn("ProcResult pr = execProcessResult(", relaunch_body)
+        self.assertIn("!pr.timedOut", relaunch_body)
+        self.assertIn("pr.exitCode == 0", relaunch_body)
         self.assertNotIn("force_move", relaunch_body)
         self.assertIn("fg0 == null || pkgOnly.equals(fg0)", relaunch_body)
         self.assertIn("Boolean.TRUE.equals(req.opt(\"auto_relaunch\"))", bg_src)
@@ -553,6 +561,17 @@ public final class AndroidVdBundleHarness {
                 "explicit stop_bg clears expired marker");
         check(rt.lastLaunchedTarget().isEmpty() && !rt.isIdleExpired() && !rt.hasLaunchedOnDisplay(42),
                 "explicit stop_bg clears lastLaunchedTarget, idleExpired, and lastLaunchedDisplayId");
+
+        // onBackgroundDeeplinked updates display + target (and clears stale target when empty)
+        rt.onBackgroundLaunched(50, "com.old.app/.Main");
+        rt.onIdleExpired(50);
+        rt.onBackgroundDeeplinked(51, "com.new.app");
+        check(!rt.isIdleExpired() && rt.hasLaunchedOnDisplay(51) && "com.new.app".equals(rt.lastLaunchedTarget()),
+                "onBackgroundDeeplinked with target sets display/target and clears idleExpired");
+        rt.onIdleExpired(51);
+        rt.onBackgroundDeeplinked(52, "");
+        check(!rt.isIdleExpired() && rt.hasLaunchedOnDisplay(52) && rt.lastLaunchedTarget().isEmpty(),
+                "onBackgroundDeeplinked with empty target clears stale lastLaunchedTarget and idleExpired");
 
         // classifyA11yFallbackException returns closed non-PII tokens
         check("A11Y_SECURITY_EXCEPTION".equals(

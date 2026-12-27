@@ -175,6 +175,18 @@ public final class VirtualDisplayWatchdog {
             }
         }
 
+        public void onBackgroundDeeplinked(int displayId, String target) {
+            if (displayId <= 0) {
+                return;
+            }
+            synchronized (lock) {
+                this.lastLaunchedTarget = (target != null && !target.trim().isEmpty()) ? target.trim() : "";
+                this.lastLaunchedDisplayId = displayId;
+                this.lastExpiredDisplayId = -1;
+                this.idleExpired = false;
+            }
+        }
+
         public void onDisplayCreated(int displayId) {
             if (displayId <= 0) {
                 return;

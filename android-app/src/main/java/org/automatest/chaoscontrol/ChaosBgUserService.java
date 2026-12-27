@@ -395,11 +395,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 hasAnyBg = !screens.isEmpty();
             }
             String lastTarget = rolloverTracker.lastLaunchedTarget();
-            String lastPkgOnly = lastTarget.contains("/")
-                    ? lastTarget.substring(0, lastTarget.indexOf('/'))
-                    : lastTarget;
-            boolean lastBlocked = !lastPkgOnly.isEmpty()
-                    && ownerPolicy.blocksAny(Collections.singletonList(lastPkgOnly));
+            boolean lastBlocked = isTargetBlockedByOwner(ownerPolicy, lastTarget);
             boolean autoRelaunch = Boolean.TRUE.equals(req.opt("auto_relaunch"));
             VirtualDisplayWatchdog.RolloverTracker.Evaluation rv = rolloverTracker.evaluateBackgroundAccess(
                     cmd, explicitDisplayId, requestedExists, hasAnyBg, autoRelaunch, lastBlocked);
@@ -413,7 +409,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     if (rv.expiredDisplayId > 0) {
                         exp.put("expired_display_id", rv.expiredDisplayId);
                     }
-                    if (!rv.lastPackage.isEmpty()) {
+                    if (!rv.lastPackage.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, rv.lastPackage)) {
                         exp.put("last_package", rv.lastPackage);
                     }
                     return exp;
@@ -424,7 +420,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (rv.expiredDisplayId > 0) {
                     exp.put("expired_display_id", rv.expiredDisplayId);
                 }
-                if (!rv.lastPackage.isEmpty()) {
+                if (!rv.lastPackage.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, rv.lastPackage)) {
                     exp.put("last_package", rv.lastPackage);
                 }
                 return exp;
@@ -728,8 +724,13 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 pulseIfManaged(displayId);
                 ProcResult pr = execProcessResult(argv, 10_000L);
                 String out = pr.output;
+                boolean deeplinkOk = !pr.timedOut && pr.exitCode == 0
+                        && !out.contains("Error:") && !out.contains("Exception");
+                if (displayId != 0 && deeplinkOk) {
+                    rolloverTracker.onBackgroundDeeplinked(displayId, !pkg.isEmpty() ? pkg : pinnedPkg);
+                }
                 return new JSONObject()
-                        .put("ok", !pr.timedOut && pr.exitCode == 0 && !out.contains("Error:") && !out.contains("Exception"))
+                        .put("ok", deeplinkOk)
                         .put("display_id", displayId)
                         .put("reused_active_tab", reuseActiveTab && ChromeVirtualDisplayHelper.isHttpOrHttpsUri(uri))
                         .put("stdout", out.trim());
@@ -1160,7 +1161,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         exp.put("expired_display_id", expId);
                     }
                     String lastPkg = rolloverTracker.lastLaunchedTarget();
-                    if (!lastPkg.isEmpty()) {
+                    if (!lastPkg.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, lastPkg)) {
                         exp.put("last_package", lastPkg);
                     }
                     return exp;
@@ -1667,6 +1668,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         if (fg0 == null || pkgOnly.equals(fg0)) {
             return -1;
         }
+        long genBefore = cancelGen.get();
         synchronized (screens) {
             if (!screens.isEmpty()) {
                 return -1;
@@ -1681,7 +1683,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             int dpi = req.optInt("dpi", m0[2]);
             created = VirtualScreen.create(shellCtx, w, h, dpi);
             synchronized (screens) {
-                if (!screens.isEmpty()) {
+                if (cancelGen.get() != genBefore || !screens.isEmpty()) {
                     registered = false;
                 } else {
                     screens.put(created.displayId, created);
@@ -1704,10 +1706,13 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
             String component = cleanTarget.contains("/") ? cleanTarget : resolveLauncherComponent(pkgOnly);
             pulseIfManaged(created.displayId);
-            String out = execProcess(Arrays.asList(
+            ProcResult pr = execProcessResult(Arrays.asList(
                     "/system/bin/am", "start", "--display", String.valueOf(created.displayId), "-n", component),
                     10_000L);
-            boolean ok = !out.contains("Error:")
+            String out = pr.output;
+            boolean ok = !pr.timedOut
+                    && pr.exitCode == 0
+                    && !out.contains("Error:")
                     && !out.contains("Error type")
                     && !out.contains("Exception")
                     && !out.contains(TRAMPOLINE_DELIVERED_WARNING);
@@ -1715,7 +1720,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 removeAndCloseSingleScreen(created);
                 return -1;
             }
-            rolloverTracker.onBackgroundLaunched(created.displayId, cleanTarget);
+            boolean stillValid;
+            synchronized (screens) {
+                stillValid = cancelGen.get() == genBefore && screens.get(created.displayId) == created;
+                if (stillValid) {
+                    rolloverTracker.onBackgroundLaunched(created.displayId, cleanTarget);
+                }
+            }
+            if (!stillValid) {
+                removeAndCloseSingleScreen(created);
+                return -1;
+            }
             return created.displayId;
         } catch (Throwable ignored) {
             if (created != null) {
@@ -2692,14 +2707,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             int[] itemPt = ChromeVirtualDisplayHelper.findToolbarNodeCenter(
                     nodes, "desktop_site", height, bottomInset, 0, safetyMargin);
             if (itemPt == null) {
-                boolean menuDismissed = openedMenu && injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
+                boolean menuDismissed = openedMenu && safeDismissChromeMenu(displayId);
                 return errWithCode("deeplink", "DESKTOP_SITE_ITEM_NOT_FOUND",
                         "Chrome Desktop site menu item not visible on display " + displayId)
                         .put("menu_dismissed", menuDismissed);
             }
             if (current == null
                     && ("desktop_site_enable".equals(chromeAction) || "desktop_site_disable".equals(chromeAction))) {
-                boolean menuDismissed = openedMenu && injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
+                boolean menuDismissed = openedMenu && safeDismissChromeMenu(displayId);
                 return errWithCode("deeplink", "DESKTOP_SITE_STATE_UNKNOWN",
                         "Chrome Desktop site checkbox state unavailable; refusing blind toggle.")
                         .put("menu_dismissed", menuDismissed);
@@ -2712,7 +2727,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 execTap(displayId, itemPt[0], itemPt[1]);
                 Thread.sleep(200L);
             } else if (openedMenu) {
-                menuDismissed = openedMenu && injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
+                menuDismissed = safeDismissChromeMenu(displayId);
             }
             Boolean after = current == null ? null : (wantToggle ? Boolean.valueOf(!current) : current);
             JSONObject desktopOut = new JSONObject()
@@ -3908,7 +3923,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 boolean sawClickable = false;
                 Rect scratch = new Rect();
                 List<AccessibilityWindowInfo> orderedWindows = canonicalWindowRoots(windows);
-                for (int i = 0; i < orderedWindows.size(); i++) {
+                // canonicalWindowRoots sorts by layer ascending (background first, topmost last).
+                for (int i = orderedWindows.size() - 1; i >= 0; i--) {
                     AccessibilityWindowInfo w = orderedWindows.get(i);
                     if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
                     AccessibilityNodeInfo root = w.getRoot();
@@ -4463,6 +4479,27 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private static Throwable unwrap(Throwable t) {
         return (t instanceof InvocationTargetException && t.getCause() != null) ? t.getCause() : t;
+    }
+
+    private boolean safeDismissChromeMenu(int displayId) {
+        try {
+            return injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ESCAPE, 0);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isTargetBlockedByOwner(OwnerPolicy ownerPolicy, String target) {
+        if (ownerPolicy == null || target == null) {
+            return false;
+        }
+        String clean = target.trim();
+        if (clean.isEmpty()) {
+            return false;
+        }
+        int slash = clean.indexOf('/');
+        String pkgOnly = slash >= 0 ? clean.substring(0, slash) : clean;
+        return !pkgOnly.isEmpty() && ownerPolicy.blocksAny(Collections.singletonList(pkgOnly));
     }
 
     private static String optNonNullString(JSONObject obj, String key) {
