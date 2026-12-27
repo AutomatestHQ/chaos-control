@@ -364,6 +364,54 @@ class TestSentinelEgressAndScheduledApprovalGuard(unittest.TestCase):
         self.assertTrue(exact_ver["resolved"])
         self.assertEqual(exact_ver["target"]["name"], "PR 2.0")
 
+    def test_pdca2_289_slash_colon_boundaries_and_ascii_iso_whitespace(self):
+        # Slash/colon-suffixed and prefixed references must not falsely match "PR 2"
+        for cand_name in ("PR 2/beta", "PR 2:draft", "v1/PR 2", "scope:PR 2"):
+            res = mod.check_ambiguous_target_reference("PR 2", [{"name": cand_name}])
+            self.assertFalse(res["resolved"], cand_name)
+            self.assertEqual(res["code"], "AMBIGUOUS_TARGET_REFERENCE", cand_name)
+
+        # Exact slash-containing candidate matches uniquely
+        exact_slash = mod.check_ambiguous_target_reference(
+            "PR 2/beta",
+            [{"name": "PR 2/beta"}, {"name": "PR 2"}],
+        )
+        self.assertTrue(exact_slash["resolved"])
+        self.assertEqual(exact_slash["code"], "UNIQUE_MATCH")
+        self.assertEqual(exact_slash["target"]["name"], "PR 2/beta")
+
+        # Deictic with slash still fails closed
+        deictic = mod.check_ambiguous_target_reference("the/one", [{"name": "the/one"}])
+        self.assertFalse(deictic["resolved"])
+        self.assertEqual(deictic["code"], "AMBIGUOUS_TARGET_REFERENCE")
+
+        # Non-ASCII Unicode whitespace and ASCII control whitespace (\x0b, \x0c) rejected around ISO timestamp
+        base_iso = "2026-12-28T10:00:00Z"
+        for ws in ("\u00a0", "\u2003", "\u3000", "\u202f", "\x0b", "\x0c"):
+            for bad_iso in (f"{ws}{base_iso}", f"{base_iso}{ws}"):
+                res = mod.gate_scheduled_action(
+                    action_id="a1",
+                    scheduled_iso=bad_iso,
+                    owner_confirmed=True,
+                )
+                self.assertEqual(res["status"], "INVALID_SCHEDULED_ACTION", repr(bad_iso))
+                self.assertFalse(res["execute"])
+                self.assertIsNone(res["scheduled_iso"])
+
+        # Allowed ASCII whitespace " \t\r\n" is stripped in returned scheduled_iso
+        for confirmed, expected_status, expected_exec in (
+            (False, "AWAITING_OWNER_APPROVAL", False),
+            (True, "CONFIRMED_READY", True),
+        ):
+            ok = mod.gate_scheduled_action(
+                action_id="a1",
+                scheduled_iso=f" \t{base_iso}\r\n ",
+                owner_confirmed=confirmed,
+            )
+            self.assertEqual(ok["status"], expected_status)
+            self.assertEqual(ok["execute"], expected_exec)
+            self.assertEqual(ok["scheduled_iso"], base_iso)
+
 
 if __name__ == "__main__":
     unittest.main()

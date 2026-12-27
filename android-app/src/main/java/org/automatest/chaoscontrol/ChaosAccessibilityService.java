@@ -311,7 +311,12 @@ public final class ChaosAccessibilityService extends AccessibilityService {
 
                 case "key":
                 case "ui.key": {
-                    String kc = req.optString("keycode", "").trim().toUpperCase(Locale.ROOT);
+                    String kc = req.optString("keycode", req.optString("key", "")).trim().toUpperCase(Locale.ROOT);
+                    if (kc.isEmpty()) {
+                        resp = errJson("MISSING_FIELD", "key requires 'keycode' (or 'select_all': true).")
+                                .put("missing_field", "keycode");
+                        break;
+                    }
                     int globalAction = mapGlobalAction(kc);
                     if (globalAction < 0) {
                         resp = errJson("UNSUPPORTED_A11Y_KEY", "Keycode unsupported in accessibility fallback: " + kc);

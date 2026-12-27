@@ -25,6 +25,21 @@ class IosWirelessXpcAndZeroMacCiContractTests(unittest.TestCase):
         self.assertEqual(plan.tunnel_provider, "go-ios.RemoteXPC")
         self.assertEqual(plan.wda_loopback_url, "http://127.0.0.1:8100")
         self.assertEqual(plan.fallback_on_roam_drop, "SKIP_AND_DEFER_TO_END_REPORT")
+        self.assertEqual(
+            plan.port_forward_argv,
+            ("ios", "forward", "8100", "8100", "--udid=00008130-001A2B3C4D5E6F70"),
+        )
+
+        linux_custom_port = iwx.build_tier2_wireless_tunnel_plan(
+            host_platform="linux",
+            device_udid="00008130-001A2B3C4D5E6F70",
+            tunnel_tool_name="go-ios",
+            local_port=8123,
+        )
+        self.assertEqual(
+            linux_custom_port.port_forward_argv,
+            ("ios", "forward", "8123", "8100", "--udid=00008130-001A2B3C4D5E6F70"),
+        )
 
         mac_plan = iwx.build_tier2_wireless_tunnel_plan(
             host_platform="darwin",
@@ -33,6 +48,7 @@ class IosWirelessXpcAndZeroMacCiContractTests(unittest.TestCase):
         )
         self.assertEqual(mac_plan.tunnel_provider, "macOS.remoted")
         self.assertEqual(mac_plan.wda_loopback_url, "http://127.0.0.1:8150")
+        self.assertEqual(mac_plan.port_forward_argv, ())
 
         with self.assertRaises(PermissionError):
             iwx.build_tier2_wireless_tunnel_plan(

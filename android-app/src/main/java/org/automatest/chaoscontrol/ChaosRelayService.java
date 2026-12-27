@@ -500,6 +500,11 @@ public final class ChaosRelayService extends Service {
                 String msg = t.getMessage();
                 if (msg != null && msg.startsWith("EXCLUDE_PACKAGES_INVALID")) {
                     err.put("error_code", "EXCLUDE_PACKAGES_INVALID");
+                } else if (msg != null && msg.startsWith("MISSING_FIELD")) {
+                    err.put("error_code", "MISSING_FIELD");
+                    if (msg.contains("'keycode'")) {
+                        err.put("missing_field", "keycode");
+                    }
                 }
                 return err;
             } catch (Exception ignored) {
@@ -675,11 +680,57 @@ public final class ChaosRelayService extends Service {
         final long startEpoch = mgr.beginBatchGeneration(requiredEpoch);
         boolean batchCompletedNormally = false;
         ChaosConfigStore batchCfg = ChaosConfigStore.get(this);
-        screenWakePolicy.onSessionStart(
-                "batch",
-                batchCfg.keepScreenAwakeDuringSession(),
-                System.currentTimeMillis(),
-                ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        boolean batchHasMutatingOrSessionStart;
+        if (prevalidatedGroups != null) {
+            boolean groupMut = ChaosEnvelopeVerifier.hasAnyMutatingJson(taskObj);
+            if (!groupMut) {
+                for (java.util.Map<String, Object> grp : prevalidatedGroups) {
+                    Object gSteps = grp.get("steps");
+                    if (gSteps instanceof java.util.List) {
+                        for (Object sObj : (java.util.List<?>) gSteps) {
+                            if (sObj instanceof java.util.Map) {
+                                String sc = String.valueOf(((java.util.Map<?, ?>) sObj).getOrDefault("cmd", ""))
+                                        .trim().toLowerCase(Locale.ROOT);
+                                if ("start_bg".equals(sc) || "session.open".equals(sc)) {
+                                    groupMut = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (groupMut) {
+                        break;
+                    }
+                }
+            }
+            batchHasMutatingOrSessionStart = groupMut;
+        } else {
+            boolean stepMut = false;
+            for (JSONObject step : prevalidatedSteps) {
+                String sc = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
+                if ("start_bg".equals(sc) || "session.open".equals(sc)
+                        || ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
+                    stepMut = true;
+                    break;
+                }
+            }
+            batchHasMutatingOrSessionStart = stepMut;
+        }
+        boolean acquireBatchHold = ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(
+                batchHasMutatingOrSessionStart, stopBg);
+        long batchNowMs = System.currentTimeMillis();
+        if (acquireBatchHold) {
+            screenWakePolicy.onSessionStart(
+                    "batch",
+                    batchCfg.keepScreenAwakeDuringSession(),
+                    batchNowMs,
+                    ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        } else {
+            screenWakePolicy.onSessionActivity(
+                    batchCfg.keepScreenAwakeDuringSession(),
+                    batchNowMs,
+                    ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        }
         try {
             mgr.beginBatchLease();
             if (prevalidatedGroups != null) {
@@ -832,7 +883,7 @@ public final class ChaosRelayService extends Service {
             batchCompletedNormally = true;
             return out;
         } finally {
-            if (stopBg || !batchCompletedNormally) {
+            if (stopBg || (acquireBatchHold && !batchCompletedNormally)) {
                 screenWakePolicy.onSessionEnd("batch_complete");
             }
             if (!batchCompletedNormally) {

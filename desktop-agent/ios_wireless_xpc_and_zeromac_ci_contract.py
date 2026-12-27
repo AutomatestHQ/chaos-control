@@ -41,6 +41,7 @@ class Tier2WirelessCommandPlan:
     tunnel_argv: tuple[str, ...]
     wda_loopback_url: str
     fallback_on_roam_drop: str
+    port_forward_argv: tuple[str, ...] = ()
 
 
 def _normalize_tool_token(raw_tool: str) -> str:
@@ -87,11 +88,13 @@ def build_tier2_wireless_tunnel_plan(
             raise ValueError(f"Unsupported darwin Tier-2 tunnel tool: {tunnel_tool_name!r}")
         provider = "macOS.remoted"
         argv = ("xcrun", "devicectl", "device", "info", "details", "--device", udid)
+        port_forward_argv: tuple[str, ...] = ()
     elif plat == "linux":
         if tool != "go-ios":
             raise ValueError("Linux Tier-2 wireless tunnel requires MIT-licensed go-ios binary")
         provider = "go-ios.RemoteXPC"
         argv = ("ios", "runwda", f"--udid={udid}", f"--bundleid={bundle}")
+        port_forward_argv = ("ios", "forward", str(local_port), "8100", f"--udid={udid}")
     else:
         raise ValueError(f"Unsupported Tier-2 companion host platform: {host_platform!r}")
     return Tier2WirelessCommandPlan(
@@ -100,6 +103,7 @@ def build_tier2_wireless_tunnel_plan(
         tunnel_argv=argv,
         wda_loopback_url=f"http://127.0.0.1:{local_port}",
         fallback_on_roam_drop="SKIP_AND_DEFER_TO_END_REPORT",
+        port_forward_argv=port_forward_argv,
     )
 
 

@@ -34,7 +34,7 @@ _HOMOGLYPH_MAP: dict[int, str] = str.maketrans({
     "\u03bc": "m", "\u03c4": "t",
 })
 _NON_ALNUM_RE: re.Pattern[str] = re.compile(r"[^a-z0-9]+")
-_PHRASE_TOKEN_RE: re.Pattern[str] = re.compile(r"[a-z0-9]+(?:[.\-_][a-z0-9]+)*", re.ASCII)
+_PHRASE_TOKEN_RE: re.Pattern[str] = re.compile(r"[a-z0-9]+(?:[.\-_/:][a-z0-9]+)*", re.ASCII)
 _CONNECTOR_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9._\-:/]+")
 _INVISIBLE_FILLERS: frozenset[str] = frozenset({"\u3164", "\u115f", "\u1160", "\uffa0", "\u2800"})
 _ISO_AWARE_RE: re.Pattern[str] = re.compile(
@@ -116,7 +116,9 @@ def _is_strict_int(val: Any) -> bool:
 
 
 def _is_valid_iso_aware(value: str) -> bool:
-    s = value.strip()
+    if not value.isascii():
+        return False
+    s = value.strip(" \t\r\n")
     if not _ISO_AWARE_RE.fullmatch(s):
         return False
     if s.endswith(("Z", "z")):
@@ -248,13 +250,13 @@ def gate_scheduled_action(
     if owner_confirmed is not True:
         return {
             "action_id": action_id.strip(),
-            "scheduled_iso": scheduled_iso.strip(),
+            "scheduled_iso": scheduled_iso.strip(" \t\r\n"),
             "status": "AWAITING_OWNER_APPROVAL",
             "execute": False,
         }
     return {
         "action_id": action_id.strip(),
-        "scheduled_iso": scheduled_iso.strip(),
+        "scheduled_iso": scheduled_iso.strip(" \t\r\n"),
         "status": "CONFIRMED_READY",
         "execute": True,
     }
@@ -281,7 +283,7 @@ def check_ambiguous_target_reference(
             "code": "AMBIGUOUS_TARGET_REFERENCE",
             "candidate_count": len(candidates),
         }
-    pattern = re.compile(rf"(?<![a-z0-9.\-_]){re.escape(norm)}(?![a-z0-9.\-_])")
+    pattern = re.compile(rf"(?<![a-z0-9.\-_/:]){re.escape(norm)}(?![a-z0-9.\-_/:])")
     matches: list[Mapping[str, Any]] = []
     for cand in candidates:
         if not isinstance(cand, Mapping) or not isinstance(cand.get("name"), str):

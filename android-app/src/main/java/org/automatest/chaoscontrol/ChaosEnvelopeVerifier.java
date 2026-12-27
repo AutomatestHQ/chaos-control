@@ -323,7 +323,7 @@ public final class ChaosEnvelopeVerifier {
     private int ringCursor = 0;
     private final Map<String, Long> sessionLastSeq;
     private final Map<String, CampaignBudgetRecord> activeCampaignBudgetCache;
-    public static final int COMPLETED_CAMPAIGN_REPLAY_CAPACITY = 2048;
+    public static final int COMPLETED_CAMPAIGN_REPLAY_CAPACITY = 8192;
     private final LinkedHashMap<String, Long> completedCampaignReplayCache;
 
     private static final class CampaignBudgetRecord {
@@ -1417,6 +1417,20 @@ public final class ChaosEnvelopeVerifier {
         }
     }
 
+    public static String mobileCommandHint(String cmd) {
+        if (cmd == null) {
+            return "";
+        }
+        switch (cmd.trim().toLowerCase(Locale.ROOT)) {
+            case "long_press":
+                return "Use cmd='tap' with long_press_ms in [0, 5000]";
+            case "replace_text":
+                return "Use cmd='type' with replace_existing=true (or ui.replace_text)";
+            default:
+                return "";
+        }
+    }
+
     private static void checkMobileV3Command(String cmd) {
         if (DESKTOP_ONLY_V3_COMMANDS.contains(cmd)
                 || cmd.startsWith("browser.")
@@ -1427,7 +1441,9 @@ public final class ChaosEnvelopeVerifier {
                     "SLOT_CMD_FORBIDDEN: desktop-only command '" + cmd + "' rejected on mobile slot");
         }
         if (!ALLOWED_V3_MOBILE_COMMANDS.contains(cmd)) {
-            throw new SecurityException("CWE78_CMD_REJECTED: disallowed mobile v3 command '" + cmd + "'");
+            String hint = mobileCommandHint(cmd);
+            String suffix = hint.isEmpty() ? "" : ". Hint: " + hint;
+            throw new SecurityException("CWE78_CMD_REJECTED: disallowed mobile v3 command '" + cmd + "'" + suffix);
         }
     }
 
@@ -1529,7 +1545,9 @@ public final class ChaosEnvelopeVerifier {
         if (taskObj.has("cmd")) {
             String cmd = taskObj.optString("cmd", "").trim();
             if (!ALLOWED_COMMANDS.contains(cmd)) {
-                throw new SecurityException("CWE78_CMD_REJECTED: disallowed command '" + cmd + "'");
+                String hint = mobileCommandHint(cmd);
+                String suffix = hint.isEmpty() ? "" : ". Hint: " + hint;
+                throw new SecurityException("CWE78_CMD_REJECTED: disallowed command '" + cmd + "'" + suffix);
             }
             hasAction = true;
         }
@@ -1547,8 +1565,10 @@ public final class ChaosEnvelopeVerifier {
                 checkNoForbiddenKeys(step);
                 String scmd = step.optString("cmd", "").trim();
                 if (!ALLOWED_COMMANDS.contains(scmd)) {
+                    String hint = mobileCommandHint(scmd);
+                    String suffix = hint.isEmpty() ? "" : ". Hint: " + hint;
                     throw new SecurityException(
-                            "CWE78_CMD_REJECTED: disallowed step command '" + scmd + "'");
+                            "CWE78_CMD_REJECTED: disallowed step command '" + scmd + "'" + suffix);
                 }
             }
             hasAction = true;
