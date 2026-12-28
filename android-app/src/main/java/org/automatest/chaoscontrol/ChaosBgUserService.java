@@ -332,23 +332,27 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         OwnerPolicy ownerPolicy = extractOwnerPolicy(req);
         boolean ownerPaused = req.optBoolean("owner_paused", false);
         if (!"ping".equals(cmd) && !"stop_bg".equals(cmd) && !"release".equals(cmd) && !"session.close".equals(cmd)
-                && !"device.capabilities".equals(cmd) && !"device.guide".equals(cmd)) {
+                && !"device.capabilities".equals(cmd) && !"device.guide".equals(cmd)
+                && !"internal.sleep_display_panel".equals(cmd)) {
+            boolean isInternalWake = "internal.wake_display_panel".equals(cmd);
             String surface = req.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
             boolean isForegroundSurface = "foreground".equals(surface);
             boolean allowMainDisplay = ownerPolicy.effectiveAllowMainDisplay(true);
             boolean wantsMainCheck = "main".equalsIgnoreCase(req.optString("screen", "background").trim())
                     || isForegroundSurface
                     || req.optInt("display_id", -1) == 0;
-            if (isForegroundSurface) {
-                String fgErr = ShaftMcpMobileAdapter.evaluateForegroundAttachPolicy(
-                        "foreground", allowMainDisplay, false);
-                if (fgErr != null) {
-                    return errWithCode(cmd, fgErr,
-                            "Main screen (Display 0) foreground attach denied by owner policy.");
+            if (!isInternalWake) {
+                if (isForegroundSurface) {
+                    String fgErr = ShaftMcpMobileAdapter.evaluateForegroundAttachPolicy(
+                            "foreground", allowMainDisplay, false);
+                    if (fgErr != null) {
+                        return errWithCode(cmd, fgErr,
+                                "Main screen (Display 0) foreground attach denied by owner policy.");
+                    }
+                } else if (wantsMainCheck && !allowMainDisplay) {
+                    return errWithCode(cmd, "MAIN_DISPLAY_LOCKED",
+                            "Main screen (Display 0) access denied by owner policy.");
                 }
-            } else if (wantsMainCheck && !allowMainDisplay) {
-                return errWithCode(cmd, "MAIN_DISPLAY_LOCKED",
-                        "Main screen (Display 0) access denied by owner policy.");
             }
             if (ownerPaused) {
                 String effCmd = policyCommandName(cmd, req);
@@ -357,7 +361,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (!pauseDec.allowed) {
                     return errWithCode(cmd, pauseDec.errorCode, pauseDec.reason);
                 }
-            } else if (!ownerPolicy.blockedPackages().isEmpty()) {
+            } else if (!isInternalWake && !ownerPolicy.blockedPackages().isEmpty()) {
                 String effCmd = policyCommandName(cmd, req);
                 String targetPkg = req.optString("package", "").trim();
                 boolean isDeeplinkWithoutExplicitPkg = ("deeplink".equals(effCmd) || "app.deeplink".equals(effCmd))
@@ -483,7 +487,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 boolean woke = false;
                 if (before != DISPLAY_STATE_ON) {
                     execProcessResult(Arrays.asList("/system/bin/input", "keyevent", "224"), 2_000L);
-                    long deadline = System.currentTimeMillis() + 1_500L;
+                    long deadline = System.currentTimeMillis() + 2_500L;
                     int cur = queryDisplayState(0);
                     while (cur != DISPLAY_STATE_ON && System.currentTimeMillis() < deadline) {
                         try {

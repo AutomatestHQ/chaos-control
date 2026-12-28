@@ -303,6 +303,7 @@ final class ShizukuBridgeManager {
     static boolean isTeardownCmd(String cmd, String surface) {
         return "stop_bg".equals(cmd)
                 || "release".equals(cmd)
+                || "internal.sleep_display_panel".equals(cmd)
                 || "guide.clear".equals(cmd)
                 || ("guide".equals(surface) && "clear".equals(cmd));
     }

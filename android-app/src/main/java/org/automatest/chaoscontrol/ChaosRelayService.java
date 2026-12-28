@@ -762,6 +762,9 @@ public final class ChaosRelayService extends Service {
             for (JSONObject step : prevalidatedSteps) {
                 String sc = step.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
                 if ("start_bg".equals(sc) || "session.open".equals(sc)
+                        || "app.launch".equals(sc) || "launch".equals(sc)
+                        || "app.deeplink".equals(sc) || "deeplink".equals(sc)
+                        || "screenshot".equals(sc) || "ui.screenshot".equals(sc)
                         || ChaosEnvelopeVerifier.hasAnyMutatingJson(step)) {
                     stepMut = true;
                     break;

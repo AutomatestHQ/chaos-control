@@ -91,6 +91,18 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn("wake_screen_for_active_session_and_restore", bg_src)
         self.assertIn('case "internal.wake_display_panel":', bg_src)
         self.assertIn('case "internal.sleep_display_panel":', bg_src)
+        self.assertIn('&& !"internal.sleep_display_panel".equals(cmd)', bg_src)
+        self.assertIn('boolean isInternalWake = "internal.wake_display_panel".equals(cmd);', bg_src)
+        self.assertIn('else if (!isInternalWake && !ownerPolicy.blockedPackages().isEmpty())', bg_src)
+        self.assertIn("System.currentTimeMillis() + 2_500L", bg_src)
+        mgr_src = (JAVA_DIR / "ShizukuBridgeManager.java").read_text(encoding="utf-8")
+        self.assertIn('"internal.sleep_display_panel".equals(cmd)', mgr_src)
+        wd_src = (JAVA_DIR / "VirtualDisplayWatchdog.java").read_text(encoding="utf-8")
+        self.assertIn('"internal.wake_display_panel"', wd_src)
+        self.assertIn('"internal.sleep_display_panel"', wd_src)
+        svc_src = (JAVA_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
+        self.assertIn('"app.launch".equals(sc) || "launch".equals(sc)', svc_src)
+        self.assertIn('"screenshot".equals(sc) || "ui.screenshot".equals(sc)', svc_src)
         self.assertIn("pasteViaClipboardKeyChord", bg_src)
 
     def test_289_290_android_source_safety_invariants(self) -> None:
@@ -531,6 +543,16 @@ public final class AndroidVdBundleHarness {
                 "read-only batch must not acquire wake hold");
         check(ScreenWakeHoldPolicy.shouldAcquireBatchWakeHold(true),
                 "mutating/session-start batch acquires wake hold");
+
+        VirtualDisplayWatchdog.RolloverTracker rtWake = new VirtualDisplayWatchdog.RolloverTracker();
+        rtWake.onDisplayCreated(77);
+        rtWake.onIdleExpired(77);
+        check(rtWake.evaluateBackgroundAccess("internal.wake_display_panel", -1, false, false, false, false).decision
+                        == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
+                "internal.wake_display_panel must bypass expired-display rollover gate");
+        check(rtWake.evaluateBackgroundAccess("internal.sleep_display_panel", -1, false, false, false, false).decision
+                        == VirtualDisplayWatchdog.RolloverTracker.Decision.ALLOW,
+                "internal.sleep_display_panel must bypass expired-display rollover gate");
 
         Map<String, Object> roWithAutoRelaunch = new LinkedHashMap<>();
         roWithAutoRelaunch.put("cmd", "tree");
