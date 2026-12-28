@@ -44,6 +44,7 @@ _READONLY_CMDS: frozenset[str] = frozenset({
     "codegraph.explore",
     "desktop.capture_look",
     "desktop.capture_status",
+    "desktop.gpu_job_status",
     "desktop.gpu_readiness",
     "desktop.observe",
     "desktop.readiness",

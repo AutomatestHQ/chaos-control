@@ -4818,7 +4818,7 @@ class ScopedCliRunner:
         cc._validate_cli_exec_scoped_step(step, 0)
         argv: list[str] = [str(x) for x in step["argv"]]
         cwd = self._resolve_scoped_cwd(step.get("cwd"))
-        bounded_timeout = max(1.0, min(120.0, float(step.get("timeout_s", timeout_s))))
+        bounded_timeout = max(1.0, min(300.0, float(step.get("timeout_s", timeout_s))))
 
         env = self.apply_env_overlay(
             self._sanitized_env(extra_scrub_env=self._extra_scrub_env),
@@ -4886,8 +4886,25 @@ class ScopedCliRunner:
             try:
                 stdout, stderr = proc.communicate(timeout=bounded_timeout)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                stdout, stderr = proc.communicate()
+                supervisor = getattr(sandboxed, "render_supervisor", None)
+                if supervisor is not None:
+                    try:
+                        supervisor.teardown(timeout_s=0.5)
+                    except Exception:
+                        pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=1.5)
+                except Exception:
+                    for pipe_s in (getattr(proc, "stdout", None), getattr(proc, "stderr", None), getattr(proc, "stdin", None)):
+                        if pipe_s is not None:
+                            try:
+                                pipe_s.close()
+                            except Exception:
+                                pass
                 raise
             proc = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
         except SandboxError as exc:
@@ -5027,6 +5044,7 @@ class DesktopBatchExecutor:
         )
         self.acp_runtime = None
         self._active_lease = None
+        self._active_owner_pub_spki_b64: str = ""
         self._desktop_batch_state: dict[str, Any] = {}
         self.budget_guard = cc.ApprovalBudgetGuard()
         hud_guard = getattr(guide_hud, "epoch_guard", None) if guide_hud is not None else None
@@ -6799,6 +6817,88 @@ class DesktopBatchExecutor:
                 telemetry=telemetry,
                 execute=False,
             )
+        if cmd == "desktop.gpu_job_status":
+            from gpu_job_broker import GpuJobBroker
+
+            roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+            return GpuJobBroker(roots).status(job_id=str(step.get("job_id") or ""))
+        if cmd == "desktop.gpu_job":
+            if not bool(getattr(self, "_batch_preauthorized", False)) or not isinstance(
+                getattr(self, "_active_lease", None), cc.CampaignApprovalLease
+            ):
+                return {
+                    "ok": False,
+                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                    "error": "desktop.gpu_job requires CampaignApprovalLease",
+                }
+            from gpu_job_broker import GpuJobBroker
+
+            roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+            broker = GpuJobBroker(roots)
+            action = str(step.get("action") or "submit").strip().lower()
+            if action == "cancel":
+                return broker.cancel(job_id=str(step.get("job_id") or ""))
+            if action != "submit":
+                return {"ok": False, "error_code": "GPU_JOB_INVALID_ACTION", "spawned": False}
+            telemetry = step.get("telemetry") if isinstance(step.get("telemetry"), dict) else None
+            raw_vram = step.get("vram_mib", 4096)
+            vram_val = raw_vram if (not isinstance(raw_vram, bool) and isinstance(raw_vram, int)) else -1
+            return broker.submit(
+                script_path=str(step.get("script_path") or ""),
+                job_name=str(step.get("job_name") or "gpu-job"),
+                runner=str(step.get("runner") or "bash"),
+                args=list(step.get("args") or []) if isinstance(step.get("args"), list) else (),
+                cwd=str(step["cwd"]) if step.get("cwd") is not None else None,
+                vram_mib=vram_val,
+                pause_resident_llm=bool(step.get("pause_resident_llm", False)),
+                prefer_gpusched=bool(step.get("prefer_gpusched", True)),
+                status_rel_path=str(step["status_rel_path"]) if step.get("status_rel_path") is not None else None,
+                telemetry=telemetry,
+            )
+        if cmd == "desktop.self_update":
+            if not bool(getattr(self, "_batch_preauthorized", False)) or not isinstance(
+                getattr(self, "_active_lease", None), cc.CampaignApprovalLease
+            ):
+                return {
+                    "ok": False,
+                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                    "error": "desktop.self_update requires CampaignApprovalLease",
+                }
+            spki_b64 = str(getattr(self, "_active_owner_pub_spki_b64", "") or "").strip()
+            if not spki_b64:
+                return {"ok": False, "error_code": "UPDATE_SIGNATURE_INVALID", "rolled_back": False}
+            from ignore_guard import confine_realpath
+            from update_supervisor import apply_signed_update
+
+            roots = list(getattr(self, "allowed_workspace_roots", None) or [Path.cwd()])
+            raw_art = str(step.get("artifact_path") or "")
+            confined_art = None
+            for root in roots:
+                cand = Path(raw_art) if Path(raw_art).is_absolute() else (Path(root) / raw_art)
+                dec = confine_realpath(root, cand)
+                if dec.get("ok"):
+                    confined_art = Path(dec["path"])
+                    break
+            if confined_art is None:
+                return {"ok": False, "error_code": "UPDATE_ARTIFACT_INVALID", "rolled_back": False}
+            active_dir = Path(str(step.get("active_dir") or Path(__file__).resolve().parents[1]))
+            upd = apply_signed_update(
+                active_dir=active_dir,
+                artifact_path=confined_art,
+                jws_token=str(step.get("jws_token") or ""),
+                pinned_spki_der=base64.b64decode(spki_b64),
+                health_probe=lambda d: (d / "desktop-agent" / "chaos_desktop_daemon.py").is_file()
+                and (d / "security" / "chaos_crypto.py").is_file(),
+                maintenance_start_hour_utc=0,
+                maintenance_end_hour_utc=0,
+            )
+            upd["cmd"] = "desktop.self_update"
+            restart_ms = step.get("restart_after_ms")
+            if upd.get("ok") and isinstance(restart_ms, int) and not isinstance(restart_ms, bool) and restart_ms > 0:
+                delay_s = min(10.0, max(0.2, restart_ms / 1000.0))
+                threading.Timer(delay_s, lambda: os._exit(75)).start()
+                upd["restart_scheduled"] = True
+            return upd
         if cmd == "desktop.act":
             return {
                 "ok": False,
@@ -6838,11 +6938,14 @@ class DesktopBatchExecutor:
 
         enforce_upfront_lease_admission(task_dict)
         prev_active_lease = self._active_lease
+        prev_owner_spki = self._active_owner_pub_spki_b64
         self._active_lease = lease
+        self._active_owner_pub_spki_b64 = owner_pub_spki_b64
         try:
             return self._execute_verified_envelope_v3_body(task_dict, lease, envelope_v3, now_ms=now_ms)
         finally:
             self._active_lease = prev_active_lease
+            self._active_owner_pub_spki_b64 = prev_owner_spki
 
     def _execute_verified_envelope_v3_body(
         self,

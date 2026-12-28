@@ -126,6 +126,7 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/github_host_broker.py",
     "desktop-agent/ssh_stdio_worker.py",
     "desktop-agent/update_supervisor.py",
+    "desktop-agent/gpu_job_broker.py",
     "desktop-agent/voice_ptt_bridge.py",
     "relay-server/ssrf_and_oauth_guard.py",
     "core/adaptive_cascade.py",
