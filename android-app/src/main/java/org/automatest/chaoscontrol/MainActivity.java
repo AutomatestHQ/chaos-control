@@ -10,11 +10,16 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Insets;
+import android.graphics.PorterDuff;
+import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -426,15 +431,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         card2.addView(connectToggleBtn);
 
         advancedToggleView = makeText("Advanced ▸", 13f, true, false);
-        advancedToggleView.setPadding(0, dp(10), 0, dp(8));
+        advancedToggleView.setPadding(dp(6), dp(10), dp(6), dp(8));
         advancedToggleView.setMinHeight(dp(48));
         advancedToggleView.setGravity(Gravity.CENTER_VERTICAL);
         advancedToggleView.setClickable(true);
         advancedToggleView.setFocusable(true);
-        TypedValue tvRipple = new TypedValue();
-        if (getTheme() != null && getTheme().resolveAttribute(android.R.attr.selectableItemBackground, tvRipple, true)) {
-            advancedToggleView.setBackgroundResource(tvRipple.resourceId);
-        }
         advancedToggleView.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override
             public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
@@ -1808,10 +1809,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         for (TextView tv : secondaryTexts) tv.setTextColor(p.textSecondary);
         for (Button pb : primaryButtons) stylePrimaryButton(pb, p);
         for (Button sb : secondaryButtons) styleSecondaryButton(sb, p);
-        allowMainSwitch.setTextColor(p.textPrimary);
-        if (keepScreenAwakeSwitch != null) keepScreenAwakeSwitch.setTextColor(p.textPrimary);
-        if (wakeScreenForSessionSwitch != null) wakeScreenForSessionSwitch.setTextColor(p.textPrimary);
-        if (pauseSwitch != null) pauseSwitch.setTextColor(p.textPrimary);
+        if (allowMainSwitch != null) styleSwitch(allowMainSwitch, p);
+        if (keepScreenAwakeSwitch != null) styleSwitch(keepScreenAwakeSwitch, p);
+        if (wakeScreenForSessionSwitch != null) styleSwitch(wakeScreenForSessionSwitch, p);
+        if (pauseSwitch != null) styleSwitch(pauseSwitch, p);
+        if (advancedToggleView != null) {
+            int rippleColor = withAlpha(p.textPrimary, p.dark ? 0x33 : 0x1F);
+            GradientDrawable mask = new GradientDrawable();
+            mask.setColor(0xFFFFFFFF);
+            mask.setCornerRadius(dp(8));
+            advancedToggleView.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(rippleColor), null, mask));
+        }
         if (blockedPkgsInput != null) styleInput(blockedPkgsInput, p);
 
         GradientDrawable conBg = new GradientDrawable();
@@ -1929,6 +1938,49 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         lp.bottomMargin = dp(8);
         et.setLayoutParams(lp);
         return et;
+    }
+
+    private static int withAlpha(int argb, int alpha) {
+        return (argb & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
+    }
+
+    private void styleSwitch(Switch sw, ThemePalette p) {
+        sw.setTextColor(p.textPrimary);
+        sw.setShowText(false);
+        sw.setSplitTrack(false);
+        int[][] states = new int[][]{
+                new int[]{-android.R.attr.state_enabled},
+                new int[]{android.R.attr.state_checked},
+                new int[]{}
+        };
+        GradientDrawable trackDrawable = new GradientDrawable();
+        trackDrawable.setShape(GradientDrawable.RECTANGLE);
+        trackDrawable.setColor(0xFFFFFFFF);
+        trackDrawable.setCornerRadius(dp(13));
+        trackDrawable.setSize(dp(52), dp(26));
+        sw.setSwitchMinWidth(dp(52));
+        sw.setTrackDrawable(trackDrawable);
+        sw.setTrackTintMode(PorterDuff.Mode.SRC_IN);
+        sw.setTrackTintList(new ColorStateList(
+                states,
+                new int[]{withAlpha(p.switchTrackUnchecked, 0x66), p.switchTrackChecked, p.switchTrackUnchecked}));
+
+        GradientDrawable thumbCore = new GradientDrawable();
+        thumbCore.setShape(GradientDrawable.OVAL);
+        thumbCore.setColor(0xFFFFFFFF);
+        thumbCore.setSize(dp(20), dp(20));
+        Drawable thumbDrawable = new InsetDrawable(thumbCore, dp(3)) {
+            @Override
+            public boolean getPadding(Rect padding) {
+                padding.setEmpty();
+                return false;
+            }
+        };
+        sw.setThumbDrawable(thumbDrawable);
+        sw.setThumbTintMode(PorterDuff.Mode.SRC_IN);
+        sw.setThumbTintList(new ColorStateList(
+                states,
+                new int[]{withAlpha(p.switchThumbUnchecked, 0x99), p.switchThumbChecked, p.switchThumbUnchecked}));
     }
 
     private void styleInput(EditText et, ThemePalette p) {

@@ -50,6 +50,133 @@ TEST_SECRET = "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2"
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 
+def _is_java_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "$")
+
+
+def _extract_java_method_body(src: str, sig: str) -> str:
+    """Extract the balanced `{...}` body after `sig`, ignoring comments, strings, text blocks, and chars."""
+    n = len(src)
+    idx = 0
+    matched_sig = False
+    paren_depth = 0
+    open_idx = -1
+    depth = 0
+    while idx < n:
+        if not matched_sig and src.startswith(sig, idx):
+            left_ok = (idx == 0) or (not _is_java_ident_char(sig[0])) or (not _is_java_ident_char(src[idx - 1]))
+            end_sig = idx + len(sig)
+            right_ok = (end_sig == n) or (not _is_java_ident_char(sig[-1])) or (not _is_java_ident_char(src[end_sig]))
+            if left_ok and right_ok:
+                matched_sig = True
+                idx = end_sig
+                continue
+        ch = src[idx]
+        nxt = src[idx + 1] if idx + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            nl = src.find("\n", idx + 2)
+            idx = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and nxt == "*":
+            end = src.find("*/", idx + 2)
+            if end == -1:
+                raise AssertionError(f"Unclosed block comment while parsing method: {sig}")
+            idx = end + 2
+            continue
+        if ch == '"' and src.startswith('"""', idx):
+            idx += 3
+            # JLS §3.10.6: opening """ must be followed by optional horizontal whitespace and a line terminator.
+            while idx < n and src[idx] in (" ", "\t", "\f"):
+                idx += 1
+            if idx < n and src[idx] == "\r":
+                idx += 2 if (idx + 1 < n and src[idx + 1] == "\n") else 1
+            elif idx < n and src[idx] == "\n":
+                idx += 1
+            else:
+                raise AssertionError(f"Malformed text block opening delimiter while parsing method: {sig}")
+            closed = False
+            while idx < n:
+                if src[idx] == "\\":
+                    if idx + 1 >= n:
+                        raise AssertionError(f"Dangling escape in text block while parsing method: {sig}")
+                    idx += 2
+                    continue
+                if src.startswith('"""', idx):
+                    # JLS §3.10.6: in a run of 3-5 unescaped quotes, the final 3 terminate the text block.
+                    q_end = idx + 3
+                    while q_end < n and src[q_end] == '"' and (q_end - idx) < 5:
+                        q_end += 1
+                    idx = q_end
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                raise AssertionError(f"Unclosed text block while parsing method: {sig}")
+            continue
+        if ch == '"':
+            idx += 1
+            closed = False
+            while idx < n:
+                c = src[idx]
+                if c in ("\n", "\r"):
+                    raise AssertionError(f"Unclosed string literal before newline while parsing method: {sig}")
+                if c == "\\":
+                    if idx + 1 >= n or src[idx + 1] in ("\n", "\r"):
+                        raise AssertionError(f"Invalid escape in string literal while parsing method: {sig}")
+                    idx += 2
+                    continue
+                if c == '"':
+                    idx += 1
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                raise AssertionError(f"Unclosed string literal while parsing method: {sig}")
+            continue
+        if ch == "'":
+            idx += 1
+            closed = False
+            while idx < n:
+                c = src[idx]
+                if c in ("\n", "\r"):
+                    raise AssertionError(f"Unclosed char literal before newline while parsing method: {sig}")
+                if c == "\\":
+                    if idx + 1 >= n or src[idx + 1] in ("\n", "\r"):
+                        raise AssertionError(f"Invalid escape in char literal while parsing method: {sig}")
+                    idx += 2
+                    continue
+                if c == "'":
+                    idx += 1
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                raise AssertionError(f"Unclosed char literal while parsing method: {sig}")
+            continue
+        if matched_sig:
+            if open_idx == -1:
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    paren_depth = max(0, paren_depth - 1)
+                elif ch == ";" and paren_depth == 0:
+                    raise AssertionError(f"Bodyless method declaration: {sig}")
+                elif ch == "{":
+                    open_idx = idx
+                    depth = 1
+            else:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[open_idx : idx + 1]
+        idx += 1
+    if not matched_sig:
+        raise ValueError(f"Method signature not found: {sig}")
+    raise AssertionError(f"Unclosed method: {sig}")
+
+
 def _load_desktop_daemon_mod() -> Any:
     path = REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py"
     spec = importlib.util.spec_from_file_location("cc_v31_desktop_daemon", path)
@@ -900,7 +1027,9 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
             "setStateDescription",
             "setContentDescription",
             "info.setClassName(Button.class.getName());",
-            "android.R.attr.selectableItemBackground",
+            "RippleDrawable",
+            "withAlpha(p.textPrimary, p.dark ? 0x33 : 0x1F)",
+            "advancedToggleView.setBackground(",
             "advancedSyncedContainer",
             "makeReadOnlyValueText",
             "private TextView wsUrlValueView;",
@@ -930,21 +1059,7 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
         self.assertNotIn("makeInput(", card2_src)
 
         # Structural check: secret/vault formatters never echo raw key material
-        def _extract_method(sig: str) -> str:
-            start = main_java.index(sig)
-            brace = main_java.index("{", start)
-            depth = 0
-            for idx in range(brace, len(main_java)):
-                ch = main_java[idx]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return main_java[brace : idx + 1]
-            raise AssertionError(f"Unclosed method: {sig}")
-
-        sec_fmt = _extract_method("private static String formatSecretStatus(")
+        sec_fmt = _extract_java_method_body(main_java, "private static String formatSecretStatus(")
         self.assertIn("== 64", sec_fmt)
         self.assertIn('"Configured (256-bit HMAC)"', sec_fmt)
         self.assertIn('"Configured (HMAC)"', sec_fmt)
@@ -958,19 +1073,19 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
         self.assertNotIn("return secretHex;", sec_fmt)
         self.assertNotIn("+ secretHex", sec_fmt)
 
-        vault_fmt = _extract_method("private static String formatVaultIdentity(")
+        vault_fmt = _extract_java_method_body(main_java, "private static String formatVaultIdentity(")
         self.assertNotIn("e2eeKeyHex", vault_fmt)
         self.assertNotIn("secretHex", vault_fmt)
 
-        kid_fn = _extract_method("private static String computeOwnerKidPrefix(")
+        kid_fn = _extract_java_method_body(main_java, "private static String computeOwnerKidPrefix(")
         self.assertIn("Base64.getDecoder().decode", kid_fn)
         self.assertIn('MessageDigest.getInstance("SHA-256")', kid_fn)
         self.assertIn("SealedConfig.toLowerHex(digest), 12", kid_fn)
 
-        dev_fmt = _extract_method("private static String formatDeviceIdentity(")
+        dev_fmt = _extract_java_method_body(main_java, "private static String formatDeviceIdentity(")
         self.assertIn("isConfiguredValue(spki)", dev_fmt)
 
-        adv_refresh = _extract_method("private void refreshAdvancedSyncedFields(")
+        adv_refresh = _extract_java_method_body(main_java, "private void refreshAdvancedSyncedFields(")
         self.assertIn("formatSecretStatus(cfg.secretHex())", adv_refresh)
         self.assertIn("formatVaultIdentity(cfg)", adv_refresh)
         self.assertIn("formatDeviceIdentity(cfg)", adv_refresh)
@@ -1167,6 +1282,69 @@ public class ReconnectAndSwipeHarness {
             )
             self.assertEqual(rp.returncode, 0, rp.stderr)
             self.assertIn("PURE_JDK_HELPERS_OK", rp.stdout)
+
+    def test_05c_extract_java_method_body_ignores_braces_in_comments_and_literals(self) -> None:
+        sample = '''
+        // private String demo() { return "spoof"; }
+        /* /* private String demo() { return "spoof2"; } */
+        static String hint = "private String demo() { return \\"spoof3\\"; }";
+        private String demo() {
+            // } closing brace in line comment {
+            /*/*/ String afterSlashStar = " } \\" } \\\\ ";
+            char c1 = '}';
+            char c2 = '{';
+            char c3 = '\\'';
+            char c4 = '\\\\';
+            String tb = """
+                } } { \\""" }
+                """;
+            if (c1 != c2 && c3 != c4) {
+                return afterSlashStar + tb;
+            }
+            return "";
+        }
+        private String trailing() { return "nope"; } // eof-comment without newline'''
+        body = _extract_java_method_body(sample, "private String demo()")
+        self.assertTrue(body.startswith("{"))
+        self.assertTrue(body.endswith("}"))
+        self.assertIn('return "";', body)
+        self.assertNotIn("spoof", body)
+        self.assertNotIn("trailing", body)
+
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body("void broken() { String s = \"}\";", "void broken()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body('void nlStr() { String s = "}\n"; }', "void nlStr()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body("void nlChar() { char c = '\n'; }", "void nlChar()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body("void unclosedChar() { char c = '}", "void unclosedChar()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body("void badBlock() { /*/ }", "void badBlock()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body('void badTb() { String t = """ } ', "void badTb()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body("void eofComment() { // }", "void eofComment()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body("abstract void iface();\nvoid next() { return; }", "abstract void iface()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body('void bsNlStr() { String s = "\\\n"; }', "void bsNlStr()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body('void bsCrStr() { String s = "\\\r"; }', "void bsCrStr()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body("void bsNlChar() { char c = '\\\n'; }", "void bsNlChar()")
+        with self.assertRaises(AssertionError):
+            _extract_java_method_body('void inlineTb() { String t = """a"""; }', "void inlineTb()")
+        tb4 = _extract_java_method_body('void tb4() { String t = """\nhello""""; }', "void tb4()")
+        self.assertIn('hello""""', tb4)
+        tb5 = _extract_java_method_body('void tb5() { String t = """\nhello"""""; }', "void tb5()")
+        self.assertIn('hello"""""', tb5)
+        with self.assertRaises(ValueError):
+            _extract_java_method_body("void fooBar() { return; }", "void foo")
+        with self.assertRaises(ValueError):
+            _extract_java_method_body("myvoid foo() { return; }", "void foo")
+        with self.assertRaises(ValueError):
+            _extract_java_method_body("void other() {}", "void missing()")
 
     def test_06_full_api35_binary_apk_compilation_dex_zipalign_and_apksigner_v2_v3(self) -> None:
         if os.environ.get("CI") and sys.version_info[:2] < (3, 12):

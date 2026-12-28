@@ -59,8 +59,8 @@ public final class CaliberThemeAstCheck {
         "textPrimary", "textSecondary", "accentPrimary", "accentOnPrimary",
         "pillOkBg", "pillOkFg", "pillWarnBg", "pillWarnFg", "pillErrBg", "pillErrFg",
         "consoleFg", "btnSecondaryBg", "btnSecondaryStroke", "btnSecondaryFg",
-        "ctBtnBg", "ctBtnStroke", "ctBtnFg",
-        "hudPillBg", "hudPillFg", "hudLabelStroke"
+        "hudPillBg", "hudPillFg", "hudLabelStroke",
+        "switchThumbChecked", "switchThumbUnchecked", "switchTrackChecked", "switchTrackUnchecked"
     };
 
     private static String sanitizeMsg(String msg) {
@@ -755,7 +755,7 @@ public final class CaliberThemeAstCheck {
             }
         }
         if (instanceFields.size() != PALETTE_FIELD_NAMES.length) {
-            throw new CheckFailure("ThemePalette must declare exactly 26 final instance fields");
+            throw new CheckFailure("ThemePalette must declare exactly " + PALETTE_FIELD_NAMES.length + " final instance fields");
         }
         for (int i = 0; i < PALETTE_FIELD_NAMES.length; i++) {
             String fName = PALETTE_FIELD_NAMES[i];
@@ -770,10 +770,10 @@ public final class CaliberThemeAstCheck {
         }
         List<? extends VariableTree> params = ctor.getParameters();
         List<? extends StatementTree> stmts = ctor.getBody().getStatements();
-        if (params.size() != 26 || stmts.size() != 26) {
-            throw new CheckFailure("ThemePalette constructor must have 26 params and 26 direct field assignments");
+        if (params.size() != PALETTE_FIELD_NAMES.length || stmts.size() != PALETTE_FIELD_NAMES.length) {
+            throw new CheckFailure("ThemePalette constructor must have " + PALETTE_FIELD_NAMES.length + " params and direct field assignments");
         }
-        for (int i = 0; i < 26; i++) {
+        for (int i = 0; i < PALETTE_FIELD_NAMES.length; i++) {
             String expectedName = PALETTE_FIELD_NAMES[i];
             TypeKind expectKind = (i == 0) ? TypeKind.BOOLEAN : TypeKind.INT;
             VariableTree param = params.get(i);
@@ -848,8 +848,8 @@ public final class CaliberThemeAstCheck {
                     throw new CheckFailure(fn + "() must construct ThemePalette directly");
                 }
                 List<? extends ExpressionTree> args = nc.getArguments();
-                if (args.size() != 26) {
-                    throw new CheckFailure(fn + "() expected 26 constructor args, got " + args.size());
+                if (args.size() != PALETTE_FIELD_NAMES.length) {
+                    throw new CheckFailure(fn + "() expected " + PALETTE_FIELD_NAMES.length + " constructor args, got " + args.size());
                 }
                 ExpressionTree flag = unwrapParens(args.get(0));
                 if (!(flag instanceof LiteralTree)
@@ -857,8 +857,8 @@ public final class CaliberThemeAstCheck {
                         || !Boolean.valueOf(expectDark).equals(((LiteralTree) flag).getValue())) {
                     throw new CheckFailure(fn + "() dark boolean flag must be " + expectDark);
                 }
-                List<String> tokens = new ArrayList<>(25);
-                for (int i = 1; i < 26; i++) {
+                List<String> tokens = new ArrayList<>(PALETTE_FIELD_NAMES.length - 1);
+                for (int i = 1; i < PALETTE_FIELD_NAMES.length; i++) {
                     ExpressionTree tokExpr = unwrapParens(args.get(i));
                     if (!(tokExpr instanceof LiteralTree) || tokExpr.getKind() != Tree.Kind.INT_LITERAL) {
                         throw new CheckFailure(fn + "() arg " + i + " must be an int literal");
@@ -870,6 +870,288 @@ public final class CaliberThemeAstCheck {
             } catch (CheckFailure cf) {
                 System.out.println("PALETTE_ERR:" + sanitizeMsg(cf.getMessage()));
             }
+        }
+    }
+
+    private static boolean isOpaqueWhiteLiteral(ExpressionTree expr) {
+        ExpressionTree e = unwrapParens(expr);
+        if (e instanceof LiteralTree && e.getKind() == Tree.Kind.INT_LITERAL) {
+            return ((Number) ((LiteralTree) e).getValue()).intValue() == 0xFFFFFFFF;
+        }
+        return false;
+    }
+
+    private static boolean isBooleanLiteral(ExpressionTree expr, boolean expected) {
+        ExpressionTree e = unwrapParens(expr);
+        return e instanceof LiteralTree
+                && e.getKind() == Tree.Kind.BOOLEAN_LITERAL
+                && Boolean.valueOf(expected).equals(((LiteralTree) e).getValue());
+    }
+
+    private static boolean isValidStyleSwitchCall(
+            StatementTree stmt, String expectedSwitch, String palVar) {
+        if (stmt instanceof IfTree) {
+            IfTree it = (IfTree) stmt;
+            if (it.getElseStatement() != null) {
+                return false;
+            }
+            ExpressionTree cond = unwrapParens(it.getCondition());
+            if (!(cond instanceof BinaryTree)) {
+                return false;
+            }
+            BinaryTree bt = (BinaryTree) cond;
+            if (bt.getKind() != Tree.Kind.NOT_EQUAL_TO
+                    || !expectedSwitch.equals(treeName(unwrapParens(bt.getLeftOperand())))
+                    || unwrapParens(bt.getRightOperand()).getKind() != Tree.Kind.NULL_LITERAL) {
+                return false;
+            }
+            StatementTree thenStmt = it.getThenStatement();
+            if (thenStmt instanceof BlockTree) {
+                List<? extends StatementTree> inner = ((BlockTree) thenStmt).getStatements();
+                return inner.size() == 1 && isValidStyleSwitchCall(inner.get(0), expectedSwitch, palVar);
+            }
+            return isValidStyleSwitchCall(thenStmt, expectedSwitch, palVar);
+        }
+        if (!(stmt instanceof ExpressionStatementTree)
+                || !(((ExpressionStatementTree) stmt).getExpression() instanceof MethodInvocationTree)) {
+            return false;
+        }
+        MethodInvocationTree mi = (MethodInvocationTree) ((ExpressionStatementTree) stmt).getExpression();
+        String sel = treeName(mi.getMethodSelect());
+        if (!"styleSwitch".equals(sel) && !"this.styleSwitch".equals(sel)) {
+            return false;
+        }
+        List<? extends ExpressionTree> args = mi.getArguments();
+        return args.size() == 2
+                && expectedSwitch.equals(treeName(unwrapParens(args.get(0))))
+                && palVar.equals(treeName(unwrapParens(args.get(1))));
+    }
+
+    private static void verifySwitchStatesArray(ExpressionTree init) {
+        ExpressionTree e = unwrapParens(init);
+        if (!(e instanceof NewArrayTree)) {
+            throw new CheckFailure("styleSwitch states must be an inline int[][] array literal");
+        }
+        List<? extends ExpressionTree> rows = ((NewArrayTree) e).getInitializers();
+        if (rows == null || rows.size() != 3) {
+            throw new CheckFailure("styleSwitch states must declare exactly 3 entries (-state_enabled, state_checked, default)");
+        }
+        List<List<? extends ExpressionTree>> rowElems = new ArrayList<>(3);
+        for (ExpressionTree row : rows) {
+            ExpressionTree re = unwrapParens(row);
+            if (!(re instanceof NewArrayTree) || ((NewArrayTree) re).getInitializers() == null) {
+                throw new CheckFailure("styleSwitch state entry must be an inline int[] literal");
+            }
+            rowElems.add(((NewArrayTree) re).getInitializers());
+        }
+        if (rowElems.get(0).size() != 1) {
+            throw new CheckFailure("styleSwitch states[0] must be {-android.R.attr.state_enabled}");
+        }
+        ExpressionTree s0 = unwrapParens(rowElems.get(0).get(0));
+        if (!(s0 instanceof UnaryTree)
+                || s0.getKind() != Tree.Kind.UNARY_MINUS
+                || !"android.R.attr.state_enabled".equals(treeName(unwrapParens(((UnaryTree) s0).getExpression())))) {
+            throw new CheckFailure("styleSwitch states[0] must be -android.R.attr.state_enabled");
+        }
+        if (rowElems.get(1).size() != 1
+                || !"android.R.attr.state_checked".equals(treeName(unwrapParens(rowElems.get(1).get(0))))) {
+            throw new CheckFailure("styleSwitch states[1] must be android.R.attr.state_checked");
+        }
+        if (!rowElems.get(2).isEmpty()) {
+            throw new CheckFailure("styleSwitch states[2] must be default empty {}");
+        }
+    }
+
+    private static void verifyThumbInsetPaddingOverride(ExpressionTree expr, String coreVar) {
+        ExpressionTree e = unwrapParens(expr);
+        if (!(e instanceof NewClassTree)) {
+            throw new CheckFailure("styleSwitch thumbDrawable must be new InsetDrawable(thumbCore, ...)");
+        }
+        NewClassTree nc = (NewClassTree) e;
+        if (!typeMatches(nc.getIdentifier(), "InsetDrawable", "android.graphics.drawable.InsetDrawable")
+                || nc.getArguments().size() != 2
+                || !coreVar.equals(treeName(unwrapParens(nc.getArguments().get(0))))
+                || nc.getClassBody() == null) {
+            throw new CheckFailure("styleSwitch thumbDrawable must wrap " + coreVar + " in InsetDrawable overriding getPadding");
+        }
+        MethodTree getPad = findUniqueMethod(
+                nc.getClassBody(),
+                "getPadding",
+                Collections.singletonList(new String[]{"Rect", "android.graphics.Rect"}),
+                false);
+        if (getPad.getBody() == null) {
+            throw new CheckFailure("InsetDrawable.getPadding override has no body");
+        }
+        List<? extends StatementTree> stmts = getPad.getBody().getStatements();
+        if (stmts.size() != 2
+                || !(stmts.get(0) instanceof ExpressionStatementTree)
+                || !(((ExpressionStatementTree) stmts.get(0)).getExpression() instanceof MethodInvocationTree)
+                || !(stmts.get(1) instanceof ReturnTree)) {
+            throw new CheckFailure("InsetDrawable.getPadding must call padding.setEmpty() and return false");
+        }
+        String padParam = getPad.getParameters().get(0).getName().toString();
+        MethodInvocationTree call = (MethodInvocationTree) ((ExpressionStatementTree) stmts.get(0)).getExpression();
+        if (!(padParam + ".setEmpty").equals(treeName(call.getMethodSelect()))
+                || !call.getArguments().isEmpty()
+                || !isBooleanLiteral(((ReturnTree) stmts.get(1)).getExpression(), false)) {
+            throw new CheckFailure("InsetDrawable.getPadding must call " + padParam + ".setEmpty() and return false");
+        }
+    }
+
+    private static void verifySwitchStyling(CompilationUnitTree cu) {
+        ClassTree ct = findUniqueTopLevelClass(cu, "MainActivity");
+        MethodTree applyMt = findUniqueMethod(ct, "applyThemeInPlace", List.of(), false);
+        if (applyMt.getBody() == null) {
+            throw new CheckFailure("MainActivity.applyThemeInPlace has no body");
+        }
+        String palVar = null;
+        Set<String> styledSwitches = new HashSet<>();
+        for (StatementTree stmt : applyMt.getBody().getStatements()) {
+            if (stmt instanceof VariableTree) {
+                VariableTree vt = (VariableTree) stmt;
+                if (typeMatches(vt.getType(), "ThemePalette", "org.automatest.chaoscontrol.ThemePalette")
+                        && vt.getInitializer() instanceof MethodInvocationTree
+                        && "currentPalette".equals(treeName(((MethodInvocationTree) vt.getInitializer()).getMethodSelect()))) {
+                    palVar = vt.getName().toString();
+                }
+                continue;
+            }
+            if (palVar != null) {
+                for (String swName : List.of(
+                        "allowMainSwitch", "keepScreenAwakeSwitch", "wakeScreenForSessionSwitch", "pauseSwitch")) {
+                    if (isValidStyleSwitchCall(stmt, swName, palVar)) {
+                        styledSwitches.add(swName);
+                    }
+                }
+            }
+        }
+        if (palVar == null) {
+            throw new CheckFailure("applyThemeInPlace missing ThemePalette local from currentPalette()");
+        }
+        for (String swName : List.of(
+                "allowMainSwitch", "keepScreenAwakeSwitch", "wakeScreenForSessionSwitch", "pauseSwitch")) {
+            if (!styledSwitches.contains(swName)) {
+                throw new CheckFailure("applyThemeInPlace missing top-level styleSwitch(" + swName + ", " + palVar + ")");
+            }
+        }
+
+        MethodTree styleMt = findUniqueMethod(
+                ct,
+                "styleSwitch",
+                List.of(
+                        new String[]{"Switch", "android.widget.Switch"},
+                        new String[]{"ThemePalette", "org.automatest.chaoscontrol.ThemePalette"}),
+                false);
+        if (styleMt.getBody() == null) {
+            throw new CheckFailure("MainActivity.styleSwitch has no body");
+        }
+        String swParam = styleMt.getParameters().get(0).getName().toString();
+        String statesVar = null;
+        Map<String, Set<String>> gradCalls = new HashMap<>();
+        String thumbWrapVar = null;
+        String thumbCoreVar = null;
+        Set<String> swCalls = new HashSet<>();
+        String attachedTrack = null;
+        String attachedThumb = null;
+        for (StatementTree stmt : styleMt.getBody().getStatements()) {
+            if (stmt instanceof VariableTree) {
+                VariableTree vt = (VariableTree) stmt;
+                String vName = vt.getName().toString();
+                ExpressionTree init = vt.getInitializer();
+                if (init != null && isNewGradientDrawable(init)) {
+                    gradCalls.put(vName, new HashSet<>());
+                } else if (init != null && "states".equals(vName)) {
+                    verifySwitchStatesArray(init);
+                    statesVar = vName;
+                } else if (init != null && typeMatches(vt.getType(), "Drawable", "android.graphics.drawable.Drawable")) {
+                    thumbWrapVar = vName;
+                    ExpressionTree unwrapped = unwrapParens(init);
+                    if (unwrapped instanceof NewClassTree && !((NewClassTree) unwrapped).getArguments().isEmpty()) {
+                        thumbCoreVar = treeName(unwrapParens(((NewClassTree) unwrapped).getArguments().get(0)));
+                        if (thumbCoreVar != null) {
+                            verifyThumbInsetPaddingOverride(init, thumbCoreVar);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (!(stmt instanceof ExpressionStatementTree)
+                    || !(((ExpressionStatementTree) stmt).getExpression() instanceof MethodInvocationTree)) {
+                continue;
+            }
+            MethodInvocationTree mi = (MethodInvocationTree) ((ExpressionStatementTree) stmt).getExpression();
+            if (!(mi.getMethodSelect() instanceof MemberSelectTree)) {
+                continue;
+            }
+            MemberSelectTree ms = (MemberSelectTree) mi.getMethodSelect();
+            String recv = treeName(ms.getExpression());
+            String method = ms.getIdentifier().toString();
+            List<? extends ExpressionTree> args = mi.getArguments();
+            if (swParam.equals(recv)) {
+                if ("setShowText".equals(method) && args.size() == 1 && isBooleanLiteral(args.get(0), false)) {
+                    swCalls.add("setShowText");
+                } else if ("setSplitTrack".equals(method) && args.size() == 1 && isBooleanLiteral(args.get(0), false)) {
+                    swCalls.add("setSplitTrack");
+                } else if ("setSwitchMinWidth".equals(method) && args.size() == 1) {
+                    swCalls.add("setSwitchMinWidth");
+                } else if ("setTrackDrawable".equals(method) && args.size() == 1) {
+                    attachedTrack = treeName(unwrapParens(args.get(0)));
+                    swCalls.add("setTrackDrawable");
+                } else if ("setThumbDrawable".equals(method) && args.size() == 1) {
+                    attachedThumb = treeName(unwrapParens(args.get(0)));
+                    swCalls.add("setThumbDrawable");
+                } else if (("setTrackTintMode".equals(method) || "setThumbTintMode".equals(method))
+                        && args.size() == 1
+                        && "PorterDuff.Mode.SRC_IN".equals(treeName(unwrapParens(args.get(0))))) {
+                    swCalls.add(method);
+                } else if (("setTrackTintList".equals(method) || "setThumbTintList".equals(method))
+                        && args.size() == 1
+                        && unwrapParens(args.get(0)) instanceof NewClassTree) {
+                    NewClassTree nc = (NewClassTree) unwrapParens(args.get(0));
+                    if (typeMatches(nc.getIdentifier(), "ColorStateList", "android.content.res.ColorStateList")
+                            && nc.getArguments().size() == 2
+                            && statesVar != null
+                            && statesVar.equals(treeName(unwrapParens(nc.getArguments().get(0))))) {
+                        swCalls.add(method);
+                    }
+                }
+            } else if (recv != null && gradCalls.containsKey(recv)) {
+                Set<String> ops = gradCalls.get(recv);
+                if ("setShape".equals(method) && args.size() == 1) {
+                    String shapeName = treeName(unwrapParens(args.get(0)));
+                    if ("GradientDrawable.RECTANGLE".equals(shapeName)) {
+                        ops.add("RECTANGLE");
+                    } else if ("GradientDrawable.OVAL".equals(shapeName)) {
+                        ops.add("OVAL");
+                    }
+                } else if ("setColor".equals(method) && args.size() == 1 && isOpaqueWhiteLiteral(args.get(0))) {
+                    ops.add("WHITE");
+                } else if ("setCornerRadius".equals(method) && args.size() == 1) {
+                    ops.add("RADIUS");
+                } else if ("setSize".equals(method) && args.size() == 2) {
+                    ops.add("SIZE");
+                }
+            }
+        }
+        if (statesVar == null) {
+            throw new CheckFailure("styleSwitch missing validated states int[][] array");
+        }
+        for (String reqCall : List.of(
+                "setShowText", "setSplitTrack", "setSwitchMinWidth",
+                "setTrackDrawable", "setTrackTintMode", "setTrackTintList",
+                "setThumbDrawable", "setThumbTintMode", "setThumbTintList")) {
+            if (!swCalls.contains(reqCall)) {
+                throw new CheckFailure("styleSwitch missing required call " + swParam + "." + reqCall + "()");
+            }
+        }
+        if (attachedTrack == null || !gradCalls.containsKey(attachedTrack)
+                || !gradCalls.get(attachedTrack).containsAll(Set.of("RECTANGLE", "WHITE", "RADIUS", "SIZE"))) {
+            throw new CheckFailure("styleSwitch trackDrawable must be opaque white RECTANGLE GradientDrawable with cornerRadius and size");
+        }
+        if (attachedThumb == null || !attachedThumb.equals(thumbWrapVar)
+                || thumbCoreVar == null || !gradCalls.containsKey(thumbCoreVar)
+                || !gradCalls.get(thumbCoreVar).containsAll(Set.of("OVAL", "WHITE", "SIZE"))) {
+            throw new CheckFailure("styleSwitch thumbDrawable must wrap opaque white OVAL GradientDrawable with size in InsetDrawable");
         }
     }
 
@@ -901,17 +1183,32 @@ public final class CaliberThemeAstCheck {
             }
         }
         if (mainPath != null) {
+            CompilationUnitTree mainCu = null;
             try {
-                String tok = verifyDarkStrokeMethod(
-                        parseFile(compiler, fm, Path.of(mainPath)),
-                        "MainActivity",
-                        "stylePrimaryButton",
-                        "Button",
-                        "android.widget.Button",
-                        Set.of("border", "accentOnPrimary"));
-                System.out.println("MAIN_OK:" + tok);
+                mainCu = parseFile(compiler, fm, Path.of(mainPath));
             } catch (CheckFailure cf) {
                 System.out.println("MAIN_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("SWITCH_ERR:" + sanitizeMsg(cf.getMessage()));
+            }
+            if (mainCu != null) {
+                try {
+                    String tok = verifyDarkStrokeMethod(
+                            mainCu,
+                            "MainActivity",
+                            "stylePrimaryButton",
+                            "Button",
+                            "android.widget.Button",
+                            Set.of("border", "accentOnPrimary"));
+                    System.out.println("MAIN_OK:" + tok);
+                } catch (CheckFailure cf) {
+                    System.out.println("MAIN_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+                try {
+                    verifySwitchStyling(mainCu);
+                    System.out.println("SWITCH_OK:4");
+                } catch (CheckFailure cf) {
+                    System.out.println("SWITCH_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
             }
         }
     }
@@ -1344,11 +1641,11 @@ def check_repo(repo_root: Path) -> list[str]:
                     errs.append(f"ThemePalette.java: missing {fn_name}() palette output")
                 continue
             argb = [h.upper() for h in rows[0].split(",") if h]
-            if len(argb) != 25:
-                errs.append(f"ThemePalette.java: expected 25 ARGB tokens in {fn_name}(), got {len(argb)}")
+            if len(argb) != 26:
+                errs.append(f"ThemePalette.java: expected 26 ARGB tokens in {fn_name}(), got {len(argb)}")
                 continue
             for idx, tok in enumerate(argb):
-                if idx != 22 and not tok.startswith("FF"):
+                if idx != 19 and not tok.startswith("FF"):
                     errs.append(f"ThemePalette.java: {fn_name}() token[{idx}] must be opaque (0xFF alpha), got 0x{tok}")
                 if tok[-6:] in forbidden_set:
                     errs.append(f"ThemePalette.java: {fn_name}() forbidden hex #{tok[-6:]}")
@@ -1359,13 +1656,11 @@ def check_repo(repo_root: Path) -> list[str]:
                 text_p, text_s, accent, on_accent,
                 ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg,
                 console_fg, btn_s_bg, btn_s_st, btn_s_fg,
-                ct_bg, ct_st, ct_fg,
                 _hud_bg_rgb, hud_fg, hud_st,
+                sw_th_on, sw_th_off, sw_tr_on, sw_tr_off,
             ) = hexes
-            if fn_name == "dark" and ct_bg.upper() == "#0A2239":
-                errs.append("ThemePalette.java must use Obsidian #1E293B instead of #0A2239 for dark ctBtnBg")
             # Worst-case alpha-composited HUD pill background (dark over #FFFFFF, light over #000000).
-            hud_bg_worst = _composite_hex(argb[22], "#FFFFFF" if fn_name == "dark" else "#000000")
+            hud_bg_worst = _composite_hex(argb[19], "#FFFFFF" if fn_name == "dark" else "#000000")
             palettes[fn_name] = {
                 "bgPage": bg_page,
                 "bgCard": bg_card,
@@ -1386,20 +1681,31 @@ def check_repo(repo_root: Path) -> list[str]:
                 (f"{fn_name}.pillWarn", warn_fg, warn_bg, 4.5),
                 (f"{fn_name}.pillErr", err_fg, err_bg, 4.5),
                 (f"{fn_name}.btnSecondaryFg/Bg", btn_s_fg, btn_s_bg, 4.5),
-                (f"{fn_name}.ctBtnFg/Bg", ct_fg, ct_bg, 4.5),
                 (f"{fn_name}.hudPillFg/WorstBg", hud_fg, hud_bg_worst, 4.5),
                 (f"{fn_name}.border/bgPage", border, bg_page, 3.0),
                 (f"{fn_name}.border/bgCard", border, bg_card, 3.0),
                 (f"{fn_name}.border/bgInput", border, bg_input, 3.0),
                 (f"{fn_name}.border/bgConsole", border, bg_console, 3.0),
                 (f"{fn_name}.btnSecondaryStroke/Bg", btn_s_st, btn_s_bg, 3.0),
-                (f"{fn_name}.ctBtnStroke/bgPage", ct_st, bg_page, 3.0),
+                (f"{fn_name}.switchThumbChecked/TrackChecked", sw_th_on, sw_tr_on, 3.0),
+                (f"{fn_name}.switchTrackChecked/bgCard", sw_tr_on, bg_card, 3.0),
+                (f"{fn_name}.switchTrackChecked/bgPage", sw_tr_on, bg_page, 3.0),
+                (f"{fn_name}.switchThumbUnchecked/TrackUnchecked", sw_th_off, sw_tr_off, 3.0),
+                (f"{fn_name}.switchTrackUnchecked/bgCard", sw_tr_off, bg_card, 3.0),
+                (f"{fn_name}.switchTrackUnchecked/bgPage", sw_tr_off, bg_page, 3.0),
+                *(
+                    (
+                        (f"{fn_name}.switchThumbChecked/bgCard", sw_th_on, bg_card, 3.0),
+                        (f"{fn_name}.switchThumbUnchecked/bgCard", sw_th_off, bg_card, 3.0),
+                    )
+                    if fn_name == "dark"
+                    else ()
+                ),
                 *(
                     (
                         (f"{fn_name}.accentPrimary/bgPage", accent, bg_page, 3.0),
                         (f"{fn_name}.accentPrimary/bgCard", accent, bg_card, 3.0),
                         (f"{fn_name}.accentPrimary/hudPillBgWorst", accent, hud_bg_worst, 3.0),
-                        (f"{fn_name}.ctBtnBg/bgPage", ct_bg, bg_page, 3.0),
                     )
                     if fn_name == "light"
                     else ()
@@ -1521,6 +1827,9 @@ def check_repo(repo_root: Path) -> list[str]:
         refresh_calls = len(re.findall(r"ChaosGuideOverlayManager\.get\(this\)\.refreshTheme\(", ma_txt))
         if refresh_calls < 3:
             errs.append(f"MainActivity.java expected >=3 refreshTheme() call sites, found {refresh_calls}")
+        if not ast_err and (ast_res.get("SWITCH_ERR") or ast_res.get("SWITCH_OK") != ["4"]):
+            detail = "; ".join(ast_res.get("SWITCH_ERR", [])) or "AST check did not confirm Switch styling"
+            errs.append(f"MainActivity.styleSwitch()/applyThemeInPlace() failed Switch AST check: {detail}")
         dark_pal = palettes.get("dark")
         if not ast_err and dark_pal and (
             _contrast(dark_pal["accentPrimary"], dark_pal["bgCard"]) < 3.0
