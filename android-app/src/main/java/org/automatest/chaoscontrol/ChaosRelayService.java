@@ -53,6 +53,7 @@ public final class ChaosRelayService extends Service {
 
     private static volatile StreamListener activeStreamListener = null;
     private static volatile Rfc6455TlsWebSocket activeSocketRef = null;
+    private volatile String activeRelayDeviceId = "";
     private static final Object STREAM_TX_LOCK = new Object();
     private static ExecutorService streamTxExec = null;
 
@@ -392,6 +393,7 @@ public final class ChaosRelayService extends Service {
                 } finally {
                     if (activeSocketRef == createdWs) {
                         activeSocketRef = null;
+                        activeRelayDeviceId = "";
                     }
                     screenWakePolicy.onDisconnect();
                     if (pinger != null) pinger.cancel(true);
@@ -485,6 +487,7 @@ public final class ChaosRelayService extends Service {
                 if (!serverNick.isEmpty() && !serverNick.equals(cfg.deviceNickname())) {
                     cfg.setDeviceNickname(serverNick);
                 }
+                activeRelayDeviceId = msg.optString("device_id", "").trim();
                 JSONObject hello = new JSONObject()
                         .put("type", "device_hello")
                         .put("slot", "mobile")
@@ -512,14 +515,16 @@ public final class ChaosRelayService extends Service {
                 if ("stream.start".equals(type) || "stream.stop".equals(type) || "stream.input".equals(type)) {
                     String localNick = cfg.deviceNickname();
                     String localSpki = cfg.deviceSpkiSha256();
-                    String hostTarget = msg.optString("host_device_id", msg.optString("dst_device_id", "")).trim();
-                    boolean targetedAtSelf = !hostTarget.isEmpty()
-                            && (hostTarget.equals(localNick)
-                                    || hostTarget.equals("mobile")
-                                    || hostTarget.equals("slot:mobile:" + localNick)
-                                    || (!localSpki.isEmpty() && hostTarget.contains(localSpki.substring(0, Math.min(12, localSpki.length())))));
+                    String hostTarget = msg.optString("host_device_id", "").trim();
+                    if (hostTarget.isEmpty()) {
+                        hostTarget = msg.optString("dst_device_id", "").trim();
+                    }
+                    boolean targetedAtSelf = OwnerPolicy.isStreamHostTargetedAtSelf(
+                            hostTarget, localNick, localSpki, activeRelayDeviceId);
                     if (targetedAtSelf) {
                         final JSONObject streamMsg = msg;
+                        final String replyHostTarget = hostTarget;
+                        final String replySrcId = !activeRelayDeviceId.isEmpty() ? activeRelayDeviceId : localNick;
                         rpcPool.execute(() -> {
                             try {
                                 JSONObject payloadToVerify = streamMsg.has("chaos_envelope_v3")
@@ -528,9 +533,9 @@ public final class ChaosRelayService extends Service {
                                 JSONObject res = dispatchAuthenticatedPayload(mgr, payloadToVerify);
                                 JSONObject reply = new JSONObject()
                                         .put("type", "stream.status")
-                                        .put("src_device_id", localNick)
+                                        .put("src_device_id", replySrcId)
                                         .put("dst_device_id", streamMsg.optString("src_device_id", ""))
-                                        .put("host_device_id", hostTarget)
+                                        .put("host_device_id", replyHostTarget)
                                         .put("payload", res);
                                 sendStreamMessageAsync(reply);
                             } catch (Throwable ignored) {
@@ -588,8 +593,9 @@ public final class ChaosRelayService extends Service {
 
             if (envV3 != null) {
                 byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
+                JSONObject envLease = envV3.optJSONObject("campaign_lease");
                 boolean v3Preauth = envV3.optBoolean("batch_preauthorized", false)
-                        || envV3.optJSONObject("campaign_lease") != null;
+                        || envLease != null;
                 JSONObject innerTask = envelopeVerifier.verifyAndOpenV3(
                         envV3,
                         e2eeKey,
@@ -602,6 +608,9 @@ public final class ChaosRelayService extends Service {
                 }
                 if (!v3Preauth && ChaosEnvelopeVerifier.hasAnyMutatingJson(innerTask)) {
                     throw new SecurityException("UNLEASED_MUTATION_FORBIDDEN: unleased v3 mutating RPC");
+                }
+                if (envLease != null) {
+                    innerTask.put("campaign_lease", new JSONObject(envLease.toString()));
                 }
                 return executeSingleNormalizedRpc(mgr, innerTask);
             }

@@ -780,7 +780,24 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                         w.write(bytes(hdr) + masked)
                         await w.drain()
 
-                    async def _ws_connect(slot: str, did: str, nick: str, spki_pin: str = "") -> tuple[asyncio.StreamReader, asyncio.StreamWriter, dict]:
+                    desk_a_priv, desk_a_spki_der = cc.generate_p256_keypair()
+                    desk_a_spki_b64 = base64.b64encode(desk_a_spki_der).decode("ascii")
+                    desk_a_spki_hex = cc.spki_sha256_hex(desk_a_spki_der)
+                    desk_b_priv, desk_b_spki_der = cc.generate_p256_keypair()
+                    desk_b_spki_b64 = base64.b64encode(desk_b_spki_der).decode("ascii")
+                    desk_b_spki_hex = cc.spki_sha256_hex(desk_b_spki_der)
+                    hijack_priv, hijack_spki_der = cc.generate_p256_keypair()
+                    hijack_spki_b64 = base64.b64encode(hijack_spki_der).decode("ascii")
+                    hijack_spki_hex = cc.spki_sha256_hex(hijack_spki_der)
+
+                    async def _ws_connect(
+                        slot: str,
+                        did: str,
+                        nick: str,
+                        spki_pin: str = "",
+                        peer_priv_pem: bytes | None = None,
+                        peer_spki_b64: str = "",
+                    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, dict]:
                         r, w = await asyncio.open_connection("127.0.0.1", port)
                         key = base64.b64encode(b"0123456789abcdef").decode("ascii")
                         req_raw = (
@@ -799,12 +816,24 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                         auth_msg = {"type": "auth", "hmac": mac, "slot": slot, "nickname": nick, "platform": "linux", "device_id": did}
                         if spki_pin:
                             auth_msg["spki_sha256"] = spki_pin
+                        if peer_priv_pem is not None and peer_spki_b64:
+                            pop_transcript = relay._ws_peer_pop_transcript(
+                                ch["nonce"], slot, did, spki_pin or cc.spki_sha256_hex(peer_spki_b64)
+                            )
+                            auth_msg["peer_spki_b64"] = peer_spki_b64
+                            auth_msg["peer_pop_sig_b64"] = base64.b64encode(
+                                cc.ecdsa_p256_sign(peer_priv_pem, pop_transcript)
+                            ).decode("ascii")
                         await _ws_client_send(w, json.dumps(auth_msg).encode("utf-8"))
                         _, _, resp_payload = await relay._ws_read_frame(r)
                         return r, w, json.loads(resp_payload.decode("utf-8"))
 
-                    rA, wA, authA = await _ws_connect("desktop", "dev-linux-aaaa11111111", "desk_a", WORKSTATION_SPKI)
-                    rB, wB, authB = await _ws_connect("desktop", "dev-linux-bbbb22222222", "desk_b", WIN_SPKI)
+                    rA, wA, authA = await _ws_connect(
+                        "desktop", "dev-linux-aaaa11111111", "desk_a", desk_a_spki_hex, desk_a_priv, desk_a_spki_b64
+                    )
+                    rB, wB, authB = await _ws_connect(
+                        "desktop", "dev-linux-bbbb22222222", "desk_b", desk_b_spki_hex, desk_b_priv, desk_b_spki_b64
+                    )
                     try:
                         self.assertEqual(authA.get("type"), "authed")
                         self.assertEqual(authB.get("type"), "authed")
@@ -814,8 +843,21 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                         self.assertFalse(state.fleet_writers["dev-linux-aaaa11111111"].is_closing())
                         self.assertFalse(state.fleet_writers["dev-linux-bbbb22222222"].is_closing())
 
-                        # Hijack attempt on desk_a's device_id with wrong SPKI -> ERR_DEVICE_ID_COLLISION, desk_a stays alive
-                        rH, wH, authH = await _ws_connect("desktop", "dev-linux-aaaa11111111", "hijack", MAC_SPKI)
+                        # Hijack attempt with only public spki_sha256 (no private-key PoP) -> ERR_PEER_POP_REQUIRED
+                        rNoPop, wNoPop, authNoPop = await _ws_connect(
+                            "desktop", "dev-linux-aaaa11111111", "hijack_nopop", desk_a_spki_hex
+                        )
+                        try:
+                            self.assertEqual(authNoPop.get("type"), "error")
+                            self.assertEqual(authNoPop.get("error_code"), "ERR_PEER_POP_REQUIRED")
+                            self.assertFalse(state.fleet_writers["dev-linux-aaaa11111111"].is_closing())
+                        finally:
+                            wNoPop.close()
+
+                        # Hijack attempt on desk_a's device_id with wrong keypair PoP -> ERR_DEVICE_ID_COLLISION, desk_a stays alive
+                        rH, wH, authH = await _ws_connect(
+                            "desktop", "dev-linux-aaaa11111111", "hijack", hijack_spki_hex, hijack_priv, hijack_spki_b64
+                        )
                         try:
                             self.assertEqual(authH.get("type"), "error")
                             self.assertEqual(authH.get("error_code"), "ERR_DEVICE_ID_COLLISION")

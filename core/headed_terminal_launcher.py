@@ -16,6 +16,7 @@ Pure stdlib. Zero interactive `input()`, zero outbound network calls, zero PII.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import platform
@@ -75,7 +76,102 @@ _FORBIDDEN_UNIT_CONTROL_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:systemctl|service|launchctl|telinit|shutdown|reboot|poweroff|halt)(?![A-Za-z0-9_.-])",
     re.IGNORECASE,
 )
-_SHELL_EXEC_FLAGS: frozenset[str] = frozenset({"-c", "-lc", "-ic", "/c", "/k", "-command", "-encodedcommand"})
+_SHELL_EXEC_FLAGS: frozenset[str] = frozenset({
+    "-c",
+    "-lc",
+    "-ic",
+    "-ec",
+    "-xc",
+    "-ce",
+    "/c",
+    "/k",
+    "-command",
+    "--command",
+    "-encodedcommand",
+    "-enc",
+})
+_EXACT_GENERIC_EXEC_FLAGS: frozenset[str] = frozenset({
+    "-command",
+    "--command",
+    "-encodedcommand",
+    "-enc",
+})
+_INTERPRETER_EXEC_FLAGS: frozenset[str] = frozenset({"-c", "-e"})
+_INTERPRETER_BASENAMES: frozenset[str] = frozenset({
+    "python",
+    "python3",
+    "python.exe",
+    "py",
+    "py.exe",
+    "perl",
+    "ruby",
+    "node",
+    "nodejs",
+    "php",
+    "lua",
+    "osascript",
+})
+_POSIX_SHELL_BASENAMES: frozenset[str] = frozenset({
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "mksh",
+    "fish",
+    "csh",
+    "tcsh",
+    "busybox",
+})
+_CMD_BASENAMES: frozenset[str] = frozenset({"cmd", "cmd.exe"})
+_POWERSHELL_BASENAMES: frozenset[str] = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
+_POSIX_SHORT_FLAG_CLUSTER_RE = re.compile(r"^-[A-Za-z]{1,16}$")
+_POSIX_ATTACHED_C_RE = re.compile(r"^-[A-Za-z]*?c(.+)$")
+_WS_STRIP_RE = re.compile(r"\s+")
+_SHELL_INLINE_EXEC_PREFIXES: tuple[str, ...] = ("--command=", "-command=", "-encodedcommand=", "-enc=")
+
+
+def _classify_powershell_flag(arg: str) -> tuple[bool, bool, str | None]:
+    """Return (is_exec_flag, is_encoded, inline_script_or_None) for PowerShell prefix/separator flags."""
+    if not arg or arg[0] not in ("-", "/"):
+        return False, False, None
+    body = arg[1:]
+    sep_idx = -1
+    for sep in (":", "="):
+        i = body.find(sep)
+        if i != -1 and (sep_idx == -1 or i < sep_idx):
+            sep_idx = i
+    flag_name = (body[:sep_idx] if sep_idx != -1 else body).lower()
+    inline = body[sep_idx + 1 :] if sep_idx != -1 else None
+    if not flag_name:
+        return False, False, None
+    if flag_name in ("e", "ec") or (len(flag_name) >= 2 and "encodedcommand".startswith(flag_name)):
+        return True, True, inline
+    if flag_name == "c" or (len(flag_name) >= 2 and "command".startswith(flag_name)):
+        return True, False, inline
+    return False, False, None
+
+
+def _script_invokes_forbidden_unit_control(script_arg: str, *, allow_b64_decode: bool = False) -> bool:
+    if _FORBIDDEN_UNIT_CONTROL_RE.search(script_arg):
+        return True
+    if allow_b64_decode:
+        cleaned = _WS_STRIP_RE.sub("", script_arg)
+        if cleaned and len(cleaned) <= 16_384:
+            try:
+                raw = base64.b64decode(cleaned, validate=True)
+            except Exception:
+                raw = b""
+            if raw:
+                for enc in ("utf-16-le", "utf-8"):
+                    try:
+                        decoded = raw.decode(enc)
+                    except UnicodeDecodeError:
+                        continue
+                    if _FORBIDDEN_UNIT_CONTROL_RE.search(decoded):
+                        return True
+    return False
 
 LINUX_EMULATORS: tuple[str, ...] = (
     "gnome-terminal",
@@ -166,11 +262,111 @@ def validate_scoped_argv(
             "FORBIDDEN_BINARY",
             f"Binary {base!r} is forbidden by systemd-preserving terminal policy",
         )
-    # Inspect shell -c / -Command script arguments for forbidden unit-control invocations.
+    # Inspect shell -c / combined short flags (e.g. -ec, -euxc) / cmd /c / PowerShell prefixes & encoded payloads.
+    is_posix_shell = base in _POSIX_SHELL_BASENAMES
+    is_cmd_shell = base in _CMD_BASENAMES
+    is_powershell = base in _POWERSHELL_BASENAMES
     for idx, arg in enumerate(out[1:], start=1):
-        if arg.lower() in _SHELL_EXEC_FLAGS and idx + 1 < len(out):
-            script_arg = out[idx + 1]
-            if _FORBIDDEN_UNIT_CONTROL_RE.search(script_arg):
+        low_arg = arg.lower()
+        # 1. PowerShell prefix flags (-e/-en/-enc/-enco/-ec/-encodedcommand, -c/-co/-command) with = or :
+        if is_powershell:
+            ps_exec, ps_enc, ps_inline = _classify_powershell_flag(arg)
+            if ps_exec:
+                if ps_inline is not None:
+                    tail = ps_inline if ps_enc else " ".join([ps_inline, *out[idx + 1 :]])
+                    if _script_invokes_forbidden_unit_control(tail, allow_b64_decode=ps_enc):
+                        raise HeadedTerminalError(
+                            "FORBIDDEN_BINARY",
+                            "Shell command argument invokes a forbidden unit-control/system-control binary",
+                        )
+                    continue
+                if idx + 1 < len(out):
+                    script_idx = idx + 2 if (out[idx + 1] == "--" and idx + 2 < len(out)) else idx + 1
+                    candidate_script = out[script_idx] if ps_enc else " ".join(out[script_idx:])
+                    if _script_invokes_forbidden_unit_control(candidate_script, allow_b64_decode=ps_enc):
+                        raise HeadedTerminalError(
+                            "FORBIDDEN_BINARY",
+                            "Shell command argument invokes a forbidden unit-control/system-control binary",
+                        )
+                continue
+
+        # 2. Inline long flags (--command=, -command=, -encodedcommand=, -enc=)
+        inline_script: str | None = None
+        inline_encoded = False
+        for pref in _SHELL_INLINE_EXEC_PREFIXES:
+            if low_arg.startswith(pref):
+                inline_script = arg[len(pref):]
+                inline_encoded = pref in ("-encodedcommand=", "-enc=")
+                break
+        if inline_script is not None:
+            if _script_invokes_forbidden_unit_control(inline_script, allow_b64_decode=inline_encoded):
+                raise HeadedTerminalError(
+                    "FORBIDDEN_BINARY",
+                    "Shell command argument invokes a forbidden unit-control/system-control binary",
+                )
+            continue
+
+        # 3. cmd.exe /c, /k (and inline /creboot, /kshutdown) concatenate all remaining tokens
+        if is_cmd_shell and (low_arg.startswith("/c") or low_arg.startswith("/k")):
+            if len(arg) > 2:
+                combined_cmd = " ".join([arg[2:], *out[idx + 1 :]])
+                if _script_invokes_forbidden_unit_control(combined_cmd):
+                    raise HeadedTerminalError(
+                        "FORBIDDEN_BINARY",
+                        "Shell command argument invokes a forbidden unit-control/system-control binary",
+                    )
+                continue
+            if idx + 1 < len(out) and _script_invokes_forbidden_unit_control(" ".join(out[idx + 1 :])):
+                raise HeadedTerminalError(
+                    "FORBIDDEN_BINARY",
+                    "Shell command argument invokes a forbidden unit-control/system-control binary",
+                )
+            continue
+
+        # 4. POSIX shells: combined short-flag clusters (-ec, -euxc, -ilc) & attached suffix (-c"...", -ecreboot)
+        if is_posix_shell:
+            matched_posix = False
+            if _POSIX_SHORT_FLAG_CLUSTER_RE.fullmatch(arg) and "c" in arg[1:]:
+                matched_posix = True
+                if idx + 1 < len(out):
+                    script_idx = idx + 2 if (out[idx + 1] == "--" and idx + 2 < len(out)) else idx + 1
+                    if _script_invokes_forbidden_unit_control(out[script_idx]):
+                        raise HeadedTerminalError(
+                            "FORBIDDEN_BINARY",
+                            "Shell command argument invokes a forbidden unit-control/system-control binary",
+                        )
+            m_att = _POSIX_ATTACHED_C_RE.fullmatch(arg)
+            if m_att is not None:
+                matched_posix = True
+                if _script_invokes_forbidden_unit_control(m_att.group(1)):
+                    raise HeadedTerminalError(
+                        "FORBIDDEN_BINARY",
+                        "Shell command argument invokes a forbidden unit-control/system-control binary",
+                    )
+            if matched_posix:
+                continue
+
+        # 5. Long command/encoded flags globally; -c/-e (including combined short flags like python3 -uc/-Oc/-c"...") scoped to known script interpreters
+        is_interpreter = base in _INTERPRETER_BASENAMES or base.startswith(("python3.", "python2."))
+        if is_interpreter:
+            if _POSIX_SHORT_FLAG_CLUSTER_RE.fullmatch(arg) and ("c" in arg[1:] or "e" in arg[1:]):
+                if idx + 1 < len(out):
+                    script_idx = idx + 2 if (out[idx + 1] == "--" and idx + 2 < len(out)) else idx + 1
+                    if _script_invokes_forbidden_unit_control(out[script_idx]):
+                        raise HeadedTerminalError(
+                            "FORBIDDEN_BINARY",
+                            "Shell command argument invokes a forbidden unit-control/system-control binary",
+                        )
+            m_interp_att = _POSIX_ATTACHED_C_RE.fullmatch(arg)
+            if m_interp_att is not None and _script_invokes_forbidden_unit_control(m_interp_att.group(1)):
+                raise HeadedTerminalError(
+                    "FORBIDDEN_BINARY",
+                    "Shell command argument invokes a forbidden unit-control/system-control binary",
+                )
+        if low_arg in _EXACT_GENERIC_EXEC_FLAGS and idx + 1 < len(out):
+            script_idx = idx + 2 if (out[idx + 1] == "--" and idx + 2 < len(out)) else idx + 1
+            is_enc = low_arg in ("-encodedcommand", "-enc")
+            if _script_invokes_forbidden_unit_control(out[script_idx], allow_b64_decode=is_enc):
                 raise HeadedTerminalError(
                     "FORBIDDEN_BINARY",
                     "Shell command argument invokes a forbidden unit-control/system-control binary",

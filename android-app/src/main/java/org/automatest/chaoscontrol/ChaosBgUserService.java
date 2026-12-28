@@ -161,8 +161,50 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private final Set<String> streamViewers = new LinkedHashSet<>();
     private final LinkedHashSet<String> consumedProjectionTokens = new LinkedHashSet<>();
     private String streamActiveWriter = null;
+    private String streamActiveLeaseId = null;
+    private long streamActiveLeaseExpiresAtMs = 0L;
     private long streamGenerationEpoch = 1L;
     private int streamTargetFps = 0;
+
+    private static boolean hasValidStreamCampaignLease(JSONObject leaseObj, long nowMs) {
+        if (leaseObj == null) {
+            return false;
+        }
+        Long maxBudget = SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("max_approval_budget"), false);
+        Long consumed = SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("approvals_consumed"), false);
+        Long issuedAtMs = SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("issued_at_ms"), false);
+        Long expiresAtMs = SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("expires_at_ms"), false);
+        Long waveIndex = leaseObj.has("wave_index")
+                ? SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("wave_index"), false)
+                : Long.valueOf(0L);
+        Long maxWaves = leaseObj.has("max_waves")
+                ? SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("max_waves"), false)
+                : Long.valueOf(16L);
+        if (maxBudget == null || consumed == null || issuedAtMs == null || expiresAtMs == null
+                || waveIndex == null || maxWaves == null) {
+            return false;
+        }
+        if (waveIndex.longValue() < Integer.MIN_VALUE || waveIndex.longValue() > Integer.MAX_VALUE
+                || maxWaves.longValue() < Integer.MIN_VALUE || maxWaves.longValue() > Integer.MAX_VALUE) {
+            return false;
+        }
+        return OwnerPolicy.isValidStreamLeaseFields(
+                optNonNullString(leaseObj, "campaign_id"),
+                optNonNullString(leaseObj, "plan_digest_sha256"),
+                optNonNullString(leaseObj, "steps_sha256"),
+                maxBudget.longValue(),
+                consumed.longValue(),
+                optNonNullString(leaseObj, "mid_run_approval_policy"),
+                optNonNullString(leaseObj, "post_run_approval_policy"),
+                optNonNullString(leaseObj, "unexpected_policy"),
+                issuedAtMs.longValue(),
+                expiresAtMs.longValue(),
+                ChaosEnvelopeVerifier.MAX_CAMPAIGN_TTL_MS,
+                waveIndex.intValue(),
+                maxWaves.intValue(),
+                nowMs
+        );
+    }
 
     public ChaosBgUserService() {
         this(null);
@@ -1625,14 +1667,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return errWithCode(cmd, "INVALID_VIEWER_ID", "Non-empty viewer_device_id required");
                 }
                 boolean reqCtrl = req.optBoolean("request_control", true);
+                long nowMs = System.currentTimeMillis();
+                String leaseId = null;
+                long leaseExpiresAtMs = 0L;
                 if (reqCtrl) {
-                    boolean hasLease = req.optBoolean("session_leased", false)
-                            || req.optBoolean("batch_preauthorized", false)
-                            || req.optJSONObject("campaign_lease") != null;
-                    if (!hasLease) {
+                    JSONObject leaseObj = req.optJSONObject("campaign_lease");
+                    if (!hasValidStreamCampaignLease(leaseObj, nowMs)) {
                         return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
-                                "stream.start with request_control=true requires CampaignApprovalLease");
+                                "stream.start with request_control=true requires valid unexpired CampaignApprovalLease");
                     }
+                    leaseId = optNonNullString(leaseObj, "campaign_id").trim();
+                    leaseExpiresAtMs = SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("expires_at_ms"), false);
                 }
                 int reqFps = req.optInt("requested_fps", 30);
                 if (reqFps != 30 && reqFps != 60 && reqFps != 90 && reqFps != 120) {
@@ -1661,6 +1706,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     streamViewers.add(viewerId);
                     if (reqCtrl) {
                         streamActiveWriter = viewerId;
+                        streamActiveLeaseId = leaseId;
+                        streamActiveLeaseExpiresAtMs = leaseExpiresAtMs;
                     }
                     streamTargetFps = reqFps;
                     return new JSONObject()
@@ -1678,19 +1725,38 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             case "stream.stop": {
                 String viewerId = req.optString("viewer_device_id", req.optString("src_device_id", "")).trim();
                 boolean takeover = req.optBoolean("takeover", false);
+                boolean localHostOrigin = req.optBoolean("local_host_origin", false);
+                long nowMs = System.currentTimeMillis();
                 synchronized (streamLock) {
+                    boolean hasValidLease = hasValidStreamCampaignLease(req.optJSONObject("campaign_lease"), nowMs);
                     if (takeover) {
+                        boolean authorizedTakeover = localHostOrigin
+                                || (!viewerId.isEmpty() && viewerId.equals(streamActiveWriter))
+                                || hasValidLease;
+                        if (!authorizedTakeover) {
+                            return errWithCode(cmd, "ERR_TAKEOVER_UNAUTHORIZED",
+                                    "Caller is not authorized to trigger stream takeover");
+                        }
                         streamGenerationEpoch++;
                         streamActiveWriter = null;
+                        streamActiveLeaseId = null;
+                        streamActiveLeaseExpiresAtMs = 0L;
                     }
                     if (!viewerId.isEmpty()) {
                         streamViewers.remove(viewerId);
                         if (viewerId.equals(streamActiveWriter)) {
                             streamActiveWriter = null;
+                            streamActiveLeaseId = null;
+                            streamActiveLeaseExpiresAtMs = 0L;
                         }
-                    } else {
+                    } else if (localHostOrigin || hasValidLease) {
                         streamViewers.clear();
                         streamActiveWriter = null;
+                        streamActiveLeaseId = null;
+                        streamActiveLeaseExpiresAtMs = 0L;
+                    } else {
+                        return errWithCode(cmd, "INVALID_VIEWER_ID",
+                                "stream.stop without viewer_device_id requires local_host_origin or valid CampaignApprovalLease");
                     }
                     if (streamViewers.isEmpty()) {
                         streamTargetFps = 0;
@@ -1764,13 +1830,13 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
 
             case "stream.input": {
-                boolean hasLease = req.optBoolean("session_leased", false)
-                        || req.optBoolean("batch_preauthorized", false)
-                        || req.optJSONObject("campaign_lease") != null;
-                if (!hasLease) {
+                long nowMs = System.currentTimeMillis();
+                JSONObject leaseObj = req.optJSONObject("campaign_lease");
+                if (!hasValidStreamCampaignLease(leaseObj, nowMs)) {
                     return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
-                            "stream.input requires verified CampaignApprovalLease");
+                            "stream.input requires valid unexpired CampaignApprovalLease");
                 }
+                String reqLeaseId = optNonNullString(leaseObj, "campaign_id").trim();
                 String senderId = req.optString("sender_device_id", req.optString("src_device_id", "")).trim();
                 int displayId = resolveTargetDisplayId(req);
                 boolean flagSecure = isDisplayFlagSecure(displayId);
@@ -1779,6 +1845,11 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     if (senderId.isEmpty() || streamActiveWriter == null || !streamActiveWriter.equals(senderId)) {
                         return errWithCode(cmd, "ERR_NOT_ACTIVE_CONTROL_WRITER",
                                 "Sender does not hold active control writer lock");
+                    }
+                    if (streamActiveLeaseId == null || !streamActiveLeaseId.equals(reqLeaseId)
+                            || nowMs > streamActiveLeaseExpiresAtMs) {
+                        return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
+                                "Active stream CampaignApprovalLease missing, mismatched, or expired");
                     }
                     if (evEpoch != streamGenerationEpoch) {
                         return errWithCode(cmd, "USER_TAKEOVER_EPOCH_REVOKED",
