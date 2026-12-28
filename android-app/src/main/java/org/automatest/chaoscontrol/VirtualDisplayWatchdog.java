@@ -151,7 +151,8 @@ public final class VirtualDisplayWatchdog {
                         "ping", "start_bg", "create", "stop_bg", "release",
                         "session.open", "session.close",
                         "device.capabilities", "device.guide", "fetch_chunk",
-                        "launch", "app.launch", "clipboard.set"
+                        "launch", "app.launch", "clipboard.set",
+                        "internal.wake_display_panel", "internal.sleep_display_panel"
                 ))
         );
 
