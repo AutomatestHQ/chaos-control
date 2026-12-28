@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tests._jdk_cache import compile_cached_java  # noqa: E402
+from tests.test_v3_1_device_management import _extract_java_method_body  # noqa: E402
 
 ANDROID_DIR = REPO_ROOT / "android-app" / "src" / "main"
 JAVA_DIR = ANDROID_DIR / "java" / "org" / "automatest" / "chaoscontrol"
@@ -306,11 +307,15 @@ public final class ThemeHarness {
         System.out.println("DARK=" + d.bgPage + "," + d.bgCard + "," + d.bgInput + "," + d.bgConsole + ","
                 + d.border + "," + d.textPrimary + "," + d.textSecondary + "," + d.accentPrimary + ","
                 + d.accentOnPrimary + "," + d.pillOkBg + "," + d.pillOkFg + "," + d.pillWarnBg + ","
-                + d.pillWarnFg + "," + d.pillErrBg + "," + d.pillErrFg + "," + d.consoleFg);
+                + d.pillWarnFg + "," + d.pillErrBg + "," + d.pillErrFg + "," + d.consoleFg + ","
+                + d.switchThumbChecked + "," + d.switchThumbUnchecked + ","
+                + d.switchTrackChecked + "," + d.switchTrackUnchecked);
         System.out.println("LIGHT=" + l.bgPage + "," + l.bgCard + "," + l.bgInput + "," + l.bgConsole + ","
                 + l.border + "," + l.textPrimary + "," + l.textSecondary + "," + l.accentPrimary + ","
                 + l.accentOnPrimary + "," + l.pillOkBg + "," + l.pillOkFg + "," + l.pillWarnBg + ","
-                + l.pillWarnFg + "," + l.pillErrBg + "," + l.pillErrFg + "," + l.consoleFg);
+                + l.pillWarnFg + "," + l.pillErrBg + "," + l.pillErrFg + "," + l.consoleFg + ","
+                + l.switchThumbChecked + "," + l.switchThumbUnchecked + ","
+                + l.switchTrackChecked + "," + l.switchTrackUnchecked);
         System.exit(0);
     }
 }
@@ -338,7 +343,7 @@ public final class ThemeHarness {
                     k, v = line.split("=", 1)
                     parsed[k] = [_argb_to_hex(int(x)) for x in v.split(",")]
             for name in ("DARK", "LIGHT"):
-                bg_page, bg_card, bg_input, bg_console, border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg, console_fg = parsed[name]
+                bg_page, bg_card, bg_input, bg_console, border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg, console_fg, sw_th_on, sw_th_off, sw_tr_on, sw_tr_off = parsed[name]
                 for pair_name, fg, bg in (
                     (f"{name}.textPrimary/bgPage", text_p, bg_page),
                     (f"{name}.textPrimary/bgCard", text_p, bg_card),
@@ -352,14 +357,28 @@ public final class ThemeHarness {
                     (f"{name}.pillErr", err_fg, err_bg),
                 ):
                     self.assertGreaterEqual(_contrast_ratio(fg, bg), 4.5, f"Low WCAG contrast for {pair_name}: {fg} on {bg}")
-                # WCAG 2.2 SC 1.4.11 non-text border contrast >= 3.0:1 across page, card, input, and console surfaces.
-                for b_name, bg in (
-                    (f"{name}.border/bgPage", bg_page),
-                    (f"{name}.border/bgCard", bg_card),
-                    (f"{name}.border/bgInput", bg_input),
-                    (f"{name}.border/bgConsole", bg_console),
+                # WCAG 2.2 SC 1.4.11 non-text contrast >= 3.0:1 across borders and checked/unchecked Switch thumb/track states.
+                for b_name, fg, bg in (
+                    (f"{name}.border/bgPage", border, bg_page),
+                    (f"{name}.border/bgCard", border, bg_card),
+                    (f"{name}.border/bgInput", border, bg_input),
+                    (f"{name}.border/bgConsole", border, bg_console),
+                    (f"{name}.switchThumbChecked/TrackChecked", sw_th_on, sw_tr_on),
+                    (f"{name}.switchTrackChecked/bgCard", sw_tr_on, bg_card),
+                    (f"{name}.switchTrackChecked/bgPage", sw_tr_on, bg_page),
+                    (f"{name}.switchThumbUnchecked/TrackUnchecked", sw_th_off, sw_tr_off),
+                    (f"{name}.switchTrackUnchecked/bgCard", sw_tr_off, bg_card),
+                    (f"{name}.switchTrackUnchecked/bgPage", sw_tr_off, bg_page),
+                    *(
+                        (
+                            (f"{name}.switchThumbChecked/bgCard", sw_th_on, bg_card),
+                            (f"{name}.switchThumbUnchecked/bgCard", sw_th_off, bg_card),
+                        )
+                        if name == "DARK"
+                        else ()
+                    ),
                 ):
-                    self.assertGreaterEqual(_contrast_ratio(border, bg), 3.0, f"Low WCAG SC 1.4.11 border contrast for {b_name}: {border} on {bg}")
+                    self.assertGreaterEqual(_contrast_ratio(fg, bg), 3.0, f"Low WCAG SC 1.4.11 contrast for {b_name}: {fg} on {bg}")
                 self.assertNotIn("#005596", parsed[name])
 
     def test_android_manifest_styles_and_main_activity_contracts(self) -> None:
@@ -412,8 +431,47 @@ public final class ThemeHarness {
             "newThemedDialogBuilder(",
             "setCustomTitle(",
             "InsetDrawable",
+            "RippleDrawable",
+            "ColorStateList",
+            "styleSwitch(",
+            "setTrackDrawable(",
+            "setTrackTintMode(",
+            "setTrackTintList(",
+            "setThumbDrawable(",
+            "setThumbTintMode(",
+            "setThumbTintList(",
+            "setShowText(false)",
+            "android.R.attr.state_enabled",
+            "android.R.attr.state_checked",
         ):
             self.assertIn(token, main_src)
+
+        # Verify applyThemeInPlace() styles all 4 Switch widgets and refreshes the Advanced ripple across Light/Dark/System switches.
+        apply_body = _extract_java_method_body(main_src, "private void applyThemeInPlace()")
+        for sw_name in (
+            "allowMainSwitch",
+            "keepScreenAwakeSwitch",
+            "wakeScreenForSessionSwitch",
+            "pauseSwitch",
+        ):
+            self.assertIn(f"if ({sw_name} != null) styleSwitch({sw_name}, p);", apply_body)
+        self.assertIn("new RippleDrawable(", apply_body)
+        self.assertIn("withAlpha(p.textPrimary, p.dark ? 0x33 : 0x1F)", apply_body)
+        # Verify styleSwitch() replaces framework translucent drawables with opaque pill track + inset oval thumb.
+        switch_body = _extract_java_method_body(main_src, "private void styleSwitch(Switch sw, ThemePalette p)")
+        for req_sw_tok in (
+            "GradientDrawable.RECTANGLE",
+            "GradientDrawable.OVAL",
+            "PorterDuff.Mode.SRC_IN",
+            "new InsetDrawable(thumbCore, dp(3))",
+            "padding.setEmpty();",
+            "-android.R.attr.state_enabled",
+            "android.R.attr.state_checked",
+        ):
+            self.assertIn(req_sw_tok, switch_body)
+        # Confirm applyThemeInPlace() is invoked on initial create, theme toggle, onResume night flip, and onConfigurationChanged.
+        self.assertGreaterEqual(main_src.count("applyThemeInPlace();"), 4)
+        self.assertNotIn("selectableItemBackground", main_src)
 
         for path in (
             JAVA_DIR / "ChaosConfigStore.java",

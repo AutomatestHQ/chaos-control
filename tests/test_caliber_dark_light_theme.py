@@ -206,6 +206,27 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(gate.check_repo(root), [])
+            # Removing opaque track drawable, skipping a Switch, passing wrong args, dropping white base,
+            # setting showText=true, or dropping disabled state fails Switch AST gate without blaming stylePrimaryButton.
+            for bad_sw in (
+                orig_ma.replace("sw.setTrackDrawable(trackDrawable);", ""),
+                orig_ma.replace("if (pauseSwitch != null) styleSwitch(pauseSwitch, p);", ""),
+                orig_ma.replace("if (pauseSwitch != null) styleSwitch(pauseSwitch, p);", "if (pauseSwitch != null) styleSwitch(pauseSwitch, null);"),
+                orig_ma.replace("trackDrawable.setColor(0xFFFFFFFF);", ""),
+                orig_ma.replace("sw.setShowText(false);", "sw.setShowText(true);"),
+                orig_ma.replace("sw.setSplitTrack(false);", ""),
+                orig_ma.replace("new int[]{-android.R.attr.state_enabled},", "new int[]{android.R.attr.state_enabled},"),
+            ):
+                ma_p.write_text(bad_sw, encoding="utf-8")
+                sw_errs = gate.check_repo(root)
+                self.assertTrue(
+                    any("styleSwitch" in e or "applyThemeInPlace" in e for e in sw_errs),
+                    f"Switch AST bypass missed: {bad_sw[:80]} -> {sw_errs}",
+                )
+                self.assertFalse(
+                    any("stylePrimaryButton" in e for e in sw_errs),
+                    f"SWITCH_ERR bled into stylePrimaryButton: {sw_errs}",
+                )
             ma_p.write_text(orig_ma, encoding="utf-8")
 
             gm_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java"
@@ -340,17 +361,18 @@ public final class PaletteE2Harness {
         if (l.bgPage != 0xFFF2F7FC || l.textPrimary != 0xFF181D27) throw new AssertionError("bad light wash/ink");
         if (l.hudPillBg != 0xF2FFFFFF || l.hudPillFg != 0xFF181D27) throw new AssertionError("bad light hud pill");
         if (d.hudPillBg != 0xEE0F172A || d.hudPillFg != 0xFFFFFFFF) throw new AssertionError("bad dark hud pill");
-        if (d.ctBtnBg != 0xFF1E293B) throw new AssertionError("dark ctBtnBg must be obsidian #1E293B");
-        System.out.printf("DARK=%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X%n",
-            d.bgPage & 0xFFFFFF, d.consoleFg & 0xFFFFFF, d.bgConsole & 0xFFFFFF,
+        System.out.printf("DARK=%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X%n",
+            d.bgPage & 0xFFFFFF, d.bgCard & 0xFFFFFF, d.consoleFg & 0xFFFFFF, d.bgConsole & 0xFFFFFF,
             d.btnSecondaryFg & 0xFFFFFF, d.btnSecondaryBg & 0xFFFFFF, d.btnSecondaryStroke & 0xFFFFFF,
-            d.ctBtnFg & 0xFFFFFF, d.ctBtnBg & 0xFFFFFF, d.ctBtnStroke & 0xFFFFFF,
-            d.hudPillFg & 0xFFFFFF, d.hudPillBg & 0xFFFFFF, d.hudLabelStroke & 0xFFFFFF);
-        System.out.printf("LIGHT=%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X%n",
-            l.bgPage & 0xFFFFFF, l.consoleFg & 0xFFFFFF, l.bgConsole & 0xFFFFFF,
+            d.hudPillFg & 0xFFFFFF, d.hudPillBg & 0xFFFFFF, d.hudLabelStroke & 0xFFFFFF,
+            d.switchThumbChecked & 0xFFFFFF, d.switchThumbUnchecked & 0xFFFFFF,
+            d.switchTrackChecked & 0xFFFFFF, d.switchTrackUnchecked & 0xFFFFFF);
+        System.out.printf("LIGHT=%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X%n",
+            l.bgPage & 0xFFFFFF, l.bgCard & 0xFFFFFF, l.consoleFg & 0xFFFFFF, l.bgConsole & 0xFFFFFF,
             l.btnSecondaryFg & 0xFFFFFF, l.btnSecondaryBg & 0xFFFFFF, l.btnSecondaryStroke & 0xFFFFFF,
-            l.ctBtnFg & 0xFFFFFF, l.ctBtnBg & 0xFFFFFF, l.ctBtnStroke & 0xFFFFFF,
-            l.hudPillFg & 0xFFFFFF, l.hudPillBg & 0xFFFFFF, l.hudLabelStroke & 0xFFFFFF);
+            l.hudPillFg & 0xFFFFFF, l.hudPillBg & 0xFFFFFF, l.hudLabelStroke & 0xFFFFFF,
+            l.switchThumbChecked & 0xFFFFFF, l.switchThumbUnchecked & 0xFFFFFF,
+            l.switchTrackChecked & 0xFFFFFF, l.switchTrackUnchecked & 0xFFFFFF);
     }
 }
 """,
@@ -372,16 +394,21 @@ public final class PaletteE2Harness {
             ).stdout.strip().splitlines()
             parsed = {line.split("=", 1)[0]: line.split("=", 1)[1].split(",") for line in out}
             for mode in ("DARK", "LIGHT"):
-                bg_page, c_fg, c_bg, s_fg, s_bg, s_st, ct_fg, ct_bg, ct_st, h_fg, h_bg, h_st = parsed[mode]
+                bg_page, bg_card, c_fg, c_bg, s_fg, s_bg, s_st, h_fg, h_bg, h_st, sw_th_on, sw_th_off, sw_tr_on, sw_tr_off = parsed[mode]
                 self.assertGreaterEqual(_contrast(c_fg, c_bg), 4.5, f"{mode} console contrast")
                 self.assertGreaterEqual(_contrast(s_fg, s_bg), 4.5, f"{mode} secondary button contrast")
                 self.assertGreaterEqual(_contrast(s_st, s_bg), 3.0, f"{mode} secondary button stroke SC 1.4.11")
-                self.assertGreaterEqual(_contrast(ct_fg, ct_bg), 4.5, f"{mode} CT button contrast")
-                if mode == "LIGHT":
-                    self.assertGreaterEqual(_contrast(ct_bg, bg_page), 3.0)
-                self.assertGreaterEqual(_contrast(ct_st, bg_page), 3.0, f"{mode} CT button outer stroke vs page SC 1.4.11")
                 self.assertGreaterEqual(_contrast(h_fg, h_bg), 4.5, f"{mode} HUD pill contrast")
                 self.assertGreaterEqual(_contrast(h_st, h_bg), 3.0, f"{mode} HUD pill stroke SC 1.4.11")
+                self.assertGreaterEqual(_contrast(sw_th_on, sw_tr_on), 3.0, f"{mode} switch thumb/track checked SC 1.4.11")
+                self.assertGreaterEqual(_contrast(sw_tr_on, bg_card), 3.0, f"{mode} switch track checked/card SC 1.4.11")
+                self.assertGreaterEqual(_contrast(sw_tr_on, bg_page), 3.0, f"{mode} switch track checked/page SC 1.4.11")
+                self.assertGreaterEqual(_contrast(sw_th_off, sw_tr_off), 3.0, f"{mode} switch thumb/track unchecked SC 1.4.11")
+                self.assertGreaterEqual(_contrast(sw_tr_off, bg_card), 3.0, f"{mode} switch track unchecked/card SC 1.4.11")
+                self.assertGreaterEqual(_contrast(sw_tr_off, bg_page), 3.0, f"{mode} switch track unchecked/page SC 1.4.11")
+                if mode == "DARK":
+                    self.assertGreaterEqual(_contrast(sw_th_on, bg_card), 3.0, "DARK switch thumb checked/card SC 1.4.11")
+                    self.assertGreaterEqual(_contrast(sw_th_off, bg_card), 3.0, "DARK switch thumb unchecked/card SC 1.4.11")
 
     def test_guide_overlay_manager_backed_pill_refresh_and_dark_svg(self) -> None:
         gm = (REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java").read_text(encoding="utf-8")

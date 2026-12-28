@@ -157,7 +157,6 @@ STRICT_NEUTRAL_PREFIXES = (
     "android-app/src/main/java/org/automatest/chaoscontrol/ZeroPcPairingManager.java",
     "android-app/src/main/java/org/automatest/chaoscontrol/ShizukuBridgeManager.java",
     "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java",
-    "android-app/src/main/java/org/automatest/chaoscontrol/LocalHostTerminalActivity.java",
     "docs/brand/",
     "agent-client/",
     "relay-server/",
