@@ -3,7 +3,7 @@
 
 Clean-room MIT implementation for `[CC-FLEET-E1]` (`ADR-009`).
 Upgrades 2-slot (`desktop`/`mobile`) registry semantics to an N-peer `devicesById` mesh
-with backward-compatible legacy slot aliases, constant-time Google OIDC `sub` PBKDF2 locking
+with backward-compatible legacy slot aliases, constant-time Owner OIDC `sub` PBKDF2 locking
 (plus optional RFC 7636 PKCE S256 verification), platform-bound hardware attestation + OS keyring
 allowlist checks, Dual-Pin leaf-SPKI verification, replay-checked target-bound `MAX_APPROVALS = 1`
 enrollment leases, v3 `revoked_spkis` preservation, and blind Relay v2 E2EE envelope validation.
@@ -35,10 +35,11 @@ MAX_SEEN_ENVELOPE_IDS = 4096
 MAX_RELAY_SCAN_DEPTH = 16
 MAX_RELAY_CLOCK_SKEW_MS = 300_000
 
-VALID_PLATFORMS = frozenset({"android", "linux", "macos", "windows", "ios_planned"})
+VALID_PLATFORMS = frozenset({"android", "ios", "linux", "macos", "windows", "ios_planned"})
 VALID_FORM_FACTORS = frozenset({"mobile", "tablet", "desktop"})
 PLATFORM_DEFAULT_ATTESTATION: dict[str, str] = {
     "android": "android_strongbox",
+    "ios": "ios_secure_enclave",
     "linux": "linux_tpm2_keyring",
     "macos": "macos_secure_enclave",
     "windows": "windows_tpm2_cng_dpapi",
@@ -46,6 +47,7 @@ PLATFORM_DEFAULT_ATTESTATION: dict[str, str] = {
 }
 PLATFORM_ATTESTATION_TIERS: dict[str, frozenset[str]] = {
     "android": frozenset({"android_strongbox", "android_tee_fallback"}),
+    "ios": frozenset({"ios_secure_enclave", "secure_enclave_app_attest", "simulator_software_tee"}),
     "linux": frozenset({"linux_tpm2_keyring"}),
     "macos": frozenset({"macos_secure_enclave"}),
     "windows": frozenset({"windows_tpm2_cng_dpapi"}),
@@ -54,6 +56,7 @@ PLATFORM_ATTESTATION_TIERS: dict[str, frozenset[str]] = {
 VALID_ATTESTATION_TIERS = frozenset().union(*PLATFORM_ATTESTATION_TIERS.values())
 PLATFORM_FORM_FACTORS: dict[str, frozenset[str]] = {
     "android": frozenset({"mobile", "tablet"}),
+    "ios": frozenset({"mobile", "tablet"}),
     "ios_planned": frozenset({"mobile", "tablet"}),
     "linux": frozenset({"desktop"}),
     "macos": frozenset({"desktop"}),
@@ -100,8 +103,12 @@ _CAPABILITY_SECRET_SUBSTRS = (
 
 # Use \Z so trailing newlines are never accepted by Python regex matching.
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
-_DEVICE_ID_RE = re.compile(r"dev-(?:android|linux|macos|windows|ios_planned)-[0-9a-f]{12}\Z")
+_DEVICE_ID_RE = re.compile(r"dev-(?:android|ios|linux|macos|windows|ios_planned)-[0-9a-f]{12}\Z")
 _NICKNAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}\Z")
+_FORBIDDEN_PERSONAL_NICK_RE = re.compile(
+    r"(?:^|[_-])(?:" + "s" + "25|" + "sm-s" + r"9[0-9a-z]*|" + "r" + "og|" + "ga" + r"401[0-9a-z]*|" + "zeph" + r"yrus)(?:$|[_-])",
+    re.IGNORECASE,
+)
 _LEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _PKCE_VERIFIER_RE = re.compile(r"[A-Za-z0-9\-._~]{43,128}\Z")
 _ENVELOPE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
@@ -146,7 +153,7 @@ def _scan_no_forbidden_relay_keys(obj: Any, *, depth: int = 0) -> None:
 
 
 def derive_oidc_sub_digest(oidc_sub: str, salt_hex: str, iterations: int = MIN_PBKDF2_ITERATIONS) -> str:
-    """Stretch immutable Google OIDC `sub` with PBKDF2-HMAC-SHA256 (>= 210,000 iterations)."""
+    """Stretch immutable Owner OIDC `sub` with PBKDF2-HMAC-SHA256 (>= 210,000 iterations)."""
     if not isinstance(oidc_sub, str) or not oidc_sub.strip() or _has_control_chars(oidc_sub):
         raise FleetAdmissionError("ERR_EMPTY_OIDC_SUB", "OIDC subject cannot be empty or contain control chars")
     if not _is_strict_int(iterations) or iterations < MIN_PBKDF2_ITERATIONS:
@@ -190,7 +197,7 @@ def verify_same_owner_oidc_lock(
     pkce_code_verifier: str | None = None,
     pkce_code_challenge: str | None = None,
 ) -> bool:
-    """Gate 1: Constant-time Google Sign-In `sub` lock under RFC 8252 system-browser PKCE S256."""
+    """Gate 1: Constant-time Owner OIDC Sign-In `sub` lock under RFC 8252 system-browser PKCE S256."""
     if used_system_browser_pkce_s256 is not True:
         raise FleetAdmissionError(
             "ERR_EMBEDDED_WEBVIEW_FORBIDDEN",
@@ -203,7 +210,7 @@ def verify_same_owner_oidc_lock(
     owner_norm = _validate_hex64(owner_sub_digest_hex, code="ERR_INVALID_OWNER_DIGEST", label="owner digest")
     candidate_digest = derive_oidc_sub_digest(candidate_oidc_sub, owner_salt_hex, iterations)
     if not hmac.compare_digest(candidate_digest, owner_norm):
-        raise FleetAdmissionError("ERR_OIDC_OWNER_MISMATCH", "Peer Google account sub does not match Fleet Owner")
+        raise FleetAdmissionError("ERR_OIDC_OWNER_MISMATCH", "Peer Owner OIDC account sub does not match Fleet Owner")
     return True
 
 
@@ -290,7 +297,11 @@ class FleetPeerRecord:
     def validate(self, expected_owner_sub_digest: str, *, allow_rotated_spki: bool = False) -> None:
         if not isinstance(self.device_id, str) or not _DEVICE_ID_RE.fullmatch(self.device_id):
             raise FleetAdmissionError("ERR_INVALID_DEVICE_ID", f"Malformed device_id: {self.device_id!r}")
-        if not isinstance(self.nickname, str) or self.nickname == "s25" or not _NICKNAME_RE.fullmatch(self.nickname):
+        if (
+            not isinstance(self.nickname, str)
+            or not _NICKNAME_RE.fullmatch(self.nickname)
+            or _FORBIDDEN_PERSONAL_NICK_RE.search(self.nickname)
+        ):
             raise FleetAdmissionError("ERR_INVALID_NICKNAME", f"Forbidden or malformed nickname: {self.nickname!r}")
         if not isinstance(self.platform, str) or self.platform not in VALID_PLATFORMS:
             raise FleetAdmissionError("ERR_UNSUPPORTED_PLATFORM", f"Unsupported platform: {self.platform!r}")
@@ -348,8 +359,75 @@ class FleetMeshRegistryV4:
         self._seen_envelope_order: deque[tuple[str, str]] = deque(maxlen=MAX_SEEN_ENVELOPE_IDS)
         self._seen_envelope_ids: set[tuple[str, str]] = set()
         self._last_relay_seq: dict[str, int] = {}
+        self._connections: dict[str, dict[str, Any]] = {}
         self.default_desktop_device_id: str | None = None
         self.default_mobile_device_id: str | None = None
+
+    def list_peers(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for did in sorted(self._peers_by_id.keys()):
+            p = self._peers_by_id[did]
+            out.append({
+                "device_id": p.device_id,
+                "nickname": p.nickname,
+                "platform": p.platform,
+                "form_factor": p.form_factor,
+                "slot": "desktop" if p.form_factor == "desktop" else "mobile",
+                "attestation_tier": p.attestation_tier,
+                "key_storage_mode": p.key_storage_mode,
+                "spki_sha256": p.spki_pins.current_sha256,
+                "next_spki_sha256": p.spki_pins.next_sha256,
+                "capabilities": sorted(p.capabilities),
+            })
+        return out
+
+    def register_connection(
+        self,
+        *,
+        src_device_id: str,
+        dst_device_id: str,
+        transport: str = "relay_wss_e2ee",
+        kind: str = "control",
+        generation_epoch: int = 1,
+        connection_id: str | None = None,
+    ) -> dict[str, Any]:
+        src = self.resolve_target(target_device_id=src_device_id)
+        dst = self.resolve_target(target_device_id=dst_device_id)
+        if src.device_id == dst.device_id:
+            raise FleetAdmissionError("ERR_SELF_LOOP_ROUTE", "Source and destination device_id cannot be identical")
+        cid = connection_id or f"conn:{src.device_id}->{dst.device_id}:{kind}"
+        rec = {
+            "connection_id": cid,
+            "src_device_id": src.device_id,
+            "src_nickname": src.nickname,
+            "dst_device_id": dst.device_id,
+            "dst_nickname": dst.nickname,
+            "transport": str(transport or "relay_wss_e2ee"),
+            "kind": str(kind or "control"),
+            "state": "active",
+            "generation_epoch": int(generation_epoch),
+        }
+        self._connections[cid] = rec
+        return dict(rec)
+
+    def close_connection(self, connection_id: str) -> bool:
+        return self._connections.pop(connection_id, None) is not None
+
+    def list_connections(self) -> list[dict[str, Any]]:
+        return [dict(self._connections[k]) for k in sorted(self._connections.keys())]
+
+    def to_fleet_snapshot(self) -> dict[str, Any]:
+        return {
+            "schema": FLEET_SCHEMA_V4,
+            "manifest_version": self.manifest_version,
+            "owner_hash": self.owner_hash,
+            "peers": self.list_peers(),
+            "connections": self.list_connections(),
+            "slots": {
+                "desktop": self.default_desktop_device_id,
+                "mobile": self.default_mobile_device_id,
+            },
+        }
 
     @property
     def peer_count(self) -> int:
@@ -494,8 +572,11 @@ class FleetMeshRegistryV4:
         if target_nickname is not None:
             if not isinstance(target_nickname, str) or not target_nickname:
                 raise FleetAdmissionError("ERR_INVALID_NICKNAME", "target_nickname must be a non-empty string")
-            if target_nickname == "s25":
-                raise FleetAdmissionError("ERR_FORBIDDEN_LEGACY_S25", "Use 'phone' or explicit device_id, never 's25'")
+            if _FORBIDDEN_PERSONAL_NICK_RE.search(target_nickname):
+                raise FleetAdmissionError(
+                    "ERR_FORBIDDEN_PERSONAL_DEVICE_NICKNAME",
+                    "Use neutral device nicknames ('phone', 'workstation', or explicit device_id)",
+                )
             did = self._id_by_nickname.get(target_nickname)
             if did is None:
                 raise FleetAdmissionError("ERR_UNKNOWN_NICKNAME", f"Unknown nickname {target_nickname!r}")
@@ -686,8 +767,6 @@ class FleetMeshRegistryV4:
             if not isinstance(raw_plat, str) or _has_control_chars(raw_plat):
                 raise FleetAdmissionError("ERR_UNSUPPORTED_PLATFORM", f"Invalid v3 slot {slot_key!r} platform")
             plat = raw_plat.lower()
-            if plat == "ios":
-                plat = "ios_planned"
             if plat not in VALID_PLATFORMS:
                 raise FleetAdmissionError("ERR_UNSUPPORTED_PLATFORM", f"Unsupported v3 platform: {raw_plat!r}")
             att = override_att if override_att is not None else PLATFORM_DEFAULT_ATTESTATION[plat]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AST zero-network-import and sealing contract tests for gemini-client/offline_drive_sealer.py (#76)."""
+"""AST zero-network-import and sealing contract tests for agent-client/offline_drive_sealer.py (#76)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from security import chaos_crypto as cc  # noqa: E402
 
-SEALER_PATH = REPO_ROOT / "gemini-client" / "offline_drive_sealer.py"
+SEALER_PATH = REPO_ROOT / "agent-client" / "offline_drive_sealer.py"
 BANNED_NETWORK_IMPORTS = frozenset({
     "socket",
     "ssl",

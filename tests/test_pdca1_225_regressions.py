@@ -399,13 +399,13 @@ public final class ReceiverHarness {
             bridge, "_SHARED_GITHUB_TOKEN_CACHE", fresh_cache
         ):
             exe1 = bridge.DesktopBatchExecutor(
-                nickname="rog-1",
+                nickname="workstation-1",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="linux",
             )
             exe2 = bridge.DesktopBatchExecutor(
-                nickname="rog-1",
+                nickname="workstation-1",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="linux",
@@ -489,7 +489,7 @@ public final class ReceiverHarness {
                     steps_sha256=cc.compute_steps_sha256([batch_step]),
                     issued_at_ms=now_ms,
                     expires_at_ms=now_ms + 60_000,
-                    target_nickname="rog-1",
+                    target_nickname="workstation-1",
                     target_slot="desktop",
                     target_device_spki_sha256="a" * 64,
                 )
@@ -510,7 +510,7 @@ public final class ReceiverHarness {
             bridge, "_SHARED_GITHUB_TOKEN_CACHE", neg_cache
         ):
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog-1",
+                nickname="workstation-1",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="linux",

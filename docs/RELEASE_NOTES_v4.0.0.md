@@ -13,11 +13,11 @@
 - **PR `#61` (`#58`, `#59`):** `relay-server/Dockerfile`, Shizuku SHA-256 pin (`android-app/shizuku-13.1.5.sha256`), `build-apk.sh --verify-only`, desktop bundle parity, service manifest hardening, and `core/safe_fs.py` IO hardening.
 - **PR `#63` (`#27`, `#49`):** Hybrid Android `AccessibilityService` fallback, `ui.paste_text` with clipboard gating, pure-JDK control helpers, `OwnerPolicy.java` wiring, deeplink filtering, and honest `display_state_known` reporting.
 - **PR `#67` (`#28`, `#30`):** Live AT-SPI2 / Windows UIA / macOS AX gap closures, `blocked_apps.json`, `ui.drag`, `shaft-cli` browser ops, layered `doctor` diagnostics taxonomy, secret scrubbing, and `ZeroPcPairingManager` single-instance lock.
-- **PR `#69` (`#29`, `#43`):** `core/tool_registry.py` (Gemini, OpenAPI 3.1, MCP, OpenAI), fail-closed `mcp_server.py`, 6-provider stdlib `core/planner_adapter.py`, [ADR-005](ADR-005-two-gate-approval-and-byok-providers.md) Two-Gate UX, and relay `/goal` opt-in gate.
+- **PR `#69` (`#29`, `#43`):** `core/tool_registry.py` (Function Declarations, OpenAPI 3.1, MCP, OpenAI), fail-closed `mcp_server.py`, 6-provider stdlib `core/planner_adapter.py`, [ADR-005](ADR-005-two-gate-approval-and-byok-providers.md) Two-Gate UX, and relay `/goal` opt-in gate.
 - **Round 5 (`#60`, `#45`, `#44` prep):** `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`, [COMPETITOR_MATRIX.md](COMPETITOR_MATRIX.md), stale docstring refresh, version bump (`4.0.0` / `versionCode=35`), and deterministic `scripts/release/build_v4_release_assets.py`.
 - **PR `#73` (closes `#62`, `#64`, `#65`, `#66`, `#68`, `#70`, `#72`):** Consolidated hardening follow-ups across task keys, lease expiry and bounds, session lock re-acquisition, Windows UIA/cross-OS parity, and MCP/planner guards.
 - **PR `#92` (closes `#74`, `#75`):** Single-source `core/protocol_manifest.json` (`57` tool specs / `53` desktop-allowed v3 commands, verified by `scripts/codegen/sync_protocol_manifest.py --check`), `desktop-agent/shaft_mcp_client.py` (`ShaftMcpClient`), `desktop-agent/guide_hud.py`, `300s` heartbeated leases, `#48` post-recovery window verification, Quick Settings pause epoch revocation, and Drive Queue Bus docs.
-- **PR `#93` (closes `#76`):** Multi-device registry/router upgrades, `desktop-agent/ios_companion.py`, Android Display-0 foreground attach, 3-tier playbooks, `gemini-client/offline_drive_sealer.py`, Skill `v4.1` ([skills/chaos-control/SKILL.md](../skills/chaos-control/SKILL.md)), and [ADR-006](ADR-006-chaos-terminal-handoff.md).
+- **PR `#93` (closes `#76`):** Multi-device registry/router upgrades, `desktop-agent/ios_companion.py`, Android Display-0 foreground attach, 3-tier playbooks, `agent-client/offline_drive_sealer.py`, Skill `v4.1` ([skills/chaos-control/SKILL.md](../skills/chaos-control/SKILL.md)), and [ADR-006](ADR-006-chaos-terminal-handoff.md).
 
 ## Breaking Changes & Migration from `v3.2.0`
 
@@ -46,10 +46,10 @@ cd dist/v4.0.0 && sha256sum -c SHA256SUMS.txt
 
 | Asset | Contents |
 | :--- | :--- |
-| `chaos-control-desktop-v4.0.0.tar.gz` | Verified desktop bundle (`chaos-control`, `upgrade-desktop.sh`, `core/`, `security/`, `desktop-agent/`, `relay-server/`, `gemini-client/`, `skills/`, `docs/`, `scripts/`, `SHA256SUMS.txt`). |
-| `chaos-control-relay-v4.0.0.tar.gz` | Clean standalone blind E2EE relay runtime (`chaos_control_relay.py`, `Dockerfile`, `.dockerignore`, `install-rog-relay.sh`, `render.yaml`, `requirements.txt`, `scripts/`). |
+| `chaos-control-desktop-v4.0.0.tar.gz` | Verified desktop bundle (`chaos-control`, `upgrade-desktop.sh`, `core/`, `security/`, `desktop-agent/`, `relay-server/`, `agent-client/`, `skills/`, `docs/`, `scripts/`, `SHA256SUMS.txt`). |
+| `chaos-control-relay-v4.0.0.tar.gz` | Clean standalone blind E2EE relay runtime (`chaos_control_relay.py`, `Dockerfile`, `.dockerignore`, `install-workstation-relay.sh`, `render.yaml`, `requirements.txt`, `scripts/`). |
 | `chaos-control-android-source-v4.0.0.tar.gz` | Unsealed Android template (`android-app/`, `core/version.py`, `LICENSE`). Fails closed if `SEALED_MODE = true` or signing artifacts are present. |
-| `chaos-control-tool-schemas-v4.0.0.tar.gz` | Deterministic `gemini.json`, `openapi-3.1.json`, `mcp.json`, and `openai.json` exported from `core/tool_registry.py`. |
+| `chaos-control-tool-schemas-v4.0.0.tar.gz` | Deterministic `function-declarations.json`, `openapi-3.1.json`, `mcp.json`, and `openai.json` exported from `core/tool_registry.py`. |
 | `SHA256SUMS.txt` | Sorted SHA-256 digests covering all 4 release tarballs. |
 
 Published checksums from a clean clone of tag `v4.0.0` (`SOURCE_DATE_EPOCH=315532800`):
@@ -104,7 +104,7 @@ mkdir -p ~/.local/bin && ln -sfn "$PWD/chaos-control" ~/.local/bin/chaos-control
 - [x] `#44` prep — `core/version.py` & `AndroidManifest.xml` at `4.0.0` / `versionCode=35`, deterministic release builder, release notes.
 - [x] `#62`, `#64`, `#65`, `#66`, `#68`, `#70`, `#72` — Consolidated review hardening follow-ups closed (PR `#73`).
 - [x] `#74`, `#75` — Single-source `core/protocol_manifest.json` (`57`/`53` specs), `ShaftMcpClient`, `desktop-agent/guide_hud.py`, `300s` heartbeated leases, `#48` post-recovery check, Quick Settings pause epoch revocation, and Drive Queue Bus docs (PR `#92`).
-- [x] `#76` — Multi-device registry/router, `desktop-agent/ios_companion.py`, Android Display-0 foreground attach, 3-tier playbooks, `gemini-client/offline_drive_sealer.py`, Skill `v4.1`, and [ADR-006](ADR-006-chaos-terminal-handoff.md) (PR `#93`).
+- [x] `#76` — Multi-device registry/router, `desktop-agent/ios_companion.py`, Android Display-0 foreground attach, 3-tier playbooks, `agent-client/offline_drive_sealer.py`, Skill `v4.1`, and [ADR-006](ADR-006-chaos-terminal-handoff.md) (PR `#93`).
 - [x] `#57` — Render relay cutover closed; archived `MohabMohie/chaos-control-relay` kept intact (owner decision 2026-12-20).
 - [x] `#47` (code) — Already fixed on `main` (returns `-1` / `display_state_known: false` instead of fabricating awake/asleep state).
 - [x] `#48` (code) — Post-recovery window verification fixed in PR `#92`.

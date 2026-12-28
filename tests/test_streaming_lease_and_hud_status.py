@@ -34,7 +34,7 @@ from core.terminal_hud_status import (  # noqa: E402
 class StreamingLeaseStatusTests(unittest.TestCase):
     def test_live_session_publishes_updates_and_deletes(self) -> None:
         pin = pin_device(
-            {"device_model_codename": "s25", "sdk_int": 36, "display_group_isolated": True}
+            {"device_model_codename": "phone", "sdk_int": 36, "display_group_isolated": True}
         )
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "lease.json"

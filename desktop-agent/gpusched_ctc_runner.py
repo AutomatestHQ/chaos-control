@@ -1,4 +1,4 @@
-"""Bounded-memory macro-chunked CTC forced-alignment runner for ROG gpusched (#153, OTC-CTL-E1).
+"""Bounded-memory macro-chunked CTC forced-alignment runner for workstation gpusched (#153, OTC-CTL-E1).
 
 Long course voice-overs are split at silence boundaries into macro-chunks of at most 300 s.
 Each macro-chunk is processed as 30 s float16 emission windows with 2 s of context on each side,

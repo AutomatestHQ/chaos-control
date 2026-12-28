@@ -28,7 +28,7 @@ class PairingMeshStatusJsonTests(unittest.TestCase):
             mobile_spki_b64=mobile,
             workstation_spki_b64=work,
             mobile_nickname="pixel",
-            workstation_nickname="rog",
+            workstation_nickname="workstation",
         )
         self.assertEqual(payload["schema"], "chaos-dual-slot-qr/v4")
         self.assertEqual(payload["max_approvals"], 1)
@@ -76,7 +76,7 @@ class PairingMeshStatusJsonTests(unittest.TestCase):
 public class DualSlotHarness {{
     public static void main(String[] args) {{
         java.util.Map<String, Object> payload = org.automatest.chaoscontrol.ZeroPcPairingManager.encodeDualSlotQrPayload(
-            "{mobile}", "{work}", "pixel", "rog");
+            "{mobile}", "{work}", "pixel", "workstation");
         java.util.Map<String, Object> checked = org.automatest.chaoscontrol.ZeroPcPairingManager.validateDualSlotQrPayload(payload);
         if (!"chaos-dual-slot-qr/v4".equals(checked.get("schema"))) throw new RuntimeException("schema");
         if (!Integer.valueOf(1).equals(checked.get("max_approvals"))) throw new RuntimeException("approvals");

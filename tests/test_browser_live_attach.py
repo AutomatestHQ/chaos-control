@@ -187,7 +187,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
         user_gmail_tab = {
             "targetId": "user-tab-1",
             "type": "page",
-            "url": "https://mail.google.com/mail/u/0/#inbox",
+            "url": "https://mail.example.com/mail/u/0/#inbox",
         }
         d_user = self.guard.authorize_live_attach_target(
             user_gmail_tab, owned_target_ids={"agent-tab-1"}, **policy
@@ -475,7 +475,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
             vault = cc.generate_owner_vault(sec_dir)
 
             exe = self.shaft_bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[ws_dir],
                 mock_backend=True,
@@ -498,7 +498,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
                 inv_task,
                 vault,
                 target_slot="desktop",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_device_spki_sha256="a" * 64,
                 batch_preauthorized=False,
                 phase="INVESTIGATE",
@@ -538,7 +538,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
                 steps_sha256=cc.compute_steps_sha256(mut_steps),
                 issued_at_ms=now_ms,
                 expires_at_ms=now_ms + 300_000,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256="a" * 64,
             )
@@ -546,7 +546,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
                 {"task_id": "mut-browser-1", "steps": mut_steps},
                 vault,
                 target_slot="desktop",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_device_spki_sha256="a" * 64,
                 batch_preauthorized=True,
                 campaign_lease=lease,
@@ -692,7 +692,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
         # Underscore SHAFT cookie tools blocked via shaft.call_tool when browser.mode == "live_attach"
         with tempfile.TemporaryDirectory() as td:
             exe = self.shaft_bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 mock_backend=True,
@@ -776,7 +776,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
             def detach(self) -> None:
                 pass
 
-        user_pg = _FakePage("https://mail.google.com")
+        user_pg = _FakePage("https://mail.example.com")
         agent_pg = _FakePage("about:blank")
 
         class _FakeContext:
@@ -875,7 +875,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
                 {"task_id": "t-peek", "steps": [{"cmd": "browser.open"}]},
                 vault,
                 target_slot="desktop",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_device_spki_sha256="a" * 64,
                 batch_preauthorized=False,
                 phase="INVESTIGATE",
@@ -883,7 +883,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
             fake_ws = object.__new__(self.daemon_mod.DesktopRelayWsClient)
             fake_ws.daemon = SimpleNamespace(
                 vault=vault,
-                nickname="rog",
+                nickname="workstation",
                 device_entry={"spki_sha256": "a" * 64},
             )
             peeked = fake_ws._peek_verified_task_dict_for_timeout(env)
@@ -901,7 +901,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
     def test_r1_p1_7_browser_act_dom_ref_bypasses_desktop_shown_registry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             exe = self.shaft_bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 mock_backend=True,
@@ -1157,11 +1157,11 @@ class BrowserLiveAttachTests(unittest.TestCase):
         # 1. Global Target.targetCreated / Target.targetInfoChanged for pre-existing user Gmail SW -> PRESERVED!
         agent_cdp.emit(
             "Target.targetCreated",
-            {"targetInfo": {"targetId": "user-gmail-sw", "type": "service_worker", "url": "https://mail.google.com/sw.js"}},
+            {"targetInfo": {"targetId": "user-gmail-sw", "type": "service_worker", "url": "https://mail.example.com/sw.js"}},
         )
         agent_cdp.emit(
             "Target.targetInfoChanged",
-            {"targetInfo": {"targetId": "user-gmail-iframe", "type": "iframe", "url": "https://mail.google.com/frame"}},
+            {"targetInfo": {"targetId": "user-gmail-iframe", "type": "iframe", "url": "https://mail.example.com/frame"}},
         )
         self.assertNotIn("user-gmail-sw", closed_targets)
         self.assertNotIn("user-gmail-iframe", closed_targets)
@@ -1288,7 +1288,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
                 {"task_id": "t-signed-timeout", "batch_timeout_ms": 90_000, "steps": [{"cmd": "browser.open"}]},
                 vault,
                 target_slot="desktop",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_device_spki_sha256="a" * 64,
                 batch_preauthorized=False,
                 phase="INVESTIGATE",
@@ -1300,7 +1300,7 @@ class BrowserLiveAttachTests(unittest.TestCase):
             fake_ws = object.__new__(self.daemon_mod.DesktopRelayWsClient)
             fake_ws.daemon = SimpleNamespace(
                 vault=vault,
-                nickname="rog",
+                nickname="workstation",
                 device_entry={"spki_sha256": "a" * 64},
             )
             peeked = fake_ws._peek_verified_task_dict_for_timeout(tampered_outer)

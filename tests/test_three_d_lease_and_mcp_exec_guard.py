@@ -85,7 +85,7 @@ class ThreeDLeaseAndMcpGuardTests(unittest.TestCase):
             runner.seal_lease(
                 plan,
                 campaign_id="camp-3d-deny",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256="a" * 64,
             )
@@ -100,7 +100,7 @@ class ThreeDLeaseAndMcpGuardTests(unittest.TestCase):
             runner.seal_lease(
                 mcp_plan,
                 campaign_id="camp-mcp-deny",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256="a" * 64,
             )
@@ -144,7 +144,7 @@ class ThreeDLeaseAndMcpGuardTests(unittest.TestCase):
             runner.seal_lease(
                 nested_trellis,
                 campaign_id="camp-nested-trellis",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256="a" * 64,
             )
@@ -165,7 +165,7 @@ class ThreeDLeaseAndMcpGuardTests(unittest.TestCase):
             runner.seal_lease(
                 nested_uvx,
                 campaign_id="camp-nested-uvx",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256="a" * 64,
             )

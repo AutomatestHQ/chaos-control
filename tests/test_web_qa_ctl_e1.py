@@ -92,7 +92,7 @@ class TestWebQaCtlE1(unittest.TestCase):
                 raise AssertionError("window_list() must not be called for cli.exec_scoped or headless browser.open")
 
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[ws],
                 platform_name="linux",
@@ -128,7 +128,7 @@ class TestWebQaCtlE1(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="b" * 64,
                 allowed_workspace_roots=[ws],
                 platform_name="linux",
@@ -212,7 +212,7 @@ class TestWebQaCtlE1(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="c" * 64,
                 allowed_workspace_roots=[ws],
                 platform_name="linux",
@@ -318,7 +318,7 @@ class TestWebQaCtlE1(unittest.TestCase):
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(fake_bin, 0o755)
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="d" * 64,
                 allowed_workspace_roots=[td],
                 platform_name=host_plat,

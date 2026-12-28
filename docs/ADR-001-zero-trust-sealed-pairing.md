@@ -6,13 +6,13 @@
 
 ## 1. Context & Threat Model
 
-ChaosControl executes background Android automation inside an isolated off-screen `VirtualDisplay` via a privileged Shizuku `UserService` (`uid 2000`) connected outbound over `wss://` to a cloud or workstation relay, optionally fed by a Google Drive task queue (`queue/` -> `results/`).
+ChaosControl executes background Android automation inside an isolated off-screen `VirtualDisplay` via a privileged Shizuku `UserService` (`uid 2000`) connected outbound over `wss://` to a cloud or workstation relay, optionally fed by a private cloud Drive task queue (`queue/` -> `results/`).
 
 In `v1.x`, transport security relied on TLS + a shared `HMAC-SHA256` bearer secret (`CHAOS_CONTROL_SECRET`). Under a strict Zero-Trust adversary model, three structural risks had to be eliminated:
 
 1. **Compromised Relay Host ("Honest-but-Curious" or Breached Cloud PaaS)**: If the cloud relay host or edge proxy is compromised, the relay operator must **neither** be able to decrypt phone UI trees/commands **nor** forge valid execution commands to the connected phone.
-2. **Shared Folder / External Link Injection on Google Drive**: If a queue folder or task JSON is accidentally shared (`shared=true`, `anyoneWithLink`, domain/group permissions, or external collaborator roles), injected task files must be rejected fail-closed before payload download or execution.
-3. **Unsealed Binary Redistribution & Repository PII Leakage (`CWE-798`, `CWE-214`)**: Git history and CI templates must contain zero personal emails, zero Google Drive folder IDs, zero keystores, and zero live pins—while the owner must be able to build a persistent, zero-relogin signed APK locked exclusively to their own cryptographic identity in a single terminal command.
+2. **Shared Folder / External Link Injection on Cloud Drive**: If a queue folder or task JSON is accidentally shared (`shared=true`, `anyoneWithLink`, domain/group permissions, or external collaborator roles), injected task files must be rejected fail-closed before payload download or execution.
+3. **Unsealed Binary Redistribution & Repository PII Leakage (`CWE-798`, `CWE-214`)**: Git history and CI templates must contain zero personal emails, zero cloud Drive folder IDs, zero keystores, and zero live pins—while the owner must be able to build a persistent, zero-relogin signed APK locked exclusively to their own cryptographic identity in a single terminal command.
 
 ## 2. Decision
 
@@ -21,7 +21,7 @@ We introduce **ChaosControl v2.0.0 Zero-Trust Sealed Pairing**, comprising five 
 ### Layer 1 — Owner Identity Vault & Partitioned Secrets (`0700` / `0600`)
 `./chaos-control init-and-seal --owner-email <email>` materializes a `0700` local vault (`~/.chaos-control/secrets/`) with `0600` secret files:
 - **Owner Signing Key (`owner_signing_key.pem` / `owner_signing_pub.spki.b64`)**: `ECDSA NIST P-256` keypair. The private signing key **never leaves the owner's workstation/agent vault** and is **never installed on the Android handset or relay**.
-- **Owner Identity Lock (`owner_identity_lock.json`)**: `PBKDF2-HMAC-SHA256` (`210,000` iterations, 256-bit CSPRNG salt) over the normalized Google account identifier; zero raw email is stored on disk or compiled into the APK.
+- **Owner Identity Lock (`owner_identity_lock.json`)**: `PBKDF2-HMAC-SHA256` (`210,000` iterations, 256-bit CSPRNG salt) over the normalized owner OIDC account identifier; zero raw email is stored on disk or compiled into the APK.
 - **E2EE Master Secret (`owner_e2ee_master.key`) & Device `ECDH P-256` Keypair**: 256-bit CSPRNG master key (plus `P-256` ECDH device sealing keypair) shared only between the owner's task sealer and the handset—never given to the cloud relay.
 - **Persistent `RSA-4096` Release Keystore (`android_release_keystore.p12`)**: Provisioned via `keytool -storepass:env CHAOS_KS_PASS` (zero secrets on `argv`, mitigating `CWE-214`) and signed with APK Signature Scheme `v2 + v3` (`v1` disabled) for zero-relogin in-place upgrades.
 
@@ -56,4 +56,4 @@ On Android 12–17+, `SealedConfig.assertSealedOrThrow()` halts startup (`EX_CON
 
 - **Zero Relay Trust Required**: Compromising the cloud relay host exposes zero plaintext commands and grants zero ability to forge phone actions.
 - **100% Backward Compatibility**: Existing `v1.1.2` Render deployments and `11/11` relay tests continue operating uninterrupted while supporting transparent `ChaosEnvelope v2` upgrades.
-- **One-Command Ergonomics**: Owners seal, test, and sign their private APK + generate their `0600` Gemini pairing setup card in a single terminal command without ever committing personal identifiers to Git.
+- **One-Command Ergonomics**: Owners seal, test, and sign their private APK + generate their `0600` agent pairing setup card in a single terminal command without ever committing personal identifiers to Git.

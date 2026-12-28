@@ -946,7 +946,7 @@ class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
     def test_desktop_batch_executor_dispatches_drag_double_tap_long_press_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="windows",
@@ -966,7 +966,7 @@ class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
             fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(fake_bin, 0o755)
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name=host_plat,
@@ -1013,7 +1013,7 @@ class UnifiedDesktopHelpersAndBrowserTests(unittest.TestCase):
 
             # Cross-platform mismatch
             exe_other = bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name=other_plat,
@@ -1047,7 +1047,7 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 return {"returncode": 0, "stdout": json.dumps({"ok": True, "nodes": [{"name": "SafeBtn", "app": "code"}, {"name": "MasterPW", "app": "1password"}]}), "stderr": ""}
 
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[ws],
                 platform_name="linux",
@@ -1074,7 +1074,7 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 return {"returncode": 0, "stdout": json.dumps({"ok": True, "nodes": []}), "stderr": ""}
 
             exe_blk = bridge.DesktopBatchExecutor(
-                nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                nickname="workstation", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
                 platform_name="linux", ui_runner=_active_blocked_runner, secrets_dir=sec, mock_backend=True,
             )
             for step in (
@@ -1122,7 +1122,7 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 {"ok": True, "windows": [{"app": "code", "title": "Editor"}]},
             ):
                 exe_unk = bridge.DesktopBatchExecutor(
-                    nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                    nickname="workstation", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
                     platform_name="linux",
                     ui_runner=lambda _a, *, stdin_text=None, _bw=bad_wl: {"returncode": 0, "stdout": json.dumps(_bw), "stderr": ""},
                     secrets_dir=sec,
@@ -1141,7 +1141,7 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 return {"returncode": 0, "stdout": json.dumps({"ok": True, "nodes": nodes}), "stderr": ""}
 
             exe_settle = bridge.DesktopBatchExecutor(
-                nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                nickname="workstation", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
                 platform_name="linux", ui_runner=_churn_runner, secrets_dir=sec,
             )
             settle = exe_settle.execute_step({"cmd": "ui.wait_tree_settle", "timeout_ms": 500, "poll_ms": 20, "settle_polls": 2})
@@ -1159,7 +1159,7 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
 
             key_calls = []
             exe_wire = bridge.DesktopBatchExecutor(
-                nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                nickname="workstation", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
                 platform_name="linux",
                 ui_runner=lambda _a, *, stdin_text=None: (key_calls.append(json.loads(stdin_text or "{}")), {"returncode": 0, "stdout": json.dumps({"ok": True, "focus_stolen": False}), "stderr": ""})[1],
                 which_fn=lambda _b: None,
@@ -1191,7 +1191,7 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                 bridge.save_blocked_apps(sym_sec, ["keepass"])
             with self.assertRaises(cc.ChaosSecurityError):
                 bridge.DesktopBatchExecutor(
-                    nickname="rog", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
+                    nickname="workstation", device_spki_sha256="a" * 64, allowed_workspace_roots=[ws],
                     platform_name="linux", secrets_dir=sym_sec,
                 )
 
@@ -1340,7 +1340,7 @@ class BlockedAppsAndDoctorAndPairingLockTests(unittest.TestCase):
                         pass
                 # cmd_revoke shares the pairing lock
                 with self.assertRaises(FileExistsError):
-                    cc_cli.cmd_revoke(SimpleNamespace(secrets_dir=str(sec), nickname="rog"))
+                    cc_cli.cmd_revoke(SimpleNamespace(secrets_dir=str(sec), nickname="workstation"))
             self.assertFalse((sec / ".pairing.lock").exists())
 
             # Symlink secrets_dir and regular-file secrets_dir rejected with PermissionError

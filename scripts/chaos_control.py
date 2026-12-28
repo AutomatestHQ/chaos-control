@@ -1372,11 +1372,11 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
     sum_lines = [f"{_sha256_file(art)}  {art.name}" for art in emitted_artifacts]
     _write_0600(sha256sums_path, "\n".join(sum_lines) + "\n")
 
-    # Step 4: Write 0600 gemini-setup-card.md + print Quick Connect summary
+    # Step 4: Write 0600 agent-setup-card.md + print Quick Connect summary
     setup_card_path = (
         Path(args.setup_card_path).expanduser().resolve()
         if args.setup_card_path
-        else (secrets_dir.parent / "gemini-setup-card.md")
+        else (secrets_dir.parent / "agent-setup-card.md")
     )
     queue_line = args.drive_queue_id or "<set-your-private-drive-queue-folder-id>"
     results_line = args.drive_results_id or "<set-your-private-drive-results-folder-id>"
@@ -3680,14 +3680,14 @@ def build_parser() -> argparse.ArgumentParser:
         "init-and-seal",
         help="Generate persistent 0600 owner vault, run security self-tests, and build owner-sealed APK/bundle.",
     )
-    p_init.add_argument("--owner-email", required=True, help="Owner Google account email (PBKDF2-hashed; never stored raw)")
+    p_init.add_argument("--owner-email", required=True, help="Owner OIDC account email (PBKDF2-hashed; never stored raw)")
     p_init.add_argument("--existing-p12", default="", help="Optional path to existing RSA-4096 PKCS#12 release keystore")
     p_init.add_argument("--keystore-alias", default="", help="Optional key alias inside PKCS#12 keystore (password via env CHAOS_KS_PASS)")
     p_init.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint (e.g. wss://relay.example.com/ws) to embed in scratch APK")
     p_init.add_argument("--relay-secret-env", default="", help="Optional env var name (e.g. CHAOS_RELAY_SECRET) holding 64-hex relay HMAC secret")
     p_init.add_argument("--device-nickname", default="phone", help="Nickname for the mobile slot in registry.json (default: phone)")
-    p_init.add_argument("--drive-queue-id", default="", help="Optional private Google Drive queue folder ID")
-    p_init.add_argument("--drive-results-id", default="", help="Optional private Google Drive results folder ID")
+    p_init.add_argument("--drive-queue-id", default="", help="Optional private cloud Drive queue folder ID")
+    p_init.add_argument("--drive-results-id", default="", help="Optional private cloud Drive results folder ID")
     p_init.add_argument("--relay-spki-pin", default="", help="Optional 64-char SHA-256 hex leaf SPKI pin of relay")
     p_init.add_argument("--relay-next-spki-pin", default="", help="Optional 64-char SHA-256 hex standby rotation SPKI pin")
     p_init.add_argument("--relay-url", default=os.environ.get("CHAOS_RELAY_URL", ""), help="HTTPS URL of relay (or CHAOS_RELAY_URL env var)")
@@ -3704,7 +3704,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--setup-card-path",
         default="",
-        help="Optional output path for 0600 gemini-setup-card.md",
+        help="Optional output path for 0600 agent-setup-card.md",
     )
     p_init.add_argument(
         "--bundle-sealed-source",

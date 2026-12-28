@@ -31,6 +31,8 @@ from security import chaos_crypto as cc
 
 REGISTRY_SCHEMA = "chaos-device-registry/v3"
 REGISTRY_VERSION = "3.0"
+FLEET_REGISTRY_SCHEMA = "chaos-fleet-registry/v4"
+FLEET_REGISTRY_VERSION = "4.0"
 REGISTRY_SIG_DOMAIN = b"ChaosDeviceRegistry-v3-SIG\x00"
 DEVICE_CAPABILITIES_SCHEMA = "chaos-device-capabilities/v1"
 _CAPABILITY_SECRET_SUBSTRS: tuple[str, ...] = (
@@ -315,7 +317,9 @@ class DeviceRegistry:
     def _verify_doc(self, doc: dict[str, Any]) -> None:
         if not isinstance(doc, dict):
             raise cc.ChaosSecurityError("REGISTRY_MALFORMED", "registry.json must be a JSON object")
-        if str(doc.get("version", "")) != REGISTRY_VERSION or doc.get("schema") != REGISTRY_SCHEMA:
+        is_v3 = str(doc.get("version", "")) == REGISTRY_VERSION and doc.get("schema") == REGISTRY_SCHEMA
+        is_v4 = str(doc.get("version", "")) == FLEET_REGISTRY_VERSION and doc.get("schema") == FLEET_REGISTRY_SCHEMA
+        if not (is_v3 or is_v4):
             raise cc.ChaosSecurityError("REGISTRY_MALFORMED", "Unsupported registry.json schema/version")
 
         expected_kid = str(self._vault["kid"]).strip().lower()
@@ -914,8 +918,166 @@ class DeviceRegistry:
         out.extend(self.list_named_devices())
         return out
 
+    def list_peers(self) -> list[dict[str, Any]]:
+        """Return M:N fleet peers list combining primary slots, named_devices, and v4 peers[]."""
+        by_id: dict[str, dict[str, Any]] = {}
+        for entry in self.list_active_devices():
+            did = str(entry.get("device_id") or "")
+            if not did:
+                continue
+            slot = str(entry.get("slot") or "desktop")
+            plat = str(entry.get("platform") or ("android" if slot == "mobile" else "linux"))
+            by_id[did] = {
+                **dict(entry),
+                "form_factor": "desktop" if slot == "desktop" else "mobile",
+                "platform": plat,
+                "transport": str(entry.get("transport") or "relay_wss_e2ee"),
+            }
+        raw_peers = self._data.get("peers")
+        if isinstance(raw_peers, list):
+            for p in raw_peers:
+                if isinstance(p, dict) and p.get("status", "active") == "active":
+                    did = str(p.get("device_id") or "")
+                    if did and did not in by_id:
+                        by_id[did] = dict(p)
+        return [by_id[k] for k in sorted(by_id.keys())]
+
+    def list_connections(self) -> list[dict[str, Any]]:
+        raw = self._data.get("connections")
+        if not isinstance(raw, list):
+            return []
+        return [dict(c) for c in raw if isinstance(c, dict)]
+
+    def record_connection(
+        self,
+        *,
+        src_device_id: str,
+        dst_device_id: str,
+        kind: str = "control",
+        transport: str = "relay_wss_e2ee",
+        generation_epoch: int = 1,
+        state: str = "active",
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        ts_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        _dev_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$")
+        _tok_re = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+        _valid_kinds = frozenset({"control", "mirror", "terminal", "sync"})
+        if (
+            not isinstance(src_device_id, str)
+            or not isinstance(dst_device_id, str)
+            or not _dev_re.fullmatch(src_device_id)
+            or not _dev_re.fullmatch(dst_device_id)
+            or src_device_id == dst_device_id
+        ):
+            raise cc.ChaosSecurityError(
+                "CONNECTION_INVALID",
+                "Distinct valid src_device_id and dst_device_id (^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$) required",
+            )
+        known_peer_ids = {str(p.get("device_id") or "") for p in self.list_peers() if isinstance(p, dict)}
+        if known_peer_ids and (src_device_id not in known_peer_ids or dst_device_id not in known_peer_ids):
+            raise cc.ChaosSecurityError(
+                "CONNECTION_UNKNOWN_PEER",
+                "Both src_device_id and dst_device_id must reference enrolled fleet peers",
+            )
+        clean_kind = str(kind).strip().lower() if isinstance(kind, str) else ""
+        if clean_kind not in _valid_kinds:
+            raise cc.ChaosSecurityError("CONNECTION_INVALID_KIND", f"Unsupported connection kind: {kind!r}")
+        clean_transport = str(transport).strip() if isinstance(transport, str) else ""
+        if not _tok_re.fullmatch(clean_transport):
+            raise cc.ChaosSecurityError("CONNECTION_INVALID_TRANSPORT", f"Invalid transport token: {transport!r}")
+        clean_state = str(state).strip() if isinstance(state, str) else ""
+        if not _tok_re.fullmatch(clean_state):
+            raise cc.ChaosSecurityError("CONNECTION_INVALID_STATE", f"Invalid state token: {state!r}")
+        if isinstance(generation_epoch, bool) or not isinstance(generation_epoch, int) or generation_epoch < 1:
+            raise cc.ChaosSecurityError("CONNECTION_INVALID_EPOCH", "generation_epoch must be a positive integer")
+        cid = f"conn:{src_device_id}->{dst_device_id}:{clean_kind}"
+        conns = [c for c in self.list_connections() if c.get("connection_id") != cid]
+        if len(conns) >= 128:
+            raise cc.ChaosSecurityError("CONNECTION_LIMIT_EXCEEDED", "Maximum active fleet connections (128) reached")
+        rec = {
+            "connection_id": cid,
+            "src_device_id": src_device_id,
+            "dst_device_id": dst_device_id,
+            "kind": clean_kind,
+            "transport": clean_transport,
+            "state": clean_state,
+            "generation_epoch": generation_epoch,
+            "updated_at_ms": ts_ms,
+        }
+        conns.append(rec)
+        self._data["connections"] = conns
+        self._persist(now_ms=ts_ms)
+        return dict(rec)
+
+    def close_connection(self, connection_id: str, *, now_ms: int | None = None) -> bool:
+        conns = self.list_connections()
+        kept = [c for c in conns if c.get("connection_id") != connection_id]
+        if len(kept) == len(conns):
+            return False
+        self._data["connections"] = kept
+        self._persist(now_ms=now_ms)
+        return True
+
+    def export_fleet_v4(self) -> dict[str, Any]:
+        """Export a lossless `chaos-fleet-registry/v4` snapshot preserving backward-compatible `slots`."""
+        return migrate_registry_v3_to_v4(self._data)
+
+    def upgrade_to_v4(self, *, now_ms: int | None = None) -> dict[str, Any]:
+        """Losslessly upgrade this signed registry in-place to `chaos-fleet-registry/v4`."""
+        ts_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
+        upgraded = migrate_registry_v3_to_v4(self._data)
+        self._data = upgraded
+        self._persist(now_ms=ts_ms)
+        return self.to_dict()
+
     def to_dict(self) -> dict[str, Any]:
         return json.loads(json.dumps(self._data))
+
+
+def migrate_registry_v3_to_v4(doc: dict[str, Any]) -> dict[str, Any]:
+    """Losslessly convert a v3 2-slot registry dict to `chaos-fleet-registry/v4` with `peers[]` + `connections[]`."""
+    if not isinstance(doc, dict):
+        raise cc.ChaosSecurityError("REGISTRY_MALFORMED", "Registry document must be a JSON object")
+    out = json.loads(json.dumps(doc))
+    out["schema"] = FLEET_REGISTRY_SCHEMA
+    out["version"] = FLEET_REGISTRY_VERSION
+    slots = out.get("slots") if isinstance(out.get("slots"), dict) else {"mobile": None, "desktop": None}
+    out["slots"] = {"mobile": slots.get("mobile"), "desktop": slots.get("desktop")}
+    peers_by_id: dict[str, dict[str, Any]] = {}
+    for slot_name in VALID_SLOTS:
+        entry = out["slots"].get(slot_name)
+        if isinstance(entry, dict) and entry.get("status") == "active":
+            did = str(entry.get("device_id") or f"dev-{slot_name}-{str(entry.get('spki_sha256') or '')[:12]}")
+            entry["device_id"] = did
+            peers_by_id[did] = {
+                **dict(entry),
+                "form_factor": "desktop" if slot_name == "desktop" else "mobile",
+                "transport": str(entry.get("transport") or "relay_wss_e2ee"),
+            }
+    named = out.get("named_devices")
+    if isinstance(named, dict):
+        for nkey in sorted(named.keys()):
+            entry = named[nkey]
+            if isinstance(entry, dict) and entry.get("status") == "active":
+                did = str(entry.get("device_id") or f"dev-{entry.get('slot', 'desktop')}-{str(entry.get('spki_sha256') or '')[:12]}")
+                entry["device_id"] = did
+                peers_by_id[did] = {
+                    **dict(entry),
+                    "form_factor": "desktop" if entry.get("slot") == "desktop" else "mobile",
+                    "transport": str(entry.get("transport") or "relay_wss_e2ee"),
+                }
+    existing_peers = out.get("peers")
+    if isinstance(existing_peers, list):
+        for p in existing_peers:
+            if isinstance(p, dict) and p.get("device_id") and p["device_id"] not in peers_by_id:
+                peers_by_id[str(p["device_id"])] = dict(p)
+    out["peers"] = [peers_by_id[k] for k in sorted(peers_by_id.keys())]
+    existing_conns = out.get("connections")
+    out["connections"] = [dict(c) for c in existing_conns if isinstance(c, dict)] if isinstance(existing_conns, list) else []
+    out.setdefault("revoked_spkis", [])
+    out.setdefault("history", [])
+    return out
 
 
 DUAL_SLOT_QR_SCHEMA = "chaos-dual-slot-qr/v4"

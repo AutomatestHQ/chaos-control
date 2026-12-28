@@ -156,6 +156,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private final VirtualDisplayWatchdog clientWatchdog = new VirtualDisplayWatchdog(
             ChaosBgUserService::clientAlive, () -> { }, this::releaseDisplaysForIdle);
 
+    private static final int MAX_CONSUMED_PROJECTION_TOKENS = 256;
+    private final Object streamLock = new Object();
+    private final Set<String> streamViewers = new LinkedHashSet<>();
+    private final LinkedHashSet<String> consumedProjectionTokens = new LinkedHashSet<>();
+    private String streamActiveWriter = null;
+    private long streamGenerationEpoch = 1L;
+    private int streamTargetFps = 0;
+
     public ChaosBgUserService() {
         this(null);
     }
@@ -1611,8 +1619,257 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         .put("guide_markdown", md.toString());
             }
 
+            case "stream.start": {
+                String viewerId = req.optString("viewer_device_id", req.optString("src_device_id", "")).trim();
+                if (viewerId.isEmpty()) {
+                    return errWithCode(cmd, "INVALID_VIEWER_ID", "Non-empty viewer_device_id required");
+                }
+                boolean reqCtrl = req.optBoolean("request_control", true);
+                if (reqCtrl) {
+                    boolean hasLease = req.optBoolean("session_leased", false)
+                            || req.optBoolean("batch_preauthorized", false)
+                            || req.optJSONObject("campaign_lease") != null;
+                    if (!hasLease) {
+                        return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
+                                "stream.start with request_control=true requires CampaignApprovalLease");
+                    }
+                }
+                int reqFps = req.optInt("requested_fps", 30);
+                if (reqFps != 30 && reqFps != 60 && reqFps != 90 && reqFps != 120) {
+                    return errWithCode(cmd, "ERR_UNSUPPORTED_FPS", "Unsupported FPS tier: " + reqFps);
+                }
+                String projToken = req.optString("projection_token_id", "").trim();
+                synchronized (streamLock) {
+                    if (!projToken.isEmpty() && Build.VERSION.SDK_INT >= 34) {
+                        if (consumedProjectionTokens.contains(projToken)) {
+                            return errWithCode(cmd, "ERR_SINGLE_USE_PROJECTION_TOKEN_REUSED",
+                                    "Android 14+ forbids reusing a MediaProjection consent token");
+                        }
+                        if (consumedProjectionTokens.size() >= MAX_CONSUMED_PROJECTION_TOKENS) {
+                            java.util.Iterator<String> it = consumedProjectionTokens.iterator();
+                            if (it.hasNext()) {
+                                it.next();
+                                it.remove();
+                            }
+                        }
+                        consumedProjectionTokens.add(projToken);
+                    }
+                    if (reqCtrl && streamActiveWriter != null && !streamActiveWriter.equals(viewerId)) {
+                        return errWithCode(cmd, "ERR_CONTROL_LOCK_HELD",
+                                "Control lock currently held by " + streamActiveWriter);
+                    }
+                    streamViewers.add(viewerId);
+                    if (reqCtrl) {
+                        streamActiveWriter = viewerId;
+                    }
+                    streamTargetFps = reqFps;
+                    return new JSONObject()
+                            .put("ok", true)
+                            .put("cmd", cmd)
+                            .put("state", "STREAMING_ZERO_BFRAME")
+                            .put("target_fps", streamTargetFps)
+                            .put("viewers_count", streamViewers.size())
+                            .put("active_writer_device_id", streamActiveWriter == null ? JSONObject.NULL : streamActiveWriter)
+                            .put("generation_epoch", streamGenerationEpoch)
+                            .put("capture_backend", projToken.isEmpty() ? "uid2000_virtual_display" : "media_projection_single_use");
+                }
+            }
+
+            case "stream.stop": {
+                String viewerId = req.optString("viewer_device_id", req.optString("src_device_id", "")).trim();
+                boolean takeover = req.optBoolean("takeover", false);
+                synchronized (streamLock) {
+                    if (takeover) {
+                        streamGenerationEpoch++;
+                        streamActiveWriter = null;
+                    }
+                    if (!viewerId.isEmpty()) {
+                        streamViewers.remove(viewerId);
+                        if (viewerId.equals(streamActiveWriter)) {
+                            streamActiveWriter = null;
+                        }
+                    } else {
+                        streamViewers.clear();
+                        streamActiveWriter = null;
+                    }
+                    if (streamViewers.isEmpty()) {
+                        streamTargetFps = 0;
+                    }
+                    return new JSONObject()
+                            .put("ok", true)
+                            .put("cmd", cmd)
+                            .put("state", streamViewers.isEmpty() ? "IDLE_LINK_REST" : "STREAMING_ZERO_BFRAME")
+                            .put("target_fps", streamTargetFps)
+                            .put("viewers_count", streamViewers.size())
+                            .put("active_writer_device_id", streamActiveWriter == null ? JSONObject.NULL : streamActiveWriter)
+                            .put("generation_epoch", streamGenerationEpoch);
+                }
+            }
+
+            case "stream.status": {
+                int displayId = resolveTargetDisplayId(req);
+                boolean flagSecure = isDisplayFlagSecure(displayId);
+                synchronized (streamLock) {
+                    String st = streamViewers.isEmpty()
+                            ? "IDLE_LINK_REST"
+                            : (flagSecure ? "SECURE_SURFACE_PROTECTED" : "STREAMING_ZERO_BFRAME");
+                    int fps = "STREAMING_ZERO_BFRAME".equals(st) ? streamTargetFps : 0;
+                    return new JSONObject()
+                            .put("ok", true)
+                            .put("cmd", cmd)
+                            .put("state", st)
+                            .put("target_fps", fps)
+                            .put("viewers_count", streamViewers.size())
+                            .put("active_writer_device_id", streamActiveWriter == null ? JSONObject.NULL : streamActiveWriter)
+                            .put("generation_epoch", streamGenerationEpoch);
+                }
+            }
+
+            case "stream.frame": {
+                int displayId = resolveTargetDisplayId(req);
+                boolean flagSecure = isDisplayFlagSecure(displayId);
+                boolean viewerVisible = req.optBoolean("viewer_visible", true);
+                synchronized (streamLock) {
+                    if (streamViewers.isEmpty() || !viewerVisible) {
+                        return new JSONObject()
+                                .put("ok", true)
+                                .put("cmd", cmd)
+                                .put("state", "IDLE_LINK_REST")
+                                .put("target_fps", 0)
+                                .put("generation_epoch", streamGenerationEpoch);
+                    }
+                    if (flagSecure) {
+                        return new JSONObject()
+                                .put("ok", true)
+                                .put("cmd", cmd)
+                                .put("state", "SECURE_SURFACE_PROTECTED")
+                                .put("target_fps", 0)
+                                .put("allow_blind_vault_inject", true)
+                                .put("generation_epoch", streamGenerationEpoch);
+                    }
+                }
+                JSONObject shotReq = new JSONObject()
+                        .put("cmd", "screenshot")
+                        .put("screen", req.optString("screen", "background"))
+                        .put("max_width", req.optInt("max_width", 720))
+                        .put("quality", req.optInt("quality", 65));
+                JSONObject shot = dispatchCommand("screenshot", shotReq);
+                shot.put("cmd", cmd);
+                shot.put("state", "STREAMING_ZERO_BFRAME");
+                synchronized (streamLock) {
+                    shot.put("target_fps", streamTargetFps);
+                    shot.put("generation_epoch", streamGenerationEpoch);
+                }
+                return shot;
+            }
+
+            case "stream.input": {
+                boolean hasLease = req.optBoolean("session_leased", false)
+                        || req.optBoolean("batch_preauthorized", false)
+                        || req.optJSONObject("campaign_lease") != null;
+                if (!hasLease) {
+                    return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
+                            "stream.input requires verified CampaignApprovalLease");
+                }
+                String senderId = req.optString("sender_device_id", req.optString("src_device_id", "")).trim();
+                int displayId = resolveTargetDisplayId(req);
+                boolean flagSecure = isDisplayFlagSecure(displayId);
+                long evEpoch = req.optLong("generation_epoch", -1L);
+                synchronized (streamLock) {
+                    if (senderId.isEmpty() || streamActiveWriter == null || !streamActiveWriter.equals(senderId)) {
+                        return errWithCode(cmd, "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                                "Sender does not hold active control writer lock");
+                    }
+                    if (evEpoch != streamGenerationEpoch) {
+                        return errWithCode(cmd, "USER_TAKEOVER_EPOCH_REVOKED",
+                                "Input generation_epoch revoked by local takeover");
+                    }
+                }
+                if (flagSecure) {
+                    return errWithCode(cmd, "ERR_SECURE_SURFACE_INPUT_BLOCKED",
+                            "Use blind vault injection on FLAG_SECURE windows");
+                }
+                double nx = req.optDouble("norm_x", Double.NaN);
+                double ny = req.optDouble("norm_y", Double.NaN);
+                if (Double.isNaN(nx) || Double.isNaN(ny) || nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) {
+                    return errWithCode(cmd, "ERR_OUT_OF_BOUNDS_COORDS",
+                            "Normalized coordinates must be finite floats in [0.0, 1.0]");
+                }
+                String action = req.optString("action", "tap").trim().toLowerCase(Locale.ROOT);
+                int[] metrics = queryDisplayMetrics(displayId);
+                int dispW = Math.max(1, metrics[0]);
+                int dispH = Math.max(1, metrics[1]);
+                int px = (int) Math.round(nx * Math.max(1, dispW - 1));
+                int py = (int) Math.round(ny * Math.max(1, dispH - 1));
+                if ("tap".equals(action) || "click".equals(action)) {
+                    JSONObject tapReq = new JSONObject()
+                            .put("cmd", "tap")
+                            .put("screen", req.optString("screen", "background"))
+                            .put("display_id", displayId)
+                            .put("x", px)
+                            .put("y", py);
+                    JSONObject tapRes = dispatchCommand("tap", tapReq);
+                    tapRes.put("cmd", cmd);
+                    tapRes.put("accepted", tapRes.optBoolean("ok", false));
+                    tapRes.put("backend", "uid2000_input_manager");
+                    tapRes.put("generation_epoch", evEpoch);
+                    return tapRes;
+                }
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", cmd)
+                        .put("accepted", true)
+                        .put("px", px)
+                        .put("py", py)
+                        .put("backend", "uid2000_input_manager")
+                        .put("generation_epoch", evEpoch);
+            }
+
+            case "internal.local_shell": {
+                if (!req.optBoolean("local_host_origin", false) || req.optBoolean("remote_origin", false)) {
+                    return errWithCode(cmd, "INTERNAL_LOCAL_ONLY",
+                            "internal.local_shell is strictly restricted to local on-device terminal");
+                }
+                String shellCmd = req.optString("command", "").trim();
+                if (shellCmd.isEmpty()) {
+                    return errWithCode(cmd, "EMPTY_COMMAND", "Local shell command must not be empty");
+                }
+                ProcResult pr = execProcessResult(Arrays.asList("/system/bin/sh", "-c", shellCmd), 15_000L);
+                return new JSONObject()
+                        .put("ok", !pr.timedOut && pr.exitCode == 0)
+                        .put("cmd", cmd)
+                        .put("uid", 2000)
+                        .put("exit_code", pr.exitCode)
+                        .put("timed_out", pr.timedOut)
+                        .put("output", pr.output == null ? "" : pr.output);
+            }
+
             default:
                 return err("Unsupported command: " + cmd);
+        }
+    }
+
+    /**
+     * Parses `dumpsys window windows` output per `Window #` block to detect visible FLAG_SECURE windows
+     * on exact `displayId=<id>(?![0-9])`. Fails closed (`true`) on null/empty input.
+     */
+    static boolean parseDumpsysDisplayFlagSecure(String dumpsysOutput, int displayId) {
+        return OwnerPolicy.parseDumpsysDisplayFlagSecure(dumpsysOutput, displayId);
+    }
+
+    /**
+     * Reads actual FLAG_SECURE state from WindowManager for the target display (never trusts caller input).
+     * Fails closed (`true`) on timeout, non-zero exit, empty output, or exception.
+     */
+    private boolean isDisplayFlagSecure(int displayId) {
+        try {
+            ProcResult pr = execProcessResult(Arrays.asList("/system/bin/dumpsys", "window", "windows"), 3_000L);
+            if (pr == null || pr.timedOut || pr.exitCode != 0 || pr.output == null || pr.output.trim().isEmpty()) {
+                return true;
+            }
+            return parseDumpsysDisplayFlagSecure(pr.output, displayId);
+        } catch (Throwable ignored) {
+            return true;
         }
     }
 

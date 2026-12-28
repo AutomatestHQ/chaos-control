@@ -34,9 +34,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Android 14-17 hardened Foreground Service holding the outbound TLS 1.3 WebSocket
- * to the ChaosControl Relay so Gemini can execute background VirtualDisplay tasks anytime.
+ * to the ChaosControl Relay so AI agents can execute background VirtualDisplay tasks anytime.
  * Supports ChaosEnvelope v2 and v3 Zero-Trust E2EE owner-locked admission, shaft-mcp mobile actions,
- * and Relay v1.3.0 multi-device presence (`device_hello`), rename, and remote disconnect events.
+ * live screen mirroring (`stream.*`), and Relay M:N fleet presence (`device_hello`), rename, and disconnect.
  */
 public final class ChaosRelayService extends Service {
     static final String ACTION_START = "org.automatest.chaoscontrol.START_RELAY";
@@ -46,6 +46,59 @@ public final class ChaosRelayService extends Service {
     private static final int NOTIF_ID = 7101;
     private static final Set<String> CANONICAL_RELAY_QUERY_KEYS = new HashSet<>(
             Arrays.asList("role", "slot", "nickname", "platform", "reconnect"));
+
+    interface StreamListener {
+        void onStreamMessage(JSONObject msg);
+    }
+
+    private static volatile StreamListener activeStreamListener = null;
+    private static volatile Rfc6455TlsWebSocket activeSocketRef = null;
+    private static final Object STREAM_TX_LOCK = new Object();
+    private static ExecutorService streamTxExec = null;
+
+    static void setStreamListener(StreamListener listener) {
+        activeStreamListener = listener;
+    }
+
+    private static ExecutorService getOrCreateStreamTxExecutor() {
+        synchronized (STREAM_TX_LOCK) {
+            if (streamTxExec == null || streamTxExec.isShutdown() || streamTxExec.isTerminated()) {
+                streamTxExec = Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "chaoscontrol-stream-tx");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            return streamTxExec;
+        }
+    }
+
+    private static void shutdownStreamTxExecutor() {
+        synchronized (STREAM_TX_LOCK) {
+            if (streamTxExec != null) {
+                streamTxExec.shutdownNow();
+                streamTxExec = null;
+            }
+        }
+    }
+
+    static boolean sendStreamMessageAsync(JSONObject msg) {
+        final Rfc6455TlsWebSocket ws = activeSocketRef;
+        if (ws == null || msg == null) {
+            return false;
+        }
+        try {
+            getOrCreateStreamTxExecutor().execute(() -> {
+                try {
+                    ws.sendText(msg.toString());
+                } catch (Throwable ignored) {
+                }
+            });
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     static String buildRelayWsUrl(String rawUrl, String nickname, boolean sendReconnect)
             throws java.io.UnsupportedEncodingException {
@@ -227,7 +280,7 @@ public final class ChaosRelayService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? ACTION_START : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            ShizukuBridgeManager.get(this).appendLog("Stopping Gemini Relay & releasing background screen...");
+            ShizukuBridgeManager.get(this).appendLog("Stopping Agent Relay & releasing background screen...");
             stopEverything();
             ChaosConfigStore.get(this).setRelayEnabled(false);
             stopSelf();
@@ -253,7 +306,7 @@ public final class ChaosRelayService extends Service {
             }
         }
 
-        promoteToForeground("Connecting outbound WSS to Gemini Relay...");
+        promoteToForeground("Connecting outbound WSS to Agent Relay...");
         boolean explicitStart = intent != null && ACTION_START.equals(action);
         RelayReconnectStateMachine.StartDecision decision =
                 reconnectState.onActionStart(explicitStart, startId);
@@ -298,7 +351,7 @@ public final class ChaosRelayService extends Service {
                 Rfc6455TlsWebSocket createdWs = null;
                 try {
                     mgr.setRelayState("CONNECTING");
-                    updateNotification("Connecting to Gemini Relay...");
+                    updateNotification("Connecting to Agent Relay...");
                     String nick = cfg.deviceNickname();
                     RelayReconnectStateMachine.ConnectParams connectParams = reconnectState.beginConnectAttempt();
                     final long authReconnectGen = connectParams.authReconnectGen;
@@ -337,6 +390,9 @@ public final class ChaosRelayService extends Service {
                         mgr.appendLog("Relay connect error: " + e.getMessage());
                     }
                 } finally {
+                    if (activeSocketRef == createdWs) {
+                        activeSocketRef = null;
+                    }
                     screenWakePolicy.onDisconnect();
                     if (pinger != null) pinger.cancel(true);
                     Rfc6455TlsWebSocket toClose =
@@ -437,12 +493,51 @@ public final class ChaosRelayService extends Service {
                         .put("device", Build.MANUFACTURER + " " + Build.MODEL);
                 ws.sendText(hello.toString());
 
+                activeSocketRef = ws;
                 mgr.setRelayState("CONNECTED");
-                mgr.appendLog("Authenticated with Gemini Relay (TLS + HMAC-SHA256"
+                mgr.appendLog("Authenticated with Agent Relay (TLS + HMAC-SHA256"
                         + (SealedConfig.SEALED_MODE ? " + Sealed E2EE v3" : "") + ").");
-                updateNotification("Connected (" + cfg.deviceNickname() + ") - Ready for Gemini tasks");
+                updateNotification("Connected (" + cfg.deviceNickname() + ") - Ready for Agent tasks");
             } else if ("error".equals(type)) {
                 mgr.appendLog("Relay error: " + msg.optString("error"));
+            } else if ("stream.start".equals(type) || "stream.stop".equals(type)
+                    || "stream.frame".equals(type) || "stream.input".equals(type)
+                    || "stream.status".equals(type)) {
+                StreamListener listener = activeStreamListener;
+                if (listener != null) {
+                    listener.onStreamMessage(msg);
+                }
+                // Never echo stream.frame or stream.status back to the relay; only handle host control
+                // commands targeted explicitly at this device, authenticated via ChaosEnvelopeVerifier.
+                if ("stream.start".equals(type) || "stream.stop".equals(type) || "stream.input".equals(type)) {
+                    String localNick = cfg.deviceNickname();
+                    String localSpki = cfg.deviceSpkiSha256();
+                    String hostTarget = msg.optString("host_device_id", msg.optString("dst_device_id", "")).trim();
+                    boolean targetedAtSelf = !hostTarget.isEmpty()
+                            && (hostTarget.equals(localNick)
+                                    || hostTarget.equals("mobile")
+                                    || hostTarget.equals("slot:mobile:" + localNick)
+                                    || (!localSpki.isEmpty() && hostTarget.contains(localSpki.substring(0, Math.min(12, localSpki.length())))));
+                    if (targetedAtSelf) {
+                        final JSONObject streamMsg = msg;
+                        rpcPool.execute(() -> {
+                            try {
+                                JSONObject payloadToVerify = streamMsg.has("chaos_envelope_v3")
+                                        ? streamMsg
+                                        : new JSONObject(streamMsg.toString()).put("cmd", type);
+                                JSONObject res = dispatchAuthenticatedPayload(mgr, payloadToVerify);
+                                JSONObject reply = new JSONObject()
+                                        .put("type", "stream.status")
+                                        .put("src_device_id", localNick)
+                                        .put("dst_device_id", streamMsg.optString("src_device_id", ""))
+                                        .put("host_device_id", hostTarget)
+                                        .put("payload", res);
+                                sendStreamMessageAsync(reply);
+                            } catch (Throwable ignored) {
+                            }
+                        });
+                    }
+                }
             } else if ("rpc".equals(type)) {
                 final String reqId = msg.getString("id");
                 final JSONObject payload = msg.getJSONObject("payload");
@@ -1084,6 +1179,8 @@ public final class ChaosRelayService extends Service {
     }
 
     private void stopEverything() {
+        activeSocketRef = null;
+        shutdownStreamTxExecutor();
         applyStopPlan(reconnectState.onStopEverything());
     }
 
@@ -1158,7 +1255,7 @@ public final class ChaosRelayService extends Service {
         if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID, "ChaosControl Background Relay", NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("Keeps the Shizuku VirtualDisplay bridge reachable for Gemini background tasks.");
+        ch.setDescription("Keeps the Shizuku VirtualDisplay bridge reachable for AI agent background tasks.");
         nm.createNotificationChannel(ch);
     }
 
@@ -1188,6 +1285,7 @@ public final class ChaosRelayService extends Service {
     public void onDestroy() {
         screenWakePolicy.onDestroy();
         stopEverything();
+        shutdownStreamTxExecutor();
         rpcPool.shutdownNow();
         heartbeatExec.shutdownNow();
         super.onDestroy();

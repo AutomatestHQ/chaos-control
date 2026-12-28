@@ -23,7 +23,7 @@ import github_broker as gb  # noqa: E402
 import github_host_broker as ghb  # noqa: E402
 import kernel_sandbox_runner as ksr  # noqa: E402
 
-SEALER_PATH = REPO_ROOT / "gemini-client" / "offline_drive_sealer.py"
+SEALER_PATH = REPO_ROOT / "agent-client" / "offline_drive_sealer.py"
 
 
 def _load_sealer():
@@ -238,7 +238,7 @@ class GitHubHostBrokerTests(unittest.TestCase):
             "AutomatestHQ",
             "chaos-control",
             [{"op": "update_issue", "issue_number": 178, "body": "clean"}],
-            target_nickname="rog-1",
+            target_nickname="workstation-1",
             batch_timeout_ms=30_000,
         )
         self.assertEqual(batch["steps"][0]["cmd"], "github.issue_batch")
@@ -367,7 +367,7 @@ class GitHubHostBrokerTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog-1",
+                nickname="workstation-1",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="linux",
@@ -394,7 +394,7 @@ class GitHubHostBrokerTests(unittest.TestCase):
                 steps_sha256=cc.compute_steps_sha256([step]),
                 issued_at_ms=now_ms,
                 expires_at_ms=now_ms + 60_000,
-                target_nickname="rog-1",
+                target_nickname="workstation-1",
                 target_slot="desktop",
                 target_device_spki_sha256="a" * 64,
             )

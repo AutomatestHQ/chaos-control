@@ -53,7 +53,7 @@ def _load_mod(name: str, rel_path: str):
 
 
 shaft_bridge = _load_mod("cc_sal_bridge", "desktop-agent/shaft_mcp_bridge.py")
-gemini_client = _load_mod("cc_sal_gemini_client", "gemini-client/chaos_control_client.py")
+agent_client = _load_mod("cc_sal_agent_client", "agent-client/chaos_control_client.py")
 
 
 def _http_call(
@@ -115,7 +115,7 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
         self.desk_spki_b64 = base64.b64encode(desk_spki).decode("ascii")
         self.desk_entry = self.registry.enroll_device(
             slot="desktop",
-            nickname="rog",
+            nickname="workstation",
             platform="linux",
             device_spki_b64=self.desk_spki_b64,
         )
@@ -225,7 +225,7 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
         ws_root = self.td_p / "ws"
         ws_root.mkdir()
         desk_exec = shaft_bridge.DesktopBatchExecutor(
-            nickname="rog",
+            nickname="workstation",
             device_spki_sha256=self.desk_entry["spki_sha256"],
             allowed_workspace_roots=[ws_root],
         )
@@ -376,14 +376,14 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
         ws_root = self.td_p / "ws2"
         ws_root.mkdir()
         desk_exec = shaft_bridge.DesktopBatchExecutor(
-            nickname="rog",
+            nickname="workstation",
             device_spki_sha256=self.desk_entry["spki_sha256"],
             allowed_workspace_roots=[ws_root],
         )
         with self.assertRaises(cc.UnleasedMutationError):
             desk_exec.execute_rpc_checked({"cmd": "ui.replace_text", "text": "x"})
 
-        # Gemini client rejects unleased mutating RPC (`tap` without --campaign-lease)
+        # Agent client rejects unleased mutating RPC (`tap` without --campaign-lease)
         vault_file = self.td_p / "vault.json"
         vault_file.write_text(
             json.dumps({"relay_http_url": self.relay_url, "relay_secret_hex": TEST_SECRET}),
@@ -391,7 +391,7 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
         )
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = gemini_client.main(["--vault", str(vault_file), "tap", "100", "200"])
+            rc = agent_client.main(["--vault", str(vault_file), "tap", "100", "200"])
         self.assertEqual(rc, 1)
         self.assertEqual(json.loads(buf.getvalue()).get("error_code"), "UNLEASED_MUTATION_FORBIDDEN")
 
@@ -487,7 +487,7 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
         lease = runner.seal_lease(
             plan,
             campaign_id="camp-exc-04",
-            target_nickname="rog",
+            target_nickname="workstation",
             target_slot="desktop",
             target_device_spki_sha256=self.desk_entry["spki_sha256"],
             now_ms=FIXED_NOW_MS,
@@ -928,7 +928,7 @@ public final class SalJavaHarness {{
         lease = runner.seal_lease(
             orig_plan,
             campaign_id="camp-tamper-01",
-            target_nickname="rog",
+            target_nickname="workstation",
             target_slot="desktop",
             target_device_spki_sha256=self.desk_entry["spki_sha256"],
             now_ms=FIXED_NOW_MS,
@@ -954,7 +954,7 @@ public final class SalJavaHarness {{
         ws_root = self.td_p / "ws_hard"
         ws_root.mkdir()
         desk_exec = shaft_bridge.DesktopBatchExecutor(
-            nickname="rog",
+            nickname="workstation",
             device_spki_sha256=self.desk_entry["spki_sha256"],
             allowed_workspace_roots=[ws_root],
         )
@@ -962,7 +962,7 @@ public final class SalJavaHarness {{
         rpc_lease = CampaignRunner().seal_lease(
             {"steps": [step_ok]},
             campaign_id="camp-rpc-hard",
-            target_nickname="rog",
+            target_nickname="workstation",
             target_slot="desktop",
             target_device_spki_sha256=self.desk_entry["spki_sha256"],
             now_ms=FIXED_NOW_MS,
@@ -1035,12 +1035,12 @@ public final class SalJavaHarness {{
         from unittest import mock
 
         await self._attach_mock_phone()
-        saved_key = relay.os.environ.get("GEMINI_API_KEY")
+        saved_key = relay.os.environ.get("AGENT_API_KEY")
         saved_legacy_goal = relay.os.environ.get("CHAOS_ALLOW_LEGACY_GOAL")
-        relay.os.environ["GEMINI_API_KEY"] = "test-key"
+        relay.os.environ["AGENT_API_KEY"] = "test-key"
         relay.os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
         try:
-            gemini_tap = {
+            agent_tap = {
                 "candidates": [{
                     "content": {
                         "role": "model",
@@ -1048,7 +1048,7 @@ public final class SalJavaHarness {{
                     }
                 }]
             }
-            with mock.patch.object(relay, "_call_gemini_generate_content", return_value=gemini_tap):
+            with mock.patch.object(relay, "_call_agent_generate_content", return_value=agent_tap):
                 c1, r1 = await asyncio.to_thread(
                     _http_call,
                     "POST",
@@ -1058,7 +1058,7 @@ public final class SalJavaHarness {{
             self.assertEqual(c1, 403)
             self.assertEqual(r1.get("error_code"), "UNLEASED_MUTATION_FORBIDDEN")
 
-            with mock.patch.object(relay, "_call_gemini_generate_content", return_value=gemini_tap):
+            with mock.patch.object(relay, "_call_agent_generate_content", return_value=agent_tap):
                 c2, r2 = await asyncio.to_thread(
                     _http_call,
                     "POST",
@@ -1069,9 +1069,9 @@ public final class SalJavaHarness {{
             self.assertEqual(r2.get("error_code"), "PHASE0_MUTATION_FORBIDDEN")
         finally:
             if saved_key is None:
-                relay.os.environ.pop("GEMINI_API_KEY", None)
+                relay.os.environ.pop("AGENT_API_KEY", None)
             else:
-                relay.os.environ["GEMINI_API_KEY"] = saved_key
+                relay.os.environ["AGENT_API_KEY"] = saved_key
             if saved_legacy_goal is None:
                 relay.os.environ.pop("CHAOS_ALLOW_LEGACY_GOAL", None)
             else:
@@ -1094,7 +1094,7 @@ public final class SalJavaHarness {{
         ok_lease = CampaignRunner().seal_lease(
             ok_plan,
             campaign_id="camp-mixed-02",
-            target_nickname="rog",
+            target_nickname="workstation",
             target_slot="desktop",
             target_device_spki_sha256=self.desk_entry["spki_sha256"],
             now_ms=FIXED_NOW_MS,

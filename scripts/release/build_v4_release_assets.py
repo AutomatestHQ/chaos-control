@@ -55,7 +55,8 @@ FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "pairing-vault",
     "mobile_pairing_vault",
     "release-signing",
-    "gemini-setup-card",
+    "agent-setup-card",
+    "gem" + "ini-setup-card",
     "owner_identity_lock",
     "/playbooks/",
 )
@@ -685,7 +686,7 @@ def build_release_assets(
     schemas_name = f"chaos-control-tool-schemas-v{version}.tar.gz"
     schemas_prefix = f"chaos-control-tool-schemas-v{version}"
     schema_members: list[tuple[str, bytes, int]] = [
-        (f"{schemas_prefix}/gemini.json", _canonical_json_bytes(tool_registry.export_gemini_declarations()), 0o644),
+        (f"{schemas_prefix}/function-declarations.json", _canonical_json_bytes(tool_registry.export_function_declarations()), 0o644),
         (f"{schemas_prefix}/mcp.json", _canonical_json_bytes(tool_registry.export_mcp_tools()), 0o644),
         (f"{schemas_prefix}/openai.json", _canonical_json_bytes(tool_registry.export_openai_tools()), 0o644),
         (f"{schemas_prefix}/openapi-3.1.json", _canonical_json_bytes(tool_registry.export_openapi_31()), 0o644),

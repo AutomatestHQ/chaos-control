@@ -13,7 +13,7 @@ Please review [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURIT
 | `relay-server/` | Standalone pure-stdlib Python 3.11+ blind E2EE relay (`chaos_control_relay.py`, `Dockerfile`, `render.yaml`, isolated `relay-server/tests/`). |
 | `core/` | Shared stdlib modules: `version.py`, `safe_fs.py`, `device_registry.py`, `nickname_router.py`, `risk_gate.py`, `audit_log.py`, `campaign_runner.py`, `task_file.py`, `tool_registry.py`, `planner_adapter.py`, `learning_engine.py`. |
 | `security/` | `chaos_crypto.py` (`ChaosEnvelope v2/v3`, `BatchApprovalLease`, `CampaignApprovalLease`, taint helpers, allowlists). |
-| `gemini-client/` | Client-side CLI runner consuming signed envelopes and single-approval leases. |
+| `agent-client/` | Client-side CLI runner consuming signed envelopes and single-approval leases. |
 | `mcp_server.py` | Fail-closed MCP gateway (`stdio` default, optional loopback `127.0.0.1` HTTP with bearer auth). |
 | `scripts/` | Owner CLI (`chaos_control.py`), CI gates (`scripts/ci/`), and deterministic release asset builder (`scripts/release/`). |
 | `skills/` | Portable `skills/chaos-control/` skill package (`MAX_APPROVALS = 1` contract). |
@@ -80,7 +80,7 @@ Every `uses:` entry in `.github/workflows/*.yml` must be pinned to a full **40-c
 Before submitting any pull request, confirm:
 
 - [ ] Zero real email addresses (use only `@example.com`, `@example.org`, or `@example.net`).
-- [ ] Zero hardcoded cloud relay/tunnel hostnames, personal device IDs, or Google Drive folder/file IDs.
+- [ ] Zero hardcoded cloud relay/tunnel hostnames, personal device IDs, or private cloud Drive folder/file IDs.
 - [ ] Zero personal filesystem paths (use `~` or relative repo paths).
 - [ ] Zero API keys, OAuth tokens, private key PEM headers, keystores, `.env` files, or compiled `.apk` / `.aab` artifacts.
 - [ ] `SealedConfig.java` retains `SEALED_MODE = false` and all `REPLACE_WITH_*` placeholders; `SealedPairingDefaults.java` fields remain empty strings.

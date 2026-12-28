@@ -1,4 +1,4 @@
-"""Upfront 3D / audio lease admission: SPDX denylist and ROG VRAM envelope."""
+"""Upfront 3D / audio lease admission: SPDX denylist and workstation VRAM envelope."""
 
 from __future__ import annotations
 

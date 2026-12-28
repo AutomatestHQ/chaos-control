@@ -661,7 +661,7 @@ final class ShizukuBridgeManager {
             copy = new ArrayList<>(logs);
         }
         if (copy.isEmpty()) {
-            return "Ready. Grant Shizuku permission, verify Relay URL, and start the Gemini Relay.";
+            return "Ready. Grant Shizuku permission, verify Relay URL, and start the Agent Relay.";
         }
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < copy.size(); i++) {

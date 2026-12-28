@@ -24,7 +24,7 @@ from shaft_mcp_bridge import BrowserSessionManager, DesktopBatchExecutor
 
 
 PIN = {
-    "device_model_codename": "s25",
+    "device_model_codename": "phone",
     "sdk_int": 36,
     "display_group_isolated": True,
 }

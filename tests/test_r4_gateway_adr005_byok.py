@@ -50,7 +50,7 @@ from core.device_registry import build_device_capabilities, build_device_guide  
 from core.campaign_runner import CampaignRunner  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
-_GEMINI_CLIENT_PATH = REPO_ROOT / "gemini-client" / "chaos_control_client.py"
+_AGENT_CLIENT_PATH = REPO_ROOT / "agent-client" / "chaos_control_client.py"
 _DESKTOP_BRIDGE_PATH = REPO_ROOT / "desktop-agent" / "shaft_mcp_bridge.py"
 _JAVA_VERIFIER = REPO_ROOT / "android-app" / "src" / "main" / "java" / "org" / "automatest" / "chaoscontrol" / "ChaosEnvelopeVerifier.java"
 _JAVA_ADAPTER = REPO_ROOT / "android-app" / "src" / "main" / "java" / "org" / "automatest" / "chaoscontrol" / "ShaftMcpMobileAdapter.java"
@@ -172,7 +172,7 @@ def _copy_gate_fixture(dst_root: Path) -> None:
         "relay-server/chaos_control_relay.py",
         "desktop-agent/chaos_desktop_daemon.py",
         "desktop-agent/shaft_mcp_bridge.py",
-        "gemini-client/chaos_control_client.py",
+        "agent-client/chaos_control_client.py",
         "skills/chaos-control/SKILL.md",
         "android-app/src/main/java/org/automatest/chaoscontrol/ChaosEnvelopeVerifier.java",
         "android-app/src/main/java/org/automatest/chaoscontrol/ShaftMcpMobileAdapter.java",
@@ -364,8 +364,8 @@ class Round4AllowlistAndAdr005Tests(unittest.TestCase):
 class Round4ToolRegistryAndClientTests(unittest.TestCase):
     def test_tool_registry_parity_and_deterministic_exporters(self) -> None:
         self.assertEqual(tr.verify_registry_parity(), [])
-        gem1 = tr.export_gemini_declarations()
-        gem2 = tr.export_gemini_declarations()
+        gem1 = tr.export_function_declarations()
+        gem2 = tr.export_function_declarations()
         self.assertEqual(json.dumps(gem1, sort_keys=True), json.dumps(gem2, sort_keys=True))
         gem_names = {d["name"] for d in gem1}
         self.assertTrue({"investigate_readonly", "execute_approved_campaign", "device.capabilities", "device.guide", "campaign.plan_dry_run", "campaign.execute_approved"}.issubset(gem_names))
@@ -395,8 +395,8 @@ class Round4ToolRegistryAndClientTests(unittest.TestCase):
             self.assertRegex(item["function"]["name"], r"^[a-zA-Z0-9_-]{1,64}$")
 
         # Verify client replaced hardcoded 2-item declarations
-        gc = _load_mod("gc_r4", _GEMINI_CLIENT_PATH)
-        self.assertEqual(gc.GEMINI_CAMPAIGN_TOOL_DECLARATIONS, gem1)
+        gc = _load_mod("gc_r4", _AGENT_CLIENT_PATH)
+        self.assertEqual(gc.AGENT_CAMPAIGN_TOOL_DECLARATIONS, gem1)
 
     def test_runtime_capabilities_and_guide_secret_free(self) -> None:
         caps = build_device_capabilities(
@@ -432,9 +432,9 @@ class Round4ToolRegistryAndClientTests(unittest.TestCase):
             self.assertEqual(g_res["format"], "markdown")
             self.assertIn("ADR-005", g_res["guide_markdown"])
 
-    def test_gemini_client_new_cli_subcommands_and_norm1000(self) -> None:
-        gc = _load_mod("gc_r4_cli", _GEMINI_CLIENT_PATH)
-        for fmt in ("gemini", "openapi", "mcp", "openai"):
+    def test_agent_client_new_cli_subcommands_and_norm1000(self) -> None:
+        gc = _load_mod("gc_r4_cli", _AGENT_CLIENT_PATH)
+        for fmt in ("functions", "openapi", "mcp", "openai"):
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = gc.main(["export-schema", "--format", fmt])
@@ -1490,7 +1490,7 @@ class Round4RelayLegacyGoalGateTests(unittest.IsolatedAsyncioTestCase):
         self._saved_env = dict(os.environ)
         os.environ.pop("CHAOS_ALLOW_LEGACY_GOAL", None)
         os.environ.pop("CHAOS_REQUIRE_E2EE_V2", None)
-        os.environ["GEMINI_API_KEY"] = "test-key"
+        os.environ["AGENT_API_KEY"] = "test-key"
         self.state = relay.RelayState(_TEST_SECRET)
         self.server = await asyncio.start_server(
             lambda r, w: relay.handle_client(self.state, r, w),
@@ -1506,7 +1506,7 @@ class Round4RelayLegacyGoalGateTests(unittest.IsolatedAsyncioTestCase):
         os.environ.update(self._saved_env)
 
     async def test_goal_and_drive_goal_disabled_by_default(self) -> None:
-        # /health accurately reports legacy_goal_enabled=False and gemini_configured=False
+        # /health accurately reports legacy_goal_enabled=False and agent_configured=False
         def _get_health() -> dict[str, Any]:
             req = urllib.request.Request(
                 f"{self.base_url}/health",
@@ -1517,7 +1517,7 @@ class Round4RelayLegacyGoalGateTests(unittest.IsolatedAsyncioTestCase):
 
         health = await asyncio.to_thread(_get_health)
         self.assertFalse(health["legacy_goal_enabled"])
-        self.assertFalse(health["gemini_configured"])
+        self.assertFalse(health["agent_configured"])
 
         # POST /goal fails closed with 403 LEGACY_GOAL_DISABLED
         code, body = await asyncio.to_thread(

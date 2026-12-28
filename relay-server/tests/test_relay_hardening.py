@@ -42,7 +42,7 @@ async def _open_authed_ws(
     secret: str,
     *,
     slot: str = "mobile",
-    nickname: str = "s25",
+    nickname: str = "phone",
     key_bytes: bytes = b"hardening-ws-key",
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     reader, writer = await asyncio.open_connection(host, port)
@@ -169,7 +169,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             _http_call,
             "POST",
             f"{self.base_url}/devices/heartbeat",
-            {"slot": "desktop", "nickname": "rog", "platform": "linux"},
+            {"slot": "desktop", "nickname": "workstation", "platform": "linux"},
         )
         self.assertEqual(code, 200)
         self.assertTrue(hb["online"])
@@ -184,7 +184,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(devs["devices"][1]["online"])
 
         c409, _ = await asyncio.to_thread(
-            _http_call, "POST", f"{self.base_url}/devices/rename", {"slot": "mobile", "new_nickname": "rog"}
+            _http_call, "POST", f"{self.base_url}/devices/rename", {"slot": "mobile", "new_nickname": "workstation"}
         )
         self.assertEqual(c409, 409)
         c200, _ = await asyncio.to_thread(
@@ -204,7 +204,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         await _wait_until(lambda: self.state.devices["mobile"]["last_seen_ms"] > prev_seen)
         _, devs_after = await asyncio.to_thread(_http_call, "GET", f"{self.base_url}/devices")
-        self.assertEqual(devs_after["devices"][1]["nickname"], "rog")
+        self.assertEqual(devs_after["devices"][1]["nickname"], "workstation")
         self.assertEqual(devs_after["devices"][1]["platform"], "linux")
 
         c_dd, _ = await asyncio.to_thread(
@@ -212,7 +212,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(c_dd, 200)
         _, hb_blocked = await asyncio.to_thread(
-            _http_call, "POST", f"{self.base_url}/devices/heartbeat", {"slot": "desktop", "nickname": "rog", "platform": "linux"}
+            _http_call, "POST", f"{self.base_url}/devices/heartbeat", {"slot": "desktop", "nickname": "workstation", "platform": "linux"}
         )
         self.assertTrue(hb_blocked["disconnected_by_user"])
         self.assertFalse(hb_blocked["online"])
@@ -330,7 +330,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_require_e2ee_v2_enforced_on_rpc_batch_and_goal(self) -> None:
         os.environ["CHAOS_REQUIRE_E2EE_V2"] = "1"
-        os.environ["GEMINI_API_KEY"] = "test-key"
+        os.environ["AGENT_API_KEY"] = "test-key"
         for path, body in (
             ("/rpc", {"cmd": "ping"}),
             ("/batch", {"steps": [{"cmd": "ping"}]}),
@@ -499,8 +499,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             await act_task
         self.assertEqual(len(self.state.pending), 0)
 
-        os.environ["GEMINI_API_KEY"] = "test-key"
-        with mock.patch.object(relay, "_call_gemini_generate_content", side_effect=RuntimeError("upstream 500")):
+        os.environ["AGENT_API_KEY"] = "test-key"
+        with mock.patch.object(relay, "_call_agent_generate_content", side_effect=RuntimeError("upstream 500")):
             c_502, b_502 = await asyncio.to_thread(
                 _http_call,
                 "POST",
@@ -544,7 +544,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "tap", "args": {"x": "oops", "y": 10}}}]}}]},
             {"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "finish_task", "args": {"summary": "recovered"}}}]}}]},
         ]
-        with mock.patch.object(relay, "_call_gemini_generate_content", side_effect=script):
+        with mock.patch.object(relay, "_call_agent_generate_content", side_effect=script):
             g_res = await relay.run_goal_loop(self.state, "test", "key", stop_bg_on_complete=False)
         self.assertTrue(g_res["ok"])
         self.assertEqual(g_res["summary"], "recovered")
@@ -869,7 +869,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "v": 3,
                 "version": "3.0",
                 "alg": "ECDSA-P256+AES-256-GCM",
-                "target_nickname": "s25",
+                "target_nickname": "phone",
                 "steps_sha256": env_lease["steps_sha256"],
                 "ciphertext_b64": "AAAA",
                 "sig_b64": "BBBB",
@@ -890,8 +890,8 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d_ig["error_code"], "CWE78_CMD_REJECTED")
         self.assertFalse(self.state.campaign_ledger.has_active_lease("r2-bad-ig"))
 
-        # M-7 live check: unbound goal lease returns 403 STEPS_DIGEST_MISMATCH even when Gemini configured
-        os.environ["GEMINI_API_KEY"] = "test-key"
+        # M-7 live check: unbound goal lease returns 403 STEPS_DIGEST_MISMATCH even when Agent configured
+        os.environ["AGENT_API_KEY"] = "test-key"
         c_gu_live, b_gu_live = await asyncio.to_thread(
             _http_call,
             "POST",
@@ -1036,7 +1036,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             f"{self.base_url}/devices/heartbeat",
             {
                 "slot": "desktop",
-                "nickname": "rog",
+                "nickname": "workstation",
                 "platform": "linux",
                 "readiness": {
                     "background_ready": True,
@@ -1061,7 +1061,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             f"{self.base_url}/devices/heartbeat",
             {
                 "slot": "desktop",
-                "nickname": "rog-other",
+                "nickname": "workstation-other",
                 "platform": "macos",
                 "readiness": {f"k{i:02d}": "a" * 256 for i in range(64)},
             },
@@ -1141,7 +1141,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             "v": 3,
             "version": "3.0",
             "alg": "ECDSA-P256+AES-256-GCM",
-            "target_nickname": "s25",
+            "target_nickname": "phone",
             "steps_sha256": p_lease["steps_sha256"],
             "ciphertext_b64": "AAAA",
             "sig_b64": "BBBB",
@@ -1250,7 +1250,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             f"{self.base_url}/devices/heartbeat",
             {
                 "slot": "desktop",
-                "nickname": "rog",
+                "nickname": "workstation",
                 "platform": "linux",
                 "readiness": {
                     "background_ready": True,
@@ -1280,7 +1280,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "devices": {
                     "desktop": {
                         "enrolled": True,
-                        "nickname": "rog",
+                        "nickname": "workstation",
                         "platform": "linux",
                         "capabilities": ["c" * 100],
                         "readiness": {"k_sk": sk_live, "ok_flag": True},
@@ -1347,7 +1347,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         )
 
         # (8) goal_preauth denied on APPROVE_ONCE / REPORT_ALL
-        os.environ["GEMINI_API_KEY"] = "test-key"
+        os.environ["AGENT_API_KEY"] = "test-key"
         r2, w2 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"t2-goal-ws-key-4")
         self._spawn_phone_echo(r2, w2, cmds)
         await _wait_until(self.state.is_mobile_online)
@@ -1488,7 +1488,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             "v": 3,
             "version": "3.0",
             "alg": "ECDSA-P256+AES-256-GCM",
-            "target_nickname": "s25",
+            "target_nickname": "phone",
             "steps_sha256": p_lease["steps_sha256"],
             "ciphertext_b64": "AAAA",
             "sig_b64": "BBBB",
@@ -1907,7 +1907,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(empty_doc["error_code"], "CWE78_CMD_REJECTED")
             # Drive goal_preauth denies APPROVE_ONCE / REPORT_ALL
             os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
-            os.environ["GEMINI_API_KEY"] = "test-key"
+            os.environ["AGENT_API_KEY"] = "test-key"
             for ph in ("APPROVE_ONCE", "REPORT_ALL"):
                 g_text = f"inspect {ph}"
                 g_lease = _make_test_campaign_lease(f"drv-gp-{ph.lower()}", [{"cmd": "goal", "goal": g_text}], now_ms=self.fake_now_ms)
@@ -1977,7 +1977,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_issue65_terminal_wave_releases_session_and_preserves_replay(self) -> None:
         r_desk, w_desk = await _open_authed_ws(
-            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="rog", key_bytes=b"issue65-desk-key"
+            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="workstation", key_bytes=b"issue65-desk-key"
         )
         desk_cmds: list[dict[str, Any]] = []
 
@@ -2010,7 +2010,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "v": 3,
                 "version": "3.0",
                 "alg": "ECDSA-P256+AES-256-GCM",
-                "target_nickname": "rog",
+                "target_nickname": "workstation",
                 "target_slot": "desktop",
                 "session_id": "default",
                 "steps_sha256": lease["steps_sha256"],
@@ -2170,7 +2170,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         # 2. Exact concurrency race over HTTP /batch: W0 registers, W1 registers & queues on lock,
         # W0 returns pre-dispatch disconnect -> session stays locked to C1, C2 gets 409, W1 completes -> unlocks
         r_desk, w_desk = await _open_authed_ws(
-            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="rog", key_bytes=b"b1-desk-key-16bt"
+            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="workstation", key_bytes=b"b1-desk-key-16bt"
         )
         self._tasks.append(asyncio.create_task(self._consume_ws_close_only(r_desk)))
         await _wait_until(self.state.is_desktop_ws_online)
@@ -2180,7 +2180,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "v": 3,
                 "version": "3.0",
                 "alg": "ECDSA-P256+AES-256-GCM",
-                "target_nickname": "rog",
+                "target_nickname": "workstation",
                 "target_slot": "desktop",
                 "session_id": "default",
                 "steps_sha256": lease["steps_sha256"],
@@ -2262,9 +2262,9 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_b3_drive_plaintext_lease_confirmation_complete_and_disconnect(self) -> None:
         os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
-        os.environ["GEMINI_API_KEY"] = "test-gemini-key"
+        os.environ["AGENT_API_KEY"] = "test-agent-key"
         r_ph, w_ph = await _open_authed_ws(
-            "127.0.0.1", self.port, TEST_SECRET, slot="mobile", nickname="s25", key_bytes=b"b3-phone-key16bt"
+            "127.0.0.1", self.port, TEST_SECRET, slot="mobile", nickname="phone", key_bytes=b"b3-phone-key16bt"
         )
         self._tasks.append(asyncio.create_task(self._consume_ws_close_only(r_ph)))
         await _wait_until(self.state.is_mobile_online)
@@ -2329,7 +2329,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         ledger = self.state.passthrough_campaign_ledger
 
         r_desk, w_desk = await _open_authed_ws(
-            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="rog", key_bytes=b"advr2-desk-16byt"
+            "127.0.0.1", self.port, TEST_SECRET, slot="desktop", nickname="workstation", key_bytes=b"advr2-desk-16byt"
         )
         self._tasks.append(asyncio.create_task(self._consume_ws_close_only(r_desk)))
         await _wait_until(self.state.is_desktop_ws_online)
@@ -2339,7 +2339,7 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "v": 3,
                 "version": "3.0",
                 "alg": "ECDSA-P256+AES-256-GCM",
-                "target_nickname": "rog",
+                "target_nickname": "workstation",
                 "target_slot": "desktop",
                 "session_id": sid,
                 "steps_sha256": lease["steps_sha256"],

@@ -42,8 +42,12 @@ _OTP_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 _SAFE_SECRET_ID_RE = re.compile(r"vault:[a-z0-9][a-z0-9._/-]{1,63}\Z")
-_DEVICE_ID_RE = re.compile(r"dev-(?:android|linux|macos|windows|ios_planned)-[0-9a-f]{12}\Z")
+_DEVICE_ID_RE = re.compile(r"dev-(?:android|ios|linux|macos|windows|ios_planned)-[0-9a-f]{12}\Z")
 _NICKNAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,31}\Z")
+_FORBIDDEN_PERSONAL_NICK_RE = re.compile(
+    r"(?:^|[_-])(?:" + "s" + "25|" + "sm-s" + r"9[0-9a-z]*|" + "r" + "og|" + "ga" + r"401[0-9a-z]*|" + "zeph" + r"yrus)(?:$|[_-])",
+    re.IGNORECASE,
+)
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TRANSFER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 _ALLOWED_ORIGIN_SCHEMES = frozenset({"http", "https"})
@@ -270,10 +274,10 @@ def build_chaos_terminal_handoff_intent(
         raise FleetSyncPlaneError("ERR_INVALID_TERMINAL_HANDOFF", f"Invalid device_id: {target_device_id!r}")
     if (
         not isinstance(target_nickname, str)
-        or target_nickname == "s25"
         or not _NICKNAME_RE.fullmatch(target_nickname)
+        or _FORBIDDEN_PERSONAL_NICK_RE.search(target_nickname)
     ):
-        raise FleetSyncPlaneError("ERR_INVALID_TERMINAL_HANDOFF", "Valid non-s25 nickname required")
+        raise FleetSyncPlaneError("ERR_INVALID_TERMINAL_HANDOFF", "Valid neutral device nickname required")
     if not isinstance(spki_sha256, str) or not _HEX64_RE.fullmatch(spki_sha256):
         raise FleetSyncPlaneError("ERR_INVALID_TERMINAL_HANDOFF", "Valid 64-lowercase-hex SPKI required")
     if not _is_strict_int(generation_epoch) or generation_epoch <= 0:

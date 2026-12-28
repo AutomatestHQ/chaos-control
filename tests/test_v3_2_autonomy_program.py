@@ -10,7 +10,7 @@ Covers:
                   restore_token + libei fallback, secret-free readiness in bridge/relay/CLI.
   - Wave 4 (#11): Synced Python + pure-JDK-17 Java allowlists, per-step preconditions, generation_epoch
                   takeover invalidation, idempotent=false UNKNOWN_NO_RETRY, on_fail=skip_and_record,
-                  and 3-layer Gemini observation (6-clock clocks_ms, changed_nodes, masked SoM).
+                  and 3-layer Agent observation (6-clock clocks_ms, changed_nodes, masked SoM).
 """
 
 from __future__ import annotations
@@ -140,7 +140,7 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
                     }
 
                 exe = bridge_mod.DesktopBatchExecutor(
-                    nickname="rog",
+                    nickname="workstation",
                     device_spki_sha256="a" * 64,
                     allowed_workspace_roots=[td],
                     platform_name=plat,
@@ -175,7 +175,7 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
 
                 # Without an available backend runner/binary, never silently return ok: True
                 unavail_exe = bridge_mod.DesktopBatchExecutor(
-                    nickname="rog",
+                    nickname="workstation",
                     device_spki_sha256="a" * 64,
                     allowed_workspace_roots=[td],
                     platform_name=plat,
@@ -223,7 +223,7 @@ class Wave3DesktopV32AutonomyTests(unittest.TestCase):
             dev_spki_b64 = vault["owner_pub_spki_b64"]
             reg.enroll_device(
                 slot="desktop",
-                nickname="rog",
+                nickname="workstation",
                 platform="linux",
                 device_spki_b64=dev_spki_b64,
             )
@@ -301,7 +301,7 @@ class Wave4ProtocolV32AndPureJdk17Tests(unittest.TestCase):
         self.assertIn(cc.UNKNOWN_NO_RETRY, reasons)
         self.assertTrue(all(f["action"] == "SKIPPED_LEFT_UNTOUCHED" for f in findings))
 
-    def test_07_three_layer_gemini_observation_6_clocks_diff_and_masked_som(self) -> None:
+    def test_07_three_layer_agent_observation_6_clocks_diff_and_masked_som(self) -> None:
         prev = [{"ref": "@n1", "text": "Inbox", "bounds": [0, 0, 100, 40]}]
         curr = [
             {"ref": "@n1", "text": "Inbox", "bounds": [0, 0, 100, 40]},
@@ -575,7 +575,7 @@ public final class V32ParityHarness {
             unleased_env = cc.seal_task_envelope_v3(
                 valid_waves_task,
                 vault,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 batch_preauthorized=True,
@@ -589,7 +589,7 @@ public final class V32ParityHarness {
                     vault["e2ee_master_key"],
                     vault["owner_hash"],
                     cc.BoundedReplayCache(),
-                    expected_target_nickname="rog",
+                    expected_target_nickname="workstation",
                     expected_target_slot="desktop",
                     expected_device_spki_sha256=dev_spki,
                     now_ms=now_ms,
@@ -599,7 +599,7 @@ public final class V32ParityHarness {
             lease = runner.seal_lease(
                 valid_waves_task,
                 campaign_id="camp-waves-ok",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 owner_kid=vault["kid"],
@@ -608,7 +608,7 @@ public final class V32ParityHarness {
             leased_env = cc.seal_task_envelope_v3(
                 valid_waves_task,
                 vault,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 campaign_lease=lease,
@@ -616,7 +616,7 @@ public final class V32ParityHarness {
                 now_ms=now_ms,
             )
             exe = bridge_mod.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256=dev_spki,
                 allowed_workspace_roots=[td],
                 platform_name="linux",
@@ -650,7 +650,7 @@ public final class V32ParityHarness {
             oob_lease = campaign_runner.CampaignRunner().seal_lease(
                 oob_waves_task,
                 campaign_id="camp-waves-oob",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 owner_kid=vault["kid"],
@@ -660,7 +660,7 @@ public final class V32ParityHarness {
             oob_env = cc.seal_task_envelope_v3(
                 oob_waves_task,
                 vault,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 campaign_lease=oob_lease,
@@ -899,7 +899,7 @@ public final class V32ParityHarness {
             try:
                 body = json.dumps({
                     "slot": "desktop",
-                    "nickname": "rog",
+                    "nickname": "workstation",
                     "platform": "linux",
                     "readiness": {
                         "background_ready": True,
@@ -1175,7 +1175,7 @@ public final class V32ParityHarness {
             bypass_env = _raw_seal_v3(
                 vault,
                 bypass_task,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_spki=dev_spki,
                 steps_sha=cc.compute_steps_sha256({"steps": [{"cmd": "ping"}]}),
@@ -1191,7 +1191,7 @@ public final class V32ParityHarness {
                     vault["e2ee_master_key"],
                     vault["owner_hash"],
                     cc.BoundedReplayCache(),
-                    expected_target_nickname="rog",
+                    expected_target_nickname="workstation",
                     expected_target_slot="desktop",
                     expected_device_spki_sha256=dev_spki,
                     now_ms=now_ms,
@@ -1201,7 +1201,7 @@ public final class V32ParityHarness {
             # F10: Desktop waves[] approved_items=None, non-ASCII digest, unconditional stop_bg
             seen_cmds: list[str] = []
             desk_exe = bridge_mod.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256=dev_spki,
                 allowed_workspace_roots=[td],
                 platform_name="linux",
@@ -1216,7 +1216,7 @@ public final class V32ParityHarness {
             w_none_lease = runner.seal_lease(
                 w_none_task,
                 campaign_id="camp-f10-none",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 owner_kid=vault["kid"],
@@ -1225,7 +1225,7 @@ public final class V32ParityHarness {
             w_none_env = cc.seal_task_envelope_v3(
                 w_none_task,
                 vault,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 campaign_lease=w_none_lease,
@@ -1249,7 +1249,7 @@ public final class V32ParityHarness {
             ig_lease = runner.seal_lease(
                 ig_task,
                 campaign_id="camp-f10-ig",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 owner_kid=vault["kid"],
@@ -1258,7 +1258,7 @@ public final class V32ParityHarness {
             ig_env = cc.seal_task_envelope_v3(
                 ig_task,
                 vault,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 campaign_lease=ig_lease,
@@ -1278,7 +1278,7 @@ public final class V32ParityHarness {
             bad_digest_lease = campaign_runner.CampaignRunner().seal_lease(
                 w_none_task,
                 campaign_id="camp-f10-bad-dig",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 owner_kid=vault["kid"],
@@ -1302,7 +1302,7 @@ public final class V32ParityHarness {
             cli_lease = runner.seal_lease(
                 cli_plan,
                 campaign_id="camp-f9-cli",
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 owner_kid=vault["kid"],
@@ -1336,20 +1336,20 @@ public final class V32ParityHarness {
                 f1_waves = {"waves": [{"wave_index": 0, "steps": [{"cmd": "ping"}]}]}
                 f1_ig = {"item_groups": [{"item_id": "g1", "steps": [{"cmd": "ping"}]}]}
                 f1_w_lease = runner.seal_lease(
-                    f1_waves, campaign_id="camp-java-f1", target_nickname="s25", target_slot="mobile",
+                    f1_waves, campaign_id="camp-java-f1", target_nickname="phone", target_slot="mobile",
                     target_device_spki_sha256=dev_spki, owner_kid=vault["kid"], now_ms=now_ms,
                 )
                 f1_ig_lease = campaign_runner.CampaignRunner().seal_lease(
-                    f1_ig, campaign_id="camp-java-f1", target_nickname="s25", target_slot="mobile",
+                    f1_ig, campaign_id="camp-java-f1", target_nickname="phone", target_slot="mobile",
                     target_device_spki_sha256=dev_spki, owner_kid=vault["kid"], now_ms=now_ms,
                 )
                 f1_waves_env = cc.seal_task_envelope_v3(
-                    f1_waves, vault, target_nickname="s25", target_slot="mobile",
+                    f1_waves, vault, target_nickname="phone", target_slot="mobile",
                     target_device_spki_sha256=dev_spki, campaign_lease=f1_w_lease, seq=1,
                     session_id="s-f1", strict_cmd_check=True, now_ms=now_ms,
                 )
                 f1_ig_env = cc.seal_task_envelope_v3(
-                    f1_ig, vault, target_nickname="s25", target_slot="mobile",
+                    f1_ig, vault, target_nickname="phone", target_slot="mobile",
                     target_device_spki_sha256=dev_spki, campaign_lease=f1_ig_lease, seq=1,
                     session_id="s-f1", strict_cmd_check=True, now_ms=now_ms,
                 )
@@ -1366,7 +1366,7 @@ public final class V32ParityHarness {
                         _raw_seal_v3(
                             vault,
                             f1_ig,
-                            target_nickname="s25",
+                            target_nickname="phone",
                             target_slot="mobile",
                             target_spki=dev_spki,
                             steps_sha=cc.compute_steps_sha256(f1_ig),
@@ -1387,7 +1387,7 @@ public final class V32ParityHarness {
                         _raw_seal_v3(
                             vault,
                             f1_ig,
-                            target_nickname="s25",
+                            target_nickname="phone",
                             target_slot="mobile",
                             target_spki=dev_spki,
                             steps_sha=cc.compute_steps_sha256(f1_ig),
@@ -1400,32 +1400,32 @@ public final class V32ParityHarness {
                     )
                 r5_lease_envs = [
                     ("TTL_WINDOW_INVALID", _raw_seal_v3(
-                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        vault, f1_ig, target_nickname="phone", target_slot="mobile", target_spki=dev_spki,
                         steps_sha=cc.compute_steps_sha256(f1_ig), lease_wire=f5_base_lease,
                         batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=40, session_id="s-r5-0",
                         issued_ms=-5, expires_ms=1000,
                     )),
                     ("TTL_WINDOW_INVALID", _raw_seal_v3(
-                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        vault, f1_ig, target_nickname="phone", target_slot="mobile", target_spki=dev_spki,
                         steps_sha=cc.compute_steps_sha256(f1_ig),
                         lease_wire={**f5_base_lease, "issued_at_ms": now_ms, "expires_at_ms": now_ms + 30_000},
                         batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=41, session_id="s-r5-1",
                         issued_ms=now_ms, expires_ms=now_ms + 60_000,
                     )),
                     ("CAMPAIGN_LEASE_INVALID", _raw_seal_v3(
-                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        vault, f1_ig, target_nickname="phone", target_slot="mobile", target_spki=dev_spki,
                         steps_sha=cc.compute_steps_sha256(f1_ig),
                         lease_wire={k: v for k, v in f5_base_lease.items() if k != "expires_at_ms"},
                         batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=42, session_id="s-r5-2",
                     )),
                     ("CAMPAIGN_LEASE_INVALID", _raw_seal_v3(
-                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        vault, f1_ig, target_nickname="phone", target_slot="mobile", target_spki=dev_spki,
                         steps_sha=cc.compute_steps_sha256(f1_ig),
                         lease_wire={**f5_base_lease, "expires_at_ms": str(now_ms + 60_000)},
                         batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=43, session_id="s-r5-3",
                     )),
                     ("TTL_WINDOW_INVALID", _raw_seal_v3(
-                        vault, f1_ig, target_nickname="s25", target_slot="mobile", target_spki=dev_spki,
+                        vault, f1_ig, target_nickname="phone", target_slot="mobile", target_spki=dev_spki,
                         steps_sha=cc.compute_steps_sha256(f1_ig),
                         lease_wire={**f5_base_lease, "issued_at_ms": now_ms + 5_000, "expires_at_ms": now_ms + 65_000},
                         batch_preauthorized=True, phase="EXECUTE_SILENTLY", seq=44, session_id="s-r5-4",
@@ -1523,8 +1523,8 @@ public final class R2RegressionHarness {{
         String wavesEnv = Files.readString(Paths.get(dir, "f1_waves.json"), StandardCharsets.UTF_8);
         String igEnv = Files.readString(Paths.get(dir, "f1_ig.json"), StandardCharsets.UTF_8);
         expectThrows("F1 waves[]", "UNSUPPORTED_CONTAINER", () ->
-                v.verifyAndOpenV3Json(wavesEnv, e2eeKey, "s25", devSpki, nowMs));
-        String opened = v.verifyAndOpenV3Json(igEnv, e2eeKey, "s25", devSpki, nowMs);
+                v.verifyAndOpenV3Json(wavesEnv, e2eeKey, "phone", devSpki, nowMs));
+        String opened = v.verifyAndOpenV3Json(igEnv, e2eeKey, "phone", devSpki, nowMs);
         if (!opened.contains("item_groups")) {{
             throw new AssertionError("F1 follow-up item_groups[] failed: " + opened);
         }}
@@ -1564,7 +1564,7 @@ public final class R2RegressionHarness {{
         for (int i = 0; i < 4; i++) {{
             String f5Env = Files.readString(Paths.get(dir, "f5_" + i + ".json"), StandardCharsets.UTF_8);
             expectThrows("F5 lease " + i, "CAMPAIGN_LEASE_INVALID", () ->
-                    v.verifyAndOpenV3Json(f5Env, e2eeKey, "s25", devSpki, nowMs));
+                    v.verifyAndOpenV3Json(f5Env, e2eeKey, "phone", devSpki, nowMs));
         }}
 
         // F14: isLauncherPackage matches OEM/AOSP launchers and rejects non-launchers
@@ -1586,13 +1586,13 @@ public final class R2RegressionHarness {{
         for (int i = 0; i < 2; i++) {{
             String ttlEnv = Files.readString(Paths.get(dir, "r3_ttl_" + i + ".json"), StandardCharsets.UTF_8);
             expectThrows("R3 #2 ttl " + i, "TTL_WINDOW_INVALID", () ->
-                    v.verifyAndOpenV3Json(ttlEnv, e2eeKey, "s25", devSpki, nowMs));
+                    v.verifyAndOpenV3Json(ttlEnv, e2eeKey, "phone", devSpki, nowMs));
         }}
         for (int i = 0; i < 5; i++) {{
             String r5Env = Files.readString(Paths.get(dir, "r5_lease_" + i + ".json"), StandardCharsets.UTF_8);
             String r5Code = Files.readString(Paths.get(dir, "r5_lease_" + i + ".code"), StandardCharsets.UTF_8).trim();
             expectThrows("R5 lease " + i, r5Code, () ->
-                    v.verifyAndOpenV3Json(r5Env, e2eeKey, "s25", devSpki, nowMs));
+                    v.verifyAndOpenV3Json(r5Env, e2eeKey, "phone", devSpki, nowMs));
         }}
 
         // R3 #4: executeItemGroups recovery_nav rejects malformed swipe and accepts finite integral swipe
@@ -1750,7 +1750,7 @@ public final class R2RegressionHarness {{
                 # F12: extended _sanitize_readiness checks (benign fields survive; secrets & non-bool restore_token_present dropped)
                 st_hb, _ = await asyncio.to_thread(_post, "/devices/heartbeat", {
                     "slot": "desktop",
-                    "nickname": "rog",
+                    "nickname": "workstation",
                     "platform": "linux",
                     "readiness": {
                         "background_ready": True,
@@ -1779,7 +1779,7 @@ public final class R2RegressionHarness {{
                 big_readiness = {f"k{i:02d}": "a" * 256 for i in range(64)}
                 st_big, b_big = await asyncio.to_thread(_post, "/devices/heartbeat", {
                     "slot": "desktop",
-                    "nickname": "rog-overwritten",
+                    "nickname": "workstation-overwritten",
                     "platform": "macos",
                     "device_id": "bad-dev",
                     "override": True,
@@ -1789,7 +1789,7 @@ public final class R2RegressionHarness {{
 
                 st_hb_str, _ = await asyncio.to_thread(_post, "/devices/heartbeat", {
                     "slot": "desktop",
-                    "nickname": "rog",
+                    "nickname": "workstation",
                     "platform": "linux",
                     "readiness": {"restore_token_present": "yes"},
                 })
@@ -1902,7 +1902,7 @@ public final class R2RegressionHarness {{
                 ("item_groups", {"item_groups": [{"item_id": "g1", "steps": [{"cmd": "ping"}]}]}),
             ):
                 desk_exe = bridge_mod.DesktopBatchExecutor(
-                    nickname="rog",
+                    nickname="workstation",
                     device_spki_sha256=dev_spki,
                     allowed_workspace_roots=[td],
                     platform_name="linux",
@@ -1914,7 +1914,7 @@ public final class R2RegressionHarness {{
                 lease = runner.seal_lease(
                     task_dict,
                     campaign_id=f"camp-r3-stop-{label}",
-                    target_nickname="rog",
+                    target_nickname="workstation",
                     target_slot="desktop",
                     target_device_spki_sha256=dev_spki,
                     owner_kid=vault["kid"],
@@ -1923,7 +1923,7 @@ public final class R2RegressionHarness {{
                 env = cc.seal_task_envelope_v3(
                     task_dict,
                     vault,
-                    target_nickname="rog",
+                    target_nickname="workstation",
                     target_slot="desktop",
                     target_device_spki_sha256=dev_spki,
                     campaign_lease=lease,
@@ -1952,7 +1952,7 @@ public final class R2RegressionHarness {{
                 alg=cc.ENVELOPE_ALG,
                 kid=str(vault["kid"]).lower(),
                 owner_hash=str(vault["owner_hash"]).lower(),
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 batch_preauthorized=False,
@@ -1966,7 +1966,7 @@ public final class R2RegressionHarness {{
                 phase="EXECUTE_SILENTLY",
                 campaign_lease=None,
             )
-            key = cc._derive_envelope_aes_key_v3(cc._coerce_e2ee_key(vault["e2ee_master_key"]), nonce, "rog", tid)
+            key = cc._derive_envelope_aes_key_v3(cc._coerce_e2ee_key(vault["e2ee_master_key"]), nonce, "workstation", tid)
             pt = json.dumps(scroll_task, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             ct, tag = cc.aes256_gcm_encrypt(key, iv, pt, aad)
             sig = cc.ecdsa_p256_sign(str(vault["signing_priv_pem"]), cc._build_signature_transcript_v3(aad, iv, ct, tag))
@@ -1976,7 +1976,7 @@ public final class R2RegressionHarness {{
                 "alg": cc.ENVELOPE_ALG,
                 "kid": str(vault["kid"]).lower(),
                 "owner_hash": str(vault["owner_hash"]).lower(),
-                "target_nickname": "rog",
+                "target_nickname": "workstation",
                 "target_slot": "desktop",
                 "target_device_spki_sha256": dev_spki,
                 "batch_preauthorized": False,
@@ -2001,7 +2001,7 @@ public final class R2RegressionHarness {{
                 vault["e2ee_master_key"],
                 vault["owner_hash"],
                 cc.BoundedReplayCache(),
-                expected_target_nickname="rog",
+                expected_target_nickname="workstation",
                 expected_target_slot="desktop",
                 expected_device_spki_sha256=dev_spki,
                 now_ms=now_ms,
@@ -3006,7 +3006,7 @@ class Cycle1BugfixTests(unittest.TestCase):
                 env = cc.seal_task_envelope_v3(
                     task,
                     vault,
-                    target_nickname="rog",
+                    target_nickname="workstation",
                     target_slot="desktop",
                     target_device_spki_sha256=desk_spki,
                     batch_preauthorized=True,
@@ -3015,7 +3015,7 @@ class Cycle1BugfixTests(unittest.TestCase):
                     ttl_ms=60_000,
                 )
                 ex = smb.DesktopBatchExecutor(
-                    nickname="rog",
+                    nickname="workstation",
                     device_spki_sha256=desk_spki,
                     allowed_workspace_roots=[td],
                     mock_backend=True,

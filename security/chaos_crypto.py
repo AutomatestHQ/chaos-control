@@ -917,7 +917,7 @@ def derive_owner_identity_lock(
     iterations: int = PBKDF2_ITERATIONS,
 ) -> dict[str, Any]:
     """
-    Stretch normalized owner Google account identifier with PBKDF2-HMAC-SHA256
+    Stretch normalized owner OIDC account identifier with PBKDF2-HMAC-SHA256
     (>=210,000 iterations, 256-bit CSPRNG salt). Stores ZERO raw email/PII.
     """
     if iterations < 210_000:
@@ -1729,6 +1729,9 @@ MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
     "session.open",
     "start_bg",
     "stop_bg",
+    "stream.frame",
+    "stream.status",
+    "stream.stop",
     "swipe",
     "tree",
     "ui.assert_header",
@@ -1760,9 +1763,14 @@ DESKTOP_READONLY_EXTRA_OPS: frozenset[str] = frozenset({
     "desktop.reconcile_fingerprint",
     "desktop.window_list",
     "github.repo_metadata",
+    "mirror.frame",
+    "mirror.status",
+    "mirror.stop",
     "shaft.describe_tool",
     "shaft.find_tools",
     "shaft.list_toolsets",
+    "terminal.capture",
+    "terminal.state",
 })
 
 PHASE0_READONLY_OPS: frozenset[str] = MOBILE_PHASE0_READONLY_OPS | DESKTOP_READONLY_EXTRA_OPS
@@ -1796,12 +1804,19 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "keyevent",
     "long_press",
     "memfs.recompile",
+    "mirror.input",
+    "mirror.start",
     "otel.loop_halt",
     "overlay.annotate",
     "shaft.call_tool",
     "shell",
+    "stream.input",
+    "stream.start",
     "subordinate.cancel",
     "tap",
+    "terminal.close",
+    "terminal.launch_headed",
+    "terminal.send",
     "type",
     "ui.double_tap",
     "ui.drag",
@@ -1842,6 +1857,11 @@ SHARED_V3_COMMANDS: frozenset[str] = frozenset({
     "session.open",
     "start_bg",
     "stop_bg",
+    "stream.frame",
+    "stream.input",
+    "stream.start",
+    "stream.status",
+    "stream.stop",
     "swipe",
     "tap",
     "tree",
@@ -1903,6 +1923,11 @@ DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
     "github.issue_batch",
     "github.repo_metadata",
     "memfs.recompile",
+    "mirror.frame",
+    "mirror.input",
+    "mirror.start",
+    "mirror.status",
+    "mirror.stop",
     "otel.loop_halt",
     "overlay.annotate",
     "shaft.call_tool",
@@ -1910,6 +1935,11 @@ DESKTOP_ONLY_V3_COMMANDS: frozenset[str] = frozenset({
     "shaft.find_tools",
     "shaft.list_toolsets",
     "subordinate.cancel",
+    "terminal.capture",
+    "terminal.close",
+    "terminal.launch_headed",
+    "terminal.send",
+    "terminal.state",
     "vault.enter_pin",
     "vault.fill",
     "workspace.shadow_restore",
@@ -3722,7 +3752,7 @@ def build_three_layer_observation(
     som_boxes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
-    Construct the ChaosControl v3.2 3-layer Gemini observation payload:
+    Construct the ChaosControl v3.2 3-layer Agent observation payload:
       - Layer 1: `device_state` + 6-clock `clocks_ms` telemetry
       - Layer 2: `@n1..@nK` password-scrubbed nodes + `changed_nodes` diff vs `prev_nodes`
       - Layer 3: `som_masked` Set-of-Mark boxes with `exclude_packages` redacted

@@ -13,7 +13,7 @@ services:
         sync: false
       # Optional / opt-in: only needed for plaintext /goal LLM planning.
       # Blind E2EE /rpc, /batch, /ws, and Drive queue work without it.
-      - key: GEMINI_API_KEY
+      - key: AGENT_API_KEY
         sync: false
       - key: GDRIVE_CLIENT_ID
         sync: false

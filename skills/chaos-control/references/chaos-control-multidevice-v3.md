@@ -54,7 +54,7 @@ Wayland Portal `restore_token` is stored in `0600` via `WaylandPortalTokenStore`
 To execute `desktop` or `mobile` tasks from sandboxed cloud-VM assistants without triggering host-sandbox `POLICY_DECISION_DENY` blocks or mid-run confirmation popups:
 
 1. **Avoid inline network/destructive shell calls:** Do not embed outbound HTTPS calls, URLs, network/cookie strings, or `rm -f` inside inline bash commands.
-2. **Seal purely offline:** Use `gemini-client/offline_drive_sealer.py` (zero network imports: no `socket`, `ssl`, `http`, `urllib`, `requests`, `httpx`, `aiohttp`, or `websocket`) via `build_live_shaft_batch(...)` and `seal_drive_queue_task(...)`, which delegate to:
+2. **Seal purely offline:** Use `agent-client/offline_drive_sealer.py` (zero network imports: no `socket`, `ssl`, `http`, `urllib`, `requests`, `httpx`, `aiohttp`, or `websocket`) via `build_live_shaft_batch(...)` and `seal_drive_queue_task(...)`, which delegate to:
    ```python
    envelope = seal_task_envelope_v3(
        inner_task,

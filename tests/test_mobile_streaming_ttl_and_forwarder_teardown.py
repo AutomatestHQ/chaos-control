@@ -25,7 +25,7 @@ from core.mobile_streaming import (
 class MobileStreamingTests(unittest.TestCase):
     def test_pin_slot_ttl_and_teardown(self) -> None:
         pin = pin_device(
-            {"device_model_codename": "s25", "sdk_int": 36, "display_group_isolated": True}
+            {"device_model_codename": "phone", "sdk_int": 36, "display_group_isolated": True}
         )
         with self.assertRaises(MobileStreamingError) as ctx:
             pin_device({"device_model_codename": "unknown", "sdk_int": 36, "display_group_isolated": True})

@@ -40,7 +40,7 @@ import javax.crypto.spec.SecretKeySpec;
  *      owner-counter-signed pairing acknowledgement (`ChaosZeroPcPairAck-v3`).
  *   2. RFC 7636 OAuth 2.0 PKCE (`S256`) 256-bit `code_verifier` / `code_challenge` + strict
  *      `https://www.googleapis.com/auth/drive.file` single-scope enforcement (rejecting full `drive`).
- *   3. Single-owner Google Drive folder metadata firewall (`shared == false && ownedByMe == true`).
+ *   3. Single-owner cloud Drive folder metadata firewall (`shared == false && ownedByMe == true`).
  *   4. Android 11+ (API 30+) Wireless Debugging elevation tracker restricted strictly to loopback
  *      (`127.0.0.1` / `::1`) without requiring a PC USB cable.
  */
@@ -398,7 +398,7 @@ public final class ZeroPcPairingManager {
             if (DRIVE_FILE_SCOPE.equals(tok)) {
                 hasDriveFile = true;
             } else if ("openid".equals(tok)) {
-                // Non-Drive minimal OIDC marker allowed if returned by Google token endpoint
+                // Non-Drive minimal OIDC marker allowed if returned by OIDC token endpoint
             } else {
                 throw new SecurityException(
                         "OAUTH_SCOPE_FORBIDDEN: excessive or disallowed OAuth scope '" + tok + "'");
@@ -410,7 +410,7 @@ public final class ZeroPcPairingManager {
     }
 
     /**
-     * Enforce Single-Owner Google Drive folder isolation (`shared == false && ownedByMe == true`).
+     * Enforce Single-Owner cloud Drive folder isolation (`shared == false && ownedByMe == true`).
      */
     @SuppressWarnings("unchecked")
     public static void assertDriveFolderSingleOwner(String driveFolderMetaJson) {

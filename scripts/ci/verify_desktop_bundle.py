@@ -61,7 +61,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/timeout_reconcile.py",
     "core/surface_leases.py",
     "security/jws_bundle.py",
-    "gemini-client/offline_drive_sealer.py",
+    "agent-client/offline_drive_sealer.py",
     "core/entitlements.py",
     "core/mobile_streaming.py",
     "core/permission_subset.py",
@@ -142,6 +142,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/voice_worker_and_mcp_guard.py",
     "core/codegraph_phase0_guard.py",
     "core/apple_tier1_client_contract.py",
+    "core/headed_terminal_launcher.py",
     "core/ios_replaykit_and_guide_hud_guard.py",
     "desktop-agent/macos_host_parity_contract.py",
     "desktop-agent/ios_wireless_xpc_and_zeromac_ci_contract.py",
@@ -163,7 +164,7 @@ BUNDLE_DIRS: tuple[str, ...] = (
     "desktop-agent",
     "relay-server",
     "docs",
-    "gemini-client",
+    "agent-client",
     "skills",
 )
 

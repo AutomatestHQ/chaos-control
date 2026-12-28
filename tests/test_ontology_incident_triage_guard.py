@@ -20,7 +20,7 @@ class TestOntologyIncidentTriageGuard(unittest.TestCase):
         with self.assertRaises(ValueError):
             guard.IncidentGraphTriageLease("lb", 1000, approvals_used=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            guard.IncidentGraphTriageLease("lv", 1000, max_vram_mib=guard.ROG_MAX_VRAM_MIB + 1)
+            guard.IncidentGraphTriageLease("lv", 1000, max_vram_mib=guard.WORKSTATION_MAX_VRAM_MIB + 1)
         with self.assertRaisesRegex(guard.RemediationFirewallError, "PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN"):
             guard.IncidentGraphTriageLease("l2", 1000, allow_remediation_exec=True)
 

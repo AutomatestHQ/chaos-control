@@ -298,7 +298,7 @@ class LegacyV1MigrationTests(unittest.TestCase):
                     rc_pre = sealer_cli.main([
                         "enroll-desktop",
                         "--nickname",
-                        "rog",
+                        "workstation",
                         "--platform",
                         "linux",
                         "--secrets-dir",
@@ -312,7 +312,7 @@ class LegacyV1MigrationTests(unittest.TestCase):
                 self.assertTrue(pre_doc["legacy_v1_detected"]["detected"])
                 self.assertTrue(manifest_out.is_file())
                 self.assertIn("NoNewPrivileges=true", manifest_out.read_text(encoding="utf-8"))
-                self.assertTrue((sec_a / "desktop_rog_pub.spki.b64").is_file())
+                self.assertTrue((sec_a / "desktop_workstation_pub.spki.b64").is_file())
                 self.assertTrue(relay_unit.exists())
 
                 # Now with --reconnect --migrate-legacy: legacy units/dir removed, terminal/secrets preserved
@@ -321,7 +321,7 @@ class LegacyV1MigrationTests(unittest.TestCase):
                     rc_mig = sealer_cli.main([
                         "enroll-desktop",
                         "--nickname",
-                        "rog",
+                        "workstation",
                         "--platform",
                         "linux",
                         "--reconnect",
@@ -359,7 +359,7 @@ class LegacyV1MigrationTests(unittest.TestCase):
                     rc_mig_only = sealer_cli.main([
                         "enroll-desktop",
                         "--nickname",
-                        "rog",
+                        "workstation",
                         "--platform",
                         "linux",
                         "--migrate-legacy",
@@ -381,7 +381,7 @@ class LegacyV1MigrationTests(unittest.TestCase):
                     rc_inst_only = sealer_cli.main([
                         "enroll-desktop",
                         "--nickname",
-                        "rog",
+                        "workstation",
                         "--platform",
                         "linux",
                         "--install-service",
@@ -407,13 +407,13 @@ class DoctorDiagnosticsTests(unittest.TestCase):
         ws_root = tmp / "ws"
 
         sec_dir.mkdir(parents=True, mode=0o700)
-        (bus_root / "queue" / "rog").mkdir(parents=True, mode=0o700)
-        (bus_root / "results" / "rog").mkdir(parents=True, mode=0o700)
+        (bus_root / "queue" / "workstation").mkdir(parents=True, mode=0o700)
+        (bus_root / "results" / "workstation").mkdir(parents=True, mode=0o700)
         os.chmod(bus_root, 0o700)
         os.chmod(bus_root / "queue", 0o700)
         os.chmod(bus_root / "results", 0o700)
-        os.chmod(bus_root / "queue" / "rog", 0o700)
-        os.chmod(bus_root / "results" / "rog", 0o700)
+        os.chmod(bus_root / "queue" / "workstation", 0o700)
+        os.chmod(bus_root / "results" / "workstation", 0o700)
 
         inst_dir.mkdir(parents=True)
         bin_dir.mkdir(parents=True)
@@ -430,7 +430,7 @@ class DoctorDiagnosticsTests(unittest.TestCase):
                 rc = sealer_cli.main([
                     "enroll-desktop",
                     "--nickname",
-                    "rog",
+                    "workstation",
                     "--platform",
                     "linux",
                     "--secrets-dir",
@@ -517,7 +517,7 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             owner_priv = (paths["secrets_dir"] / "owner_signing_key.pem").read_text(encoding="utf-8").strip()
             e2ee_hex = (paths["secrets_dir"] / "owner_e2ee_master.key").read_text(encoding="utf-8").strip()
             hmac_hex = (paths["secrets_dir"] / "relay_hmac_secret.hex").read_text(encoding="utf-8").strip()
-            desk_priv = (paths["secrets_dir"] / "desktop_rog_key.pem").read_text(encoding="utf-8").strip()
+            desk_priv = (paths["secrets_dir"] / "desktop_workstation_key.pem").read_text(encoding="utf-8").strip()
             self.assertNotIn("PRIVATE KEY", raw_out)
             self.assertNotIn(owner_priv, raw_out)
             self.assertNotIn(e2ee_hex, raw_out)
@@ -574,13 +574,13 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             os.chmod(reg_path, 0o600)
 
             # 3. Missing queue/<nick> directory -> FAIL
-            shutil.rmtree(paths["bus_root"] / "queue" / "rog")
+            shutil.rmtree(paths["bus_root"] / "queue" / "workstation")
             rep_bus = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=active_runner)
             self.assertFalse(rep_bus["ok"])
             bus_chk = next(c for c in rep_bus["checks"] if c["name"] == "queue_bus")
             self.assertEqual(bus_chk["status"], "fail")
-            (paths["bus_root"] / "queue" / "rog").mkdir(parents=True, mode=0o700)
-            os.chmod(paths["bus_root"] / "queue" / "rog", 0o700)
+            (paths["bus_root"] / "queue" / "workstation").mkdir(parents=True, mode=0o700)
+            os.chmod(paths["bus_root"] / "queue" / "workstation", 0o700)
 
             # 4. Inactive systemd unit -> FAIL
             rep_sys = sealer_cli.run_doctor_checks(**common_kw, systemctl_runner=inactive_runner)
@@ -596,7 +596,7 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             self.assertEqual(rep_warn["status"], "warn")
             sys_warn_chk = next(c for c in rep_warn["checks"] if c["name"] == "systemd_service")
             self.assertEqual(sys_warn_chk["status"], "warn")
-            self.assertIn("--nickname rog", sys_warn_chk["fix"])
+            self.assertIn("--nickname workstation", sys_warn_chk["fix"])
             self.assertIn("--reconnect --migrate-legacy", sys_warn_chk["fix"])
             legacy_unit.unlink()
 
@@ -633,7 +633,7 @@ class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
                 rc = sealer_cli.main([
                     "enroll-desktop",
                     "--nickname",
-                    "rog_old",
+                    "workstation_old",
                     "--platform",
                     "linux",
                     "--secrets-dir",
@@ -646,7 +646,7 @@ class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
             old_umask = os.umask(0o022)
             try:
                 daemon = daemon_mod.StandaloneDesktopDaemon(
-                    nickname="rog_old",
+                    nickname="workstation_old",
                     secrets_dir=secrets_dir,
                     bus_root=bus_root,
                     workspace_roots=[ws_root],
@@ -655,31 +655,31 @@ class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
                     bus_root,
                     bus_root / "queue",
                     bus_root / "results",
-                    bus_root / "queue" / "rog_old",
-                    bus_root / "results" / "rog_old",
+                    bus_root / "queue" / "workstation_old",
+                    bus_root / "results" / "workstation_old",
                 ):
                     self.assertTrue(expected_dir.is_dir())
                     self.assertEqual(expected_dir.stat().st_mode & 0o777, 0o700, msg=str(expected_dir))
 
                 # Seed pending task and non-DONE result artifact before rename
-                pending_task = bus_root / "queue" / "rog_old" / "task-rename-1.json"
+                pending_task = bus_root / "queue" / "workstation_old" / "task-rename-1.json"
                 pending_task.write_text('{"task_id":"rename-1"}\n', encoding="utf-8")
-                pending_res = bus_root / "results" / "rog_old" / "result-prev-1.json"
+                pending_res = bus_root / "results" / "workstation_old" / "result-prev-1.json"
                 pending_res.write_text('{"ok":true}\n', encoding="utf-8")
 
-                new_nick = daemon.update_local_nickname("rog_new")
-                self.assertEqual(new_nick, "rog_new")
-                self.assertTrue((bus_root / "queue" / "rog_new" / "task-rename-1.json").is_file())
-                self.assertTrue((bus_root / "results" / "rog_new" / "result-prev-1.json").is_file())
-                self.assertFalse((bus_root / "queue" / "rog_old").exists())
-                self.assertFalse((bus_root / "results" / "rog_old").exists())
+                new_nick = daemon.update_local_nickname("workstation_new")
+                self.assertEqual(new_nick, "workstation_new")
+                self.assertTrue((bus_root / "queue" / "workstation_new" / "task-rename-1.json").is_file())
+                self.assertTrue((bus_root / "results" / "workstation_new" / "result-prev-1.json").is_file())
+                self.assertFalse((bus_root / "queue" / "workstation_old").exists())
+                self.assertFalse((bus_root / "results" / "workstation_old").exists())
             finally:
                 os.umask(old_umask)
 
             # Version alignment across install_service, daemon CLI, upgrade-desktop.sh, and APP_VERSION
             manifest_txt = install_service.render_service_manifest(
                 "linux",
-                nickname="rog_new",
+                nickname="workstation_new",
                 secrets_dir=secrets_dir,
                 workspace_root=ws_root,
             )

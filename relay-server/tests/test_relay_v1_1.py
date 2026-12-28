@@ -111,7 +111,7 @@ async def _connect_mock_phone(
     auth_msg = json.dumps({
         "type": "auth",
         "hmac": sig,
-        "device": "ROG-Mock-Phone",
+        "device": "Mock-Phone",
         "sdk": 35,
     }).encode("utf-8")
     writer.write(_ws_client_frame(0x1, auth_msg))
@@ -179,16 +179,16 @@ def _http_call(
         return int(he.code), (json.loads(raw) if raw else {})
 
 
-class MockGoogleApisServer:
-    """In-process ThreadingHTTPServer mocking Google OAuth2, Drive v3, and Gemini v1beta."""
+class MockCloudApisServer:
+    """In-process ThreadingHTTPServer mocking OIDC OAuth2, cloud Drive v3, and Agent v1."""
 
     def __init__(self) -> None:
         self.events: list[str] = []
         self.token_calls = 0
         self.files: dict[str, dict[str, Any]] = {}
         self.uploaded_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        self.gemini_script: list[dict[str, Any]] = []
-        self.gemini_requests: list[dict[str, Any]] = []
+        self.agent_script: list[dict[str, Any]] = []
+        self.agent_requests: list[dict[str, Any]] = []
 
         outer = self
 
@@ -278,13 +278,13 @@ class MockGoogleApisServer:
                     self._send_json(200, {"id": f"res-{len(outer.uploaded_results)}", "name": json_parts[0]["name"]})
                     return
 
-                if parsed.path == "/v1beta/models/gemini-2.5-flash:generateContent":
+                if parsed.path == "/v1/agent/generateContent":
                     req_json = json.loads(raw_body.decode("utf-8"))
-                    outer.gemini_requests.append(req_json)
-                    if not outer.gemini_script:
-                        self._send_json(500, {"error": "No scripted Gemini turn remaining"})
+                    outer.agent_requests.append(req_json)
+                    if not outer.agent_script:
+                        self._send_json(500, {"error": "No scripted Agent turn remaining"})
                         return
-                    next_turn = outer.gemini_script.pop(0)
+                    next_turn = outer.agent_script.pop(0)
                     self._send_json(200, next_turn)
                     return
 
@@ -312,17 +312,17 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         os.environ["CHAOS_RELAY_AUDIT_PATH"] = str(Path(self._td.name) / "access.jsonl")
-        self.mock_api = MockGoogleApisServer()
+        self.mock_api = MockCloudApisServer()
         self.mock_api.start()
         self._saved_env = dict(os.environ)
 
-        os.environ["CHAOS_GEMINI_API_URL"] = (
-            f"{self.mock_api.base_url}/v1beta/models/gemini-2.5-flash:generateContent"
+        os.environ["CHAOS_AGENT_API_URL"] = (
+            f"{self.mock_api.base_url}/v1/agent/generateContent"
         )
         os.environ["CHAOS_OAUTH_TOKEN_URL"] = f"{self.mock_api.base_url}/token"
         os.environ["CHAOS_GDRIVE_FILES_URL"] = f"{self.mock_api.base_url}/drive/v3/files"
         os.environ["CHAOS_GDRIVE_UPLOAD_URL"] = f"{self.mock_api.base_url}/upload/drive/v3/files"
-        os.environ["GEMINI_API_KEY"] = "test-gemini-api-key"
+        os.environ["AGENT_API_KEY"] = "test-agent-api-key"
         os.environ["CHAOS_ALLOW_LEGACY_GOAL"] = "1"
 
         self._rcpt_tmp = tempfile.TemporaryDirectory()
@@ -425,7 +425,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
     async def test_post_goal_require_user_confirmation_halts_immediately(self) -> None:
         await self._attach_phone()
 
-        self.mock_api.gemini_script = [
+        self.mock_api.agent_script = [
             {
                 "candidates": [{
                     "content": {
@@ -487,10 +487,10 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
         # Must NOT tap Send AND must NOT invoke stop_bg while awaiting confirmation on that screen
         self.assertEqual([c["cmd"] for c in self.phone_cmds], ["start_bg", "launch", "tree"])
 
-        # Confirm declared tool schema passed to Gemini contains all 10 required functions
+        # Confirm declared tool schema passed to Agent contains all 10 required functions
         declared_names = {
             d["name"]
-            for d in self.mock_api.gemini_requests[0]["tools"][0]["functionDeclarations"]
+            for d in self.mock_api.agent_requests[0]["tools"][0]["functionDeclarations"]
         }
         self.assertEqual(
             declared_names,
@@ -511,7 +511,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
     async def test_post_goal_finish_task_invokes_stop_bg_cleanup(self) -> None:
         await self._attach_phone()
 
-        self.mock_api.gemini_script = [
+        self.mock_api.agent_script = [
             {
                 "candidates": [{
                     "content": {
@@ -658,7 +658,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
                 "stop_bg_on_complete": True,
             },
         }
-        self.mock_api.gemini_script = [
+        self.mock_api.agent_script = [
             {
                 "candidates": [{
                     "content": {
@@ -746,7 +746,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
             auth_bytes = json.dumps({
                 "type": "auth",
                 "hmac": sig,
-                "device": "ROG-Fragment-Phone",
+                "device": "Mock-Fragment-Phone",
                 "sdk": 35,
             }).encode("utf-8")
             writer.write(_ws_client_frame(0x1, auth_bytes, fin=True))
@@ -884,7 +884,7 @@ class RelayV11Tests(unittest.IsolatedAsyncioTestCase):
             writer.write(
                 _ws_client_frame(
                     0x1,
-                    json.dumps({"type": "auth", "hmac": sig, "device": "ROG-Resilient", "sdk": 35}).encode("utf-8"),
+                    json.dumps({"type": "auth", "hmac": sig, "device": "Mock-Resilient", "sdk": 35}).encode("utf-8"),
                     fin=True,
                 )
             )

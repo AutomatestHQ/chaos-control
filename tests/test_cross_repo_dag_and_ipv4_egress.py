@@ -400,7 +400,7 @@ class TestCrossRepoDagAndIpv4Egress(unittest.TestCase):
             self.assertEqual(blocked_by["nodes"][0]["repository"]["nameWithOwner"], "AutomatestHQ/chaos-engine")
 
             exe = bridge.DesktopBatchExecutor(
-                nickname="rog-1",
+                nickname="workstation-1",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="linux",
@@ -424,7 +424,7 @@ class TestCrossRepoDagAndIpv4Egress(unittest.TestCase):
                 steps_sha256=cc.compute_steps_sha256([step]),
                 issued_at_ms=now_ms,
                 expires_at_ms=now_ms + 60_000,
-                target_nickname="rog-1",
+                target_nickname="workstation-1",
                 target_slot="desktop",
                 target_device_spki_sha256="a" * 64,
             )
@@ -515,8 +515,8 @@ class TestCrossRepoDagAndIpv4Egress(unittest.TestCase):
                 (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("142.251.16.95", port)),
             ]
 
-        pol = sep.EgressPolicy(["googleapis.com"], resolver=dual_stack_public)
-        verdict = pol.check("www.googleapis.com", 443)
+        pol = sep.EgressPolicy(["api.example.com"], resolver=dual_stack_public)
+        verdict = pol.check("api.example.com", 443)
         self.assertTrue(verdict["ok"])
         self.assertEqual(
             [fam for fam, _sa in verdict["addrs"]],
@@ -526,8 +526,8 @@ class TestCrossRepoDagAndIpv4Egress(unittest.TestCase):
         self.assertEqual(verdict["addrs"][1][1], ("142.251.16.96", 443))
 
         # prefer_ipv4=False preserves libc order while still deduplicating.
-        pol_orig = sep.EgressPolicy(["googleapis.com"], resolver=dual_stack_public, prefer_ipv4=False)
-        verdict_orig = pol_orig.check("www.googleapis.com", 443)
+        pol_orig = sep.EgressPolicy(["api.example.com"], resolver=dual_stack_public, prefer_ipv4=False)
+        verdict_orig = pol_orig.check("api.example.com", 443)
         self.assertTrue(verdict_orig["ok"])
         self.assertEqual(
             [fam for fam, _sa in verdict_orig["addrs"]],
@@ -548,7 +548,7 @@ class TestCrossRepoDagAndIpv4Egress(unittest.TestCase):
                     (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (_ip, port, 0, 0)),
                 ]
 
-            denied = sep.EgressPolicy(["googleapis.com"], resolver=poison_resolver).check("www.googleapis.com", 443)
+            denied = sep.EgressPolicy(["api.example.com"], resolver=poison_resolver).check("api.example.com", 443)
             self.assertFalse(denied["ok"], bad_ip)
             self.assertEqual(denied["reason"], expected_reason, bad_ip)
 

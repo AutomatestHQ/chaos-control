@@ -17,7 +17,7 @@ dist/
 # Pairing vaults, signing configs & local environment secrets
 *pairing-vault*.json
 *release-signing*.json
-*gemini-setup-card*.md
+*agent-setup-card*.md
 *owner_identity_lock*.json
 .env
 .env.*

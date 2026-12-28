@@ -254,14 +254,14 @@ class Wave2Tests(unittest.TestCase):
             _, desk_spki = cc.generate_p256_keypair()
             registry.enroll_device(
                 slot="desktop",
-                nickname="rog",
+                nickname="workstation",
                 platform="linux",
                 device_spki_b64=base64.b64encode(desk_spki).decode("ascii"),
             )
             previous = os.environ.get("CHAOS_ACP_MUX_DIR")
             os.environ["CHAOS_ACP_MUX_DIR"] = str(mux_dir)
             daemon = desktop_daemon.StandaloneDesktopDaemon(
-                nickname="rog",
+                nickname="workstation",
                 secrets_dir=secrets_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],
@@ -319,14 +319,14 @@ class Wave2Tests(unittest.TestCase):
             _, desk_spki = cc.generate_p256_keypair()
             registry.enroll_device(
                 slot="desktop",
-                nickname="rog",
+                nickname="workstation",
                 platform="linux",
                 device_spki_b64=base64.b64encode(desk_spki).decode("ascii"),
             )
             previous = os.environ.get("CHAOS_ACP_MUX_DIR")
             os.environ["CHAOS_ACP_MUX_DIR"] = str(mux_dir)
             daemon = desktop_daemon.StandaloneDesktopDaemon(
-                nickname="rog",
+                nickname="workstation",
                 secrets_dir=secrets_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],

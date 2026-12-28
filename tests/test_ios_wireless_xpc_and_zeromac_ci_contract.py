@@ -15,7 +15,7 @@ import ios_wireless_xpc_and_zeromac_ci_contract as iwx  # noqa: E402
 
 
 class IosWirelessXpcAndZeroMacCiContractTests(unittest.TestCase):
-    def test_linux_rog_uses_mit_go_ios_and_blocks_gpl_pymobiledevice3(self) -> None:
+    def test_linux_workstation_uses_mit_go_ios_and_blocks_gpl_pymobiledevice3(self) -> None:
         plan = iwx.build_tier2_wireless_tunnel_plan(
             host_platform="linux",
             device_udid="00008130-001A2B3C4D5E6F70",

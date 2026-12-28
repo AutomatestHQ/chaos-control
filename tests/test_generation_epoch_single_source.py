@@ -111,14 +111,14 @@ class GenerationEpochSingleSourceTests(unittest.TestCase):
             _, desk_spki = cc.generate_p256_keypair()
             desk_entry = registry.enroll_device(
                 slot="desktop",
-                nickname="rog",
+                nickname="workstation",
                 platform="linux",
                 device_spki_b64=base64.b64encode(desk_spki).decode("ascii"),
             )
 
             # Permutation 1: StandaloneDesktopDaemon auto-creates GuideHudController
             d_auto = desktop_daemon.StandaloneDesktopDaemon(
-                nickname="rog",
+                nickname="workstation",
                 secrets_dir=secrets_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],
@@ -136,7 +136,7 @@ class GenerationEpochSingleSourceTests(unittest.TestCase):
             # Permutation 2: StandaloneDesktopDaemon with pre-supplied HUD (default guard)
             hud_default = gh.GuideHudController(enable_tk=False)
             d_hud = desktop_daemon.StandaloneDesktopDaemon(
-                nickname="rog",
+                nickname="workstation",
                 secrets_dir=secrets_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],
@@ -156,7 +156,7 @@ class GenerationEpochSingleSourceTests(unittest.TestCase):
             explicit_guard = gh.GenerationEpochGuard(initial_epoch=5)
             hud_explicit = gh.GuideHudController(epoch_guard=explicit_guard, enable_tk=False)
             d_explicit = desktop_daemon.StandaloneDesktopDaemon(
-                nickname="rog",
+                nickname="workstation",
                 secrets_dir=secrets_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],
@@ -174,7 +174,7 @@ class GenerationEpochSingleSourceTests(unittest.TestCase):
             # Permutation 4: DesktopBatchExecutor direct constructor permutations
             hud_a = gh.GuideHudController(enable_tk=False)
             exe_from_hud = smb.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256=str(desk_entry["spki_sha256"]),
                 allowed_workspace_roots=[ws_root],
                 mock_backend=True,
@@ -185,7 +185,7 @@ class GenerationEpochSingleSourceTests(unittest.TestCase):
             hud_b = gh.GuideHudController(enable_tk=False)
             override_guard = cc.GenerationEpochGuard(initial_epoch=9)
             exe_override = smb.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256=str(desk_entry["spki_sha256"]),
                 allowed_workspace_roots=[ws_root],
                 mock_backend=True,
@@ -196,7 +196,7 @@ class GenerationEpochSingleSourceTests(unittest.TestCase):
             self.assertIs(hud_b.epoch_guard, override_guard)
 
             exe_standalone = smb.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256=str(desk_entry["spki_sha256"]),
                 allowed_workspace_roots=[ws_root],
                 mock_backend=True,

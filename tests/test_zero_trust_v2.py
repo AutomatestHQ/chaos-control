@@ -589,7 +589,7 @@ class SealedBuilderAndZeroPiiGateTests(unittest.TestCase):
                 secrets_dir / "android_release_keystore.p12",
                 secrets_dir / "android_keystore_pass.key",
                 secrets_dir / "mobile_pairing_vault_v2.json",
-                td_p / "chaos_home" / "gemini-setup-card.md",
+                td_p / "chaos_home" / "agent-setup-card.md",
             ]
             for sf in expected_secret_files:
                 self.assertTrue(sf.is_file(), f"Missing expected secret file: {sf}")
@@ -647,7 +647,7 @@ class SealedBuilderAndZeroPiiGateTests(unittest.TestCase):
             shutil.copytree(
                 REPO_ROOT,
                 neg_repo,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "dist", ".secrets"),
+                ignore=shutil.ignore_patterns(".git", "__pycache__", "dist", ".secrets", ".chaos-engine-state"),
             )
             self.assertEqual(check_zero_pii.audit_repository(neg_repo), [])
 
@@ -986,7 +986,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
                 cc.seal_task_envelope_v3(
                     task,
                     self.vault,
-                    target_nickname="s25",
+                    target_nickname="phone",
                     target_slot="mobile",
                     target_device_spki_sha256=self.dev_spki,
                     phase=phase,
@@ -999,7 +999,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
         env = cc.seal_task_envelope_v3(
             task,
             self.vault,
-            target_nickname="s25",
+            target_nickname="phone",
             target_slot="mobile",
             target_device_spki_sha256=self.dev_spki,
             phase="REPORT_ALL",
@@ -1034,7 +1034,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
         good_env = cc.seal_task_envelope_v3(
             task,
             self.vault,
-            target_nickname="s25",
+            target_nickname="phone",
             target_slot="mobile",
             target_device_spki_sha256=self.dev_spki,
             phase="EXECUTE_SILENTLY",
@@ -1174,7 +1174,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
                 b"\x00" * 32,
                 self.vault["owner_hash"],
                 cc.BoundedReplayCache(),
-                expected_target_nickname="s25",
+                expected_target_nickname="phone",
                 expected_target_slot="mobile",
                 expected_device_spki_sha256=self.dev_spki,
                 now_ms=self.now_ms,
@@ -1191,7 +1191,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
             cc.seal_task_envelope_v3(
                 task,
                 self.vault,
-                target_nickname="s25",
+                target_nickname="phone",
                 target_slot="mobile",
                 target_device_spki_sha256=self.dev_spki,
                 phase="EXECUTE_SILENTLY",
@@ -1205,7 +1205,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
             cc.seal_task_envelope_v3(
                 task,
                 self.vault,
-                target_nickname="s25",
+                target_nickname="phone",
                 target_slot="mobile",
                 target_device_spki_sha256=self.dev_spki,
                 phase="EXECUTE_SILENTLY",
@@ -1219,7 +1219,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
             cc.seal_task_envelope_v3(
                 task,
                 self.vault,
-                target_nickname="s25",
+                target_nickname="phone",
                 target_slot="mobile",
                 target_device_spki_sha256=self.dev_spki,
                 phase="EXECUTE_SILENTLY",
@@ -1437,7 +1437,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
         env_neg = cc.seal_task_envelope_v3(
             {"steps": [{"cmd": "ui.tree"}]},
             self.vault,
-            target_nickname="s25",
+            target_nickname="phone",
             target_slot="mobile",
             target_device_spki_sha256=cc.spki_sha256_hex(self.vault["device_ecdh_pub_spki_b64"]),
             seq=1,
@@ -1462,7 +1462,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
         env_back = cc.seal_task_envelope_v3(
             task,
             self.vault,
-            target_nickname="s25",
+            target_nickname="phone",
             target_slot="mobile",
             target_device_spki_sha256=cc.spki_sha256_hex(self.vault["device_ecdh_pub_spki_b64"]),
             seq=2,
@@ -1489,7 +1489,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
                 env_auto = cc.seal_task_envelope_v3(
                     task,
                     self.vault,
-                    target_nickname="s25",
+                    target_nickname="phone",
                     target_slot="mobile",
                     target_device_spki_sha256=dev_spki,
                     now_ms=self.now_ms,
@@ -1505,7 +1505,7 @@ class CryptoStrictnessParityTests(unittest.TestCase):
         env_pp = cc.seal_task_envelope_v3(
             task,
             self.vault,
-            target_nickname="s25",
+            target_nickname="phone",
             target_slot="mobile",
             target_device_spki_sha256=dev_spki,
             now_ms=self.now_ms,

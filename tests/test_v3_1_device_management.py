@@ -111,8 +111,8 @@ async def _connect_v31_mock_phone(
     port: int,
     secret: str,
     *,
-    query: str = "?role=phone&slot=mobile&nickname=s25&platform=android",
-    auth_nickname: str = "s25",
+    query: str = "?role=phone&slot=mobile&nickname=phone&platform=android",
+    auth_nickname: str = "phone",
     nickname_override: bool = False,
     send_device_hello: bool = True,
     events_out: list[dict[str, Any]] | None = None,
@@ -144,7 +144,7 @@ async def _connect_v31_mock_phone(
         "hmac": sig,
         "slot": "mobile",
         "platform": "android",
-        "device": "samsung SM-S948B",
+        "device": "Android GenericPhone",
         "sdk": 36,
     }
     if auth_nickname:
@@ -162,9 +162,9 @@ async def _connect_v31_mock_phone(
         hello_obj: dict[str, Any] = {
             "type": "device_hello",
             "slot": "mobile",
-            "nickname": authed_msg.get("nickname") or auth_nickname or "s25",
+            "nickname": authed_msg.get("nickname") or auth_nickname or "phone",
             "platform": "android",
-            "device": "samsung SM-S948B",
+            "device": "Android GenericPhone",
         }
         if nickname_override:
             hello_obj["nickname"] = auth_nickname
@@ -326,7 +326,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             f"{self.base_url}/devices/heartbeat",
             {
                 "slot": "desktop",
-                "nickname": "rog",
+                "nickname": "workstation",
                 "platform": "linux",
                 "device_id": "dev-desktop-test01",
                 "capabilities": ["desktop-ui", "browser", "cli-scoped"],
@@ -335,7 +335,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hb_code, 200)
         self.assertTrue(hb_res["ok"])
         self.assertFalse(hb_res["disconnected_by_user"])
-        self.assertEqual(hb_res["nickname"], "rog")
+        self.assertEqual(hb_res["nickname"], "workstation")
 
         # At +44s (<= 45,000ms), desktop remains online
         self.fake_now_ms += 44_000
@@ -367,7 +367,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             clock_ms=lambda: self.fake_now_ms,
         )
         reloaded_devs = reloaded.snapshot_devices()
-        self.assertEqual(reloaded_devs[1]["nickname"], "rog")
+        self.assertEqual(reloaded_devs[1]["nickname"], "workstation")
         self.assertTrue(reloaded_devs[1]["paired"])
 
     async def test_02_relay_v1_3_rename_validation_collision_ws_event_and_server_nickname_precedence(self) -> None:
@@ -385,7 +385,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             _http_json,
             "POST",
             f"{self.base_url}/devices/heartbeat",
-            {"slot": "desktop", "nickname": "rog", "platform": "linux"},
+            {"slot": "desktop", "nickname": "workstation", "platform": "linux"},
         )
 
         # Invalid slugs MUST fail with HTTP 400
@@ -403,7 +403,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             _http_json,
             "POST",
             f"{self.base_url}/devices/rename",
-            {"slot": "mobile", "new_nickname": "rog"},
+            {"slot": "mobile", "new_nickname": "workstation"},
         )
         self.assertEqual(c409, 409)
 
@@ -412,10 +412,10 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             _http_json,
             "POST",
             f"{self.base_url}/devices/rename",
-            {"slot": "mobile", "new_nickname": "galaxy_s25"},
+            {"slot": "mobile", "new_nickname": "android_phone"},
         )
         self.assertEqual(c200, 200)
-        self.assertEqual(ren_mob["devices"][0]["nickname"], "galaxy_s25")
+        self.assertEqual(ren_mob["devices"][0]["nickname"], "android_phone")
 
         for _ in range(50):
             if events:
@@ -423,7 +423,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.assertEqual(
             events[0],
-            {"event": "device_renamed", "slot": "mobile", "nickname": "galaxy_s25"},
+            {"event": "device_renamed", "slot": "mobile", "nickname": "android_phone"},
         )
 
         # Verify RPC immediately after event frame still succeeds cleanly
@@ -433,7 +433,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rpc_code, 200)
         self.assertTrue(rpc_res["ok"])
 
-        # Reconnect mobile sending stale nickname 's25' (no override) -> server's 'galaxy_s25' wins!
+        # Reconnect mobile sending stale nickname 'phone' (no override) -> server's 'android_phone' wins!
         writer.close()
         for _ in range(50):
             if not self.state.is_mobile_online():
@@ -443,18 +443,18 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             "127.0.0.1",
             self.port,
             TEST_SECRET,
-            query="?role=phone&slot=mobile&nickname=s25&platform=android",
-            auth_nickname="s25",
+            query="?role=phone&slot=mobile&nickname=phone&platform=android",
+            auth_nickname="phone",
             send_device_hello=True,
         )
         self.bg_tasks.append(phone_task2)
-        self.assertEqual(authed2.get("nickname"), "galaxy_s25")
+        self.assertEqual(authed2.get("nickname"), "android_phone")
         for _ in range(50):
             if self.state.is_mobile_online():
                 break
             await asyncio.sleep(0)
         _, snap_after = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/devices")
-        self.assertEqual(snap_after["devices"][0]["nickname"], "galaxy_s25")
+        self.assertEqual(snap_after["devices"][0]["nickname"], "android_phone")
         writer2.close()
 
         # Rename desktop from mobile manager -> propagated back on next desktop heartbeat!
@@ -462,19 +462,19 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             _http_json,
             "POST",
             f"{self.base_url}/devices/rename",
-            {"slot": "desktop", "new_nickname": "zephyrus_g14"},
+            {"slot": "desktop", "new_nickname": "workstation_alt"},
         )
         self.assertEqual(c_desk, 200)
-        self.assertEqual(ren_desk["devices"][1]["nickname"], "zephyrus_g14")
+        self.assertEqual(ren_desk["devices"][1]["nickname"], "workstation_alt")
 
         hb_code2, hb_res2 = await asyncio.to_thread(
             _http_json,
             "POST",
             f"{self.base_url}/devices/heartbeat",
-            {"slot": "desktop", "nickname": "rog", "platform": "linux"},
+            {"slot": "desktop", "nickname": "workstation", "platform": "linux"},
         )
         self.assertEqual(hb_code2, 200)
-        self.assertEqual(hb_res2["nickname"], "zephyrus_g14")
+        self.assertEqual(hb_res2["nickname"], "workstation_alt")
 
     async def test_03_relay_v1_3_remote_disconnect_and_reconnect_for_mobile_and_desktop(self) -> None:
         events: list[dict[str, Any]] = []
@@ -491,7 +491,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             _http_json,
             "POST",
             f"{self.base_url}/devices/heartbeat",
-            {"slot": "desktop", "nickname": "rog", "platform": "linux"},
+            {"slot": "desktop", "nickname": "workstation", "platform": "linux"},
         )
 
         # 1. Remote disconnect mobile -> sends remote_disconnect event, closes WS, marks online=False
@@ -527,7 +527,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             _http_json,
             "POST",
             f"{self.base_url}/devices/heartbeat",
-            {"slot": "desktop", "nickname": "rog", "platform": "linux"},
+            {"slot": "desktop", "nickname": "workstation", "platform": "linux"},
         )
         self.assertEqual(hb_blocked_code, 200)
         self.assertTrue(hb_blocked["disconnected_by_user"])
@@ -550,7 +550,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             _http_json,
             "POST",
             f"{self.base_url}/devices/heartbeat",
-            {"slot": "desktop", "nickname": "rog", "platform": "linux"},
+            {"slot": "desktop", "nickname": "workstation", "platform": "linux"},
         )
         self.assertEqual(hb_ok_code, 200)
         self.assertFalse(hb_ok["disconnected_by_user"])
@@ -584,7 +584,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
                     "hmac": sig,
                     "slot": slot,
                     "platform": "android" if slot == "mobile" else "linux",
-                    "nickname": "s25" if slot == "mobile" else "rog",
+                    "nickname": "phone" if slot == "mobile" else "workstation",
                 }).encode("utf-8")))
                 await w.drain()
                 _, _, raw_resp = await relay._ws_read_frame(r)
@@ -596,7 +596,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         sentinel = object()
         self.state.phone_writer = sentinel  # type: ignore[assignment]
         try:
-            blocked_ws = await _ws_auth_once("?role=phone&slot=mobile&nickname=s25&platform=android")
+            blocked_ws = await _ws_auth_once("?role=phone&slot=mobile&nickname=phone&platform=android")
             self.assertEqual(blocked_ws, {"event": "remote_disconnect", "slot": "mobile", "reason": "disconnected_by_user"})  # assert-justified: exact match restored with standalone reason field
             self.assertTrue(self.state.devices["mobile"]["disconnected_by_user"])
             self.assertIs(self.state.phone_writer, sentinel)
@@ -608,7 +608,7 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
             "127.0.0.1",
             self.port,
             TEST_SECRET,
-            query="?role=phone&slot=mobile&nickname=s25&platform=android&reconnect=1",
+            query="?role=phone&slot=mobile&nickname=phone&platform=android&reconnect=1",
         )
         self.bg_tasks.append(reconnected_task)
         self.assertEqual(authed_rec.get("type"), "authed")
@@ -673,7 +673,7 @@ class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
                 rc = sealer_cli.main([
                     "enroll-desktop",
                     "--nickname",
-                    "rog",
+                    "workstation",
                     "--platform",
                     "linux",
                     "--relay-url",
@@ -687,10 +687,10 @@ class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
             code, snap = _http_json("GET", f"{self.relay_url}/devices")
             self.assertEqual(code, 200)
             self.assertTrue(snap["devices"][1]["online"])
-            self.assertEqual(snap["devices"][1]["nickname"], "rog")
+            self.assertEqual(snap["devices"][1]["nickname"], "workstation")
 
             daemon = desktop_daemon.StandaloneDesktopDaemon(
-                nickname="rog",
+                nickname="workstation",
                 secrets_dir=secrets_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],
@@ -709,18 +709,18 @@ class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
             ren_code, _ = _http_json(
                 "POST",
                 f"{self.relay_url}/devices/rename",
-                {"slot": "desktop", "new_nickname": "rog_g14"},
+                {"slot": "desktop", "new_nickname": "workstation_pro"},
             )
             self.assertEqual(ren_code, 200)
 
             hb_out = daemon.send_heartbeat_once()
-            self.assertEqual(hb_out["nickname"], "rog_g14")
-            self.assertEqual(daemon.nickname, "rog_g14")
-            self.assertEqual(daemon.queue_dir, bus_root / "queue" / "rog_g14")
+            self.assertEqual(hb_out["nickname"], "workstation_pro")
+            self.assertEqual(daemon.nickname, "workstation_pro")
+            self.assertEqual(daemon.queue_dir, bus_root / "queue" / "workstation_pro")
             daemon.registry.reload()
             active_desk = daemon.registry.get_active_device("desktop")
             assert active_desk is not None
-            self.assertEqual(active_desk["nickname"], "rog_g14")
+            self.assertEqual(active_desk["nickname"], "workstation_pro")
 
             # 3. Disconnect desktop from mobile manager -> daemon pauses queue processing
             _http_json("POST", f"{self.relay_url}/devices/disconnect", {"slot": "desktop"})
@@ -734,7 +734,7 @@ class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
                     "--bus-root",
                     str(bus_root),
                     "--target",
-                    "rog_g14",
+                    "workstation_pro",
                     "--skip-heartbeat-check",
                     "--task-json",
                     json.dumps({"task_id": "paused-01", "steps": [{"cmd": "desktop.window_list"}]}),
@@ -782,7 +782,7 @@ class DesktopDaemonLiveRelayIntegrationTests(unittest.TestCase):
                     "--bus-root",
                     str(bus_root),
                     "--target",
-                    "rog_g14",
+                    "workstation_pro",
                     "--skip-heartbeat-check",
                     "--task-json",
                     json.dumps({"task_id": "race-mid-interval-01", "steps": [{"cmd": "desktop.window_list"}]}),
@@ -877,8 +877,8 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
 
         # 3. Verify Card 3 Connected Devices & renumbered Card 4 Audit Log + background ExecutorService
         for required_cd_token in (
-            "3. Connected Devices",
-            "4. Live Gemini RPC Audit Log",
+            "3. Fleet Devices & Connections",
+            "4. Live Agent RPC Audit Log",
             "Executors.newSingleThreadExecutor()",
             "/devices",
             "/devices/rename",
@@ -1094,7 +1094,7 @@ public class ReconnectAndSwipeHarness {
                         "--relay-secret-env",
                         "CHAOS_RELAY_SECRET",
                         "--device-nickname",
-                        "s25",
+                        "phone",
                         "--secrets-dir",
                         str(secrets_dir),
                         "--output",
@@ -1425,7 +1425,7 @@ public final class UpgradeSyncHarness {
                         relay_spki_pin=pin_a,
                         relay_next_spki_pin=pin_b,
                         queue_folder_hash=q_hash,
-                        device_nickname="s25",
+                        device_nickname="phone",
                     ),
                     encoding="utf-8",
                 )
@@ -1434,7 +1434,7 @@ public final class UpgradeSyncHarness {
                         ws_url=ws_default,
                         secret_hex=sec_default,
                         e2ee_key_hex=vault["e2ee_master_key_hex"],
-                        device_nickname="s25",
+                        device_nickname="phone",
                         device_spki_sha256=dev_spki_sha,
                     ),
                     encoding="utf-8",

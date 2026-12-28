@@ -53,7 +53,7 @@ async def _open_desktop_ws(
     port: int,
     secret: str,
     *,
-    nickname: str = "rog",
+    nickname: str = "workstation",
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     reader, writer = await asyncio.open_connection(host, port)
     key = base64.b64encode(b"wave1-desk-ws-01").decode("ascii")
@@ -180,8 +180,8 @@ class Wave1RelayLeaseTests(unittest.IsolatedAsyncioTestCase):
         ro_shaft = ("shaft.list_toolsets", "shaft.find_tools", "shaft.describe_tool")
         all_shaft = (*ro_shaft, "shaft.call_tool")
 
-        self.assertEqual(len(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS), 18)
-        self.assertEqual(len(relay._FALLBACK_MUTATING_OPS), 47)
+        self.assertEqual(len(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS), 23)
+        self.assertEqual(len(relay._FALLBACK_MUTATING_OPS), 54)
         self.assertTrue({"browser.tabs", "browser.screenshot", "browser.wait_for"}.issubset(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS))
         self.assertTrue(set(ro_shaft).issubset(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS))
         self.assertIn("shaft.call_tool", relay._FALLBACK_MUTATING_OPS)

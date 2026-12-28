@@ -43,7 +43,7 @@ def _load_mod(name: str, rel_path: str):
 
 install_service = _load_mod("r1_install_service", "desktop-agent/install_service.py")
 verify_bundle = _load_mod("r1_verify_bundle", "scripts/ci/verify_desktop_bundle.py")
-gemini_client = _load_mod("r1_gemini_client", "gemini-client/chaos_control_client.py")
+agent_client = _load_mod("r1_agent_client", "agent-client/chaos_control_client.py")
 desktop_daemon = _load_mod("r1_desktop_daemon", "desktop-agent/chaos_desktop_daemon.py")
 relay_mod = _load_mod("r1_relay_server", "relay-server/chaos_control_relay.py")
 drive_env_script = _load_mod("r1_drive_env", "relay-server/scripts/print_render_drive_env.py")
@@ -680,7 +680,7 @@ class RelayContainerTests(unittest.TestCase):
 
 class BundleParityAndUpgraderTests(unittest.TestCase):
     def test_bundle_dirs_and_payload_dirs_match_and_no_exec_eval(self) -> None:
-        expected = ("scripts", "core", "security", "desktop-agent", "relay-server", "docs", "gemini-client", "skills")
+        expected = ("scripts", "core", "security", "desktop-agent", "relay-server", "docs", "agent-client", "skills")
         self.assertEqual(verify_bundle.BUNDLE_DIRS, expected)
 
         upgrader_text = (REPO_ROOT / "upgrade-desktop.sh").read_text(encoding="utf-8")
@@ -877,7 +877,7 @@ class InstallServiceValidationTests(unittest.TestCase):
                     )
 
 
-class SafeFsCliAndGeminiClientTests(unittest.TestCase):
+class SafeFsCliAndAgentClientTests(unittest.TestCase):
     def _init_vault(self, root: Path) -> Path:
         sec_dir = root / "secrets"
         cc.generate_owner_vault(sec_dir, owner_identifier="owner@example.com")
@@ -918,7 +918,7 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                             str(path),
                         ])
 
-    def test_gemini_client_safe_fs_screenshot_mode_and_fail_closed(self) -> None:
+    def test_agent_client_safe_fs_screenshot_mode_and_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             real_vault = tmp / "real_vault.json"
@@ -932,27 +932,27 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
             big_vault.write_bytes(b" " * (65_536 + 10))
 
             with self.assertRaises(ValueError):
-                gemini_client._load_config(str(link_vault))
+                agent_client._load_config(str(link_vault))
             with self.assertRaises(ValueError):
-                gemini_client._load_config(str(big_vault))
+                agent_client._load_config(str(big_vault))
 
             spec_bad = tmp / "spec_bad.json"
             spec_bad.write_text(json.dumps({"steps": [{"cmd": "ping", "confirm_risky": True}]}), encoding="utf-8")
             with self.assertRaises(ValueError):
-                gemini_client.main(["--vault", str(real_vault), "investigate-readonly", "--spec", str(spec_bad)])
+                agent_client.main(["--vault", str(real_vault), "investigate-readonly", "--spec", str(spec_bad)])
 
             link_bundle = tmp / "link_bundle.json"
             link_bundle.symlink_to(real_vault)
             with self.assertRaises(ValueError):
-                gemini_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(link_bundle)])
+                agent_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(link_bundle)])
 
             link_lease = tmp / "link_lease.json"
             link_lease.symlink_to(real_vault)
             with self.assertRaises(ValueError):
-                gemini_client.main(["--vault", str(real_vault), "--campaign-lease", str(link_lease), "ping"])
+                agent_client.main(["--vault", str(real_vault), "--campaign-lease", str(link_lease), "ping"])
 
-            with mock.patch.object(gemini_client, "_cc", None), mock.patch.object(
-                gemini_client, "_http_json", side_effect=AssertionError("HTTP must not be called")
+            with mock.patch.object(agent_client, "_cc", None), mock.patch.object(
+                agent_client, "_http_json", side_effect=AssertionError("HTTP must not be called")
             ):
                 empty_lease = tmp / "empty_lease.json"
                 empty_lease.write_text("{}", encoding="utf-8")
@@ -964,7 +964,7 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                 ):
                     buf = io.StringIO()
                     with redirect_stdout(buf):
-                        rc = gemini_client.main(argv)
+                        rc = agent_client.main(argv)
                     self.assertEqual(rc, 1)
                     self.assertEqual(json.loads(buf.getvalue())["error_code"], "SECURITY_MODULE_UNAVAILABLE")
 
@@ -978,42 +978,42 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                 ):
                     buf = io.StringIO()
                     with redirect_stdout(buf):
-                        rc = gemini_client.main(["--vault", str(real_vault), *cmd_args])
+                        rc = agent_client.main(["--vault", str(real_vault), *cmd_args])
                     self.assertEqual(rc, 1)
                     self.assertEqual(json.loads(buf.getvalue())["error_code"], "SECURITY_MODULE_UNAVAILABLE")
 
             bad_lease = tmp / "bad_lease.json"
             bad_lease.write_text(json.dumps({"issued_at_ms": "not-an-int"}), encoding="utf-8")
             with mock.patch.object(
-                gemini_client, "_http_json", side_effect=AssertionError("HTTP must not be called")
+                agent_client, "_http_json", side_effect=AssertionError("HTTP must not be called")
             ):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
-                    rc = gemini_client.main(["--vault", str(real_vault), "--campaign-lease", str(bad_lease), "tap", "1", "2"])
+                    rc = agent_client.main(["--vault", str(real_vault), "--campaign-lease", str(bad_lease), "tap", "1", "2"])
                 self.assertEqual(rc, 1)
                 self.assertEqual(json.loads(buf.getvalue())["error_code"], "CAMPAIGN_LEASE_INVALID")
 
             # F7: list-root investigate-readonly spec succeeds while scanning secrets/bypass
             list_spec = tmp / "list_spec.json"
             list_spec.write_text(json.dumps([{"cmd": "ping"}]), encoding="utf-8")
-            with mock.patch.object(gemini_client, "_http_json", return_value={"ok": True}) as mock_http:
+            with mock.patch.object(agent_client, "_http_json", return_value={"ok": True}) as mock_http:
                 buf = io.StringIO()
                 with redirect_stdout(buf):
-                    rc = gemini_client.main(["--vault", str(real_vault), "investigate-readonly", "--spec", str(list_spec)])
+                    rc = agent_client.main(["--vault", str(real_vault), "investigate-readonly", "--spec", str(list_spec)])
                 self.assertEqual(rc, 0)
                 self.assertEqual(mock_http.call_args.kwargs["payload"]["steps"], [{"cmd": "ping"}])
 
-            # FIFO rejection on gemini_client
+            # FIFO rejection on agent_client
             fifo_p = tmp / "pipe.json"
             os.mkfifo(fifo_p)
             with self.assertRaises(ValueError):
-                gemini_client._load_config(str(fifo_p))
+                agent_client._load_config(str(fifo_p))
             with self.assertRaises(ValueError):
-                gemini_client.main(["--vault", str(real_vault), "investigate-readonly", "--spec", str(fifo_p)])
+                agent_client.main(["--vault", str(real_vault), "investigate-readonly", "--spec", str(fifo_p)])
             with self.assertRaises(ValueError):
-                gemini_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(fifo_p)])
+                agent_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(fifo_p)])
             with self.assertRaises(ValueError):
-                gemini_client.main(["--vault", str(real_vault), "--campaign-lease", str(fifo_p), "ping"])
+                agent_client.main(["--vault", str(real_vault), "--campaign-lease", str(fifo_p), "ping"])
 
             # F3: execute-approved-campaign bundle scans
             for name, text in (
@@ -1025,7 +1025,7 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                 bf = tmp / f"bundle_{name}.json"
                 bf.write_text(text, encoding="utf-8")
                 with self.subTest(bundle=name), self.assertRaises(ValueError):
-                    gemini_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(bf)])
+                    agent_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(bf)])
 
             # envelope_v3 containing session_id must NOT trigger secret key scan
             now_ms = int(time.time() * 1000)
@@ -1045,10 +1045,10 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            with mock.patch.object(gemini_client, "_http_json", return_value={"ok": True}):
+            with mock.patch.object(agent_client, "_http_json", return_value={"ok": True}):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
-                    rc = gemini_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(ok_bundle)])
+                    rc = agent_client.main(["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(ok_bundle)])
                 self.assertEqual(rc, 0)
 
             # Verify screenshot output creates missing parent dir with 0700 and file with 0600
@@ -1056,13 +1056,13 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
             shot_out = shot_dir / "shot.jpg"
             jpeg_bytes = b"\xff\xd8\xff\xe0test"
             with mock.patch.object(
-                gemini_client,
+                agent_client,
                 "_http_json",
                 return_value={"ok": True, "jpeg_base64": base64.b64encode(jpeg_bytes).decode("ascii")},
             ):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
-                    rc = gemini_client.main(["--vault", str(real_vault), "screenshot", "--output", str(shot_out)])
+                    rc = agent_client.main(["--vault", str(real_vault), "screenshot", "--output", str(shot_out)])
             self.assertEqual(rc, 0)
             self.assertEqual(shot_out.read_bytes(), jpeg_bytes)
             self.assertEqual(stat.S_IMODE(shot_dir.stat().st_mode), 0o700)
@@ -1179,8 +1179,8 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                 bf.write_text(json.dumps(doc), encoding="utf-8")
                 with self.subTest(client="chaos_control", case=name), self.assertRaises(ValueError):
                     cc_cli.main(["campaign", "execute", "--secrets-dir", str(sec_dir), "--plan-bundle", str(bf)])
-                with self.subTest(client="gemini_client", case=name), self.assertRaises(ValueError):
-                    gemini_client.main(
+                with self.subTest(client="agent_client", case=name), self.assertRaises(ValueError):
+                    agent_client.main(
                         ["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(bf)]
                     )
 
@@ -1203,8 +1203,8 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                         "--plan",
                         str(ok_plan),
                     ])
-                with self.subTest(client="gemini_client_lease", case=name), self.assertRaises(ValueError):
-                    gemini_client.main(
+                with self.subTest(client="agent_client_lease", case=name), self.assertRaises(ValueError):
+                    agent_client.main(
                         ["--vault", str(real_vault), "--campaign-lease", str(lf), "ping"]
                     )
 
@@ -1242,10 +1242,10 @@ class SafeFsCliAndGeminiClientTests(unittest.TestCase):
                 json.dumps({"campaign_lease": ok_lease, "envelope_v3": env_v3, "steps": plan["steps"]}),
                 encoding="utf-8",
             )
-            with mock.patch.object(gemini_client, "_http_json", return_value={"ok": True}):
+            with mock.patch.object(agent_client, "_http_json", return_value={"ok": True}):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
-                    rc = gemini_client.main(
+                    rc = agent_client.main(
                         ["--vault", str(real_vault), "execute-approved-campaign", "--plan-bundle", str(good_bundle)]
                     )
                 self.assertEqual(rc, 0)
@@ -1383,7 +1383,7 @@ class UserAgentHonestyTests(unittest.TestCase):
         for mod_name, mod in (
             ("chaos_control", cc_cli),
             ("chaos_desktop_daemon", desktop_daemon),
-            ("chaos_control_client", gemini_client),
+            ("chaos_control_client", agent_client),
             ("chaos_control_relay", relay_mod),
         ):
             for bad_ua in bad_uas:
@@ -1399,7 +1399,7 @@ class UserAgentHonestyTests(unittest.TestCase):
                 self.assertEqual(mod._resolve_user_agent("Default/1.0"), "CustomAgent/2.0")
 
 
-class GeminiClientHardeningTests(unittest.TestCase):
+class AgentClientHardeningTests(unittest.TestCase):
     def test_cli_coord_parity_rejects_invalid_values(self) -> None:
         for bad_val, space in (
             (True, "px"),
@@ -1419,12 +1419,12 @@ class GeminiClientHardeningTests(unittest.TestCase):
             (10, "bogus"),
         ):
             with self.subTest(val=bad_val, space=space), self.assertRaises(ValueError):
-                gemini_client._coerce_cli_coord(bad_val, space, "x")
-        self.assertEqual(gemini_client._coerce_cli_coord(0, "px", "x"), 0)
-        self.assertEqual(gemini_client._coerce_cli_coord(2_147_483_647, "px", "x"), 2_147_483_647)
-        self.assertEqual(gemini_client._coerce_cli_coord(12.5, "dp", "x"), 12.5)
-        self.assertEqual(gemini_client._coerce_cli_coord(12.0, "dp", "x"), 12)
-        self.assertEqual(gemini_client._coerce_cli_coord(500.5, "norm1000", "x"), 500.5)
+                agent_client._coerce_cli_coord(bad_val, space, "x")
+        self.assertEqual(agent_client._coerce_cli_coord(0, "px", "x"), 0)
+        self.assertEqual(agent_client._coerce_cli_coord(2_147_483_647, "px", "x"), 2_147_483_647)
+        self.assertEqual(agent_client._coerce_cli_coord(12.5, "dp", "x"), 12.5)
+        self.assertEqual(agent_client._coerce_cli_coord(12.0, "dp", "x"), 12)
+        self.assertEqual(agent_client._coerce_cli_coord(500.5, "norm1000", "x"), 500.5)
 
     def test_execute_campaign_lease_checks_suffix_expiry_and_screenshot_caps(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1438,7 +1438,7 @@ class GeminiClientHardeningTests(unittest.TestCase):
             bad_ext.write_text("{}", encoding="utf-8")
             bad_ext_buf = io.StringIO()
             with redirect_stdout(bad_ext_buf):
-                rc_bad_ext = gemini_client.main(
+                rc_bad_ext = agent_client.main(
                     ["--vault", str(vault_p), "execute-approved-campaign", "--plan-bundle", str(bad_ext)]
                 )
             self.assertEqual(rc_bad_ext, 1)
@@ -1469,10 +1469,10 @@ class GeminiClientHardeningTests(unittest.TestCase):
                 buf = io.StringIO()
                 with (
                     self.subTest(case=label),
-                    mock.patch.object(gemini_client, "_http_json", side_effect=AssertionError("must not send")),
+                    mock.patch.object(agent_client, "_http_json", side_effect=AssertionError("must not send")),
                     redirect_stdout(buf),
                 ):
-                    rc = gemini_client.main(["--vault", str(vault_p), "execute-approved-campaign", "--plan-bundle", str(bf)])
+                    rc = agent_client.main(["--vault", str(vault_p), "execute-approved-campaign", "--plan-bundle", str(bf)])
                 self.assertEqual(rc, 1)
                 self.assertEqual(json.loads(buf.getvalue())["error_code"], "CAMPAIGN_LEASE_INVALID")
 
@@ -1483,24 +1483,24 @@ class GeminiClientHardeningTests(unittest.TestCase):
             jpeg = b"\xff\xd8\xff\xe0ok"
             with (
                 mock.patch.object(
-                    gemini_client,
+                    agent_client,
                     "_http_json",
                     return_value={"ok": True, "jpeg_base64": base64.b64encode(jpeg).decode("ascii")},
                 ),
-                mock.patch.object(gemini_client, "atomic_write_regular_file") as mock_write,
+                mock.patch.object(agent_client, "atomic_write_regular_file") as mock_write,
                 redirect_stdout(io.StringIO()),
             ):
-                rc = gemini_client.main(["--vault", str(vault_p), "screenshot", "--output", str(out_file)])
+                rc = agent_client.main(["--vault", str(vault_p), "screenshot", "--output", str(out_file)])
             self.assertEqual(rc, 0)
             self.assertEqual(mock_write.call_args.kwargs["parent_mode"], 0o700)
 
-            for bad_b64 in ("!!!not-base64!!!", "A" * (gemini_client.MAX_SCREENSHOT_B64_CHARS + 4)):
+            for bad_b64 in ("!!!not-base64!!!", "A" * (agent_client.MAX_SCREENSHOT_B64_CHARS + 4)):
                 with (
                     self.subTest(bad_b64_len=len(bad_b64)),
-                    mock.patch.object(gemini_client, "_http_json", return_value={"ok": True, "jpeg_base64": bad_b64}),
+                    mock.patch.object(agent_client, "_http_json", return_value={"ok": True, "jpeg_base64": bad_b64}),
                     self.assertRaises(ValueError),
                 ):
-                    gemini_client.main(["--vault", str(vault_p), "screenshot", "--output", str(out_file)])
+                    agent_client.main(["--vault", str(vault_p), "screenshot", "--output", str(out_file)])
 
     def test_http_json_ipv4_first_prefer_ipv6_and_sni(self) -> None:
         import http.server
@@ -1533,9 +1533,9 @@ class GeminiClientHardeningTests(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            res_ok = gemini_client._http_json("GET", f"http://127.0.0.1:{port}/health?x=1", "sec")
+            res_ok = agent_client._http_json("GET", f"http://127.0.0.1:{port}/health?x=1", "sec")
             self.assertEqual(res_ok, {"ok": True, "path": "/health?x=1"})
-            res_err = gemini_client._http_json("POST", f"http://127.0.0.1:{port}/rpc", "sec", payload={"cmd": "ping"})
+            res_err = agent_client._http_json("POST", f"http://127.0.0.1:{port}/rpc", "sec", payload={"cmd": "ping"})
             self.assertEqual(res_err, {"ok": False, "error": "denied"})
         finally:
             srv.shutdown()
@@ -1592,12 +1592,12 @@ class GeminiClientHardeningTests(unittest.TestCase):
         with (
             mock.patch.object(socket, "getaddrinfo", return_value=fake_infos),
             mock.patch.object(socket, "socket", side_effect=_FakeSock),
-            mock.patch.object(gemini_client.ssl, "create_default_context", return_value=_FakeCtx()),
-            mock.patch.object(gemini_client.http.client, "HTTPSConnection", _FakeHTTPSConn),
+            mock.patch.object(agent_client.ssl, "create_default_context", return_value=_FakeCtx()),
+            mock.patch.object(agent_client.http.client, "HTTPSConnection", _FakeHTTPSConn),
             mock.patch.dict(os.environ, {"CHAOS_PREFER_IPV6": ""}),
         ):
             t0 = time.monotonic()
-            out = gemini_client._http_json("GET", "https://relay.example.com/health", "sec")
+            out = agent_client._http_json("GET", "https://relay.example.com/health", "sec")
             elapsed = time.monotonic() - t0
         self.assertEqual(out, {"ok": True})
         self.assertLess(elapsed, 1.0)
@@ -1609,11 +1609,11 @@ class GeminiClientHardeningTests(unittest.TestCase):
         with (
             mock.patch.object(socket, "getaddrinfo", return_value=fake_infos),
             mock.patch.object(socket, "socket", side_effect=_FakeSock),
-            mock.patch.object(gemini_client.ssl, "create_default_context", return_value=_FakeCtx()),
-            mock.patch.object(gemini_client.http.client, "HTTPSConnection", _FakeHTTPSConn),
+            mock.patch.object(agent_client.ssl, "create_default_context", return_value=_FakeCtx()),
+            mock.patch.object(agent_client.http.client, "HTTPSConnection", _FakeHTTPSConn),
             mock.patch.dict(os.environ, {"CHAOS_PREFER_IPV6": "1"}),
         ):
-            out6 = gemini_client._http_json("GET", "https://relay.example.com/health", "sec")
+            out6 = agent_client._http_json("GET", "https://relay.example.com/health", "sec")
         self.assertEqual(out6, {"ok": True})
         self.assertEqual(attempts, [socket.AF_INET6, socket.AF_INET])
         self.assertEqual(sni_seen, ["relay.example.com"])
@@ -1622,7 +1622,7 @@ class GeminiClientHardeningTests(unittest.TestCase):
             status = 200
 
             def read(self, amt: int | None = None) -> bytes:
-                size = amt if amt is not None else gemini_client.MAX_HTTP_RESPONSE_BYTES + 1
+                size = amt if amt is not None else agent_client.MAX_HTTP_RESPONSE_BYTES + 1
                 return b"x" * size
 
         class _OversizedHTTPSConn(_FakeHTTPSConn):
@@ -1632,12 +1632,12 @@ class GeminiClientHardeningTests(unittest.TestCase):
         with (
             mock.patch.object(socket, "getaddrinfo", return_value=fake_infos),
             mock.patch.object(socket, "socket", side_effect=_FakeSock),
-            mock.patch.object(gemini_client.ssl, "create_default_context", return_value=_FakeCtx()),
-            mock.patch.object(gemini_client.http.client, "HTTPSConnection", _OversizedHTTPSConn),
+            mock.patch.object(agent_client.ssl, "create_default_context", return_value=_FakeCtx()),
+            mock.patch.object(agent_client.http.client, "HTTPSConnection", _OversizedHTTPSConn),
             mock.patch.dict(os.environ, {"CHAOS_PREFER_IPV6": ""}),
             self.assertRaises(ValueError),
         ):
-            gemini_client._http_json("GET", "https://relay.example.com/health", "sec")
+            agent_client._http_json("GET", "https://relay.example.com/health", "sec")
 
         # NB#11: pure-Python fallback warning guarded by lock emits once across concurrent threads
         stderr_buf = io.StringIO()

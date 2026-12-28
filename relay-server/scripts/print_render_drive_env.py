@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-print_render_drive_env.py - Extract Google Drive OAuth2 credentials from local rclone.conf
+print_render_drive_env.py - Extract cloud Drive OAuth2 credentials from local rclone.conf
 for ChaosControl Relay (Render -> Environment -> "Add from .env").
 
 Runs 100% locally on your Linux workstation using Python's standard library; makes zero
@@ -104,7 +104,7 @@ def extract_drive_env_from_rclone(
             )
         if target not in drive_sections:
             raise ValueError(
-                f"Remote '{target}' is not a Google Drive remote in {config_path}. "
+                f"Remote '{target}' is not a cloud Drive remote in {config_path}. "
                 f"Available Drive remotes: {', '.join(drive_sections)}"
             )
         chosen = target
@@ -163,10 +163,10 @@ def main(argv: list[str] | None = None) -> int:
         Path.home() / ".config" / "rclone" / "rclone.conf"
     )
     ap = argparse.ArgumentParser(
-        description="Format Google Drive OAuth env vars from rclone.conf for Render -> Environment."
+        description="Format cloud Drive OAuth env vars from rclone.conf for Render -> Environment."
     )
     ap.add_argument("--config", default=default_cfg, help="Path to rclone.conf")
-    ap.add_argument("--remote", help="Specific rclone remote name (defaults to first Google Drive remote)")
+    ap.add_argument("--remote", help="Specific rclone remote name (defaults to first cloud Drive remote)")
     ap.add_argument("--queue-folder-id", default=DEFAULT_QUEUE_FOLDER_ID)
     ap.add_argument("--results-folder-id", default=DEFAULT_RESULTS_FOLDER_ID)
     ap.add_argument("--masked", action="store_true", help="Mask secret values for safe terminal preview")
@@ -187,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     if not env_map["GDRIVE_CLIENT_ID"] or not env_map["GDRIVE_CLIENT_SECRET"]:
         print(
             "WARNING: client_id or client_secret is empty in rclone.conf (remote uses rclone's internal client). "
-            "Configure your own Google OAuth Desktop/Web client in rclone or supply GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET.",
+            "Configure your own OAuth Desktop/Web client in rclone or supply GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET.",
             file=sys.stderr,
         )
 
