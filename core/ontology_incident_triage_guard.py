@@ -28,7 +28,7 @@ APP_VERSION_CODE = 38
 MAX_APPROVALS = 1
 MID_RUN_APPROVALS_ALLOWED = 0
 POST_RUN_APPROVALS_ALLOWED = 0
-ROG_MAX_VRAM_MIB = 4740
+WORKSTATION_MAX_VRAM_MIB = 4740
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -302,7 +302,7 @@ class IncidentGraphTriageLease:
     t0_ms: int
     approvals_used: int = 1
     allow_remediation_exec: bool = False
-    max_vram_mib: int = ROG_MAX_VRAM_MIB
+    max_vram_mib: int = WORKSTATION_MAX_VRAM_MIB
 
     def __post_init__(self) -> None:
         if not isinstance(self.lease_id, str) or not self.lease_id.strip():
@@ -311,8 +311,8 @@ class IncidentGraphTriageLease:
             raise ValueError("t0_ms must be a non-negative integer")
         if type(self.approvals_used) is not int or self.approvals_used < 0 or self.approvals_used > MAX_APPROVALS:
             raise ValueError(f"approvals_used={self.approvals_used!r} exceeds MAX_APPROVALS={MAX_APPROVALS}")
-        if type(self.max_vram_mib) is not int or self.max_vram_mib <= 0 or self.max_vram_mib > ROG_MAX_VRAM_MIB:
-            raise ValueError(f"max_vram_mib={self.max_vram_mib!r} outside (0, {ROG_MAX_VRAM_MIB}]")
+        if type(self.max_vram_mib) is not int or self.max_vram_mib <= 0 or self.max_vram_mib > WORKSTATION_MAX_VRAM_MIB:
+            raise ValueError(f"max_vram_mib={self.max_vram_mib!r} outside (0, {WORKSTATION_MAX_VRAM_MIB}]")
         if self.allow_remediation_exec is not False:
             raise RemediationFirewallError("PROPOSED_REMEDIATION_EXECUTION_FORBIDDEN")
 
@@ -357,8 +357,8 @@ def audit_offline_rca_env(
     violations: List[str] = [f"BLOCKED_CLOUD_KEY:{key}" for key in sorted(found_keys)]
     if type(requested_vram_mib) is not int or requested_vram_mib < 0:
         violations.append(f"VRAM_CAP_INVALID:{requested_vram_mib!r}")
-    elif requested_vram_mib > ROG_MAX_VRAM_MIB:
-        violations.append(f"VRAM_CAP_EXCEEDED:{requested_vram_mib}>{ROG_MAX_VRAM_MIB}")
+    elif requested_vram_mib > WORKSTATION_MAX_VRAM_MIB:
+        violations.append(f"VRAM_CAP_EXCEEDED:{requested_vram_mib}>{WORKSTATION_MAX_VRAM_MIB}")
     return (len(violations) == 0), violations
 
 

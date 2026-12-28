@@ -78,7 +78,17 @@ public final class ShaftMcpMobileAdapter {
                     "shaft.describe_tool",
                     "shaft.call_tool",
                     "github.repo_metadata",
-                    "github.issue_batch"
+                    "github.issue_batch",
+                    "mirror.start",
+                    "mirror.stop",
+                    "mirror.status",
+                    "mirror.frame",
+                    "mirror.input",
+                    "terminal.launch_headed",
+                    "terminal.send",
+                    "terminal.capture",
+                    "terminal.state",
+                    "terminal.close"
             ))
     );
 
@@ -145,7 +155,12 @@ public final class ShaftMcpMobileAdapter {
                     "guide.annotate",
                     "guide.clear",
                     "device.capabilities",
-                    "device.guide"
+                    "device.guide",
+                    "stream.start",
+                    "stream.stop",
+                    "stream.status",
+                    "stream.frame",
+                    "stream.input"
             ))
     );
 
@@ -1299,7 +1314,8 @@ public final class ShaftMcpMobileAdapter {
                     "stop_bg", "session.close",
                     "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state",
                     "ui.rehydrate_observation",
-                    "device.capabilities", "device.guide"
+                    "device.capabilities", "device.guide",
+                    "stream.stop", "stream.status", "stream.frame"
             ))
     );
 

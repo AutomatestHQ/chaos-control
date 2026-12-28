@@ -114,12 +114,12 @@ class TestV401Versioning(unittest.TestCase):
     def test_session_lock_uses_app_version(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             table = SessionLockTable(root=td)
-            table.acquire("desktop-rog")
+            table.acquire("desktop-workstation")
             try:
-                on_disk = json.loads((Path(td) / "session-desktop-rog.lock").read_text(encoding="utf-8"))
+                on_disk = json.loads((Path(td) / "session-desktop-workstation.lock").read_text(encoding="utf-8"))
                 self.assertEqual(on_disk["version"], APP_VERSION)
             finally:
-                table.release("desktop-rog")
+                table.release("desktop-workstation")
 
 
 class TestV401DaemonKeepalive(unittest.TestCase):
@@ -164,7 +164,7 @@ class TestV401DaemonKeepalive(unittest.TestCase):
         daemon = object.__new__(self.daemon_mod.StandaloneDesktopDaemon)
         daemon.relay_url = "https://relay.example.invalid"
         daemon.relay_secret = "a" * 32
-        daemon.nickname = "rog"
+        daemon.nickname = "workstation"
         daemon.device_entry = {"platform": "linux", "device_id": "dev-1", "capabilities": [], "spki_sha256": "0" * 64}
         daemon.executor = mock.MagicMock()
         daemon.executor.get_readiness.return_value = {"background_ready": True}
@@ -181,7 +181,7 @@ class TestV401DaemonKeepalive(unittest.TestCase):
         daemon._state_lock.__enter__.return_value = None
         daemon._state_lock.__exit__.return_value = False
         daemon.registry = mock.MagicMock()
-        daemon.registry.get_active_device.return_value = {"nickname": "rog"}
+        daemon.registry.get_active_device.return_value = {"nickname": "workstation"}
         daemon.registry.is_spki_revoked.return_value = False
         daemon._list_pending_task_files = lambda: []
 
@@ -195,7 +195,7 @@ class TestV401DaemonKeepalive(unittest.TestCase):
                 return False
 
             def read(self) -> bytes:
-                return json.dumps({"ok": True, "nickname": "rog", "disconnected_by_user": False}).encode("utf-8")
+                return json.dumps({"ok": True, "nickname": "workstation", "disconnected_by_user": False}).encode("utf-8")
 
         def _fake_urlopen(_req, timeout=None):
             seen_timeouts.append(timeout)

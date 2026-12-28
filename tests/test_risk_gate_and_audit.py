@@ -805,7 +805,7 @@ class Cycle2SafetyWiringTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             ex = smb.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="linux",
@@ -829,7 +829,7 @@ class Cycle2SafetyWiringTests(unittest.TestCase):
             cyc: dict[str, Any] = {}
             cyc["self"] = cyc
             ex_cyc = smb.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="linux",

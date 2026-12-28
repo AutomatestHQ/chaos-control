@@ -68,7 +68,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         }
         seen: set[str] = set()
         for bad_url in (
-            "http://rog.local/hook",
+            "http://workstation.local/hook",
             "https://user:pass@example.com/hook",
             "https://127.0.0.1/hook",
             "https://168.63.129.16/hook",
@@ -104,7 +104,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         # Duplicate header differing only in case fails closed.
         self.assertEqual(
             grd.verify_signed_media_webhook(
-                callback_url="https://rog.example/hook",
+                callback_url="https://workstation.example/hook",
                 content_type="application/json",
                 raw_body=body,
                 headers={"x-chaos-signature-256": "0" * 64, **headers},
@@ -124,7 +124,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         ):
             self.assertEqual(
                 grd.verify_signed_media_webhook(
-                    callback_url="https://rog.example/hook",
+                    callback_url="https://workstation.example/hook",
                     content_type="application/json",
                     raw_body=body,
                     headers={**headers, **bad_override},
@@ -138,7 +138,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
 
         self.assertEqual(
             grd.verify_signed_media_webhook(
-                callback_url="https://rog.example/hook",
+                callback_url="https://workstation.example/hook",
                 content_type="multipart/form-data",
                 raw_body=body,
                 headers=headers,
@@ -150,7 +150,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         )
         self.assertEqual(
             grd.verify_signed_media_webhook(
-                callback_url="https://rog.example/hook",
+                callback_url="https://workstation.example/hook",
                 content_type="application/json\r\n",
                 raw_body=body,
                 headers=headers,
@@ -162,7 +162,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         )
         self.assertEqual(
             grd.verify_signed_media_webhook(
-                callback_url="https://rog.example/hook",
+                callback_url="https://workstation.example/hook",
                 content_type="application/json",
                 raw_body=body,
                 headers=headers,
@@ -179,7 +179,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         ):
             self.assertEqual(
                 grd.verify_signed_media_webhook(
-                    callback_url="https://rog.example/hook",
+                    callback_url="https://workstation.example/hook",
                     content_type="application/json",
                     raw_body=body,
                     headers=bad_hdr_map,  # type: ignore[arg-type]
@@ -191,7 +191,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             grd.verify_signed_media_webhook(
-                callback_url="https://rog.example/hook",
+                callback_url="https://workstation.example/hook",
                 content_type="application/json",
                 raw_body=body,
                 headers=headers,
@@ -201,7 +201,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
             )
         self.assertEqual(
             grd.verify_signed_media_webhook(
-                callback_url="https://rog.example/hook",
+                callback_url="https://workstation.example/hook",
                 content_type="application/json",
                 raw_body=body,
                 headers={**headers, "X-Chaos-Signature-256": "0" * 64},
@@ -214,7 +214,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         self.assertNotIn(nonce, seen)
         self.assertEqual(
             grd.verify_signed_media_webhook(
-                callback_url="https://rog.example/hook",
+                callback_url="https://workstation.example/hook",
                 content_type="application/json",
                 raw_body=body,
                 headers=headers,
@@ -226,7 +226,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         )
         self.assertEqual(
             grd.verify_signed_media_webhook(
-                callback_url="https://rog.example/hook",
+                callback_url="https://workstation.example/hook",
                 content_type="application/json",
                 raw_body=body,
                 headers=headers,
@@ -239,7 +239,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         # Case-insensitive HTTP headers accepted and replay blocked thereafter.
         lower_headers = {k.lower(): v for k, v in headers.items()}
         first = grd.verify_signed_media_webhook(
-            callback_url="https://rog.example/hook",
+            callback_url="https://workstation.example/hook",
             content_type="application/json; charset=utf-8",
             raw_body=body,
             headers=lower_headers,
@@ -249,7 +249,7 @@ class AudioPostprodIngressGuardTests(unittest.TestCase):
         )
         self.assertTrue(first["ok"])
         replay = grd.verify_signed_media_webhook(
-            callback_url="https://rog.example/hook",
+            callback_url="https://workstation.example/hook",
             content_type="application/json",
             raw_body=body,
             headers=headers,

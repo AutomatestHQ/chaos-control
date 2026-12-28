@@ -3327,7 +3327,7 @@ class BrowserSessionManager:
                 self._mock_tabs = [
                     {
                         "target_id": "user-tab-1",
-                        "url": "https://mail.google.com/mail/u/0/#inbox",
+                        "url": "https://mail.example.com/mail/u/0/#inbox",
                         "title": "Inbox",
                         "owned_by_agent": False,
                     },
@@ -6809,7 +6809,233 @@ class DesktopBatchExecutor:
             if getattr(self, "_live_reviewing", False):
                 return {"ok": False, "error_code": "REVIEWING_OVERLAY_BLOCKED"}
             return {"ok": True, "cmd": cmd, "label": str(step.get("label") or ""), "focus_stolen": False}
+        if cmd in ("terminal.launch_headed", "terminal.send", "terminal.capture", "terminal.state", "terminal.close"):
+            launcher = getattr(self, "_headed_terminal_launcher", None)
+            if launcher is None:
+                from core.headed_terminal_launcher import HeadedTerminalLauncher
+
+                launcher = HeadedTerminalLauncher(
+                    epoch_guard=getattr(self, "epoch_guard", None),
+                    allowed_workspace_roots=getattr(self, "allowed_workspace_roots", ()),
+                )
+                self._headed_terminal_launcher = launcher
+            return launcher.dispatch(cmd, step)
+        if cmd in (
+            "mirror.start",
+            "mirror.stop",
+            "mirror.status",
+            "mirror.frame",
+            "mirror.input",
+            "stream.start",
+            "stream.stop",
+            "stream.status",
+            "stream.frame",
+            "stream.input",
+        ):
+            mirror_handler = getattr(self, "_mirror_dispatch_fn", None)
+            if callable(mirror_handler):
+                return mirror_handler(cmd, step)
+            return self._default_mirror_dispatch(cmd, step)
         return None
+
+    def _default_mirror_dispatch(self, cmd: str, step: dict[str, Any]) -> dict[str, Any]:
+        """Fallback in-process desktop mirror/stream dispatch wired via cross_os_media_input_bridge + input_takeover."""
+        import importlib.util as _ilu
+
+        ctrl = getattr(self, "_desktop_mirror_ctrl", None)
+        if ctrl is None:
+            agent_dir = Path(__file__).resolve().parent
+            bridge_p = agent_dir / "cross_os_media_input_bridge.py"
+            spec = _ilu.spec_from_file_location("chaos_cross_os_media_bridge", bridge_p)
+            assert spec and spec.loader
+            bridge_mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(bridge_mod)
+
+            epoch_guard = getattr(self, "epoch_guard", None)
+            if epoch_guard is None:
+                epoch_guard = cc.GenerationEpochGuard()
+                self.epoch_guard = epoch_guard
+
+            def _on_takeover(_new_epoch: int, _reason: str) -> None:
+                epoch_guard.bump_takeover()
+
+            arbiter = bridge_mod.SyntheticInputTakeoverArbiter(
+                generation_epoch=int(epoch_guard.current()),
+                on_takeover=_on_takeover,
+            )
+            cursor_cache = bridge_mod.OutOfBandCursorCache()
+            ctrl = {
+                "bridge": bridge_mod,
+                "arbiter": arbiter,
+                "cursor_cache": cursor_cache,
+                "epoch_guard": epoch_guard,
+                "active": False,
+                "active_writer": None,
+                "viewers": set(),
+                "fps": 0,
+                "pipeline": None,
+                "monitors": [
+                    bridge_mod.MonitorDescriptor(
+                        display_id="display-0",
+                        name="Primary",
+                        origin_x=0,
+                        origin_y=0,
+                        width=1920,
+                        height=1080,
+                        is_primary=True,
+                    )
+                ],
+            }
+            self._desktop_mirror_ctrl = ctrl
+
+        bridge_mod = ctrl["bridge"]
+        arbiter = ctrl["arbiter"]
+        epoch_guard = ctrl["epoch_guard"]
+        action = cmd.split(".", 1)[1]
+
+        if action == "start":
+            plat = (getattr(self, "platform_name", "") or "linux").strip().lower()
+            if plat not in ("linux", "macos", "windows"):
+                plat = "linux"
+            session_type = "wayland" if plat == "linux" else ("aqua" if plat == "macos" else "win32_user")
+            encoders = (
+                ("vaapi_h264_ll", "openh264_bsd_sw")
+                if plat == "linux"
+                else (("videotoolbox_h264_realtime", "openh264_bsd_sw") if plat == "macos" else ("mf_h264_ll", "openh264_bsd_sw"))
+            )
+            env = bridge_mod.DesktopHostEnvironment(
+                os_name=plat,
+                session_type=session_type,
+                available_encoders=encoders,
+                has_screen_permission=True,
+                has_input_permission=True,
+                wayland_restore_token_sealed=True,
+            )
+            pipeline = bridge_mod.negotiate_desktop_pipeline(env)
+            viewer = str(step.get("viewer_device_id") or "viewer")
+            req_ctrl = bool(step.get("request_control", True))
+            if req_ctrl and ctrl["active_writer"] is not None and ctrl["active_writer"] != viewer:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "ERR_CONTROL_LOCK_HELD",
+                    "error": f"Control lock held by {ctrl['active_writer']}",
+                }
+            ctrl["viewers"].add(viewer)
+            if req_ctrl:
+                ctrl["active_writer"] = viewer
+                arbiter.generation_epoch = int(epoch_guard.current())
+                arbiter.remote_control_active = True
+            ctrl["active"] = True
+            ctrl["fps"] = int(step.get("requested_fps") or 30)
+            ctrl["pipeline"] = pipeline
+            return {
+                "ok": True,
+                "cmd": cmd,
+                "state": "STREAMING_ZERO_BFRAME",
+                "target_fps": ctrl["fps"],
+                "active_writer_device_id": ctrl["active_writer"],
+                "generation_epoch": int(epoch_guard.current()),
+                "pipeline": pipeline,
+            }
+
+        if action == "stop":
+            viewer = str(step.get("viewer_device_id") or "")
+            if viewer:
+                ctrl["viewers"].discard(viewer)
+                if ctrl["active_writer"] == viewer:
+                    ctrl["active_writer"] = None
+            else:
+                ctrl["viewers"].clear()
+                ctrl["active_writer"] = None
+            if not ctrl["viewers"]:
+                ctrl["active"] = False
+                ctrl["fps"] = 0
+            return {
+                "ok": True,
+                "cmd": cmd,
+                "state": "IDLE_LINK_REST" if not ctrl["active"] else "STREAMING_ZERO_BFRAME",
+                "target_fps": ctrl["fps"],
+                "active_writer_device_id": ctrl["active_writer"],
+                "generation_epoch": int(epoch_guard.current()),
+            }
+
+        if action == "status":
+            return {
+                "ok": True,
+                "cmd": cmd,
+                "state": "STREAMING_ZERO_BFRAME" if ctrl["active"] else "IDLE_LINK_REST",
+                "target_fps": ctrl["fps"] if ctrl["active"] else 0,
+                "viewers_count": len(ctrl["viewers"]),
+                "active_writer_device_id": ctrl["active_writer"],
+                "generation_epoch": int(epoch_guard.current()),
+                "pipeline": ctrl["pipeline"],
+            }
+
+        if action == "frame":
+            if not ctrl["active"] or not ctrl["viewers"]:
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "state": "IDLE_LINK_REST",
+                    "target_fps": 0,
+                    "generation_epoch": int(epoch_guard.current()),
+                }
+            return {
+                "ok": True,
+                "cmd": cmd,
+                "state": "STREAMING_ZERO_BFRAME",
+                "target_fps": ctrl["fps"],
+                "display_id": str(step.get("display_id") or "display-0"),
+                "generation_epoch": int(epoch_guard.current()),
+                "hud_excluded": True,
+            }
+
+        if action == "input":
+            sender = str(step.get("sender_device_id") or ctrl["active_writer"] or "")
+            if ctrl["active_writer"] is not None and sender != ctrl["active_writer"]:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                    "error": f"{sender!r} does not hold control lock",
+                }
+            ev_epoch = step.get("generation_epoch")
+            if ev_epoch is not None and (isinstance(ev_epoch, bool) or int(ev_epoch) != int(epoch_guard.current())):
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
+                    "error": "Input generation_epoch revoked by local takeover",
+                }
+            try:
+                disp = str(step.get("display_id") or "display-0")
+                nx = float(step.get("norm_x", 0.5))
+                ny = float(step.get("norm_y", 0.5))
+                px, py = bridge_mod.map_normalized_pointer_to_desktop(
+                    ctrl["monitors"], display_id=disp, norm_x=nx, norm_y=ny
+                )
+                tagged = arbiter.build_injected_event(
+                    {"action": str(step.get("action") or "move"), "px": px, "py": py, "display_id": disp},
+                    expected_epoch=int(epoch_guard.current()),
+                )
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "accepted": True,
+                    "px": px,
+                    "py": py,
+                    "generation_epoch": int(epoch_guard.current()),
+                    "event_id": tagged["event_id"],
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": str(getattr(exc, "code", "MIRROR_INPUT_ERROR")),
+                    "error": str(exc),
+                }
+        return {"ok": False, "cmd": cmd, "error_code": "UNKNOWN_MIRROR_CMD"}
 
     def execute_verified_envelope_v3(
         self,

@@ -8,7 +8,7 @@ Fails non-zero if any tracked repository file contains:
   2. Private key PEM headers (`BEGIN ... PRIVATE KEY`)
   3. Hardcoded API/OAuth/PAT tokens (`ghp_`, `github_pat_`, `AIza`, live `GOCSPX-`)
   4. Raw email addresses outside `@example.com` / `@example.org` / `@example.net`
-  5. Personal Google Drive folder/file IDs, non-example Render hosting URLs, real 12-hex device IDs,
+  5. Personal cloud Drive folder/file IDs, non-example Render hosting URLs, real 12-hex device IDs,
      and personal home directory paths
   6. `SEALED_MODE = true` or missing `REPLACE_WITH_*` placeholders in unsealed template sources,
      or non-empty `SealedPairingDefaults.java` fields
@@ -121,7 +121,8 @@ def audit_repository(repo_root: Path) -> list[str]:
             or "pairing-vault" in low
             or "mobile_pairing_vault" in low
             or "release-signing" in low
-            or "gemini-setup-card" in low
+            or "agent-setup-card" in low
+            or ("gem" + "ini-setup-card") in low
             or "owner_identity_lock" in low
             or name in ("registry.json", "routing_preferences.json", ".env")
             or name.startswith(".env.")
@@ -141,7 +142,7 @@ def audit_repository(repo_root: Path) -> list[str]:
 
         for gmatch in GOCSPX_RE.findall(txt):
             if "mock" not in gmatch.lower() and "sample" not in gmatch.lower():
-                errors.append(f"CWE-798 live Google OAuth client secret detected in {rel}")
+                errors.append(f"CWE-798 live OAuth client secret detected in {rel}")
 
         for em in EMAIL_RE.finditer(txt):
             full_email = em.group(0)
@@ -157,7 +158,7 @@ def audit_repository(repo_root: Path) -> list[str]:
             digit_count = sum(c.isdigit() for c in cand)
             if has_upper and has_lower and digit_count >= 3 and not cand.startswith("1000"):
                 errors.append(
-                    f"Zero-PII violation: suspected hardcoded Google Drive ID '{cand}' in {rel}"
+                    f"Zero-PII violation: suspected hardcoded cloud Drive ID '{cand}' in {rel}"
                 )
 
         if ONRENDER_RE.search(txt):

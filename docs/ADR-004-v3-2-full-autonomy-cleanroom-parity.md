@@ -25,4 +25,4 @@ foreground, and click-through guide autonomy with clean-room MIT architectural p
 4. **Wave 4 (`#11` — Protocol v3.2)**:
    - Synced Python + pure-JDK-17 Java allowlists for `ui.assert_header`, `ui.scroll_until_visible`, `ui.if_present_tap`, `ui.wait_tree_settle`, `ui.observe_state`, `guide.annotate`, `guide.clear`, `desktop.act_background`, `desktop.guide_annotate`, `desktop.readiness`.
    - Per-step `preconditions`, monotonic `generation_epoch` takeover invalidation, `idempotent: false` -> `UNKNOWN_NO_RETRY`, `on_fail: "skip_and_record"` -> `unexpected_findings[]`.
-   - 3-layer Gemini observation (`device_state` + 6-clock `clocks_ms`, `@n1..@nK` + `changed_nodes` diff, `exclude_packages` masked SoM).
+   - 3-layer Agent observation (`device_state` + 6-clock `clocks_ms`, `@n1..@nK` + `changed_nodes` diff, `exclude_packages` masked SoM).

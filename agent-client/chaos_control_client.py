@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-chaos_control_client.py - Gemini Cloud VM -> ChaosControl Phone Relay HTTPS RPC Client.
+chaos_control_client.py - Agent Cloud/Local VM -> ChaosControl Device Relay HTTPS RPC Client.
 
-Used directly by Gemini inside execute_bash (after reading chaos-control-pairing-vault.json
-from Google Drive) to drive the user's phone invisibly via the ChaosControl Shizuku APK.
+Used directly by AI agents (after reading chaos-control-pairing-vault.json)
+to drive paired mobile and desktop devices via the ChaosControl Relay.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from core.task_file import (  # noqa: E402
 )
 from core.tool_registry import (  # noqa: E402
     COORD_SPACES,
-    export_gemini_declarations,
+    export_function_declarations,
     export_mcp_tools,
     export_openai_tools,
     export_openapi_31,
@@ -58,7 +58,7 @@ def _resolve_user_agent(default_ua: str) -> str:
     return raw.strip() or default_ua
 
 
-DEFAULT_USER_AGENT = _resolve_user_agent(f"ChaosControl-GeminiClient/{APP_VERSION}")
+DEFAULT_USER_AGENT = _resolve_user_agent(f"ChaosControl-AgentClient/{APP_VERSION}")
 
 try:
     from security import chaos_crypto as _cc
@@ -81,12 +81,12 @@ def _read_json_safe(
         raise ValueError(f"Refusing non-regular or oversized {label}: {path}")
     return parse_json_strict_bytes(raw, allow_list_root=allow_list_root)
 
-GEMINI_CAMPAIGN_TOOL_DECLARATIONS: list[dict[str, Any]] = export_gemini_declarations()
+AGENT_CAMPAIGN_TOOL_DECLARATIONS: list[dict[str, Any]] = export_function_declarations()
 
 
 def _export_schema_doc(fmt: str) -> Any:
-    if fmt == "gemini":
-        return export_gemini_declarations()
+    if fmt in ("functions", "function_declarations"):
+        return export_function_declarations()
     if fmt == "openapi":
         return export_openapi_31()
     if fmt == "mcp":
@@ -274,7 +274,7 @@ def _coerce_cli_coord(val: int | float, coord_space: str, name: str) -> int | fl
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Gemini -> ChaosControl Phone HTTPS RPC Client")
+    p = argparse.ArgumentParser(description="Agent -> ChaosControl Device HTTPS RPC Client")
     p.add_argument("--vault", help="Path to chaos-control-pairing-vault.json")
     p.add_argument("--ca-cert", help="Optional custom CA PEM (for local TLS tests)")
     p.add_argument("--screen", choices=("background", "main"), default="background")
@@ -282,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--campaign-lease", default="", help="Path to signed CampaignApprovalLease JSON for mutating RPCs")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("health", help="Check if the phone is connected to the ChaosControl Relay.")
+    sub.add_parser("health", help="Check if devices are connected to the ChaosControl Relay.")
     sub.add_parser("ping", help="Query Shizuku uid-2000 engine status and active virtual displays.")
     p_caps = sub.add_parser("capabilities", help="Return secret-free device.capabilities JSON.")
     p_caps.add_argument("--slot", choices=("mobile", "desktop"), default="mobile")
@@ -291,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
     p_guide.add_argument("--slot", choices=("mobile", "desktop"), default="mobile")
     p_guide.add_argument("--local", action="store_true", help="Emit local guide Markdown without calling relay.")
     p_exp = sub.add_parser("export-schema", help="Export deterministic tool schemas from core/tool_registry.py.")
-    p_exp.add_argument("--format", choices=("gemini", "openapi", "mcp", "openai"), required=True)
+    p_exp.add_argument("--format", choices=("functions", "openapi", "mcp", "openai"), required=True)
     p_dry = sub.add_parser("plan-dry-run", help="Run offline Phase 0->Gate 2 risk preview on a candidate plan JSON.")
     p_dry.add_argument("--spec", required=True, help="Path to plan JSON file.")
     p_dry.add_argument("--slot", choices=("mobile", "desktop"), default="mobile")
@@ -334,6 +334,37 @@ def main(argv: list[str] | None = None) -> int:
 
     p_exec = sub.add_parser("execute-approved-campaign", help="Phase 2+3 single-lease campaign batch execution (0 mid/post prompts).")
     p_exec.add_argument("--plan-bundle", required=True, help="Path to JSON with campaign_lease and item_groups/steps")
+
+    # Remote headed ChaosTerminal launcher commands (#309)
+    p_tl = sub.add_parser("terminal-launch", help="Launch a headed terminal window on target desktop (requires --campaign-lease).")
+    p_tl.add_argument("--session-id", default="")
+    p_tl.add_argument("--cwd", default="")
+    p_tl.add_argument("--emulator", default="")
+    p_tl.add_argument("--title", default="ChaosTerminal")
+    p_tl.add_argument("--ready-marker", default="")
+    p_tl.add_argument("--initial-input", default="")
+    p_tl.add_argument("--argv", nargs="+", default=None)
+
+    p_ts = sub.add_parser("terminal-send", help="Send input to a headed terminal session (requires --campaign-lease).")
+    p_ts.add_argument("session_id")
+    p_ts.add_argument("text")
+    p_ts.add_argument("--no-newline", action="store_true")
+
+    p_tc = sub.add_parser("terminal-capture", help="Capture bounded output lines from a headed terminal session (read-only).")
+    p_tc.add_argument("session_id")
+    p_tc.add_argument("--max-lines", type=int, default=120)
+
+    p_tst = sub.add_parser("terminal-state", help="Inspect headed terminal session state (read-only).")
+    p_tst.add_argument("--session-id", default="")
+
+    p_tcl = sub.add_parser("terminal-close", help="Non-destructively close a headed terminal session (requires --campaign-lease).")
+    p_tcl.add_argument("session_id")
+
+    # Live mirroring / stream status & stop commands (#308)
+    p_st_status = sub.add_parser("stream-status", help="Inspect live screen stream status (read-only).")
+    p_st_status.add_argument("--host-device-id", default="")
+    p_st_stop = sub.add_parser("stream-stop", help="Stop active live screen stream (read-only teardown).")
+    p_st_stop.add_argument("--host-device-id", default="")
 
     args = p.parse_args(argv)
 
@@ -441,6 +472,13 @@ def main(argv: list[str] | None = None) -> int:
         "stop-bg": "stop_bg",
         "capabilities": "device.capabilities",
         "guide": "device.guide",
+        "terminal-launch": "terminal.launch_headed",
+        "terminal-send": "terminal.send",
+        "terminal-capture": "terminal.capture",
+        "terminal-state": "terminal.state",
+        "terminal-close": "terminal.close",
+        "stream-status": "stream.status",
+        "stream-stop": "stream.stop",
     }
     payload: dict[str, Any] = {"cmd": rpc_map.get(args.cmd, args.cmd), "screen": args.screen}
     if args.coord_space != "px":
@@ -469,6 +507,36 @@ def main(argv: list[str] | None = None) -> int:
         payload["text"] = args.text
     elif args.cmd == "key":
         payload["keycode"] = args.keycode
+    elif args.cmd == "terminal-launch":
+        if args.session_id:
+            payload["session_id"] = args.session_id
+        if args.cwd:
+            payload["cwd"] = args.cwd
+        if args.emulator:
+            payload["emulator"] = args.emulator
+        if args.title:
+            payload["title"] = args.title
+        if args.ready_marker:
+            payload["ready_marker"] = args.ready_marker
+        if args.initial_input:
+            payload["initial_input"] = args.initial_input
+        if args.argv:
+            payload["argv"] = list(args.argv)
+    elif args.cmd == "terminal-send":
+        payload["session_id"] = args.session_id
+        payload["text"] = args.text
+        payload["append_newline"] = not bool(args.no_newline)
+    elif args.cmd == "terminal-capture":
+        payload["session_id"] = args.session_id
+        payload["max_lines"] = args.max_lines
+    elif args.cmd == "terminal-state":
+        if args.session_id:
+            payload["session_id"] = args.session_id
+    elif args.cmd == "terminal-close":
+        payload["session_id"] = args.session_id
+    elif args.cmd in ("stream-status", "stream-stop"):
+        if args.host_device_id:
+            payload["host_device_id"] = args.host_device_id
 
     lease_doc: dict[str, Any] | None = None
     if getattr(args, "campaign_lease", ""):

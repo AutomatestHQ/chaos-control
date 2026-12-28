@@ -190,13 +190,13 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
 
         self.desk_entry = self.registry.enroll_device(
             slot="desktop",
-            nickname="rog",
+            nickname="workstation",
             platform="linux",
             device_spki_b64=base64.b64encode(desk_spki_der).decode("ascii"),
         )
         self.mob_entry = self.registry.enroll_device(
             slot="mobile",
-            nickname="s25",
+            nickname="phone",
             platform="android",
             device_spki_b64=base64.b64encode(mob_spki_der).decode("ascii"),
         )
@@ -218,7 +218,7 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
 
     def _make_daemon(self) -> Any:
         daemon = desktop_daemon.StandaloneDesktopDaemon(
-            nickname="rog",
+            nickname="workstation",
             secrets_dir=self.secrets_dir,
             bus_root=self.bus_root,
             workspace_roots=[self.ws_root],
@@ -251,7 +251,7 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
         return cc.seal_task_envelope_v3(
             {"task_id": task_id, "steps": steps},
             self.vault,
-            target_nickname="s25",
+            target_nickname="phone",
             target_slot="mobile",
             target_device_spki_sha256=self.mob_entry["spki_sha256"],
             batch_preauthorized=True,
@@ -291,7 +291,7 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
         m_task = asyncio.create_task(
             _mock_mobile_ws_client(
                 self.port,
-                nickname="s25",
+                nickname="phone",
                 vault=self.vault,
                 mob_spki_sha256=self.mob_entry["spki_sha256"],
                 stop_event=stop,
@@ -381,10 +381,10 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
                 _http_json,
                 "POST",
                 f"{self.base_url}/devices/rename",
-                {"slot": "desktop", "new_nickname": "rog_ws"},
+                {"slot": "desktop", "new_nickname": "workstation_ws"},
             )
             self.assertEqual(rc, 200)
-            await _wait_until(lambda: daemon.nickname == "rog_ws")
+            await _wait_until(lambda: daemon.nickname == "workstation_ws")
 
             dc, _ = await asyncio.to_thread(
                 _http_json,
@@ -468,7 +468,7 @@ class DesktopWsBridgeE2ETests(unittest.IsolatedAsyncioTestCase):
                 [
                     "enroll-desktop",
                     "--nickname",
-                    "rog",
+                    "workstation",
                     "--platform",
                     "linux",
                     "--secrets-dir",

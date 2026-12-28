@@ -26,10 +26,10 @@ def _load(name: str, rel: str):
 class NodeTokenTakeoverTests(unittest.TestCase):
     def test_sibling_token_cannot_authenticate(self) -> None:
         master = b"m" * 32
-        tok = derive_node_token(master, "desktop", "rog-1")
-        self.assertTrue(verify_node_token(master, tok, "desktop", "rog-1"))
-        self.assertFalse(verify_node_token(master, tok, "desktop", "rog-2"))
-        self.assertFalse(verify_node_token(master, tok, "mobile", "rog-1"))
+        tok = derive_node_token(master, "desktop", "workstation-1")
+        self.assertTrue(verify_node_token(master, tok, "desktop", "workstation-1"))
+        self.assertFalse(verify_node_token(master, tok, "desktop", "workstation-2"))
+        self.assertFalse(verify_node_token(master, tok, "mobile", "workstation-1"))
 
     def test_takeover_events(self) -> None:
         takeover = _load("input_takeover", "desktop-agent/input_takeover.py")

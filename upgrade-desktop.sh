@@ -113,7 +113,7 @@ PAYLOAD_DIRS = (
     "desktop-agent",
     "relay-server",
     "docs",
-    "gemini-client",
+    "agent-client",
     "skills",
 )
 EXCLUDED_DIRS = {
@@ -327,7 +327,7 @@ PAYLOAD_DIRS = (
     "desktop-agent",
     "relay-server",
     "docs",
-    "gemini-client",
+    "agent-client",
     "skills",
 )
 EXCLUDED_DIRS = {

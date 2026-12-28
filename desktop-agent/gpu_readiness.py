@@ -226,7 +226,7 @@ def select_ffmpeg_encoder(
     telemetry: dict[str, Any] | None = None,
     probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Select HW encoder under 8-bit SDR + ROG thermal/VRAM gates, else CPU `libx264` with `hw_fallback`."""
+    """Select HW encoder under 8-bit SDR + workstation thermal/VRAM gates, else CPU `libx264` with `hw_fallback`."""
     cap = probe if probe is not None else probe_ffmpeg_hw_encoders()
     ready = gpu_readiness(telemetry=telemetry)
     encoders = cap.get("encoders") if isinstance(cap.get("encoders"), dict) else {}

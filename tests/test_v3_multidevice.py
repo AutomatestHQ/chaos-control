@@ -79,15 +79,15 @@ class MultiDeviceRegistryAndRouterTests(unittest.TestCase):
         # Desktop-only enrollment works with zero paired phone
         desk = reg.enroll_device(
             slot="desktop",
-            nickname="rog",
+            nickname="workstation",
             platform="linux",
             device_spki_b64=self.desk_spki_b64,
             aliases=["workstation", "جهازي"],
             now_ms=FIXED_NOW_MS,
         )
         self.assertEqual(desk["slot"], "desktop")
-        self.assertEqual(desk["queue_subpath"], "queue/rog")
-        self.assertEqual(desk["results_subpath"], "results/rog")
+        self.assertEqual(desk["queue_subpath"], "queue/workstation")
+        self.assertEqual(desk["results_subpath"], "results/workstation")
         self.assertEqual(len(reg.list_active_devices()), 1)
 
         # Enrolling a 2nd desktop without rotate=True MUST fail with SlotOccupiedError
@@ -143,7 +143,7 @@ class MultiDeviceRegistryAndRouterTests(unittest.TestCase):
         with self.assertRaises(cc.ChaosSecurityError) as rev_err:
             reg.enroll_device(
                 slot="desktop",
-                nickname="rog-old",
+                nickname="workstation-old",
                 platform="linux",
                 device_spki_b64=self.desk_spki_b64,
                 rotate=True,
@@ -177,7 +177,7 @@ class MultiDeviceRegistryAndRouterTests(unittest.TestCase):
         )
         reg.enroll_device(
             slot="desktop",
-            nickname="rog",
+            nickname="workstation",
             platform="windows",
             device_spki_b64=self.desk_spki_b64,
             aliases=["pc", "workstation", "جهازي"],
@@ -191,7 +191,7 @@ class MultiDeviceRegistryAndRouterTests(unittest.TestCase):
         )
         self.assertEqual(
             resolve_target_device(reg, target="workstation", now_ms=FIXED_NOW_MS + 1000)["nickname"],
-            "rog",
+            "workstation",
         )
 
         # Stale heartbeat raises DeviceOfflineError
@@ -219,7 +219,7 @@ class MultiDeviceRegistryAndRouterTests(unittest.TestCase):
                 task={"steps": [{"cmd": "browser.open"}, {"cmd": "browser.navigate", "url": "https://docs.automatest.org"}]},
                 now_ms=FIXED_NOW_MS + 1000,
             )["nickname"],
-            "rog",
+            "workstation",
         )
 
         # Tier 3: Ambiguous generic target raises AmbiguousDeviceTargetError([mobile, desktop])
@@ -231,17 +231,17 @@ class MultiDeviceRegistryAndRouterTests(unittest.TestCase):
                 app_or_domain="docs.automatest.org",
                 now_ms=FIXED_NOW_MS + 1000,
             )
-        self.assertEqual(amb.exception.candidates, ["s26", "rog"])
+        self.assertEqual(amb.exception.candidates, ["s26", "workstation"])
 
         # Once learned_preferences records preferred_device_by_app, Tier 3 resolves cleanly!
         resolved_learned = resolve_target_device(
             reg,
             task=generic_task,
             app_or_domain="docs.automatest.org",
-            learned_preferences={"docs.automatest.org": "rog"},
+            learned_preferences={"docs.automatest.org": "workstation"},
             now_ms=FIXED_NOW_MS + 1000,
         )
-        self.assertEqual(resolved_learned["nickname"], "rog")
+        self.assertEqual(resolved_learned["nickname"], "workstation")
 
 
 class ChaosEnvelopeV3AndBatchLeaseTests(unittest.IsolatedAsyncioTestCase):
@@ -317,7 +317,7 @@ class ChaosEnvelopeV3AndBatchLeaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(batch_out["hitl_prompts_triggered"], 0)
         self.assertEqual(len(executed_cmds), 6)
 
-        # Cross-device isolation: desktop node 'rog' MUST reject mobile 's26' envelope before decryption
+        # Cross-device isolation: desktop node 'workstation' MUST reject mobile 's26' envelope before decryption
         with self.assertRaises(cc.ChaosSecurityError) as cross_err:
             cc.open_and_verify_envelope_v3(
                 env_v3,
@@ -325,7 +325,7 @@ class ChaosEnvelopeV3AndBatchLeaseTests(unittest.IsolatedAsyncioTestCase):
                 b"\x00" * 32,  # Wrong AES key proves rejection occurs BEFORE decryption
                 self.vault["owner_hash"],
                 cc.BoundedReplayCache(),
-                expected_target_nickname="rog",
+                expected_target_nickname="workstation",
                 expected_target_slot="desktop",
                 expected_device_spki_sha256=self.desk_spki_sha,
                 now_ms=FIXED_NOW_MS + 250,
@@ -820,7 +820,7 @@ class DesktopNodeSelfLearningAndCliV3Tests(unittest.TestCase):
                 rc = sealer_cli.main([
                     "enroll-desktop",
                     "--nickname",
-                    "rog",
+                    "workstation",
                     "--platform",
                     "linux",
                     "--aliases",
@@ -834,7 +834,7 @@ class DesktopNodeSelfLearningAndCliV3Tests(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0)
             enroll_info = json.loads(buf.getvalue())
-            self.assertEqual(enroll_info["device"]["nickname"], "rog")
+            self.assertEqual(enroll_info["device"]["nickname"], "workstation")
 
             # Verify cross-OS UI adapters & zero-elevation service manifests across Linux, Windows, macOS
             for plat, expected_driver, expected_token in (
@@ -847,13 +847,13 @@ class DesktopNodeSelfLearningAndCliV3Tests(unittest.TestCase):
                 self.assertEqual(adapter.backend_driver, expected_driver)
                 manifest = install_service.render_service_manifest(
                     plat,
-                    nickname="rog",
+                    nickname="workstation",
                     secrets_dir=secrets_dir,
                     workspace_root=ws_root,
                 )
                 self.assertIn(expected_token, manifest)
 
-            # Dispatch a multi-step desktop batch via CLI into queue/rog/
+            # Dispatch a multi-step desktop batch via CLI into queue/workstation/
             script_file = ws_root / "verify_scoped.py"
             script_file.write_text("print('SCOPED_CLI_OK')\n", encoding="utf-8")
             desktop_task = {
@@ -883,7 +883,7 @@ class DesktopNodeSelfLearningAndCliV3Tests(unittest.TestCase):
             self.assertEqual(rc_disp, 0)
 
             daemon = desktop_daemon.StandaloneDesktopDaemon(
-                nickname="rog",
+                nickname="workstation",
                 secrets_dir=secrets_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],

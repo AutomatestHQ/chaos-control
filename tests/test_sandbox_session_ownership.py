@@ -145,12 +145,12 @@ class SandboxSessionOwnershipTests(unittest.TestCase):
                 reg = DeviceRegistry(vault)
                 reg.enroll_device(
                     slot="desktop",
-                    nickname="rog",
+                    nickname="workstation",
                     platform="linux",
                     device_spki_b64=vault["owner_pub_spki_b64"],
                 )
                 daemon = daemon_mod.StandaloneDesktopDaemon(
-                    nickname="rog",
+                    nickname="workstation",
                     secrets_dir=sec,
                     bus_root=bus,
                     workspace_roots=[ws],

@@ -873,7 +873,7 @@ class PlaywrightWorkerRuntime:
                 self._mock_tabs = [
                     {
                         "target_id": "user-tab-1",
-                        "url": "https://mail.google.com/mail/u/0/#inbox",
+                        "url": "https://mail.example.com/mail/u/0/#inbox",
                         "title": "Inbox",
                         "owned_by_agent": False,
                     },

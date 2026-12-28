@@ -24,10 +24,10 @@ class TestContinuityDoctorAndElevatedGuard(unittest.TestCase):
                     MOD.ContinuitySessionLease("lease-bad", approvals_consumed=bad_approvals)  # type: ignore[arg-type]
 
         with self.assertRaises(ValueError):
-            MOD.ContinuitySessionLease("lease-bad-peers", paired_peers="rog")  # type: ignore[arg-type]
+            MOD.ContinuitySessionLease("lease-bad-peers", paired_peers="workstation")  # type: ignore[arg-type]
 
         # Mutable set input is snapshotted into immutable frozenset; dataclass is frozen
-        mutable_peers = {"rog"}
+        mutable_peers = {"workstation"}
         snap_lease = MOD.ContinuitySessionLease(lease_id="lease-snap", paired_peers=mutable_peers)  # type: ignore[arg-type]
         mutable_peers.add("evil")
         self.assertEqual(
@@ -41,7 +41,7 @@ class TestContinuityDoctorAndElevatedGuard(unittest.TestCase):
             lease_id="lease-ok",
             approvals_consumed=1,
             remote_files_over_relay_allowed=False,
-            paired_peers=frozenset({"rog", "pixel9"}),
+            paired_peers=frozenset({"workstation", "pixel9"}),
         )
         self.assertEqual(lease.request_additional_approval(), (False, "MID_RUN_APPROVAL_FORBIDDEN"))
         self.assertEqual(
@@ -53,28 +53,28 @@ class TestContinuityDoctorAndElevatedGuard(unittest.TestCase):
             (False, "UNPAIRED_LOCALSEND_AUTOWRITE_FORBIDDEN"),
         )
         self.assertEqual(
-            lease.authorize_action("localsend_write", peer_id="rog", connection_path="relay", port=53317),
+            lease.authorize_action("localsend_write", peer_id="workstation", connection_path="relay", port=53317),
             (False, "LOCALSEND_PATH_FORBIDDEN"),
         )
         self.assertEqual(
-            lease.authorize_action("localsend_write", peer_id="rog", port=-1),
+            lease.authorize_action("localsend_write", peer_id="workstation", port=-1),
             (False, "INVALID_PORT"),
         )
         self.assertEqual(
-            lease.authorize_action("localsend_write", peer_id="rog", port=53317),
+            lease.authorize_action("localsend_write", peer_id="workstation", port=53317),
             (True, "LOCALSEND_WRITE_ALLOWED"),
         )
         # port=53317 must NOT short-circuit authorization for other actions
         self.assertEqual(
-            lease.authorize_action("storage_access", peer_id="rog", connection_path="relay", port=53317),
+            lease.authorize_action("storage_access", peer_id="workstation", connection_path="relay", port=53317),
             (False, "STORAGE_OVER_RELAY_DENIED"),
         )
         self.assertEqual(
-            lease.authorize_action("arbitrary_shell", peer_id="rog", port=53317),
+            lease.authorize_action("arbitrary_shell", peer_id="workstation", port=53317),
             (False, "UNKNOWN_CONTINUITY_ACTION_DENIED"),
         )
         self.assertEqual(
-            lease.authorize_action("handoff", peer_id="rog", handoff_scheme="javascript", port=53317),
+            lease.authorize_action("handoff", peer_id="workstation", handoff_scheme="javascript", port=53317),
             (False, "HANDOFF_SCHEME_BLOCKED"),
         )
         self.assertEqual(
@@ -86,11 +86,11 @@ class TestContinuityDoctorAndElevatedGuard(unittest.TestCase):
             (False, "INVALID_MEDIA_TIMESTAMP"),
         )
         self.assertEqual(
-            lease.authorize_action("storage_access", peer_id="rog", connection_path="relay"),
+            lease.authorize_action("storage_access", peer_id="workstation", connection_path="relay"),
             (False, "STORAGE_OVER_RELAY_DENIED"),
         )
         self.assertEqual(
-            lease.authorize_action("storage_access", peer_id="rog", connection_path="derp"),
+            lease.authorize_action("storage_access", peer_id="workstation", connection_path="derp"),
             (False, "STORAGE_OVER_RELAY_DENIED"),
         )
         self.assertEqual(
@@ -110,11 +110,11 @@ class TestContinuityDoctorAndElevatedGuard(unittest.TestCase):
             (False, "INVALID_MEDIA_TIMESTAMP"),
         )
         self.assertEqual(
-            lease.authorize_action("virtual_display", peer_id="rog"),
+            lease.authorize_action("virtual_display", peer_id="workstation"),
             (True, "VIRTUAL_DISPLAY_ALLOWED"),
         )
         self.assertEqual(
-            lease.authorize_action("virtual_display", peer_id="rog", authenticated=False),
+            lease.authorize_action("virtual_display", peer_id="workstation", authenticated=False),
             (False, "UNPAIRED_VIRTUAL_DISPLAY_DENIED"),
         )
         self.assertEqual(
@@ -133,11 +133,11 @@ class TestContinuityDoctorAndElevatedGuard(unittest.TestCase):
         # Empty paired_peers fails closed even when authenticated=True
         empty_lease = MOD.ContinuitySessionLease(lease_id="lease-empty", paired_peers=frozenset())
         self.assertEqual(
-            empty_lease.authorize_action("localsend_write", peer_id="rog", authenticated=True),
+            empty_lease.authorize_action("localsend_write", peer_id="workstation", authenticated=True),
             (False, "UNPAIRED_LOCALSEND_AUTOWRITE_FORBIDDEN"),
         )
         self.assertEqual(
-            empty_lease.authorize_action("virtual_display", peer_id="rog", authenticated=True),
+            empty_lease.authorize_action("virtual_display", peer_id="workstation", authenticated=True),
             (False, "UNPAIRED_VIRTUAL_DISPLAY_DENIED"),
         )
 

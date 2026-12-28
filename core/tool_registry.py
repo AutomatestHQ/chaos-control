@@ -5,10 +5,10 @@ tool_registry.py - Pure-stdlib single source of truth for ChaosControl tools & s
 Provides:
   - Canonical `ToolSpec` definitions across Shared (Android + Desktop), Desktop-only, and
     Campaign gateway surfaces (incl. `device.capabilities`, `device.guide`,
-    `campaign.plan_dry_run`, `campaign.execute_approved`, and legacy Gemini aliases
+    `campaign.plan_dry_run`, `campaign.execute_approved`, and legacy agent aliases
     `investigate_readonly` / `execute_approved_campaign`).
   - Deterministic schema exporters:
-      * `export_gemini_declarations()`
+      * `export_function_declarations()`
       * `export_openapi_31()`
       * `export_mcp_tools()`
       * `export_openai_tools()`
@@ -996,6 +996,161 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         slot="campaign", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
         timeout_ms=5_000, queue_limit_ms=10_000,
     ),
+    # Live E2EE screen streaming (shared mobile + desktop)
+    _spec(
+        "stream.start",
+        "Start an E2EE live screen stream session with single-writer lock and optional interactive control.",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={
+            "host_device_id": {"type": "string", "description": "Target host peer device_id."},
+            "viewer_device_id": {"type": "string", "description": "Viewer peer device_id."},
+            "requested_fps": {"type": "integer", "description": "Target FPS tier (30, 60, 90, 120)."},
+            "request_control": {"type": "boolean", "description": "Request single-writer interactive input lock."},
+            "projection_token_id": {"type": "string", "description": "Optional Android 14+ single-use MediaProjection consent token ID."},
+        },
+    ),
+    _spec(
+        "stream.stop",
+        "Stop an active E2EE live screen stream and release any held control writer lock (0 fps idle rest).",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "host_device_id": {"type": "string", "description": "Target host peer device_id."},
+            "viewer_device_id": {"type": "string", "description": "Viewer peer device_id."},
+        },
+    ),
+    _spec(
+        "stream.status",
+        "Read-only status of live screen stream state, FPS, transport, writer lock, and generation_epoch.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "host_device_id": {"type": "string", "description": "Target host peer device_id."},
+        },
+    ),
+    _spec(
+        "stream.frame",
+        "Fetch latest live screen stream frame metadata/payload (honors FLAG_SECURE and 0 fps idle rest).",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "host_device_id": {"type": "string", "description": "Target host peer device_id."},
+            "viewer_device_id": {"type": "string", "description": "Viewer peer device_id."},
+            "max_width": {"type": "integer", "description": "Optional scaled frame width."},
+            "quality": {"type": "integer", "description": "Optional JPEG quality (20..95)."},
+        },
+    ),
+    _spec(
+        "stream.input",
+        "Inject normalized remote input into an active live screen stream (requires writer lock and matching generation_epoch).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        properties={
+            "host_device_id": {"type": "string", "description": "Target host peer device_id."},
+            "sender_device_id": {"type": "string", "description": "Active writer peer device_id."},
+            "action": {"type": "string", "description": "Input action (tap, swipe, move, click, key, text)."},
+            "norm_x": {"type": "number", "description": "Normalized X coordinate in [0.0, 1.0]."},
+            "norm_y": {"type": "number", "description": "Normalized Y coordinate in [0.0, 1.0]."},
+            "generation_epoch": {"type": "integer", "description": "Active generation_epoch for takeover fencing."},
+        },
+    ),
+    # Desktop host live mirror commands (cross_os_media_input_bridge + input_takeover)
+    _spec(
+        "mirror.start",
+        "Start desktop host live screen mirroring via cross_os_media_input_bridge with HUD exclusion.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="low",
+        properties={
+            "viewer_device_id": {"type": "string", "description": "Viewer peer device_id."},
+            "display_id": {"type": "string", "description": "Optional monitor display_id."},
+            "requested_fps": {"type": "integer", "description": "Target FPS tier (30, 60, 90, 120)."},
+            "request_control": {"type": "boolean", "description": "Request single-writer interactive control lock."},
+        },
+    ),
+    _spec(
+        "mirror.stop",
+        "Stop desktop host live mirroring and release interactive control lock.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "viewer_device_id": {"type": "string", "description": "Optional viewer peer device_id."},
+        },
+    ),
+    _spec(
+        "mirror.status",
+        "Read-only status of desktop host mirror pipeline, encoder, active writer, and generation_epoch.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+    ),
+    _spec(
+        "mirror.frame",
+        "Capture a HUD-excluded live desktop mirror frame.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "display_id": {"type": "string", "description": "Optional monitor display_id."},
+            "viewer_device_id": {"type": "string", "description": "Optional viewer peer device_id."},
+        },
+    ),
+    _spec(
+        "mirror.input",
+        "Inject CSPRNG-tagged synthetic pointer/key input onto mirrored desktop (fenced by GenerationEpochGuard).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        properties={
+            "display_id": {"type": "string", "description": "Target monitor display_id."},
+            "action": {"type": "string", "description": "Input action (click, move, key, type, scroll)."},
+            "norm_x": {"type": "number", "description": "Normalized X coordinate in [0.0, 1.0]."},
+            "norm_y": {"type": "number", "description": "Normalized Y coordinate in [0.0, 1.0]."},
+            "generation_epoch": {"type": "integer", "description": "Active generation_epoch."},
+        },
+    ),
+    # Remote headed ChaosTerminal window launcher (ADR-006, shell=False, systemd-preserving)
+    _spec(
+        "terminal.launch_headed",
+        "Launch a visible headed terminal window (with tmux/PTY backing, shell=False scoped argv, systemd-preserving).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        properties={
+            "session_id": {"type": "string", "description": "Optional logical session identifier."},
+            "argv": {"type": "array", "items": {"type": "string"}, "description": "Scoped executable argv (shell=False)."},
+            "cwd": {"type": "string", "description": "Working directory inside workspace."},
+            "emulator": {"type": "string", "description": "Optional preferred terminal emulator name."},
+            "title": {"type": "string", "description": "Optional terminal window title."},
+            "ready_marker": {"type": "string", "description": "Optional readiness marker string to detect."},
+            "initial_input": {"type": "string", "description": "Optional initial input sent once ready."},
+            "generation_epoch": {"type": "integer", "description": "Optional generation_epoch."},
+        },
+    ),
+    _spec(
+        "terminal.send",
+        "Send input text/keys to a launched headed terminal session (fenced by generation_epoch).",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=False, risk_tier="high",
+        properties={
+            "session_id": {"type": "string", "description": "Target terminal session_id."},
+            "text": {"type": "string", "description": "Input text to deliver to the session."},
+            "append_newline": {"type": "boolean", "description": "Append newline after text (default true)."},
+            "generation_epoch": {"type": "integer", "description": "Active generation_epoch."},
+        },
+        required=("session_id", "text"),
+    ),
+    _spec(
+        "terminal.capture",
+        "Read-only capture of bounded output lines and ready_marker status from a headed terminal session.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "session_id": {"type": "string", "description": "Target terminal session_id."},
+            "max_lines": {"type": "integer", "description": "Maximum lines to capture (default 120)."},
+        },
+        required=("session_id",),
+    ),
+    _spec(
+        "terminal.state",
+        "Read-only state inspection for a headed terminal session or all active sessions.",
+        slot="desktop", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        properties={
+            "session_id": {"type": "string", "description": "Optional target terminal session_id."},
+        },
+    ),
+    _spec(
+        "terminal.close",
+        "Non-destructively close/detach a headed terminal session without disturbing systemd services.",
+        slot="desktop", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+        properties={
+            "session_id": {"type": "string", "description": "Target terminal session_id."},
+        },
+        required=("session_id",),
+    ),
 )
 
 TOOL_SPECS: tuple[ToolSpec, ...] = tuple(sorted(_RAW_SPECS, key=lambda spec: spec.name))
@@ -1007,7 +1162,7 @@ MCP_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _canonicalize_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
+def _canonicalize_schema_for_functions(schema: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in sorted(schema.keys()):
         if key == "additionalProperties":
@@ -1017,10 +1172,10 @@ def _canonicalize_schema_for_gemini(schema: dict[str, Any]) -> dict[str, Any]:
             out["type"] = _TYPE_UPPER_MAP.get(val.lower(), val.upper())
         elif key == "properties" and isinstance(val, dict):
             out["properties"] = {
-                pk: _canonicalize_schema_for_gemini(val[pk]) for pk in sorted(val.keys())
+                pk: _canonicalize_schema_for_functions(val[pk]) for pk in sorted(val.keys())
             }
         elif key == "items" and isinstance(val, dict):
-            out["items"] = _canonicalize_schema_for_gemini(val)
+            out["items"] = _canonicalize_schema_for_functions(val)
         else:
             out[key] = copy.deepcopy(val)
     return out
@@ -1030,13 +1185,13 @@ def _openai_safe_name(canonical: str) -> str:
     return canonical.replace(".", "_")
 
 
-def export_gemini_declarations() -> list[dict[str, Any]]:
-    """Return deterministic Gemini `functionDeclarations` list from `TOOL_SPECS`."""
+def export_function_declarations() -> list[dict[str, Any]]:
+    """Return deterministic provider-neutral `functionDeclarations` list from `TOOL_SPECS`."""
     return [
         {
             "name": spec.name,
             "description": spec.description,
-            "parameters": _canonicalize_schema_for_gemini(spec.parameters),
+            "parameters": _canonicalize_schema_for_functions(spec.parameters),
         }
         for spec in TOOL_SPECS
     ]

@@ -10,8 +10,8 @@ Capabilities:
     reconnect (POST /devices/disconnect).
   - Unauthenticated Render health probe (GET/HEAD / and /healthz)
   - Bearer-authenticated single action RPC (POST /rpc), status check (GET /health),
-    sequential multi-step runner (POST /batch), and bounded Gemini 2.5 Flash goal loop (POST /goal)
-  - Optional background Google Drive Task Queue Worker (drive_task_worker) polling every 3s
+    sequential multi-step runner (POST /batch), and bounded agent goal loop (POST /goal)
+  - Optional background cloud Drive Task Queue Worker (drive_task_worker) polling every 3s
     when a phone is connected and GDRIVE_CLIENT_ID / GDRIVE_CLIENT_SECRET / GDRIVE_REFRESH_TOKEN
     are configured, enforcing single-owner Drive metadata firewall (verify_drive_file_single_owner),
     single-claim DONE_ rename before execution, and uploading result-<task_id>.json.
@@ -390,10 +390,8 @@ DEFAULT_USER_AGENT = _resolve_user_agent(f"ChaosControl-Relay/{RELAY_VERSION}")
 DEFAULT_GDRIVE_QUEUE_FOLDER_ID = "REPLACE_WITH_GDRIVE_QUEUE_FOLDER_ID"
 DEFAULT_GDRIVE_RESULTS_FOLDER_ID = "REPLACE_WITH_GDRIVE_RESULTS_FOLDER_ID"
 
-DEFAULT_GEMINI_GENERATE_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-)
-DEFAULT_GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+DEFAULT_AGENT_GENERATE_URL = os.environ.get("CHAOS_AGENT_API_URL", "").strip()
+DEFAULT_OIDC_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DEFAULT_GDRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
 DEFAULT_GDRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
 
@@ -426,7 +424,7 @@ GOAL_SYSTEM_INSTRUCTION = (
     "4. Once a safe or read-only goal is complete, call finish_task(summary=..., output=...)."
 )
 
-GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
+AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "name": "start_bg",
         "description": "Create or attach to the off-screen Android background VirtualDisplay.",
@@ -565,7 +563,7 @@ GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
 
 
 class DriveSingleOwnerError(ValueError):
-    """Raised when a Google Drive queue file violates single-owner isolation."""
+    """Raised when a cloud Drive queue file violates single-owner isolation."""
 
 
 def verify_drive_file_single_owner(
@@ -573,7 +571,7 @@ def verify_drive_file_single_owner(
     expected_owner_hash: str = "",
 ) -> bool:
     """
-    Fail-closed Google Drive single-owner metadata firewall.
+    Fail-closed cloud Drive single-owner metadata firewall.
     Rejects any queue file that is shared (`shared` truthy), not owned by the authenticated
     owner (`ownedByMe == False` or `sharedWithMeTime` set), grants `anyone` / `anyoneWithLink` /
     `domain` / `group` / non-owner user permissions, or fails `expected_owner_hash`.
@@ -2292,6 +2290,9 @@ _FALLBACK_READONLY_OPS: frozenset[str] = frozenset({
     "session.open",
     "start_bg",
     "stop_bg",
+    "stream.frame",
+    "stream.status",
+    "stream.stop",
     "swipe",
     "tree",
     "ui.assert_header",
@@ -2323,9 +2324,14 @@ _FALLBACK_DESKTOP_EXTRA_READONLY_OPS: frozenset[str] = frozenset({
     "desktop.reconcile_fingerprint",
     "desktop.window_list",
     "github.repo_metadata",
+    "mirror.frame",
+    "mirror.status",
+    "mirror.stop",
     "shaft.describe_tool",
     "shaft.find_tools",
     "shaft.list_toolsets",
+    "terminal.capture",
+    "terminal.state",
 })
 
 _MOBILE_CMD_ALIAS_HINTS: MappingProxyType[str, str] = MappingProxyType({
@@ -2340,6 +2346,8 @@ _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset
     "guide.annotate",
     "guide.clear",
     "key",
+    "stream.input",
+    "stream.start",
     "tap",
     "type",
     "ui.double_tap",
@@ -2384,12 +2392,19 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "keyevent",
     "long_press",
     "memfs.recompile",
+    "mirror.input",
+    "mirror.start",
     "otel.loop_halt",
     "overlay.annotate",
     "shaft.call_tool",
     "shell",
+    "stream.input",
+    "stream.start",
     "subordinate.cancel",
     "tap",
+    "terminal.close",
+    "terminal.launch_headed",
+    "terminal.send",
     "type",
     "ui.double_tap",
     "ui.drag",
@@ -3384,6 +3399,10 @@ class RelayState:
                 "renamed_on_server": False,
             },
         }
+        self.fleet_peers: dict[str, dict[str, Any]] = {}
+        self.fleet_writers: dict[str, asyncio.StreamWriter] = {}
+        self.fleet_connections: dict[str, dict[str, Any]] = {}
+        self.stream_sessions: dict[str, dict[str, Any]] = {}
 
         should_load = (
             load_persisted_state
@@ -3487,6 +3506,88 @@ class RelayState:
 
         return [mob_entry, desk_entry]
 
+    def resolve_writer_for_device(self, device_id_or_slot: str) -> asyncio.StreamWriter | None:
+        key = str(device_id_or_slot or "").strip()
+        if not key:
+            return None
+        w = self.fleet_writers.get(key)
+        if w is not None and not w.is_closing():
+            return w
+        if key == "mobile" or (self.devices["mobile"].get("device_id") and key == self.devices["mobile"].get("device_id")):
+            return self.phone_writer
+        if key == "desktop" or (self.devices["desktop"].get("device_id") and key == self.devices["desktop"].get("device_id")):
+            return self.desktop_writer
+        for pid, peer in self.fleet_peers.items():
+            if peer.get("nickname") == key:
+                pw = self.fleet_writers.get(pid)
+                if pw is not None and not pw.is_closing():
+                    return pw
+        return None
+
+    def snapshot_fleet(self, now_ms: int | None = None) -> dict[str, Any]:
+        ts = self.now_ms() if now_ms is None else int(now_ms)
+        legacy = self.snapshot_devices(now_ms=ts)
+        peers_by_id: dict[str, dict[str, Any]] = {}
+        slot_ids: dict[str, str | None] = {"mobile": None, "desktop": None}
+
+        for entry in legacy:
+            if not entry.get("paired", False):
+                continue
+            slot = str(entry["slot"])
+            plat = str(entry.get("platform") or ("android" if slot == "mobile" else "linux"))
+            did = str(entry.get("device_id") or "").strip() or f"slot:{slot}:{entry.get('nickname') or slot}"
+            slot_ids[slot] = did
+            peers_by_id[did] = {
+                "device_id": did,
+                "slot": slot,
+                "nickname": str(entry.get("nickname") or slot),
+                "platform": plat,
+                "form_factor": "desktop" if slot == "desktop" else "mobile",
+                "paired": True,
+                "online": bool(entry.get("online", False)),
+                "ws_connected": bool(entry.get("ws_connected", False)),
+                "status": str(entry.get("status") or "offline"),
+                "transport": "relay_wss_e2ee" if entry.get("ws_connected") else "relay_http",
+                "last_seen_ms": int(entry.get("last_seen_ms", 0) or 0),
+                "disconnected_by_user": bool(entry.get("disconnected_by_user", False)),
+                "capabilities": list(entry.get("capabilities") or []),
+                "spki_sha256": str(entry.get("spki_sha256") or ""),
+            }
+
+        for did, peer in sorted(self.fleet_peers.items()):
+            w = self.fleet_writers.get(did)
+            ws_up = bool(w is not None and not w.is_closing() and not peer.get("disconnected_by_user", False))
+            last_seen = int(peer.get("last_seen_ms", 0) or 0)
+            hb_up = bool(last_seen > 0 and (ts - last_seen) <= self.desktop_heartbeat_ttl_ms and not peer.get("disconnected_by_user", False))
+            online = ws_up or hb_up
+            disc = bool(peer.get("disconnected_by_user", False))
+            merged = dict(peers_by_id.get(did, {}))
+            merged.update({
+                "device_id": did,
+                "slot": str(peer.get("slot") or merged.get("slot") or "desktop"),
+                "nickname": str(peer.get("nickname") or merged.get("nickname") or did),
+                "platform": str(peer.get("platform") or merged.get("platform") or "linux"),
+                "form_factor": str(peer.get("form_factor") or ("desktop" if peer.get("slot") == "desktop" else "mobile")),
+                "paired": True,
+                "online": online or bool(merged.get("online", False)),
+                "ws_connected": ws_up or bool(merged.get("ws_connected", False)),
+                "status": "online" if (online or merged.get("online")) else ("disconnected" if disc else "offline"),
+                "transport": str(peer.get("transport") or ("relay_wss_e2ee" if ws_up else "relay_http")),
+                "last_seen_ms": max(last_seen, int(merged.get("last_seen_ms", 0) or 0)),
+                "disconnected_by_user": disc,
+                "capabilities": list(peer.get("capabilities") or merged.get("capabilities") or []),
+                "spki_sha256": str(peer.get("spki_sha256") or merged.get("spki_sha256") or ""),
+            })
+            peers_by_id[did] = merged
+
+        conns = [dict(self.fleet_connections[k]) for k in sorted(self.fleet_connections.keys())]
+        return {
+            "schema": "chaos-fleet-registry/v4",
+            "peers": [peers_by_id[k] for k in sorted(peers_by_id.keys())],
+            "connections": conns,
+            "slots": slot_ids,
+        }
+
     def _snapshot_devices_state_bytes(
         self,
         devices_override: dict[str, dict[str, Any]] | None = None,
@@ -3498,6 +3599,8 @@ class RelayState:
                 "schema": "chaos-relay-devices-state/v1.3",
                 "updated_at_ms": self.now_ms(),
                 "devices": self.devices if devices_override is None else devices_override,
+                "fleet_peers": self.fleet_peers,
+                "fleet_connections": self.fleet_connections,
             }
             raw = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
             return seq, raw
@@ -3592,6 +3695,16 @@ class RelayState:
                 _attach_optional_device_fields(dst, src, slot)
                 if "renamed_on_server" in src:
                     dst["renamed_on_server"] = bool(src["renamed_on_server"])
+            saved_peers = doc.get("fleet_peers")
+            if isinstance(saved_peers, dict):
+                for pid, pval in saved_peers.items():
+                    if isinstance(pid, str) and pid and isinstance(pval, dict):
+                        self.fleet_peers[pid] = dict(pval)
+            saved_conns = doc.get("fleet_connections")
+            if isinstance(saved_conns, dict):
+                for cid, cval in saved_conns.items():
+                    if isinstance(cid, str) and cid and isinstance(cval, dict):
+                        self.fleet_connections[cid] = dict(cval)
         except Exception as exc:
             print(f"[devices_state] load warning: {exc}", file=sys.stderr, flush=True)
 
@@ -4223,16 +4336,18 @@ def _http_request_bytes(
         raise RuntimeError(f"HTTP {he.code} on {method} {base_url}: {detail}") from he
 
 
-def _call_gemini_generate_content(
+def _call_agent_generate_content(
     api_key: str,
     contents: list[dict[str, Any]],
-    gemini_url: str | None = None,
+    agent_url: str | None = None,
 ) -> dict[str, Any]:
-    target_url = (gemini_url or os.environ.get("CHAOS_GEMINI_API_URL", "")).strip() or DEFAULT_GEMINI_GENERATE_URL
+    target_url = (agent_url or os.environ.get("CHAOS_AGENT_API_URL", "")).strip() or DEFAULT_AGENT_GENERATE_URL
+    if not target_url:
+        raise RuntimeError("CHAOS_AGENT_API_URL is not configured on relay.")
     req_body = json.dumps({
         "systemInstruction": {"parts": [{"text": GOAL_SYSTEM_INSTRUCTION}]},
         "contents": contents,
-        "tools": [{"functionDeclarations": GEMINI_TOOL_DECLARATIONS}],
+        "tools": [{"functionDeclarations": AGENT_TOOL_DECLARATIONS}],
         "generationConfig": {"temperature": 0.1},
     }).encode("utf-8")
     _, raw = _http_request_bytes(
@@ -4241,7 +4356,7 @@ def _call_gemini_generate_content(
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "x-goog-api-key": api_key,
+            "Authorization": f"Bearer {api_key}",
         },
         body=req_body,
         timeout_s=45.0,
@@ -4252,14 +4367,14 @@ def _call_gemini_generate_content(
 async def run_goal_loop(
     state: RelayState,
     goal: str,
-    gemini_api_key: str,
+    agent_api_key: str,
     max_steps: int = 15,
     stop_bg_on_complete: bool = True,
-    gemini_url: str | None = None,
+    agent_url: str | None = None,
     batch_preauthorized: bool = False,
     phase: str = "",
 ) -> dict[str, Any]:
-    """Run a bounded gemini-2.5-flash function-calling loop with Single-Approval Law enforcement."""
+    """Run a bounded agent function-calling loop with Single-Approval Law enforcement."""
     clean_phase = (phase or "").strip().upper()
     approvals_before = 1 if batch_preauthorized else 0
     async with _active_run(state):
@@ -4275,17 +4390,17 @@ async def run_goal_loop(
         try:
             for _ in range(bounded_steps):
                 resp = await asyncio.to_thread(
-                    _call_gemini_generate_content,
-                    gemini_api_key,
+                    _call_agent_generate_content,
+                    agent_api_key,
                     contents,
-                    gemini_url,
+                    agent_url,
                 )
                 candidates = resp.get("candidates") or []
                 if not candidates:
                     return {
                         "ok": False,
                         "status": "error",
-                        "summary": "Gemini returned no candidates.",
+                        "summary": "Agent returned no candidates.",
                         "steps_executed": steps_executed,
                         "approvals_before_execution": approvals_before,
                         "approvals_during_execution": 0,
@@ -4479,7 +4594,7 @@ async def run_goal_loop(
 
 
 class DriveOAuthClient:
-    """Pure-stdlib Google Drive v3 OAuth2 + REST helper with cached token refresh."""
+    """Pure-stdlib cloud Drive v3 OAuth2 + REST helper with cached token refresh."""
 
     def __init__(
         self,
@@ -4499,7 +4614,7 @@ class DriveOAuthClient:
         t_url = (
             self._token_url
             or os.environ.get("CHAOS_OAUTH_TOKEN_URL", "").strip()
-            or DEFAULT_GOOGLE_OAUTH_TOKEN_URL
+            or DEFAULT_OIDC_OAUTH_TOKEN_URL
         )
         f_url = (
             self._files_url
@@ -5366,12 +5481,12 @@ async def _execute_drive_task_payload(
         max_steps = _require_strict_int(task_doc.get("max_steps", 15), "max_steps")
     except ValueError as exc:
         return _drive_error_result(task_id, f"Invalid max_steps: {exc}", include_output_none=True)
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if goal and not steps and not gemini_key:
+    agent_key = os.environ.get("AGENT_API_KEY", "").strip()
+    if goal and not steps and not agent_key:
         return {
             "task_id": task_id,
             "status": "error",
-            "summary": "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay.",
+            "summary": "Task specifies 'goal', but AGENT_API_KEY is not configured on relay.",
             "steps_executed": 0,
             "output": {},
             "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -5444,12 +5559,12 @@ async def _execute_drive_task_payload(
                         summary = f"Executed {total_steps} batch step(s)."
 
                 if status != "error" and goal:
-                    if gemini_key:
+                    if agent_key:
                         dispatched = True
                         goal_res = await run_goal_loop(
                             state,
                             goal=goal,
-                            gemini_api_key=gemini_key,
+                            agent_api_key=agent_key,
                             max_steps=max_steps,
                             stop_bg_on_complete=False,
                             batch_preauthorized=goal_preauth,
@@ -5465,9 +5580,9 @@ async def _execute_drive_task_payload(
                             halted_for_confirmation = True
                     elif not steps:
                         status = "error"
-                        summary = "Task specifies 'goal', but GEMINI_API_KEY is not configured on relay."
+                        summary = "Task specifies 'goal', but AGENT_API_KEY is not configured on relay."
                     else:
-                        output_obj["goal_skipped"] = "GEMINI_API_KEY is not set"
+                        output_obj["goal_skipped"] = "AGENT_API_KEY is not set"
             except Exception as exc:
                 status = "error"
                 summary = f"Task execution error: {exc}"
@@ -5613,7 +5728,7 @@ async def process_drive_queue_once(
     state: RelayState,
     drive_client: DriveOAuthClient | None = None,
 ) -> int:
-    """Perform one active Google Drive task queue check if phone is connected and creds are set."""
+    """Perform one active cloud Drive task queue check if phone is connected and creds are set."""
     if not (state.is_mobile_online() or state.is_desktop_ws_online()):
         return 0
     creds = _drive_credentials()
@@ -5839,7 +5954,7 @@ async def process_drive_queue_once(
 
 
 async def drive_task_worker(state: RelayState, poll_interval_s: float = 3.0) -> None:
-    """Background asyncio worker polling Google Drive queue every 3 seconds when active."""
+    """Background asyncio worker polling cloud Drive queue every 3 seconds when active."""
     client = state._drive_client
     while True:
         try:
@@ -6378,6 +6493,29 @@ async def _handle_ws(
                         ),
                         timeout=WS_SEND_TIMEOUT_S,
                     )
+                    ws_device_id = (
+                        str(msg.get("device_id") or qs.get("device_id", [""])[0] or "").strip()
+                        or str(state.devices[ws_slot].get("device_id") or "").strip()
+                        or f"slot:{ws_slot}:{eff_nick}"
+                    )
+                    state.fleet_writers[ws_device_id] = writer
+                    state.fleet_peers.setdefault(
+                        ws_device_id,
+                        {
+                            "device_id": ws_device_id,
+                            "slot": ws_slot,
+                            "nickname": eff_nick,
+                            "platform": str(state.devices[ws_slot].get("platform") or ("android" if ws_slot == "mobile" else "linux")),
+                            "form_factor": "desktop" if ws_slot == "desktop" else "mobile",
+                            "transport": "relay_wss_e2ee",
+                            "last_seen_ms": state.now_ms(),
+                            "disconnected_by_user": False,
+                            "capabilities": list(state.devices[ws_slot].get("capabilities") or []),
+                        },
+                    )
+                    state.fleet_peers[ws_device_id]["nickname"] = eff_nick
+                    state.fleet_peers[ws_device_id]["last_seen_ms"] = state.now_ms()
+                    state.fleet_peers[ws_device_id]["disconnected_by_user"] = False
                 finally:
                     if writer_lock is not None:
                         writer_lock.release()
@@ -6468,6 +6606,10 @@ async def _handle_ws(
                 else:
                     state.last_phone_activity = time.monotonic()
                 state._pending_heartbeats[req_id] = hb_ms
+            elif mtype in ("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status") and authed:
+                res = await _handle_ws_stream_message(state, writer, ws_slot, msg)
+                if res is not None:
+                    await _send_ws_frame_locked(state, writer, 0x1, json.dumps(res).encode("utf-8"))
     except _WsProtocolError:
         try:
             await _send_ws_frame_locked(state, writer, 0x8, struct.pack("!H", 1002), timeout_s=1.0)
@@ -6488,6 +6630,8 @@ async def _handle_ws(
         if state.desktop_writer is writer:
             state.desktop_writer = None
             _fail_pending_for_writer(state, writer, "Desktop disconnected mid-RPC")
+        for pid in [k for k, v in list(state.fleet_writers.items()) if v is writer]:
+            state.fleet_writers.pop(pid, None)
         state._writer_locks.pop(writer, None)
         writer.close()
 
@@ -6563,11 +6707,414 @@ async def _validate_slot_or_400(
     return slot
 
 
+_FORBIDDEN_STREAM_PLAIN_KEYS = frozenset({
+    "raw_pixels",
+    "raw_frame",
+    "plaintext_keystrokes",
+    "clipboard_text",
+    "plaintext_secret",
+    "password",
+    "pin",
+    "otp",
+    "private_key",
+})
+
+
+def _stream_payload_has_forbidden_plaintext(obj: Any, depth: int = 0) -> str | None:
+    if depth > 12:
+        return "ERR_ENVELOPE_TOO_DEEP"
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.strip().lower() in _FORBIDDEN_STREAM_PLAIN_KEYS:
+                return f"ERR_PLAINTEXT_LEAK_TO_RELAY:{k}"
+            found = _stream_payload_has_forbidden_plaintext(v, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _stream_payload_has_forbidden_plaintext(item, depth + 1)
+            if found:
+                return found
+    return None
+
+
+async def _handle_ws_stream_message(
+    state: RelayState,
+    sender_writer: asyncio.StreamWriter,
+    sender_slot: str,
+    msg: dict[str, Any],
+) -> dict[str, Any]:
+    """Multiplex E2EE `stream.start`/`stop`/`frame`/`input`/`status` with single-writer lock & takeover epoch."""
+    mtype = str(msg.get("type") or "").strip().lower()
+    leak = _stream_payload_has_forbidden_plaintext(msg)
+    if leak:
+        return {"type": "stream.status", "ok": False, "error_code": "ERR_PLAINTEXT_LEAK_TO_RELAY", "error": leak}
+
+    src_id = str(msg.get("src_device_id") or "").strip()
+    if not src_id:
+        for pid, pw in state.fleet_writers.items():
+            if pw is sender_writer:
+                src_id = pid
+                break
+        if not src_id:
+            src_id = str(state.devices[sender_slot].get("device_id") or f"slot:{sender_slot}")
+    dst_id = str(msg.get("dst_device_id") or msg.get("host_device_id") or "").strip()
+    host_id = str(msg.get("host_device_id") or dst_id or src_id).strip()
+    now_ms = state.now_ms()
+
+    sess = state.stream_sessions.setdefault(
+        host_id,
+        {
+            "host_device_id": host_id,
+            "viewers": [],
+            "active_writer_device_id": None,
+            "generation_epoch": 1,
+            "state": "IDLE_LINK_REST",
+            "target_fps": 0,
+            "transport": "relay_wss_e2ee",
+            "updated_at_ms": now_ms,
+        },
+    )
+
+    if mtype == "stream.start":
+        viewer_id = str(msg.get("viewer_device_id") or src_id)
+        req_ctrl = bool(msg.get("request_control", True))
+        req_fps = int(msg.get("requested_fps") or 30)
+        if req_fps not in (0, 30, 60, 90, 120):
+            return {"type": "stream.status", "ok": False, "error_code": "ERR_UNSUPPORTED_FPS"}
+        if req_ctrl and sess["active_writer_device_id"] not in (None, viewer_id):
+            return {
+                "type": "stream.status",
+                "ok": False,
+                "error_code": "ERR_CONTROL_LOCK_HELD",
+                "active_writer_device_id": sess["active_writer_device_id"],
+                "generation_epoch": sess["generation_epoch"],
+            }
+        if viewer_id not in sess["viewers"]:
+            sess["viewers"].append(viewer_id)
+        if req_ctrl:
+            sess["active_writer_device_id"] = viewer_id
+        visible = bool(msg.get("viewer_visible", True))
+        sess["target_fps"] = req_fps if visible else 0
+        sess["state"] = "STREAMING_ZERO_BFRAME" if (visible and req_fps > 0) else "IDLE_LINK_REST"
+        sess["updated_at_ms"] = now_ms
+        cid = f"conn:{viewer_id}->{host_id}:mirror"
+        state.fleet_connections[cid] = {
+            "connection_id": cid,
+            "src_device_id": viewer_id,
+            "dst_device_id": host_id,
+            "kind": "mirror",
+            "transport": "relay_wss_e2ee",
+            "state": sess["state"],
+            "active_writer_device_id": sess["active_writer_device_id"],
+            "generation_epoch": sess["generation_epoch"],
+            "fps": sess["target_fps"],
+            "updated_at_ms": now_ms,
+        }
+        target_w = state.resolve_writer_for_device(host_id)
+        if target_w is not None and target_w is not sender_writer:
+            fwd = dict(msg)
+            fwd["src_device_id"] = viewer_id
+            fwd["dst_device_id"] = host_id
+            fwd["generation_epoch"] = sess["generation_epoch"]
+            await _send_ws_frame_locked(state, target_w, 0x1, json.dumps(fwd).encode("utf-8"))
+        return {"type": "stream.status", "ok": True, **dict(sess)}
+
+    if mtype == "stream.stop":
+        viewer_id = str(msg.get("viewer_device_id") or src_id)
+        if bool(msg.get("takeover", False)):
+            sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
+            sess["active_writer_device_id"] = None
+        if viewer_id in sess["viewers"]:
+            sess["viewers"].remove(viewer_id)
+        if sess["active_writer_device_id"] == viewer_id:
+            sess["active_writer_device_id"] = None
+        if not sess["viewers"]:
+            sess["state"] = "IDLE_LINK_REST"
+            sess["target_fps"] = 0
+        sess["updated_at_ms"] = now_ms
+        state.fleet_connections.pop(f"conn:{viewer_id}->{host_id}:mirror", None)
+        target_w = state.resolve_writer_for_device(host_id)
+        if target_w is not None and target_w is not sender_writer:
+            await _send_ws_frame_locked(state, target_w, 0x1, json.dumps({**msg, "src_device_id": viewer_id, "dst_device_id": host_id}).encode("utf-8"))
+        return {"type": "stream.status", "ok": True, **dict(sess)}
+
+    if mtype == "stream.input":
+        sender_id = str(msg.get("sender_device_id") or src_id)
+        if sess["active_writer_device_id"] is None or sess["active_writer_device_id"] != sender_id:
+            return {
+                "type": "stream.status",
+                "ok": False,
+                "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                "active_writer_device_id": sess["active_writer_device_id"],
+                "generation_epoch": sess["generation_epoch"],
+            }
+        ev_epoch = msg.get("generation_epoch")
+        if isinstance(ev_epoch, bool) or not isinstance(ev_epoch, int) or ev_epoch != sess["generation_epoch"]:
+            return {
+                "type": "stream.status",
+                "ok": False,
+                "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
+                "generation_epoch": sess["generation_epoch"],
+            }
+        target_w = state.resolve_writer_for_device(dst_id or host_id)
+        routed = False
+        if target_w is not None and target_w is not sender_writer:
+            await _send_ws_frame_locked(state, target_w, 0x1, json.dumps({**msg, "src_device_id": sender_id, "dst_device_id": dst_id or host_id}).encode("utf-8"))
+            routed = True
+        return {
+            "type": "stream.status",
+            "ok": True,
+            "routed": routed,
+            "src_device_id": sender_id,
+            "dst_device_id": dst_id or host_id,
+            "generation_epoch": sess["generation_epoch"],
+        }
+
+    if mtype == "stream.frame":
+        if bool(msg.get("flag_secure", False)):
+            sess["state"] = "SECURE_SURFACE_PROTECTED"
+            sess["target_fps"] = 0
+        elif not sess["viewers"] or not bool(msg.get("viewer_visible", True)):
+            sess["state"] = "IDLE_LINK_REST"
+            sess["target_fps"] = 0
+        sess["updated_at_ms"] = now_ms
+        routed_to: list[str] = []
+        recipients = [dst_id] if dst_id else list(sess["viewers"])
+        for rid in recipients:
+            tw = state.resolve_writer_for_device(rid)
+            if tw is not None and tw is not sender_writer:
+                await _send_ws_frame_locked(state, tw, 0x1, json.dumps({**msg, "src_device_id": src_id, "dst_device_id": rid}).encode("utf-8"))
+                routed_to.append(rid)
+        return {
+            "type": "stream.status",
+            "ok": True,
+            "routed_to": routed_to,
+            "state": sess["state"],
+            "target_fps": sess["target_fps"],
+            "generation_epoch": sess["generation_epoch"],
+        }
+
+    # stream.status (supports takeover epoch bump notification from host)
+    if bool(msg.get("takeover", False)):
+        sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
+        sess["active_writer_device_id"] = None
+        sess["updated_at_ms"] = now_ms
+    return {"type": "stream.status", "ok": True, **dict(sess)}
+
+
+async def _handle_devices_pair(
+    state: RelayState,
+    body: dict[str, Any],
+    writer: asyncio.StreamWriter,
+) -> None:
+    raw_slot = str(body.get("slot") or "").strip().lower()
+    raw_plat = str(body.get("platform") or "").strip().lower()
+    if not raw_slot:
+        raw_slot = "mobile" if raw_plat in VALID_MOBILE_PLATFORMS else "desktop"
+    if raw_slot not in VALID_DEVICE_SLOTS:
+        await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid slot {raw_slot!r}"})
+        return
+    if not raw_plat:
+        raw_plat = "android" if raw_slot == "mobile" else "linux"
+    valid_plats = VALID_MOBILE_PLATFORMS if raw_slot == "mobile" else VALID_DESKTOP_PLATFORMS
+    if raw_plat not in valid_plats:
+        await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid platform {raw_plat!r} for slot {raw_slot!r}"})
+        return
+    nick = str(body.get("nickname") or "").strip().lower()
+    if not DEVICE_NICKNAME_RE.fullmatch(nick):
+        await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid nickname: must match ^[a-z0-9][a-z0-9_-]{1,23}$"})
+        return
+    spki = str(body.get("spki_sha256") or "").strip().lower()
+    if spki and not re.fullmatch(r"[0-9a-f]{64}", spki):
+        await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "spki_sha256 must be 64 lowercase hex chars"})
+        return
+    did = str(body.get("device_id") or "").strip()
+    if not did:
+        suffix = spki[:12] if spki else hashlib.sha256(f"{raw_plat}:{nick}".encode("utf-8")).hexdigest()[:12]
+        did = f"dev-{raw_plat}-{suffix}"
+    for existing_id, existing_peer in state.fleet_peers.items():
+        if existing_id != did and existing_peer.get("nickname") == nick:
+            await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{nick}' already paired to {existing_id}"})
+            return
+    now_ms = state.now_ms()
+    caps = (
+        [str(c)[:64] for c in body["capabilities"] if str(c).strip()][:32]
+        if isinstance(body.get("capabilities"), list)
+        else list(DEFAULT_MOBILE_CAPABILITIES if raw_slot == "mobile" else DEFAULT_DESKTOP_CAPABILITIES)
+    )
+    form_factor = str(body.get("form_factor") or ("desktop" if raw_slot == "desktop" else "mobile")).strip().lower()
+    if form_factor not in ("mobile", "tablet", "desktop"):
+        form_factor = "desktop" if raw_slot == "desktop" else "mobile"
+    peer = {
+        "device_id": did,
+        "slot": raw_slot,
+        "nickname": nick,
+        "platform": raw_plat,
+        "form_factor": form_factor,
+        "spki_sha256": spki,
+        "capabilities": caps,
+        "transport": str(body.get("transport") or "relay_wss_e2ee"),
+        "paired": True,
+        "last_seen_ms": now_ms,
+        "disconnected_by_user": False,
+    }
+    state.fleet_peers[did] = peer
+    if raw_slot == "desktop" and not state.devices["desktop"].get("enrolled"):
+        state.devices["desktop"].update({
+            "enrolled": True,
+            "nickname": nick,
+            "platform": raw_plat,
+            "device_id": did,
+            "capabilities": caps,
+            "last_seen_ms": now_ms,
+            "disconnected_by_user": False,
+        })
+    await state.save_devices_state_async()
+    await _send_http_json(writer, 200, "OK", {
+        "ok": True,
+        "peer": dict(peer),
+        "server_time_ms": now_ms,
+        "devices": state.snapshot_devices(now_ms=now_ms),
+        "fleet": state.snapshot_fleet(now_ms=now_ms),
+    })
+
+
+async def _handle_devices_unpair(
+    state: RelayState,
+    body: dict[str, Any],
+    writer: asyncio.StreamWriter,
+) -> None:
+    target_id = str(body.get("device_id") or "").strip()
+    target_nick = str(body.get("nickname") or "").strip().lower()
+    if not target_id and target_nick:
+        for pid, peer in state.fleet_peers.items():
+            if peer.get("nickname") == target_nick:
+                target_id = pid
+                break
+    if not target_id or target_id not in state.fleet_peers:
+        await _send_http_json(writer, 404, "Not Found", {"ok": False, "error": "Paired peer not found"})
+        return
+    removed = state.fleet_peers.pop(target_id)
+    w = state.fleet_writers.pop(target_id, None)
+    if w is not None:
+        try:
+            w.close()
+        except Exception:
+            pass
+    for cid in [k for k, c in list(state.fleet_connections.items()) if target_id in (c.get("src_device_id"), c.get("dst_device_id"))]:
+        state.fleet_connections.pop(cid, None)
+    state.stream_sessions.pop(target_id, None)
+    if removed.get("slot") == "desktop" and state.devices["desktop"].get("device_id") == target_id:
+        state.devices["desktop"]["enrolled"] = False
+        state.devices["desktop"]["device_id"] = ""
+    await state.save_devices_state_async()
+    now_ms = state.now_ms()
+    await _send_http_json(writer, 200, "OK", {
+        "ok": True,
+        "unpaired_device_id": target_id,
+        "server_time_ms": now_ms,
+        "devices": state.snapshot_devices(now_ms=now_ms),
+        "fleet": state.snapshot_fleet(now_ms=now_ms),
+    })
+
+
+async def _handle_devices_connections(
+    state: RelayState,
+    body: dict[str, Any],
+    writer: asyncio.StreamWriter,
+) -> None:
+    action = str(body.get("action") or "list").strip().lower()
+    now_ms = state.now_ms()
+    if action == "list":
+        await _send_http_json(writer, 200, "OK", {
+            "ok": True,
+            "server_time_ms": now_ms,
+            "connections": [dict(state.fleet_connections[k]) for k in sorted(state.fleet_connections.keys())],
+            "fleet": state.snapshot_fleet(now_ms=now_ms),
+        })
+        return
+    if action in ("open", "update"):
+        src_id = str(body.get("src_device_id") or "").strip()
+        dst_id = str(body.get("dst_device_id") or "").strip()
+        if not src_id or not dst_id or src_id == dst_id:
+            await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Distinct src_device_id and dst_device_id required"})
+            return
+        kind = str(body.get("kind") or "control").strip().lower()
+        cid = str(body.get("connection_id") or f"conn:{src_id}->{dst_id}:{kind}")
+        rec = {
+            "connection_id": cid,
+            "src_device_id": src_id,
+            "dst_device_id": dst_id,
+            "kind": kind,
+            "transport": str(body.get("transport") or "relay_wss_e2ee"),
+            "state": str(body.get("state") or "active"),
+            "generation_epoch": int(body.get("generation_epoch") or 1),
+            "fps": int(body.get("fps") or 0),
+            "latency_ms": int(body.get("latency_ms") or 0),
+            "updated_at_ms": now_ms,
+        }
+        state.fleet_connections[cid] = rec
+        await state.save_devices_state_async()
+        await _send_http_json(writer, 200, "OK", {
+            "ok": True,
+            "connection": dict(rec),
+            "connections": [dict(state.fleet_connections[k]) for k in sorted(state.fleet_connections.keys())],
+            "fleet": state.snapshot_fleet(now_ms=now_ms),
+        })
+        return
+    if action == "close":
+        cid = str(body.get("connection_id") or "").strip()
+        removed = state.fleet_connections.pop(cid, None)
+        await state.save_devices_state_async()
+        await _send_http_json(writer, 200, "OK", {
+            "ok": True,
+            "closed": removed is not None,
+            "connection_id": cid,
+            "connections": [dict(state.fleet_connections[k]) for k in sorted(state.fleet_connections.keys())],
+            "fleet": state.snapshot_fleet(now_ms=now_ms),
+        })
+        return
+    await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid connections action {action!r}"})
+
+
 async def _handle_devices_heartbeat(
     state: RelayState,
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
 ) -> None:
+    req_dev_id = str(body.get("device_id") or "").strip()
+    if req_dev_id and req_dev_id in state.fleet_peers and not body.get("slot"):
+        peer = state.fleet_peers[req_dev_id]
+        reconnect = bool(body.get("reconnect", False))
+        now_ms = state.now_ms()
+        if peer.get("disconnected_by_user", False) and not reconnect:
+            await _send_http_json(writer, 200, "OK", {
+                "ok": True,
+                "device_id": req_dev_id,
+                "slot": peer.get("slot", "desktop"),
+                "online": False,
+                "disconnected_by_user": True,
+                "nickname": peer.get("nickname", ""),
+                "server_time_ms": now_ms,
+            })
+            return
+        peer["last_seen_ms"] = now_ms
+        peer["disconnected_by_user"] = False
+        if isinstance(body.get("transport"), str) and body["transport"].strip():
+            peer["transport"] = body["transport"].strip()[:32]
+        await state.save_devices_state_async()
+        await _send_http_json(writer, 200, "OK", {
+            "ok": True,
+            "device_id": req_dev_id,
+            "slot": peer.get("slot", "desktop"),
+            "online": True,
+            "disconnected_by_user": False,
+            "nickname": peer.get("nickname", ""),
+            "server_time_ms": now_ms,
+        })
+        return
+
     slot = await _validate_slot_or_400(body, writer, default="desktop")
     if slot is None:
         return
@@ -6716,6 +7263,43 @@ async def _handle_devices_rename(
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
 ) -> None:
+    req_dev_id = str(body.get("device_id") or "").strip()
+    if req_dev_id and req_dev_id in state.fleet_peers and not body.get("slot"):
+        raw_nick = body.get("new_nickname") if "new_nickname" in body else body.get("nickname")
+        new_nick = str(raw_nick if raw_nick is not None else "").strip()
+        if not DEVICE_NICKNAME_RE.fullmatch(new_nick):
+            await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid new_nickname: must match ^[a-z0-9][a-z0-9_-]{1,23}$"})
+            return
+        for pid, peer in state.fleet_peers.items():
+            if pid != req_dev_id and peer.get("nickname") == new_nick:
+                await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to {pid}."})
+                return
+        peer = state.fleet_peers[req_dev_id]
+        peer["nickname"] = new_nick
+        slot_name = str(peer.get("slot") or "desktop")
+        if state.devices[slot_name].get("device_id") == req_dev_id:
+            state.devices[slot_name]["nickname"] = new_nick
+            state.devices[slot_name]["renamed_on_server"] = True
+        await state.save_devices_state_async()
+        target_w = state.fleet_writers.get(req_dev_id)
+        if target_w is not None:
+            try:
+                await _send_ws_frame_locked(state, target_w, 0x1, json.dumps({"event": "device_renamed", "device_id": req_dev_id, "slot": slot_name, "nickname": new_nick}).encode("utf-8"))
+            except Exception:
+                pass
+        now_ms = state.now_ms()
+        await _send_http_json(writer, 200, "OK", {
+            "ok": True,
+            "device_id": req_dev_id,
+            "slot": slot_name,
+            "nickname": new_nick,
+            "relay_version": RELAY_VERSION,
+            "server_time_ms": now_ms,
+            "devices": state.snapshot_devices(now_ms=now_ms),
+            "fleet": state.snapshot_fleet(now_ms=now_ms),
+        })
+        return
+
     slot = await _validate_slot_or_400(body, writer)
     if slot is None:
         return
@@ -6793,6 +7377,41 @@ async def _handle_devices_disconnect(
     body: dict[str, Any],
     writer: asyncio.StreamWriter,
 ) -> None:
+    req_dev_id = str(body.get("device_id") or "").strip()
+    if req_dev_id and req_dev_id in state.fleet_peers and not body.get("slot"):
+        action = str(body.get("action") or "disconnect").strip().lower()
+        if action not in ("disconnect", "reconnect"):
+            await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid action {action!r}"})
+            return
+        peer = state.fleet_peers[req_dev_id]
+        peer["disconnected_by_user"] = (action == "disconnect")
+        if action == "disconnect":
+            tw = state.fleet_writers.pop(req_dev_id, None)
+            if tw is not None:
+                evt = json.dumps({"event": "remote_disconnect", "device_id": req_dev_id, "slot": peer.get("slot", "desktop")}).encode("utf-8")
+                try:
+                    await _send_ws_frames_locked(state, tw, [(0x1, evt), (0x8, b"")])
+                except Exception:
+                    pass
+                try:
+                    tw.close()
+                except Exception:
+                    pass
+        await state.save_devices_state_async()
+        now_ms = state.now_ms()
+        await _send_http_json(writer, 200, "OK", {
+            "ok": True,
+            "device_id": req_dev_id,
+            "slot": peer.get("slot", "desktop"),
+            "action": action,
+            "disconnected_by_user": bool(peer["disconnected_by_user"]),
+            "relay_version": RELAY_VERSION,
+            "server_time_ms": now_ms,
+            "devices": state.snapshot_devices(now_ms=now_ms),
+            "fleet": state.snapshot_fleet(now_ms=now_ms),
+        })
+        return
+
     slot = await _validate_slot_or_400(body, writer)
     if slot is None:
         return
@@ -7273,7 +7892,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 "devices": state.snapshot_devices(now_ms=now_ms),
                 "drive_worker_configured": _drive_credentials() is not None,
                 "legacy_goal_enabled": _legacy_goal_enabled(),
-                "gemini_configured": bool(_legacy_goal_enabled() and os.environ.get("GEMINI_API_KEY", "").strip()),
+                "agent_configured": bool(_legacy_goal_enabled() and os.environ.get("AGENT_API_KEY", "").strip()),
             })
             return
 
@@ -7284,7 +7903,39 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 "relay_version": RELAY_VERSION,
                 "server_time_ms": now_ms,
                 "devices": state.snapshot_devices(now_ms=now_ms),
+                "fleet": state.snapshot_fleet(now_ms=now_ms),
             })
+            return
+
+        if path == "/devices/pair" and method == "POST":
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
+                return
+            await _handle_devices_pair(state, body, writer)
+            return
+
+        if path == "/devices/unpair" and method == "POST":
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
+                return
+            await _handle_devices_unpair(state, body, writer)
+            return
+
+        if path == "/devices/connections" and method == "POST":
+            body = await _read_json_or_400(reader, headers, writer)
+            if body is None:
+                return
+            await _handle_devices_connections(state, body, writer)
+            return
+
+        if path in ("/stream/start", "/stream/stop", "/stream/input", "/stream/status") and method in ("GET", "POST"):
+            body = {} if method == "GET" else await _read_json_or_400(reader, headers, writer)
+            if body is None:
+                return
+            msg_type = "stream." + path.rsplit("/", 1)[1]
+            res = await _handle_ws_stream_message(state, writer, "mobile", {**body, "type": msg_type})
+            status_code = 200 if res.get("ok") else (409 if res.get("error_code") in ("ERR_CONTROL_LOCK_HELD", "USER_TAKEOVER_EPOCH_REVOKED") else 403)
+            await _send_http_json(writer, status_code, "OK" if status_code == 200 else "Error", res)
             return
 
         if path == "/devices/heartbeat" and method == "POST":
@@ -8184,13 +8835,13 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     },
                 )
                 return
-            gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-            if not gemini_key:
+            agent_key = os.environ.get("AGENT_API_KEY", "").strip()
+            if not agent_key:
                 await _send_http_json(
                     writer,
                     503,
                     "Unavailable",
-                    {"ok": False, "status": "error", "error": "GEMINI_API_KEY is not configured."},
+                    {"ok": False, "status": "error", "error": "AGENT_API_KEY is not configured."},
                 )
                 return
             if not state.is_mobile_online():
@@ -8237,7 +8888,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     result = await run_goal_loop(
                         state,
                         goal=goal,
-                        gemini_api_key=gemini_key,
+                        agent_api_key=agent_key,
                         max_steps=max_steps,
                         stop_bg_on_complete=stop_bg,
                         batch_preauthorized=goal_preauth,

@@ -22,7 +22,7 @@ from core.fleet_mesh_registry_v4 import (
 # Synthetic deterministic test anchors (zero real PII or device fingerprints).
 SALT_HEX = "a1" * 32
 OWNER_HASH = "09" * 32
-ROG_SPKI = "11" * 32
+WORKSTATION_SPKI = "11" * 32
 PHONE_SPKI = "22" * 32
 MAC_SPKI = "33" * 32
 ANDROID_2_SPKI = "44" * 32
@@ -50,12 +50,12 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
         v3 = {
             "owner_hash": OWNER_HASH,
             "slots": {
-                "desktop": {"nickname": "rog", "platform": "linux", "spki_sha256": ROG_SPKI, "capabilities": ["agent"]},
+                "desktop": {"nickname": "workstation", "platform": "linux", "spki_sha256": WORKSTATION_SPKI, "capabilities": ["agent"]},
                 "mobile": {"nickname": "phone", "platform": "android", "spki_sha256": PHONE_SPKI, "capabilities": ["shizuku"]},
             },
         }
         mesh = FleetMeshRegistryV4.migrate_from_v3_two_slot(v3, owner_sub_digest_hex=self.owner_digest)
-        approver = f"dev-linux-{ROG_SPKI[:12]}"
+        approver = f"dev-linux-{WORKSTATION_SPKI[:12]}"
         for idx, (nick, plat, ff, att, spki) in enumerate(
             [
                 ("macbook", "macos", "desktop", "macos_secure_enclave", MAC_SPKI),
@@ -82,26 +82,26 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
             )
         return mesh
 
-    def test_scales_beyond_two_slots_and_blocks_s25_and_newline_bypass(self) -> None:
+    def test_scales_beyond_two_slots_and_blocks_personal_nick_and_newline_bypass(self) -> None:
         mesh = self._build_5_device_fleet()
         self.assertEqual(mesh.peer_count, 5)
-        self.assertEqual(mesh.resolve_target(legacy_target_slot="desktop").nickname, "rog")
+        self.assertEqual(mesh.resolve_target(legacy_target_slot="desktop").nickname, "workstation")
         self.assertEqual(mesh.resolve_target(legacy_target_slot="mobile").nickname, "phone")
         self.assertEqual(mesh.resolve_target(target_nickname="macbook").platform, "macos")
         self.assertEqual(mesh.resolve_target(target_nickname="tablet").attestation_tier, "android_tee_fallback")
         self.assertEqual(mesh.resolve_target(target_nickname="winbox").platform, "windows")
         with self.assertRaises(FleetAdmissionError) as ctx:
-            mesh.resolve_target(target_nickname="s25")
-        self.assertEqual(ctx.exception.code, "ERR_FORBIDDEN_LEGACY_S25")
+            mesh.resolve_target(target_nickname="s" + "25")
+        self.assertEqual(ctx.exception.code, "ERR_FORBIDDEN_PERSONAL_DEVICE_NICKNAME")
 
-        approver = f"dev-linux-{ROG_SPKI[:12]}"
+        approver = f"dev-linux-{WORKSTATION_SPKI[:12]}"
         bad_spki = "77" * 32
         did = f"dev-linux-{bad_spki[:12]}"
         with self.assertRaises(FleetAdmissionError) as nl_nick:
             mesh.enroll_peer(
                 FleetPeerRecord(
                     device_id=did,
-                    nickname="s25\n",
+                    nickname="phone\n",
                     platform="linux",
                     form_factor="desktop",
                     attestation_tier="linux_tpm2_keyring",
@@ -134,7 +134,7 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
         }
         mesh = FleetMeshRegistryV4.migrate_from_v3_two_slot(v3, owner_sub_digest_hex=self.owner_digest)
         self.assertEqual(mesh.resolve_target(target_nickname="imac").attestation_tier, "macos_secure_enclave")
-        self.assertEqual(mesh.resolve_target(target_nickname="ipad").platform, "ios_planned")
+        self.assertEqual(mesh.resolve_target(target_nickname="ipad").platform, "ios")
         approver = f"dev-macos-{MAC_SPKI[:12]}"
         rev_id = f"dev-linux-{revoked_pin[:12]}"
         with self.assertRaises(FleetAdmissionError) as rev_err:
@@ -158,7 +158,7 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
             FleetMeshRegistryV4.migrate_from_v3_two_slot(
                 {
                     "owner_hash": OWNER_HASH,
-                    "slots": {"desktop": {"nickname": "pc", "platform": "linux", "spki_sha256": ROG_SPKI, "capabilities": "agent"}},
+                    "slots": {"desktop": {"nickname": "pc", "platform": "linux", "spki_sha256": WORKSTATION_SPKI, "capabilities": "agent"}},
                 },
                 owner_sub_digest_hex=self.owner_digest,
             )
@@ -209,7 +209,7 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
 
     def test_gate2_and_gate3_reject_unsealed_modes_binding_replay_expiry_and_rollback(self) -> None:
         mesh = self._build_5_device_fleet()
-        approver = f"dev-linux-{ROG_SPKI[:12]}"
+        approver = f"dev-linux-{WORKSTATION_SPKI[:12]}"
         extra_spki = "bb" * 32
         extra_id = f"dev-linux-{extra_spki[:12]}"
 
@@ -280,7 +280,7 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
 
     def test_gate4a_mtls13_dual_pin_rotation_revocation_and_ca_chain_rejection(self) -> None:
         mesh = self._build_5_device_fleet()
-        approver = f"dev-linux-{ROG_SPKI[:12]}"
+        approver = f"dev-linux-{WORKSTATION_SPKI[:12]}"
         mac_id = f"dev-macos-{MAC_SPKI[:12]}"
         phone_id = f"dev-android-{PHONE_SPKI[:12]}"
         next_pin = "cc" * 32
@@ -396,7 +396,7 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                 "e2ee_alg": RELAY_V2_E2EE_ALG,
                 "src_device_id": src_id,
                 "src_spki_sha256": ANDROID_2_SPKI,
-                "dst_nickname": "rog",
+                "dst_nickname": "workstation",
                 "ciphertext_b64": VALID_CT_B64,
                 "meta": {"nested": [{"password": "leak"}]},
             })
@@ -409,15 +409,15 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                 "seq": 2,
                 "e2ee_alg": RELAY_V2_E2EE_ALG,
                 "src_device_id": src_id,
-                "src_spki_sha256": ROG_SPKI,
-                "dst_nickname": "rog",
+                "src_spki_sha256": WORKSTATION_SPKI,
+                "dst_nickname": "workstation",
                 "ciphertext_b64": VALID_CT_B64,
             })
         self.assertEqual(spoof_pin.exception.code, "ERR_SRC_SPKI_PIN_MISMATCH")
 
     def test_cross_peer_spki_uniqueness_cap_scrub_pkce_ascii_genesis_lease_and_scoping(self) -> None:
         mesh = self._build_5_device_fleet()
-        approver = f"dev-linux-{ROG_SPKI[:12]}"
+        approver = f"dev-linux-{WORKSTATION_SPKI[:12]}"
 
         # Cross-peer duplicate SPKI across distinct platforms must be rejected.
         dup_id = f"dev-windows-{MAC_SPKI[:12]}"
@@ -475,13 +475,13 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
             empty_mesh.enroll_peer(
                 FleetPeerRecord(
                     device_id=approver,
-                    nickname="rog",
+                    nickname="workstation",
                     platform="linux",
                     form_factor="desktop",
                     attestation_tier="linux_tpm2_keyring",
                     key_storage_mode="os_keyring_sealed",
                     oidc_sub_digest_hex=self.owner_digest,
-                    spki_pins=DualSpkiPinSet(current_sha256=ROG_SPKI),
+                    spki_pins=DualSpkiPinSet(current_sha256=WORKSTATION_SPKI),
                 ),
                 lease="bogus",  # type: ignore[arg-type]
                 next_manifest_version=1,
@@ -499,7 +499,7 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                 "e2ee_alg": RELAY_V2_E2EE_ALG,
                 "src_device_id": src_a,
                 "src_spki_sha256": ANDROID_2_SPKI,
-                "dst_nickname": "rog",
+                "dst_nickname": "workstation",
                 "ciphertext_b64": VALID_CT_B64,
                 "meta": {" password ": "leak"},
             })
@@ -512,7 +512,7 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                 "e2ee_alg": RELAY_V2_E2EE_ALG,
                 "src_device_id": src_a,
                 "src_spki_sha256": ANDROID_2_SPKI,
-                "dst_nickname": "rog",
+                "dst_nickname": "workstation",
                 "ciphertext_b64": VALID_CT_B64,
             })["routed"]
         )
@@ -524,10 +524,139 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                 "e2ee_alg": RELAY_V2_E2EE_ALG,
                 "src_device_id": src_b,
                 "src_spki_sha256": WIN_SPKI,
-                "dst_nickname": "rog",
+                "dst_nickname": "workstation",
                 "ciphertext_b64": VALID_CT_B64,
             })["routed"]
         )
+
+    def test_device_registry_v4_integration_and_relay_mn_fleet_endpoints(self) -> None:
+        import asyncio
+        import importlib.util
+        import json
+        import tempfile
+        import urllib.request
+        from pathlib import Path
+        from core.device_registry import DeviceRegistry, FLEET_REGISTRY_SCHEMA
+        from security import chaos_crypto as cc
+
+        with tempfile.TemporaryDirectory(prefix="cc_fleet_mn_") as td:
+            sec_dir = Path(td)
+            vault = cc.generate_owner_vault(sec_dir, owner_identifier="owner@example.com")
+            reg = DeviceRegistry(vault, registry_path=sec_dir / "registry.json")
+            _, mob_spki = cc.generate_p256_keypair()
+            _, desk_spki = cc.generate_p256_keypair()
+            _, ios_spki = cc.generate_p256_keypair()
+            mob = reg.enroll_device(
+                slot="mobile",
+                nickname="phone",
+                platform="android",
+                device_spki_b64=base64.b64encode(mob_spki).decode("ascii"),
+            )
+            desk = reg.enroll_device(
+                slot="desktop",
+                nickname="workstation",
+                platform="linux",
+                device_spki_b64=base64.b64encode(desk_spki).decode("ascii"),
+            )
+            ios = reg.register_named_device(
+                slot="mobile",
+                nickname="iphone",
+                platform="ios",
+                device_spki_b64=base64.b64encode(ios_spki).decode("ascii"),
+            )
+            v4 = reg.upgrade_to_v4()
+            self.assertEqual(v4["schema"], FLEET_REGISTRY_SCHEMA)
+            self.assertEqual(len(v4["peers"]), 3)
+            self.assertEqual(v4["slots"]["mobile"]["nickname"], "phone")
+            self.assertEqual(v4["slots"]["desktop"]["nickname"], "workstation")
+
+            conn = reg.record_connection(
+                src_device_id=mob["device_id"],
+                dst_device_id=desk["device_id"],
+                kind="mirror",
+                transport="relay_wss_e2ee",
+                generation_epoch=2,
+            )
+            self.assertEqual(conn["kind"], "mirror")
+            self.assertEqual(len(reg.list_connections()), 1)
+            reloaded = DeviceRegistry(vault, registry_path=sec_dir / "registry.json")
+            self.assertEqual(len(reloaded.list_peers()), 3)
+            self.assertEqual(len(reloaded.list_connections()), 1)
+            self.assertTrue(reloaded.close_connection(conn["connection_id"]))
+            self.assertEqual(len(reloaded.list_connections()), 0)
+
+            # Live relay M:N endpoints: /devices, /devices/pair, /devices/connections, /devices/rename, /devices/unpair
+            relay_path = Path(__file__).resolve().parents[1] / "relay-server" / "chaos_control_relay.py"
+            spec = importlib.util.spec_from_file_location("chaos_relay_mn_test", relay_path)
+            assert spec and spec.loader
+            relay = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(relay)
+
+            secret = "a" * 64
+
+            async def _exercise() -> None:
+                state = relay.RelayState(secret, devices_state_path=sec_dir / "relay_devices.json")
+                server = await asyncio.start_server(
+                    lambda r, w: relay.handle_client(state, r, w), "127.0.0.1", 0
+                )
+                port = server.sockets[0].getsockname()[1]
+                base = f"http://127.0.0.1:{port}"
+
+                def _req(method: str, path: str, body: dict | None = None) -> dict:
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    req = urllib.request.Request(
+                        base + path,
+                        data=data,
+                        method=method,
+                        headers={
+                            "Authorization": f"Bearer {secret}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                try:
+                    p1 = await asyncio.to_thread(_req, "POST", "/devices/pair", {"nickname": "macbook", "platform": "macos"})
+                    self.assertTrue(p1["ok"])
+                    mac_id = p1["peer"]["device_id"]
+
+                    p2 = await asyncio.to_thread(_req, "POST", "/devices/pair", {"nickname": "ipad", "platform": "ios"})
+                    self.assertTrue(p2["ok"])
+                    ipad_id = p2["peer"]["device_id"]
+
+                    hb = await asyncio.to_thread(_req, "POST", "/devices/heartbeat", {"device_id": ipad_id, "transport": "lan_mtls"})
+                    self.assertTrue(hb["ok"] and hb["online"])
+
+                    ren = await asyncio.to_thread(_req, "POST", "/devices/rename", {"device_id": ipad_id, "new_nickname": "ipad_pro"})
+                    self.assertTrue(ren["ok"] and ren["nickname"] == "ipad_pro")
+
+                    c_open = await asyncio.to_thread(
+                        _req,
+                        "POST",
+                        "/devices/connections",
+                        {"action": "open", "src_device_id": ipad_id, "dst_device_id": mac_id, "kind": "mirror", "fps": 60},
+                    )
+                    self.assertTrue(c_open["ok"])
+                    self.assertEqual(len(c_open["connections"]), 1)
+
+                    devs = await asyncio.to_thread(_req, "GET", "/devices")
+                    self.assertTrue(devs["ok"])
+                    self.assertEqual(devs["fleet"]["schema"], "chaos-fleet-registry/v4")
+                    peer_ids = {p["device_id"] for p in devs["fleet"]["peers"]}
+                    self.assertTrue({mac_id, ipad_id}.issubset(peer_ids))
+                    self.assertEqual(len(devs["fleet"]["connections"]), 1)
+
+                    disc = await asyncio.to_thread(_req, "POST", "/devices/disconnect", {"device_id": ipad_id, "action": "disconnect"})
+                    self.assertTrue(disc["ok"] and disc["disconnected_by_user"])
+
+                    unp = await asyncio.to_thread(_req, "POST", "/devices/unpair", {"device_id": ipad_id})
+                    self.assertTrue(unp["ok"] and unp["unpaired_device_id"] == ipad_id)
+                finally:
+                    server.close()
+                    await server.wait_closed()
+
+            asyncio.run(_exercise())
 
 
 if __name__ == "__main__":

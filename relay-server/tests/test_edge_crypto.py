@@ -25,8 +25,8 @@ from tests.test_relay_hardening import _open_authed_ws, _wait_until
 from tests.test_relay_v1_1 import TEST_SECRET, _http_call, _ws_client_frame
 
 SPKI_B64 = (
-    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEghY7aWx7JAxFPOVA1I6y/rjkv+IxFsdzS02nC+QVwEWo"
-    "UOT7FMWXgsCFMKmzVeLZfOWtZ66rUxJFzU3dQ++o3Q=="
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE6pWhmE43i5QMunYRDjPC8zrb8pNOJ4oneVgmYa+JMqyw"
+    "yRVwBsOPcXWYtem1F2vPprKosEh25h3rCdBmASWS3A=="
 )
 OWNER_HASH = "1111111111111111111111111111111111111111111111111111111111111111"
 NOW_MS = 1800000000000
@@ -35,45 +35,45 @@ ENV_V2: dict[str, Any] = {
     "version": "2.0",
     "v": 2,
     "alg": "ECDSA-P256+AES-256-GCM",
-    "kid": "c10bc7e48a55ecb649080f8de3f88c9176fc59f1fa337bcb74bfa5e43f636175",
+    "kid": "3fdbc4fa6a47db6eef848712583c737ad441371238a10872fc5ac9707c716fc1",
     "owner_hash": "1111111111111111111111111111111111111111111111111111111111111111",
     "session_id": "sess-v2-alpha",
     "task_id": "vec-v2-u",
     "issued_at_ms": 1800000000000,
     "expires_at_ms": 1800000120000,
     "seq": 1,
-    "nonce_b64": "rc0Zw9Ja3Ruesmv8m8P/6w==",
-    "iv_b64": "sLaTPhtk3TZWMCKY",
-    "aad_b64": "eyJhbGciOiJFQ0RTQS1QMjU2K0FFUy0yNTYtR0NNIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDEyMDAwMCwiaXNzdWVkX2F0X21zIjoxODAwMDAwMDAwMDAwLCJraWQiOiJjMTBiYzdlNDhhNTVlY2I2NDkwODBmOGRlM2Y4OGM5MTc2ZmM1OWYxZmEzMzdiY2I3NGJmYTVlNDNmNjM2MTc1Iiwibm9uY2VfYjY0IjoicmMwWnc5SmEzUnVlc212OG04UC82dz09Iiwib3duZXJfaGFzaCI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJzZXEiOjEsInNlc3Npb25faWQiOiJzZXNzLXYyLWFscGhhIiwidGFza19pZCI6InZlYy12Mi11IiwidiI6Mn0=",
-    "ciphertext_b64": "Yyuxglk4ArxVDvZr36M=",
-    "tag_b64": "j36GNWQVIN6tBNwLQzHBTg==",
-    "sig_b64": "MEUCIQCcQhAza4H+MKy7ZdPXccLO5DuRIk5NvscV/K1KMk4rbgIgCTU5kB5aZ1ib9p+T745j50bvJqVHVNacHx51To3mImE=",
+    "nonce_b64": "Sk/PCl30iP5bZJ2z3iqKBw==",
+    "iv_b64": "4HDhpdyYNMz01dNq",
+    "aad_b64": "eyJhbGciOiJFQ0RTQS1QMjU2K0FFUy0yNTYtR0NNIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDEyMDAwMCwiaXNzdWVkX2F0X21zIjoxODAwMDAwMDAwMDAwLCJraWQiOiIzZmRiYzRmYTZhNDdkYjZlZWY4NDg3MTI1ODNjNzM3YWQ0NDEzNzEyMzhhMTA4NzJmYzVhYzk3MDdjNzE2ZmMxIiwibm9uY2VfYjY0IjoiU2svUENsMzBpUDViWkoyejNpcUtCdz09Iiwib3duZXJfaGFzaCI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJzZXEiOjEsInNlc3Npb25faWQiOiJzZXNzLXYyLWFscGhhIiwidGFza19pZCI6InZlYy12Mi11IiwidiI6Mn0=",
+    "ciphertext_b64": "NdLhqz9iw/2k/gjnm0E=",
+    "tag_b64": "fViJWqNvsH70D2vukl9K+w==",
+    "sig_b64": "MEQCICzHzOsSWS5RbGn6bC/KI9cmJ5cp9/HFWrmEGQ4T/x2CAiAJnYVvZYH+z1XAFNvvaQe0hdDZzJ6r/EKRvJB8kcJGWA=="
 }
 
 ENV_V2_UNI: dict[str, Any] = {
     "version": "2.0",
     "v": 2,
     "alg": "ECDSA-P256+AES-256-GCM",
-    "kid": "c10bc7e48a55ecb649080f8de3f88c9176fc59f1fa337bcb74bfa5e43f636175",
+    "kid": "3fdbc4fa6a47db6eef848712583c737ad441371238a10872fc5ac9707c716fc1",
     "owner_hash": "1111111111111111111111111111111111111111111111111111111111111111",
     "session_id": "sess-v2-\u03b1",
     "task_id": "vec-v2-\u00fc",
     "issued_at_ms": 1800000000000,
     "expires_at_ms": 1800000120000,
     "seq": 3,
-    "nonce_b64": "GA09bg92hcomG4pkRgU43g==",
-    "iv_b64": "F1D9quRjqPzzlKAY",
-    "aad_b64": "eyJhbGciOiJFQ0RTQS1QMjU2K0FFUy0yNTYtR0NNIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDEyMDAwMCwiaXNzdWVkX2F0X21zIjoxODAwMDAwMDAwMDAwLCJraWQiOiJjMTBiYzdlNDhhNTVlY2I2NDkwODBmOGRlM2Y4OGM5MTc2ZmM1OWYxZmEzMzdiY2I3NGJmYTVlNDNmNjM2MTc1Iiwibm9uY2VfYjY0IjoiR0EwOWJnOTJoY29tRzRwa1JnVTQzZz09Iiwib3duZXJfaGFzaCI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJzZXEiOjMsInNlc3Npb25faWQiOiJzZXNzLXYyLVx1MDNiMSIsInRhc2tfaWQiOiJ2ZWMtdjItXHUwMGZjIiwidiI6Mn0=",
-    "ciphertext_b64": "pqgLtrAbF5h9J+Ig3BA=",
-    "tag_b64": "Dm8MMGYycfj68Dteu4mUGw==",
-    "sig_b64": "MEUCIQDOoAm3511KP3EXNO1KPQATVBq11n1nkG/wGJyY20r4VwIgTitD3dujhxQwJka8FTZBc9KTF2hJMuEvRK/mZNusgS0=",
+    "nonce_b64": "OYGUzS7TJ/KLiAouHEA9Tw==",
+    "iv_b64": "AXbNxMPSFWEdEoCq",
+    "aad_b64": "eyJhbGciOiJFQ0RTQS1QMjU2K0FFUy0yNTYtR0NNIiwiZXhwaXJlc19hdF9tcyI6MTgwMDAwMDEyMDAwMCwiaXNzdWVkX2F0X21zIjoxODAwMDAwMDAwMDAwLCJraWQiOiIzZmRiYzRmYTZhNDdkYjZlZWY4NDg3MTI1ODNjNzM3YWQ0NDEzNzEyMzhhMTA4NzJmYzVhYzk3MDdjNzE2ZmMxIiwibm9uY2VfYjY0IjoiT1lHVXpTN1RKL0tMaUFvdUhFQTlUdz09Iiwib3duZXJfaGFzaCI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJzZXEiOjMsInNlc3Npb25faWQiOiJzZXNzLXYyLVx1MDNiMSIsInRhc2tfaWQiOiJ2ZWMtdjItXHUwMGZjIiwidiI6Mn0=",
+    "ciphertext_b64": "LfeZKVsTcoRmP9RJls4=",
+    "tag_b64": "qOpGRNcJH04XKG8OW0m3Qg==",
+    "sig_b64": "MEUCIQC5TVjTYpNFSyJ+uGnQEbzL3kWtrTeMn2X+sVd+HXLmkgIgHaGrzkKKjAxJSP50OLa6uJRkihf3MY9NkOvrYRovFnk="
 }
 
 ENV_V3: dict[str, Any] = {
     "version": "3.0",
     "v": 3,
     "alg": "ECDSA-P256+AES-256-GCM",
-    "kid": "c10bc7e48a55ecb649080f8de3f88c9176fc59f1fa337bcb74bfa5e43f636175",
+    "kid": "3fdbc4fa6a47db6eef848712583c737ad441371238a10872fc5ac9707c716fc1",
     "owner_hash": "1111111111111111111111111111111111111111111111111111111111111111",
     "target_nickname": "phone_1",
     "target_slot": "mobile",
@@ -85,12 +85,12 @@ ENV_V3: dict[str, Any] = {
     "issued_at_ms": 1800000000000,
     "expires_at_ms": 1800000300000,
     "seq": 2,
-    "nonce_b64": "5dObL0HQ58BzcgMj1DabGQ==",
-    "iv_b64": "D6ypFEkJyyFUx4l5",
-    "aad_b64": "eyJhbGciOiJFQ0RTQS1QMjU2K0FFUy0yNTYtR0NNIiwiYmF0Y2hfcHJlYXV0aG9yaXplZCI6dHJ1ZSwiY2FtcGFpZ25fbGVhc2UiOnsiYXBwcm92YWxzX2NvbnN1bWVkIjoxLCJjYW1wYWlnbl9pZCI6ImNhbXAtdmVjLTEiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsIm1heF9hcHByb3ZhbF9idWRnZXQiOjEsIm1heF93YXZlcyI6NCwibWlkX3J1bl9hcHByb3ZhbF9wb2xpY3kiOiJGT1JCSURERU4iLCJwbGFuX2RpZ2VzdF9zaGEyNTYiOiJjMGQzMmUyNjc0MzVlM2JhNzIzMzUyMDJlZmI1ZGI4N2ViZmQ3MjhlNTU3NTcwZWQyNjQxYjAzOWZjZTViNjEwIiwicG9zdF9ydW5fYXBwcm92YWxfcG9saWN5IjoiRk9SQklEREVOIiwic2NoZW1hX3ZlcnNpb24iOiIzLjIiLCJzdGVwc19zaGEyNTYiOiJjMGQzMmUyNjc0MzVlM2JhNzIzMzUyMDJlZmI1ZGI4N2ViZmQ3MjhlNTU3NTcwZWQyNjQxYjAzOWZjZTViNjEwIiwidW5leHBlY3RlZF9wb2xpY3kiOiJTS0lQX0FORF9ERUZFUl9UT19FTkRfUkVQT1JUIiwid2F2ZV9pbmRleCI6MH0sImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAzMDAwMDAsImlzc3VlZF9hdF9tcyI6MTgwMDAwMDAwMDAwMCwia2lkIjoiYzEwYmM3ZTQ4YTU1ZWNiNjQ5MDgwZjhkZTNmODhjOTE3NmZjNTlmMWZhMzM3YmNiNzRiZmE1ZTQzZjYzNjE3NSIsIm5vbmNlX2I2NCI6IjVkT2JMMEhRNThCemNnTWoxRGFiR1E9PSIsIm93bmVyX2hhc2giOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicGhhc2UiOiJFWEVDVVRFX1NJTEVOVExZIiwic2VxIjoyLCJzZXNzaW9uX2lkIjoic2Vzcy12My3OsSIsInN0ZXBzX3NoYTI1NiI6ImMwZDMyZTI2NzQzNWUzYmE3MjMzNTIwMmVmYjVkYjg3ZWJmZDcyOGU1NTc1NzBlZDI2NDFiMDM5ZmNlNWI2MTAiLCJ0YXJnZXRfZGV2aWNlX3Nwa2lfc2hhMjU2IjoiMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiIsInRhcmdldF9uaWNrbmFtZSI6InBob25lXzEiLCJ0YXJnZXRfc2xvdCI6Im1vYmlsZSIsInRhc2tfaWQiOiJ2ZWMtdjMtw7wiLCJ2IjozfQ==",
-    "ciphertext_b64": "MQ5cYvdlVqsFuAEmgKbS3QWRSQ21qHEvHLY=",
-    "tag_b64": "rls+izLdew1MmT6BjfRzuA==",
-    "sig_b64": "MEUCIQDW7TKgecKFR0kHUOFOK5SRMWV0wSjFV1nUIaUNe8Q6UQIgU9lxA53SJaJpNBXmcW3LDAZSSY4b8rK0Bb6H7RVB9yo=",
+    "nonce_b64": "1xgyjIrXxUJEhF9PgPZPHA==",
+    "iv_b64": "phohKkpwsOBOna3h",
+    "aad_b64": "eyJhbGciOiJFQ0RTQS1QMjU2K0FFUy0yNTYtR0NNIiwiYmF0Y2hfcHJlYXV0aG9yaXplZCI6dHJ1ZSwiY2FtcGFpZ25fbGVhc2UiOnsiYXBwcm92YWxzX2NvbnN1bWVkIjoxLCJjYW1wYWlnbl9pZCI6ImNhbXAtdmVjLTEiLCJleHBpcmVzX2F0X21zIjoxODAwMDAwMzAwMDAwLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsIm1heF9hcHByb3ZhbF9idWRnZXQiOjEsIm1heF93YXZlcyI6NCwibWlkX3J1bl9hcHByb3ZhbF9wb2xpY3kiOiJGT1JCSURERU4iLCJwbGFuX2RpZ2VzdF9zaGEyNTYiOiJjMGQzMmUyNjc0MzVlM2JhNzIzMzUyMDJlZmI1ZGI4N2ViZmQ3MjhlNTU3NTcwZWQyNjQxYjAzOWZjZTViNjEwIiwicG9zdF9ydW5fYXBwcm92YWxfcG9saWN5IjoiRk9SQklEREVOIiwic2NoZW1hX3ZlcnNpb24iOiIzLjIiLCJzdGVwc19zaGEyNTYiOiJjMGQzMmUyNjc0MzVlM2JhNzIzMzUyMDJlZmI1ZGI4N2ViZmQ3MjhlNTU3NTcwZWQyNjQxYjAzOWZjZTViNjEwIiwidW5leHBlY3RlZF9wb2xpY3kiOiJTS0lQX0FORF9ERUZFUl9UT19FTkRfUkVQT1JUIiwid2F2ZV9pbmRleCI6MH0sImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAzMDAwMDAsImlzc3VlZF9hdF9tcyI6MTgwMDAwMDAwMDAwMCwia2lkIjoiM2ZkYmM0ZmE2YTQ3ZGI2ZWVmODQ4NzEyNTgzYzczN2FkNDQxMzcxMjM4YTEwODcyZmM1YWM5NzA3YzcxNmZjMSIsIm5vbmNlX2I2NCI6IjF4Z3lqSXJYeFVKRWhGOVBnUFpQSEE9PSIsIm93bmVyX2hhc2giOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicGhhc2UiOiJFWEVDVVRFX1NJTEVOVExZIiwic2VxIjoyLCJzZXNzaW9uX2lkIjoic2Vzcy12My3OsSIsInN0ZXBzX3NoYTI1NiI6ImMwZDMyZTI2NzQzNWUzYmE3MjMzNTIwMmVmYjVkYjg3ZWJmZDcyOGU1NTc1NzBlZDI2NDFiMDM5ZmNlNWI2MTAiLCJ0YXJnZXRfZGV2aWNlX3Nwa2lfc2hhMjU2IjoiMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiIsInRhcmdldF9uaWNrbmFtZSI6InBob25lXzEiLCJ0YXJnZXRfc2xvdCI6Im1vYmlsZSIsInRhc2tfaWQiOiJ2ZWMtdjMtw7wiLCJ2IjozfQ==",
+    "ciphertext_b64": "yYUNI2j0dD0MJWBMAazth8Wt3+rE8y3FO9k=",
+    "tag_b64": "JcLWO+TJfguCDzvoT+UZWQ==",
+    "sig_b64": "MEUCIQCloVME84WLWueQIYFU+yi2qXpHMx0FzBaEWrwIboP1jwIgeY1oEv2Fx5B/FnEETFN5kaMacUXn1/K67G6ZlMazwng=",
     "schema_version": "3.2",
     "phase": "EXECUTE_SILENTLY",
     "campaign_lease": {
@@ -106,17 +106,17 @@ ENV_V3: dict[str, Any] = {
         "schema_version": "3.2",
         "steps_sha256": "c0d32e267435e3ba72335202efb5db87ebfd728e557570ed2641b039fce5b610",
         "unexpected_policy": "SKIP_AND_DEFER_TO_END_REPORT",
-        "wave_index": 0,
-    },
+        "wave_index": 0
+    }
 }
 
 ENV_V3_DESK: dict[str, Any] = {
     "version": "3.0",
     "v": 3,
     "alg": "ECDSA-P256+AES-256-GCM",
-    "kid": "c10bc7e48a55ecb649080f8de3f88c9176fc59f1fa337bcb74bfa5e43f636175",
+    "kid": "3fdbc4fa6a47db6eef848712583c737ad441371238a10872fc5ac9707c716fc1",
     "owner_hash": "1111111111111111111111111111111111111111111111111111111111111111",
-    "target_nickname": "rog",
+    "target_nickname": "workstation",
     "target_slot": "desktop",
     "target_device_spki_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
     "batch_preauthorized": False,
@@ -126,16 +126,15 @@ ENV_V3_DESK: dict[str, Any] = {
     "issued_at_ms": 1800000000000,
     "expires_at_ms": 1800000120000,
     "seq": 4,
-    "nonce_b64": "Onu07HYqzEs+7R8XiCjB4Q==",
-    "iv_b64": "xq+TAuY470SSNSf8",
-    "aad_b64": "eyJhbGciOiJFQ0RTQS1QMjU2K0FFUy0yNTYtR0NNIiwiYmF0Y2hfcHJlYXV0aG9yaXplZCI6ZmFsc2UsImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAxMjAwMDAsImlzc3VlZF9hdF9tcyI6MTgwMDAwMDAwMDAwMCwia2lkIjoiYzEwYmM3ZTQ4YTU1ZWNiNjQ5MDgwZjhkZTNmODhjOTE3NmZjNTlmMWZhMzM3YmNiNzRiZmE1ZTQzZjYzNjE3NSIsIm5vbmNlX2I2NCI6Ik9udTA3SFlxekVzKzdSOFhpQ2pCNFE9PSIsIm93bmVyX2hhc2giOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicGhhc2UiOiJJTlZFU1RJR0FURSIsInNlcSI6NCwic2Vzc2lvbl9pZCI6InNlc3MtZGVzay0xIiwic3RlcHNfc2hhMjU2IjoiM2ZiYjRiYTUzYTA4YTc3ZDY0MjQ5NTVkOTAzY2YxYTI2N2RkZTM2OGU2ODg5ODdlYmViODE2OWE2MDllMGUwOCIsInRhcmdldF9kZXZpY2Vfc3BraV9zaGEyNTYiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0IiwidGFyZ2V0X25pY2tuYW1lIjoicm9nIiwidGFyZ2V0X3Nsb3QiOiJkZXNrdG9wIiwidGFza19pZCI6InZlYy12My1kZXNrIiwidiI6M30=",
-    "ciphertext_b64": "9rccr5ehSj33fQOVNLMxn44oxONqCXA1j3w84MPXfrq9j9XbW+4Gi7o=",
-    "tag_b64": "gYWn63EgGbFnhFMQsNaq7g==",
-    "sig_b64": "MEUCIQDaUdATd+gZpZJEq/KJsqDrUUZqby1XdDao03gdX5buKwIgBU+Jm5OHisZy0QXiD3XPgitlBwHsz7X/mHvJwV/49ME=",
+    "nonce_b64": "arrnTTdUWt+wf3Wax10M4A==",
+    "iv_b64": "qocbVfHqTr4VyD7C",
+    "aad_b64": "eyJhbGciOiJFQ0RTQS1QMjU2K0FFUy0yNTYtR0NNIiwiYmF0Y2hfcHJlYXV0aG9yaXplZCI6ZmFsc2UsImV4cGlyZXNfYXRfbXMiOjE4MDAwMDAxMjAwMDAsImlzc3VlZF9hdF9tcyI6MTgwMDAwMDAwMDAwMCwia2lkIjoiM2ZkYmM0ZmE2YTQ3ZGI2ZWVmODQ4NzEyNTgzYzczN2FkNDQxMzcxMjM4YTEwODcyZmM1YWM5NzA3YzcxNmZjMSIsIm5vbmNlX2I2NCI6ImFycm5UVGRVV3Qrd2YzV2F4MTBNNEE9PSIsIm93bmVyX2hhc2giOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicGhhc2UiOiJJTlZFU1RJR0FURSIsInNlcSI6NCwic2Vzc2lvbl9pZCI6InNlc3MtZGVzay0xIiwic3RlcHNfc2hhMjU2IjoiM2ZiYjRiYTUzYTA4YTc3ZDY0MjQ5NTVkOTAzY2YxYTI2N2RkZTM2OGU2ODg5ODdlYmViODE2OWE2MDllMGUwOCIsInRhcmdldF9kZXZpY2Vfc3BraV9zaGEyNTYiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0IiwidGFyZ2V0X25pY2tuYW1lIjoid29ya3N0YXRpb24iLCJ0YXJnZXRfc2xvdCI6ImRlc2t0b3AiLCJ0YXNrX2lkIjoidmVjLXYzLWRlc2siLCJ2IjozfQ==",
+    "ciphertext_b64": "iXLlScmqCUxPckVUx+NsIpK0vqLmUM7n+AUlZGP7ZYd++a23uOWxVmI=",
+    "tag_b64": "VQqZ/f33hX4xBNLry4et0w==",
+    "sig_b64": "MEQCIBxu2VxWrDbNn2hhZrkKiPbzR7WcHZhzGzoulsoRIzPrAiBowAnNge67o5lEo74EHhWo4utXluMKZbIcvwY2V2b3lQ==",
     "schema_version": "3.2",
-    "phase": "INVESTIGATE",
+    "phase": "INVESTIGATE"
 }
-
 
 def _clone(obj: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(obj)
@@ -307,7 +306,7 @@ class EdgeCryptoStandaloneTests(unittest.TestCase):
         self.assertEqual(desk["kid"], ENV_V3_DESK["kid"])
         self.assertEqual(desk["task_id"], ENV_V3_DESK["task_id"])
         self.assertEqual(desk["seq"], ENV_V3_DESK["seq"])
-        self.assertEqual(desk["target_nickname"], "rog")
+        self.assertEqual(desk["target_nickname"], "workstation")
         self.assertEqual(desk["target_slot"], "desktop")
         self.assertIs(desk["batch_preauthorized"], False)
         self.assertEqual(desk["steps_sha256"], ENV_V3_DESK["steps_sha256"])

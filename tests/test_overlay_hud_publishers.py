@@ -56,7 +56,7 @@ class OverlayHudPublisherTests(unittest.TestCase):
         import shaft_mcp_bridge as bridge
 
         return bridge.DesktopBatchExecutor(
-            nickname="rog",
+            nickname="workstation",
             device_spki_sha256="a" * 64,
             allowed_workspace_roots=[self.workspace],
             platform_name="linux",
@@ -380,7 +380,7 @@ class OverlayHudPublisherTests(unittest.TestCase):
                 {
                     "cmd": "subordinate.cancel",
                     "child_id": "sess-live",
-                    "parent_session_id": "rog",
+                    "parent_session_id": "workstation",
                     "transport": "mtls-1.3-spki",
                     "parent_stop": False,
                 }

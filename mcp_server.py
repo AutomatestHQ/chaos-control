@@ -294,6 +294,7 @@ class ChaosMcpDispatcher:
         now_ms_fn: Callable[[], int] | None = None,
         shaft_client: Any | None = None,
         blocked_apps: Iterable[str] = (),
+        terminal_launcher: Any | None = None,
     ) -> None:
         clean_slot = (slot or "desktop").strip().lower()
         if clean_slot not in ("mobile", "desktop"):
@@ -335,6 +336,7 @@ class ChaosMcpDispatcher:
         self._scene_revision = 1
         self._mcp_schema_pins: dict[str, str] = {}
         self._mcp_frame_cap = FrameCap()
+        self._terminal_launcher = terminal_launcher
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
         capped = self._mcp_frame_cap.push(msg)
@@ -1131,6 +1133,13 @@ class ChaosMcpDispatcher:
                 is_error=True,
             )
         if self._execute_readonly_fn is None:
+            if name in ("terminal.capture", "terminal.state") and self.slot == "desktop":
+                if self._terminal_launcher is None:
+                    from core.headed_terminal_launcher import HeadedTerminalLauncher
+
+                    self._terminal_launcher = HeadedTerminalLauncher()
+                res = self._terminal_launcher.dispatch(name, args)
+                return _tool_result(res, is_error=not bool(res.get("ok")))
             return _tool_result(
                 {
                     "ok": False,

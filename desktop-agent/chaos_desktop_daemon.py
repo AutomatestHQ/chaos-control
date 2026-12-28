@@ -96,6 +96,8 @@ DesktopBatchExecutor = _bridge.DesktopBatchExecutor
 _shaft_client_mod = _load_sibling_module("chaos_desktop_shaft_mcp_client", "shaft_mcp_client.py")
 _guide_hud_mod = _load_sibling_module("chaos_desktop_guide_hud", "guide_hud.py")
 _ios_companion_mod = _load_sibling_module("chaos_desktop_ios_companion", "ios_companion.py")
+_cross_os_media_mod = _load_sibling_module("chaos_desktop_cross_os_media_input_bridge", "cross_os_media_input_bridge.py")
+_input_takeover_mod = _load_sibling_module("chaos_desktop_input_takeover", "input_takeover.py")
 _acp_mux_mod = _load_sibling_module("chaos_desktop_acp_worker_mux", "acp_worker_mux.py")
 _sandbox_mod = _load_sibling_module("chaos_desktop_sandbox_runner", "sandbox_runner.py")
 
@@ -1002,6 +1004,21 @@ class DesktopRelayWsClient:
                         task = asyncio.create_task(self._handle_rpc_task(writer, req_id, msg.get("payload")))
                         self._rpc_tasks.add(task)
                         task.add_done_callback(self._rpc_tasks.discard)
+                elif mtype in ("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status"):
+                    stream_res = await self.daemon._run_on_exec_thread(
+                        self.daemon.handle_mirror_command, mtype, msg
+                    )
+                    reply_type = "stream.frame" if mtype == "stream.frame" else "stream.status"
+                    await self._send_json(
+                        writer,
+                        {
+                            "type": reply_type,
+                            "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
+                            "dst_device_id": str(msg.get("src_device_id") or ""),
+                            "request_id": str(msg.get("request_id") or ""),
+                            "payload": stream_res,
+                        },
+                    )
         finally:
             self.connected = False
             self._handshake_done = False
@@ -1317,6 +1334,53 @@ class StandaloneDesktopDaemon:
         if self.guide_hud is not None and getattr(self.guide_hud, "epoch_guard", None) is not self.executor.epoch_guard:
             self.guide_hud.epoch_guard = self.executor.epoch_guard
         self.executor.acp_runtime = self
+        self.epoch_guard = self.executor.epoch_guard
+        self.takeover_kill_switch = (
+            _input_takeover_mod.DoubleEscKillSwitch(epoch_guard=self.epoch_guard)
+            if _input_takeover_mod is not None
+            else None
+        )
+        self.mirror_arbiter = (
+            _cross_os_media_mod.SyntheticInputTakeoverArbiter(
+                generation_epoch=int(self.epoch_guard.current()),
+                on_takeover=lambda _epoch, _reason: self._on_physical_takeover(_reason),
+            )
+            if _cross_os_media_mod is not None
+            else None
+        )
+        self.mirror_cursor_cache = (
+            _cross_os_media_mod.OutOfBandCursorCache()
+            if _cross_os_media_mod is not None
+            else None
+        )
+        from core.headed_terminal_launcher import HeadedTerminalLauncher
+
+        self.terminal_launcher = HeadedTerminalLauncher(
+            epoch_guard=self.epoch_guard,
+            allowed_workspace_roots=workspace_roots,
+        )
+        self.executor._headed_terminal_launcher = self.terminal_launcher
+        self.executor._mirror_dispatch_fn = self.handle_mirror_command
+        self._mirror_active: bool = False
+        self._mirror_fps: int = 0
+        self._mirror_viewers: set[str] = set()
+        self._mirror_active_writer: str | None = None
+        self._mirror_pipeline: dict[str, Any] | None = None
+        self._mirror_monitors: list[Any] = (
+            [
+                _cross_os_media_mod.MonitorDescriptor(
+                    display_id="display-0",
+                    name="Primary",
+                    origin_x=0,
+                    origin_y=0,
+                    width=1920,
+                    height=1080,
+                    is_primary=True,
+                )
+            ]
+            if _cross_os_media_mod is not None
+            else []
+        )
 
         resolved_url, resolved_sec = resolve_desktop_relay_credentials(
             self.secrets_dir,
@@ -1354,6 +1418,176 @@ class StandaloneDesktopDaemon:
         self.acp_mux = None
         self.acp_mux_started = False
         self.start_worker_mux()
+
+    def _on_physical_takeover(self, reason: str = "host_hid") -> int:
+        new_epoch = self.epoch_guard.bump_takeover()
+        self._mirror_active_writer = None
+        if self.mirror_arbiter is not None:
+            self.mirror_arbiter.generation_epoch = int(new_epoch)
+            self.mirror_arbiter.remote_control_active = False
+            self.mirror_arbiter.preempted_reason = str(reason)
+        if _input_takeover_mod is not None:
+            _input_takeover_mod.emit_takeover_event("node.control_taken")
+        return int(new_epoch)
+
+    def handle_mirror_command(self, cmd: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Handle desktop `mirror.*` / `stream.*` commands via cross_os_media_input_bridge + input_takeover."""
+        step = dict(params or {})
+        action = str(cmd or "").split(".", 1)[-1].strip().lower()
+        if _cross_os_media_mod is None or self.mirror_arbiter is None:
+            return {"ok": False, "cmd": cmd, "error_code": "MEDIA_BRIDGE_UNAVAILABLE"}
+
+        if action == "start":
+            plat = str(self.device_entry.get("platform") or "linux").strip().lower()
+            if plat not in ("linux", "macos", "windows"):
+                plat = "linux"
+            session_type = "wayland" if plat == "linux" else ("aqua" if plat == "macos" else "win32_user")
+            encoders = (
+                ("vaapi_h264_ll", "openh264_bsd_sw")
+                if plat == "linux"
+                else (("videotoolbox_h264_realtime", "openh264_bsd_sw") if plat == "macos" else ("mf_h264_ll", "openh264_bsd_sw"))
+            )
+            env = _cross_os_media_mod.DesktopHostEnvironment(
+                os_name=plat,
+                session_type=session_type,
+                available_encoders=encoders,
+                has_screen_permission=True,
+                has_input_permission=True,
+                wayland_restore_token_sealed=True,
+            )
+            pipeline = _cross_os_media_mod.negotiate_desktop_pipeline(env)
+            viewer = str(step.get("viewer_device_id") or step.get("src_device_id") or "viewer")
+            req_ctrl = bool(step.get("request_control", True))
+            if req_ctrl and self._mirror_active_writer is not None and self._mirror_active_writer != viewer:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "ERR_CONTROL_LOCK_HELD",
+                    "error": f"Control lock held by {self._mirror_active_writer}",
+                }
+            self._mirror_viewers.add(viewer)
+            if req_ctrl:
+                self._mirror_active_writer = viewer
+                self.mirror_arbiter.generation_epoch = int(self.epoch_guard.current())
+                self.mirror_arbiter.remote_control_active = True
+            self._mirror_active = True
+            self._mirror_fps = int(step.get("requested_fps") or 30)
+            self._mirror_pipeline = pipeline
+            return {
+                "ok": True,
+                "cmd": cmd,
+                "state": "STREAMING_ZERO_BFRAME",
+                "target_fps": self._mirror_fps,
+                "active_writer_device_id": self._mirror_active_writer,
+                "generation_epoch": int(self.epoch_guard.current()),
+                "pipeline": pipeline,
+            }
+
+        if action == "stop":
+            viewer = str(step.get("viewer_device_id") or step.get("src_device_id") or "")
+            if viewer:
+                self._mirror_viewers.discard(viewer)
+                if self._mirror_active_writer == viewer:
+                    self._mirror_active_writer = None
+            else:
+                self._mirror_viewers.clear()
+                self._mirror_active_writer = None
+            if not self._mirror_viewers:
+                self._mirror_active = False
+                self._mirror_fps = 0
+                self.mirror_arbiter.remote_control_active = False
+            return {
+                "ok": True,
+                "cmd": cmd,
+                "state": "IDLE_LINK_REST" if not self._mirror_active else "STREAMING_ZERO_BFRAME",
+                "target_fps": self._mirror_fps,
+                "active_writer_device_id": self._mirror_active_writer,
+                "generation_epoch": int(self.epoch_guard.current()),
+            }
+
+        if action == "status":
+            return {
+                "ok": True,
+                "cmd": cmd,
+                "state": "STREAMING_ZERO_BFRAME" if self._mirror_active else "IDLE_LINK_REST",
+                "target_fps": self._mirror_fps if self._mirror_active else 0,
+                "viewers_count": len(self._mirror_viewers),
+                "active_writer_device_id": self._mirror_active_writer,
+                "generation_epoch": int(self.epoch_guard.current()),
+                "pipeline": self._mirror_pipeline,
+            }
+
+        if action == "frame":
+            if not self._mirror_active or not self._mirror_viewers:
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "state": "IDLE_LINK_REST",
+                    "target_fps": 0,
+                    "generation_epoch": int(self.epoch_guard.current()),
+                }
+            return {
+                "ok": True,
+                "cmd": cmd,
+                "state": "STREAMING_ZERO_BFRAME",
+                "target_fps": self._mirror_fps,
+                "display_id": str(step.get("display_id") or "display-0"),
+                "generation_epoch": int(self.epoch_guard.current()),
+                "hud_excluded": True,
+            }
+
+        if action == "input":
+            sender = str(step.get("sender_device_id") or step.get("src_device_id") or self._mirror_active_writer or "")
+            if self._mirror_active_writer is not None and sender != self._mirror_active_writer:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                    "error": f"{sender!r} does not hold control lock",
+                }
+            ev_epoch = step.get("generation_epoch")
+            if ev_epoch is not None and (isinstance(ev_epoch, bool) or int(ev_epoch) != int(self.epoch_guard.current())):
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
+                    "error": "Input generation_epoch revoked by local takeover",
+                }
+            if not self.mirror_arbiter.remote_control_active:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
+                    "error": "Remote control revoked by physical takeover",
+                }
+            try:
+                disp = str(step.get("display_id") or "display-0")
+                nx = float(step.get("norm_x", 0.5))
+                ny = float(step.get("norm_y", 0.5))
+                px, py = _cross_os_media_mod.map_normalized_pointer_to_desktop(
+                    self._mirror_monitors, display_id=disp, norm_x=nx, norm_y=ny
+                )
+                tagged = self.mirror_arbiter.build_injected_event(
+                    {"action": str(step.get("action") or "move"), "px": px, "py": py, "display_id": disp},
+                    expected_epoch=int(self.epoch_guard.current()),
+                )
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "accepted": True,
+                    "px": px,
+                    "py": py,
+                    "generation_epoch": int(self.epoch_guard.current()),
+                    "event_id": tagged["event_id"],
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": str(getattr(exc, "code", "MIRROR_INPUT_ERROR")),
+                    "error": str(exc),
+                }
+        return {"ok": False, "cmd": cmd, "error_code": "UNKNOWN_MIRROR_CMD"}
 
     def start_worker_mux(self) -> dict[str, Any]:
         """Start the zero-port ACP multiplexer runtime used by live daemon turns."""

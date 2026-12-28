@@ -74,9 +74,9 @@
   <text class="t" x="670" y="158">• Shizuku VirtualDisplay + A11y</text>
   <text class="t" x="670" y="178">• RSA-4096 + SPKI pin continuity</text>
 
-  <!-- Column 3b: Slot 2 Desktop ('rog' / workstation) -->
+  <!-- Column 3b: Slot 2 Desktop ('workstation' / desktop) -->
   <rect class="card" x="652" y="216" width="284" height="110" rx="12" />
-  <text class="h" x="670" y="242">Slot 2 · Desktop ('rog' / workstation)</text>
+  <text class="h" x="670" y="242">Slot 2 · Desktop ('workstation' / desktop)</text>
   <text class="t" x="670" y="266">• Linux AT-SPI2 · Win UIA · macOS AX</text>
   <text class="t" x="670" y="286">• HUD-excluded capture + sandbox</text>
   <text class="t" x="670" y="306">• ScopedCliRunner (shell=False)</text>

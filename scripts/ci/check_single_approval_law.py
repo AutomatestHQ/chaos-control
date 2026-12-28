@@ -2,7 +2,7 @@
 """
 check_single_approval_law.py - Static CI Guardrail for ChaosControl Single-Upfront-Approval Law.
 
-Enforces across Python (`core/`, `security/`, `scripts/`, `relay-server/`, `desktop-agent/`, `gemini-client/`)
+Enforces across Python (`core/`, `security/`, `scripts/`, `relay-server/`, `desktop-agent/`, `agent-client/`)
 and Java (`android-app/`):
   1. Zero interactive `input(` calls in runtime execution, batch, adapter, daemon, or verifier paths.
   2. `MAX_APPROVALS == 1` and `mid_run_approval_policy == "FORBIDDEN"` / `post_run_approval_policy == "FORBIDDEN"`.
@@ -59,8 +59,8 @@ RUNTIME_PYTHON_FILES = (
     "core/timeout_reconcile.py",
     "core/surface_leases.py",
     "security/jws_bundle.py",
-    "gemini-client/chaos_control_client.py",
-    "gemini-client/offline_drive_sealer.py",
+    "agent-client/chaos_control_client.py",
+    "agent-client/offline_drive_sealer.py",
     "core/entitlements.py",
     "core/mobile_streaming.py",
     "core/permission_subset.py",
@@ -163,6 +163,7 @@ RUNTIME_PYTHON_FILES = (
     "core/sentinel_egress_and_scheduled_approval_guard.py",
     "core/version_resolver.py",
     "core/apple_tier1_client_contract.py",
+    "core/headed_terminal_launcher.py",
     "core/ios_replaykit_and_guide_hud_guard.py",
     "desktop-agent/macos_host_parity_contract.py",
     "desktop-agent/ios_wireless_xpc_and_zeromac_ci_contract.py",

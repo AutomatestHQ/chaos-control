@@ -24,7 +24,7 @@ FROZEN_APP_VERSION_CODE: int = APP_VERSION_CODE
 MAX_APPROVALS: int = 1
 MID_RUN_APPROVALS_ALLOWED: int = 0
 POST_RUN_APPROVALS_ALLOWED: int = 0
-SHARED_ROG_VRAM_BUDGET_MIB: int = 4_740
+SHARED_WORKSTATION_VRAM_BUDGET_MIB: int = 4_740
 MAX_GPU_TEMP_CELSIUS: float = 83.0
 MAX_REEL_DURATION_SEC: float = 3_600.0
 MAX_REEL_DIMENSION_PX: int = 16_384
@@ -359,7 +359,7 @@ def admit_mobile_reel_task_campaign(
     mid_run_approvals: int = 0,
     post_run_approvals: int = 0,
 ) -> dict[str, Any]:
-    """Admit a single-approval mobile video task campaign onto ROG with RENDER_OWNER_PID orphan protection."""
+    """Admit a single-approval mobile video task campaign onto workstation with RENDER_OWNER_PID orphan protection."""
     if not isinstance(campaign_id, str) or not campaign_id.strip() or _has_control_or_bidi(campaign_id):
         raise MobileReelGovernorError("CAMPAIGN_ID_INVALID", "campaign_id must be a non-empty printable string")
     if not _is_strict_int(approvals_consumed) or approvals_consumed != MAX_APPROVALS:
@@ -402,10 +402,10 @@ def admit_mobile_reel_task_campaign(
 
     if not _is_strict_int(owner_pid) or not _is_strict_int(worker_pid) or owner_pid <= 1 or worker_pid <= 1 or owner_pid == worker_pid:
         raise MobileReelGovernorError("RENDER_OWNER_PID_INVALID", "Distinct valid owner_pid and worker_pid (>1) required")
-    if not _is_strict_int(estimated_vram_mib) or estimated_vram_mib < 0 or estimated_vram_mib > SHARED_ROG_VRAM_BUDGET_MIB:
+    if not _is_strict_int(estimated_vram_mib) or estimated_vram_mib < 0 or estimated_vram_mib > SHARED_WORKSTATION_VRAM_BUDGET_MIB:
         raise MobileReelGovernorError(
             "VRAM_BUDGET_EXCEEDED",
-            f"{estimated_vram_mib!r} MiB outside [0, {SHARED_ROG_VRAM_BUDGET_MIB}] shared ROG budget",
+            f"{estimated_vram_mib!r} MiB outside [0, {SHARED_WORKSTATION_VRAM_BUDGET_MIB}] shared workstation budget",
         )
     if not _is_finite_number(gpu_temp_c) or float(gpu_temp_c) < 0.0 or float(gpu_temp_c) > MAX_GPU_TEMP_CELSIUS:
         raise MobileReelGovernorError(

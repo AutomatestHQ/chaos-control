@@ -246,7 +246,7 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                     elif "tool-schemas" in arc_name:
                         expected_json = {
                             f"chaos-control-tool-schemas-v{APP_VERSION}/{fn}"
-                            for fn in ("gemini.json", "mcp.json", "openai.json", "openapi-3.1.json")
+                            for fn in ("function-declarations.json", "mcp.json", "openai.json", "openapi-3.1.json")
                         }
                         self.assertTrue(expected_json.issubset(set(member_names)))
                     elif "android-source" in arc_name:
@@ -333,8 +333,8 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                 verify_desktop_bundle.build_desktop_bundle(repo_b, tmp / "bundle_out_1")
 
             (repo_b / "scripts" / "evil_link.py").unlink()
-            shutil.rmtree(repo_b / "gemini-client")
-            (repo_b / "gemini-client").symlink_to(tmp)
+            shutil.rmtree(repo_b / "agent-client")
+            (repo_b / "agent-client").symlink_to(tmp)
             with self.assertRaises(ValueError):
                 verify_desktop_bundle.build_desktop_bundle(repo_b, tmp / "bundle_out_2")
 

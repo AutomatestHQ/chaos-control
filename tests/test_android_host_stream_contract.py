@@ -139,6 +139,168 @@ class AndroidHostStreamContractTests(unittest.TestCase):
             sess.inject_input_event(LINUX_ID, {"generation_epoch": 1, "norm_x": 10**400, "norm_y": 0.5})
         self.assertEqual(huge_coord.exception.code, "ERR_OUT_OF_BOUNDS_COORDS")
 
+    def test_relay_stream_mux_and_desktop_mirror_takeover_wiring(self) -> None:
+        import asyncio
+        import base64
+        import importlib.util
+        import json
+        import tempfile
+        import urllib.error
+        import urllib.request
+        from pathlib import Path
+        from core.device_registry import DeviceRegistry
+        from security import chaos_crypto as cc
+
+        repo_root = Path(__file__).resolve().parents[1]
+        relay_path = repo_root / "relay-server" / "chaos_control_relay.py"
+        spec = importlib.util.spec_from_file_location("chaos_relay_stream_test", relay_path)
+        assert spec and spec.loader
+        relay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(relay)
+
+        secret = "b" * 64
+
+        async def _exercise_stream() -> None:
+            with tempfile.TemporaryDirectory(prefix="cc_stream_mux_") as td:
+                state = relay.RelayState(secret, devices_state_path=Path(td) / "devices.json")
+                server = await asyncio.start_server(
+                    lambda r, w: relay.handle_client(state, r, w), "127.0.0.1", 0
+                )
+                port = server.sockets[0].getsockname()[1]
+                base = f"http://127.0.0.1:{port}"
+
+                def _call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    req = urllib.request.Request(
+                        base + path,
+                        data=data,
+                        method=method,
+                        headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as he:
+                        return he.code, json.loads(he.read().decode("utf-8"))
+
+                try:
+                    # 1. Start stream with writer A
+                    code, r1 = await asyncio.to_thread(
+                        _call, "POST", "/stream/start",
+                        {"host_device_id": HOST_ID, "viewer_device_id": LINUX_ID, "requested_fps": 60, "request_control": True},
+                    )
+                    self.assertEqual(code, 200)
+                    self.assertTrue(r1["ok"])
+                    self.assertEqual(r1["active_writer_device_id"], LINUX_ID)
+                    self.assertEqual(r1["target_fps"], 60)
+
+                    # 2. Competing writer B blocked with ERR_CONTROL_LOCK_HELD
+                    code2, r2 = await asyncio.to_thread(
+                        _call, "POST", "/stream/start",
+                        {"host_device_id": HOST_ID, "viewer_device_id": MAC_ID, "requested_fps": 60, "request_control": True},
+                    )
+                    self.assertEqual(code2, 409)
+                    self.assertEqual(r2["error_code"], "ERR_CONTROL_LOCK_HELD")
+
+                    # 3. Plaintext raw_pixels rejected on blind relay
+                    code_p, rp = await asyncio.to_thread(
+                        _call, "POST", "/stream/input",
+                        {"host_device_id": HOST_ID, "sender_device_id": LINUX_ID, "generation_epoch": 1, "raw_pixels": "leak"},
+                    )
+                    self.assertEqual(code_p, 403)
+                    self.assertEqual(rp["error_code"], "ERR_PLAINTEXT_LEAK_TO_RELAY")
+
+                    # 4. Valid E2EE input accepted at epoch 1
+                    code_i, ri = await asyncio.to_thread(
+                        _call, "POST", "/stream/input",
+                        {"host_device_id": HOST_ID, "sender_device_id": LINUX_ID, "generation_epoch": 1, "ciphertext_b64": "YWJj"},
+                    )
+                    self.assertEqual(code_i, 200)
+                    self.assertTrue(ri["ok"])
+
+                    # 5. Takeover bumps epoch -> stale epoch 1 rejected with USER_TAKEOVER_EPOCH_REVOKED
+                    code_t, rt = await asyncio.to_thread(
+                        _call, "POST", "/stream/status", {"host_device_id": HOST_ID, "takeover": True}
+                    )
+                    self.assertEqual(code_t, 200)
+                    self.assertEqual(rt["generation_epoch"], 2)
+
+                    # 6. Stop stream returns to 0 fps IDLE_LINK_REST
+                    code_s, rs = await asyncio.to_thread(
+                        _call, "POST", "/stream/stop", {"host_device_id": HOST_ID, "viewer_device_id": LINUX_ID}
+                    )
+                    self.assertEqual(code_s, 200)
+                    self.assertEqual(rs["state"], "IDLE_LINK_REST")
+                    self.assertEqual(rs["target_fps"], 0)
+                finally:
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(_exercise_stream())
+
+        # Desktop daemon mirror.* + input_takeover on_takeover -> GenerationEpochGuard.bump_takeover()
+        daemon_path = repo_root / "desktop-agent" / "chaos_desktop_daemon.py"
+        dspec = importlib.util.spec_from_file_location("chaos_desktop_daemon_stream_test", daemon_path)
+        assert dspec and dspec.loader
+        dmod = importlib.util.module_from_spec(dspec)
+        dspec.loader.exec_module(dmod)
+
+        with tempfile.TemporaryDirectory(prefix="cc_desk_mirror_") as td:
+            root = Path(td)
+            sec = root / "secrets"
+            bus = root / "bus"
+            ws = root / "workspace"
+            sec.mkdir(mode=0o700)
+            bus.mkdir(mode=0o700)
+            ws.mkdir(mode=0o700)
+            vault = cc.generate_owner_vault(sec, owner_identifier="owner@example.com")
+            reg = DeviceRegistry(vault, registry_path=sec / "registry.json")
+            _, desk_spki = cc.generate_p256_keypair()
+            reg.enroll_device(
+                slot="desktop",
+                nickname="workstation",
+                platform="linux",
+                device_spki_b64=base64.b64encode(desk_spki).decode("ascii"),
+            )
+            daemon = dmod.StandaloneDesktopDaemon(
+                secrets_dir=sec,
+                bus_root=bus,
+                nickname="workstation",
+                workspace_roots=[ws],
+                mock_backend=True,
+            )
+            try:
+                st = daemon.handle_mirror_command("mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": 60})
+                self.assertTrue(st["ok"], st)
+                self.assertEqual(st["generation_epoch"], 1)
+                ok_in = daemon.handle_mirror_command(
+                    "mirror.input",
+                    {"sender_device_id": HOST_ID, "norm_x": 0.5, "norm_y": 0.5, "generation_epoch": 1},
+                )
+                self.assertTrue(ok_in["ok"], ok_in)
+                # Trigger physical takeover through arbiter hook -> bumps GenerationEpochGuard
+                tk = daemon.mirror_arbiter.observe_host_os_input_hook(extra_info_tag=0, source="host_hid")
+                self.assertTrue(tk["takeover_triggered"])
+                self.assertEqual(daemon.epoch_guard.current(), 2)
+                revoked = daemon.handle_mirror_command(
+                    "mirror.input",
+                    {"sender_device_id": HOST_ID, "norm_x": 0.5, "norm_y": 0.5, "generation_epoch": 1},
+                )
+                self.assertFalse(revoked["ok"])
+                self.assertEqual(revoked["error_code"], "USER_TAKEOVER_EPOCH_REVOKED")
+                stopped = daemon.handle_mirror_command("mirror.stop", {"viewer_device_id": HOST_ID})
+                self.assertTrue(stopped["ok"])
+                self.assertEqual(stopped["target_fps"], 0)
+            finally:
+                daemon.close_clients()
+
+        # Verify Android LiveScreenMirrorActivity & ChaosBgUserService stream contract tokens
+        mirror_java = (
+            repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java"
+        ).read_text(encoding="utf-8")
+        for tok in ("stream.start", "stream.stop", "stream.input", "Stop & Release Control", "SECURE_SURFACE_PROTECTED", "USER_TAKEOVER_EPOCH_REVOKED"):
+            self.assertIn(tok, mirror_java)
+
 
 if __name__ == "__main__":
     unittest.main()

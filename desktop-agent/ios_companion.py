@@ -384,6 +384,27 @@ class IosCompanionBridge:
             blocked_apps=tuple(blocked_apps),
         )
 
+    def build_local_host_terminal_handoff(
+        self,
+        *,
+        chaosterm_installed: bool = True,
+        target_peer_device_id: str | None = None,
+        target_peer_nickname: str | None = None,
+        target_peer_spki_sha256: str | None = None,
+        generation_epoch: int = 1,
+    ) -> dict[str, Any]:
+        """Return symmetric iOS local host terminal contract (`chaosterm://local` + sandbox fallback)."""
+        from core.apple_tier1_client_contract import build_ios_local_host_terminal_contract
+
+        contract = build_ios_local_host_terminal_contract(
+            chaosterm_installed=chaosterm_installed,
+            target_peer_device_id=target_peer_device_id,
+            target_peer_nickname=target_peer_nickname,
+            target_peer_spki_sha256=target_peer_spki_sha256,
+            generation_epoch=generation_epoch,
+        )
+        return contract.to_dict()
+
     def readiness_snapshot(self, *, force_refresh: bool = False) -> dict[str, Any]:
         """Return secret-free iOS companion readiness summary (hashed UDID prefixes only), TTL-cached."""
         now_ts = float(self._clock_fn())
@@ -444,6 +465,11 @@ class IosCompanionBridge:
             "wda_cert_days_remaining": min(cert_values) if cert_values else None,
             "wda_cert_expiring_soon": any_expiring,
             "ios_devices": ios_devices,
+            "local_host_terminal": {
+                "preferred_uri": "chaosterm://local",
+                "fallback_mode": "in_app_sandbox_shell_or_fleet_ssh",
+                "sandbox_compliant": True,
+            },
         }
         self._readiness_cache = (now_ts, copy.deepcopy(snap))
         return snap

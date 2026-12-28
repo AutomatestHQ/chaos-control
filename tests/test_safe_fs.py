@@ -323,12 +323,12 @@ class SafeFsHardeningTests(unittest.TestCase):
             reg = DeviceRegistry(vault)
             reg.enroll_device(
                 slot="desktop",
-                nickname="rog",
+                nickname="workstation",
                 platform="linux",
                 device_spki_b64=vault["owner_pub_spki_b64"],
             )
             daemon = daemon_mod.StandaloneDesktopDaemon(
-                nickname="rog",
+                nickname="workstation",
                 secrets_dir=sec_dir,
                 bus_root=bus_root,
                 workspace_roots=[ws_root],
@@ -511,7 +511,7 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             vault = cc.generate_owner_vault(sec_dir)
             dev_spki = cc.spki_sha256_hex(vault["owner_pub_spki_b64"])
             exe = bridge_mod.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256=dev_spki,
                 allowed_workspace_roots=[ws_dir],
                 platform_name="linux",
@@ -531,7 +531,7 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             p0_env = cc.seal_task_envelope_v3(
                 {"steps": [{"cmd": "ui.observe_state"}]},
                 vault,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 batch_preauthorized=False,
@@ -553,7 +553,7 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             batch_env = cc.seal_task_envelope_v3(
                 {"steps": batch_steps},
                 vault,
-                target_nickname="rog",
+                target_nickname="workstation",
                 target_slot="desktop",
                 target_device_spki_sha256=dev_spki,
                 batch_preauthorized=True,
@@ -575,9 +575,9 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sealer._safe_bus_task_path(ws_dir, "../../evil", "t1")
             with self.assertRaises(ValueError):
-                sealer._safe_bus_task_path(ws_dir, "queue/desktop/rog", "..")
-            safe_p = sealer._safe_bus_task_path(ws_dir, "queue/desktop/rog", "../../x")
-            self.assertEqual(safe_p.resolve().parent, (ws_dir / "queue/desktop/rog").resolve())
+                sealer._safe_bus_task_path(ws_dir, "queue/desktop/workstation", "..")
+            safe_p = sealer._safe_bus_task_path(ws_dir, "queue/desktop/workstation", "../../x")
+            self.assertEqual(safe_p.resolve().parent, (ws_dir / "queue/desktop/workstation").resolve())
 
     def test_secret_env_scrubbing_and_linux_atspi_script_syntax_and_fault_isolation(self) -> None:
         fake_env = {
@@ -735,7 +735,7 @@ class DesktopAdapterLiveContractTests(unittest.TestCase):
                 return {"returncode": 0, "stdout": json.dumps({"ok": True, "focus_stolen": False}), "stderr": ""}
 
             exe = bridge_mod.DesktopBatchExecutor(
-                nickname="rog",
+                nickname="workstation",
                 device_spki_sha256="a" * 64,
                 allowed_workspace_roots=[td],
                 platform_name="linux",

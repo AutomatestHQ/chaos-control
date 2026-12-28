@@ -113,10 +113,10 @@ class FleetSyncClipboardAndVaultPlaneTests(unittest.TestCase):
         retried = q.dispatch_chunk(1, b"retry-payload")
         self.assertEqual(retried["chunk_index"], 1)
 
-    def test_chaos_terminal_handoff_full_spki_epoch_and_rejects_s25_newline(self) -> None:
+    def test_chaos_terminal_handoff_full_spki_epoch_and_rejects_personal_newline(self) -> None:
         h = build_chaos_terminal_handoff_intent(
             target_device_id=LINUX_ID,
-            target_nickname="rog",
+            target_nickname="workstation",
             spki_sha256=SYNTH_SPKI,
             generation_epoch=4,
         )
@@ -130,11 +130,11 @@ class FleetSyncClipboardAndVaultPlaneTests(unittest.TestCase):
 
         with self.assertRaises(FleetSyncPlaneError):
             build_chaos_terminal_handoff_intent(
-                target_device_id=ANDROID_ID, target_nickname="s25\n", spki_sha256=SYNTH_SPKI, generation_epoch=4
+                target_device_id=ANDROID_ID, target_nickname="phone\n", spki_sha256=SYNTH_SPKI, generation_epoch=4
             )
         with self.assertRaises(FleetSyncPlaneError):
             build_chaos_terminal_handoff_intent(
-                target_device_id="dev-custom-111111111111", target_nickname="rog", spki_sha256=SYNTH_SPKI, generation_epoch=4
+                target_device_id="dev-custom-111111111111", target_nickname="workstation", spki_sha256=SYNTH_SPKI, generation_epoch=4
             )
 
     def test_origin_double_dot_rejected_and_otp_nearest_keyword_plus_arabic_definite(self) -> None:
