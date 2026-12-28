@@ -125,6 +125,16 @@ public final class ChaosRelayService extends Service {
                 }
 
                 @Override
+                public boolean isDisplayAwake() {
+                    try {
+                        PowerManager pm = getSystemService(PowerManager.class);
+                        return pm != null && pm.isInteractive();
+                    } catch (Throwable ignored) {
+                        return false;
+                    }
+                }
+
+                @Override
                 @SuppressWarnings("deprecation")
                 public void acquireScreenHold(long boundedTimeoutMs) {
                     synchronized (screenWakeLockGuard) {
@@ -134,9 +144,8 @@ public final class ChaosRelayService extends Service {
                                 return;
                             }
                             if (screenWakeLock == null) {
-                                // SCREEN_DIM_WAKE_LOCK without ACQUIRE_CAUSES_WAKEUP or ON_AFTER_RELEASE:
-                                // keeps an already-awake screen lit while active, never wakes/unlocks,
-                                // and allows normal display sleep immediately on release.
+                                // SCREEN_DIM_WAKE_LOCK without ON_AFTER_RELEASE:
+                                // keeps the display lit only while active and sleeps promptly on release.
                                 screenWakeLock = pm.newWakeLock(
                                         PowerManager.SCREEN_DIM_WAKE_LOCK,
                                         "ChaosControl::ActiveSessionScreenWake");
@@ -145,6 +154,50 @@ public final class ChaosRelayService extends Service {
                             screenWakeLock.acquire(boundedTimeoutMs);
                         } catch (Throwable ignored) {
                         }
+                    }
+                }
+
+                @Override
+                @SuppressWarnings("deprecation")
+                public boolean wakeDisplayAndAcquireHold(long boundedTimeoutMs) {
+                    boolean woke = false;
+                    synchronized (screenWakeLockGuard) {
+                        try {
+                            PowerManager pm = getSystemService(PowerManager.class);
+                            if (pm != null) {
+                                PowerManager.WakeLock pulse = pm.newWakeLock(
+                                        PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                                        "ChaosControl::SessionWakePulse");
+                                pulse.setReferenceCounted(false);
+                                pulse.acquire(Math.min(boundedTimeoutMs, 5_000L));
+                                try {
+                                    pulse.release();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    try {
+                        JSONObject wakeRes = ShizukuBridgeManager.get(ChaosRelayService.this)
+                                .executeRpc(new JSONObject().put("cmd", "internal.wake_display_panel"));
+                        woke = wakeRes != null && wakeRes.optBoolean("ok", false);
+                    } catch (Throwable ignored) {
+                    }
+                    if (woke || isDisplayAwake()) {
+                        acquireScreenHold(boundedTimeoutMs);
+                        return true;
+                    }
+                    return false;
+                }
+
+                @Override
+                public void restoreDisplaySleep() {
+                    releaseScreenHold();
+                    try {
+                        ShizukuBridgeManager.get(ChaosRelayService.this)
+                                .executeRpc(new JSONObject().put("cmd", "internal.sleep_display_panel"));
+                    } catch (Throwable ignored) {
                     }
                 }
 
@@ -181,7 +234,9 @@ public final class ChaosRelayService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_SYNC_SCREEN_WAKE.equals(action)) {
-            screenWakePolicy.onSettingChanged(ChaosConfigStore.get(this).keepScreenAwakeDuringSession());
+            ChaosConfigStore syncCfg = ChaosConfigStore.get(this);
+            screenWakePolicy.onSettingChanged(
+                    syncCfg.keepScreenAwakeDuringSession() || syncCfg.wakeScreenForSession());
             if (!reconnectState.isRunning()) {
                 stopSelf(startId);
             }
@@ -545,14 +600,20 @@ public final class ChaosRelayService extends Service {
         long entryEpoch = mgr.currentGenerationEpoch();
         long nowMs = System.currentTimeMillis();
         boolean keepAwakeEnabled = cfg.keepScreenAwakeDuringSession();
+        boolean wakeIfAsleepEnabled = cfg.wakeScreenForSession();
+        boolean isZeroWakeRead = "ping".equals(cmd) || "device.capabilities".equals(cmd) || "device.guide".equals(cmd);
         if ("start_bg".equals(cmd)) {
-            screenWakePolicy.onSessionStart("start_bg", keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
-        } else if (!isTeardown && !"ping".equals(cmd) && !"device.capabilities".equals(cmd) && !"device.guide".equals(cmd)) {
-            // Refresh an already-active session hold without acquiring a fresh 15-min hold on standalone reads.
-            screenWakePolicy.onSessionActivity(keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+            screenWakePolicy.onSessionStart("start_bg", keepAwakeEnabled, wakeIfAsleepEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+        } else if (!isTeardown && !isZeroWakeRead) {
+            if (!screenWakePolicy.onSessionActivity(keepAwakeEnabled, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS)
+                    && wakeIfAsleepEnabled) {
+                screenWakePolicy.onSessionStart("rpc:" + cmd, keepAwakeEnabled, true, nowMs, ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+            }
         }
         if ("device.capabilities".equals(cmd)) {
             normalized.put("keep_screen_awake_during_session", keepAwakeEnabled);
+            normalized.put("wake_screen_for_active_session_and_restore", wakeIfAsleepEnabled);
+            normalized.put("woke_display_for_session", screenWakePolicy.wokeDisplayForSession());
             normalized.put("screen_wake_hold_active", screenWakePolicy.isHoldActive(nowMs));
         }
         JSONObject rawRes = null;
@@ -560,6 +621,7 @@ public final class ChaosRelayService extends Service {
             rawRes = mgr.executeRpc(normalized);
         } finally {
             if (isTeardown || "stop_bg".equals(cmd)
+                    || (!"start_bg".equals(cmd) && screenWakePolicy.wokeDisplayForSession())
                     || ("start_bg".equals(cmd) && (rawRes == null || !rawRes.optBoolean("ok", false)))) {
                 screenWakePolicy.onSessionEnd("stop_bg");
             }
@@ -571,6 +633,8 @@ public final class ChaosRelayService extends Service {
             JSONObject caps = rawRes.optJSONObject("capabilities");
             if (caps != null) {
                 caps.put("keep_screen_awake_during_session", cfg.keepScreenAwakeDuringSession());
+                caps.put("wake_screen_for_active_session_and_restore", cfg.wakeScreenForSession());
+                caps.put("woke_display_for_session", screenWakePolicy.wokeDisplayForSession());
                 caps.put("screen_wake_hold_active", screenWakePolicy.isHoldActive(System.currentTimeMillis()));
             }
         }
@@ -712,6 +776,7 @@ public final class ChaosRelayService extends Service {
             screenWakePolicy.onSessionStart(
                     "batch",
                     batchCfg.keepScreenAwakeDuringSession(),
+                    batchCfg.wakeScreenForSession(),
                     batchNowMs,
                     ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
         } else {
@@ -872,7 +937,7 @@ public final class ChaosRelayService extends Service {
             batchCompletedNormally = true;
             return out;
         } finally {
-            if (stopBg || (acquireBatchHold && !batchCompletedNormally)) {
+            if (stopBg || (acquireBatchHold && !batchCompletedNormally) || screenWakePolicy.wokeDisplayForSession()) {
                 screenWakePolicy.onSessionEnd("batch_complete");
             }
             if (!batchCompletedNormally) {

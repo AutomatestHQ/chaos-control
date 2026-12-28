@@ -478,6 +478,50 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 return new JSONObject().put("ok", true).put("released_count", releasedCount);
             }
 
+            case "internal.wake_display_panel": {
+                int before = queryDisplayState(0);
+                boolean woke = false;
+                if (before != DISPLAY_STATE_ON) {
+                    execProcessResult(Arrays.asList("/system/bin/input", "keyevent", "224"), 2_000L);
+                    long deadline = System.currentTimeMillis() + 1_500L;
+                    int cur = queryDisplayState(0);
+                    while (cur != DISPLAY_STATE_ON && System.currentTimeMillis() < deadline) {
+                        try {
+                            Thread.sleep(50L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        cur = queryDisplayState(0);
+                    }
+                    woke = (cur == DISPLAY_STATE_ON);
+                    return new JSONObject()
+                            .put("ok", woke)
+                            .put("main_display_state", cur)
+                            .put("woke", woke);
+                }
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("main_display_state", before)
+                        .put("woke", false);
+            }
+
+            case "internal.sleep_display_panel": {
+                int before = queryDisplayState(0);
+                if (before == DISPLAY_STATE_ON) {
+                    execProcessResult(Arrays.asList("/system/bin/input", "keyevent", "223"), 2_000L);
+                    try {
+                        Thread.sleep(150L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                int after = queryDisplayState(0);
+                return new JSONObject()
+                        .put("ok", after != DISPLAY_STATE_ON)
+                        .put("main_display_state", after);
+            }
+
             case "launch": {
                 int displayId = resolveTargetDisplayId(req);
                 boolean forceMove = req.optBoolean("force_move", false);
@@ -1509,6 +1553,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         .put("keep_screen_awake_during_session",
                                 req.optBoolean("keep_screen_awake_during_session",
                                         ScreenWakeHoldPolicy.DEFAULT_KEEP_SCREEN_AWAKE))
+                        .put("wake_screen_for_active_session_and_restore",
+                                req.optBoolean("wake_screen_for_active_session_and_restore",
+                                        ScreenWakeHoldPolicy.DEFAULT_WAKE_SCREEN_FOR_SESSION))
+                        .put("woke_display_for_session", req.optBoolean("woke_display_for_session", false))
                         .put("screen_wake_hold_active", req.optBoolean("screen_wake_hold_active", false))
                         .put("allowed_commands", allowedArr)
                         .put("readonly_commands", roArr)
