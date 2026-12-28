@@ -10,6 +10,7 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
@@ -309,9 +310,16 @@ final class ChaosGuideOverlayManager {
 
         if (stopPillView == null) {
             TextView pill = new TextView(appCtx);
-            pill.setText("Stop Guide");
-            pill.setTextSize(13f);
-            pill.setPadding(dpPx(appCtx, 14f), dpPx(appCtx, 7f), dpPx(appCtx, 14f), dpPx(appCtx, 7f));
+            pill.setText("✕ Stop Guide");
+            pill.setContentDescription("Close Guide overlay");
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            pill.setGravity(Gravity.CENTER);
+            int minTouchPx = dpPx(appCtx, 40f);
+            pill.setMinHeight(minTouchPx);
+            pill.setMinimumHeight(minTouchPx);
+            pill.setMinWidth(minTouchPx);
+            pill.setMinimumWidth(minTouchPx);
+            pill.setPadding(dpPx(appCtx, 14f), dpPx(appCtx, 8f), dpPx(appCtx, 14f), dpPx(appCtx, 8f));
             pill.setOnClickListener(v -> {
                 detachWindowsOnMain();
                 Runnable cb = onUserStopCallback;
@@ -412,7 +420,7 @@ final class ChaosGuideOverlayManager {
             labelStrokePaint.setColor(0xFF64748B);
             textPaint.setColor(Color.WHITE);
             textPaint.setFakeBoldText(true);
-            textPaint.setTextSize(13f * density);
+            textPaint.setTextSize(11f * density);
         }
 
         void applyPalette(ThemePalette pal) {

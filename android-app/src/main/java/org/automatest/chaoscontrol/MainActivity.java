@@ -74,6 +74,8 @@ import java.util.regex.Pattern;
  */
 public final class MainActivity extends Activity implements ShizukuBridgeManager.StatusListener {
     private static final String DEFAULT_USER_AGENT = "ChaosControl-Android";
+    private static final int DARK_HAIRLINE_BORDER = 0xFF293548;
+    private static final int LIGHT_HAIRLINE_BORDER = 0xFFCBD5E1;
     private static final Pattern NICKNAME_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9_-]{1,23}$");
     private static final long DEVICES_POLL_INTERVAL_MS = 6_000L;
 
@@ -300,7 +302,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         } catch (Throwable ignored) {
             // Keep DEFAULT_BOLD fallback if resource font cannot load on host stubs.
         }
-        TextView subtitle = makeText("by Automatest  •  Shizuku Background Screen for AI Agents", 12, false, false);
+        TextView subtitle = makeText("by Automatest  •  Shizuku Background Screen for AI Agents", 11f, false, false);
         try {
             subtitle.setTypeface(getResources().getFont(R.font.caliber_text_regular));
         } catch (Throwable ignored) {
@@ -329,7 +331,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout c1Head = new LinearLayout(this);
         c1Head.setOrientation(LinearLayout.HORIZONTAL);
         c1Head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView c1Title = makeText("1. Shizuku VirtualDisplay Engine", 16, true, true);
+        TextView c1Title = makeText("1. Shizuku VirtualDisplay Engine", 14f, true, true);
         c1Title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         shizukuPill = makePill("CHECKING");
         c1Head.addView(c1Title);
@@ -338,7 +340,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         card1.addView(makeText(
                 "Runs apps on an isolated off-screen VirtualDisplay as uid 2000 so your physical screen (Display 0) stays completely untouched.",
-                13, false, false));
+                12.5f, false, false));
 
         LinearLayout c1Btns = new LinearLayout(this);
         c1Btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -374,7 +376,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout c2Head = new LinearLayout(this);
         c2Head.setOrientation(LinearLayout.HORIZONTAL);
         c2Head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView c2Title = makeText("2. Agent Cloud Relay", 16, true, true);
+        TextView c2Title = makeText("2. Agent Cloud Relay", 14f, true, true);
         c2Title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         relayPill = makePill("DISCONNECTED");
         c2Head.addView(c2Title);
@@ -430,7 +432,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         connectToggleBtn.setOnClickListener(v -> toggleRelayService());
         card2.addView(connectToggleBtn);
 
-        advancedToggleView = makeText("Advanced ▸", 13f, true, false);
+        advancedToggleView = makeText("Advanced ▸", 12.5f, true, false);
         advancedToggleView.setPadding(dp(6), dp(10), dp(6), dp(8));
         advancedToggleView.setMinHeight(dp(48));
         advancedToggleView.setGravity(Gravity.CENTER_VERTICAL);
@@ -452,19 +454,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         advancedSyncedContainer = makeInsetBox(dp(2));
         advancedSyncedContainer.setVisibility(View.GONE);
 
-        advancedSyncedContainer.addView(makeText("Relay WebSocket URL", 11.5f, true, false));
+        advancedSyncedContainer.addView(makeText("Relay WebSocket URL", 11f, true, false));
         wsUrlValueView = makeReadOnlyValueText(true);
         advancedSyncedContainer.addView(wsUrlValueView);
 
-        advancedSyncedContainer.addView(makeText("Pairing Secret (HMAC-SHA256)", 11.5f, true, false));
+        advancedSyncedContainer.addView(makeText("Pairing Secret (HMAC-SHA256)", 11f, true, false));
         secretStatusValueView = makeReadOnlyValueText(false);
         advancedSyncedContainer.addView(secretStatusValueView);
 
-        advancedSyncedContainer.addView(makeText("E2EE Vault & Owner Identity", 11.5f, true, false));
+        advancedSyncedContainer.addView(makeText("E2EE Vault & Owner Identity", 11f, true, false));
         vaultIdentityValueView = makeReadOnlyValueText(true);
         advancedSyncedContainer.addView(vaultIdentityValueView);
 
-        advancedSyncedContainer.addView(makeText("Device Slot & Nickname", 11.5f, true, false));
+        advancedSyncedContainer.addView(makeText("Device Slot & Nickname", 11f, true, false));
         deviceIdentityValueView = makeReadOnlyValueText(true);
         advancedSyncedContainer.addView(deviceIdentityValueView);
 
@@ -486,7 +488,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout cdHead = new LinearLayout(this);
         cdHead.setOrientation(LinearLayout.HORIZONTAL);
         cdHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView cdTitle = makeText("3. Fleet Devices & Connections", 16, true, true);
+        TextView cdTitle = makeText("3. Fleet Devices & Connections", 14f, true, true);
         cdTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         refreshDevicesBtn = makeSecondaryButton("Refresh");
         refreshDevicesBtn.setOnClickListener(v -> fetchConnectedDevicesAsync(true));
@@ -514,7 +516,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         fleetPeersContainer.setOrientation(LinearLayout.VERTICAL);
         cardDevices.addView(fleetPeersContainer);
 
-        fleetConnectionsView = makeText("Active connections: none", 12f, false, false);
+        fleetConnectionsView = makeText("Active connections: none", 12.5f, false, false);
         fleetConnectionsView.setPadding(0, dp(8), 0, dp(4));
         cardDevices.addView(fleetConnectionsView);
 
@@ -527,8 +529,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout mobLabels = new LinearLayout(this);
         mobLabels.setOrientation(LinearLayout.VERTICAL);
         mobLabels.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        mobileNameView = makeText(liveMobileNickname, 14.5f, true, true);
-        mobileSubtitleView = makeText("Android • This Phone", 12f, false, false);
+        mobileNameView = makeText(liveMobileNickname, 14f, true, true);
+        mobileSubtitleView = makeText("Android • This Phone", 11f, false, false);
         mobLabels.addView(mobileNameView);
         mobLabels.addView(mobileSubtitleView);
 
@@ -567,8 +569,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout deskLabels = new LinearLayout(this);
         deskLabels.setOrientation(LinearLayout.VERTICAL);
         deskLabels.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        desktopNameView = makeText("No computer connected yet", 14.5f, true, true);
-        desktopSubtitleView = makeText("Run ./chaos-control enroll-desktop --nickname desktop", 12f, false, false);
+        desktopNameView = makeText("No computer connected yet", 14f, true, true);
+        desktopSubtitleView = makeText("Run ./chaos-control enroll-desktop --nickname desktop", 11f, false, false);
         deskLabels.addView(desktopNameView);
         deskLabels.addView(desktopSubtitleView);
 
@@ -605,7 +607,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout c4Head = new LinearLayout(this);
         c4Head.setOrientation(LinearLayout.HORIZONTAL);
         c4Head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView c4Title = makeText("4. Live Agent RPC Audit Log", 16, true, true);
+        TextView c4Title = makeText("4. Live Agent RPC Audit Log", 14f, true, true);
         c4Title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         Button exitInfoBtn = makeSecondaryButton("Exit Info");
@@ -625,7 +627,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         consoleView = new TextView(this);
         consoleView.setTypeface(Typeface.MONOSPACE);
-        consoleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        consoleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         consoleView.setTextIsSelectable(true);
         int cPad = dp(12);
         consoleView.setPadding(cPad, cPad, cPad, cPad);
@@ -638,7 +640,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         // Card 5: Owner Policy, Pause, Non-Sensitive CommandTrace & System Hints
         LinearLayout cardPolicy = makeCard();
-        cardPolicy.addView(makeText("5. Owner Policy & Safety Controls", 16, true, true));
+        cardPolicy.addView(makeText("5. Owner Policy & Safety Controls", 14f, true, true));
 
         pauseSwitch = new Switch(this);
         pauseSwitch.setText("Pause automation (also available as Quick Settings tile)");
@@ -660,7 +662,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         });
         cardPolicy.addView(pauseSwitch);
 
-        cardPolicy.addView(makeText("Blocked Packages (one per line or comma-separated)", 12, true, false));
+        cardPolicy.addView(makeText("Blocked Packages (one per line or comma-separated)", 12.5f, true, false));
         blockedPkgsInput = makeInput(String.join("\n", cfg.blockedPackages()), false);
         blockedPkgsInput.setSingleLine(false);
         blockedPkgsInput.setMinLines(2);
@@ -702,7 +704,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 Build.VERSION.SDK_INT >= 33
                         ? "Android 13+ sideloaded hint: if Accessibility fallback is greyed out, open App Info -> 3-dot menu -> Allow restricted settings first."
                         : "Accessibility fallback is optional and non-exported; enable it only if Shizuku is unavailable.",
-                12, false, false);
+                11f, false, false);
         a11yHintView.setPadding(0, dp(10), 0, dp(4));
         cardPolicy.addView(a11yHintView);
 
@@ -716,7 +718,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         });
         cardPolicy.addView(openA11yBtn);
 
-        batteryWarningView = makeText("", 12, true, false);
+        batteryWarningView = makeText("", 12.5f, true, false);
         batteryWarningView.setPadding(0, dp(10), 0, dp(4));
         cardPolicy.addView(batteryWarningView);
 
@@ -730,7 +732,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         });
         cardPolicy.addView(batteryBtn);
 
-        cardPolicy.addView(makeText("Recent Non-Sensitive CommandTrace (tokens/status/ms only)", 12, true, false));
+        cardPolicy.addView(makeText("Recent Non-Sensitive CommandTrace (tokens/status/ms only)", 11f, true, false));
         traceView = new TextView(this);
         traceView.setTypeface(Typeface.MONOSPACE);
         traceView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
@@ -1112,7 +1114,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(p.bgInput);
             bg.setCornerRadius(dp(10));
-            bg.setStroke(dp(1), p.border);
+            bg.setStroke(dp(1), hairlineBorder(p));
             box.setBackground(bg);
 
             LinearLayout top = new LinearLayout(this);
@@ -1121,7 +1123,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
             TextView nameTv = new TextView(this);
             nameTv.setText(nick + "  [" + formatPlatformLabel(plat) + "]");
-            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             nameTv.setTypeface(Typeface.DEFAULT_BOLD);
             nameTv.setTextColor(p.textPrimary);
             nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -1269,15 +1271,17 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         container.addView(spkiInput);
         container.addView(leaseInput);
 
-        TextView titleView = new TextView(dialogCtx);
-        titleView.setText("Pair Fleet Device (SPKI Pin + Enrollment Lease)");
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setTextColor(p.textPrimary);
-        titleView.setPadding(dp(20), dp(18), dp(20), dp(6));
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        LinearLayout titleHeader = buildDialogHeader(
+                dialogCtx,
+                "Pair Fleet Device (SPKI Pin + Enrollment Lease)",
+                p,
+                () -> {
+                    if (dialogRef[0] != null) dialogRef[0].dismiss();
+                });
 
         AlertDialog dialog = newThemedDialogBuilder(p)
-                .setCustomTitle(titleView)
+                .setCustomTitle(titleHeader)
                 .setView(container)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Pair", (d, which) -> {
@@ -1333,7 +1337,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                         }
                     });
                 })
-                .show();
+                .create();
+        dialogRef[0] = dialog;
+        dialog.show();
         Window dw = dialog.getWindow();
         if (dw != null) {
             GradientDrawable dialogBg = new GradientDrawable();
@@ -1343,9 +1349,59 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             dw.setBackgroundDrawable(new InsetDrawable(dialogBg, dp(16)));
         }
         Button negBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
-        if (negBtn != null) negBtn.setTextColor(p.textSecondary);
+        if (negBtn != null) {
+            negBtn.setTextColor(p.textSecondary);
+            negBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        }
         Button posBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        if (posBtn != null) posBtn.setTextColor(p.textPrimary);
+        if (posBtn != null) {
+            posBtn.setTextColor(p.textPrimary);
+            posBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        }
+    }
+
+    private LinearLayout buildDialogHeader(
+            Context dialogCtx, String titleText, ThemePalette p, Runnable onDismiss) {
+        LinearLayout header = new LinearLayout(dialogCtx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20), dp(14), dp(12), dp(6));
+
+        TextView titleView = new TextView(dialogCtx);
+        titleView.setText(titleText);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextColor(p.textPrimary);
+        titleView.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        titleView.setPadding(0, 0, dp(8), 0);
+
+        Button closeBtn = new Button(dialogCtx);
+        closeBtn.setText("✕");
+        closeBtn.setAllCaps(false);
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setTextColor(p.btnSecondaryFg);
+        closeBtn.setContentDescription("Close dialog");
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setPadding(0, 0, 0, 0);
+        int sizePx = dp(44);
+        closeBtn.setMinWidth(sizePx);
+        closeBtn.setMinimumWidth(sizePx);
+        closeBtn.setMinHeight(sizePx);
+        closeBtn.setMinimumHeight(sizePx);
+        closeBtn.setLayoutParams(new LinearLayout.LayoutParams(sizePx, sizePx));
+        GradientDrawable closeBg = new GradientDrawable();
+        closeBg.setColor(p.btnSecondaryBg);
+        closeBg.setCornerRadius(dp(10));
+        closeBg.setStroke(dp(1), p.btnSecondaryStroke);
+        closeBtn.setBackground(closeBg);
+        closeBtn.setOnClickListener(v -> {
+            if (onDismiss != null) onDismiss.run();
+        });
+
+        header.addView(titleView);
+        header.addView(closeBtn);
+        return header;
     }
 
     private ContextThemeWrapper themedDialogContext(ThemePalette p) {
@@ -1378,16 +1434,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
 
         String titleLabel = "mobile".equals(slot) ? "Rename This Phone" : "Rename Paired Computer";
-        TextView titleView = new TextView(dialogCtx);
-        titleView.setText(titleLabel);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setTextColor(p.textPrimary);
-        titleView.setPadding(dp(20), dp(18), dp(20), dp(6));
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        LinearLayout titleHeader = buildDialogHeader(
+                dialogCtx,
+                titleLabel,
+                p,
+                () -> {
+                    if (dialogRef[0] != null) dialogRef[0].dismiss();
+                });
 
         TextView msgView = new TextView(dialogCtx);
         msgView.setText("Use 2-24 lowercase letters, digits, underscores, or hyphens.");
-        msgView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        msgView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         msgView.setTextColor(p.textSecondary);
         msgView.setPadding(0, 0, 0, dp(8));
 
@@ -1399,7 +1457,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         container.addView(input);
 
         AlertDialog dialog = newThemedDialogBuilder(p)
-                .setCustomTitle(titleView)
+                .setCustomTitle(titleHeader)
                 .setView(container)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Rename", (d, which) -> {
@@ -1415,7 +1473,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     }
                     performDeviceRenameAsync(deviceId, slot, candidate);
                 })
-                .show();
+                .create();
+        dialogRef[0] = dialog;
+        dialog.show();
         Window dw = dialog.getWindow();
         if (dw != null) {
             GradientDrawable dialogBg = new GradientDrawable();
@@ -1425,9 +1485,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             dw.setBackgroundDrawable(new InsetDrawable(dialogBg, dp(16)));
         }
         Button negBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
-        if (negBtn != null) negBtn.setTextColor(p.textSecondary);
+        if (negBtn != null) {
+            negBtn.setTextColor(p.textSecondary);
+            negBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        }
         Button posBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        if (posBtn != null) posBtn.setTextColor(p.textPrimary);
+        if (posBtn != null) {
+            posBtn.setTextColor(p.textPrimary);
+            posBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        }
     }
 
     private void performDeviceRenameAsync(final String deviceId, final String slot, final String newNickname) {
@@ -1791,18 +1857,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             }
         }
         rootScroll.setBackgroundColor(p.bgPage);
+        int hairline = hairlineBorder(p);
         for (LinearLayout card : cards) {
             GradientDrawable gd = new GradientDrawable();
             gd.setColor(p.bgCard);
             gd.setCornerRadius(dp(14));
-            gd.setStroke(dp(1), p.border);
+            gd.setStroke(dp(1), hairline);
             card.setBackground(gd);
         }
         for (LinearLayout box : insetBoxes) {
             GradientDrawable gd = new GradientDrawable();
             gd.setColor(p.bgInput);
             gd.setCornerRadius(dp(10));
-            gd.setStroke(dp(1), p.border);
+            gd.setStroke(dp(1), hairline);
             box.setBackground(gd);
         }
         for (TextView tv : primaryTexts) tv.setTextColor(p.textPrimary);
@@ -1826,14 +1893,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         GradientDrawable conBg = new GradientDrawable();
         conBg.setColor(p.bgConsole);
         conBg.setCornerRadius(dp(10));
-        conBg.setStroke(dp(1), p.border);
+        conBg.setStroke(dp(1), hairline);
         consoleView.setBackground(conBg);
         consoleView.setTextColor(p.consoleFg);
         if (traceView != null) {
             GradientDrawable trBg = new GradientDrawable();
             trBg.setColor(p.bgConsole);
             trBg.setCornerRadius(dp(10));
-            trBg.setStroke(dp(1), p.border);
+            trBg.setStroke(dp(1), hairline);
             traceView.setBackground(trBg);
             traceView.setTextColor(p.consoleFg);
         }
@@ -1891,7 +1958,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private TextView makeReadOnlyValueText(boolean selectable) {
-        TextView tv = makeText("", 12f, false, true);
+        TextView tv = makeText("", 11f, false, true);
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setTextIsSelectable(selectable);
         tv.setPadding(0, dp(2), 0, dp(6));
@@ -1938,6 +2005,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         lp.bottomMargin = dp(8);
         et.setLayoutParams(lp);
         return et;
+    }
+
+    private static int hairlineBorder(ThemePalette p) {
+        return p.dark ? DARK_HAIRLINE_BORDER : LIGHT_HAIRLINE_BORDER;
     }
 
     private static int withAlpha(int argb, int alpha) {
@@ -1997,6 +2068,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         Button b = new Button(this);
         b.setText(text);
         b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
         primaryButtons.add(b);
@@ -2030,6 +2102,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         gd.setColor(p.btnSecondaryBg);
         gd.setStroke(dp(1), p.btnSecondaryStroke);
         b.setTextColor(p.btnSecondaryFg);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
     }
@@ -2046,6 +2119,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         t.printStackTrace(new PrintWriter(sw));
         TextView tv = new TextView(this);
         tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         tv.setTextIsSelectable(true);
         tv.setPadding(dp(16), dp(24), dp(16), dp(24));
         int bg = 0xFF0F172A;
