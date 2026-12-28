@@ -94,6 +94,7 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java",
                 "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java",
                 "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java",
+                "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java",
                 "android-app/src/main/res/values/styles.xml",
                 "android-app/src/main/res/values-night/styles.xml",
                 "desktop-agent/guide_hud.py",
@@ -207,7 +208,8 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             )
             self.assertEqual(gate.check_repo(root), [])
             # Removing opaque track drawable, skipping a Switch, passing wrong args, dropping white base,
-            # setting showText=true, or dropping disabled state fails Switch AST gate without blaming stylePrimaryButton.
+            # setting showText=true, dropping disabled state, zeroing tint tokens, or adding an unstyled 5th Switch
+            # fails Switch AST gate without blaming stylePrimaryButton.
             for bad_sw in (
                 orig_ma.replace("sw.setTrackDrawable(trackDrawable);", ""),
                 orig_ma.replace("if (pauseSwitch != null) styleSwitch(pauseSwitch, p);", ""),
@@ -216,6 +218,12 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 orig_ma.replace("sw.setShowText(false);", "sw.setShowText(true);"),
                 orig_ma.replace("sw.setSplitTrack(false);", ""),
                 orig_ma.replace("new int[]{-android.R.attr.state_enabled},", "new int[]{android.R.attr.state_enabled},"),
+                orig_ma.replace("p.switchTrackChecked, p.switchTrackUnchecked", "0x00000000, p.switchTrackUnchecked"),
+                orig_ma.replace("p.switchThumbChecked, p.switchThumbUnchecked", "p.switchThumbChecked, 0x00000000"),
+                orig_ma.replace(
+                    "if (pauseSwitch != null) styleSwitch(pauseSwitch, p);",
+                    "if (pauseSwitch != null) styleSwitch(pauseSwitch, p);\n        Switch extraSw = new Switch(this);",
+                ),
             ):
                 ma_p.write_text(bad_sw, encoding="utf-8")
                 sw_errs = gate.check_repo(root)
@@ -227,7 +235,56 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                     any("stylePrimaryButton" in e for e in sw_errs),
                     f"SWITCH_ERR bled into stylePrimaryButton: {sw_errs}",
                 )
+            # Cycle 2 (#326): typography 3-size scale (14/12.5/11sp), neutral-first framing & dialog ✕ dismiss controls.
+            for bad_type_ma in (
+                orig_ma.replace('makeText("1. Shizuku VirtualDisplay Engine", 14f, true, true);', 'makeText("1. Shizuku VirtualDisplay Engine", 16f, true, true);'),
+                orig_ma.replace("11f, false, false);", "13f, false, false);"),  # a11yHintView ternary w/ semicolon
+                orig_ma.replace('makeText("Chaos Control", 24, true, true);', 'makeText("Chaos Control", 26, true, true);'),
+                orig_ma.replace("allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);", "allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);"),
+                orig_ma.replace("allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);", "allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);"),
+                orig_ma.replace(
+                    "allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);",
+                    "float sneakSp = 16f;\n        allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, sneakSp);",
+                ),
+            ):
+                self.assertNotEqual(bad_type_ma, orig_ma)
+                ma_p.write_text(bad_type_ma, encoding="utf-8")
+                t_errs = gate.check_repo(root)
+                self.assertTrue(any("MainActivity typography gate failed" in e for e in t_errs), f"Typography bypass missed: {t_errs}")
+            for bad_frame_ma in (
+                orig_ma.replace("DARK_HAIRLINE_BORDER = 0xFF293548;", "DARK_HAIRLINE_BORDER = 0xFFC4162A;"),
+                orig_ma.replace("gd.setStroke(dp(1), hairline);", "gd.setStroke(dp(1), p.border);"),
+                orig_ma.replace("bg.setStroke(dp(1), hairlineBorder(p));", "bg.setStroke(dp(1), p.accentPrimary);"),
+                orig_ma.replace("dialogBg.setStroke(dp(1), p.border);", "dialogBg.setStroke(dp(1), p.accentPrimary);"),
+            ):
+                self.assertNotEqual(bad_frame_ma, orig_ma)
+                ma_p.write_text(bad_frame_ma, encoding="utf-8")
+                f_errs = gate.check_repo(root)
+                self.assertTrue(any("MainActivity neutral framing gate failed" in e for e in f_errs), f"Neutral framing bypass missed: {f_errs}")
+            for bad_dismiss_ma in (
+                orig_ma.replace('closeBtn.setText("✕");', 'closeBtn.setText("Close");'),
+                orig_ma.replace('closeBtn.setContentDescription("Close dialog");', ""),
+                orig_ma.replace("int sizePx = dp(48);", "int sizePx = dp(24);"),
+                orig_ma.replace(".setCustomTitle(titleHeader)", ".setTitle(\"Pair\")", 1),
+                orig_ma.replace("if (dialogRef[0] != null) dialogRef[0].dismiss();", "", 1),
+                orig_ma.replace(
+                    "showRenameDeviceDialog(\"\", slot, currentNickname);",
+                    "new AlertDialog.Builder(this).show();\n        showRenameDeviceDialog(\"\", slot, currentNickname);",
+                ),
+            ):
+                self.assertNotEqual(bad_dismiss_ma, orig_ma)
+                ma_p.write_text(bad_dismiss_ma, encoding="utf-8")
+                d_errs = gate.check_repo(root)
+                self.assertTrue(any("MainActivity dialog dismiss control gate failed" in e for e in d_errs), f"Dismiss bypass missed: {d_errs}")
             ma_p.write_text(orig_ma, encoding="utf-8")
+
+            mr_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java"
+            orig_mr = mr_p.read_text(encoding="utf-8")
+            mr_p.write_text(orig_mr.replace("titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);", "titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);"), encoding="utf-8")
+            self.assertTrue(any("LiveScreenMirrorActivity typography gate failed" in e for e in gate.check_repo(root)))
+            mr_p.write_text(orig_mr.replace("canvasBg.setStroke(dp(1), p.border);", "canvasBg.setStroke(dp(1), p.accentPrimary);"), encoding="utf-8")
+            self.assertTrue(any("LiveScreenMirrorActivity neutral framing gate failed" in e for e in gate.check_repo(root)))
+            mr_p.write_text(orig_mr, encoding="utf-8")
 
             gm_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java"
             orig_gm = gm_p.read_text(encoding="utf-8")
@@ -258,6 +315,22 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             ):
                 gm_p.write_text(bad_gm, encoding="utf-8")
                 self.assertTrue(any("styleStopPill" in e for e in gate.check_repo(root)))
+            for bad_gm_type in (
+                orig_gm.replace("pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);", "pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);"),
+                orig_gm.replace("textPaint.setTextSize(11f * density);", "textPaint.setTextSize(13f * density);"),
+            ):
+                self.assertNotEqual(bad_gm_type, orig_gm)
+                gm_p.write_text(bad_gm_type, encoding="utf-8")
+                self.assertTrue(any("ChaosGuideOverlayManager typography gate failed" in e for e in gate.check_repo(root)))
+            for bad_gm_dismiss in (
+                orig_gm.replace('pill.setText("✕ Stop Guide");', 'pill.setText("Stop Guide");'),
+                orig_gm.replace('pill.setContentDescription("Close Guide overlay");', ""),
+                orig_gm.replace("int minTouchPx = dpPx(appCtx, 40f);", "int minTouchPx = dpPx(appCtx, 28f);"),
+                orig_gm.replace("                detachWindowsOnMain();\n                Runnable cb = onUserStopCallback;", "                Runnable cb = onUserStopCallback;"),
+            ):
+                self.assertNotEqual(bad_gm_dismiss, orig_gm)
+                gm_p.write_text(bad_gm_dismiss, encoding="utf-8")
+                self.assertTrue(any("ChaosGuideOverlayManager dismiss control gate failed" in e for e in gate.check_repo(root)))
             gm_p.write_text(orig_gm, encoding="utf-8")
 
             tp_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java"

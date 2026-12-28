@@ -173,7 +173,10 @@ public final class CaliberThemeAstCheck {
     }
 
     private static boolean typeMatches(Tree typeTree, String simple, String qualified) {
-        String name = treeName(typeTree);
+        Tree t = typeTree instanceof ParameterizedTypeTree
+                ? ((ParameterizedTypeTree) typeTree).getType()
+                : typeTree;
+        String name = treeName(t);
         return simple.equals(name) || qualified.equals(name);
     }
 
@@ -1108,10 +1111,15 @@ public final class CaliberThemeAstCheck {
                         && args.size() == 1
                         && unwrapParens(args.get(0)) instanceof NewClassTree) {
                     NewClassTree nc = (NewClassTree) unwrapParens(args.get(0));
+                    String palParam = styleMt.getParameters().get(1).getName().toString();
+                    boolean isTrack = "setTrackTintList".equals(method);
+                    String expectOn = isTrack ? "switchTrackChecked" : "switchThumbChecked";
+                    String expectOff = isTrack ? "switchTrackUnchecked" : "switchThumbUnchecked";
                     if (typeMatches(nc.getIdentifier(), "ColorStateList", "android.content.res.ColorStateList")
                             && nc.getArguments().size() == 2
                             && statesVar != null
-                            && statesVar.equals(treeName(unwrapParens(nc.getArguments().get(0))))) {
+                            && statesVar.equals(treeName(unwrapParens(nc.getArguments().get(0))))
+                            && isValidSwitchColorArray(nc.getArguments().get(1), palParam, expectOn, expectOff)) {
                         swCalls.add(method);
                     }
                 }
@@ -1153,6 +1161,722 @@ public final class CaliberThemeAstCheck {
                 || !gradCalls.get(thumbCoreVar).containsAll(Set.of("OVAL", "WHITE", "SIZE"))) {
             throw new CheckFailure("styleSwitch thumbDrawable must wrap opaque white OVAL GradientDrawable with size in InsetDrawable");
         }
+        int[] switchCount = new int[1];
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitNewClass(NewClassTree node, Void p) {
+                if (typeMatches(node.getIdentifier(), "Switch", "android.widget.Switch")) {
+                    switchCount[0]++;
+                }
+                return super.visitNewClass(node, p);
+            }
+        }.scan(ct, null);
+        if (switchCount[0] != 4) {
+            throw new CheckFailure("Expected exactly 4 Switch instances in MainActivity, found " + switchCount[0]);
+        }
+    }
+
+    private static boolean isValidSwitchColorArray(
+            ExpressionTree expr, String palParam, String expectOn, String expectOff) {
+        ExpressionTree e = unwrapParens(expr);
+        if (!(e instanceof NewArrayTree)) {
+            return false;
+        }
+        List<? extends ExpressionTree> elems = ((NewArrayTree) e).getInitializers();
+        if (elems == null || elems.size() != 3) {
+            return false;
+        }
+        String onRef = palParam + "." + expectOn;
+        String offRef = palParam + "." + expectOff;
+        if (!onRef.equals(treeName(unwrapParens(elems.get(1))))
+                || !offRef.equals(treeName(unwrapParens(elems.get(2))))) {
+            return false;
+        }
+        ExpressionTree disabled = unwrapParens(elems.get(0));
+        if (!(disabled instanceof MethodInvocationTree)) {
+            return false;
+        }
+        MethodInvocationTree mi = (MethodInvocationTree) disabled;
+        String sel = treeName(mi.getMethodSelect());
+        if (!"withAlpha".equals(sel) && !"MainActivity.withAlpha".equals(sel)) {
+            return false;
+        }
+        List<? extends ExpressionTree> wArgs = mi.getArguments();
+        if (wArgs.size() != 2 || !offRef.equals(treeName(unwrapParens(wArgs.get(0))))) {
+            return false;
+        }
+        Double alpha = numericLiteralValue(wArgs.get(1));
+        return alpha != null && alpha > 0.0 && alpha <= 255.0;
+    }
+
+    private static Double numericLiteralValue(ExpressionTree expr) {
+        ExpressionTree e = unwrapParens(expr);
+        if (e instanceof LiteralTree) {
+            Tree.Kind k = e.getKind();
+            if (k == Tree.Kind.INT_LITERAL
+                    || k == Tree.Kind.LONG_LITERAL
+                    || k == Tree.Kind.FLOAT_LITERAL
+                    || k == Tree.Kind.DOUBLE_LITERAL) {
+                Object v = ((LiteralTree) e).getValue();
+                if (v instanceof Number) {
+                    double d = ((Number) v).doubleValue();
+                    return Double.isFinite(d) ? d : null;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isAllowedChromeSp(double v) {
+        return v == 14.0 || v == 12.5 || v == 11.0;
+    }
+
+    private static String stringLiteralValue(ExpressionTree expr) {
+        ExpressionTree e = unwrapParens(expr);
+        if (e instanceof LiteralTree && e.getKind() == Tree.Kind.STRING_LITERAL) {
+            Object v = ((LiteralTree) e).getValue();
+            return v instanceof String ? (String) v : null;
+        }
+        return null;
+    }
+
+    private static boolean isDensityScaledAllowedSp(ExpressionTree expr) {
+        ExpressionTree e = unwrapParens(expr);
+        Double direct = numericLiteralValue(e);
+        if (direct != null) {
+            return isAllowedChromeSp(direct);
+        }
+        if (e instanceof BinaryTree && e.getKind() == Tree.Kind.MULTIPLY) {
+            BinaryTree bt = (BinaryTree) e;
+            Double lhs = numericLiteralValue(bt.getLeftOperand());
+            String rhs = treeName(unwrapParens(bt.getRightOperand()));
+            return lhs != null && isAllowedChromeSp(lhs) && "density".equals(rhs);
+        }
+        return false;
+    }
+
+    private static boolean isMakeTextDef(MethodTree mt) {
+        if (!"makeText".equals(mt.getName().toString()) || mt.getParameters().size() != 4) {
+            return false;
+        }
+        List<? extends VariableTree> ps = mt.getParameters();
+        return typeMatches(ps.get(0).getType(), "String", "java.lang.String")
+                && ps.get(1).getType() instanceof PrimitiveTypeTree
+                && ((PrimitiveTypeTree) ps.get(1).getType()).getPrimitiveTypeKind() == TypeKind.FLOAT
+                && ps.get(2).getType() instanceof PrimitiveTypeTree
+                && ((PrimitiveTypeTree) ps.get(2).getType()).getPrimitiveTypeKind() == TypeKind.BOOLEAN
+                && ps.get(3).getType() instanceof PrimitiveTypeTree
+                && ((PrimitiveTypeTree) ps.get(3).getType()).getPrimitiveTypeKind() == TypeKind.BOOLEAN;
+    }
+
+    private static void verifyTypographyScale(
+            CompilationUnitTree cu, String className, boolean allowDisplayTitle, int minMakeText, int minSetTextSize) {
+        ClassTree ct = findUniqueTopLevelClass(cu, className);
+        int[] counts = new int[2]; // [makeText, setTextSize]
+        new TreeScanner<Void, Void>() {
+            private MethodTree curMethod;
+
+            @Override
+            public Void visitMethod(MethodTree node, Void p) {
+                MethodTree prev = curMethod;
+                curMethod = node;
+                try {
+                    return super.visitMethod(node, p);
+                } finally {
+                    curMethod = prev;
+                }
+            }
+
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                ExpressionTree sel = node.getMethodSelect();
+                String methodName = null;
+                boolean isLocalCall = false;
+                if (sel instanceof IdentifierTree) {
+                    methodName = ((IdentifierTree) sel).getName().toString();
+                    isLocalCall = true;
+                } else if (sel instanceof MemberSelectTree) {
+                    MemberSelectTree ms = (MemberSelectTree) sel;
+                    methodName = ms.getIdentifier().toString();
+                    String recv = treeName(unwrapParens(ms.getExpression()));
+                    isLocalCall = "this".equals(recv);
+                }
+                List<? extends ExpressionTree> args = node.getArguments();
+                if ("setTextSize".equals(methodName)) {
+                    counts[1]++;
+                    if (args.size() == 1) {
+                        if (!isDensityScaledAllowedSp(args.get(0))) {
+                            throw new CheckFailure(
+                                    className + " off-scale setTextSize(" + args.get(0) + "); allowed: 14, 12.5, 11");
+                        }
+                    } else if (args.size() == 2) {
+                        String unit = treeName(unwrapParens(args.get(0)));
+                        if (!"TypedValue.COMPLEX_UNIT_SP".equals(unit)
+                                && !"android.util.TypedValue.COMPLEX_UNIT_SP".equals(unit)) {
+                            throw new CheckFailure(
+                                    className + " setTextSize must use TypedValue.COMPLEX_UNIT_SP, got " + unit);
+                        }
+                        boolean inMakeTextDef = allowDisplayTitle
+                                && curMethod != null
+                                && isMakeTextDef(curMethod)
+                                && curMethod.getParameters().get(1).getName().toString()
+                                        .equals(treeName(unwrapParens(args.get(1))));
+                        if (!inMakeTextDef) {
+                            Double sz = numericLiteralValue(args.get(1));
+                            if (sz == null || !isAllowedChromeSp(sz)) {
+                                throw new CheckFailure(
+                                        className + " off-scale setTextSize(SP, " + args.get(1) + "); allowed: 14, 12.5, 11");
+                            }
+                        }
+                    } else {
+                        throw new CheckFailure(className + " unexpected setTextSize arg count: " + args.size());
+                    }
+                } else if ("makeText".equals(methodName) && isLocalCall) {
+                    counts[0]++;
+                    if (args.size() != 4) {
+                        throw new CheckFailure(className + " unexpected makeText arg count: " + args.size());
+                    }
+                    Double sz = numericLiteralValue(args.get(1));
+                    if (sz == null) {
+                        throw new CheckFailure(className + " makeText size must be a numeric literal: " + args.get(1));
+                    }
+                    boolean isDisplayTitle = allowDisplayTitle
+                            && sz == 24.0
+                            && "Chaos Control".equals(stringLiteralValue(args.get(0)));
+                    if (!isDisplayTitle && !isAllowedChromeSp(sz)) {
+                        throw new CheckFailure(
+                                className + " off-scale makeText size " + sz + " (allowed: 14, 12.5, 11)");
+                    }
+                }
+                return super.visitMethodInvocation(node, p);
+            }
+        }.scan(ct, null);
+        if (counts[0] < minMakeText) {
+            throw new CheckFailure(className + " expected >=" + minMakeText + " makeText() calls, found " + counts[0]);
+        }
+        if (counts[1] < minSetTextSize) {
+            throw new CheckFailure(className + " expected >=" + minSetTextSize + " setTextSize() calls, found " + counts[1]);
+        }
+    }
+
+    private static boolean isNeutralBorderExpr(
+            ExpressionTree expr, Set<String> palVars, Set<String> hairlineVars, boolean hairlineOnly) {
+        ExpressionTree e = unwrapParens(expr);
+        String name = treeName(e);
+        if (name != null) {
+            if (hairlineVars.contains(name)) {
+                return true;
+            }
+            if (!hairlineOnly) {
+                for (String pv : palVars) {
+                    if ((pv + ".border").equals(name) || (pv + ".btnSecondaryStroke").equals(name)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if (e instanceof MethodInvocationTree) {
+            MethodInvocationTree mi = (MethodInvocationTree) e;
+            String sel = treeName(mi.getMethodSelect());
+            if (("hairlineBorder".equals(sel) || "MainActivity.hairlineBorder".equals(sel))
+                    && mi.getArguments().size() == 1) {
+                String arg = treeName(unwrapParens(mi.getArguments().get(0)));
+                return arg != null && palVars.contains(arg);
+            }
+        }
+        return false;
+    }
+
+    private static boolean isHairlineBorderCall(ExpressionTree expr, Set<String> palVars) {
+        ExpressionTree e = unwrapParens(expr);
+        if (!(e instanceof MethodInvocationTree)) {
+            return false;
+        }
+        MethodInvocationTree mi = (MethodInvocationTree) e;
+        String sel = treeName(mi.getMethodSelect());
+        if (!"hairlineBorder".equals(sel) && !"MainActivity.hairlineBorder".equals(sel)) {
+            return false;
+        }
+        if (mi.getArguments().size() != 1) {
+            return false;
+        }
+        String arg = treeName(unwrapParens(mi.getArguments().get(0)));
+        return arg != null && palVars.contains(arg);
+    }
+
+    private static void verifyNeutralFraming(CompilationUnitTree cu, String className, boolean requireHairlines) {
+        ClassTree ct = findUniqueTopLevelClass(cu, className);
+        if (requireHairlines) {
+            Integer darkHairline = null;
+            Integer lightHairline = null;
+            for (Tree member : ct.getMembers()) {
+                if (member instanceof VariableTree) {
+                    VariableTree vt = (VariableTree) member;
+                    Set<Modifier> mods = vt.getModifiers().getFlags();
+                    if (mods.contains(Modifier.STATIC) && mods.contains(Modifier.FINAL) && isIntType(vt.getType())) {
+                        String n = vt.getName().toString();
+                        ExpressionTree init = unwrapParens(vt.getInitializer());
+                        if (init instanceof LiteralTree && init.getKind() == Tree.Kind.INT_LITERAL) {
+                            int val = ((Number) ((LiteralTree) init).getValue()).intValue();
+                            if ("DARK_HAIRLINE_BORDER".equals(n)) darkHairline = val;
+                            if ("LIGHT_HAIRLINE_BORDER".equals(n)) lightHairline = val;
+                        }
+                    }
+                }
+            }
+            if (!Integer.valueOf(0xFF293548).equals(darkHairline)
+                    || !Integer.valueOf(0xFFCBD5E1).equals(lightHairline)) {
+                throw new CheckFailure(
+                        className + " must define DARK_HAIRLINE_BORDER=0xFF293548 and LIGHT_HAIRLINE_BORDER=0xFFCBD5E1");
+            }
+            MethodTree hb = findUniqueMethod(
+                    ct,
+                    "hairlineBorder",
+                    Collections.singletonList(new String[]{"ThemePalette", "org.automatest.chaoscontrol.ThemePalette"}),
+                    true);
+            if (hb.getBody() == null || hb.getBody().getStatements().size() != 1
+                    || !(hb.getBody().getStatements().get(0) instanceof ReturnTree)) {
+                throw new CheckFailure(className + ".hairlineBorder() must return p.dark ? DARK_HAIRLINE_BORDER : LIGHT_HAIRLINE_BORDER");
+            }
+            String pp = hb.getParameters().get(0).getName().toString();
+            ExpressionTree ret = unwrapParens(((ReturnTree) hb.getBody().getStatements().get(0)).getExpression());
+            if (!(ret instanceof ConditionalExpressionTree)) {
+                throw new CheckFailure(className + ".hairlineBorder() must branch on " + pp + ".dark");
+            }
+            ConditionalExpressionTree ce = (ConditionalExpressionTree) ret;
+            if (!isDarkFlagExpr(ce.getCondition(), pp)
+                    || !"DARK_HAIRLINE_BORDER".equals(treeName(unwrapParens(ce.getTrueExpression())))
+                    || !"LIGHT_HAIRLINE_BORDER".equals(treeName(unwrapParens(ce.getFalseExpression())))) {
+                throw new CheckFailure(className + ".hairlineBorder() must return DARK_HAIRLINE_BORDER / LIGHT_HAIRLINE_BORDER");
+            }
+        }
+        int[] strokeCount = new int[1];
+        for (Tree member : ct.getMembers()) {
+            if (!(member instanceof MethodTree)) {
+                continue;
+            }
+            MethodTree mt = (MethodTree) member;
+            if (mt.getBody() == null) {
+                continue;
+            }
+            boolean isApplyTheme = requireHairlines && "applyThemeInPlace".equals(mt.getName().toString());
+            Set<String> palVars = new HashSet<>();
+            for (VariableTree param : mt.getParameters()) {
+                if (typeMatches(param.getType(), "ThemePalette", "org.automatest.chaoscontrol.ThemePalette")) {
+                    palVars.add(param.getName().toString());
+                }
+            }
+            Set<String> hairlineVars = new HashSet<>();
+            new TreeScanner<Void, Void>() {
+                @Override
+                public Void visitVariable(VariableTree node, Void p) {
+                    String n = node.getName().toString();
+                    if (typeMatches(node.getType(), "ThemePalette", "org.automatest.chaoscontrol.ThemePalette")) {
+                        palVars.add(n);
+                    } else if (isIntType(node.getType()) && node.getInitializer() != null
+                            && isHairlineBorderCall(node.getInitializer(), palVars)) {
+                        hairlineVars.add(n);
+                    } else {
+                        hairlineVars.remove(n);
+                        palVars.remove(n);
+                    }
+                    return super.visitVariable(node, p);
+                }
+
+                @Override
+                public Void visitAssignment(AssignmentTree node, Void p) {
+                    String lhs = rootIdent(node.getVariable());
+                    if (lhs != null) {
+                        hairlineVars.remove(lhs);
+                        palVars.remove(lhs);
+                    }
+                    return super.visitAssignment(node, p);
+                }
+
+                @Override
+                public Void visitCompoundAssignment(CompoundAssignmentTree node, Void p) {
+                    String lhs = rootIdent(node.getVariable());
+                    if (lhs != null) {
+                        hairlineVars.remove(lhs);
+                    }
+                    return super.visitCompoundAssignment(node, p);
+                }
+
+                @Override
+                public Void visitUnary(UnaryTree node, Void p) {
+                    if (isIncOrDec(node.getKind())) {
+                        String lhs = rootIdent(node.getExpression());
+                        if (lhs != null) {
+                            hairlineVars.remove(lhs);
+                        }
+                    }
+                    return super.visitUnary(node, p);
+                }
+
+                @Override
+                public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                    if (node.getMethodSelect() instanceof MemberSelectTree) {
+                        MemberSelectTree ms = (MemberSelectTree) node.getMethodSelect();
+                        if ("setStroke".equals(ms.getIdentifier().toString())) {
+                            strokeCount[0]++;
+                            List<? extends ExpressionTree> args = node.getArguments();
+                            if (args.size() != 2) {
+                                throw new CheckFailure(className + "." + mt.getName() + " unexpected setStroke arg count");
+                            }
+                            if (!isNeutralBorderExpr(args.get(1), palVars, hairlineVars, isApplyTheme)) {
+                                throw new CheckFailure(
+                                        className + "." + mt.getName()
+                                                + " non-neutral setStroke color: " + args.get(1));
+                            }
+                        }
+                    }
+                    return super.visitMethodInvocation(node, p);
+                }
+            }.scan(mt.getBody(), null);
+        }
+        if (strokeCount[0] < 1) {
+            throw new CheckFailure(className + " expected >=1 validated setStroke call");
+        }
+    }
+
+    private static boolean containsMethodCall(Tree subtree, String targetName) {
+        boolean[] found = new boolean[1];
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                ExpressionTree sel = node.getMethodSelect();
+                if (sel instanceof IdentifierTree && targetName.equals(((IdentifierTree) sel).getName().toString())) {
+                    found[0] = true;
+                } else if (sel instanceof MemberSelectTree
+                        && targetName.equals(((MemberSelectTree) sel).getIdentifier().toString())) {
+                    found[0] = true;
+                }
+                return super.visitMethodInvocation(node, p);
+            }
+        }.scan(subtree, null);
+        return found[0];
+    }
+
+    private static Double minTouchDpArg(ExpressionTree expr, String helperName, int argIndex) {
+        ExpressionTree e = unwrapParens(expr);
+        if (e instanceof MethodInvocationTree) {
+            MethodInvocationTree mi = (MethodInvocationTree) e;
+            String sel = treeName(mi.getMethodSelect());
+            if (helperName.equals(sel) && mi.getArguments().size() > argIndex) {
+                return numericLiteralValue(mi.getArguments().get(argIndex));
+            }
+        }
+        return null;
+    }
+
+    private static void verifyGuideDismissControl(CompilationUnitTree cu) {
+        ClassTree ct = findUniqueTopLevelClass(cu, "ChaosGuideOverlayManager");
+        MethodTree mt = findUniqueMethod(
+                ct,
+                "ensureWindowsAttached",
+                List.of(
+                        new String[]{"List", "java.util.List"},
+                        new String[]{"String", "java.lang.String"}),
+                false);
+        if (mt.getBody() == null) {
+            throw new CheckFailure("ChaosGuideOverlayManager.ensureWindowsAttached has no body");
+        }
+        Set<String> minTouchVars = new HashSet<>();
+        boolean[] checks = new boolean[7]; // [text, cd, click, minH, minimumH, minW, minimumW]
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitVariable(VariableTree node, Void p) {
+                if (isIntType(node.getType()) && node.getInitializer() != null) {
+                    Double dpVal = minTouchDpArg(node.getInitializer(), "dpPx", 1);
+                    if (dpVal != null && dpVal >= 40.0) {
+                        minTouchVars.add(node.getName().toString());
+                    }
+                }
+                return super.visitVariable(node, p);
+            }
+
+            @Override
+            public Void visitAssignment(AssignmentTree node, Void p) {
+                String lhs = rootIdent(node.getVariable());
+                if (lhs != null) {
+                    minTouchVars.remove(lhs);
+                }
+                return super.visitAssignment(node, p);
+            }
+
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                if (node.getMethodSelect() instanceof MemberSelectTree) {
+                    MemberSelectTree ms = (MemberSelectTree) node.getMethodSelect();
+                    String recv = treeName(ms.getExpression());
+                    String mName = ms.getIdentifier().toString();
+                    List<? extends ExpressionTree> args = node.getArguments();
+                    if ("pill".equals(recv) && args.size() == 1) {
+                        if ("setText".equals(mName)) {
+                            String txt = stringLiteralValue(args.get(0));
+                            checks[0] = txt != null && txt.startsWith("\u2715");
+                        } else if ("setContentDescription".equals(mName)) {
+                            String cd = stringLiteralValue(args.get(0));
+                            checks[1] = cd != null && !cd.trim().isEmpty();
+                        } else if ("setOnClickListener".equals(mName)) {
+                            checks[2] = containsMethodCall(args.get(0), "detachWindowsOnMain");
+                        } else if ("setMinHeight".equals(mName) || "setMinimumHeight".equals(mName)
+                                || "setMinWidth".equals(mName) || "setMinimumWidth".equals(mName)) {
+                            String argName = treeName(unwrapParens(args.get(0)));
+                            Double dpVal = minTouchDpArg(args.get(0), "dpPx", 1);
+                            boolean ok = (argName != null && minTouchVars.contains(argName))
+                                    || (dpVal != null && dpVal >= 40.0);
+                            if ("setMinHeight".equals(mName)) checks[3] = ok;
+                            else if ("setMinimumHeight".equals(mName)) checks[4] = ok;
+                            else if ("setMinWidth".equals(mName)) checks[5] = ok;
+                            else checks[6] = ok;
+                        }
+                    }
+                }
+                return super.visitMethodInvocation(node, p);
+            }
+        }.scan(mt.getBody(), null);
+        String[] labels = {"✕ text", "contentDescription", "detachWindowsOnMain click", "minHeight>=40dp", "minimumHeight>=40dp", "minWidth>=40dp", "minimumWidth>=40dp"};
+        for (int i = 0; i < checks.length; i++) {
+            if (!checks[i]) {
+                throw new CheckFailure("ChaosGuideOverlayManager stop pill missing " + labels[i]);
+            }
+        }
+    }
+
+    private static boolean containsReceiverCall(Tree subtree, String recvName, String methodName) {
+        boolean[] found = new boolean[1];
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                if (node.getMethodSelect() instanceof MemberSelectTree) {
+                    MemberSelectTree ms = (MemberSelectTree) node.getMethodSelect();
+                    if (recvName.equals(treeName(unwrapParens(ms.getExpression())))
+                            && methodName.equals(ms.getIdentifier().toString())) {
+                        found[0] = true;
+                    }
+                }
+                return super.visitMethodInvocation(node, p);
+            }
+        }.scan(subtree, null);
+        return found[0];
+    }
+
+    private static void verifyDialogDismissControls(CompilationUnitTree cu) {
+        ClassTree ct = findUniqueTopLevelClass(cu, "MainActivity");
+        MethodTree builderHelper = findUniqueMethod(
+                ct,
+                "newThemedDialogBuilder",
+                Collections.singletonList(new String[]{"ThemePalette", "org.automatest.chaoscontrol.ThemePalette"}),
+                false);
+        MethodTree headerHelper = findUniqueMethod(
+                ct,
+                "buildDialogHeader",
+                List.of(
+                        new String[]{"Context", "android.content.Context"},
+                        new String[]{"String", "java.lang.String"},
+                        new String[]{"ThemePalette", "org.automatest.chaoscontrol.ThemePalette"},
+                        new String[]{"Runnable", "java.lang.Runnable"}),
+                false);
+        if (headerHelper.getBody() == null) {
+            throw new CheckFailure("MainActivity.buildDialogHeader has no body");
+        }
+        String onDismissParam = headerHelper.getParameters().get(3).getName().toString();
+        Set<String> minTouchVars = new HashSet<>();
+        boolean[] hdrChecks = new boolean[7];
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitVariable(VariableTree node, Void p) {
+                if (isIntType(node.getType()) && node.getInitializer() != null) {
+                    Double dpVal = minTouchDpArg(node.getInitializer(), "dp", 0);
+                    if (dpVal != null && dpVal >= 40.0) {
+                        minTouchVars.add(node.getName().toString());
+                    }
+                }
+                return super.visitVariable(node, p);
+            }
+
+            @Override
+            public Void visitAssignment(AssignmentTree node, Void p) {
+                String lhs = rootIdent(node.getVariable());
+                if (lhs != null) {
+                    minTouchVars.remove(lhs);
+                }
+                return super.visitAssignment(node, p);
+            }
+
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                if (node.getMethodSelect() instanceof MemberSelectTree) {
+                    MemberSelectTree ms = (MemberSelectTree) node.getMethodSelect();
+                    String recv = treeName(ms.getExpression());
+                    String mName = ms.getIdentifier().toString();
+                    List<? extends ExpressionTree> args = node.getArguments();
+                    if ("closeBtn".equals(recv) && args.size() == 1) {
+                        if ("setText".equals(mName)) {
+                            String txt = stringLiteralValue(args.get(0));
+                            hdrChecks[0] = txt != null && txt.startsWith("\u2715");
+                        } else if ("setContentDescription".equals(mName)) {
+                            String cd = stringLiteralValue(args.get(0));
+                            hdrChecks[1] = cd != null && !cd.trim().isEmpty();
+                        } else if ("setOnClickListener".equals(mName)) {
+                            hdrChecks[2] = containsReceiverCall(args.get(0), onDismissParam, "run");
+                        } else if ("setMinWidth".equals(mName) || "setMinimumWidth".equals(mName)
+                                || "setMinHeight".equals(mName) || "setMinimumHeight".equals(mName)) {
+                            String argName = treeName(unwrapParens(args.get(0)));
+                            Double dpVal = minTouchDpArg(args.get(0), "dp", 0);
+                            boolean ok = (argName != null && minTouchVars.contains(argName))
+                                    || (dpVal != null && dpVal >= 40.0);
+                            if ("setMinWidth".equals(mName)) hdrChecks[3] = ok;
+                            else if ("setMinimumWidth".equals(mName)) hdrChecks[4] = ok;
+                            else if ("setMinHeight".equals(mName)) hdrChecks[5] = ok;
+                            else hdrChecks[6] = ok;
+                        }
+                    }
+                }
+                return super.visitMethodInvocation(node, p);
+            }
+        }.scan(headerHelper.getBody(), null);
+        String[] hdrLabels = {"✕ text", "contentDescription", "onDismiss.run()", "minWidth>=40dp", "minimumWidth>=40dp", "minHeight>=40dp", "minimumHeight>=40dp"};
+        for (int i = 0; i < hdrChecks.length; i++) {
+            if (!hdrChecks[i]) {
+                throw new CheckFailure("MainActivity.buildDialogHeader closeBtn missing " + hdrLabels[i]);
+            }
+        }
+
+        int[] rawBuilderCount = new int[1];
+        int[] themedCallCount = new int[1];
+        for (Tree member : ct.getMembers()) {
+            if (!(member instanceof MethodTree)) {
+                continue;
+            }
+            MethodTree mt = (MethodTree) member;
+            if (mt.getBody() == null) {
+                continue;
+            }
+            Set<String> validHeaderVars = new HashSet<>();
+            new TreeScanner<Void, Void>() {
+                @Override
+                public Void visitNewClass(NewClassTree node, Void p) {
+                    if (typeMatches(node.getIdentifier(), "AlertDialog.Builder", "android.app.AlertDialog.Builder")) {
+                        rawBuilderCount[0]++;
+                        if (mt != builderHelper) {
+                            throw new CheckFailure("Raw AlertDialog.Builder outside newThemedDialogBuilder in " + mt.getName());
+                        }
+                    } else if (typeMatches(node.getIdentifier(), "Dialog", "android.app.Dialog")) {
+                        throw new CheckFailure("Raw Dialog disallowed in MainActivity." + mt.getName());
+                    }
+                    return super.visitNewClass(node, p);
+                }
+
+                @Override
+                public Void visitVariable(VariableTree node, Void p) {
+                    String n = node.getName().toString();
+                    ExpressionTree init = unwrapParens(node.getInitializer());
+                    if (init instanceof MethodInvocationTree) {
+                        MethodInvocationTree mi = (MethodInvocationTree) init;
+                        String sel = treeName(mi.getMethodSelect());
+                        if (("buildDialogHeader".equals(sel) || "this.buildDialogHeader".equals(sel))
+                                && mi.getArguments().size() == 4
+                                && containsMethodCall(mi.getArguments().get(3), "dismiss")) {
+                            validHeaderVars.add(n);
+                        } else if ("newThemedDialogBuilder".equals(sel) || "this.newThemedDialogBuilder".equals(sel)) {
+                            throw new CheckFailure(
+                                    "newThemedDialogBuilder() must be fluently chained with setCustomTitle() in " + mt.getName());
+                        } else {
+                            validHeaderVars.remove(n);
+                        }
+                    } else {
+                        validHeaderVars.remove(n);
+                    }
+                    return super.visitVariable(node, p);
+                }
+
+                @Override
+                public Void visitAssignment(AssignmentTree node, Void p) {
+                    String lhs = rootIdent(node.getVariable());
+                    if (lhs != null) {
+                        validHeaderVars.remove(lhs);
+                    }
+                    return super.visitAssignment(node, p);
+                }
+
+                @Override
+                public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                    String sel = treeName(node.getMethodSelect());
+                    if ("newThemedDialogBuilder".equals(sel) || "this.newThemedDialogBuilder".equals(sel)) {
+                        themedCallCount[0]++;
+                    }
+                    return super.visitMethodInvocation(node, p);
+                }
+            }.scan(mt.getBody(), null);
+
+            // Verify every newThemedDialogBuilder(...) fluent chain attaches a validated buildDialogHeader via setCustomTitle.
+            new TreeScanner<Void, Void>() {
+                @Override
+                public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                    String sel = treeName(node.getMethodSelect());
+                    if ("newThemedDialogBuilder".equals(sel) || "this.newThemedDialogBuilder".equals(sel)) {
+                        return null;
+                    }
+                    if (node.getMethodSelect() instanceof MemberSelectTree) {
+                        MemberSelectTree ms = (MemberSelectTree) node.getMethodSelect();
+                        if (isRootedInThemedBuilder(ms.getExpression())) {
+                            if (!chainHasValidatedCustomTitle(node, validHeaderVars)) {
+                                throw new CheckFailure(
+                                        "Dialog in MainActivity." + mt.getName()
+                                                + " missing setCustomTitle(<buildDialogHeader with dismiss>)");
+                            }
+                            return null;
+                        }
+                    }
+                    return super.visitMethodInvocation(node, p);
+                }
+            }.scan(mt.getBody(), null);
+        }
+        if (rawBuilderCount[0] != 1) {
+            throw new CheckFailure("Expected exactly 1 new AlertDialog.Builder() in MainActivity, found " + rawBuilderCount[0]);
+        }
+        if (themedCallCount[0] < 2) {
+            throw new CheckFailure("Expected >=2 newThemedDialogBuilder() calls in MainActivity, found " + themedCallCount[0]);
+        }
+    }
+
+    private static boolean isRootedInThemedBuilder(ExpressionTree expr) {
+        ExpressionTree cur = unwrapParens(expr);
+        while (cur instanceof MethodInvocationTree) {
+            MethodInvocationTree mi = (MethodInvocationTree) cur;
+            String sel = treeName(mi.getMethodSelect());
+            if ("newThemedDialogBuilder".equals(sel) || "this.newThemedDialogBuilder".equals(sel)) {
+                return true;
+            }
+            if (mi.getMethodSelect() instanceof MemberSelectTree) {
+                cur = unwrapParens(((MemberSelectTree) mi.getMethodSelect()).getExpression());
+            } else {
+                break;
+            }
+        }
+        return false;
+    }
+
+    private static boolean chainHasValidatedCustomTitle(MethodInvocationTree tip, Set<String> validHeaderVars) {
+        ExpressionTree cur = tip;
+        while (cur instanceof MethodInvocationTree) {
+            MethodInvocationTree mi = (MethodInvocationTree) cur;
+            if (mi.getMethodSelect() instanceof MemberSelectTree) {
+                MemberSelectTree ms = (MemberSelectTree) mi.getMethodSelect();
+                if ("setCustomTitle".equals(ms.getIdentifier().toString()) && mi.getArguments().size() == 1) {
+                    String argName = treeName(unwrapParens(mi.getArguments().get(0)));
+                    if (argName != null && validHeaderVars.contains(argName)) {
+                        return true;
+                    }
+                }
+                cur = unwrapParens(ms.getExpression());
+            } else {
+                break;
+            }
+        }
+        return false;
     }
 
     private static void runCheck(
@@ -1160,7 +1884,8 @@ public final class CaliberThemeAstCheck {
             StandardJavaFileManager fm,
             String palettePath,
             String guidePath,
-            String mainPath) throws IOException {
+            String mainPath,
+            String mirrorPath) throws IOException {
         if (palettePath != null) {
             try {
                 inspectPalette(parseFile(compiler, fm, Path.of(palettePath)));
@@ -1169,17 +1894,39 @@ public final class CaliberThemeAstCheck {
             }
         }
         if (guidePath != null) {
+            CompilationUnitTree guideCu = null;
             try {
-                String tok = verifyDarkStrokeMethod(
-                        parseFile(compiler, fm, Path.of(guidePath)),
-                        "ChaosGuideOverlayManager",
-                        "styleStopPill",
-                        "TextView",
-                        "android.widget.TextView",
-                        Set.of("hudLabelStroke"));
-                System.out.println("GUIDE_OK:" + tok);
+                guideCu = parseFile(compiler, fm, Path.of(guidePath));
             } catch (CheckFailure cf) {
                 System.out.println("GUIDE_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("GUIDE_TYPE_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("GUIDE_DISMISS_ERR:" + sanitizeMsg(cf.getMessage()));
+            }
+            if (guideCu != null) {
+                try {
+                    String tok = verifyDarkStrokeMethod(
+                            guideCu,
+                            "ChaosGuideOverlayManager",
+                            "styleStopPill",
+                            "TextView",
+                            "android.widget.TextView",
+                            Set.of("hudLabelStroke"));
+                    System.out.println("GUIDE_OK:" + tok);
+                } catch (CheckFailure cf) {
+                    System.out.println("GUIDE_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+                try {
+                    verifyTypographyScale(guideCu, "ChaosGuideOverlayManager", false, 0, 2);
+                    System.out.println("GUIDE_TYPE_OK:2");
+                } catch (CheckFailure cf) {
+                    System.out.println("GUIDE_TYPE_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+                try {
+                    verifyGuideDismissControl(guideCu);
+                    System.out.println("GUIDE_DISMISS_OK:1");
+                } catch (CheckFailure cf) {
+                    System.out.println("GUIDE_DISMISS_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
             }
         }
         if (mainPath != null) {
@@ -1189,6 +1936,9 @@ public final class CaliberThemeAstCheck {
             } catch (CheckFailure cf) {
                 System.out.println("MAIN_ERR:" + sanitizeMsg(cf.getMessage()));
                 System.out.println("SWITCH_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("MAIN_TYPE_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("MAIN_FRAME_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("MAIN_DISMISS_ERR:" + sanitizeMsg(cf.getMessage()));
             }
             if (mainCu != null) {
                 try {
@@ -1209,6 +1959,47 @@ public final class CaliberThemeAstCheck {
                 } catch (CheckFailure cf) {
                     System.out.println("SWITCH_ERR:" + sanitizeMsg(cf.getMessage()));
                 }
+                try {
+                    verifyTypographyScale(mainCu, "MainActivity", true, 24, 14);
+                    System.out.println("MAIN_TYPE_OK:3");
+                } catch (CheckFailure cf) {
+                    System.out.println("MAIN_TYPE_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+                try {
+                    verifyNeutralFraming(mainCu, "MainActivity", true);
+                    System.out.println("MAIN_FRAME_OK:1");
+                } catch (CheckFailure cf) {
+                    System.out.println("MAIN_FRAME_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+                try {
+                    verifyDialogDismissControls(mainCu);
+                    System.out.println("MAIN_DISMISS_OK:2");
+                } catch (CheckFailure cf) {
+                    System.out.println("MAIN_DISMISS_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+            }
+        }
+        if (mirrorPath != null) {
+            CompilationUnitTree mirrorCu = null;
+            try {
+                mirrorCu = parseFile(compiler, fm, Path.of(mirrorPath));
+            } catch (CheckFailure cf) {
+                System.out.println("MIRROR_TYPE_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("MIRROR_FRAME_ERR:" + sanitizeMsg(cf.getMessage()));
+            }
+            if (mirrorCu != null) {
+                try {
+                    verifyTypographyScale(mirrorCu, "LiveScreenMirrorActivity", false, 0, 3);
+                    System.out.println("MIRROR_TYPE_OK:3");
+                } catch (CheckFailure cf) {
+                    System.out.println("MIRROR_TYPE_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
+                try {
+                    verifyNeutralFraming(mirrorCu, "LiveScreenMirrorActivity", false);
+                    System.out.println("MIRROR_FRAME_OK:1");
+                } catch (CheckFailure cf) {
+                    System.out.println("MIRROR_FRAME_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
             }
         }
     }
@@ -1220,6 +2011,7 @@ public final class CaliberThemeAstCheck {
         String palettePath = null;
         String guidePath = null;
         String mainPath = null;
+        String mirrorPath = null;
         Base64.Decoder dec = b64Paths ? Base64.getDecoder() : null;
         for (int i = 0; i < parts.length; i += 2) {
             String rawVal = parts[i + 1];
@@ -1248,11 +2040,16 @@ public final class CaliberThemeAstCheck {
                     return null;
                 }
                 mainPath = val;
+            } else if ("--mirror".equals(parts[i])) {
+                if (mirrorPath != null) {
+                    return null;
+                }
+                mirrorPath = val;
             } else {
                 return null;
             }
         }
-        return new String[]{palettePath, guidePath, mainPath};
+        return new String[]{palettePath, guidePath, mainPath, mirrorPath};
     }
 
     public static void main(String[] args) throws Exception {
@@ -1281,7 +2078,7 @@ public final class CaliberThemeAstCheck {
                         System.out.flush();
                         continue;
                     }
-                    runCheck(compiler, fm, spec[0], spec[1], spec[2]);
+                    runCheck(compiler, fm, spec[0], spec[1], spec[2], spec[3]);
                     System.out.println("END");
                     System.out.flush();
                 }
@@ -1290,11 +2087,11 @@ public final class CaliberThemeAstCheck {
         }
         String[] spec = parseSpec(args, false);
         if (spec == null) {
-            System.err.println("Invalid arguments: expected unique pairs of --palette|--guide|--main <path> or --batch");
+            System.err.println("Invalid arguments: expected unique pairs of --palette|--guide|--main|--mirror <path> or --batch");
             System.exit(2);
         }
         try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, Locale.ROOT, StandardCharsets.UTF_8)) {
-            runCheck(compiler, fm, spec[0], spec[1], spec[2]);
+            runCheck(compiler, fm, spec[0], spec[1], spec[2], spec[3]);
         }
     }
 }
@@ -1487,9 +2284,15 @@ def _run_ast_check(
     tp_path: Path | None,
     gm_path: Path | None,
     ma_path: Path | None,
+    mr_path: Path | None = None,
 ) -> tuple[dict[str, list[str]], str]:
     tokens: list[str] = []
-    for flag, path in (("--palette", tp_path), ("--guide", gm_path), ("--main", ma_path)):
+    for flag, path in (
+        ("--palette", tp_path),
+        ("--guide", gm_path),
+        ("--main", ma_path),
+        ("--mirror", mr_path),
+    ):
         if path is not None:
             encoded = base64.b64encode(str(path).encode("utf-8")).decode("ascii")
             tokens.extend([flag, encoded])
@@ -1616,11 +2419,13 @@ def check_repo(repo_root: Path) -> list[str]:
     tp_path = pkg_dir / "ThemePalette.java"
     gm_path = pkg_dir / "ChaosGuideOverlayManager.java"
     ma_path = pkg_dir / "MainActivity.java"
+    mr_path = pkg_dir / "LiveScreenMirrorActivity.java"
 
     ast_res, ast_err = _run_ast_check(
         tp_path=tp_path if tp_path.is_file() else None,
         gm_path=gm_path if gm_path.is_file() else None,
         ma_path=ma_path if ma_path.is_file() else None,
+        mr_path=mr_path if mr_path.is_file() else None,
     )
     if ast_err:
         errs.append(ast_err)
@@ -1737,6 +2542,12 @@ def check_repo(repo_root: Path) -> list[str]:
                     "ChaosGuideOverlayManager.styleStopPill() must frame dark Stop Guide pill with "
                     f"pal.hudLabelStroke (dark accentPrimary/hudPillBg < 3.0:1): {detail}"
                 )
+        if not ast_err and (ast_res.get("GUIDE_TYPE_ERR") or ast_res.get("GUIDE_TYPE_OK") != ["2"]):
+            detail = "; ".join(ast_res.get("GUIDE_TYPE_ERR", [])) or "AST check did not confirm 3-size typography"
+            errs.append(f"ChaosGuideOverlayManager typography gate failed: {detail}")
+        if not ast_err and (ast_res.get("GUIDE_DISMISS_ERR") or ast_res.get("GUIDE_DISMISS_OK") != ["1"]):
+            detail = "; ".join(ast_res.get("GUIDE_DISMISS_ERR", [])) or "AST check did not confirm dismiss control"
+            errs.append(f"ChaosGuideOverlayManager dismiss control gate failed: {detail}")
 
     gh_path = repo_root / "desktop-agent/guide_hud.py"
     if gh_path.is_file():
@@ -1830,6 +2641,15 @@ def check_repo(repo_root: Path) -> list[str]:
         if not ast_err and (ast_res.get("SWITCH_ERR") or ast_res.get("SWITCH_OK") != ["4"]):
             detail = "; ".join(ast_res.get("SWITCH_ERR", [])) or "AST check did not confirm Switch styling"
             errs.append(f"MainActivity.styleSwitch()/applyThemeInPlace() failed Switch AST check: {detail}")
+        if not ast_err and (ast_res.get("MAIN_TYPE_ERR") or ast_res.get("MAIN_TYPE_OK") != ["3"]):
+            detail = "; ".join(ast_res.get("MAIN_TYPE_ERR", [])) or "AST check did not confirm 3-size typography"
+            errs.append(f"MainActivity typography gate failed: {detail}")
+        if not ast_err and (ast_res.get("MAIN_FRAME_ERR") or ast_res.get("MAIN_FRAME_OK") != ["1"]):
+            detail = "; ".join(ast_res.get("MAIN_FRAME_ERR", [])) or "AST check did not confirm neutral framing"
+            errs.append(f"MainActivity neutral framing gate failed: {detail}")
+        if not ast_err and (ast_res.get("MAIN_DISMISS_ERR") or ast_res.get("MAIN_DISMISS_OK") != ["2"]):
+            detail = "; ".join(ast_res.get("MAIN_DISMISS_ERR", [])) or "AST check did not confirm dialog dismiss controls"
+            errs.append(f"MainActivity dialog dismiss control gate failed: {detail}")
         dark_pal = palettes.get("dark")
         if not ast_err and dark_pal and (
             _contrast(dark_pal["accentPrimary"], dark_pal["bgCard"]) < 3.0
@@ -1856,6 +2676,16 @@ def check_repo(repo_root: Path) -> list[str]:
                             f"WCAG contrast fail for dark.stylePrimaryButtonStroke/{bg_key}: "
                             f"{tok_hex} on {dark_pal[bg_key]} = {ratio:.2f}:1 < 3.0:1"
                         )
+
+    if not mr_path.is_file():
+        errs.append("Missing required UI file: android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java")
+    elif not ast_err:
+        if ast_res.get("MIRROR_TYPE_ERR") or ast_res.get("MIRROR_TYPE_OK") != ["3"]:
+            detail = "; ".join(ast_res.get("MIRROR_TYPE_ERR", [])) or "AST check did not confirm 3-size typography"
+            errs.append(f"LiveScreenMirrorActivity typography gate failed: {detail}")
+        if ast_res.get("MIRROR_FRAME_ERR") or ast_res.get("MIRROR_FRAME_OK") != ["1"]:
+            detail = "; ".join(ast_res.get("MIRROR_FRAME_ERR", [])) or "AST check did not confirm neutral framing"
+            errs.append(f"LiveScreenMirrorActivity neutral framing gate failed: {detail}")
 
     return errs
 

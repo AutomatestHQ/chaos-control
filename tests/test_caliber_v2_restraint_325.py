@@ -16,12 +16,14 @@ class CaliberV2Restraint325Tests(unittest.TestCase):
     def test_main_activity_chrome_typography_uses_3_size_scale(self) -> None:
         src = (JAVA_DIR / "MainActivity.java").read_text(encoding="utf-8")
 
+        total_make_text_sites = len(re.findall(r"(?<![A-Za-z0-9_.])makeText\(", src)) - 1  # exclude def
         make_text_calls = re.findall(
-            r"(?<![A-Za-z0-9_.])makeText\(([^;]+?),\s*([0-9]+(?:\.[0-9]+)?)f?,\s*(?:true|false)\s*,\s*(?:true|false)\s*\)",
+            r"(?<![A-Za-z0-9_.])makeText\(((?:(?!makeText\().)*?),\s*([0-9]+(?:\.[0-9]+)?)f?,\s*(?:true|false)\s*,\s*(?:true|false)\s*\)",
             src,
             flags=re.S,
         )
-        self.assertGreaterEqual(len(make_text_calls), 12)
+        self.assertEqual(len(make_text_calls), total_make_text_sites, "Unparsed makeText() call site")
+        self.assertGreaterEqual(len(make_text_calls), 24)
         for text_arg, size_str in make_text_calls:
             size = float(size_str)
             if '"Chaos Control"' in text_arg:
