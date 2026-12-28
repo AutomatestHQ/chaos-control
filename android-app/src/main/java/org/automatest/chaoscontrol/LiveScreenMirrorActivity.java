@@ -16,6 +16,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -24,6 +25,9 @@ import android.widget.TextView;
 import org.json.JSONObject;
 
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Live E2EE remote screen mirroring & interactive touch/pointer control viewer (#308).
@@ -37,15 +41,20 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     static final String EXTRA_TARGET_PLATFORM = "target_platform";
     static final String EXTRA_TRANSPORT = "transport";
 
+    private static final int MAX_FRAME_B64_CHARS = 2 * 1024 * 1024;
+    private static final int MAX_DECODE_DIM = 1920;
+
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService decodeExec = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean decodeInFlight = new AtomicBoolean(false);
     private String targetDeviceId = "";
     private String targetNickname = "remote";
     private String targetPlatform = "desktop";
     private String transportLabel = "WSS";
     private long generationEpoch = 1L;
     private int currentFps = 0;
-    private long lastFrameAtMs = 0L;
     private long lastLatencyMs = 0L;
+    private boolean latencyFromTimestamp = false;
     private boolean streamingActive = false;
 
     private LinearLayout rootLayout;
@@ -58,6 +67,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getWindow() != null) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
         if (getIntent() != null) {
             targetDeviceId = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_DEVICE_ID), "desktop");
             targetNickname = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_NICKNAME), targetDeviceId);
@@ -82,6 +94,12 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendStreamStop(false);
         }
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        decodeExec.shutdownNow();
+        super.onDestroy();
     }
 
     private void buildUi() {
@@ -215,23 +233,66 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     @Override
     public void onStreamMessage(JSONObject msg) {
         if (msg == null) return;
+        final String msgType = msg.optString("type", "");
+        final JSONObject payload = msg.optJSONObject("payload");
+        final JSONObject src = payload != null ? payload : msg;
+        final String b64 = src.optString("jpeg_base64", src.optString("frame_b64", ""));
+
+        if (!b64.isEmpty() && b64.length() <= MAX_FRAME_B64_CHARS && decodeInFlight.compareAndSet(false, true)) {
+            try {
+                decodeExec.execute(() -> {
+                    try {
+                        byte[] raw = Base64.decode(b64, Base64.DEFAULT);
+                        BitmapFactory.Options bounds = new BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
+                        int sample = 1;
+                        while (bounds.outWidth / sample > MAX_DECODE_DIM || bounds.outHeight / sample > MAX_DECODE_DIM) {
+                            sample *= 2;
+                        }
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inSampleSize = sample;
+                        Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+                        if (bmp != null) {
+                            uiHandler.post(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    frameView.setImageBitmap(bmp);
+                                } else {
+                                    bmp.recycle();
+                                }
+                            });
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        decodeInFlight.set(false);
+                    }
+                });
+            } catch (Throwable ignored) {
+                decodeInFlight.set(false);
+            }
+        }
+
         uiHandler.post(() -> {
             if (isFinishing() || isDestroyed()) return;
-            JSONObject payload = msg.optJSONObject("payload");
-            JSONObject src = payload != null ? payload : msg;
-            long epoch = src.optLong("generation_epoch", generationEpoch);
-            if (epoch > 0) {
-                generationEpoch = epoch;
-            }
             String errCode = src.optString("error_code", "");
             String state = src.optString("state", "");
+            String msgHost = src.optString("host_device_id", msg.optString("src_device_id", ""));
+            boolean isVerifiedControlMsg = "stream.status".equals(msgType)
+                    && (msgHost.isEmpty() || msgHost.equals(targetDeviceId) || msgHost.equals(targetNickname));
+            if (isVerifiedControlMsg && (src.optBoolean("ok", false) || "USER_TAKEOVER_EPOCH_REVOKED".equals(errCode))) {
+                long epoch = src.optLong("generation_epoch", -1L);
+                if (epoch > 0L) {
+                    generationEpoch = epoch;
+                }
+            }
             int fps = src.optInt("target_fps", currentFps);
             currentFps = fps;
-            long now = System.currentTimeMillis();
-            if (lastFrameAtMs > 0L) {
-                lastLatencyMs = Math.max(1L, Math.min(9999L, now - lastFrameAtMs));
+            long sentAtMs = src.optLong("sent_at_ms", src.optLong("updated_at_ms", 0L));
+            if (sentAtMs > 0L) {
+                long delta = System.currentTimeMillis() - sentAtMs;
+                lastLatencyMs = Math.max(0L, Math.min(9999L, delta));
+                latencyFromTimestamp = true;
             }
-            lastFrameAtMs = now;
 
             if ("USER_TAKEOVER_EPOCH_REVOKED".equals(errCode)) {
                 statusBannerView.setText("Control revoked by local user takeover (epoch " + generationEpoch + ").");
@@ -245,19 +306,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") — tap canvas to control.");
             }
 
-            String b64 = src.optString("jpeg_base64", src.optString("frame_b64", ""));
-            if (!b64.isEmpty()) {
-                try {
-                    byte[] raw = Base64.decode(b64, Base64.DEFAULT);
-                    Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
-                    if (bmp != null) {
-                        frameView.setImageBitmap(bmp);
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
+            String latLabel = latencyFromTimestamp ? (lastLatencyMs + "ms") : "--";
             telemetryPill.setText(String.format(
-                    Locale.US, "%d fps • %s • %dms", currentFps, transportLabel, lastLatencyMs));
+                    Locale.US, "%d fps • %s • %s", currentFps, transportLabel, latLabel));
         });
     }
 

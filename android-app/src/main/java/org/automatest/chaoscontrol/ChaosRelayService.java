@@ -53,9 +53,33 @@ public final class ChaosRelayService extends Service {
 
     private static volatile StreamListener activeStreamListener = null;
     private static volatile Rfc6455TlsWebSocket activeSocketRef = null;
+    private static final Object STREAM_TX_LOCK = new Object();
+    private static ExecutorService streamTxExec = null;
 
     static void setStreamListener(StreamListener listener) {
         activeStreamListener = listener;
+    }
+
+    private static ExecutorService getOrCreateStreamTxExecutor() {
+        synchronized (STREAM_TX_LOCK) {
+            if (streamTxExec == null || streamTxExec.isShutdown() || streamTxExec.isTerminated()) {
+                streamTxExec = Executors.newSingleThreadExecutor(r -> {
+                    Thread t = new Thread(r, "chaoscontrol-stream-tx");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            return streamTxExec;
+        }
+    }
+
+    private static void shutdownStreamTxExecutor() {
+        synchronized (STREAM_TX_LOCK) {
+            if (streamTxExec != null) {
+                streamTxExec.shutdownNow();
+                streamTxExec = null;
+            }
+        }
     }
 
     static boolean sendStreamMessageAsync(JSONObject msg) {
@@ -63,13 +87,17 @@ public final class ChaosRelayService extends Service {
         if (ws == null || msg == null) {
             return false;
         }
-        new Thread(() -> {
-            try {
-                ws.sendText(msg.toString());
-            } catch (Throwable ignored) {
-            }
-        }, "chaoscontrol-stream-tx").start();
-        return true;
+        try {
+            getOrCreateStreamTxExecutor().execute(() -> {
+                try {
+                    ws.sendText(msg.toString());
+                } catch (Throwable ignored) {
+                }
+            });
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static String buildRelayWsUrl(String rawUrl, String nickname, boolean sendReconnect)
@@ -479,22 +507,36 @@ public final class ChaosRelayService extends Service {
                 if (listener != null) {
                     listener.onStreamMessage(msg);
                 }
-                if (!"stream.status".equals(type)) {
-                    final JSONObject streamMsg = msg;
-                    rpcPool.execute(() -> {
-                        try {
-                            JSONObject rpc = new JSONObject(streamMsg.toString());
-                            rpc.put("cmd", type);
-                            JSONObject res = mgr.executeRpc(rpc);
-                            JSONObject reply = new JSONObject()
-                                    .put("type", "stream.frame".equals(type) ? "stream.frame" : "stream.status")
-                                    .put("src_device_id", cfg.deviceNickname())
-                                    .put("dst_device_id", streamMsg.optString("src_device_id", ""))
-                                    .put("payload", res);
-                            ws.sendText(reply.toString());
-                        } catch (Throwable ignored) {
-                        }
-                    });
+                // Never echo stream.frame or stream.status back to the relay; only handle host control
+                // commands targeted explicitly at this device, authenticated via ChaosEnvelopeVerifier.
+                if ("stream.start".equals(type) || "stream.stop".equals(type) || "stream.input".equals(type)) {
+                    String localNick = cfg.deviceNickname();
+                    String localSpki = cfg.deviceSpkiSha256();
+                    String hostTarget = msg.optString("host_device_id", msg.optString("dst_device_id", "")).trim();
+                    boolean targetedAtSelf = !hostTarget.isEmpty()
+                            && (hostTarget.equals(localNick)
+                                    || hostTarget.equals("mobile")
+                                    || hostTarget.equals("slot:mobile:" + localNick)
+                                    || (!localSpki.isEmpty() && hostTarget.contains(localSpki.substring(0, Math.min(12, localSpki.length())))));
+                    if (targetedAtSelf) {
+                        final JSONObject streamMsg = msg;
+                        rpcPool.execute(() -> {
+                            try {
+                                JSONObject payloadToVerify = streamMsg.has("chaos_envelope_v3")
+                                        ? streamMsg
+                                        : new JSONObject(streamMsg.toString()).put("cmd", type);
+                                JSONObject res = dispatchAuthenticatedPayload(mgr, payloadToVerify);
+                                JSONObject reply = new JSONObject()
+                                        .put("type", "stream.status")
+                                        .put("src_device_id", localNick)
+                                        .put("dst_device_id", streamMsg.optString("src_device_id", ""))
+                                        .put("host_device_id", hostTarget)
+                                        .put("payload", res);
+                                sendStreamMessageAsync(reply);
+                            } catch (Throwable ignored) {
+                            }
+                        });
+                    }
                 }
             } else if ("rpc".equals(type)) {
                 final String reqId = msg.getString("id");
@@ -1137,6 +1179,8 @@ public final class ChaosRelayService extends Service {
     }
 
     private void stopEverything() {
+        activeSocketRef = null;
+        shutdownStreamTxExecutor();
         applyStopPlan(reconnectState.onStopEverything());
     }
 
@@ -1241,6 +1285,7 @@ public final class ChaosRelayService extends Service {
     public void onDestroy() {
         screenWakePolicy.onDestroy();
         stopEverything();
+        shutdownStreamTxExecutor();
         rpcPool.shutdownNow();
         heartbeatExec.shutdownNow();
         super.onDestroy();

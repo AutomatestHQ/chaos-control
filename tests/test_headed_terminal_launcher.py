@@ -212,6 +212,110 @@ class HeadedTerminalLauncherTests(unittest.TestCase):
         snap = bridge.readiness_snapshot()
         self.assertEqual(snap["local_host_terminal"]["preferred_uri"], "chaosterm://local")
 
+    def test_adv_r1_delimiters_hash_tmux_metachars_systemd_and_deeplink_escaping(self) -> None:
+        # 1. -- option delimiter on kitty, wt.exe, and tmux new-session
+        kitty_cmd = build_emulator_argv(emulator="kitty", inner_argv=["-e", "python3"], title="Dev", cwd="/tmp")
+        self.assertIn("--", kitty_cmd)
+        self.assertEqual(kitty_cmd[kitty_cmd.index("--") + 1 :], ["-e", "python3"])
+
+        wt_cmd = build_emulator_argv(emulator="wt.exe", inner_argv=["--evil", "pwsh"], title="Dev", cwd="C:\\work")
+        self.assertIn("--", wt_cmd)
+        self.assertEqual(wt_cmd[wt_cmd.index("--") + 1 :], ["--evil", "pwsh"])
+
+        # 2. Windows powershell.exe and cmd.exe reject shell metacharacters
+        for emu in ("powershell.exe", "cmd.exe"):
+            for bad_arg in ("foo; calc", "a|b", "a&b", "$env:PATH", "`id`", "%COMSPEC%"):
+                with self.assertRaises(HeadedTerminalError) as ctx:
+                    build_emulator_argv(emulator=emu, inner_argv=["echo", bad_arg])
+                self.assertEqual(ctx.exception.code, "SHELL_METACHAR_FORBIDDEN")
+
+        # 3. Forbidden unit-control binaries rejected inside shell -c args and initial_input/send_input
+        for bad_argv in (
+            ["/bin/sh", "-c", "systemctl restart chaos-control-relay.service"],
+            ["bash", "-lc", "service ssh stop"],
+            ["launchctl", "unload", "com.example.plist"],
+        ):
+            with self.assertRaises(HeadedTerminalError) as ctx:
+                validate_scoped_argv(bad_argv)
+            self.assertEqual(ctx.exception.code, "FORBIDDEN_BINARY")
+
+        # 4. Hash-suffixed tmux session names prevent collisions for a-b / a.b / a:b + -- in tmux new-session
+        launcher = HeadedTerminalLauncher(
+            which_fn=lambda b: "/usr/bin/" + b if b in ("alacritty", "tmux") else None,
+            process_runner=lambda a, c, m: {"pid": 101, "output": "ok\n", "ready": True},
+            os_name="linux",
+        )
+        t_names = set()
+        for sid in ("a-b", "a.b", "a:b"):
+            res = launcher.launch_headed(session_id=sid, argv=["python3"], title="Bad\nTitle")
+            self.assertTrue(res["ok"])
+            sess = res["session"]
+            self.assertEqual(sess["title"], "ChaosTerminal")
+            self.assertIn("--", sess["launch_argv"])
+            t_names.add(sess["tmux_session"])
+        self.assertEqual(len(t_names), 3)
+
+        # Reject forbidden unit-control text in send_input & initial_input
+        bad_send = launcher.dispatch("terminal.send", {"session_id": "a-b", "text": "systemctl stop foo", "generation_epoch": 1})
+        self.assertFalse(bad_send["ok"])
+        self.assertEqual(bad_send["error_code"], "FORBIDDEN_SYSTEMD_MUTATION")
+
+        bad_init = launcher.dispatch("terminal.launch_headed", {"session_id": "init-bad", "argv": ["python3"], "initial_input": "reboot now"})
+        self.assertFalse(bad_init["ok"])
+        self.assertEqual(bad_init["error_code"], "FORBIDDEN_SYSTEMD_MUTATION")
+
+        # 5. Strict bool/int parsing in dispatch
+        self.assertFalse(launcher.dispatch("terminal.launch_headed", {"argv": ["python3"], "spawn": "false"})["ok"])
+        self.assertFalse(launcher.dispatch("terminal.send", {"session_id": "a-b", "text": "hi", "append_newline": "false"})["ok"])
+        self.assertFalse(launcher.dispatch("terminal.capture", {"session_id": "a-b", "max_lines": True})["ok"])
+        self.assertFalse(launcher.dispatch("terminal.capture", {"session_id": "a-b", "max_lines": "10"})["ok"])
+
+        # 6. Cleanup on initial_input failure
+        def _fail_on_send(argv, cwd, meta):
+            if meta["action"] == "send":
+                raise HeadedTerminalError("SEND_BOOM", "boom")
+            return {"pid": 555, "output": "ok\n", "ready": True}
+
+        fail_launcher = HeadedTerminalLauncher(
+            which_fn=lambda b: None,
+            process_runner=_fail_on_send,
+            os_name="linux",
+        )
+        res_fail = fail_launcher.dispatch(
+            "terminal.launch_headed",
+            {"session_id": "cleanup-1", "argv": ["python3"], "initial_input": "echo hi"},
+        )
+        self.assertFalse(res_fail["ok"])
+        st_after = fail_launcher.get_state("cleanup-1")
+        self.assertEqual(st_after["session"]["state"], "closed")
+
+        # 7. iOS deep-link query injection rejection & percent-encoding (#P1-8)
+        spki = "cd" * 32
+        for bad_dev in ("dev1&admin=1", "dev1#frag", "dev 1", "dev/1"):
+            with self.assertRaises(ValueError):
+                build_ios_local_host_terminal_contract(
+                    chaosterm_installed=True,
+                    target_peer_device_id=bad_dev,
+                    target_peer_nickname="workstation",
+                    target_peer_spki_sha256=spki,
+                )
+        for bad_nick in ("work&x=1", "BadUpper", "nick space"):
+            with self.assertRaises(ValueError):
+                build_ios_local_host_terminal_contract(
+                    chaosterm_installed=True,
+                    target_peer_device_id="dev-linux-1234",
+                    target_peer_nickname=bad_nick,
+                    target_peer_spki_sha256=spki,
+                )
+        encoded = build_ios_local_host_terminal_contract(
+            chaosterm_installed=True,
+            target_peer_device_id="slot:desktop:box1",
+            target_peer_nickname="workstation",
+            target_peer_spki_sha256=spki,
+            generation_epoch=4,
+        )
+        self.assertIn("device_id=slot%3Adesktop%3Abox1", encoded.remote_connect_uri or "")
+
 
 if __name__ == "__main__":
     unittest.main()

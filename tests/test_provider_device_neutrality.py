@@ -80,6 +80,61 @@ class ProviderDeviceNeutralityTests(unittest.TestCase):
             errs = self.mod.audit_neutrality(root)
             self.assertEqual(errs, [], f"Narrow allowed exceptions falsely flagged: {errs}")
 
+    def test_blocks_line_level_bypass_camelcase_devices_and_strict_surfaces(self) -> None:
+        # 1. Line-level bypass MUST fail: allowed span + disallowed token on the same line
+        with tempfile.TemporaryDirectory(prefix="cc_neut_line_") as td:
+            root = Path(td)
+            (root / "bypass.py").write_text(
+                f'x = "com.{"goo"}gle.gson.Gson" + "_{"gem"}ini_branding"\n',
+                encoding="utf-8",
+            )
+            errs = self.mod.audit_neutrality(root)
+            self.assertTrue(errs, "Same-line allowed span must NOT exempt disallowed provider token")
+
+        # 2. CamelCase personal device names caught, while ordinary English words are allowed
+        camel_bad = [
+            "r" + "ogRelay",
+            "my" + "R" + "og",
+            "my" + "S" + "25",
+            "s" + "25Ultra",
+            "Zeph" + "yrusG14",
+        ]
+        for ident in camel_bad:
+            with tempfile.TemporaryDirectory(prefix="cc_neut_camel_") as td:
+                root = Path(td)
+                (root / "ident.py").write_text(f"{ident} = 1\n", encoding="utf-8")
+                errs = self.mod.audit_neutrality(root)
+                self.assertTrue(errs, f"Expected camelCase personal device identifier {ident!r} to fail")
+
+        with tempfile.TemporaryDirectory(prefix="cc_neut_english_") as td:
+            root = Path(td)
+            (root / "english.py").write_text(
+                'x = "program progress ProgressBar surrogate prerogative frog"\n',
+                encoding="utf-8",
+            )
+            errs = self.mod.audit_neutrality(root)
+            self.assertEqual(errs, [], f"Ordinary English words falsely flagged: {errs}")
+
+        # 3. Former whole-file multi-provider file rejects arbitrary disallowed provider branding
+        with tempfile.TemporaryDirectory(prefix="cc_neut_readme_") as td:
+            root = Path(td)
+            (root / "README.md").write_text(
+                f'Custom {"gem"}ini_internal_widget branding\n',
+                encoding="utf-8",
+            )
+            errs = self.mod.audit_neutrality(root)
+            self.assertTrue(errs, "README.md must not have a whole-file bypass")
+
+        # 4. Newly added strict-neutral paths reject disallowed tokens
+        with tempfile.TemporaryDirectory(prefix="cc_neut_strict_") as td:
+            root = Path(td)
+            (root / "mcp_server.py").write_text(
+                f'BRAND = "{"gem"}ini_mcp"\n',
+                encoding="utf-8",
+            )
+            errs = self.mod.audit_neutrality(root)
+            self.assertTrue(any("strict-neutral" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

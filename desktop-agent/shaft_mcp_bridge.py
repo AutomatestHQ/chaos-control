@@ -6912,8 +6912,44 @@ class DesktopBatchExecutor:
                 wayland_restore_token_sealed=True,
             )
             pipeline = bridge_mod.negotiate_desktop_pipeline(env)
-            viewer = str(step.get("viewer_device_id") or "viewer")
-            req_ctrl = bool(step.get("request_control", True))
+            raw_viewer = step.get("viewer_device_id") if step.get("viewer_device_id") is not None else step.get("src_device_id")
+            viewer = raw_viewer.strip() if isinstance(raw_viewer, str) else ""
+            if not viewer:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "INVALID_VIEWER_ID",
+                    "error": "Non-empty viewer_device_id required",
+                }
+            raw_req_ctrl = step.get("request_control", True)
+            if not isinstance(raw_req_ctrl, bool):
+                return {"ok": False, "cmd": cmd, "error_code": "INVALID_PARAM", "error": "request_control must be bool"}
+            req_ctrl = raw_req_ctrl
+            raw_fps = step.get("requested_fps", 30)
+            if raw_fps is None:
+                req_fps = 30
+            elif isinstance(raw_fps, bool) or not isinstance(raw_fps, int) or raw_fps not in (0, 30, 60, 90, 120):
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "ERR_UNSUPPORTED_FPS",
+                    "error": f"requested_fps must be an integer in (0, 30, 60, 90, 120), got {raw_fps!r}",
+                }
+            else:
+                req_fps = raw_fps
+            if req_ctrl:
+                has_preauth = (
+                    step.get("session_leased") is True
+                    or step.get("batch_preauthorized") is True
+                    or isinstance(step.get("campaign_lease"), dict)
+                )
+                if not has_preauth:
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                        "error": "mirror.start with request_control=True requires verified CampaignApprovalLease or pre-authorization",
+                    }
             if req_ctrl and ctrl["active_writer"] is not None and ctrl["active_writer"] != viewer:
                 return {
                     "ok": False,
@@ -6926,13 +6962,13 @@ class DesktopBatchExecutor:
                 ctrl["active_writer"] = viewer
                 arbiter.generation_epoch = int(epoch_guard.current())
                 arbiter.remote_control_active = True
-            ctrl["active"] = True
-            ctrl["fps"] = int(step.get("requested_fps") or 30)
+            ctrl["active"] = req_fps > 0
+            ctrl["fps"] = req_fps
             ctrl["pipeline"] = pipeline
             return {
                 "ok": True,
                 "cmd": cmd,
-                "state": "STREAMING_ZERO_BFRAME",
+                "state": "STREAMING_ZERO_BFRAME" if req_fps > 0 else "IDLE_LINK_REST",
                 "target_fps": ctrl["fps"],
                 "active_writer_device_id": ctrl["active_writer"],
                 "generation_epoch": int(epoch_guard.current()),
@@ -6992,21 +7028,36 @@ class DesktopBatchExecutor:
             }
 
         if action == "input":
-            sender = str(step.get("sender_device_id") or ctrl["active_writer"] or "")
-            if ctrl["active_writer"] is not None and sender != ctrl["active_writer"]:
+            raw_sender = step.get("sender_device_id") if step.get("sender_device_id") is not None else step.get("src_device_id")
+            sender = raw_sender.strip() if isinstance(raw_sender, str) else ""
+            if not sender:
                 return {
                     "ok": False,
                     "cmd": cmd,
                     "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
-                    "error": f"{sender!r} does not hold control lock",
+                    "error": "Non-empty sender_device_id required",
                 }
             ev_epoch = step.get("generation_epoch")
-            if ev_epoch is not None and (isinstance(ev_epoch, bool) or int(ev_epoch) != int(epoch_guard.current())):
+            if isinstance(ev_epoch, bool) or not isinstance(ev_epoch, int) or ev_epoch != int(epoch_guard.current()):
                 return {
                     "ok": False,
                     "cmd": cmd,
                     "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
-                    "error": "Input generation_epoch revoked by local takeover",
+                    "error": "Input requires strict-int generation_epoch matching active epoch",
+                }
+            if ctrl["active_writer"] is None or sender != ctrl["active_writer"]:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                    "error": f"{sender!r} does not hold active control lock",
+                }
+            if not arbiter.remote_control_active:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
+                    "error": "Remote control revoked by physical takeover",
                 }
             try:
                 disp = str(step.get("display_id") or "display-0")

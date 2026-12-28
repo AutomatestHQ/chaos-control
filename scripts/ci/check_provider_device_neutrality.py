@@ -31,16 +31,26 @@ IGNORED_WALK_DIRS = {
 
 # Built via concatenation so this scanner never self-matches.
 _DEV_TOK_1 = "s" + "25"
+_DEV_TOK_1_U = "S" + "25"
 _DEV_TOK_2 = "sm-s" + "9"
 _DEV_TOK_3 = "r" + "og"
+_DEV_TOK_3_CAP = "R" + "og"
+_DEV_TOK_3_UP = "R" + "OG"
 _DEV_TOK_4 = "ga" + "401"
 _DEV_TOK_5 = "zeph" + "yrus"
 _PROV_TOK_1 = "gem" + "ini"
 _PROV_TOK_2 = "goo" + "gle"
 
+# Matches standalone AND camelCase-embedded personal device identifiers without false-positiving
+# on ordinary English words containing the 3-letter substring (e.g. "program", "progress", "surrogate").
 PERSONAL_DEVICE_RE = re.compile(
-    rf"(?<![A-Za-z0-9])(?:{_DEV_TOK_1}|{_DEV_TOK_2}[0-9a-z]*|{_DEV_TOK_3}|{_DEV_TOK_4}[0-9a-z]*|{_DEV_TOK_5})(?![A-Za-z0-9])",
-    re.IGNORECASE,
+    rf"(?:"
+    rf"(?i:{_DEV_TOK_2}[0-9a-z]*|{_DEV_TOK_4}[0-9a-z]*|{_DEV_TOK_5})"
+    rf"|(?<![A-Za-z0-9])(?i:{_DEV_TOK_1})(?![0-9])"
+    rf"|(?<=[a-z0-9]){_DEV_TOK_1_U}(?![0-9])"
+    rf"|(?<![A-Za-z0-9])(?i:{_DEV_TOK_3})(?=[A-Z0-9_\-. ]|$|[^a-z])"
+    rf"|(?<=[a-z0-9])(?:{_DEV_TOK_3_CAP}|{_DEV_TOK_3_UP})(?=[A-Z0-9_\-. ]|$|[^a-z])"
+    rf")"
 )
 
 FORBIDDEN_PATH_RE = re.compile(
@@ -63,20 +73,23 @@ ALWAYS_FORBIDDEN_PHRASES_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Narrow allowed technical line-level patterns for third-party SDKs, Chrome, SSRF denylists, and external APIs.
-ALLOWED_TECHNICAL_LINE_RE = re.compile(
-    rf"(?:com\.{_PROV_TOK_2}\.(?:gson|android|Authenticator)"
-    rf"|{_PROV_TOK_2}-chrome"
+# Narrow allowed technical spans stripped BEFORE re-testing PROVIDER_TOKEN_RE (never line-level exempt).
+ALLOWED_TECHNICAL_SPAN_RE = re.compile(
+    rf"(?:com\.{_PROV_TOK_2}\.(?:gson|android|Authenticator)(?:\.[A-Za-z0-9_.*]+)*"
+    rf"|{_PROV_TOK_2}-chrome(?:-[a-z0-9]+)*"
     rf"|{_PROV_TOK_2}/chrome"
     rf"|\"{_PROV_TOK_2}\"\s*/\s*\"Chrome\""
     rf"|metadata\.{_PROV_TOK_2}\.internal"
     rf"|fonts\.{_PROV_TOK_2}apis\.com"
-    rf"|{_PROV_TOK_2}syndication"
+    rf"|{_PROV_TOK_2}syndication(?:\.com)?"
     rf"|stun\.l\.{_PROV_TOK_2}\.com"
     rf"|{_PROV_TOK_2}bot"
+    rf"|https?://(?:youtube|youtubeanalytics|www|oauth2|generativelanguage)\.{_PROV_TOK_2}apis\.com[^\s\"'`)]*"
     rf"|(?:youtube|youtubeanalytics|www|oauth2|generativelanguage)\.{_PROV_TOK_2}apis\.com"
+    rf"|https?://accounts\.{_PROV_TOK_2}\.com/o/oauth2[^\s\"'`)]*"
     rf"|accounts\.{_PROV_TOK_2}\.com/o/oauth2"
     rf"|drive\\?\.{_PROV_TOK_2}\\?\.com"
+    rf"|[A-Za-z0-9_.-]+\.apps\.{_PROV_TOK_2}usercontent\.com"
     rf"|\.apps\.{_PROV_TOK_2}usercontent\.com"
     rf"|\.{_PROV_TOK_1}\b"
     rf"|{_PROV_TOK_1}\.md\b"
@@ -86,33 +99,69 @@ ALLOWED_TECHNICAL_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Multi-provider equal-peer BYOK / ACP / MCP host adapter registries & attribution files.
-EQUAL_PEER_MULTI_PROVIDER_FILES = frozenset({
-    "core/planner_adapter.py",
-    "core/ephemeral_token_broker.py",
-    "desktop-agent/acp_worker_mux.py",
-    "desktop-agent/chaos_desktop_daemon.py",
-    "desktop-agent/shaft_mcp_bridge.py",
-    "scripts/chaos_control.py",
-    "tests/test_r4_gateway_adr005_byok.py",
-    "THIRD_PARTY_NOTICES.md",
-    "docs/ADR-005-two-gate-approval-and-byok-providers.md",
-    "docs/COMPETITOR_MATRIX.md",
-    "README.md",
-    "CHANGELOG.md",
-    "SECURITY.md",
-})
+# Narrow strict-file allowed technical spans (SDK imports + documented OAuth2/Drive API transport URLs/SSRF).
+STRICT_ALLOWED_SPAN_RE = re.compile(
+    rf"(?:^\s*import\s+com\.{_PROV_TOK_2}\.(?:gson|android)\.[A-Za-z0-9_.*]+;"
+    rf"|https?://(?:www|oauth2)\.{_PROV_TOK_2}apis\.com/(?:auth/drive\.file|token|drive/v3/files|upload/drive/v3/files)"
+    rf"|https?://accounts\.{_PROV_TOK_2}\.com/o/oauth2/v2/auth"
+    rf"|metadata\.{_PROV_TOK_2}\.internal"
+    rf"|[A-Za-z0-9_.-]+\.apps\.{_PROV_TOK_2}usercontent\.com)",
+    re.IGNORECASE,
+)
 
-# Strict zero-provider-token product surface paths (only third-party SDK imports allowed).
+# Narrow per-file equal-peer BYOK/ACP/MCP/attribution span allowances (replaces whole-file exemption).
+_BYOK_PEER_SPAN_RE = re.compile(
+    rf"(?:"
+    rf"\"{_PROV_TOK_1}\"|\'{_PROV_TOK_1}\'|`{_PROV_TOK_1}`"
+    rf"|{_PROV_TOK_1}-2\.5-flash|{_PROV_TOK_2}/{_PROV_TOK_1}-2\.5-flash"
+    rf"|{_PROV_TOK_1}\s+--acp|{_PROV_TOK_1}_EXIT_CODES"
+    rf"|{_PROV_TOK_1}_(?:AUTH_FAILED|INPUT_ERROR|SANDBOX_ERROR|CONFIG_ERROR|TURN_LIMIT_EXCEEDED)"
+    rf"|{_PROV_TOK_2}/skills|{_PROV_TOK_2}-{_PROV_TOK_1}/{_PROV_TOK_1}-cli"
+    rf"|{_PROV_TOK_2}\s+{_PROV_TOK_1}\s+Computer\s+Use"
+    rf"|(?<=grok\|){_PROV_TOK_1}(?=\|antigravity)"
+    rf"|(?<=deterministic\s){_PROV_TOK_1}(?=,\s+OpenAPI)"
+    rf"|{_PROV_TOK_1}(?=\s+uses\s+`x-goog-api-key`)"
+    rf"|{_PROV_TOK_1}(?=,\s+OpenAI,\s+Anthropic)"
+    rf"|{_PROV_TOK_1}(?=\s+x-goog-api-key)"
+    rf"|{_PROV_TOK_1}(?=\s+FunctionDeclarations)"
+    rf"|(?<=OpenAPI\s3\.1,\s){_PROV_TOK_1}(?=,\s+OpenAI)"
+    rf"|{_PROV_TOK_1}(?=\s+API\s+only)"
+    rf")",
+    re.IGNORECASE,
+)
+
+EQUAL_PEER_SPAN_ALLOWANCES: dict[str, re.Pattern[str]] = {
+    "core/planner_adapter.py": _BYOK_PEER_SPAN_RE,
+    "core/ephemeral_token_broker.py": _BYOK_PEER_SPAN_RE,
+    "desktop-agent/acp_worker_mux.py": _BYOK_PEER_SPAN_RE,
+    "desktop-agent/chaos_desktop_daemon.py": _BYOK_PEER_SPAN_RE,
+    "desktop-agent/shaft_mcp_bridge.py": _BYOK_PEER_SPAN_RE,
+    "scripts/chaos_control.py": _BYOK_PEER_SPAN_RE,
+    "tests/test_r4_gateway_adr005_byok.py": _BYOK_PEER_SPAN_RE,
+    "THIRD_PARTY_NOTICES.md": _BYOK_PEER_SPAN_RE,
+    "docs/ADR-005-two-gate-approval-and-byok-providers.md": _BYOK_PEER_SPAN_RE,
+    "docs/COMPETITOR_MATRIX.md": _BYOK_PEER_SPAN_RE,
+    "README.md": _BYOK_PEER_SPAN_RE,
+    "CHANGELOG.md": _BYOK_PEER_SPAN_RE,
+    "SECURITY.md": _BYOK_PEER_SPAN_RE,
+}
+
+# Strict zero-provider-token product surface paths (only narrow SDK imports / OAuth transport URLs allowed).
 STRICT_NEUTRAL_PREFIXES = (
     "android-app/src/main/AndroidManifest.xml",
     "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java",
     "android-app/src/main/java/org/automatest/chaoscontrol/ChaosRelayService.java",
+    "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java",
+    "android-app/src/main/java/org/automatest/chaoscontrol/ChaosEnvelopeVerifier.java",
+    "android-app/src/main/java/org/automatest/chaoscontrol/ShaftMcpMobileAdapter.java",
+    "android-app/src/main/java/org/automatest/chaoscontrol/ZeroPcPairingManager.java",
     "android-app/src/main/java/org/automatest/chaoscontrol/ShizukuBridgeManager.java",
     "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java",
     "android-app/src/main/java/org/automatest/chaoscontrol/LocalHostTerminalActivity.java",
     "docs/brand/",
     "agent-client/",
+    "relay-server/",
+    "mcp_server.py",
     "core/device_registry.py",
     "core/fleet_mesh_registry_v4.py",
     "core/fleet_sync_clipboard_and_vault_plane.py",
@@ -121,8 +170,6 @@ STRICT_NEUTRAL_PREFIXES = (
     "core/tool_registry.py",
     "skills/",
 )
-
-STRICT_IMPORT_ONLY_RE = re.compile(rf"^\s*import\s+com\.{_PROV_TOK_2}\.(?:gson|android)\.", re.IGNORECASE)
 
 
 def list_repo_files(repo_root: Path) -> list[str]:
@@ -167,7 +214,7 @@ def audit_neutrality(repo_root: Path) -> list[str]:
 
         txt = fpath.read_text(encoding="utf-8", errors="ignore")
         is_strict = _is_strict_neutral_path(rel)
-        is_multi_provider = rel in EQUAL_PEER_MULTI_PROVIDER_FILES
+        peer_span_re = EQUAL_PEER_SPAN_ALLOWANCES.get(rel)
 
         for lineno, line in enumerate(txt.splitlines(), start=1):
             if PERSONAL_DEVICE_RE.search(line):
@@ -179,13 +226,15 @@ def audit_neutrality(repo_root: Path) -> list[str]:
             if not PROVIDER_TOKEN_RE.search(line):
                 continue
             if is_strict:
-                if STRICT_IMPORT_ONLY_RE.match(line):
+                remainder = STRICT_ALLOWED_SPAN_RE.sub(" ", line)
+                if not PROVIDER_TOKEN_RE.search(remainder):
                     continue
                 errors.append(f"Disallowed provider identifier in strict-neutral file {rel}:{lineno}")
                 continue
-            if ALLOWED_TECHNICAL_LINE_RE.search(line):
-                continue
-            if is_multi_provider:
+            remainder = ALLOWED_TECHNICAL_SPAN_RE.sub(" ", line)
+            if peer_span_re is not None:
+                remainder = peer_span_re.sub(" ", remainder)
+            if not PROVIDER_TOKEN_RE.search(remainder):
                 continue
             errors.append(f"Disallowed provider identifier in {rel}:{lineno}")
 

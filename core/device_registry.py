@@ -960,18 +960,49 @@ class DeviceRegistry:
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         ts_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
-        if not src_device_id or not dst_device_id or src_device_id == dst_device_id:
-            raise cc.ChaosSecurityError("CONNECTION_INVALID", "Distinct non-empty src_device_id and dst_device_id required")
-        cid = f"conn:{src_device_id}->{dst_device_id}:{kind}"
+        _dev_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$")
+        _tok_re = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+        _valid_kinds = frozenset({"control", "mirror", "terminal", "sync"})
+        if (
+            not isinstance(src_device_id, str)
+            or not isinstance(dst_device_id, str)
+            or not _dev_re.fullmatch(src_device_id)
+            or not _dev_re.fullmatch(dst_device_id)
+            or src_device_id == dst_device_id
+        ):
+            raise cc.ChaosSecurityError(
+                "CONNECTION_INVALID",
+                "Distinct valid src_device_id and dst_device_id (^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$) required",
+            )
+        known_peer_ids = {str(p.get("device_id") or "") for p in self.list_peers() if isinstance(p, dict)}
+        if known_peer_ids and (src_device_id not in known_peer_ids or dst_device_id not in known_peer_ids):
+            raise cc.ChaosSecurityError(
+                "CONNECTION_UNKNOWN_PEER",
+                "Both src_device_id and dst_device_id must reference enrolled fleet peers",
+            )
+        clean_kind = str(kind).strip().lower() if isinstance(kind, str) else ""
+        if clean_kind not in _valid_kinds:
+            raise cc.ChaosSecurityError("CONNECTION_INVALID_KIND", f"Unsupported connection kind: {kind!r}")
+        clean_transport = str(transport).strip() if isinstance(transport, str) else ""
+        if not _tok_re.fullmatch(clean_transport):
+            raise cc.ChaosSecurityError("CONNECTION_INVALID_TRANSPORT", f"Invalid transport token: {transport!r}")
+        clean_state = str(state).strip() if isinstance(state, str) else ""
+        if not _tok_re.fullmatch(clean_state):
+            raise cc.ChaosSecurityError("CONNECTION_INVALID_STATE", f"Invalid state token: {state!r}")
+        if isinstance(generation_epoch, bool) or not isinstance(generation_epoch, int) or generation_epoch < 1:
+            raise cc.ChaosSecurityError("CONNECTION_INVALID_EPOCH", "generation_epoch must be a positive integer")
+        cid = f"conn:{src_device_id}->{dst_device_id}:{clean_kind}"
         conns = [c for c in self.list_connections() if c.get("connection_id") != cid]
+        if len(conns) >= 128:
+            raise cc.ChaosSecurityError("CONNECTION_LIMIT_EXCEEDED", "Maximum active fleet connections (128) reached")
         rec = {
             "connection_id": cid,
             "src_device_id": src_device_id,
             "dst_device_id": dst_device_id,
-            "kind": str(kind or "control"),
-            "transport": str(transport or "relay_wss_e2ee"),
-            "state": str(state or "active"),
-            "generation_epoch": int(generation_epoch),
+            "kind": clean_kind,
+            "transport": clean_transport,
+            "state": clean_state,
+            "generation_epoch": generation_epoch,
             "updated_at_ms": ts_ms,
         }
         conns.append(rec)

@@ -308,6 +308,9 @@ final class OwnerPolicy {
         if (normCmd.isEmpty()) {
             return Decision.deny("INVALID_COMMAND", "empty or malformed command");
         }
+        if ("internal.local_shell".equals(normCmd)) {
+            return Decision.deny("INTERNAL_LOCAL_ONLY", "internal.local_shell is restricted to local on-device terminal");
+        }
         if (ESCAPE_OPS.contains(normCmd)) {
             return Decision.allow();
         }

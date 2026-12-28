@@ -156,9 +156,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private final VirtualDisplayWatchdog clientWatchdog = new VirtualDisplayWatchdog(
             ChaosBgUserService::clientAlive, () -> { }, this::releaseDisplaysForIdle);
 
+    private static final int MAX_CONSUMED_PROJECTION_TOKENS = 256;
     private final Object streamLock = new Object();
     private final Set<String> streamViewers = new LinkedHashSet<>();
-    private final Set<String> consumedProjectionTokens = new LinkedHashSet<>();
+    private final LinkedHashSet<String> consumedProjectionTokens = new LinkedHashSet<>();
     private String streamActiveWriter = null;
     private long streamGenerationEpoch = 1L;
     private int streamTargetFps = 0;
@@ -1619,9 +1620,20 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
 
             case "stream.start": {
-                String viewerId = req.optString("viewer_device_id", req.optString("src_device_id", "viewer")).trim();
-                if (viewerId.isEmpty()) viewerId = "viewer";
+                String viewerId = req.optString("viewer_device_id", req.optString("src_device_id", "")).trim();
+                if (viewerId.isEmpty()) {
+                    return errWithCode(cmd, "INVALID_VIEWER_ID", "Non-empty viewer_device_id required");
+                }
                 boolean reqCtrl = req.optBoolean("request_control", true);
+                if (reqCtrl) {
+                    boolean hasLease = req.optBoolean("session_leased", false)
+                            || req.optBoolean("batch_preauthorized", false)
+                            || req.optJSONObject("campaign_lease") != null;
+                    if (!hasLease) {
+                        return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
+                                "stream.start with request_control=true requires CampaignApprovalLease");
+                    }
+                }
                 int reqFps = req.optInt("requested_fps", 30);
                 if (reqFps != 30 && reqFps != 60 && reqFps != 90 && reqFps != 120) {
                     return errWithCode(cmd, "ERR_UNSUPPORTED_FPS", "Unsupported FPS tier: " + reqFps);
@@ -1632,6 +1644,13 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         if (consumedProjectionTokens.contains(projToken)) {
                             return errWithCode(cmd, "ERR_SINGLE_USE_PROJECTION_TOKEN_REUSED",
                                     "Android 14+ forbids reusing a MediaProjection consent token");
+                        }
+                        if (consumedProjectionTokens.size() >= MAX_CONSUMED_PROJECTION_TOKENS) {
+                            java.util.Iterator<String> it = consumedProjectionTokens.iterator();
+                            if (it.hasNext()) {
+                                it.next();
+                                it.remove();
+                            }
                         }
                         consumedProjectionTokens.add(projToken);
                     }
@@ -1688,7 +1707,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
 
             case "stream.status": {
-                boolean flagSecure = req.optBoolean("flag_secure", false);
+                int displayId = resolveTargetDisplayId(req);
+                boolean flagSecure = isDisplayFlagSecure(displayId);
                 synchronized (streamLock) {
                     String st = streamViewers.isEmpty()
                             ? "IDLE_LINK_REST"
@@ -1706,7 +1726,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
 
             case "stream.frame": {
-                boolean flagSecure = req.optBoolean("flag_secure", false);
+                int displayId = resolveTargetDisplayId(req);
+                boolean flagSecure = isDisplayFlagSecure(displayId);
                 boolean viewerVisible = req.optBoolean("viewer_visible", true);
                 synchronized (streamLock) {
                     if (streamViewers.isEmpty() || !viewerVisible) {
@@ -1743,11 +1764,19 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
 
             case "stream.input": {
+                boolean hasLease = req.optBoolean("session_leased", false)
+                        || req.optBoolean("batch_preauthorized", false)
+                        || req.optJSONObject("campaign_lease") != null;
+                if (!hasLease) {
+                    return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
+                            "stream.input requires verified CampaignApprovalLease");
+                }
                 String senderId = req.optString("sender_device_id", req.optString("src_device_id", "")).trim();
-                boolean flagSecure = req.optBoolean("flag_secure", false);
+                int displayId = resolveTargetDisplayId(req);
+                boolean flagSecure = isDisplayFlagSecure(displayId);
                 long evEpoch = req.optLong("generation_epoch", -1L);
                 synchronized (streamLock) {
-                    if (streamActiveWriter == null || !streamActiveWriter.equals(senderId)) {
+                    if (senderId.isEmpty() || streamActiveWriter == null || !streamActiveWriter.equals(senderId)) {
                         return errWithCode(cmd, "ERR_NOT_ACTIVE_CONTROL_WRITER",
                                 "Sender does not hold active control writer lock");
                     }
@@ -1767,14 +1796,16 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             "Normalized coordinates must be finite floats in [0.0, 1.0]");
                 }
                 String action = req.optString("action", "tap").trim().toLowerCase(Locale.ROOT);
-                int dispW = req.optInt("width", 1080);
-                int dispH = req.optInt("height", 2400);
+                int[] metrics = queryDisplayMetrics(displayId);
+                int dispW = Math.max(1, metrics[0]);
+                int dispH = Math.max(1, metrics[1]);
                 int px = (int) Math.round(nx * Math.max(1, dispW - 1));
                 int py = (int) Math.round(ny * Math.max(1, dispH - 1));
                 if ("tap".equals(action) || "click".equals(action)) {
                     JSONObject tapReq = new JSONObject()
                             .put("cmd", "tap")
                             .put("screen", req.optString("screen", "background"))
+                            .put("display_id", displayId)
                             .put("x", px)
                             .put("y", py);
                     JSONObject tapRes = dispatchCommand("tap", tapReq);
@@ -1795,6 +1826,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
 
             case "internal.local_shell": {
+                if (!req.optBoolean("local_host_origin", false) || req.optBoolean("remote_origin", false)) {
+                    return errWithCode(cmd, "INTERNAL_LOCAL_ONLY",
+                            "internal.local_shell is strictly restricted to local on-device terminal");
+                }
                 String shellCmd = req.optString("command", "").trim();
                 if (shellCmd.isEmpty()) {
                     return errWithCode(cmd, "EMPTY_COMMAND", "Local shell command must not be empty");
@@ -1812,6 +1847,39 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             default:
                 return err("Unsupported command: " + cmd);
         }
+    }
+
+    /**
+     * Reads actual FLAG_SECURE state from WindowManager for the target display (never trusts caller input).
+     */
+    private boolean isDisplayFlagSecure(int displayId) {
+        try {
+            ProcResult pr = execProcessResult(Arrays.asList("/system/bin/dumpsys", "window", "windows"), 3_000L);
+            if (pr == null || pr.timedOut || pr.output == null || pr.output.isEmpty()) {
+                return false;
+            }
+            String displayMarker = "displayId=" + displayId;
+            boolean inTargetDisplay = false;
+            boolean isVisible = false;
+            for (String line : pr.output.split("\n")) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("Window #")) {
+                    inTargetDisplay = false;
+                    isVisible = false;
+                }
+                if (trimmed.contains(displayMarker)) {
+                    inTargetDisplay = true;
+                }
+                if (inTargetDisplay && (trimmed.contains("mViewVisibility=0x0") || trimmed.contains("isOnScreen=true"))) {
+                    isVisible = true;
+                }
+                if (inTargetDisplay && isVisible && (trimmed.contains("FLAG_SECURE") || trimmed.contains("isSecure=true"))) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private int resolveTargetDisplayId(JSONObject req) throws Exception {

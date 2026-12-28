@@ -585,7 +585,18 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
             self.assertTrue(reloaded.close_connection(conn["connection_id"]))
             self.assertEqual(len(reloaded.list_connections()), 0)
 
-            # Live relay M:N endpoints: /devices, /devices/pair, /devices/connections, /devices/rename, /devices/unpair
+            # P2-8: DeviceRegistry.record_connection rejects unknown peers, bad kind/transport/state, bool epoch
+            with self.assertRaises(cc.ChaosSecurityError):
+                reloaded.record_connection(src_device_id="unknown-a", dst_device_id=desk["device_id"])
+            with self.assertRaises(cc.ChaosSecurityError):
+                reloaded.record_connection(src_device_id=mob["device_id"], dst_device_id=desk["device_id"], kind="bad\nkind")
+            with self.assertRaises(cc.ChaosSecurityError):
+                reloaded.record_connection(src_device_id=mob["device_id"], dst_device_id=desk["device_id"], generation_epoch=True)  # type: ignore[arg-type]
+
+            # Live relay M:N endpoints + P1-2/P1-3/P2-7 guards
+            import os
+            import urllib.error
+
             relay_path = Path(__file__).resolve().parents[1] / "relay-server" / "chaos_control_relay.py"
             spec = importlib.util.spec_from_file_location("chaos_relay_mn_test", relay_path)
             assert spec and spec.loader
@@ -593,8 +604,23 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
             spec.loader.exec_module(relay)
 
             secret = "a" * 64
+            owner_priv = vault["signing_priv_pem"]
+            owner_spki_b64 = vault["owner_pub_spki_b64"]
+
+            def _sign_proof(action: str, fields: dict, nonce: str, expires_at_ms: int) -> dict:
+                canonical = {"action": action, "expires_at_ms": expires_at_ms, "nonce": nonce, **fields}
+                raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                sig = cc.ecdsa_p256_sign(owner_priv, raw)
+                return {
+                    "nonce": nonce,
+                    "expires_at_ms": expires_at_ms,
+                    "sig_b64": base64.b64encode(sig).decode("ascii"),
+                    **fields,
+                }
 
             async def _exercise() -> None:
+                old_env = os.environ.get("OWNER_ECDSA_SPKI_B64")
+                os.environ["OWNER_ECDSA_SPKI_B64"] = owner_spki_b64
                 state = relay.RelayState(secret, devices_state_path=sec_dir / "relay_devices.json")
                 server = await asyncio.start_server(
                     lambda r, w: relay.handle_client(state, r, w), "127.0.0.1", 0
@@ -602,7 +628,7 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                 port = server.sockets[0].getsockname()[1]
                 base = f"http://127.0.0.1:{port}"
 
-                def _req(method: str, path: str, body: dict | None = None) -> dict:
+                def _req_status(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
                     data = json.dumps(body).encode("utf-8") if body is not None else None
                     req = urllib.request.Request(
                         base + path,
@@ -613,46 +639,198 @@ class FleetMeshRegistryV4Tests(unittest.TestCase):
                             "Content-Type": "application/json",
                         },
                     )
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        return json.loads(resp.read().decode("utf-8"))
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as he:
+                        return he.code, json.loads(he.read().decode("utf-8"))
 
                 try:
-                    p1 = await asyncio.to_thread(_req, "POST", "/devices/pair", {"nickname": "macbook", "platform": "macos"})
-                    self.assertTrue(p1["ok"])
-                    mac_id = p1["peer"]["device_id"]
+                    exp_ms = state.now_ms() + 60_000
+                    mac_did = f"dev-macos-{MAC_SPKI[:12]}"
+                    ipad_did = f"dev-ios-{PHONE_SPKI[:12]}"
 
-                    p2 = await asyncio.to_thread(_req, "POST", "/devices/pair", {"nickname": "ipad", "platform": "ios"})
-                    self.assertTrue(p2["ok"])
+                    # P1-3: Missing spki_sha256 rejected (400), missing lease rejected (403), personal nick rejected (400)
+                    st_no_spki, r_no_spki = await asyncio.to_thread(_req_status, "POST", "/devices/pair", {"nickname": "macbook", "platform": "macos"})
+                    self.assertEqual(st_no_spki, 400)
+                    self.assertEqual(r_no_spki.get("error_code"), "ERR_INVALID_SPKI_PIN")
+
+                    st_no_lease, _ = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/pair", {"nickname": "macbook", "platform": "macos", "spki_sha256": MAC_SPKI}
+                    )
+                    self.assertEqual(st_no_lease, 403)
+
+                    st_bad_nick, _ = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/pair", {"nickname": "s" + "25", "platform": "android", "spki_sha256": PHONE_SPKI}
+                    )
+                    self.assertEqual(st_bad_nick, 400)
+
+                    # Valid owner-signed enrollment lease pairs peer 1
+                    mac_lease = _sign_proof(
+                        "pair",
+                        {"device_id": mac_did, "nickname": "macbook", "platform": "macos", "target_spki_sha256": MAC_SPKI},
+                        "nonce-pair-mac-0001",
+                        exp_ms,
+                    )
+                    st1, p1 = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/pair",
+                        {"nickname": "macbook", "platform": "macos", "spki_sha256": MAC_SPKI, "enrollment_lease": mac_lease},
+                    )
+                    self.assertEqual(st1, 200, p1)
+                    mac_id = p1["peer"]["device_id"]
+                    self.assertEqual(mac_id, mac_did)
+
+                    # Duplicate device_id without rotation_proof -> 409 Conflict
+                    st_dup, r_dup = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/pair",
+                        {"device_id": mac_id, "nickname": "macbook2", "platform": "macos", "spki_sha256": WIN_SPKI, "enrollment_lease": mac_lease},
+                    )
+                    self.assertEqual(st_dup, 409)
+                    self.assertEqual(r_dup.get("error_code"), "ERR_DEVICE_ID_EXISTS")
+
+                    # Valid owner-signed enrollment lease pairs peer 2
+                    ipad_lease = _sign_proof(
+                        "pair",
+                        {"device_id": ipad_did, "nickname": "ipad", "platform": "ios", "target_spki_sha256": PHONE_SPKI},
+                        "nonce-pair-ipad-0002",
+                        exp_ms,
+                    )
+                    st2, p2 = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/pair",
+                        {"nickname": "ipad", "platform": "ios", "spki_sha256": PHONE_SPKI, "enrollment_lease": ipad_lease},
+                    )
+                    self.assertEqual(st2, 200, p2)
                     ipad_id = p2["peer"]["device_id"]
 
-                    hb = await asyncio.to_thread(_req, "POST", "/devices/heartbeat", {"device_id": ipad_id, "transport": "lan_mtls"})
-                    self.assertTrue(hb["ok"] and hb["online"])
+                    # P2-7: device_id takes priority even when slot is also provided in heartbeat/rename/disconnect
+                    st_hb, hb = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/heartbeat", {"device_id": ipad_id, "slot": "mobile", "transport": "lan_mtls"}
+                    )
+                    self.assertEqual(st_hb, 200)
+                    self.assertTrue(hb["ok"] and hb["online"] and hb["device_id"] == ipad_id)
 
-                    ren = await asyncio.to_thread(_req, "POST", "/devices/rename", {"device_id": ipad_id, "new_nickname": "ipad_pro"})
+                    st_ren, ren = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/rename", {"device_id": ipad_id, "slot": "mobile", "new_nickname": "ipad_pro"}
+                    )
+                    self.assertEqual(st_ren, 200)
                     self.assertTrue(ren["ok"] and ren["nickname"] == "ipad_pro")
 
-                    c_open = await asyncio.to_thread(
-                        _req,
-                        "POST",
-                        "/devices/connections",
+                    # P1-3: /devices/connections rejects unknown peers (404) & bool fps (400)
+                    st_unk, _ = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/connections",
+                        {"action": "open", "src_device_id": "dev-unknown-1", "dst_device_id": mac_id, "kind": "mirror"},
+                    )
+                    self.assertEqual(st_unk, 404)
+
+                    st_bfps, _ = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/connections",
+                        {"action": "open", "src_device_id": ipad_id, "dst_device_id": mac_id, "kind": "mirror", "fps": True},
+                    )
+                    self.assertEqual(st_bfps, 400)
+
+                    st_c, c_open = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/connections",
                         {"action": "open", "src_device_id": ipad_id, "dst_device_id": mac_id, "kind": "mirror", "fps": 60},
                     )
-                    self.assertTrue(c_open["ok"])
+                    self.assertEqual(st_c, 200, c_open)
                     self.assertEqual(len(c_open["connections"]), 1)
 
-                    devs = await asyncio.to_thread(_req, "GET", "/devices")
-                    self.assertTrue(devs["ok"])
+                    st_d, devs = await asyncio.to_thread(_req_status, "GET", "/devices")
+                    self.assertEqual(st_d, 200)
                     self.assertEqual(devs["fleet"]["schema"], "chaos-fleet-registry/v4")
                     peer_ids = {p["device_id"] for p in devs["fleet"]["peers"]}
                     self.assertTrue({mac_id, ipad_id}.issubset(peer_ids))
                     self.assertEqual(len(devs["fleet"]["connections"]), 1)
 
-                    disc = await asyncio.to_thread(_req, "POST", "/devices/disconnect", {"device_id": ipad_id, "action": "disconnect"})
+                    st_disc, disc = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/disconnect", {"device_id": ipad_id, "slot": "mobile", "action": "disconnect"}
+                    )
+                    self.assertEqual(st_disc, 200)
                     self.assertTrue(disc["ok"] and disc["disconnected_by_user"])
 
-                    unp = await asyncio.to_thread(_req, "POST", "/devices/unpair", {"device_id": ipad_id})
-                    self.assertTrue(unp["ok"] and unp["unpaired_device_id"] == ipad_id)
+                    # P1-3: /devices/unpair requires owner_proof (403 without; 200 with signed proof)
+                    st_unp_no, _ = await asyncio.to_thread(_req_status, "POST", "/devices/unpair", {"device_id": ipad_id})
+                    self.assertEqual(st_unp_no, 403)
+
+                    unp_proof = _sign_proof("unpair", {"target_device_id": ipad_id}, "nonce-unpair-ipad-0003", exp_ms)
+                    st_unp, unp = await asyncio.to_thread(
+                        _req_status, "POST", "/devices/unpair", {"device_id": ipad_id, "owner_proof": unp_proof}
+                    )
+                    self.assertEqual(st_unp, 200, unp)
+                    self.assertEqual(unp["unpaired_device_id"], ipad_id)
+
+                    # P1-2: Multi-desktop WS concurrency (desktop B does NOT evict desktop A) & device_id collision rejection
+                    import hmac as _hmac
+                    import struct as _struct
+
+                    async def _ws_client_send(w: asyncio.StreamWriter, payload: bytes) -> None:
+                        mkey = b"\x11\x22\x33\x44"
+                        ln = len(payload)
+                        hdr = bytearray([0x81])
+                        if ln < 126:
+                            hdr.append(0x80 | ln)
+                        elif ln < 65536:
+                            hdr.append(0x80 | 126)
+                            hdr.extend(_struct.pack("!H", ln))
+                        else:
+                            hdr.append(0x80 | 127)
+                            hdr.extend(_struct.pack("!Q", ln))
+                        hdr.extend(mkey)
+                        masked = bytes(b ^ mkey[i % 4] for i, b in enumerate(payload))
+                        w.write(bytes(hdr) + masked)
+                        await w.drain()
+
+                    async def _ws_connect(slot: str, did: str, nick: str, spki_pin: str = "") -> tuple[asyncio.StreamReader, asyncio.StreamWriter, dict]:
+                        r, w = await asyncio.open_connection("127.0.0.1", port)
+                        key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+                        req_raw = (
+                            f"GET /ws?slot={slot}&nickname={nick}&device_id={did} HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        )
+                        w.write(req_raw.encode("ascii"))
+                        await w.drain()
+                        hdr = await r.readuntil(b"\r\n\r\n")
+                        self.assertIn(b"101 Switching Protocols", hdr)
+                        _, _, ch_payload = await relay._ws_read_frame(r)
+                        ch = json.loads(ch_payload.decode("utf-8"))
+                        mac = _hmac.new(secret.encode("utf-8"), ch["nonce"].encode("utf-8"), hashlib.sha256).hexdigest()
+                        auth_msg = {"type": "auth", "hmac": mac, "slot": slot, "nickname": nick, "platform": "linux", "device_id": did}
+                        if spki_pin:
+                            auth_msg["spki_sha256"] = spki_pin
+                        await _ws_client_send(w, json.dumps(auth_msg).encode("utf-8"))
+                        _, _, resp_payload = await relay._ws_read_frame(r)
+                        return r, w, json.loads(resp_payload.decode("utf-8"))
+
+                    rA, wA, authA = await _ws_connect("desktop", "dev-linux-aaaa11111111", "desk_a", WORKSTATION_SPKI)
+                    rB, wB, authB = await _ws_connect("desktop", "dev-linux-bbbb22222222", "desk_b", WIN_SPKI)
+                    try:
+                        self.assertEqual(authA.get("type"), "authed")
+                        self.assertEqual(authB.get("type"), "authed")
+                        # Both desktop A and desktop B remain simultaneously connected!
+                        self.assertIn("dev-linux-aaaa11111111", state.fleet_writers)
+                        self.assertIn("dev-linux-bbbb22222222", state.fleet_writers)
+                        self.assertFalse(state.fleet_writers["dev-linux-aaaa11111111"].is_closing())
+                        self.assertFalse(state.fleet_writers["dev-linux-bbbb22222222"].is_closing())
+
+                        # Hijack attempt on desk_a's device_id with wrong SPKI -> ERR_DEVICE_ID_COLLISION, desk_a stays alive
+                        rH, wH, authH = await _ws_connect("desktop", "dev-linux-aaaa11111111", "hijack", MAC_SPKI)
+                        try:
+                            self.assertEqual(authH.get("type"), "error")
+                            self.assertEqual(authH.get("error_code"), "ERR_DEVICE_ID_COLLISION")
+                            self.assertIn("dev-linux-aaaa11111111", state.fleet_writers)
+                            self.assertFalse(state.fleet_writers["dev-linux-aaaa11111111"].is_closing())
+                        finally:
+                            wH.close()
+                    finally:
+                        wA.close()
+                        wB.close()
                 finally:
+                    if old_env is None:
+                        os.environ.pop("OWNER_ECDSA_SPKI_B64", None)
+                    else:
+                        os.environ["OWNER_ECDSA_SPKI_B64"] = old_env
                     server.close()
                     await server.wait_closed()
 

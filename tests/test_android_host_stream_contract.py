@@ -161,6 +161,9 @@ class AndroidHostStreamContractTests(unittest.TestCase):
         secret = "b" * 64
 
         async def _exercise_stream() -> None:
+            import hashlib
+            import hmac as _hmac
+
             with tempfile.TemporaryDirectory(prefix="cc_stream_mux_") as td:
                 state = relay.RelayState(secret, devices_state_path=Path(td) / "devices.json")
                 server = await asyncio.start_server(
@@ -183,62 +186,179 @@ class AndroidHostStreamContractTests(unittest.TestCase):
                     except urllib.error.HTTPError as he:
                         return he.code, json.loads(he.read().decode("utf-8"))
 
+                import struct as _struct
+
+                async def _ws_client_send(w: asyncio.StreamWriter, payload: bytes) -> None:
+                    mkey = b"\x55\x66\x77\x88"
+                    ln = len(payload)
+                    hdr = bytearray([0x81])
+                    if ln < 126:
+                        hdr.append(0x80 | ln)
+                    elif ln < 65536:
+                        hdr.append(0x80 | 126)
+                        hdr.extend(_struct.pack("!H", ln))
+                    else:
+                        hdr.append(0x80 | 127)
+                        hdr.extend(_struct.pack("!Q", ln))
+                    hdr.extend(mkey)
+                    masked = bytes(b ^ mkey[i % 4] for i, b in enumerate(payload))
+                    w.write(bytes(hdr) + masked)
+                    await w.drain()
+
+                async def _ws_auth(slot: str, did: str, nick: str, plat: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+                    r, w = await asyncio.open_connection("127.0.0.1", port)
+                    key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+                    w.write(
+                        (
+                            f"GET /ws?slot={slot}&nickname={nick}&device_id={did} HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    await w.drain()
+                    await r.readuntil(b"\r\n\r\n")
+                    _, _, ch_b = await relay._ws_read_frame(r)
+                    ch = json.loads(ch_b.decode("utf-8"))
+                    mac = _hmac.new(secret.encode("utf-8"), ch["nonce"].encode("utf-8"), hashlib.sha256).hexdigest()
+                    await _ws_client_send(
+                        w,
+                        json.dumps({"type": "auth", "hmac": mac, "slot": slot, "nickname": nick, "platform": plat, "device_id": did}).encode("utf-8"),
+                    )
+                    _, _, au_b = await relay._ws_read_frame(r)
+                    self.assertEqual(json.loads(au_b.decode("utf-8")).get("type"), "authed")
+                    return r, w
+
+                async def _ws_rpc(r: asyncio.StreamReader, w: asyncio.StreamWriter, payload: dict) -> dict:
+                    await _ws_client_send(w, json.dumps(payload).encode("utf-8"))
+                    _, _, rb = await relay._ws_read_frame(r)
+                    return json.loads(rb.decode("utf-8"))
+
                 try:
-                    # 1. Start stream with writer A
-                    code, r1 = await asyncio.to_thread(
+                    # P1-1: Unauthenticated HTTP mutating /stream/start & /stream/input fail closed with 403
+                    code_http_deny, r_http_deny = await asyncio.to_thread(
                         _call, "POST", "/stream/start",
                         {"host_device_id": HOST_ID, "viewer_device_id": LINUX_ID, "requested_fps": 60, "request_control": True},
                     )
-                    self.assertEqual(code, 200)
-                    self.assertTrue(r1["ok"])
-                    self.assertEqual(r1["active_writer_device_id"], LINUX_ID)
-                    self.assertEqual(r1["target_fps"], 60)
+                    self.assertEqual(code_http_deny, 403)
+                    self.assertEqual(r_http_deny["error_code"], "ERR_HTTP_STREAM_MUTATION_FORBIDDEN")
 
-                    # 2. Competing writer B blocked with ERR_CONTROL_LOCK_HELD
-                    code2, r2 = await asyncio.to_thread(
-                        _call, "POST", "/stream/start",
-                        {"host_device_id": HOST_ID, "viewer_device_id": MAC_ID, "requested_fps": 60, "request_control": True},
-                    )
-                    self.assertEqual(code2, 409)
-                    self.assertEqual(r2["error_code"], "ERR_CONTROL_LOCK_HELD")
+                    code_http_ro, r_http_ro = await asyncio.to_thread(_call, "GET", "/stream/status")
+                    self.assertEqual(code_http_ro, 200)
+                    self.assertTrue(r_http_ro["ok"])
 
-                    # 3. Plaintext raw_pixels rejected on blind relay
-                    code_p, rp = await asyncio.to_thread(
-                        _call, "POST", "/stream/input",
-                        {"host_device_id": HOST_ID, "sender_device_id": LINUX_ID, "generation_epoch": 1, "raw_pixels": "leak"},
-                    )
-                    self.assertEqual(code_p, 403)
-                    self.assertEqual(rp["error_code"], "ERR_PLAINTEXT_LEAK_TO_RELAY")
+                    # Connect authenticated WS peers: Android host + Linux viewer A + macOS viewer B
+                    r_host, w_host = await _ws_auth("mobile", HOST_ID, "phone", "android")
+                    r_lin, w_lin = await _ws_auth("desktop", LINUX_ID, "workstation", "linux")
+                    r_mac, w_mac = await _ws_auth("desktop", MAC_ID, "macbook", "macos")
+                    try:
+                        # 1. Spoofed src_device_id / viewer_device_id rejected fail-closed (P1-1)
+                        r_spoof = await _ws_rpc(
+                            r_mac, w_mac,
+                            {"type": "stream.start", "host_device_id": HOST_ID, "viewer_device_id": LINUX_ID, "requested_fps": 60},
+                        )
+                        self.assertFalse(r_spoof["ok"])
+                        self.assertEqual(r_spoof["error_code"], "ERR_SENDER_IDENTITY_SPOOFED")
 
-                    # 4. Valid E2EE input accepted at epoch 1
-                    code_i, ri = await asyncio.to_thread(
-                        _call, "POST", "/stream/input",
-                        {"host_device_id": HOST_ID, "sender_device_id": LINUX_ID, "generation_epoch": 1, "ciphertext_b64": "YWJj"},
-                    )
-                    self.assertEqual(code_i, 200)
-                    self.assertTrue(ri["ok"])
+                        # 2. Invalid/bool requested_fps rejected with ERR_UNSUPPORTED_FPS (P2-7)
+                        r_bfps = await _ws_rpc(
+                            r_lin, w_lin,
+                            {"type": "stream.start", "host_device_id": HOST_ID, "requested_fps": True},
+                        )
+                        self.assertFalse(r_bfps["ok"])
+                        self.assertEqual(r_bfps["error_code"], "ERR_UNSUPPORTED_FPS")
 
-                    # 5. Takeover bumps epoch -> stale epoch 1 rejected with USER_TAKEOVER_EPOCH_REVOKED
-                    code_t, rt = await asyncio.to_thread(
-                        _call, "POST", "/stream/status", {"host_device_id": HOST_ID, "takeover": True}
-                    )
-                    self.assertEqual(code_t, 200)
-                    self.assertEqual(rt["generation_epoch"], 2)
+                        # 3. Authenticated viewer A starts stream
+                        r1 = await _ws_rpc(
+                            r_lin, w_lin,
+                            {"type": "stream.start", "host_device_id": HOST_ID, "requested_fps": 60, "request_control": True},
+                        )
+                        self.assertTrue(r1["ok"], r1)
+                        self.assertEqual(r1["active_writer_device_id"], LINUX_ID)
+                        self.assertEqual(r1["target_fps"], 60)
+                        # Consume forwarded stream.start on host
+                        _, _, fwd_start = await relay._ws_read_frame(r_host)
+                        self.assertEqual(json.loads(fwd_start.decode("utf-8"))["type"], "stream.start")
 
-                    # 6. Stop stream returns to 0 fps IDLE_LINK_REST
-                    code_s, rs = await asyncio.to_thread(
-                        _call, "POST", "/stream/stop", {"host_device_id": HOST_ID, "viewer_device_id": LINUX_ID}
-                    )
-                    self.assertEqual(code_s, 200)
-                    self.assertEqual(rs["state"], "IDLE_LINK_REST")
-                    self.assertEqual(rs["target_fps"], 0)
+                        # 4. Competing viewer B blocked with ERR_CONTROL_LOCK_HELD
+                        r2 = await _ws_rpc(
+                            r_mac, w_mac,
+                            {"type": "stream.start", "host_device_id": HOST_ID, "requested_fps": 60, "request_control": True},
+                        )
+                        self.assertFalse(r2["ok"])
+                        self.assertEqual(r2["error_code"], "ERR_CONTROL_LOCK_HELD")
+
+                        # 5. Non-host cannot emit stream.frame (P1-1)
+                        r_bad_frame = await _ws_rpc(
+                            r_lin, w_lin,
+                            {"type": "stream.frame", "host_device_id": HOST_ID, "ciphertext_b64": "YWJj"},
+                        )
+                        self.assertFalse(r_bad_frame["ok"])
+                        self.assertEqual(r_bad_frame["error_code"], "ERR_NOT_STREAM_HOST")
+
+                        # 6. Plaintext jpeg_base64 / frame_b64 / image_b64 / raw_pixels rejected on blind relay (P1-1)
+                        for leak_key in ("raw_pixels", "jpeg_base64", "frame_b64", "image_b64"):
+                            rp = await _ws_rpc(
+                                r_host, w_host,
+                                {"type": "stream.frame", "host_device_id": HOST_ID, leak_key: "plaintext-leak"},
+                            )
+                            self.assertFalse(rp["ok"])
+                            self.assertEqual(rp["error_code"], "ERR_PLAINTEXT_LEAK_TO_RELAY")
+
+                        # 7. Host sets FLAG_SECURE -> SECURE_SURFACE_PROTECTED (0 fps), then clears with flag_secure=False (P2-7)
+                        rf_sec = await _ws_rpc(
+                            r_host, w_host,
+                            {"type": "stream.frame", "host_device_id": HOST_ID, "flag_secure": True, "ciphertext_b64": "ZW5j"},
+                        )
+                        self.assertTrue(rf_sec["ok"])
+                        self.assertEqual(rf_sec["state"], "SECURE_SURFACE_PROTECTED")
+                        self.assertEqual(rf_sec["target_fps"], 0)
+                        _, _, _ = await relay._ws_read_frame(r_lin)
+
+                        rf_clr = await _ws_rpc(
+                            r_host, w_host,
+                            {"type": "stream.frame", "host_device_id": HOST_ID, "flag_secure": False, "ciphertext_b64": "ZW5j"},
+                        )
+                        self.assertTrue(rf_clr["ok"])
+                        self.assertEqual(rf_clr["state"], "STREAMING_ZERO_BFRAME")
+                        self.assertEqual(rf_clr["target_fps"], 60)
+                        _, _, _ = await relay._ws_read_frame(r_lin)
+
+                        # 8. Valid E2EE input accepted at epoch 1
+                        ri = await _ws_rpc(
+                            r_lin, w_lin,
+                            {"type": "stream.input", "host_device_id": HOST_ID, "generation_epoch": 1, "ciphertext_b64": "YWJj"},
+                        )
+                        self.assertTrue(ri["ok"], ri)
+                        _, _, _ = await relay._ws_read_frame(r_host)
+
+                        # 9. Host takeover bumps epoch -> stale epoch 1 rejected with USER_TAKEOVER_EPOCH_REVOKED
+                        rt = await _ws_rpc(
+                            r_host, w_host,
+                            {"type": "stream.status", "host_device_id": HOST_ID, "takeover": True},
+                        )
+                        self.assertTrue(rt["ok"])
+                        self.assertEqual(rt["generation_epoch"], 2)
+
+                        # 10. Stop stream returns to 0 fps IDLE_LINK_REST
+                        rs = await _ws_rpc(
+                            r_lin, w_lin,
+                            {"type": "stream.stop", "host_device_id": HOST_ID},
+                        )
+                        self.assertTrue(rs["ok"])
+                        self.assertEqual(rs["state"], "IDLE_LINK_REST")
+                        self.assertEqual(rs["target_fps"], 0)
+                    finally:
+                        w_host.close()
+                        w_lin.close()
+                        w_mac.close()
                 finally:
                     server.close()
                     await server.wait_closed()
 
         asyncio.run(_exercise_stream())
 
-        # Desktop daemon mirror.* + input_takeover on_takeover -> GenerationEpochGuard.bump_takeover()
+        # Desktop daemon mirror.* + input_takeover on_takeover -> GenerationEpochGuard.bump_takeover() (P1-5)
         daemon_path = repo_root / "desktop-agent" / "chaos_desktop_daemon.py"
         dspec = importlib.util.spec_from_file_location("chaos_desktop_daemon_stream_test", daemon_path)
         assert dspec and dspec.loader
@@ -270,9 +390,41 @@ class AndroidHostStreamContractTests(unittest.TestCase):
                 mock_backend=True,
             )
             try:
-                st = daemon.handle_mirror_command("mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": 60})
+                # Unleased mirror.start with request_control=True fails closed (P1-5)
+                unleased = daemon.handle_mirror_command("mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": 60})
+                self.assertFalse(unleased["ok"])
+                self.assertEqual(unleased["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
+                # Bool / unsupported requested_fps fails closed (P1-5)
+                bad_fps = daemon.handle_mirror_command(
+                    "mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": True, "session_leased": True}
+                )
+                self.assertFalse(bad_fps["ok"])
+                self.assertEqual(bad_fps["error_code"], "ERR_UNSUPPORTED_FPS")
+
+                # Input before active control writer fails closed (P1-5)
+                no_lock = daemon.handle_mirror_command(
+                    "mirror.input", {"sender_device_id": HOST_ID, "norm_x": 0.5, "norm_y": 0.5, "generation_epoch": 1}
+                )
+                self.assertFalse(no_lock["ok"])
+                self.assertEqual(no_lock["error_code"], "ERR_NOT_ACTIVE_CONTROL_WRITER")
+
+                # Leased mirror.start succeeds
+                st = daemon.handle_mirror_command(
+                    "mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": 60, "session_leased": True}
+                )
                 self.assertTrue(st["ok"], st)
                 self.assertEqual(st["generation_epoch"], 1)
+
+                # Omitting sender_device_id or omitting generation_epoch fails closed (P1-5)
+                no_sender = daemon.handle_mirror_command("mirror.input", {"norm_x": 0.5, "norm_y": 0.5, "generation_epoch": 1})
+                self.assertFalse(no_sender["ok"])
+                self.assertEqual(no_sender["error_code"], "ERR_NOT_ACTIVE_CONTROL_WRITER")
+
+                no_epoch = daemon.handle_mirror_command("mirror.input", {"sender_device_id": HOST_ID, "norm_x": 0.5, "norm_y": 0.5})
+                self.assertFalse(no_epoch["ok"])
+                self.assertEqual(no_epoch["error_code"], "USER_TAKEOVER_EPOCH_REVOKED")
+
                 ok_in = daemon.handle_mirror_command(
                     "mirror.input",
                     {"sender_device_id": HOST_ID, "norm_x": 0.5, "norm_y": 0.5, "generation_epoch": 1},
@@ -294,12 +446,39 @@ class AndroidHostStreamContractTests(unittest.TestCase):
             finally:
                 daemon.close_clients()
 
-        # Verify Android LiveScreenMirrorActivity & ChaosBgUserService stream contract tokens
+        # Verify Android P1-4, P1-6, P2-2, P2-3, P2-4 security invariants
         mirror_java = (
             repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java"
         ).read_text(encoding="utf-8")
-        for tok in ("stream.start", "stream.stop", "stream.input", "Stop & Release Control", "SECURE_SURFACE_PROTECTED", "USER_TAKEOVER_EPOCH_REVOKED"):
+        for tok in (
+            "stream.start", "stream.stop", "stream.input", "Stop & Release Control",
+            "SECURE_SURFACE_PROTECTED", "USER_TAKEOVER_EPOCH_REVOKED",
+            "FLAG_SECURE", "decodeExec", "inSampleSize",
+        ):
             self.assertIn(tok, mirror_java)
+
+        relay_svc_java = (
+            repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosRelayService.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn("dispatchAuthenticatedPayload(mgr, payloadToVerify)", relay_svc_java)
+        self.assertIn("streamTxExec", relay_svc_java)
+
+        bg_java = (
+            repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java"
+        ).read_text(encoding="utf-8")
+        for tok in ("isDisplayFlagSecure(", "MAX_CONSUMED_PROJECTION_TOKENS", "local_host_origin", "queryDisplayMetrics(displayId)"):
+            self.assertIn(tok, bg_java)
+
+        owner_policy_java = (
+            repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/OwnerPolicy.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn("INTERNAL_LOCAL_ONLY", owner_policy_java)
+
+        local_term_java = (
+            repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/LocalHostTerminalActivity.java"
+        ).read_text(encoding="utf-8")
+        for tok in ("activeProcess", "destroyForcibly()", "local_host_origin"):
+            self.assertIn(tok, local_term_java)
 
 
 if __name__ == "__main__":

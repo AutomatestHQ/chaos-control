@@ -1005,14 +1005,101 @@ class DesktopRelayWsClient:
                         self._rpc_tasks.add(task)
                         task.add_done_callback(self._rpc_tasks.discard)
                 elif mtype in ("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status"):
-                    stream_res = await self.daemon._run_on_exec_thread(
-                        self.daemon.handle_mirror_command, mtype, msg
+                    if mtype == "stream.frame":
+                        # Never echo received stream.frame back to relay (prevents relay reflection/echo loops).
+                        continue
+                    dispatch_msg = dict(msg)
+                    env_v3 = (
+                        msg.get("chaos_envelope_v3")
+                        if isinstance(msg.get("chaos_envelope_v3"), dict)
+                        else (msg.get("payload") if isinstance(msg.get("payload"), dict) and cc.is_chaos_envelope_v3(msg.get("payload")) else None)
                     )
-                    reply_type = "stream.frame" if mtype == "stream.frame" else "stream.status"
+                    verified_stream = False
+                    if env_v3 is not None:
+                        try:
+                            task_dict, lease_obj = cc.open_and_verify_envelope_v3_with_lease(
+                                env_v3,
+                                owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                                e2ee_key=self.daemon.vault["e2ee_master_key"],
+                                expected_owner_hash=self.daemon.vault["owner_hash"],
+                                replay_cache=self.daemon._replay_cache,
+                                expected_target_nickname=self.daemon.nickname,
+                                expected_target_slot="desktop",
+                                expected_device_spki_sha256=str(self.daemon.device_entry["spki_sha256"]),
+                            )
+                            if isinstance(task_dict, dict):
+                                dispatch_msg.update(task_dict)
+                            if lease_obj is not None:
+                                dispatch_msg["campaign_lease"] = lease_obj
+                                dispatch_msg["session_leased"] = True
+                            verified_stream = True
+                        except Exception as exc:
+                            await self._send_json(
+                                writer,
+                                {
+                                    "type": "stream.status",
+                                    "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
+                                    "dst_device_id": str(msg.get("src_device_id") or ""),
+                                    "request_id": str(msg.get("request_id") or ""),
+                                    "payload": {
+                                        "ok": False,
+                                        "cmd": mtype,
+                                        "error_code": str(getattr(exc, "code", "ENVELOPE_VERIFICATION_FAILED")),
+                                        "error": scrub_sensitive_telemetry(str(exc)),
+                                    },
+                                },
+                            )
+                            continue
+                    elif isinstance(msg.get("campaign_lease"), dict):
+                        try:
+                            cc.verify_campaign_lease(
+                                msg["campaign_lease"],
+                                owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                                expected_owner_hash=self.daemon.vault["owner_hash"],
+                            )
+                            dispatch_msg["session_leased"] = True
+                            verified_stream = True
+                        except Exception as exc:
+                            await self._send_json(
+                                writer,
+                                {
+                                    "type": "stream.status",
+                                    "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
+                                    "dst_device_id": str(msg.get("src_device_id") or ""),
+                                    "request_id": str(msg.get("request_id") or ""),
+                                    "payload": {
+                                        "ok": False,
+                                        "cmd": mtype,
+                                        "error_code": str(getattr(exc, "code", "LEASE_VERIFICATION_FAILED")),
+                                        "error": scrub_sensitive_telemetry(str(exc)),
+                                    },
+                                },
+                            )
+                            continue
+                    if mtype in ("stream.start", "stream.input") and not verified_stream:
+                        await self._send_json(
+                            writer,
+                            {
+                                "type": "stream.status",
+                                "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
+                                "dst_device_id": str(msg.get("src_device_id") or ""),
+                                "request_id": str(msg.get("request_id") or ""),
+                                "payload": {
+                                    "ok": False,
+                                    "cmd": mtype,
+                                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                                    "error": "Signed ChaosEnvelope v3 or CampaignApprovalLease required for remote stream control",
+                                },
+                            },
+                        )
+                        continue
+                    stream_res = await self.daemon._run_on_exec_thread(
+                        self.daemon.handle_mirror_command, mtype, dispatch_msg
+                    )
                     await self._send_json(
                         writer,
                         {
-                            "type": reply_type,
+                            "type": "stream.status",
                             "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
                             "dst_device_id": str(msg.get("src_device_id") or ""),
                             "request_id": str(msg.get("request_id") or ""),
@@ -1456,8 +1543,57 @@ class StandaloneDesktopDaemon:
                 wayland_restore_token_sealed=True,
             )
             pipeline = _cross_os_media_mod.negotiate_desktop_pipeline(env)
-            viewer = str(step.get("viewer_device_id") or step.get("src_device_id") or "viewer")
-            req_ctrl = bool(step.get("request_control", True))
+            raw_viewer = step.get("viewer_device_id") if step.get("viewer_device_id") is not None else step.get("src_device_id")
+            viewer = raw_viewer.strip() if isinstance(raw_viewer, str) else ""
+            if not viewer:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "INVALID_VIEWER_ID",
+                    "error": "Non-empty viewer_device_id required",
+                }
+            raw_req_ctrl = step.get("request_control", True)
+            if not isinstance(raw_req_ctrl, bool):
+                return {"ok": False, "cmd": cmd, "error_code": "INVALID_PARAM", "error": "request_control must be bool"}
+            req_ctrl = raw_req_ctrl
+            raw_fps = step.get("requested_fps", 30)
+            if raw_fps is None:
+                req_fps = 30
+            elif isinstance(raw_fps, bool) or not isinstance(raw_fps, int) or raw_fps not in (0, 30, 60, 90, 120):
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "ERR_UNSUPPORTED_FPS",
+                    "error": f"requested_fps must be an integer in (0, 30, 60, 90, 120), got {raw_fps!r}",
+                }
+            else:
+                req_fps = raw_fps
+            if req_ctrl:
+                has_preauth = step.get("session_leased") is True or step.get("batch_preauthorized") is True
+                raw_lease = step.get("campaign_lease")
+                if not has_preauth:
+                    if isinstance(raw_lease, dict):
+                        try:
+                            cc.verify_campaign_lease(
+                                raw_lease,
+                                owner_pub_spki_b64=self.vault["owner_pub_spki_b64"],
+                                expected_owner_hash=self.vault["owner_hash"],
+                            )
+                            has_preauth = True
+                        except Exception as exc:
+                            return {
+                                "ok": False,
+                                "cmd": cmd,
+                                "error_code": str(getattr(exc, "code", "UNLEASED_MUTATION_FORBIDDEN")),
+                                "error": f"Invalid campaign_lease for mirror.start: {exc}",
+                            }
+                    else:
+                        return {
+                            "ok": False,
+                            "cmd": cmd,
+                            "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                            "error": "mirror.start with request_control=True requires verified CampaignApprovalLease or pre-authorization",
+                        }
             if req_ctrl and self._mirror_active_writer is not None and self._mirror_active_writer != viewer:
                 return {
                     "ok": False,
@@ -1470,13 +1606,13 @@ class StandaloneDesktopDaemon:
                 self._mirror_active_writer = viewer
                 self.mirror_arbiter.generation_epoch = int(self.epoch_guard.current())
                 self.mirror_arbiter.remote_control_active = True
-            self._mirror_active = True
-            self._mirror_fps = int(step.get("requested_fps") or 30)
+            self._mirror_active = req_fps > 0
+            self._mirror_fps = req_fps
             self._mirror_pipeline = pipeline
             return {
                 "ok": True,
                 "cmd": cmd,
-                "state": "STREAMING_ZERO_BFRAME",
+                "state": "STREAMING_ZERO_BFRAME" if req_fps > 0 else "IDLE_LINK_REST",
                 "target_fps": self._mirror_fps,
                 "active_writer_device_id": self._mirror_active_writer,
                 "generation_epoch": int(self.epoch_guard.current()),
@@ -1537,21 +1673,29 @@ class StandaloneDesktopDaemon:
             }
 
         if action == "input":
-            sender = str(step.get("sender_device_id") or step.get("src_device_id") or self._mirror_active_writer or "")
-            if self._mirror_active_writer is not None and sender != self._mirror_active_writer:
+            raw_sender = step.get("sender_device_id") if step.get("sender_device_id") is not None else step.get("src_device_id")
+            sender = raw_sender.strip() if isinstance(raw_sender, str) else ""
+            if not sender:
                 return {
                     "ok": False,
                     "cmd": cmd,
                     "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
-                    "error": f"{sender!r} does not hold control lock",
+                    "error": "Non-empty sender_device_id required",
                 }
             ev_epoch = step.get("generation_epoch")
-            if ev_epoch is not None and (isinstance(ev_epoch, bool) or int(ev_epoch) != int(self.epoch_guard.current())):
+            if isinstance(ev_epoch, bool) or not isinstance(ev_epoch, int) or ev_epoch != int(self.epoch_guard.current()):
                 return {
                     "ok": False,
                     "cmd": cmd,
                     "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
-                    "error": "Input generation_epoch revoked by local takeover",
+                    "error": "Input requires strict-int generation_epoch matching active epoch",
+                }
+            if self._mirror_active_writer is None or sender != self._mirror_active_writer:
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                    "error": f"{sender!r} does not hold active control lock",
                 }
             if not self.mirror_arbiter.remote_control_active:
                 return {

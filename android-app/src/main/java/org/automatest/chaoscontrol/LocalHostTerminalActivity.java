@@ -29,6 +29,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Local Host Android Terminal (#309).
@@ -38,10 +39,12 @@ import java.util.concurrent.Executors;
 public final class LocalHostTerminalActivity extends Activity {
     static final String CHAOSTERM_LOCAL_URI = "chaosterm://local";
     private static final int MAX_OUTPUT_CHARS = 32_768;
+    private static final long COMMAND_TIMEOUT_SECONDS = 15L;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService shellExec = Executors.newSingleThreadExecutor();
     private final StringBuilder transcript = new StringBuilder();
+    private volatile Process activeProcess = null;
 
     private LinearLayout rootLayout;
     private TextView titleView;
@@ -66,6 +69,14 @@ public final class LocalHostTerminalActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        Process p = activeProcess;
+        if (p != null) {
+            try {
+                p.destroyForcibly();
+            } catch (Throwable ignored) {
+            }
+            activeProcess = null;
+        }
         shellExec.shutdownNow();
         super.onDestroy();
     }
@@ -206,31 +217,62 @@ public final class LocalHostTerminalActivity extends Activity {
             try {
                 JSONObject res = mgr.executeRpc(new JSONObject()
                         .put("cmd", "internal.local_shell")
+                        .put("local_host_origin", true)
                         .put("command", cmd));
-                if (res != null && res.has("output")) {
-                    return res.optString("output", "").trim()
-                            + "\n[uid=2000 exit=" + res.optInt("exit_code", -1) + "]";
+                if (res != null) {
+                    if (res.has("output")) {
+                        return res.optString("output", "").trim()
+                                + "\n[uid=2000 exit=" + res.optInt("exit_code", -1) + "]";
+                    }
+                    String errMsg = res.optString("error", res.optString("error_code", "Shizuku local_shell error"));
+                    return "[uid=2000 error] " + errMsg;
                 }
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                return "[uid=2000 error] " + t.getMessage();
             }
         }
+        Process proc = null;
         try {
-            Process proc = new ProcessBuilder("/system/bin/sh", "-c", cmd)
+            proc = new ProcessBuilder("/system/bin/sh", "-c", cmd)
                     .redirectErrorStream(true)
                     .start();
+            activeProcess = proc;
             StringBuilder sb = new StringBuilder();
+            boolean truncated = false;
             try (BufferedReader br = new BufferedReader(
                     new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
-                while ((line = br.readLine()) != null && sb.length() < MAX_OUTPUT_CHARS) {
+                while ((line = br.readLine()) != null) {
+                    if (sb.length() >= MAX_OUTPUT_CHARS) {
+                        truncated = true;
+                        break;
+                    }
                     if (sb.length() > 0) sb.append('\n');
                     sb.append(line);
                 }
             }
-            int rc = proc.waitFor();
-            return sb.toString() + "\n[sh exit=" + rc + "]";
+            if (truncated) {
+                proc.destroyForcibly();
+                proc.waitFor(2L, TimeUnit.SECONDS);
+                return sb.toString() + "\n[sh output capped at " + MAX_OUTPUT_CHARS + " chars; process terminated]";
+            }
+            boolean finished = proc.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                proc.waitFor(2L, TimeUnit.SECONDS);
+                return sb.toString() + "\n[sh timeout after " + COMMAND_TIMEOUT_SECONDS + "s; process terminated]";
+            }
+            return sb.toString() + "\n[sh exit=" + proc.exitValue() + "]";
         } catch (Throwable t) {
+            if (proc != null) {
+                try {
+                    proc.destroyForcibly();
+                } catch (Throwable ignored) {
+                }
+            }
             return "[error] " + t.getMessage();
+        } finally {
+            activeProcess = null;
         }
     }
 

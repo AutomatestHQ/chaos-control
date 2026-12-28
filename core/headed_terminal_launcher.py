@@ -6,13 +6,17 @@ headed_terminal_launcher.py - Remote Headed ChaosTerminal Window Launcher (ADR-0
 Launches visible, interactive OS terminal windows (Linux, macOS, Windows) backed by tmux or a
 POSIX PTY with strict `shell=False` scoped argv validation, `ready_marker` detection,
 `initial_input` delivery, `GenerationEpochGuard` takeover fencing (`USER_TAKEOVER_EPOCH_REVOKED`),
-and guaranteed `systemd` preservation (never restarts, stops, or signals systemd units).
+and `systemd`-preserving launch/input policy (the launcher never invokes or signals `systemd`
+units and rejects forbidden unit-control invocations in argv, shell `-c` payloads, and inputs;
+host-level OS MAC/user permissions still provide the ultimate enforcement boundary once an
+interactive user shell is open).
 
 Pure stdlib. Zero interactive `input()`, zero outbound network calls, zero PII.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import pty
@@ -39,14 +43,17 @@ MAX_CAPTURE_LINES: int = 500
 MAX_BUFFER_CHARS: int = 131_072
 MAX_INPUT_CHARS: int = 16_384
 MAX_ARGV_LEN: int = 64
+MAX_CLOSED_SESSIONS: int = 64
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _SAFE_TITLE_RE = re.compile(r"^[A-Za-z0-9 _.:/()\[\]-]{1,80}$")
+_WIN_SHELL_METACHAR_RE = re.compile(r"[;|&$`%\r\n<>()^!]")
 
 # Binaries that must never be invoked via headed terminal launcher (preserves systemd & host safety).
 FORBIDDEN_BINARIES: frozenset[str] = frozenset({
     "systemctl",
     "service",
+    "launchctl",
     "init",
     "telinit",
     "shutdown",
@@ -63,6 +70,12 @@ FORBIDDEN_BINARIES: frozenset[str] = frozenset({
     "parted",
     "dd",
 })
+
+_FORBIDDEN_UNIT_CONTROL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:systemctl|service|launchctl|telinit|shutdown|reboot|poweroff|halt)(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
+_SHELL_EXEC_FLAGS: frozenset[str] = frozenset({"-c", "-lc", "-ic", "/c", "/k", "-command", "-encodedcommand"})
 
 LINUX_EMULATORS: tuple[str, ...] = (
     "gnome-terminal",
@@ -153,9 +166,36 @@ def validate_scoped_argv(
             "FORBIDDEN_BINARY",
             f"Binary {base!r} is forbidden by systemd-preserving terminal policy",
         )
+    # Inspect shell -c / -Command script arguments for forbidden unit-control invocations.
+    for idx, arg in enumerate(out[1:], start=1):
+        if arg.lower() in _SHELL_EXEC_FLAGS and idx + 1 < len(out):
+            script_arg = out[idx + 1]
+            if _FORBIDDEN_UNIT_CONTROL_RE.search(script_arg):
+                raise HeadedTerminalError(
+                    "FORBIDDEN_BINARY",
+                    "Shell command argument invokes a forbidden unit-control/system-control binary",
+                )
     if allowed_binaries is not None and base not in allowed_binaries and out[0] not in allowed_binaries:
         raise HeadedTerminalError("BINARY_NOT_ALLOWLISTED", f"Binary {out[0]!r} not in allowed_binaries")
     return out
+
+
+def _check_input_preserves_systemd(text: str) -> None:
+    if _FORBIDDEN_UNIT_CONTROL_RE.search(text):
+        raise HeadedTerminalError(
+            "FORBIDDEN_SYSTEMD_MUTATION",
+            "Terminal input blocked by systemd-preserving unit-control policy",
+        )
+
+
+def _sanitize_title(title: str) -> str:
+    return title.strip() if isinstance(title, str) and _SAFE_TITLE_RE.fullmatch(title.strip()) else "ChaosTerminal"
+
+
+def _build_tmux_session_name(session_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_]", "_", session_id)[:24]
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:8]
+    return f"cc_{safe}_{digest}"
 
 
 def validate_cwd(cwd: str | Path | None, *, allowed_roots: Sequence[Path] = ()) -> str:
@@ -217,7 +257,7 @@ def build_emulator_argv(
     os_name: str | None = None,
 ) -> list[str]:
     """Build deterministic `shell=False` argv for a headed terminal emulator across Linux/macOS/Windows."""
-    clean_title = title.strip() if isinstance(title, str) and _SAFE_TITLE_RE.fullmatch(title.strip()) else "ChaosTerminal"
+    clean_title = _sanitize_title(title)
     cmd = list(inner_argv)
     if emulator == "gnome-terminal":
         base = ["gnome-terminal", f"--title={clean_title}"]
@@ -243,7 +283,7 @@ def build_emulator_argv(
         base = ["kitty", "--title", clean_title]
         if cwd:
             base.extend(["--directory", cwd])
-        return [*base, *cmd]
+        return [*base, "--", *cmd]
     if emulator == "wezterm":
         base = ["wezterm", "start"]
         if cwd:
@@ -257,10 +297,16 @@ def build_emulator_argv(
         base = ["wt.exe", "--title", clean_title]
         if cwd:
             base.extend(["-d", cwd])
-        return [*base, *cmd]
-    if emulator == "powershell.exe":
-        return ["powershell.exe", "-NoExit", "-Command", "&", *cmd]
-    if emulator == "cmd.exe":
+        return [*base, "--", *cmd]
+    if emulator in ("powershell.exe", "cmd.exe"):
+        for idx, tok in enumerate(cmd):
+            if _WIN_SHELL_METACHAR_RE.search(tok):
+                raise HeadedTerminalError(
+                    "SHELL_METACHAR_FORBIDDEN",
+                    f"Windows {emulator} argument[{idx}] contains forbidden shell metacharacters",
+                )
+        if emulator == "powershell.exe":
+            return ["powershell.exe", "-NoProfile", "-NoExit", "-Command", "&", *cmd]
         return ["cmd.exe", "/K", *cmd]
     return cmd
 
@@ -401,13 +447,16 @@ class HeadedTerminalLauncher:
         clean_cwd = validate_cwd(cwd, allowed_roots=self.allowed_workspace_roots)
         if ready_marker is not None and (not isinstance(ready_marker, str) or _has_ctl_chars(ready_marker)):
             raise HeadedTerminalError("INVALID_READY_MARKER", "ready_marker must be a printable string")
-        if initial_input is not None and (
-            not isinstance(initial_input, str)
-            or len(initial_input) > MAX_INPUT_CHARS
-            or _has_ctl_chars(initial_input, allow_newlines=True)
-        ):
-            raise HeadedTerminalError("INVALID_INITIAL_INPUT", "initial_input invalid or exceeds size limit")
+        if initial_input is not None:
+            if (
+                not isinstance(initial_input, str)
+                or len(initial_input) > MAX_INPUT_CHARS
+                or _has_ctl_chars(initial_input, allow_newlines=True)
+            ):
+                raise HeadedTerminalError("INVALID_INITIAL_INPUT", "initial_input invalid or exceeds size limit")
+            _check_input_preserves_systemd(initial_input)
 
+        clean_title = _sanitize_title(title)
         chosen_emu = select_terminal_emulator(
             preferred=emulator,
             os_name=self._os_name,
@@ -420,9 +469,9 @@ class HeadedTerminalLauncher:
         use_tmux = clean_backend == "tmux" or (
             clean_backend == "auto" and self._os_name != "windows" and bool(self._which_fn("tmux"))
         )
-        tmux_name = f"cc_{re.sub(r'[^A-Za-z0-9_]', '_', sid)}" if use_tmux else None
+        tmux_name = _build_tmux_session_name(sid) if use_tmux else None
         if use_tmux and tmux_name:
-            inner = ["tmux", "new-session", "-A", "-s", tmux_name, *clean_argv]
+            inner = ["tmux", "new-session", "-A", "-s", tmux_name, "--", *clean_argv]
             eff_backend = "tmux"
         elif clean_backend == "pty" or (clean_backend == "auto" and chosen_emu == "pty-headless" and self._os_name != "windows"):
             inner = clean_argv
@@ -435,7 +484,7 @@ class HeadedTerminalLauncher:
             build_emulator_argv(
                 emulator=chosen_emu,
                 inner_argv=inner,
-                title=title,
+                title=clean_title,
                 cwd=clean_cwd,
                 os_name=self._os_name,
             )
@@ -444,6 +493,7 @@ class HeadedTerminalLauncher:
         )
 
         with self._lock:
+            self._prune_closed_sessions_locked()
             if sid in self._sessions and self._sessions[sid].state != "closed":
                 raise HeadedTerminalError("SESSION_EXISTS", f"Terminal session {sid!r} is already active")
             sess = HeadedTerminalSession(
@@ -454,7 +504,7 @@ class HeadedTerminalLauncher:
                 argv=clean_argv,
                 launch_argv=launch_argv,
                 cwd=clean_cwd,
-                title=title,
+                title=clean_title,
                 ready_marker=ready_marker,
                 initial_input=initial_input,
                 generation_epoch=eff_epoch,
@@ -529,15 +579,33 @@ class HeadedTerminalLauncher:
             self._sessions[sid] = sess
 
         if initial_input is not None and (ready_marker is None or sess.ready_marker_seen):
-            self.send_input(sid, initial_input, append_newline=True, generation_epoch=eff_epoch)
-            with self._lock:
-                sess.initial_input_sent = True
+            try:
+                self.send_input(sid, initial_input, append_newline=True, generation_epoch=eff_epoch)
+                with self._lock:
+                    sess.initial_input_sent = True
+            except Exception:
+                try:
+                    self.close_session(sid)
+                except Exception:
+                    pass
+                raise
 
         return {
             "ok": True,
             "cmd": "terminal.launch_headed",
             "session": sess.to_state_dict(),
         }
+
+    def _prune_closed_sessions_locked(self) -> None:
+        closed = [
+            (s.created_at_ms, sid)
+            for sid, s in self._sessions.items()
+            if s.state == "closed"
+        ]
+        if len(closed) > MAX_CLOSED_SESSIONS:
+            closed.sort()
+            for _, old_sid in closed[: len(closed) - MAX_CLOSED_SESSIONS]:
+                self._sessions.pop(old_sid, None)
 
     def send_input(
         self,
@@ -550,10 +618,13 @@ class HeadedTerminalLauncher:
         eff_epoch = self._assert_epoch(generation_epoch)
         if not isinstance(text, str) or len(text) > MAX_INPUT_CHARS or _has_ctl_chars(text, allow_newlines=True):
             raise HeadedTerminalError("INVALID_INPUT", "text must be a bounded string without raw control chars")
+        _check_input_preserves_systemd(text)
         if not isinstance(append_newline, bool):
             raise HeadedTerminalError("INVALID_INPUT", "append_newline must be bool")
         payload = text + ("\n" if append_newline and not text.endswith("\n") else "")
 
+        tmux_target: str | None = None
+        runner_args: tuple[list[str], str] | None = None
         with self._lock:
             sess = self._sessions.get(session_id)
             if sess is None or sess.state == "closed":
@@ -565,43 +636,51 @@ class HeadedTerminalLauncher:
                 )
             sess.input_history.append(payload)
             if self._process_runner is not None:
-                res = self._process_runner(
-                    sess.launch_argv,
-                    sess.cwd,
-                    {
-                        "action": "send",
-                        "session_id": session_id,
-                        "text": payload,
-                        "shell": False,
-                        "preserves_systemd": True,
-                    },
-                )
-                extra_out = str(res.get("output") or "")
-                if extra_out:
-                    sess.output_buffer = (sess.output_buffer + extra_out)[-MAX_BUFFER_CHARS:]
-                    if sess.ready_marker and sess.ready_marker in sess.output_buffer:
-                        sess.ready_marker_seen = True
+                runner_args = (list(sess.launch_argv), sess.cwd)
             elif sess._pty_master_fd is not None:
                 os.write(sess._pty_master_fd, payload.encode("utf-8"))
                 self._drain_pty_locked(sess, timeout_s=0.08)
             elif sess.backend == "tmux" and sess.tmux_session and self._which_fn("tmux"):
+                tmux_target = sess.tmux_session
+
+        if runner_args is not None and self._process_runner is not None:
+            res = self._process_runner(
+                runner_args[0],
+                runner_args[1],
+                {
+                    "action": "send",
+                    "session_id": session_id,
+                    "text": payload,
+                    "shell": False,
+                    "preserves_systemd": True,
+                },
+            )
+            extra_out = str(res.get("output") or "")
+            if extra_out:
+                with self._lock:
+                    sess2 = self._sessions.get(session_id)
+                    if sess2 is not None:
+                        sess2.output_buffer = (sess2.output_buffer + extra_out)[-MAX_BUFFER_CHARS:]
+                        if sess2.ready_marker and sess2.ready_marker in sess2.output_buffer:
+                            sess2.ready_marker_seen = True
+        elif tmux_target is not None:
+            subprocess.run(
+                ["tmux", "send-keys", "-t", tmux_target, "-l", "--", text],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+            if append_newline:
                 subprocess.run(
-                    ["tmux", "send-keys", "-t", sess.tmux_session, "-l", text],
+                    ["tmux", "send-keys", "-t", tmux_target, "Enter"],
                     shell=False,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=5.0,
                     check=False,
                 )
-                if append_newline:
-                    subprocess.run(
-                        ["tmux", "send-keys", "-t", sess.tmux_session, "Enter"],
-                        shell=False,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        timeout=5.0,
-                        check=False,
-                    )
 
         return {
             "ok": True,
@@ -615,38 +694,53 @@ class HeadedTerminalLauncher:
     def capture_output(self, session_id: str, *, max_lines: int = 120) -> dict[str, Any]:
         if not _is_strict_int(max_lines) or not (1 <= max_lines <= MAX_CAPTURE_LINES):
             raise HeadedTerminalError("INVALID_MAX_LINES", f"max_lines must be in 1..{MAX_CAPTURE_LINES}")
+        tmux_target: str | None = None
+        runner_args: tuple[list[str], str] | None = None
         with self._lock:
             sess = self._sessions.get(session_id)
             if sess is None:
                 raise HeadedTerminalError("SESSION_NOT_FOUND", f"Unknown terminal session {session_id!r}")
             if self._process_runner is not None:
-                res = self._process_runner(
-                    sess.launch_argv,
-                    sess.cwd,
-                    {
-                        "action": "capture",
-                        "session_id": session_id,
-                        "max_lines": max_lines,
-                        "shell": False,
-                        "preserves_systemd": True,
-                    },
-                )
-                if isinstance(res.get("output"), str) and res["output"]:
-                    sess.output_buffer = res["output"][-MAX_BUFFER_CHARS:]
+                runner_args = (list(sess.launch_argv), sess.cwd)
             elif sess._pty_master_fd is not None:
                 self._drain_pty_locked(sess, timeout_s=0.08)
             elif sess.backend == "tmux" and sess.tmux_session and self._which_fn("tmux"):
-                proc = subprocess.run(
-                    ["tmux", "capture-pane", "-p", "-t", sess.tmux_session, "-S", f"-{max_lines}"],
-                    shell=False,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=5.0,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    sess.output_buffer = (proc.stdout or "")[-MAX_BUFFER_CHARS:]
+                tmux_target = sess.tmux_session
+
+        captured_text: str | None = None
+        if runner_args is not None and self._process_runner is not None:
+            res = self._process_runner(
+                runner_args[0],
+                runner_args[1],
+                {
+                    "action": "capture",
+                    "session_id": session_id,
+                    "max_lines": max_lines,
+                    "shell": False,
+                    "preserves_systemd": True,
+                },
+            )
+            if isinstance(res.get("output"), str) and res["output"]:
+                captured_text = res["output"]
+        elif tmux_target is not None:
+            proc = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", tmux_target, "-S", f"-{max_lines}"],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                captured_text = proc.stdout or ""
+
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is None:
+                raise HeadedTerminalError("SESSION_NOT_FOUND", f"Unknown terminal session {session_id!r}")
+            if captured_text is not None:
+                sess.output_buffer = captured_text[-MAX_BUFFER_CHARS:]
             if sess.ready_marker and sess.ready_marker in sess.output_buffer:
                 sess.ready_marker_seen = True
             lines = sess.output_buffer.splitlines()[-max_lines:]
@@ -728,10 +822,21 @@ class HeadedTerminalLauncher:
                     sess._proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     try:
-                        sess._proc.kill()
+                        if self._os_name != "windows":
+                            os.killpg(os.getpgid(sess._proc.pid), signal.SIGKILL)
+                        else:
+                            sess._proc.kill()
                     except OSError:
+                        try:
+                            sess._proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        sess._proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
                         pass
             sess.state = "closed"
+            self._prune_closed_sessions_locked()
             return {
                 "ok": True,
                 "cmd": "terminal.close",
@@ -746,35 +851,61 @@ class HeadedTerminalLauncher:
         clean_cmd = str(cmd or "").strip().lower()
         try:
             if clean_cmd == "terminal.launch_headed":
+                raw_spawn = params.get("spawn", True)
+                if not isinstance(raw_spawn, bool):
+                    raise HeadedTerminalError("INVALID_INPUT", "spawn must be a boolean")
+                raw_title = params.get("title", "ChaosTerminal")
+                if raw_title is not None and not isinstance(raw_title, str):
+                    raise HeadedTerminalError("INVALID_INPUT", "title must be a string")
+                raw_backend = params.get("backend", "auto")
+                if raw_backend is not None and not isinstance(raw_backend, str):
+                    raise HeadedTerminalError("INVALID_INPUT", "backend must be a string")
                 return self.launch_headed(
                     session_id=params.get("session_id"),
                     argv=params.get("argv"),
                     cwd=params.get("cwd"),
                     emulator=params.get("emulator"),
-                    title=str(params.get("title") or "ChaosTerminal"),
+                    title=raw_title if raw_title is not None else "ChaosTerminal",
                     ready_marker=params.get("ready_marker"),
                     initial_input=params.get("initial_input"),
                     generation_epoch=params.get("generation_epoch"),
-                    backend=str(params.get("backend") or "auto"),
-                    spawn=bool(params.get("spawn", True)),
+                    backend=raw_backend if raw_backend is not None else "auto",
+                    spawn=raw_spawn,
                 )
             if clean_cmd == "terminal.send":
+                raw_sid = params.get("session_id")
+                raw_text = params.get("text")
+                raw_nl = params.get("append_newline", True)
+                if not isinstance(raw_sid, str) or not raw_sid.strip():
+                    raise HeadedTerminalError("INVALID_SESSION_ID", "session_id must be a non-empty string")
+                if not isinstance(raw_text, str):
+                    raise HeadedTerminalError("INVALID_INPUT", "text must be a string")
+                if not isinstance(raw_nl, bool):
+                    raise HeadedTerminalError("INVALID_INPUT", "append_newline must be a boolean")
                 return self.send_input(
-                    str(params.get("session_id") or ""),
-                    str(params.get("text") or ""),
-                    append_newline=bool(params.get("append_newline", True)),
+                    raw_sid,
+                    raw_text,
+                    append_newline=raw_nl,
                     generation_epoch=params.get("generation_epoch"),
                 )
             if clean_cmd == "terminal.capture":
-                return self.capture_output(
-                    str(params.get("session_id") or ""),
-                    max_lines=int(params.get("max_lines", 120)),
-                )
+                raw_sid = params.get("session_id")
+                if not isinstance(raw_sid, str) or not raw_sid.strip():
+                    raise HeadedTerminalError("INVALID_SESSION_ID", "session_id must be a non-empty string")
+                raw_max = params.get("max_lines", 120)
+                if not _is_strict_int(raw_max):
+                    raise HeadedTerminalError("INVALID_MAX_LINES", "max_lines must be a strict integer")
+                return self.capture_output(raw_sid, max_lines=raw_max)
             if clean_cmd == "terminal.state":
                 sid = params.get("session_id")
-                return self.get_state(str(sid) if sid else None)
+                if sid is not None and not isinstance(sid, str):
+                    raise HeadedTerminalError("INVALID_SESSION_ID", "session_id must be a string")
+                return self.get_state(sid if sid else None)
             if clean_cmd == "terminal.close":
-                return self.close_session(str(params.get("session_id") or ""))
+                raw_sid = params.get("session_id")
+                if not isinstance(raw_sid, str) or not raw_sid.strip():
+                    raise HeadedTerminalError("INVALID_SESSION_ID", "session_id must be a non-empty string")
+                return self.close_session(raw_sid)
             return {"ok": False, "error_code": "UNKNOWN_TERMINAL_CMD", "error": f"Unknown command {cmd!r}"}
         except HeadedTerminalError as exc:
             return {"ok": False, "error_code": exc.code, "error": str(exc)}
