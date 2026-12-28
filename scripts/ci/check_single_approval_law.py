@@ -167,6 +167,7 @@ RUNTIME_PYTHON_FILES = (
     "core/ios_replaykit_and_guide_hud_guard.py",
     "desktop-agent/macos_host_parity_contract.py",
     "desktop-agent/ios_wireless_xpc_and_zeromac_ci_contract.py",
+    "core/render_review_feed_and_fsl_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
