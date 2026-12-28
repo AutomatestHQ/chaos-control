@@ -56,11 +56,7 @@ FORBIDDEN_BYOA_SCHEMES: tuple[str, ...] = (
     "dropbox:",
     "onedrive:",
 )
-_GENERIC_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]+:")
-_SINGLE_LETTER_HOST_RE = re.compile(r"^[a-z]:/")
-_IPV6_SCP_RE = re.compile(r"^(?:[^/\s@]+@)?\[[0-9a-f:]+\]:")
-_RSYNC_DAEMON_RE = re.compile(r"^[^/\s]+::")
-_SCP_REMOTE_RE = re.compile(r"^[^/\s@]+@[^/\s:]+:")
+_WIN_DRIVE_RE = re.compile(r"^[a-z]:$")
 
 
 def _require_bool(val: Any, name: str) -> bool:
@@ -69,9 +65,15 @@ def _require_bool(val: Any, name: str) -> bool:
     return val
 
 
+def _fmt_int(val: int) -> str:
+    if abs(val) < 10**9:
+        return str(val)
+    return ">=10^9" if val > 0 else "<=-10^9"
+
+
 def _has_forbidden_chars(text: str) -> bool:
     return any(
-        ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or unicodedata.category(ch) in ("Cf", "Cs")
+        ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or unicodedata.category(ch) in ("Cf", "Cs", "Zl", "Zp")
         for ch in text
     )
 
@@ -88,16 +90,24 @@ def _has_git_marker(anc: Path) -> bool:
             pass
         else:
             return True
-    # Bare git repository check: HEAD + objects + refs.
+    # Bare git repository check: HEAD + objects + (refs or reftable).
     try:
         os.lstat(anc / "HEAD")
         os.lstat(anc / "objects")
-        os.lstat(anc / "refs")
-        return True
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as exc:
         return exc.errno not in (errno.ENAMETOOLONG, errno.ENOENT, errno.ENOTDIR)
+    for sub in ("refs", "reftable"):
+        try:
+            os.lstat(anc / sub)
+            return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno not in (errno.ENAMETOOLONG, errno.ENOENT, errno.ENOTDIR):
+                return True
+    return False
 
 
 def validate_host_vr_gpu_job(req: Mapping[str, Any], *, current_temp_c: float = 62.0) -> dict[str, Any]:
@@ -106,9 +116,9 @@ def validate_host_vr_gpu_job(req: Mapping[str, Any], *, current_temp_c: float = 
         raise ValueError("INVALID_REQUEST: req must be a mapping")
     if type(current_temp_c) is int:
         if current_temp_c >= HOST_THERMAL_MAX_C:
-            raise PermissionError(f"HOST_THERMAL_GATE_TRIPPED: {current_temp_c}C >= {HOST_THERMAL_MAX_C:.1f}C")
+            raise PermissionError(f"HOST_THERMAL_GATE_TRIPPED: {_fmt_int(current_temp_c)}C >= {HOST_THERMAL_MAX_C:.1f}C")
         if current_temp_c < HOST_THERMAL_MIN_C:
-            raise ValueError(f"INVALID_THERMAL_READING: {current_temp_c}C < {HOST_THERMAL_MIN_C:.1f}C")
+            raise ValueError(f"INVALID_THERMAL_READING: {_fmt_int(current_temp_c)}C < {HOST_THERMAL_MIN_C:.1f}C")
     elif type(current_temp_c) is float:
         if not math.isfinite(current_temp_c):
             raise ValueError("INVALID_THERMAL_READING: current_temp_c must be a finite number")
@@ -120,7 +130,8 @@ def validate_host_vr_gpu_job(req: Mapping[str, Any], *, current_temp_c: float = 
         raise ValueError("INVALID_THERMAL_READING: current_temp_c must be a finite int or float")
     raw_vram = req.get("projected_vram_mib")
     if type(raw_vram) is not int or raw_vram <= 0 or raw_vram > HOST_VRAM_CEILING_MIB:
-        raise ValueError(f"VRAM_BUDGET_EXCEEDED: {raw_vram!r} MiB outside (0, {HOST_VRAM_CEILING_MIB}]")
+        label = _fmt_int(raw_vram) if type(raw_vram) is int else repr(raw_vram)
+        raise ValueError(f"VRAM_BUDGET_EXCEEDED: {label} MiB outside (0, {HOST_VRAM_CEILING_MIB}]")
     pauses_llama = _require_bool(req.get("pauses_llama_coder", False), "pauses_llama_coder")
     prefer_gpusched = _require_bool(req.get("prefer_gpusched", True), "prefer_gpusched")
     rollback_trapped = _require_bool(req.get("rollback_trapped", False), "rollback_trapped")
@@ -135,7 +146,9 @@ def validate_host_vr_gpu_job(req: Mapping[str, Any], *, current_temp_c: float = 
         "max_approvals": MAX_APPROVALS,
         "mid_run_approvals": MID_RUN_APPROVALS_ALLOWED,
         "post_run_approvals": POST_RUN_APPROVALS_ALLOWED,
+        "pauses_llama_coder": pauses_llama,
         "prefer_gpusched": prefer_gpusched,
+        "rollback_trapped": rollback_trapped,
         "vram_mib": raw_vram,
     }
 
@@ -150,14 +163,11 @@ def assert_byoa_pack_strictly_local(dest_uri_or_path: str) -> Path:
     if not raw:
         raise ValueError("Empty or whitespace-only BYOA path")
     norm = unicodedata.normalize("NFKC", raw).lower().replace("\\", "/")
+    first_seg = norm.split("/", 1)[0]
     if (
         norm.startswith("//")
         or any(norm.startswith(scheme) for scheme in FORBIDDEN_BYOA_SCHEMES)
-        or _GENERIC_SCHEME_RE.match(norm)
-        or (os.name != "nt" and _SINGLE_LETTER_HOST_RE.match(norm))
-        or _IPV6_SCP_RE.match(norm)
-        or _RSYNC_DAEMON_RE.match(norm)
-        or _SCP_REMOTE_RE.match(norm)
+        or (":" in first_seg and not (os.name == "nt" and _WIN_DRIVE_RE.fullmatch(first_seg) and "/" in norm))
     ):
         raise PermissionError(f"COPPA_BYOA_EGRESS_FORBIDDEN: remote transfer forbidden ({raw!r})")
     try:
@@ -167,7 +177,7 @@ def assert_byoa_pack_strictly_local(dest_uri_or_path: str) -> Path:
     except (RuntimeError, OSError) as exc:
         raise ValueError(f"INVALID_BYOA_PATH: {exc}") from exc
     for cand in (expanded, abs_expanded, resolved):
-        if any(part.casefold() == ".git" for part in cand.parts):
+        if any(unicodedata.normalize("NFKC", part).casefold() == ".git" for part in cand.parts):
             raise PermissionError(f"MOJANG_GIT_COMMIT_FORBIDDEN: BYOA pack inside git tree ({cand})")
         for anc in (cand, *cand.parents):
             if _has_git_marker(anc):
@@ -180,8 +190,10 @@ def authorize_dad_copilot_vr_op(op: str, *, phase: str, has_valid_lease: bool) -
         raise ValueError("INVALID_COPILOT_ARG: op and phase must be strings")
     if not op.isascii() or not phase.isascii() or _has_forbidden_chars(op) or _has_forbidden_chars(phase):
         raise ValueError("INVALID_COPILOT_ARG: op and phase must be printable ASCII")
-    clean_op = op.strip()
-    clean_phase = phase.strip().upper()
+    if op != op.strip() or phase != phase.strip():
+        raise ValueError("INVALID_COPILOT_ARG: surrounding whitespace forbidden")
+    clean_op = op
+    clean_phase = phase.upper()
     if clean_phase not in VALID_VR_COPILOT_PHASES:
         raise ValueError(f"UNKNOWN_VR_COPILOT_PHASE: {clean_phase!r}")
     if clean_phase == "INVESTIGATE":
