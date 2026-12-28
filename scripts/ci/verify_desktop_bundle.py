@@ -153,6 +153,7 @@ BUNDLE_TOP_FILES: tuple[str, ...] = (
     "upgrade-desktop.sh",
     "LICENSE",
     "README.md",
+    "RELEASE_META.json",
 )
 
 BUNDLE_DIRS: tuple[str, ...] = (
@@ -430,6 +431,24 @@ def build_desktop_bundle(repo_root: Path, output_dir: Path) -> dict[str, Any]:
                 _assert_no_symlink_components_under(out_root, dst_f)
                 _copy_regular_nofollow(src_f, dst_f)
                 copied_rels.add(rel)
+
+    if "RELEASE_META.json" not in copied_rels and (src_root / ".git").exists():
+        try:
+            if str(src_root) not in sys.path:
+                sys.path.insert(0, str(src_root))
+            from core import version_resolver  # noqa: PLC0415
+
+            meta = version_resolver.derive_from_git(src_root)
+            meta_dst = out_root / "RELEASE_META.json"
+            _assert_no_symlink_components_under(out_root, meta_dst)
+            _atomic_write_regular(
+                meta_dst,
+                (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                0o644,
+            )
+            copied_rels.add("RELEASE_META.json")
+        except Exception:
+            pass
 
     sorted_rels = sorted(copied_rels)
     sum_lines = [f"{sha256_file(out_root / rel)}  {rel}" for rel in sorted_rels]

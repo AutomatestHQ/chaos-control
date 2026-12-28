@@ -27,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 from core.device_registry import validate_nickname  # noqa: E402
 from core.safe_fs import atomic_write_regular_file  # noqa: E402
 from core.version import APP_VERSION  # noqa: E402
+from core.version_resolver import resolve_runtime_version  # noqa: E402
 
 LEGACY_V1_SYSTEMD_UNITS: tuple[str, ...] = (
     "chaos-control.service",
@@ -180,9 +181,16 @@ def render_service_manifest(
     relay_tail = f' --relay-url "{clean_relay}"' if clean_relay else ""
 
     if plat == "linux":
+        display_version = str(
+            resolve_runtime_version(
+                repo_root=REPO_ROOT,
+                release_meta_path=REPO_ROOT / "RELEASE_META.json",
+            ).get("version")
+            or APP_VERSION
+        )
         return (
             "[Unit]\n"
-            f"Description=ChaosControl v{APP_VERSION} Zero-Popup Standalone Desktop Agent\n"
+            f"Description=ChaosControl v{display_version} Zero-Popup Standalone Desktop Agent\n"
             "After=network-online.target\n\n"
             "[Service]\n"
             "Type=simple\n"

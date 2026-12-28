@@ -683,7 +683,14 @@ class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
                 secrets_dir=secrets_dir,
                 workspace_root=ws_root,
             )
-            self.assertIn(f"Description=ChaosControl v{sealer_cli.APP_VERSION} ", manifest_txt)
+            expected_display_ver = str(
+                install_service.resolve_runtime_version(
+                    repo_root=REPO_ROOT,
+                    release_meta_path=REPO_ROOT / "RELEASE_META.json",
+                ).get("version")
+                or sealer_cli.APP_VERSION
+            )
+            self.assertIn(f"Description=ChaosControl v{expected_display_ver} ", manifest_txt)
 
             daemon_help = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py"), "--help"],
