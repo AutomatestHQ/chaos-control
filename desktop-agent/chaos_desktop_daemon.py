@@ -1928,7 +1928,10 @@ def build_status_json(
     paired = bool(simulate_mobile_peer) or _paired_mobile_spki_present(
         secrets_dir or str(Path.home() / ".chaos-control" / "secrets")
     )
-    runtime = resolve_runtime_version(repo_root=REPO_ROOT)
+    runtime = resolve_runtime_version(
+        repo_root=REPO_ROOT,
+        release_meta_path=REPO_ROOT / "RELEASE_META.json",
+    )
     runtime_version = str(runtime.get("version") or APP_VERSION)
     try:
         runtime_code = (

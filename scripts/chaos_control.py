@@ -1894,6 +1894,21 @@ def cmd_reconnect_desktop(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolved_display_version() -> str:
+    try:
+        from core.version_resolver import resolve_runtime_version
+
+        return str(
+            resolve_runtime_version(
+                repo_root=REPO_ROOT,
+                release_meta_path=REPO_ROOT / "RELEASE_META.json",
+            ).get("version")
+            or APP_VERSION
+        )
+    except Exception:
+        return APP_VERSION
+
+
 def cmd_devices(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
     vault = cc.generate_owner_vault(secrets_dir)
@@ -1940,7 +1955,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
         )
         return 0
 
-    print(f"ChaosControl v{APP_VERSION} Active Devices ({len(devices)}/2 slots):")
+    print(f"ChaosControl v{_resolved_display_version()} Active Devices ({len(devices)}/2 slots):")
     if not devices:
         print("  (no devices enrolled)")
     for d in devices:
@@ -2960,7 +2975,7 @@ def _emit_doctor_report(report: dict[str, Any], *, as_json: bool) -> int:
     if as_json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print(f"ChaosControl v{APP_VERSION} Doctor ({report['status'].upper()}):")
+        print(f"ChaosControl v{_resolved_display_version()} Doctor ({report['status'].upper()}):")
         for chk in report["checks"]:
             tag = chk["status"].upper()
             print(f"  [{tag}] {chk['name']}: {chk['detail']}")

@@ -104,6 +104,7 @@ PAYLOAD_FILES = (
     "mcp_server.py",
     "LICENSE",
     "README.md",
+    "RELEASE_META.json",
 )
 PAYLOAD_DIRS = (
     "scripts",
@@ -317,6 +318,7 @@ PAYLOAD_FILES = {
     "mcp_server.py",
     "LICENSE",
     "README.md",
+    "RELEASE_META.json",
 }
 PAYLOAD_DIRS = (
     "scripts",
