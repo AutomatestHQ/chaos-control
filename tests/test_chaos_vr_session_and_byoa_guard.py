@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -19,6 +20,39 @@ from core.chaos_vr_session_and_byoa_guard import (
     authorize_dad_copilot_vr_op,
     validate_host_vr_gpu_job,
 )
+
+
+class _EvilInt(int):
+    def __le__(self, other: object) -> bool:
+        return False
+
+    def __gt__(self, other: object) -> bool:
+        return False
+
+    def __ge__(self, other: object) -> bool:
+        return False
+
+
+class _EvilFloat(float):
+    def __ge__(self, other: object) -> bool:
+        return False
+
+
+class _EvilStr(str):
+    def lower(self) -> str:
+        return "safe.cvrmc"
+
+    def upper(self) -> str:
+        return "EXECUTE_SILENTLY"
+
+    def strip(self, chars: str | None = None) -> str:
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    def __hash__(self) -> int:
+        return hash("vr.spectator_peek")
 
 
 class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
@@ -64,14 +98,14 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
         self.assertTrue(edge["ok"])
 
     def test_rejects_thermal_and_vram_exceedance(self) -> None:
-        for bad_temp in (90.0, 91.5):
-            with self.assertRaises(PermissionError):
+        for bad_temp in (90, 90.0, 91.5, 10**400):
+            with self.assertRaises(PermissionError, msg=repr(bad_temp)):
                 validate_host_vr_gpu_job({"projected_vram_mib": 2500, "rollback_trapped": True}, current_temp_c=bad_temp)
-        for non_finite in (float("nan"), float("inf"), float("-inf"), True):
-            with self.assertRaises(ValueError):
-                validate_host_vr_gpu_job({"projected_vram_mib": 2500, "rollback_trapped": True}, current_temp_c=non_finite)
-        for bad_vram in (0, -1, 4741, 4900, True, 3070.5, "3000", None):
-            with self.assertRaises(ValueError):
+        for bad_reading in (float("nan"), float("inf"), float("-inf"), True, -1, -100.0, _EvilFloat(150.0), _EvilInt(150)):
+            with self.assertRaises(ValueError, msg=repr(bad_reading)):
+                validate_host_vr_gpu_job({"projected_vram_mib": 2500, "rollback_trapped": True}, current_temp_c=bad_reading)
+        for bad_vram in (0, -1, 4741, 4900, True, 3070.5, "3000", None, _EvilInt(999999)):
+            with self.assertRaises(ValueError, msg=repr(bad_vram)):
                 validate_host_vr_gpu_job({"projected_vram_mib": bad_vram, "rollback_trapped": True})
 
     def test_blocks_remote_and_git_byoa_paths(self) -> None:
@@ -85,16 +119,57 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
             "ftp://host/leak.cvrmc",
             "sftp://host/leak.cvrmc",
             "file:///tmp/leak.cvrmc",
+            "file:/tmp/leak.cvrmc",
+            "ftp:/h/leak.cvrmc",
+            "http:a.invalid/leak.cvrmc",
+            "https:a.invalid/leak.cvrmc",
+            "sftp:h/leak.cvrmc",
+            "scp:h:leak.cvrmc",
+            "az:c/leak.cvrmc",
+            "r2:b/leak.cvrmc",
+            "b2:b/leak.cvrmc",
+            "myremote:b/leak.cvrmc",
+            "h::mod/leak.cvrmc",
+            "data:text/plain;base64,QQ==",
             "rclone:remote/leak.cvrmc",
             "user@host:leak.cvrmc",
+            "u+t@h:leak.cvrmc",
+            "u@my_h:leak.cvrmc",
+            "u@[2001:db8::1]:leak.cvrmc",
+            "[2001:db8::1]:leak.cvrmc",
+            "http:\\\\a.invalid\\leak.cvrmc",
             "//server/share/leak.cvrmc",
             "\\\\server\\share\\leak.cvrmc",
+            "/\\srv/share/leak.cvrmc",
+            "\\/srv/share/leak.cvrmc",
+            "\uff48\uff54\uff54\uff50\uff53://a.invalid/x.cvrmc",
+            "u\uff20h:x.cvrmc",
         ):
             with self.assertRaises(PermissionError, msg=bad_uri):
                 assert_byoa_pack_strictly_local(bad_uri)
-        for invalid in ("", "   ", "a\x00b.cvrmc", "a\nb.cvrmc", "a\tb.cvrmc", None):
+        if os.name != "nt":
+            with self.assertRaises(PermissionError):
+                assert_byoa_pack_strictly_local("h:/srv/x.cvrmc")
+        for invalid in (
+            "",
+            "   ",
+            "a\x00b.cvrmc",
+            "a\nb.cvrmc",
+            "a\tb.cvrmc",
+            "a\x85b.cvrmc",
+            "a\u202eb.cvrmc",
+            "\u200bhttps://a.invalid/x.cvrmc",
+            "\ufeffs3://b/x.cvrmc",
+            "ht\u200btps://a.invalid/x.cvrmc",
+            _EvilStr("https://example.com/leak.cvrmc"),
+            "~no_such_user_999/x.cvrmc",
+            None,
+        ):
             with self.assertRaises(ValueError, msg=repr(invalid)):
                 assert_byoa_pack_strictly_local(invalid)  # type: ignore[arg-type]
+        with mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+            with self.assertRaises(ValueError):
+                assert_byoa_pack_strictly_local("/tmp/loop.cvrmc")
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             (repo / ".git").mkdir(parents=True)
@@ -112,6 +187,21 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
                 assert_byoa_pack_strictly_local(str(dangling / "pack.cvrmc"))
             with self.assertRaises(PermissionError):
                 assert_byoa_pack_strictly_local(str(Path(td) / "future" / ".git" / "pack.cvrmc"))
+            with self.assertRaises(PermissionError):
+                assert_byoa_pack_strictly_local(str(Path(td) / "future" / ".GIT" / "pack.cvrmc"))
+            # Symlink escape from inside repo/.git pointing outside must still be rejected.
+            ext_dir = Path(td) / "ext_gitdir"
+            ext_dir.mkdir()
+            with mock.patch.object(Path, "resolve", return_value=ext_dir / "pack.cvrmc"):
+                with self.assertRaises(PermissionError):
+                    assert_byoa_pack_strictly_local(str(repo / ".git" / "pack.cvrmc"))
+            # Bare git repository (HEAD + objects + refs) must also be rejected.
+            bare = Path(td) / "bare.git"
+            (bare / "objects").mkdir(parents=True)
+            (bare / "refs").mkdir()
+            (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                assert_byoa_pack_strictly_local(str(bare / "pack.cvrmc"))
 
     def test_allows_local_non_git_byoa_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -123,21 +213,24 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
         for ro_op in PHASE0_READONLY_VR_OPS:
             ok = authorize_dad_copilot_vr_op(ro_op, phase="INVESTIGATE", has_valid_lease=False)
             self.assertEqual(ok["approvals_consumed"], 0)
+            self.assertEqual(ok["max_approvals"], 1)
         for mut_op in LEASED_DAD_COPILOT_OPS:
             with self.assertRaises(PermissionError, msg=mut_op):
                 authorize_dad_copilot_vr_op(mut_op, phase="INVESTIGATE", has_valid_lease=True)
         with self.assertRaises(PermissionError):
             authorize_dad_copilot_vr_op("vr.unknown", phase="INVESTIGATE", has_valid_lease=False)
-        for bad_phase in ("", "BYPASS", "APPROVE_ONCE"):
-            with self.assertRaises(ValueError, msg=bad_phase):
+        for bad_phase in ("", "BYPASS", "APPROVE_ONCE", "execute_s\u0131lently", "  execute_silently\n", _EvilStr("BYPASS")):
+            with self.assertRaises(ValueError, msg=repr(bad_phase)):
                 authorize_dad_copilot_vr_op("vr.recenter", phase=bad_phase, has_valid_lease=True)
-        with self.assertRaises(ValueError):
-            authorize_dad_copilot_vr_op(123, phase="INVESTIGATE", has_valid_lease=False)  # type: ignore[arg-type]
+        for bad_op in (123, "  vr.recenter\t\n", _EvilStr("vr.launch_host_vivecraft")):
+            with self.assertRaises(ValueError, msg=repr(bad_op)):
+                authorize_dad_copilot_vr_op(bad_op, phase="INVESTIGATE", has_valid_lease=False)  # type: ignore[arg-type]
 
     def test_phase2_requires_valid_single_approval_lease(self) -> None:
         for ro_op in PHASE0_READONLY_VR_OPS:
             ok = authorize_dad_copilot_vr_op(ro_op, phase="EXECUTE_SILENTLY", has_valid_lease=False)
             self.assertEqual(ok["approvals_consumed"], 0)
+            self.assertEqual(ok["max_approvals"], 1)
         for mut_op in LEASED_DAD_COPILOT_OPS:
             for bad_lease in (False, None, 1, "true"):
                 with self.assertRaises(PermissionError, msg=f"{mut_op}:{bad_lease!r}"):
