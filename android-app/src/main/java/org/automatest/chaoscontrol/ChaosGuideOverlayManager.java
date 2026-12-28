@@ -10,10 +10,13 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -313,7 +316,16 @@ final class ChaosGuideOverlayManager {
             pill.setText("✕ Stop Guide");
             pill.setContentDescription("Close Guide overlay");
             pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            pill.setSingleLine(true);
+            pill.setEllipsize(TextUtils.TruncateAt.END);
             pill.setGravity(Gravity.CENTER);
+            pill.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setClassName(Button.class.getName());
+                }
+            });
             int minTouchPx = dpPx(appCtx, 40f);
             pill.setMinHeight(minTouchPx);
             pill.setMinimumHeight(minTouchPx);

@@ -1365,7 +1365,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout header = new LinearLayout(dialogCtx);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(20), dp(14), dp(12), dp(6));
+        header.setPaddingRelative(dp(20), dp(14), dp(12), dp(6));
 
         TextView titleView = new TextView(dialogCtx);
         titleView.setText(titleText);
@@ -1373,18 +1373,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setTextColor(p.textPrimary);
         titleView.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        titleView.setPadding(0, 0, dp(8), 0);
+        titleView.setPaddingRelative(0, 0, dp(8), 0);
 
         Button closeBtn = new Button(dialogCtx);
         closeBtn.setText("✕");
         closeBtn.setAllCaps(false);
         closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setIncludeFontPadding(false);
         closeBtn.setTextColor(p.btnSecondaryFg);
         closeBtn.setContentDescription("Close dialog");
         closeBtn.setGravity(Gravity.CENTER);
         closeBtn.setPadding(0, 0, 0, 0);
-        int sizePx = dp(44);
+        int sizePx = dp(48);
         closeBtn.setMinWidth(sizePx);
         closeBtn.setMinimumWidth(sizePx);
         closeBtn.setMinHeight(sizePx);
