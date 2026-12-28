@@ -10,9 +10,13 @@ import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -309,9 +313,25 @@ final class ChaosGuideOverlayManager {
 
         if (stopPillView == null) {
             TextView pill = new TextView(appCtx);
-            pill.setText("Stop Guide");
-            pill.setTextSize(13f);
-            pill.setPadding(dpPx(appCtx, 14f), dpPx(appCtx, 7f), dpPx(appCtx, 14f), dpPx(appCtx, 7f));
+            pill.setText("✕ Stop Guide");
+            pill.setContentDescription("Close Guide overlay");
+            pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            pill.setSingleLine(true);
+            pill.setEllipsize(TextUtils.TruncateAt.END);
+            pill.setGravity(Gravity.CENTER);
+            pill.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setClassName(Button.class.getName());
+                }
+            });
+            int minTouchPx = dpPx(appCtx, 40f);
+            pill.setMinHeight(minTouchPx);
+            pill.setMinimumHeight(minTouchPx);
+            pill.setMinWidth(minTouchPx);
+            pill.setMinimumWidth(minTouchPx);
+            pill.setPadding(dpPx(appCtx, 14f), dpPx(appCtx, 8f), dpPx(appCtx, 14f), dpPx(appCtx, 8f));
             pill.setOnClickListener(v -> {
                 detachWindowsOnMain();
                 Runnable cb = onUserStopCallback;
@@ -412,7 +432,7 @@ final class ChaosGuideOverlayManager {
             labelStrokePaint.setColor(0xFF64748B);
             textPaint.setColor(Color.WHITE);
             textPaint.setFakeBoldText(true);
-            textPaint.setTextSize(13f * density);
+            textPaint.setTextSize(11f * density);
         }
 
         void applyPalette(ThemePalette pal) {
