@@ -1,5 +1,9 @@
 package org.automatest.chaoscontrol;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -10,6 +14,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 /**
@@ -31,6 +38,10 @@ import java.util.regex.Pattern;
 final class OwnerPolicy {
     private static final Pattern STRICT_ANDROID_PACKAGE_RE =
             Pattern.compile("^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$");
+    private static final Pattern STREAM_LEASE_ID_RE =
+            Pattern.compile("^[A-Za-z0-9._:-]{4,128}$");
+    private static final Pattern HEX64_RE =
+            Pattern.compile("^[0-9a-f]{64}$");
     private static final Set<String> ESCAPE_OPS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList("home", "back", "stop_bg", "session.close", "ping"))
     );
@@ -372,5 +383,297 @@ final class OwnerPolicy {
             }
         }
         return inTargetDisplay && isVisible && hasSecure;
+    }
+
+    /**
+     * Validates structured CampaignApprovalLease fields for internal stream control checks beyond
+     * bare boolean/object-presence checks (#311).
+     */
+    static boolean isValidStreamLeaseFields(
+            String campaignId,
+            String planDigestSha256,
+            String stepsSha256,
+            long maxApprovalBudget,
+            long approvalsConsumed,
+            String midRunPolicy,
+            String postRunPolicy,
+            String unexpectedPolicy,
+            long issuedAtMs,
+            long expiresAtMs,
+            long maxTtlMs,
+            int waveIndex,
+            int maxWaves,
+            long nowMs
+    ) {
+        if (campaignId == null || !STREAM_LEASE_ID_RE.matcher(campaignId.trim()).matches()) {
+            return false;
+        }
+        String normPlan = planDigestSha256 == null ? "" : planDigestSha256.trim().toLowerCase(Locale.ROOT);
+        if (!HEX64_RE.matcher(normPlan).matches()) {
+            return false;
+        }
+        String normSteps = stepsSha256 == null ? "" : stepsSha256.trim().toLowerCase(Locale.ROOT);
+        if (!HEX64_RE.matcher(normSteps).matches()) {
+            return false;
+        }
+        if (maxApprovalBudget != 1L || approvalsConsumed != 1L) {
+            return false;
+        }
+        if (!"FORBIDDEN".equals(midRunPolicy)
+                || !"FORBIDDEN".equals(postRunPolicy)
+                || !"SKIP_AND_DEFER_TO_END_REPORT".equals(unexpectedPolicy)) {
+            return false;
+        }
+        if (issuedAtMs < 0L || expiresAtMs <= issuedAtMs || issuedAtMs > nowMs + 30_000L) {
+            return false;
+        }
+        long ttl = expiresAtMs - issuedAtMs;
+        if (ttl > maxTtlMs || nowMs > expiresAtMs) {
+            return false;
+        }
+        return waveIndex >= 0 && maxWaves >= 1 && waveIndex < maxWaves;
+    }
+
+    /**
+     * Exact-match targeting check for incoming stream host control commands (#311).
+     * Never uses substring `.contains(...)` matching against SPKI prefixes.
+     */
+    static boolean isStreamHostTargetedAtSelf(
+            String hostTarget,
+            String localNick,
+            String localSpkiSha256,
+            String activeRelayDeviceId
+    ) {
+        String target = hostTarget == null ? "" : hostTarget.trim();
+        if (target.isEmpty()) {
+            return false;
+        }
+        String activeDid = activeRelayDeviceId == null ? "" : activeRelayDeviceId.trim();
+        if (!activeDid.isEmpty() && target.equals(activeDid)) {
+            return true;
+        }
+        if (activeDid.isEmpty() && "mobile".equals(target)) {
+            return true;
+        }
+        String nick = localNick == null ? "" : localNick.trim().toLowerCase(Locale.ROOT);
+        if (!nick.isEmpty() && (target.equalsIgnoreCase(nick) || target.equalsIgnoreCase("slot:mobile:" + nick))) {
+            return true;
+        }
+        String spki = localSpkiSha256 == null ? "" : localSpkiSha256.trim().toLowerCase(Locale.ROOT);
+        if (HEX64_RE.matcher(spki).matches()) {
+            String canonicalDid = "dev-android-" + spki.substring(0, 12);
+            if (target.equals(canonicalDid) || target.equalsIgnoreCase(spki)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Resolves the authoritative relay-bound host identifier from outer envelope fields,
+     * rejecting spoofed or contradictory `payload.host_device_id` values (#311).
+     */
+    static String resolveAuthoritativeStreamHost(String outerSrc, String outerHost, String payloadHost) {
+        String oSrc = outerSrc == null ? "" : outerSrc.trim();
+        String oHost = outerHost == null ? "" : outerHost.trim();
+        String pHost = payloadHost == null ? "" : payloadHost.trim();
+        String authoritative = !oSrc.isEmpty() ? oSrc : oHost;
+        if (authoritative.isEmpty()) {
+            return "";
+        }
+        if (!oSrc.isEmpty() && !oHost.isEmpty() && !oSrc.equals(oHost)) {
+            return "";
+        }
+        if (!pHost.isEmpty() && !pHost.equals(authoritative)) {
+            return "";
+        }
+        return authoritative;
+    }
+
+    /**
+     * Exact host attribution check for LiveScreenMirrorActivity stream messages (#311).
+     */
+    static boolean isMatchingStreamHost(String msgHost, String targetDeviceId, String targetNickname) {
+        String host = msgHost == null ? "" : msgHost.trim();
+        if (host.isEmpty()) {
+            return false;
+        }
+        String tId = targetDeviceId == null ? "" : targetDeviceId.trim();
+        String tNick = targetNickname == null ? "" : targetNickname.trim();
+        return (!tId.isEmpty() && host.equals(tId))
+                || (!tNick.isEmpty() && host.equals(tNick));
+    }
+
+    /**
+     * Only decode image frames from `stream.frame` messages emitted by the active target host (#311).
+     */
+    static boolean shouldDecodeStreamFrame(
+            String msgType,
+            String msgHost,
+            String targetDeviceId,
+            String targetNickname
+    ) {
+        return "stream.frame".equals(msgType)
+                && isMatchingStreamHost(msgHost, targetDeviceId, targetNickname);
+    }
+
+    static void destroyProcessTreeForcibly(Process proc) {
+        if (proc == null) {
+            return;
+        }
+        // Reflectively invoke Java 9+ / Android 13+ Process.descendants() to reap child trees (e.g. sh -> sleep)
+        // without breaking compilation or runtime on older Android API levels.
+        try {
+            java.lang.reflect.Method descMethod = Process.class.getMethod("descendants");
+            Object streamObj = descMethod.invoke(proc);
+            if (streamObj instanceof java.util.stream.Stream) {
+                try (java.util.stream.Stream<?> s = (java.util.stream.Stream<?>) streamObj) {
+                    s.forEach(handle -> {
+                        if (handle != null) {
+                            try {
+                                handle.getClass().getMethod("destroyForcibly").invoke(handle);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            proc.destroyForcibly();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Runs a local shell child process with a daemon stdout reader thread and concurrent timeout
+     * that forcibly terminates silent hanging children (and descendants) blocking stdout reads
+     * and bounds captured output to `maxOutputChars` (#311).
+     */
+    static String runProcessWithBoundedOutputAndTimeout(
+            ProcessBuilder pb,
+            long timeoutMs,
+            int maxOutputChars,
+            AtomicReference<Process> activeProcessRef
+    ) {
+        Process proc = null;
+        InputStream stdoutRef = null;
+        Thread readerThread = null;
+        final AtomicBoolean timedOut = new AtomicBoolean(false);
+        final AtomicBoolean truncated = new AtomicBoolean(false);
+        final AtomicReference<Throwable> readError = new AtomicReference<>(null);
+        final long effTimeoutMs = Math.max(50L, timeoutMs);
+        final int effMaxChars = Math.max(64, maxOutputChars);
+        final long timeoutSecsLabel = Math.max(1L, (effTimeoutMs + 999L) / 1000L);
+        final Object sbLock = new Object();
+        final StringBuilder sb = new StringBuilder();
+        try {
+            proc = pb.redirectErrorStream(true).start();
+            final Process started = proc;
+            if (activeProcessRef != null) {
+                activeProcessRef.set(started);
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                destroyProcessTreeForcibly(started);
+                return "[error] Interrupted";
+            }
+            final InputStream stdout = started.getInputStream();
+            stdoutRef = stdout;
+            final long deadlineMs = System.currentTimeMillis() + effTimeoutMs;
+
+            readerThread = new Thread(() -> {
+                try (InputStreamReader isr = new InputStreamReader(stdout, StandardCharsets.UTF_8)) {
+                    char[] buf = new char[2048];
+                    int n;
+                    while (!timedOut.get() && !Thread.currentThread().isInterrupted() && (n = isr.read(buf)) != -1) {
+                        boolean hitCap = false;
+                        synchronized (sbLock) {
+                            int remaining = effMaxChars - sb.length();
+                            if (remaining <= 0) {
+                                hitCap = true;
+                            } else if (n > remaining) {
+                                sb.append(buf, 0, remaining);
+                                hitCap = true;
+                            } else {
+                                sb.append(buf, 0, n);
+                            }
+                        }
+                        if (hitCap) {
+                            truncated.set(true);
+                            destroyProcessTreeForcibly(started);
+                            break;
+                        }
+                    }
+                } catch (IOException ioe) {
+                    if (!timedOut.get() && !truncated.get()) {
+                        readError.set(ioe);
+                    }
+                } catch (Throwable t) {
+                    if (!timedOut.get() && !truncated.get()) {
+                        readError.set(t);
+                    }
+                }
+            }, "chaos-local-shell-reader");
+            readerThread.setDaemon(true);
+            readerThread.start();
+
+            readerThread.join(effTimeoutMs);
+            if (readerThread.isAlive()) {
+                timedOut.set(true);
+                destroyProcessTreeForcibly(started);
+                try {
+                    stdout.close();
+                } catch (Throwable ignored) {
+                }
+                readerThread.interrupt();
+                readerThread.join(250L);
+            }
+
+            final String captured;
+            synchronized (sbLock) {
+                captured = sb.toString();
+            }
+            if (truncated.get()) {
+                destroyProcessTreeForcibly(started);
+                started.waitFor(2L, TimeUnit.SECONDS);
+                return captured + "\n[sh output capped at " + effMaxChars + " chars; process terminated]";
+            }
+            if (timedOut.get()) {
+                started.waitFor(2L, TimeUnit.SECONDS);
+                return captured + "\n[sh timeout after " + timeoutSecsLabel + "s; process terminated]";
+            }
+            Throwable err = readError.get();
+            if (err != null) {
+                destroyProcessTreeForcibly(started);
+                return "[error] " + err.getMessage();
+            }
+            long waitRemainingMs = Math.max(1L, deadlineMs - System.currentTimeMillis());
+            boolean finished = started.waitFor(waitRemainingMs, TimeUnit.MILLISECONDS);
+            if (!finished) {
+                timedOut.set(true);
+                destroyProcessTreeForcibly(started);
+                started.waitFor(2L, TimeUnit.SECONDS);
+                return captured + "\n[sh timeout after " + timeoutSecsLabel + "s; process terminated]";
+            }
+            return captured + "\n[sh exit=" + started.exitValue() + "]";
+        } catch (Throwable t) {
+            timedOut.set(true);
+            destroyProcessTreeForcibly(proc);
+            if (stdoutRef != null) {
+                try {
+                    stdoutRef.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (readerThread != null) {
+                readerThread.interrupt();
+            }
+            return "[error] " + t.getMessage();
+        } finally {
+            if (activeProcessRef != null) {
+                activeProcessRef.compareAndSet(proc, null);
+            }
+        }
     }
 }

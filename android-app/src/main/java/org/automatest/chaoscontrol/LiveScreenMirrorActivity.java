@@ -236,9 +236,17 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         final String msgType = msg.optString("type", "");
         final JSONObject payload = msg.optJSONObject("payload");
         final JSONObject src = payload != null ? payload : msg;
+        final String msgHost = OwnerPolicy.resolveAuthoritativeStreamHost(
+                msg.optString("src_device_id", ""),
+                msg.optString("host_device_id", ""),
+                payload != null ? payload.optString("host_device_id", "") : "");
+        final boolean isTargetHost = OwnerPolicy.isMatchingStreamHost(msgHost, targetDeviceId, targetNickname);
         final String b64 = src.optString("jpeg_base64", src.optString("frame_b64", ""));
 
-        if (!b64.isEmpty() && b64.length() <= MAX_FRAME_B64_CHARS && decodeInFlight.compareAndSet(false, true)) {
+        if (OwnerPolicy.shouldDecodeStreamFrame(msgType, msgHost, targetDeviceId, targetNickname)
+                && !b64.isEmpty()
+                && b64.length() <= MAX_FRAME_B64_CHARS
+                && decodeInFlight.compareAndSet(false, true)) {
             try {
                 decodeExec.execute(() -> {
                     try {
@@ -272,13 +280,15 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
         }
 
+        if (!isTargetHost || (!"stream.status".equals(msgType) && !"stream.frame".equals(msgType))) {
+            return;
+        }
+
         uiHandler.post(() -> {
             if (isFinishing() || isDestroyed()) return;
             String errCode = src.optString("error_code", "");
             String state = src.optString("state", "");
-            String msgHost = src.optString("host_device_id", msg.optString("src_device_id", ""));
-            boolean isVerifiedControlMsg = "stream.status".equals(msgType)
-                    && (msgHost.isEmpty() || msgHost.equals(targetDeviceId) || msgHost.equals(targetNickname));
+            boolean isVerifiedControlMsg = "stream.status".equals(msgType);
             if (isVerifiedControlMsg && (src.optBoolean("ok", false) || "USER_TAKEOVER_EPOCH_REVOKED".equals(errCode))) {
                 long epoch = src.optLong("generation_epoch", -1L);
                 if (epoch > 0L) {

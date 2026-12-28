@@ -1457,6 +1457,7 @@ def _verify_envelope_v3_sig_only_stdlib(
         "task_id": task_id,
         "target_nickname": target_nickname,
         "target_slot": target_slot,
+        "target_device_spki_sha256": target_dev_spki,
         "batch_preauthorized": batch_preauthorized,
         "steps_sha256": steps_sha256,
         "seq": seq,
@@ -3405,6 +3406,7 @@ class RelayState:
         self.fleet_connections: dict[str, dict[str, Any]] = {}
         self.stream_sessions: dict[str, dict[str, Any]] = {}
         self._consumed_enrollment_nonces: dict[str, int] = {}
+        self._consumed_stream_env_nonces: dict[str, int] = {}
 
         should_load = (
             load_persisted_state
@@ -6325,8 +6327,18 @@ async def _handle_ws(
                 raw_profile = msg.get("device_profile") if "device_profile" in msg else q_profile
                 raw_subslot = msg.get("subslot_device_id") if "subslot_device_id" in msg else q_subslot
                 raw_wda_days = msg.get("wda_cert_days_remaining")
-                dev_id = str(msg.get("device_id") or msg.get("device") or "").strip()
-                explicit_ws_dev_id = str(msg.get("device_id") or qs.get("device_id", [""])[0] or "").strip()
+                q_dev_id = str(qs.get("device_id", [""])[0] or "").strip()
+                m_dev_id = str(msg.get("device_id") or "").strip()
+                if q_dev_id and m_dev_id and q_dev_id != m_dev_id:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps({"type": "error", "error_code": "ERR_INVALID_DEVICE_ID", "error": "Conflicting device_id"}).encode("utf-8"),
+                    )
+                    break
+                explicit_ws_dev_id = m_dev_id or q_dev_id
+                dev_id = explicit_ws_dev_id or str(msg.get("device") or "").strip()
                 if explicit_ws_dev_id and not _WS_DEVICE_ID_RE.fullmatch(explicit_ws_dev_id):
                     await _send_ws_frame_locked(
                         state,
@@ -6335,7 +6347,17 @@ async def _handle_ws(
                         json.dumps({"type": "error", "error_code": "ERR_INVALID_DEVICE_ID", "error": "Invalid device_id"}).encode("utf-8"),
                     )
                     break
-                raw_ws_spki = str(msg.get("spki_sha256") or qs.get("spki_sha256", [""])[0] or "").strip().lower()
+                q_ws_spki = str(qs.get("spki_sha256", [""])[0] or "").strip().lower()
+                m_ws_spki = str(msg.get("spki_sha256") or "").strip().lower()
+                if q_ws_spki and m_ws_spki and q_ws_spki != m_ws_spki:
+                    await _send_ws_frame_locked(
+                        state,
+                        writer,
+                        0x1,
+                        json.dumps({"type": "error", "error_code": "ERR_INVALID_SPKI_PIN", "error": "Conflicting spki_sha256"}).encode("utf-8"),
+                    )
+                    break
+                raw_ws_spki = m_ws_spki or q_ws_spki
                 if raw_ws_spki and not _HEX64_RE.fullmatch(raw_ws_spki):
                     await _send_ws_frame_locked(
                         state,
@@ -6344,6 +6366,15 @@ async def _handle_ws(
                         json.dumps({"type": "error", "error_code": "ERR_INVALID_SPKI_PIN", "error": "spki_sha256 must be 64 lowercase hex chars"}).encode("utf-8"),
                     )
                     break
+                raw_peer_spki_b64 = msg.get("peer_spki_b64")
+                raw_peer_pop_sig_b64 = msg.get("peer_pop_sig_b64")
+                has_peer_pop_inputs = bool(
+                    raw_ws_spki
+                    or (isinstance(raw_peer_spki_b64, str) and raw_peer_spki_b64.strip())
+                    or (raw_peer_spki_b64 is not None and not isinstance(raw_peer_spki_b64, str))
+                    or (isinstance(raw_peer_pop_sig_b64, str) and raw_peer_pop_sig_b64.strip())
+                    or (raw_peer_pop_sig_b64 is not None and not isinstance(raw_peer_pop_sig_b64, str))
+                )
                 caps = msg.get("capabilities") if isinstance(msg.get("capabilities"), list) else None
                 try:
                     msg_override = _opt_strict_bool(msg, "nickname_override", False)
@@ -6362,34 +6393,22 @@ async def _handle_ws(
                 pre_disc_epoch = 0
                 eff_nick = ""
                 candidate_slot_snap: dict[str, Any] | None = None
+                pre_resolved_ws_did = ""
                 writer_lock: asyncio.Lock | None = None
                 async with state.write_lock:
                     was_disconnected = bool(state.devices[ws_slot].get("disconnected_by_user", False))
                     pre_disc_epoch = state._disconnect_epoch[ws_slot]
+                    pre_cand_eff_nick = cand_nick or str(state.devices[ws_slot].get("nickname") or ws_slot)
+                    pre_resolved_ws_did = (
+                        explicit_ws_dev_id
+                        or str(state.devices[ws_slot].get("device_id") or "").strip()
+                        or f"slot:{ws_slot}:{pre_cand_eff_nick}"
+                    )
                     if was_disconnected and (
                         explicit_reconnect is False
                         or (explicit_reconnect is None and _strict_ws_reconnect_enabled())
                     ):
                         rejected_disconnect = True
-                    else:
-                        candidate_devices = copy.deepcopy(state.devices)
-                        _apply_ws_device_metadata(
-                            state,
-                            slot=ws_slot,
-                            candidate_nick=cand_nick,
-                            platform=plat,
-                            device_id=dev_id,
-                            capabilities=caps,
-                            nickname_override=override,
-                            device_profile=raw_profile,
-                            subslot_device_id=raw_subslot,
-                            wda_cert_days_remaining=raw_wda_days,
-                            devices=candidate_devices,
-                        )
-                        candidate_slot_snap = {
-                            k: v for k, v in candidate_devices[ws_slot].items() if k != "last_seen_ms"
-                        }
-                        pending_save = state._snapshot_devices_state_bytes(devices_override=candidate_devices)
                 if rejected_disconnect:
                     await _send_ws_frame_locked(
                         state,
@@ -6408,12 +6427,83 @@ async def _handle_ws(
                     except Exception:
                         pass
                     break
+                ws_pop_verified = False
+                ws_pop_spki = ""
+                if has_peer_pop_inputs:
+                    ok_pop, verified_spki, pop_code, pop_err = _verify_ws_peer_pop(
+                        nonce=nonce,
+                        slot=ws_slot,
+                        device_id=pre_resolved_ws_did,
+                        claimed_spki_sha256=raw_ws_spki,
+                        peer_spki_b64=raw_peer_spki_b64,
+                        peer_pop_sig_b64=raw_peer_pop_sig_b64,
+                    )
+                    if not ok_pop:
+                        await _send_ws_frame_locked(
+                            state,
+                            writer,
+                            0x1,
+                            json.dumps({"type": "error", "error_code": pop_code, "error": pop_err}).encode("utf-8"),
+                        )
+                        break
+                    ws_pop_verified = True
+                    ws_pop_spki = verified_spki
+                pending_save = None
+                async with state.write_lock:
+                    cur_slot_w = state.phone_writer if ws_slot == "mobile" else state.desktop_writer
+                    cur_slot_did = next((k for k, v in state.fleet_writers.items() if v is cur_slot_w), "")
+                    cur_slot_ident = state.fleet_writer_identities.get(cur_slot_did) if cur_slot_did else None
+                    cur_slot_peer = state.fleet_peers.get(cur_slot_did) if cur_slot_did else None
+                    cur_slot_spki = str(
+                        (cur_slot_ident or {}).get("spki_sha256")
+                        or (cur_slot_peer or {}).get("spki_sha256")
+                        or ""
+                    ).strip().lower()
+                    cur_slot_pinned = bool(
+                        cur_slot_w is not None
+                        and cur_slot_w is not writer
+                        and not cur_slot_w.is_closing()
+                        and (bool(cur_slot_spki) or bool((cur_slot_ident or {}).get("pop_verified")))
+                    )
+                    pre_peer = state.fleet_peers.get(pre_resolved_ws_did)
+                    pre_peer_spki = str((pre_peer or {}).get("spki_sha256") or "").strip().lower()
+                    pre_pop_unmatched = bool(
+                        (cur_slot_pinned and (not ws_pop_verified or (cur_slot_spki and ws_pop_spki != cur_slot_spki)))
+                        or (pre_peer_spki and (not ws_pop_verified or ws_pop_spki != pre_peer_spki))
+                    )
+                    if not pre_pop_unmatched and not (cur_slot_pinned and cur_slot_did and cur_slot_did != pre_resolved_ws_did):
+                        candidate_devices = copy.deepcopy(state.devices)
+                        safe_dev_id = dev_id
+                        if safe_dev_id and safe_dev_id != pre_resolved_ws_did:
+                            target_p = state.fleet_peers.get(safe_dev_id)
+                            target_id = state.fleet_writer_identities.get(safe_dev_id)
+                            if (target_p and target_p.get("spki_sha256")) or (target_id and (target_id.get("spki_sha256") or target_id.get("pop_verified"))):
+                                safe_dev_id = pre_resolved_ws_did
+                        _apply_ws_device_metadata(
+                            state,
+                            slot=ws_slot,
+                            candidate_nick=cand_nick,
+                            platform=plat,
+                            device_id=safe_dev_id,
+                            capabilities=caps,
+                            nickname_override=override,
+                            device_profile=raw_profile,
+                            subslot_device_id=raw_subslot,
+                            wda_cert_days_remaining=raw_wda_days,
+                            devices=candidate_devices,
+                        )
+                        candidate_slot_snap = {
+                            k: v for k, v in candidate_devices[ws_slot].items() if k != "last_seen_ms"
+                        }
+                        pending_save = state._snapshot_devices_state_bytes(devices_override=candidate_devices)
                 # Flush state BEFORE publishing the active writer or acquiring writer_lock so a
                 # slow storage fsync never blocks concurrent RPC sends or kills a healthy socket.
                 if pending_save is not None:
                     await state._flush_devices_state_bytes_async(*pending_save)
                 suppressed = False
                 needs_resave = False
+                collision_reject_msg = ""
+                collision_reject_code = "ERR_DEVICE_ID_COLLISION"
                 async with state.write_lock:
                     cur_disc = bool(state.devices[ws_slot].get("disconnected_by_user", False))
                     if (
@@ -6430,33 +6520,106 @@ async def _handle_ws(
                     ):
                         suppressed = True
                     else:
-                        # Compute candidate ws_device_id and enforce identity collision & M:N concurrency guards.
+                        # Compute candidate ws_device_id and enforce peer private-key PoP & M:N concurrency guards.
                         cand_eff_nick = cand_nick or str(state.devices[ws_slot].get("nickname") or ws_slot)
                         resolved_ws_did = (
                             explicit_ws_dev_id
                             or str(state.devices[ws_slot].get("device_id") or "").strip()
                             or f"slot:{ws_slot}:{cand_eff_nick}"
                         )
+                        if ws_pop_verified and resolved_ws_did != pre_resolved_ws_did:
+                            ok_pop2, verified_spki2, pop_code2, pop_err2 = _verify_ws_peer_pop(
+                                nonce=nonce,
+                                slot=ws_slot,
+                                device_id=resolved_ws_did,
+                                claimed_spki_sha256=raw_ws_spki,
+                                peer_spki_b64=raw_peer_spki_b64,
+                                peer_pop_sig_b64=raw_peer_pop_sig_b64,
+                            )
+                            if not ok_pop2:
+                                ws_pop_verified = False
+                                ws_pop_spki = ""
+                                collision_reject_code = pop_code2
+                                collision_err = pop_err2
+                            else:
+                                ws_pop_spki = verified_spki2
+                                collision_err = ""
+                        else:
+                            collision_err = ""
+                        # Prevent unpinned msg["device"] from hijacking a pinned peer's device_id.
+                        if not collision_err and dev_id and dev_id != resolved_ws_did:
+                            dev_peer = state.fleet_peers.get(dev_id)
+                            dev_ident = state.fleet_writer_identities.get(dev_id)
+                            dev_peer_spki = str(
+                                (dev_peer or {}).get("spki_sha256")
+                                or (dev_ident or {}).get("spki_sha256")
+                                or ""
+                            ).strip().lower()
+                            dev_is_pinned = bool(dev_peer_spki or (dev_ident and dev_ident.get("pop_verified")))
+                            if dev_is_pinned and (not ws_pop_verified or (dev_peer_spki and ws_pop_spki != dev_peer_spki)):
+                                collision_reject_code = "ERR_PEER_POP_REQUIRED"
+                                collision_err = f"device {dev_id!r} references pinned peer; peer ECDSA P-256 PoP required"
                         existing_peer = state.fleet_peers.get(resolved_ws_did)
                         existing_ident = state.fleet_writer_identities.get(resolved_ws_did)
                         existing_fw = state.fleet_writers.get(resolved_ws_did)
-                        collision_err = ""
-                        if existing_peer is not None:
+                        if not collision_err and existing_peer is not None:
                             peer_slot = str(existing_peer.get("slot") or "")
                             peer_spki = str(existing_peer.get("spki_sha256") or "").strip().lower()
                             if peer_slot and peer_slot != ws_slot:
+                                collision_reject_code = "ERR_DEVICE_ID_COLLISION"
                                 collision_err = f"device_id {resolved_ws_did!r} belongs to slot {peer_slot!r}, not {ws_slot!r}"
-                            elif peer_spki and raw_ws_spki and peer_spki != raw_ws_spki:
-                                collision_err = f"device_id {resolved_ws_did!r} SPKI pin mismatch"
-                            elif peer_spki and existing_fw is not None and not existing_fw.is_closing() and not raw_ws_spki:
-                                collision_err = f"device_id {resolved_ws_did!r} is active with pinned SPKI; spki_sha256 proof required"
+                            elif peer_spki:
+                                if not ws_pop_verified:
+                                    collision_reject_code = "ERR_PEER_POP_REQUIRED"
+                                    collision_err = (
+                                        f"device_id {resolved_ws_did!r} has pinned SPKI; peer ECDSA P-256 PoP required"
+                                    )
+                                elif peer_spki != ws_pop_spki:
+                                    collision_reject_code = "ERR_DEVICE_ID_COLLISION"
+                                    collision_err = f"device_id {resolved_ws_did!r} SPKI pin mismatch"
                         if not collision_err and existing_fw is not None and existing_fw is not writer and not existing_fw.is_closing() and existing_ident is not None:
                             live_slot = str(existing_ident.get("slot") or "")
                             live_spki = str(existing_ident.get("spki_sha256") or "").strip().lower()
                             if live_slot and live_slot != ws_slot:
+                                collision_reject_code = "ERR_DEVICE_ID_COLLISION"
                                 collision_err = f"Live writer for {resolved_ws_did!r} bound to slot {live_slot!r}"
-                            elif (live_spki or raw_ws_spki) and live_spki != raw_ws_spki:
+                            elif live_spki:
+                                if not ws_pop_verified:
+                                    collision_reject_code = "ERR_PEER_POP_REQUIRED"
+                                    collision_err = (
+                                        f"Live writer for {resolved_ws_did!r} requires peer ECDSA P-256 PoP"
+                                    )
+                                elif live_spki != ws_pop_spki:
+                                    collision_reject_code = "ERR_DEVICE_ID_COLLISION"
+                                    collision_err = f"Live writer for {resolved_ws_did!r} bound to different SPKI identity"
+                            elif ws_pop_spki:
+                                collision_reject_code = "ERR_DEVICE_ID_COLLISION"
                                 collision_err = f"Live writer for {resolved_ws_did!r} bound to different SPKI identity"
+                        # Guard active PoP-pinned slot primary writer against unpinned slot-default eviction.
+                        old_w = state.phone_writer if ws_slot == "mobile" else state.desktop_writer
+                        old_slot_did = next((k for k, v in state.fleet_writers.items() if v is old_w), "") if old_w is not None else ""
+                        old_slot_ident = state.fleet_writer_identities.get(old_slot_did) if old_slot_did else None
+                        old_slot_peer = state.fleet_peers.get(old_slot_did) if old_slot_did else None
+                        old_slot_spki = str(
+                            (old_slot_ident or {}).get("spki_sha256")
+                            or (old_slot_peer or {}).get("spki_sha256")
+                            or ""
+                        ).strip().lower()
+                        old_slot_pinned = bool(
+                            old_w is not None
+                            and old_w is not writer
+                            and not old_w.is_closing()
+                            and (bool(old_slot_spki) or bool((old_slot_ident or {}).get("pop_verified")))
+                        )
+                        if not collision_err and old_slot_pinned and not explicit_ws_dev_id:
+                            if not ws_pop_verified:
+                                collision_reject_code = "ERR_PEER_POP_REQUIRED"
+                                collision_err = (
+                                    f"Slot {ws_slot!r} active writer {old_slot_did!r} is PoP-pinned; peer ECDSA P-256 PoP required"
+                                )
+                            elif old_slot_spki and ws_pop_spki != old_slot_spki:
+                                collision_reject_code = "ERR_DEVICE_ID_COLLISION"
+                                collision_err = f"Slot {ws_slot!r} active writer {old_slot_did!r} SPKI pin mismatch"
                         if collision_err:
                             suppressed = True
                             collision_reject_msg = collision_err
@@ -6469,13 +6632,14 @@ async def _handle_ws(
                                     existing_fw.close()
                                 except Exception:
                                     pass
-                            if ws_slot == "mobile":
-                                old_w = state.phone_writer
-                                old_mobile_did = next(
-                                    (k for k, v in state.fleet_writers.items() if v is old_w),
-                                    "",
-                                )
-                                if old_w is not None and old_w is not writer and (not explicit_ws_dev_id or not old_mobile_did or old_mobile_did == resolved_ws_did):
+                            # Preserve live PoP-pinned slot primary writer when a distinct M:N peer joins the same slot.
+                            preserve_pinned_primary = bool(
+                                old_slot_pinned and old_slot_did and old_slot_did != resolved_ws_did
+                            )
+                            if preserve_pinned_primary:
+                                eff_nick = cand_nick or resolved_ws_did
+                            elif ws_slot == "mobile":
+                                if old_w is not None and old_w is not writer and (not explicit_ws_dev_id or not old_slot_did or old_slot_did == resolved_ws_did):
                                     _fail_pending_for_writer(state, old_w, "Phone replaced by new connection")
                                     try:
                                         old_w.close()
@@ -6502,12 +6666,7 @@ async def _handle_ws(
                                 }
                                 _attach_optional_device_fields(state.phone_meta, state.devices["mobile"], "mobile")
                             else:
-                                old_w = state.desktop_writer
-                                old_desktop_did = next(
-                                    (k for k, v in state.fleet_writers.items() if v is old_w),
-                                    "",
-                                )
-                                if old_w is not None and old_w is not writer and (not explicit_ws_dev_id or not old_desktop_did or old_desktop_did == resolved_ws_did):
+                                if old_w is not None and old_w is not writer and (not explicit_ws_dev_id or not old_slot_did or old_slot_did == resolved_ws_did):
                                     _fail_pending_for_writer(state, old_w, "Desktop replaced by new connection")
                                     try:
                                         old_w.close()
@@ -6531,11 +6690,12 @@ async def _handle_ws(
                                 or str(state.devices[ws_slot].get("device_id") or "").strip()
                                 or f"slot:{ws_slot}:{eff_nick}"
                             )
-                            ws_spki_sha256 = raw_ws_spki
+                            ws_spki_sha256 = ws_pop_spki if ws_pop_verified else ""
                             state.fleet_writers[ws_device_id] = writer
                             state.fleet_writer_identities[ws_device_id] = {
                                 "slot": ws_slot,
                                 "spki_sha256": ws_spki_sha256,
+                                "pop_verified": ws_pop_verified,
                                 "writer": writer,
                             }
                             if ws_device_id not in state.fleet_peers and len(state.fleet_peers) < MAX_FLEET_PEERS:
@@ -6577,7 +6737,7 @@ async def _handle_ws(
                                 state._writer_locks[writer] = writer_lock
                             await writer_lock.acquire()
                 if suppressed:
-                    if locals().get("collision_reject_msg"):
+                    if collision_reject_msg:
                         try:
                             await _send_ws_frame_locked(
                                 state,
@@ -6585,7 +6745,7 @@ async def _handle_ws(
                                 0x1,
                                 json.dumps({
                                     "type": "error",
-                                    "error_code": "ERR_DEVICE_ID_COLLISION",
+                                    "error_code": collision_reject_code,
                                     "error": collision_reject_msg,
                                 }).encode("utf-8"),
                             )
@@ -6663,12 +6823,19 @@ async def _handle_ws(
                     )
                     if not is_active_writer:
                         continue
+                    safe_hello_dev_id = dev_id
+                    if safe_hello_dev_id and safe_hello_dev_id != ws_device_id:
+                        target_hello_peer = state.fleet_peers.get(safe_hello_dev_id)
+                        target_hello_spki = str((target_hello_peer or {}).get("spki_sha256") or "").strip().lower()
+                        if target_hello_spki or ws_spki_sha256:
+                            # Never allow device_hello to rebind a pinned identity or hijack another pinned peer.
+                            safe_hello_dev_id = ws_device_id
                     eff_nick = _apply_ws_device_metadata(
                         state,
                         slot=hello_slot,
                         candidate_nick=cand_nick,
                         platform=plat,
-                        device_id=dev_id,
+                        device_id=safe_hello_dev_id,
                         capabilities=caps,
                         nickname_override=override,
                         device_profile=raw_profile,
@@ -6861,6 +7028,69 @@ MAX_FLEET_PEERS = 64
 MAX_FLEET_CONNECTIONS = 128
 MAX_STREAM_SESSIONS = 64
 MAX_CONSUMED_ENROLLMENT_NONCES = 1024
+MAX_CONSUMED_STREAM_ENV_NONCES = 4096
+
+
+def _ws_peer_pop_transcript(nonce: str, slot: str, device_id: str, spki_sha256: str) -> bytes:
+    """Canonical domain-separated transcript signed by a peer's ECDSA P-256 private key during WS auth."""
+    return f"chaos-ws-peer-pop/v1\n{nonce}\n{slot}\n{device_id}\n{spki_sha256}".encode("utf-8")
+
+
+def _verify_ws_peer_pop(
+    *,
+    nonce: str,
+    slot: str,
+    device_id: str,
+    claimed_spki_sha256: str,
+    peer_spki_b64: Any,
+    peer_pop_sig_b64: Any,
+) -> tuple[bool, str, str, str]:
+    """Verify ECDSA P-256 peer private-key PoP over WS challenge nonce, slot, device_id, and SPKI pin."""
+    if not isinstance(peer_spki_b64, str) or not peer_spki_b64.strip() or not isinstance(peer_pop_sig_b64, str) or not peer_pop_sig_b64.strip():
+        return (
+            False,
+            "",
+            "ERR_PEER_POP_REQUIRED",
+            "Pinned SPKI identity requires peer_spki_b64 and ECDSA P-256 peer_pop_sig_b64 proof-of-possession",
+        )
+    try:
+        spki_der, derived_sha = _decode_and_check_owner_spki(peer_spki_b64.strip())
+    except Exception as exc:
+        return False, "", "ERR_PEER_POP_INVALID", f"Invalid peer_spki_b64: {exc}"
+    if claimed_spki_sha256 and claimed_spki_sha256 != derived_sha:
+        return False, "", "ERR_PEER_POP_SPKI_MISMATCH", "peer_spki_b64 SHA-256 does not match spki_sha256"
+    try:
+        sig_der = _decode_strict_b64(peer_pop_sig_b64.strip(), "peer_pop_sig_b64", max_b64_len=256)
+    except Exception as exc:
+        return False, "", "ERR_PEER_POP_INVALID", f"Invalid peer_pop_sig_b64: {exc}"
+    if not sig_der:
+        return False, "", "ERR_PEER_POP_INVALID", "Empty peer_pop_sig_b64"
+    transcript = _ws_peer_pop_transcript(nonce, slot, device_id, derived_sha)
+    if not _ecdsa_p256_verify_stdlib(spki_der, transcript, sig_der):
+        return False, "", "ERR_PEER_POP_INVALID", "Peer ECDSA P-256 PoP signature verification failed"
+    return True, derived_sha, "", ""
+
+
+def _record_consumed_stream_env_v3(state: RelayState, env_v3: dict[str, Any], now_ms: int) -> tuple[bool, str]:
+    """Return (True, '') if ChaosEnvelope v3 is fresh and recorded; fail closed on replay or full unexpired cache."""
+    nonce_b64 = str(env_v3.get("nonce_b64") or "").strip()
+    task_id = str(env_v3.get("task_id") or "").strip()
+    session_id = str(env_v3.get("session_id") or "default").strip()
+    seq = env_v3.get("seq")
+    replay_key = hashlib.sha256(
+        f"{nonce_b64}\x00{task_id}\x00{session_id}\x00{seq}".encode("utf-8")
+    ).hexdigest()
+    expired = [k for k, exp_ms in state._consumed_stream_env_nonces.items() if exp_ms <= now_ms]
+    for k in expired:
+        state._consumed_stream_env_nonces.pop(k, None)
+    if replay_key in state._consumed_stream_env_nonces:
+        return False, "ERR_STREAM_ENVELOPE_REPLAY"
+    if len(state._consumed_stream_env_nonces) >= MAX_CONSUMED_STREAM_ENV_NONCES:
+        return False, "ERR_STREAM_REPLAY_CACHE_FULL"
+    raw_exp = env_v3.get("expires_at_ms")
+    exp_ms = raw_exp if (isinstance(raw_exp, int) and not isinstance(raw_exp, bool) and raw_exp > now_ms) else (now_ms + 300_000)
+    state._consumed_stream_env_nonces[replay_key] = exp_ms
+    return True, ""
 
 _FORBIDDEN_STREAM_PLAIN_KEYS = frozenset({
     "raw_pixels",
@@ -6932,7 +7162,7 @@ def _verify_owner_signed_fleet_proof(
     if not isinstance(sig_b64, str) or len(sig_b64.strip()) < 16:
         return False, "ERR_INVALID_PROOF_SIGNATURE", "Proof sig_b64 is required"
     try:
-        sig_der = base64.b64decode(sig_b64.strip(), validate=True)
+        sig_der = _decode_strict_b64(sig_b64.strip(), "sig_b64", max_b64_len=256)
     except Exception:
         return False, "ERR_INVALID_PROOF_SIGNATURE", "Proof sig_b64 is not valid base64"
     for k, expected_v in expected_fields.items():
@@ -6956,14 +7186,55 @@ def _verify_owner_signed_fleet_proof(
                 return False, "ERR_INVALID_PROOF_SIGNATURE", "Owner ECDSA P-256 signature verification failed"
         except Exception as exc:
             return False, "ERR_INVALID_PROOF_SIGNATURE", f"Owner proof verification error: {exc}"
+    elif _require_e2ee_v2_enabled():
+        return (
+            False,
+            "OWNER_SPKI_REQUIRED",
+            "CHAOS_REQUIRE_E2EE_V2=1 requires OWNER_ECDSA_SPKI_B64 to verify owner-signed fleet proof",
+        )
 
     if not _record_consumed_enrollment_nonce(state, f"{expected_action}:{nonce}", now_ms):
         return False, "ERR_ENROLLMENT_NONCE_REPLAY", "Proof nonce already consumed (replay rejected)"
     return True, "", ""
 
 
-def _verify_stream_lease_if_sealed(state: RelayState, msg: dict[str, Any], now_ms: int) -> tuple[bool, str, str]:
-    """Enforce signed ChaosEnvelope v3 + CampaignApprovalLease / MAX_APPROVALS=1 when sealed/E2EE mode or owner SPKI pin is active."""
+def _verify_stream_env_target_matches_host(
+    state: RelayState,
+    edge_res: dict[str, Any],
+    host_id: str,
+) -> tuple[bool, str, str]:
+    """Bind verified ChaosEnvelope v3 target_slot/target_nickname/target_device_spki_sha256 strictly to host_id peer."""
+    host_peer = state.fleet_peers.get(host_id)
+    if host_peer is None:
+        return False, "ERR_UNKNOWN_STREAM_HOST", f"Unknown stream host_device_id {host_id!r}"
+    env_target_slot = str(edge_res.get("target_slot") or "").strip().lower()
+    env_target_nick = str(edge_res.get("target_nickname") or "").strip().lower()
+    env_target_spki = str(edge_res.get("target_device_spki_sha256") or "").strip().lower()
+    host_slot = str(host_peer.get("slot") or "").strip().lower()
+    host_nick = str(host_peer.get("nickname") or "").strip().lower()
+    host_spki = str(host_peer.get("spki_sha256") or "").strip().lower()
+    if (
+        (host_slot and env_target_slot != host_slot)
+        or (host_nick and env_target_nick != host_nick)
+        or (host_spki and env_target_spki != host_spki)
+    ):
+        return (
+            False,
+            "ERR_STREAM_ENVELOPE_TARGET_MISMATCH",
+            "Signed ChaosEnvelope v3 target does not match stream host_device_id peer",
+        )
+    return True, "", ""
+
+
+def _verify_stream_lease_if_sealed(
+    state: RelayState,
+    msg: dict[str, Any],
+    now_ms: int,
+    *,
+    host_id: str = "",
+    preverified_env_v3: dict[str, Any] | None = None,
+) -> tuple[bool, str, str]:
+    """Enforce signed ChaosEnvelope v3 + CampaignApprovalLease / MAX_APPROVALS=1 + host target binding when sealed/E2EE mode or owner SPKI pin is active."""
     pinned_spki = os.environ.get("OWNER_ECDSA_SPKI_B64", "").strip()
     require_e2ee = _require_e2ee_v2_enabled()
     if not require_e2ee and not pinned_spki:
@@ -6974,6 +7245,17 @@ def _verify_stream_lease_if_sealed(state: RelayState, msg: dict[str, Any], now_m
             "OWNER_SPKI_REQUIRED",
             "CHAOS_REQUIRE_E2EE_V2=1 requires OWNER_ECDSA_SPKI_B64 to verify signed ChaosEnvelope v3",
         )
+    if preverified_env_v3 is not None:
+        if host_id:
+            ok_t, t_code, t_err = _verify_stream_env_target_matches_host(state, preverified_env_v3, host_id)
+            if not ok_t:
+                return False, t_code, t_err
+        if preverified_env_v3.get("verified") is True and (
+            preverified_env_v3.get("batch_preauthorized") is True
+            or isinstance(preverified_env_v3.get("campaign_lease"), dict)
+        ):
+            return True, "", ""
+        return False, "UNLEASED_MUTATION_FORBIDDEN", "Stream envelope lacks verified campaign_lease or preauthorization"
     env_v3 = msg.get("chaos_envelope_v3")
     if isinstance(env_v3, dict) and is_chaos_envelope_v3(env_v3):
         try:
@@ -6981,6 +7263,17 @@ def _verify_stream_lease_if_sealed(state: RelayState, msg: dict[str, Any], now_m
             if res.get("verified") is True and (
                 res.get("batch_preauthorized") is True or isinstance(res.get("campaign_lease"), dict)
             ):
+                if host_id:
+                    ok_t, t_code, t_err = _verify_stream_env_target_matches_host(state, res, host_id)
+                    if not ok_t:
+                        return False, t_code, t_err
+                fresh_ok, fresh_err_code = _record_consumed_stream_env_v3(state, env_v3, now_ms)
+                if not fresh_ok:
+                    return (
+                        False,
+                        fresh_err_code,
+                        "ChaosEnvelope v3 replay cache rejected envelope",
+                    )
                 return True, "", ""
             return False, "UNLEASED_MUTATION_FORBIDDEN", "Stream envelope lacks verified campaign_lease or preauthorization"
         except Exception as exc:
@@ -7003,6 +7296,7 @@ async def _handle_ws_stream_message(
     msg: dict[str, Any],
     *,
     authed_device_id: str = "",
+    preverified_env_v3: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Multiplex E2EE `stream.start`/`stop`/`frame`/`input`/`status` with strict authenticated identity, single-writer lock & takeover epoch."""
     mtype = str(msg.get("type") or "").strip().lower()
@@ -7074,7 +7368,9 @@ async def _handle_ws_stream_message(
             return {"type": "stream.status", "ok": False, "error_code": "ERR_INVALID_PARAM", "error": "viewer_visible must be bool"}
         visible = raw_vis
         if req_ctrl:
-            ok_lease, err_code, err_msg = _verify_stream_lease_if_sealed(state, msg, now_ms)
+            ok_lease, err_code, err_msg = _verify_stream_lease_if_sealed(
+                state, msg, now_ms, host_id=host_id, preverified_env_v3=preverified_env_v3
+            )
             if not ok_lease:
                 return {"type": "stream.status", "ok": False, "error_code": err_code, "error": err_msg}
         if req_ctrl and sess["active_writer_device_id"] not in (None, viewer_id):
@@ -7143,7 +7439,16 @@ async def _handle_ws_stream_message(
 
     if mtype == "stream.input":
         sender_id = src_id
-        ok_lease, err_code, err_msg = _verify_stream_lease_if_sealed(state, msg, now_ms)
+        if dst_id and dst_id != host_id:
+            return {
+                "type": "stream.status",
+                "ok": False,
+                "error_code": "ERR_STREAM_HOST_DST_MISMATCH",
+                "error": f"stream.input dst_device_id {dst_id!r} must match host_device_id {host_id!r}",
+            }
+        ok_lease, err_code, err_msg = _verify_stream_lease_if_sealed(
+            state, msg, now_ms, host_id=host_id, preverified_env_v3=preverified_env_v3
+        )
         if not ok_lease:
             return {"type": "stream.status", "ok": False, "error_code": err_code, "error": err_msg}
         if sess["active_writer_device_id"] is None or sess["active_writer_device_id"] != sender_id:
@@ -7162,20 +7467,20 @@ async def _handle_ws_stream_message(
                 "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
                 "generation_epoch": sess["generation_epoch"],
             }
-        target_w = state.resolve_writer_for_device(dst_id or host_id)
+        target_w = state.resolve_writer_for_device(host_id)
         routed = False
         if target_w is not None and target_w is not sender_writer:
             routed = await _safe_send_ws_json(
                 state,
                 target_w,
-                {**msg, "src_device_id": sender_id, "sender_device_id": sender_id, "dst_device_id": dst_id or host_id},
+                {**msg, "src_device_id": sender_id, "sender_device_id": sender_id, "dst_device_id": host_id, "host_device_id": host_id},
             )
         return {
             "type": "stream.status",
             "ok": True,
             "routed": routed,
             "src_device_id": sender_id,
-            "dst_device_id": dst_id or host_id,
+            "dst_device_id": host_id,
             "generation_epoch": sess["generation_epoch"],
         }
 
@@ -8271,12 +8576,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
         elif auth.startswith("DPoP "):
             token = auth[5:].strip()
         node_ok = False
+        node_authed_device_id = ""
+        node_authed_slot = ""
         master = os.environ.get("CHAOS_NODE_MASTER_KEY", "").encode("utf-8")
         if _node_tokens is not None and len(master) >= 32:
             slot = str(headers.get("x-chaos-slot") or "")
             device_id = str(headers.get("x-chaos-device-id") or "")
             org_id = str(headers.get("x-chaos-org-id") or "default")
             node_ok = bool(slot and device_id and _node_tokens.verify_node_token(master, token, slot, device_id, org_id))
+            if node_ok:
+                node_authed_device_id = device_id.strip()
+                node_authed_slot = slot.strip().lower()
         if not (_safe_digest_equal(state.secret, token) or node_ok):
             if in_reserved_lane:
                 await _send_http_json(
@@ -8390,7 +8700,51 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 return
             pinned_spki = os.environ.get("OWNER_ECDSA_SPKI_B64", "").strip()
             env_v3 = body.get("chaos_envelope_v3")
-            caller_dev_id = str(headers.get("x-chaos-device-id") or body.get("src_device_id") or "").strip()
+            hdr_dev_id = str(headers.get("x-chaos-device-id") or "").strip()
+            body_src_id = str(body.get("src_device_id") or "").strip()
+            if node_ok:
+                if not hdr_dev_id or hdr_dev_id != node_authed_device_id:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {
+                            "ok": False,
+                            "error_code": "ERR_NODE_TOKEN_DEVICE_MISMATCH",
+                            "error": "x-chaos-device-id does not match authenticated node-token device_id",
+                        },
+                    )
+                    return
+                caller_dev_id = node_authed_device_id
+            else:
+                if hdr_dev_id and body_src_id and hdr_dev_id != body_src_id:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {
+                            "ok": False,
+                            "error_code": "ERR_SENDER_IDENTITY_SPOOFED",
+                            "error": "x-chaos-device-id header does not match body src_device_id",
+                        },
+                    )
+                    return
+                caller_dev_id = hdr_dev_id or body_src_id
+            for id_field in ("src_device_id", "viewer_device_id", "sender_device_id"):
+                if id_field in body and body[id_field] is not None:
+                    claimed = str(body[id_field]).strip()
+                    if claimed and caller_dev_id and claimed != caller_dev_id:
+                        await _send_http_json(
+                            writer,
+                            403,
+                            "Forbidden",
+                            {
+                                "ok": False,
+                                "error_code": "ERR_SENDER_IDENTITY_SPOOFED",
+                                "error": f"Payload {id_field} {claimed!r} does not match authenticated identity {caller_dev_id!r}",
+                            },
+                        )
+                        return
             if (
                 not pinned_spki
                 or not isinstance(env_v3, dict)
@@ -8409,8 +8763,79 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     },
                 )
                 return
+            peer_slot = str(state.fleet_peers[caller_dev_id].get("slot") or "desktop").strip().lower()
+            if node_ok and node_authed_slot and peer_slot != node_authed_slot:
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {
+                        "ok": False,
+                        "error_code": "ERR_NODE_TOKEN_DEVICE_MISMATCH",
+                        "error": "Authenticated node-token slot does not match paired peer slot",
+                    },
+                )
+                return
+            msg_type = "stream." + path.rsplit("/", 1)[1]
+            dst_id = str(body.get("dst_device_id") or body.get("host_device_id") or "").strip()
+            host_id = str(body.get("host_device_id") or dst_id or caller_dev_id).strip()
+            if not host_id or not _WS_DEVICE_ID_RE.fullmatch(host_id):
+                await _send_http_json(
+                    writer,
+                    400,
+                    "Bad Request",
+                    {"ok": False, "error_code": "ERR_INVALID_HOST_DEVICE_ID", "error": "Invalid host_device_id"},
+                )
+                return
+            if msg_type == "stream.input" and dst_id and dst_id != host_id:
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {
+                        "ok": False,
+                        "error_code": "ERR_STREAM_HOST_DST_MISMATCH",
+                        "error": f"stream.input dst_device_id {dst_id!r} must match host_device_id {host_id!r}",
+                    },
+                )
+                return
+            if host_id not in state.fleet_peers:
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {
+                        "ok": False,
+                        "error_code": "ERR_UNKNOWN_STREAM_HOST",
+                        "error": f"Unknown stream host_device_id {host_id!r}",
+                    },
+                )
+                return
+            if msg_type == "stream.start":
+                raw_rc = body.get("request_control", True)
+                raw_vis = body.get("viewer_visible", True)
+                raw_fps = body.get("requested_fps", 30)
+                if not isinstance(raw_rc, bool) or not isinstance(raw_vis, bool):
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error_code": "ERR_INVALID_PARAM", "error": "request_control/viewer_visible must be bool"},
+                    )
+                    return
+                if raw_fps is not None and (isinstance(raw_fps, bool) or not isinstance(raw_fps, int) or raw_fps not in (0, 30, 60, 90, 120)):
+                    await _send_http_json(
+                        writer,
+                        400,
+                        "Bad Request",
+                        {"ok": False, "error_code": "ERR_UNSUPPORTED_FPS", "error": "Unsupported requested_fps"},
+                    )
+                    return
+            now_ms = state.now_ms()
             try:
-                verify_blind_envelope_at_edge(env_v3, owner_pub_spki_b64=pinned_spki, now_ms=state.now_ms())
+                edge_res = verify_blind_envelope_at_edge(env_v3, owner_pub_spki_b64=pinned_spki, now_ms=now_ms)
+                if edge_res.get("verified") is not True:
+                    raise ValueError("ENVELOPE_VERIFICATION_FAILED: edge verification did not confirm signature")
             except Exception as exc:
                 await _send_http_json(
                     writer,
@@ -8419,21 +8844,68 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {"ok": False, "error_code": "ENVELOPE_VERIFICATION_FAILED", "error": str(exc)},
                 )
                 return
-            msg_type = "stream." + path.rsplit("/", 1)[1]
-            peer_slot = str(state.fleet_peers[caller_dev_id].get("slot") or "desktop")
+            ok_target, target_code, target_err = _verify_stream_env_target_matches_host(state, edge_res, host_id)
+            if not ok_target:
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {"ok": False, "error_code": target_code, "error": target_err},
+                )
+                return
+            needs_stream_lease = msg_type == "stream.input" or (
+                msg_type == "stream.start" and bool(body.get("request_control", True))
+            )
+            if needs_stream_lease and not (
+                edge_res.get("batch_preauthorized") is True or isinstance(edge_res.get("campaign_lease"), dict)
+            ):
+                await _send_http_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {
+                        "ok": False,
+                        "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                        "error": "Stream envelope lacks verified campaign_lease or preauthorization",
+                    },
+                )
+                return
+            async with state.write_lock:
+                fresh_env, replay_code = _record_consumed_stream_env_v3(state, env_v3, now_ms)
+            if not fresh_env:
+                status_c = 503 if replay_code == "ERR_STREAM_REPLAY_CACHE_FULL" else 409
+                reason_s = "Service Unavailable" if status_c == 503 else "Conflict"
+                await _send_http_json(
+                    writer,
+                    status_c,
+                    reason_s,
+                    {
+                        "ok": False,
+                        "error_code": replay_code,
+                        "error": (
+                            "Stream envelope replay cache full; retry after active TTL window expires"
+                            if replay_code == "ERR_STREAM_REPLAY_CACHE_FULL"
+                            else "ChaosEnvelope v3 already consumed on /stream/* (replay rejected)"
+                        ),
+                    },
+                )
+                return
             res = await _handle_ws_stream_message(
                 state,
                 writer,
                 peer_slot,
                 {**body, "type": msg_type},
                 authed_device_id=caller_dev_id,
+                preverified_env_v3=edge_res,
             )
             err_c = str(res.get("error_code") or "")
             if res.get("ok"):
                 status_code, reason = 200, "OK"
             elif err_c in ("ERR_UNSUPPORTED_FPS", "ERR_INVALID_PARAM", "ERR_INVALID_HOST_DEVICE_ID"):
                 status_code, reason = 400, "Bad Request"
-            elif err_c in ("ERR_CONTROL_LOCK_HELD", "USER_TAKEOVER_EPOCH_REVOKED"):
+            elif err_c == "ERR_STREAM_REPLAY_CACHE_FULL":
+                status_code, reason = 503, "Service Unavailable"
+            elif err_c in ("ERR_CONTROL_LOCK_HELD", "USER_TAKEOVER_EPOCH_REVOKED", "ERR_STREAM_ENVELOPE_REPLAY"):
                 status_code, reason = 409, "Conflict"
             else:
                 status_code, reason = 403, "Forbidden"

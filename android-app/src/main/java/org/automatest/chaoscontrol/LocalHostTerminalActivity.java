@@ -24,12 +24,10 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Local Host Android Terminal (#309).
@@ -44,7 +42,7 @@ public final class LocalHostTerminalActivity extends Activity {
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService shellExec = Executors.newSingleThreadExecutor();
     private final StringBuilder transcript = new StringBuilder();
-    private volatile Process activeProcess = null;
+    private final AtomicReference<Process> activeProcess = new AtomicReference<>(null);
 
     private LinearLayout rootLayout;
     private TextView titleView;
@@ -69,13 +67,13 @@ public final class LocalHostTerminalActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        Process p = activeProcess;
+        Process p = activeProcess.getAndSet(null);
         if (p != null) {
             try {
+                OwnerPolicy.destroyProcessTreeForcibly(p);
                 p.destroyForcibly();
             } catch (Throwable ignored) {
             }
-            activeProcess = null;
         }
         shellExec.shutdownNow();
         super.onDestroy();
@@ -231,49 +229,12 @@ public final class LocalHostTerminalActivity extends Activity {
                 return "[uid=2000 error] " + t.getMessage();
             }
         }
-        Process proc = null;
-        try {
-            proc = new ProcessBuilder("/system/bin/sh", "-c", cmd)
-                    .redirectErrorStream(true)
-                    .start();
-            activeProcess = proc;
-            StringBuilder sb = new StringBuilder();
-            boolean truncated = false;
-            try (BufferedReader br = new BufferedReader(
-                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    if (sb.length() >= MAX_OUTPUT_CHARS) {
-                        truncated = true;
-                        break;
-                    }
-                    if (sb.length() > 0) sb.append('\n');
-                    sb.append(line);
-                }
-            }
-            if (truncated) {
-                proc.destroyForcibly();
-                proc.waitFor(2L, TimeUnit.SECONDS);
-                return sb.toString() + "\n[sh output capped at " + MAX_OUTPUT_CHARS + " chars; process terminated]";
-            }
-            boolean finished = proc.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            if (!finished) {
-                proc.destroyForcibly();
-                proc.waitFor(2L, TimeUnit.SECONDS);
-                return sb.toString() + "\n[sh timeout after " + COMMAND_TIMEOUT_SECONDS + "s; process terminated]";
-            }
-            return sb.toString() + "\n[sh exit=" + proc.exitValue() + "]";
-        } catch (Throwable t) {
-            if (proc != null) {
-                try {
-                    proc.destroyForcibly();
-                } catch (Throwable ignored) {
-                }
-            }
-            return "[error] " + t.getMessage();
-        } finally {
-            activeProcess = null;
-        }
+        return OwnerPolicy.runProcessWithBoundedOutputAndTimeout(
+                new ProcessBuilder("/system/bin/sh", "-c", cmd),
+                TimeUnit.SECONDS.toMillis(COMMAND_TIMEOUT_SECONDS),
+                MAX_OUTPUT_CHARS,
+                activeProcess
+        );
     }
 
     private void appendLine(String line) {
