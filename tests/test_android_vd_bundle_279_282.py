@@ -70,19 +70,27 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
     def test_280_android_source_safety_invariants(self) -> None:
         svc_src = (JAVA_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
         self.assertIn("PowerManager.SCREEN_DIM_WAKE_LOCK", svc_src)
-        self.assertNotIn("PowerManager.ACQUIRE_CAUSES_WAKEUP", svc_src)
+        self.assertNotIn("dismissKeyguard", svc_src)
+        self.assertNotIn("FLAG_DISMISS_KEYGUARD", svc_src)
         self.assertNotIn("PowerManager.ON_AFTER_RELEASE", svc_src)
         self.assertIn("keep_screen_awake_during_session", svc_src)
+        self.assertIn("wake_screen_for_active_session_and_restore", svc_src)
+        self.assertIn("restoreDisplaySleep", svc_src)
         self.assertIn("screenWakePolicy.onDisconnect()", svc_src)
         self.assertIn("screenWakePolicy.onDestroy()", svc_src)
 
         act_src = (JAVA_DIR / "MainActivity.java").read_text(encoding="utf-8")
         self.assertIn("Keep screen awake during active remote session", act_src)
         self.assertIn("setKeepScreenAwakeDuringSession", act_src)
+        self.assertIn("Wake sleeping screen for active session & restore sleep", act_src)
+        self.assertIn("setWakeScreenForSession", act_src)
 
         bg_src = (JAVA_DIR / "ChaosBgUserService.java").read_text(encoding="utf-8")
         self.assertIn('case "clipboard.set":', bg_src)
         self.assertIn("keep_screen_awake_during_session", bg_src)
+        self.assertIn("wake_screen_for_active_session_and_restore", bg_src)
+        self.assertIn('case "internal.wake_display_panel":', bg_src)
+        self.assertIn('case "internal.sleep_display_panel":', bg_src)
         self.assertIn("pasteViaClipboardKeyChord", bg_src)
 
     def test_289_290_android_source_safety_invariants(self) -> None:
@@ -310,6 +318,62 @@ public final class AndroidVdBundleHarness {
         check(policy.onSessionStart("batch3", true, t0, 60_000L), "acquire batch3");
         policy.onDisconnect();
         check(releases[0] == 4 && !policy.isHoldActive(t0 + 1_000L), "released on disconnect");
+
+        // --- #299: Wake sleeping Display 0 for active session and restore prior sleep state ---
+        final boolean[] dispAwake = new boolean[]{false};
+        final int[] wokeCount = new int[]{0};
+        final int[] sleptCount = new int[]{0};
+        final int[] holdAcq2 = new int[]{0};
+        final int[] holdRel2 = new int[]{0};
+        ScreenWakeHoldPolicy wakePolicy = new ScreenWakeHoldPolicy(new ScreenWakeHoldPolicy.WakeBackend() {
+            @Override public boolean isDeviceAwakeAndUnlocked() { return dispAwake[0]; }
+            @Override public boolean isDisplayAwake() { return dispAwake[0]; }
+            @Override public void acquireScreenHold(long ms) { holdAcq2[0]++; }
+            @Override public void releaseScreenHold() { holdRel2[0]++; }
+            @Override public boolean wakeDisplayAndAcquireHold(long ms) {
+                wokeCount[0]++;
+                dispAwake[0] = true;
+                holdAcq2[0]++;
+                return true;
+            }
+            @Override public void restoreDisplaySleep() {
+                sleptCount[0]++;
+                dispAwake[0] = false;
+            }
+        });
+        // Scenario A: sleeping + wake OFF -> no wake, no sleep
+        check(!wakePolicy.onSessionStart("batch", true, false, t0, 60_000L), "sleeping+OFF refuses wake");
+        check(wokeCount[0] == 0 && sleptCount[0] == 0, "sleeping+OFF zero side effects");
+
+        // Scenario B: sleeping + wake ON -> wake -> hold -> restore sleep ONCE on end
+        check(wakePolicy.onSessionStart("batch", true, true, t0, 60_000L), "sleeping+ON wakes");
+        check(wokeCount[0] == 1 && wakePolicy.wokeDisplayForSession() && dispAwake[0], "woke flagged true");
+        check(wakePolicy.onSessionActivity(true, t0 + 1_000L, 60_000L), "activity renews woken hold");
+        wakePolicy.onSessionEnd("batch_complete");
+        check(sleptCount[0] == 1 && !dispAwake[0] && !wakePolicy.wokeDisplayForSession(), "restores sleep on end");
+        wakePolicy.onSessionEnd("batch_complete");
+        check(sleptCount[0] == 1, "restore sleep is idempotent");
+
+        // Scenario C: already awake + wake ON -> hold -> NO sleep on end
+        dispAwake[0] = true;
+        check(wakePolicy.onSessionStart("batch", true, true, t0, 60_000L), "awake+ON holds");
+        check(wokeCount[0] == 1 && !wakePolicy.wokeDisplayForSession(), "did not wake already-awake display");
+        wakePolicy.onSessionEnd("batch_complete");
+        check(sleptCount[0] == 1 && dispAwake[0], "must NOT sleep display user already had awake");
+
+        // Scenario D: disconnect / destroy / TTL expiry all restore sleep
+        dispAwake[0] = false;
+        check(wakePolicy.onSessionStart("batch", true, true, t0, 5_000L), "wake for disconnect");
+        wakePolicy.onDisconnect();
+        check(sleptCount[0] == 2 && !dispAwake[0], "disconnect restores sleep");
+
+        check(wakePolicy.onSessionStart("batch", true, true, t0, 5_000L), "wake for destroy");
+        wakePolicy.onDestroy();
+        check(sleptCount[0] == 3 && !dispAwake[0], "destroy restores sleep");
+
+        check(wakePolicy.onSessionStart("batch", true, true, t0, 5_000L), "wake for expiry");
+        check(wakePolicy.checkExpiry(t0 + 5_001L), "expiry fires");
+        check(sleptCount[0] == 4 && !dispAwake[0], "expiry restores sleep");
 
         // --- #281: Chrome VD helpers (inset clamping, desktop site probe, active-tab nav) ---
         int clamped = ChromeVirtualDisplayHelper.clampInsetSafeY(3022, 3120, 115, 0, 35);

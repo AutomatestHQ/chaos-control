@@ -31,6 +31,8 @@ final class ChaosConfigStore {
     static final String KEY_RELAY_ENABLED = "relay_enabled";
     static final String KEY_KEEP_SCREEN_AWAKE_DURING_SESSION = "keep_screen_awake_during_session";
     static final boolean DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION = true;
+    static final String KEY_WAKE_SCREEN_FOR_SESSION = "wake_screen_for_active_session_and_restore";
+    static final boolean DEFAULT_WAKE_SCREEN_FOR_SESSION = true;
     static final int MIN_RELAY_SECRET_HEX_LENGTH = 32;
     static final String THEME_SYSTEM = "system";
     static final String THEME_LIGHT = "light";
@@ -48,6 +50,7 @@ final class ChaosConfigStore {
     private volatile String sealedOwnerSpkiB64;
     private volatile boolean allowMainDisplay;
     private volatile boolean keepScreenAwakeDuringSession;
+    private volatile boolean wakeScreenForSession;
     private volatile boolean notificationsEnabled;
     private volatile String themeMode; // "system" | "dark" | "light"
     private volatile Set<String> blockedPackages;
@@ -123,6 +126,8 @@ final class ChaosConfigStore {
         this.allowMainDisplay = prefs.getBoolean("allow_main_display", false);
         this.keepScreenAwakeDuringSession = prefs.getBoolean(
                 KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION);
+        this.wakeScreenForSession = prefs.getBoolean(
+                KEY_WAKE_SCREEN_FOR_SESSION, DEFAULT_WAKE_SCREEN_FOR_SESSION);
         this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
         this.themeMode = normalizeThemeMode(prefs.getString("theme_mode", THEME_SYSTEM));
         this.blockedPackages = parseBlockedPackages(prefs.getString(KEY_BLOCKED_PACKAGES, ""));
@@ -196,6 +201,7 @@ final class ChaosConfigStore {
     String deviceSpkiSha256() { return deviceSpkiSha256 == null ? "" : deviceSpkiSha256; }
     boolean allowMainDisplay() { return allowMainDisplay; }
     boolean keepScreenAwakeDuringSession() { return keepScreenAwakeDuringSession; }
+    boolean wakeScreenForSession() { return wakeScreenForSession; }
     boolean notificationsEnabled() { return notificationsEnabled; }
     static String normalizeThemeMode(String mode) {
         if (mode == null) {
@@ -237,6 +243,13 @@ final class ChaosConfigStore {
             this.keepScreenAwakeDuringSession = enabled;
             // Enqueue directly in SharedPreferences so setting persists reliably across restarts.
             prefs.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, enabled).apply();
+        }
+    }
+
+    void setWakeScreenForSession(boolean enabled) {
+        synchronized (WRITE_LOCK) {
+            this.wakeScreenForSession = enabled;
+            prefs.edit().putBoolean(KEY_WAKE_SCREEN_FOR_SESSION, enabled).apply();
         }
     }
 

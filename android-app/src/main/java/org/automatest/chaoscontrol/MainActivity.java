@@ -95,6 +95,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private EditText secretInput;
     private Switch allowMainSwitch;
     private Switch keepScreenAwakeSwitch;
+    private Switch wakeScreenForSessionSwitch;
     private Button importVaultBtn;
     private Button connectToggleBtn;
 
@@ -413,6 +414,22 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             }
         });
         card2.addView(keepScreenAwakeSwitch);
+
+        wakeScreenForSessionSwitch = new Switch(this);
+        wakeScreenForSessionSwitch.setText("Wake sleeping screen for active session & restore sleep");
+        wakeScreenForSessionSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        wakeScreenForSessionSwitch.setChecked(cfg.wakeScreenForSession());
+        wakeScreenForSessionSwitch.setPadding(0, dp(2), 0, dp(8));
+        wakeScreenForSessionSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            ChaosConfigStore.get(this).setWakeScreenForSession(isChecked);
+            try {
+                Intent sync = new Intent(this, ChaosRelayService.class)
+                        .setAction(ChaosRelayService.ACTION_SYNC_SCREEN_WAKE);
+                startService(sync);
+            } catch (Throwable ignored) {
+            }
+        });
+        card2.addView(wakeScreenForSessionSwitch);
 
         LinearLayout c2Btns = new LinearLayout(this);
         c2Btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -1431,6 +1448,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         styleInput(secretInput, p);
         allowMainSwitch.setTextColor(p.textPrimary);
         if (keepScreenAwakeSwitch != null) keepScreenAwakeSwitch.setTextColor(p.textPrimary);
+        if (wakeScreenForSessionSwitch != null) wakeScreenForSessionSwitch.setTextColor(p.textPrimary);
         if (pauseSwitch != null) pauseSwitch.setTextColor(p.textPrimary);
         if (blockedPkgsInput != null) styleInput(blockedPkgsInput, p);
 
