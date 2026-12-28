@@ -176,13 +176,31 @@ class HeadedTerminalLauncherTests(unittest.TestCase):
         self.assertIn("preserves_systemd", ok_resp["result"]["content"][0]["text"])
 
     def test_android_and_ios_local_host_terminal_contracts(self) -> None:
-        # Android LocalHostTerminalActivity source invariants
-        local_act = (
+        # Android local terminal & ChaosTerminal launcher removed from ChaosControl (#315)
+        local_act_path = (
             REPO_ROOT
             / "android-app/src/main/java/org/automatest/chaoscontrol/LocalHostTerminalActivity.java"
+        )
+        self.assertFalse(local_act_path.exists())
+        manifest_src = (
+            REPO_ROOT / "android-app/src/main/AndroidManifest.xml"
         ).read_text(encoding="utf-8")
-        for tok in ("chaosterm://local", "/system/bin/sh", "internal.local_shell", "ThemePalette"):
-            self.assertIn(tok, local_act)
+        self.assertNotIn("LocalHostTerminalActivity", manifest_src)
+        self.assertNotIn("org.automatest.chaosterminal", manifest_src)
+        self.assertNotIn("io.shafthq.chaosterm.android", manifest_src)
+        main_src = (
+            REPO_ROOT
+            / "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java"
+        ).read_text(encoding="utf-8")
+        for removed in (
+            "localTerminalBtn",
+            "openLocalHostTerminal",
+            "LocalHostTerminalActivity",
+            "Remote Terminal",
+            "launchRemoteTerminalForPeer",
+            "openChaosTerminalBtn",
+        ):
+            self.assertNotIn(removed, main_src)
 
         # iOS symmetric local host terminal contract
         spki = "ab" * 32
