@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: MIT
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.chaos_vr_session_and_byoa_guard import (
+    LEASED_DAD_COPILOT_OPS,
+    MAX_APPROVALS,
+    MID_RUN_APPROVALS_ALLOWED,
+    PHASE0_READONLY_VR_OPS,
+    POST_RUN_APPROVALS_ALLOWED,
+    assert_byoa_pack_strictly_local,
+    authorize_dad_copilot_vr_op,
+    validate_host_vr_gpu_job,
+)
+
+
+class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
+    def test_single_approval_law_constant(self) -> None:
+        self.assertEqual(MAX_APPROVALS, 1)
+        self.assertEqual(MID_RUN_APPROVALS_ALLOWED, 0)
+        self.assertEqual(POST_RUN_APPROVALS_ALLOWED, 0)
+
+    def test_rejects_prefer_gpusched_true_when_pausing_llama(self) -> None:
+        with self.assertRaises(ValueError):
+            validate_host_vr_gpu_job(
+                {"projected_vram_mib": 3100, "pauses_llama_coder": True, "prefer_gpusched": True, "rollback_trapped": True}
+            )
+        with self.assertRaises(ValueError):
+            validate_host_vr_gpu_job(
+                {"projected_vram_mib": 3100, "pauses_llama_coder": True, "rollback_trapped": True}
+            )
+        with self.assertRaises(ValueError):
+            validate_host_vr_gpu_job(
+                {"projected_vram_mib": 3100, "pauses_llama_coder": True, "prefer_gpusched": False, "rollback_trapped": False}
+            )
+        with self.assertRaises(ValueError):
+            validate_host_vr_gpu_job(
+                {"projected_vram_mib": 3100, "pauses_llama_coder": "false", "prefer_gpusched": False, "rollback_trapped": True}  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            validate_host_vr_gpu_job("not-a-mapping")  # type: ignore[arg-type]
+
+    def test_accepts_valid_vivecraft_gpu_job_under_4740_mib(self) -> None:
+        res = validate_host_vr_gpu_job(
+            {"projected_vram_mib": 3070, "pauses_llama_coder": True, "prefer_gpusched": False, "rollback_trapped": True}
+        )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["prefer_gpusched"])
+        self.assertEqual(res["max_approvals"], 1)
+        self.assertEqual(res["mid_run_approvals"], 0)
+        self.assertEqual(res["post_run_approvals"], 0)
+        self.assertEqual(res["vram_mib"], 3070)
+        edge = validate_host_vr_gpu_job(
+            {"projected_vram_mib": 4740, "pauses_llama_coder": False, "prefer_gpusched": True, "rollback_trapped": True},
+            current_temp_c=89.9,
+        )
+        self.assertTrue(edge["ok"])
+
+    def test_rejects_thermal_and_vram_exceedance(self) -> None:
+        for bad_temp in (90.0, 91.5):
+            with self.assertRaises(PermissionError):
+                validate_host_vr_gpu_job({"projected_vram_mib": 2500, "rollback_trapped": True}, current_temp_c=bad_temp)
+        for non_finite in (float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(ValueError):
+                validate_host_vr_gpu_job({"projected_vram_mib": 2500, "rollback_trapped": True}, current_temp_c=non_finite)
+        for bad_vram in (0, -1, 4741, 4900, True, 3070.5, "3000", None):
+            with self.assertRaises(ValueError):
+                validate_host_vr_gpu_job({"projected_vram_mib": bad_vram, "rollback_trapped": True})
+
+    def test_blocks_remote_and_git_byoa_paths(self) -> None:
+        for bad_uri in (
+            "http://example.com/leak.cvrmc",
+            "https://example.com/leak.cvrmc",
+            "s3://bucket/leak.cvrmc",
+            "s3:bucket/leak.cvrmc",
+            "gs://bucket/leak.cvrmc",
+            "gdrive:folder/leak.cvrmc",
+            "ftp://host/leak.cvrmc",
+            "sftp://host/leak.cvrmc",
+            "file:///tmp/leak.cvrmc",
+            "rclone:remote/leak.cvrmc",
+            "user@host:leak.cvrmc",
+            "//server/share/leak.cvrmc",
+            "\\\\server\\share\\leak.cvrmc",
+        ):
+            with self.assertRaises(PermissionError, msg=bad_uri):
+                assert_byoa_pack_strictly_local(bad_uri)
+        for invalid in ("", "   ", "a\x00b.cvrmc", "a\nb.cvrmc", "a\tb.cvrmc", None):
+            with self.assertRaises(ValueError, msg=repr(invalid)):
+                assert_byoa_pack_strictly_local(invalid)  # type: ignore[arg-type]
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            with self.assertRaises(PermissionError):
+                assert_byoa_pack_strictly_local(str(repo / "pack.cvrmc"))
+            wt = Path(td) / "worktree"
+            wt.mkdir()
+            (wt / ".git").write_text("gitdir: /nonexistent\n", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                assert_byoa_pack_strictly_local(str(wt / "nested" / "pack.cvrmc"))
+            dangling = Path(td) / "dangling"
+            dangling.mkdir()
+            os.symlink("/nonexistent/.git", dangling / ".git")
+            with self.assertRaises(PermissionError):
+                assert_byoa_pack_strictly_local(str(dangling / "pack.cvrmc"))
+            with self.assertRaises(PermissionError):
+                assert_byoa_pack_strictly_local(str(Path(td) / "future" / ".git" / "pack.cvrmc"))
+
+    def test_allows_local_non_git_byoa_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = assert_byoa_pack_strictly_local(str(Path(td) / "official.cvrmc"))
+            self.assertTrue(p.is_absolute())
+            self.assertTrue(str(p).endswith("official.cvrmc"))
+
+    def test_phase0_allows_spectator_peek_and_blocks_mutations(self) -> None:
+        for ro_op in PHASE0_READONLY_VR_OPS:
+            ok = authorize_dad_copilot_vr_op(ro_op, phase="INVESTIGATE", has_valid_lease=False)
+            self.assertEqual(ok["approvals_consumed"], 0)
+        for mut_op in LEASED_DAD_COPILOT_OPS:
+            with self.assertRaises(PermissionError, msg=mut_op):
+                authorize_dad_copilot_vr_op(mut_op, phase="INVESTIGATE", has_valid_lease=True)
+        with self.assertRaises(PermissionError):
+            authorize_dad_copilot_vr_op("vr.unknown", phase="INVESTIGATE", has_valid_lease=False)
+        for bad_phase in ("", "BYPASS", "APPROVE_ONCE"):
+            with self.assertRaises(ValueError, msg=bad_phase):
+                authorize_dad_copilot_vr_op("vr.recenter", phase=bad_phase, has_valid_lease=True)
+        with self.assertRaises(ValueError):
+            authorize_dad_copilot_vr_op(123, phase="INVESTIGATE", has_valid_lease=False)  # type: ignore[arg-type]
+
+    def test_phase2_requires_valid_single_approval_lease(self) -> None:
+        for ro_op in PHASE0_READONLY_VR_OPS:
+            ok = authorize_dad_copilot_vr_op(ro_op, phase="EXECUTE_SILENTLY", has_valid_lease=False)
+            self.assertEqual(ok["approvals_consumed"], 0)
+        for mut_op in LEASED_DAD_COPILOT_OPS:
+            for bad_lease in (False, None, 1, "true"):
+                with self.assertRaises(PermissionError, msg=f"{mut_op}:{bad_lease!r}"):
+                    authorize_dad_copilot_vr_op(mut_op, phase="EXECUTE_SILENTLY", has_valid_lease=bad_lease)  # type: ignore[arg-type]
+            ok = authorize_dad_copilot_vr_op(mut_op, phase="EXECUTE_SILENTLY", has_valid_lease=True)
+            self.assertEqual(ok["approvals_consumed"], 1)
+            self.assertEqual(ok["max_approvals"], 1)
+        for bad_op in ("vr.unknown", "VR.RECENTER"):
+            with self.assertRaises(ValueError, msg=bad_op):
+                authorize_dad_copilot_vr_op(bad_op, phase="EXECUTE_SILENTLY", has_valid_lease=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
