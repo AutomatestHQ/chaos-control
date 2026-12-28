@@ -91,6 +91,7 @@ class TestGroundedUiSpanAndKeyIsolationGuard(unittest.TestCase):
         self.assertTrue(ollama_list["local_endpoint"])
         self.assertEqual(ollama_list["payload"]["options"], {"temperature": 0, "stop": ["END", "STOP"]})
 
+        self.assertFalse(guard.is_official_openai_host("https://.api.openai.com/v1/chat/completions"))
         self.assertFalse(guard.is_official_openai_host("https://api.openai.com../v1/chat/completions"))
         self.assertFalse(guard.is_official_openai_host("https://user:pass" + "@api.openai.com/v1/chat/completions"))
         self.assertFalse(guard.is_official_openai_host("https://api.openai.com:99999/v1/chat/completions"))
@@ -161,6 +162,10 @@ class TestGroundedUiSpanAndKeyIsolationGuard(unittest.TestCase):
             guard.sanitize_provider_dispatch("http://localhost:11434", env, {"stop": [123]}, provider_kind="ollama")
         with self.assertRaises(ValueError):
             guard.sanitize_provider_dispatch("http://localhost:11434", env, {"options": "bad", "stop": "x"}, provider_kind="ollama")
+        with self.assertRaises(ValueError):
+            guard.sanitize_provider_dispatch("http://localhost:11434", env, {"options": {"num_predict": -1}}, provider_kind="ollama")
+        with self.assertRaises(ValueError):
+            guard.sanitize_provider_dispatch("http://localhost:11434", env, {"options": {"stop": 123}}, provider_kind="ollama")
 
     def test_yaml_alias_cycle_and_ui_observation_grounding(self) -> None:
         for ok_yaml in (
@@ -186,6 +191,7 @@ class TestGroundedUiSpanAndKeyIsolationGuard(unittest.TestCase):
             "a: &~x\nb: *~x",
             '!!merge "<<": *$x',
             "tag:yaml.org,2002:merge",
+            "merge: { !<tag:yaml.org,2002:merge> \"<<\": 1 }",
             "items: \uff0aanchor",
             "<< # comment\n: x",
             b"item: *base",
@@ -267,6 +273,18 @@ class TestGroundedUiSpanAndKeyIsolationGuard(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             guard.ground_ui_observation_targets(nodes, [], excluded_packages=[b"com.vault.secret"])  # type: ignore[list-item]
+
+        exact_pref = guard.ground_ui_observation_targets(
+            [
+                {"node_id": "@n1", "package": "org.automatest.app", "text": "Do not Confirm"},
+                {"node_id": "@n2", "package": "org.automatest.app", "text": "Confirm"},
+                {"node_id": "@n3", "text": "NoPkgSecret"},
+            ],
+            [{"intent": "tap", "text": "Confirm"}, {"intent": "tap", "text": "NoPkgSecret"}],
+            excluded_packages=("com.vault.secret",),
+        )
+        self.assertEqual([g["node_id"] for g in exact_pref["grounded"]], ["@n2"])
+        self.assertEqual([q["reason"] for q in exact_pref["quarantined"]], ["UNGROUNDED_UI_SPAN"])
 
         with self.assertRaises(ValueError):
             guard.ground_ui_observation_targets(

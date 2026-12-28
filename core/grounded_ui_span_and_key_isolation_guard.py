@@ -56,7 +56,7 @@ _FORBIDDEN_INFERENCE_KWARGS: frozenset[str] = frozenset({
     "fetch_urls",
 })
 _YAML_MERGE_OR_TAG_RE = re.compile(
-    r"(?:^|[\s,{])(?:<<(?:\s|#[^\n]*)*:|!!merge\b|tag:yaml\.org,2002:merge\b|%TAG\b)",
+    r"(?:^|[\s,{])(?:<<(?:\s|#[^\n]*)*:|!!merge\b|!?<?tag:yaml\.org,2002:merge>?\b|%TAG\b)",
     re.MULTILINE,
 )
 _YAML_ANCHOR_ALIAS_RE = re.compile(
@@ -107,7 +107,7 @@ def _parse_endpoint_url(endpoint_url: str) -> tuple[urllib.parse.SplitResult, st
     if not raw_host.isascii():
         raise ValueError(f"Non-ASCII hostname forbidden in inference endpoint: {endpoint_url!r}")
     host = raw_host[:-1] if raw_host.endswith(".") else raw_host
-    if not host or host.endswith("."):
+    if not host or host.endswith(".") or "" in host.split("."):
         raise ValueError(f"Invalid inference endpoint URL: {endpoint_url!r}")
     return parsed, host
 
@@ -128,6 +128,7 @@ def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
         or ip_obj.is_unspecified
         or ip_obj.is_multicast
         or ip_obj.is_reserved
+        or not ip_obj.is_global
     )
 
 
@@ -280,6 +281,24 @@ def sanitize_provider_dispatch(
         opts["stop"] = stop_list
         clean_payload["options"] = opts
 
+    if kind == "ollama" and "options" in clean_payload and clean_payload["options"] is not None:
+        if not isinstance(clean_payload["options"], Mapping):
+            raise ValueError("ollama payload 'options' must be a mapping")
+        opts_chk = clean_payload["options"]
+        if "num_predict" in opts_chk:
+            _strict_positive_int(opts_chk["num_predict"], "options.num_predict")
+        if "stop" in opts_chk:
+            opt_stop = opts_chk["stop"]
+            if not (
+                isinstance(opt_stop, str)
+                or (
+                    isinstance(opt_stop, Sequence)
+                    and not _is_str_or_bytes_seq(opt_stop)
+                    and all(isinstance(x, str) for x in opt_stop)
+                )
+            ):
+                raise ValueError("ollama 'options.stop' must be a string or sequence of strings")
+
     return {
         "local_endpoint": local_ep,
         "env": clean_env,
@@ -411,7 +430,7 @@ def ground_ui_observation_targets(
         if raw_pkg is not None and not isinstance(raw_pkg, str):
             continue
         pkg = "".join(ch for ch in (raw_pkg or "") if unicodedata.category(ch) != "Cf").strip().casefold()
-        if pkg in excl or bool(node.get("masked")):
+        if (excl and not pkg) or pkg in excl or bool(node.get("masked")):
             continue
         raw_a11y = node.get("text")
         raw_ocr = node.get("ocr_text")
@@ -466,23 +485,32 @@ def ground_ui_observation_targets(
         matched_interval: tuple[int, int] | None = None
         matched_seg: tuple[int, int, str, str] | None = None
         saw_any_hit = False
-        for start_at in (search_from, 0):
-            end_bound = len(surface_text) if start_at == search_from else min(len(surface_text), search_from + len(needle) - 1)
-            idx = surface_text.find(needle, start_at, end_bound) if end_bound > start_at else -1
-            while idx >= 0:
+        # Prefer exact full-node matches before substring matches.
+        for seg in segments:
+            s0, s1, _nid, _tier = seg
+            if surface_text[s0:s1] == needle and not _overlaps(s0, s1):
+                matched_interval = (s0, s1)
+                matched_seg = seg
                 saw_any_hit = True
-                end_pos = idx + len(needle)
-                if not _overlaps(idx, end_pos):
-                    seg_i = bisect_right(seg_starts, idx) - 1
-                    if seg_i >= 0:
-                        seg = segments[seg_i]
-                        if seg[0] <= idx and end_pos <= seg[1]:
-                            matched_interval = (idx, end_pos)
-                            matched_seg = seg
-                            break
-                idx = surface_text.find(needle, idx + 1, end_bound)
-            if matched_seg is not None:
                 break
+        if matched_seg is None:
+            for start_at in (search_from, 0):
+                end_bound = len(surface_text) if start_at == search_from else min(len(surface_text), search_from + len(needle) - 1)
+                idx = surface_text.find(needle, start_at, end_bound) if end_bound > start_at else -1
+                while idx >= 0:
+                    saw_any_hit = True
+                    end_pos = idx + len(needle)
+                    if not _overlaps(idx, end_pos):
+                        seg_i = bisect_right(seg_starts, idx) - 1
+                        if seg_i >= 0:
+                            seg = segments[seg_i]
+                            if seg[0] <= idx and end_pos <= seg[1]:
+                                matched_interval = (idx, end_pos)
+                                matched_seg = seg
+                                break
+                    idx = surface_text.find(needle, idx + 1, end_bound)
+                if matched_seg is not None:
+                    break
 
         if matched_seg is None or matched_interval is None:
             reason = "CROSS_NODE_BOUNDARY" if saw_any_hit else "UNGROUNDED_UI_SPAN"
