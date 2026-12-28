@@ -491,11 +491,12 @@ class AndroidHostStreamContractTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("INTERNAL_LOCAL_ONLY", owner_policy_java)
 
-        local_term_java = (
+        local_term_path = (
             repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/LocalHostTerminalActivity.java"
-        ).read_text(encoding="utf-8")
-        for tok in ("activeProcess", "destroyForcibly()", "local_host_origin"):
-            self.assertIn(tok, local_term_java)
+        )
+        self.assertFalse(local_term_path.exists())
+        manifest_src = (repo_root / "android-app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+        self.assertNotIn("LocalHostTerminalActivity", manifest_src)
 
     def test_adv_r2_no_verify_campaign_lease_and_relay_fails_closed_without_spki(self) -> None:
         import importlib.util

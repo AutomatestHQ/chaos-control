@@ -30,6 +30,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -50,7 +51,9 @@ import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -60,13 +63,11 @@ import java.util.regex.Pattern;
 /**
  * ChaosControl (by Automatest) v4.0.1 control center.
  * Zero-XML layout with Android 15/16 edge-to-edge WindowInsets (systemBars + displayCutout),
- * live in-place OS-default/Light/Dark theming, conditional Open ChaosTerminal launcher, 2-slot Connected
- * Devices manager (mobile + desktop live presence, rename, remote disconnect/reconnect),
+ * live in-place OS-default/Light/Dark theming, expandable read-only synced relay settings,
+ * 2-slot Connected Devices manager (mobile + desktop live presence, rename, remote disconnect/reconnect),
  * 1-tap Shizuku VirtualDisplay self-test, vault importer, Display-0 firewall, and RPC audit console.
  */
 public final class MainActivity extends Activity implements ShizukuBridgeManager.StatusListener {
-    private static final String CHAOSTERM_PKG_PRIMARY = "io.shafthq.chaosterm.android";
-    private static final String CHAOSTERM_PKG_FALLBACK = "org.automatest.chaosterminal";
     private static final String DEFAULT_USER_AGENT = "ChaosControl-Android";
     private static final Pattern NICKNAME_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9_-]{1,23}$");
     private static final long DEVICES_POLL_INTERVAL_MS = 6_000L;
@@ -82,7 +83,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private ScrollView rootScroll;
     private Button themeBtn;
-    private Button openChaosTerminalBtn;
     private int lastNightMode = Configuration.UI_MODE_NIGHT_UNDEFINED;
 
     private TextView shizukuPill;
@@ -91,8 +91,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private Button releaseScreenBtn;
 
     private TextView relayPill;
-    private EditText wsUrlInput;
-    private EditText secretInput;
+    private TextView advancedToggleView;
+    private LinearLayout advancedSyncedContainer;
+    private boolean advancedExpanded = false;
+    private TextView wsUrlValueView;
+    private TextView secretStatusValueView;
+    private TextView vaultIdentityValueView;
+    private TextView deviceIdentityValueView;
     private Switch allowMainSwitch;
     private Switch keepScreenAwakeSwitch;
     private Switch wakeScreenForSessionSwitch;
@@ -102,7 +107,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     // Card 3: Fleet Devices & Connections (M:N Mesh + legacy Mobile/Desktop slots)
     private Button refreshDevicesBtn;
     private Button pairDeviceBtn;
-    private Button localTerminalBtn;
     private LinearLayout fleetPeersContainer;
     private TextView fleetConnectionsView;
     private JSONArray liveFleetPeers = new JSONArray();
@@ -162,7 +166,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             requestNotificationPermissionIfNeeded();
             buildDashboardUi();
             handleDeepLinkIfPresent(getIntent());
-            refreshChaosTerminalButton();
             applyThemeInPlace();
             ChaosGuideOverlayManager.get(this).refreshTheme(lastNightMode);
             refreshStatuses();
@@ -175,7 +178,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         handleDeepLinkIfPresent(intent);
-        refreshChaosTerminalButton();
         refreshStatuses();
         fetchConnectedDevicesAsync(false);
     }
@@ -194,7 +196,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     @Override
     protected void onResume() {
         super.onResume();
-        refreshChaosTerminalButton();
         int nightMode = currentSystemNightMode();
         if (nightMode != lastNightMode) {
             lastNightMode = nightMode;
@@ -318,20 +319,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         header.addView(themeBtn);
         page.addView(header);
 
-        // Feature A: Conditional "Open ChaosTerminal" button (visible iff ChaosTerminal APK is installed)
-        openChaosTerminalBtn = new Button(this);
-        openChaosTerminalBtn.setText("Open ChaosTerminal");
-        openChaosTerminalBtn.setAllCaps(false);
-        openChaosTerminalBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        openChaosTerminalBtn.setPadding(dp(14), dp(11), dp(14), dp(11));
-        LinearLayout.LayoutParams ctLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        ctLp.topMargin = dp(12);
-        openChaosTerminalBtn.setLayoutParams(ctLp);
-        openChaosTerminalBtn.setVisibility(View.GONE);
-        openChaosTerminalBtn.setOnClickListener(v -> launchChaosTerminalIfInstalled());
-        page.addView(openChaosTerminalBtn);
-
         // Card 1: Shizuku Privileged VirtualDisplay Engine
         LinearLayout card1 = makeCard();
         LinearLayout c1Head = new LinearLayout(this);
@@ -389,14 +376,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         c2Head.addView(relayPill);
         card2.addView(c2Head);
 
-        card2.addView(makeText("Relay WebSocket URL (wss://...)", 12, true, false));
-        wsUrlInput = makeInput(cfg.wsUrl(), false);
-        card2.addView(wsUrlInput);
-
-        card2.addView(makeText("256-bit Pairing Secret (HMAC-SHA256)", 12, true, false));
-        secretInput = makeInput(cfg.secretHex(), true);
-        card2.addView(secretInput);
-
         allowMainSwitch = new Switch(this);
         allowMainSwitch.setText("Allow Main Screen (Display 0) control (keep OFF for background-only)");
         allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
@@ -438,24 +417,67 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         });
         card2.addView(wakeScreenForSessionSwitch);
 
-        LinearLayout c2Btns = new LinearLayout(this);
-        c2Btns.setOrientation(LinearLayout.HORIZONTAL);
-        c2Btns.setPadding(0, dp(6), 0, 0);
+        connectToggleBtn = makePrimaryButton("Start Agent Relay");
+        LinearLayout.LayoutParams connLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        connLp.topMargin = dp(6);
+        connectToggleBtn.setLayoutParams(connLp);
+        connectToggleBtn.setOnClickListener(v -> toggleRelayService());
+        card2.addView(connectToggleBtn);
+
+        advancedToggleView = makeText("Advanced ▸", 13f, true, false);
+        advancedToggleView.setPadding(0, dp(10), 0, dp(8));
+        advancedToggleView.setMinHeight(dp(48));
+        advancedToggleView.setGravity(Gravity.CENTER_VERTICAL);
+        advancedToggleView.setClickable(true);
+        advancedToggleView.setFocusable(true);
+        TypedValue tvRipple = new TypedValue();
+        if (getTheme() != null && getTheme().resolveAttribute(android.R.attr.selectableItemBackground, tvRipple, true)) {
+            advancedToggleView.setBackgroundResource(tvRipple.resourceId);
+        }
+        advancedToggleView.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(Button.class.getName());
+            }
+        });
+        advancedToggleView.setOnClickListener(v -> {
+            advancedExpanded = !advancedExpanded;
+            updateAdvancedToggleState();
+        });
+        card2.addView(advancedToggleView);
+
+        advancedSyncedContainer = makeInsetBox(dp(2));
+        advancedSyncedContainer.setVisibility(View.GONE);
+
+        advancedSyncedContainer.addView(makeText("Relay WebSocket URL", 11.5f, true, false));
+        wsUrlValueView = makeReadOnlyValueText(true);
+        advancedSyncedContainer.addView(wsUrlValueView);
+
+        advancedSyncedContainer.addView(makeText("Pairing Secret (HMAC-SHA256)", 11.5f, true, false));
+        secretStatusValueView = makeReadOnlyValueText(false);
+        advancedSyncedContainer.addView(secretStatusValueView);
+
+        advancedSyncedContainer.addView(makeText("E2EE Vault & Owner Identity", 11.5f, true, false));
+        vaultIdentityValueView = makeReadOnlyValueText(true);
+        advancedSyncedContainer.addView(vaultIdentityValueView);
+
+        advancedSyncedContainer.addView(makeText("Device Slot & Nickname", 11.5f, true, false));
+        deviceIdentityValueView = makeReadOnlyValueText(true);
+        advancedSyncedContainer.addView(deviceIdentityValueView);
 
         importVaultBtn = makeSecondaryButton("Paste Vault JSON");
+        LinearLayout.LayoutParams impLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        impLp.topMargin = dp(8);
+        importVaultBtn.setLayoutParams(impLp);
         importVaultBtn.setOnClickListener(v -> importVaultFromClipboard());
+        advancedSyncedContainer.addView(importVaultBtn);
 
-        View spacer2 = new View(this);
-        spacer2.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
-
-        connectToggleBtn = makePrimaryButton("Start Agent Relay");
-        connectToggleBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        connectToggleBtn.setOnClickListener(v -> toggleRelayService());
-
-        c2Btns.addView(importVaultBtn);
-        c2Btns.addView(spacer2);
-        c2Btns.addView(connectToggleBtn);
-        card2.addView(c2Btns);
+        updateAdvancedToggleState();
+        refreshAdvancedSyncedFields(cfg);
+        card2.addView(advancedSyncedContainer);
         page.addView(card2);
 
         // Card 3: Fleet Devices & Connections (M:N Mesh + Mobile/Desktop Management)
@@ -472,7 +494,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         cardDevices.addView(cdHead);
 
         cardDevices.addView(makeText(
-                "Manage all paired Android/iOS phones and Linux/macOS/Windows desktops, live screen mirroring, and terminals.",
+                "Manage all paired Android/iOS phones and Linux/macOS/Windows desktops, and live screen mirroring.",
                 12.5f, false, false));
 
         LinearLayout fleetTopActions = new LinearLayout(this);
@@ -480,19 +502,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         fleetTopActions.setPadding(0, dp(6), 0, dp(4));
 
         pairDeviceBtn = makePrimaryButton("Pair Device");
-        pairDeviceBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        pairDeviceBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         pairDeviceBtn.setOnClickListener(v -> showPairDeviceDialog());
 
-        View fleetTopSpacer = new View(this);
-        fleetTopSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
-
-        localTerminalBtn = makeSecondaryButton("Local Terminal");
-        localTerminalBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        localTerminalBtn.setOnClickListener(v -> openLocalHostTerminal());
-
         fleetTopActions.addView(pairDeviceBtn);
-        fleetTopActions.addView(fleetTopSpacer);
-        fleetTopActions.addView(localTerminalBtn);
         cardDevices.addView(fleetTopActions);
 
         fleetPeersContainer = new LinearLayout(this);
@@ -733,38 +747,90 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         rootScroll.requestApplyInsets();
     }
 
-    private Intent resolveChaosTerminalLaunchIntent() {
+    private void updateAdvancedToggleState() {
+        if (advancedToggleView != null) {
+            advancedToggleView.setText(advancedExpanded ? "Advanced ▾" : "Advanced ▸");
+            advancedToggleView.setStateDescription(advancedExpanded ? "Expanded" : "Collapsed");
+            advancedToggleView.setContentDescription(
+                    advancedExpanded
+                            ? "Advanced synced settings. Tap to collapse."
+                            : "Advanced synced settings. Tap to expand.");
+        }
+        if (advancedSyncedContainer != null) {
+            advancedSyncedContainer.setVisibility(advancedExpanded ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void refreshAdvancedSyncedFields(ChaosConfigStore cfg) {
+        if (wsUrlValueView != null) {
+            String ws = cfg.wsUrl().trim();
+            wsUrlValueView.setText(ws.isEmpty() ? "(not configured)" : ws);
+        }
+        if (secretStatusValueView != null) {
+            secretStatusValueView.setText(formatSecretStatus(cfg.secretHex()));
+        }
+        if (vaultIdentityValueView != null) {
+            vaultIdentityValueView.setText(formatVaultIdentity(cfg));
+        }
+        if (deviceIdentityValueView != null) {
+            deviceIdentityValueView.setText(formatDeviceIdentity(cfg));
+        }
+    }
+
+    private static boolean isConfiguredValue(String value) {
+        return value != null && !value.trim().isEmpty() && !value.contains("REPLACE_WITH_");
+    }
+
+    private static String truncatePrefix(String value, int maxLen) {
+        if (value == null || value.isEmpty()) return "";
+        return value.length() > maxLen ? value.substring(0, maxLen) + "…" : value;
+    }
+
+    private static String computeOwnerKidPrefix(String ownerSpkiB64) {
+        if (!isConfiguredValue(ownerSpkiB64)) return "";
         try {
-            PackageManager pm = getPackageManager();
-            if (pm == null) return null;
-            Intent primary = pm.getLaunchIntentForPackage(CHAOSTERM_PKG_PRIMARY);
-            if (primary != null) return primary;
-            return pm.getLaunchIntentForPackage(CHAOSTERM_PKG_FALLBACK);
+            byte[] der = Base64.getDecoder().decode(ownerSpkiB64.trim());
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(der);
+            return truncatePrefix(SealedConfig.toLowerHex(digest), 12);
         } catch (Throwable ignored) {
-            return null;
+            return "";
         }
     }
 
-    private void refreshChaosTerminalButton() {
-        if (openChaosTerminalBtn == null) return;
-        Intent launchIntent = resolveChaosTerminalLaunchIntent();
-        openChaosTerminalBtn.setVisibility(launchIntent != null ? View.VISIBLE : View.GONE);
+    private static String formatSecretStatus(String secretHex) {
+        if (!ChaosConfigStore.isValidRelaySecretHex(secretHex)) {
+            return "Not configured";
+        }
+        return secretHex.trim().length() == 64 ? "Configured (256-bit HMAC)" : "Configured (HMAC)";
     }
 
-    private void launchChaosTerminalIfInstalled() {
-        try {
-            Intent intent = resolveChaosTerminalLaunchIntent();
-            if (intent != null) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(intent);
-                ShizukuBridgeManager.get(this).appendLog("Launched ChaosTerminal.");
-            } else {
-                refreshChaosTerminalButton();
-                Toast.makeText(this, "ChaosTerminal is not installed", Toast.LENGTH_SHORT).show();
-            }
-        } catch (Throwable t) {
-            ShizukuBridgeManager.get(this).appendLog("ChaosTerminal launch error: " + t.getMessage());
+    private static String formatVaultIdentity(ChaosConfigStore cfg) {
+        String spki = isConfiguredValue(cfg.sealedOwnerSpkiB64())
+                ? cfg.sealedOwnerSpkiB64()
+                : (SealedConfig.SEALED_MODE ? SealedConfig.OWNER_ECDSA_SPKI_B64 : "");
+        String ownerKid = computeOwnerKidPrefix(spki);
+        String rawOwnerHash = isConfiguredValue(SealedConfig.OWNER_SUB_PBKDF2_SHA256)
+                ? SealedConfig.OWNER_SUB_PBKDF2_SHA256.trim().toLowerCase(Locale.ROOT)
+                : "";
+        String ownerHashPrefix = truncatePrefix(rawOwnerHash, 12);
+        boolean hasE2ee = cfg.e2eeKeyBytesOrNull() != null;
+        if (!SealedConfig.SEALED_MODE && ownerKid.isEmpty() && ownerHashPrefix.isEmpty() && !hasE2ee) {
+            return "Not configured";
         }
+        return (SealedConfig.SEALED_MODE ? "Sealed" : "Unsealed")
+                + " • "
+                + (hasE2ee ? "E2EE synced" : "E2EE not synced")
+                + "\nOwner KID: " + (ownerKid.isEmpty() ? "not configured" : ownerKid)
+                + "\nOwner Hash: " + (ownerHashPrefix.isEmpty() ? "not configured" : ownerHashPrefix);
+    }
+
+    private static String formatDeviceIdentity(ChaosConfigStore cfg) {
+        String base = "mobile • " + cfg.deviceNickname();
+        String spki = cfg.deviceSpkiSha256().trim().toLowerCase(Locale.ROOT);
+        if (!isConfiguredValue(spki)) {
+            return base;
+        }
+        return base + "\nDevice SPKI: " + truncatePrefix(spki, 12);
     }
 
     static String resolveRelayHttpBaseUrl(String rawWsUrl) {
@@ -809,25 +875,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         return (tls ? "https://" : "http://") + rest;
     }
 
-    private String activeWsUrlCandidate() {
-        if (wsUrlInput != null) {
-            String typed = wsUrlInput.getText().toString().trim();
-            if (!typed.isEmpty()) return typed;
-        }
-        return ChaosConfigStore.get(this).wsUrl();
-    }
-
-    private String activeSecretCandidate() {
-        if (secretInput != null) {
-            String typed = secretInput.getText().toString().trim();
-            if (!typed.isEmpty()) return typed;
-        }
-        return ChaosConfigStore.get(this).secretHex();
-    }
-
     private JSONObject executeRelayRestCall(String method, String endpointPath, JSONObject bodyObj) throws Exception {
-        String baseUrl = resolveRelayHttpBaseUrl(activeWsUrlCandidate());
-        String secret = activeSecretCandidate();
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        String baseUrl = resolveRelayHttpBaseUrl(cfg.wsUrl());
+        String secret = cfg.secretHex();
         if (baseUrl.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
             throw new IllegalStateException("Relay URL or Pairing Secret not configured");
         }
@@ -869,8 +920,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void fetchConnectedDevicesAsync(boolean userInitiated) {
-        final String baseUrl = resolveRelayHttpBaseUrl(activeWsUrlCandidate());
-        final String secret = activeSecretCandidate();
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        final String baseUrl = resolveRelayHttpBaseUrl(cfg.wsUrl());
+        final String secret = cfg.secretHex();
         if (baseUrl.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
             hasServerSnapshot = false;
             renderConnectedDevicesUi();
@@ -1031,6 +1083,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             desktopActionsRow.setVisibility(View.GONE);
         }
         renderDynamicFleetPanel(p);
+        refreshAdvancedSyncedFields(cfg);
     }
 
     private void renderDynamicFleetPanel(ThemePalette p) {
@@ -1043,8 +1096,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             final String nick = peer.optString("nickname", devId.isEmpty() ? "peer" : devId);
             final String plat = peer.optString("platform", "linux");
             final String slot = peer.optString("slot", "desktop");
-            final String spki = peer.optString("spki_sha256", "");
-            final long peerEpoch = Math.max(1L, peer.optLong("generation_epoch", 1L));
             final String transport = peer.optString("transport", "relay_wss_e2ee");
             final boolean online = peer.optBoolean("online", false);
             final boolean disc = peer.optBoolean("disconnected_by_user", false);
@@ -1095,18 +1146,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             mirrorBtn.setText("Mirror & Control");
             mirrorBtn.setAllCaps(false);
             styleSecondaryButton(mirrorBtn, p);
-            mirrorBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            mirrorBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             mirrorBtn.setOnClickListener(v -> launchLiveScreenMirror(devId, nick, plat, transport));
 
-            Button termBtn = new Button(this);
-            termBtn.setText("Remote Terminal");
-            termBtn.setAllCaps(false);
-            styleSecondaryButton(termBtn, p);
-            termBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            termBtn.setOnClickListener(v -> launchRemoteTerminalForPeer(devId, nick, spki, peerEpoch));
-
             actions.addView(mirrorBtn);
-            actions.addView(termBtn);
             box.addView(actions);
 
             LinearLayout mgmt = new LinearLayout(this);
@@ -1162,66 +1206,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_PLATFORM, platform);
         i.putExtra(LiveScreenMirrorActivity.EXTRA_TRANSPORT, transport.contains("wss") ? "WSS" : "LAN");
         startActivity(i);
-    }
-
-    private void openLocalHostTerminal() {
-        if (!LocalHostTerminalActivity.tryLaunchChaosTermLocal(this)) {
-            startActivity(new Intent(this, LocalHostTerminalActivity.class));
-        }
-    }
-
-    private void launchRemoteTerminalForPeer(String deviceId, String nickname, String spkiSha256, long generationEpoch) {
-        String cleanSpki = spkiSha256 == null ? "" : spkiSha256.trim().toLowerCase(Locale.ROOT);
-        boolean validSpki = cleanSpki.matches("^[0-9a-f]{64}$");
-        if (validSpki) {
-            try {
-                String uriStr = "chaosterm://connect?device_id=" + Uri.encode(deviceId)
-                        + "&nick=" + Uri.encode(nickname)
-                        + "&spki=" + Uri.encode(cleanSpki)
-                        + "&epoch=" + Math.max(1L, generationEpoch);
-                Intent ctIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(uriStr));
-                ctIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                PackageManager pm = getPackageManager();
-                if (pm != null && ctIntent.resolveActivity(pm) != null) {
-                    startActivity(ctIntent);
-                    ShizukuBridgeManager.get(this).appendLog("Launched chaosterm://connect for " + nickname + ".");
-                    return;
-                }
-            } catch (Throwable ignored) {
-            }
-        } else {
-            ShizukuBridgeManager.get(this).appendLog(
-                    "Skipped chaosterm://connect for " + nickname + ": valid 64-hex SPKI pin required.");
-        }
-        deviceApiExec.execute(() -> {
-            try {
-                JSONObject req = new JSONObject()
-                        .put("cmd", "terminal.launch_headed")
-                        .put("target_nickname", nickname)
-                        .put("device_id", deviceId)
-                        .put("generation_epoch", Math.max(1L, generationEpoch))
-                        .put("title", "ChaosTerminal: " + nickname);
-                JSONObject resp = executeRelayRestCall("POST", "/rpc", req);
-                int code = resp.optInt("_http_status", 0);
-                if (code == 200 && resp.optBoolean("ok", false)) {
-                    ShizukuBridgeManager.get(this).appendLog("Dispatched terminal.launch_headed to " + nickname + ".");
-                } else {
-                    final String errMsg = resp.optString("error",
-                            "Remote terminal requires signed CampaignApprovalLease (HTTP " + code + ")");
-                    runOnUiThread(() -> {
-                        if (!isFinishing() && !isDestroyed()) {
-                            Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show();
-                        }
-                    });
-                }
-            } catch (Throwable t) {
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        Toast.makeText(this, "Remote terminal unavailable: " + t.getMessage(), Toast.LENGTH_SHORT).show();
-                    }
-                });
-            }
-        });
     }
 
     private void togglePeerConnectionAsync(final String deviceId, final String slot, final String action) {
@@ -1539,7 +1523,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 } catch (Throwable ignored) {
                 }
             });
-            startRelayFromInputsIfValid();
+            startRelayFromConfigIfValid();
             uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 1_500L);
         }
     }
@@ -1597,20 +1581,20 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 800L);
             return;
         }
-        startRelayFromInputsIfValid();
+        startRelayFromConfigIfValid();
         uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 1_500L);
     }
 
-    private void startRelayFromInputsIfValid() {
+    private void startRelayFromConfigIfValid() {
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
-        String url = wsUrlInput.getText().toString().trim();
-        String sec = secretInput.getText().toString().trim();
+        String url = cfg.wsUrl().trim();
+        String sec = cfg.secretHex().trim();
         if (!ChaosConfigStore.isValidRelayWsUrl(url)) {
-            Toast.makeText(this, "Enter a valid wss:// (or loopback ws://) Relay WebSocket URL", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Relay WebSocket URL not configured — import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
             return;
         }
         if (!ChaosConfigStore.isValidRelaySecretHex(sec)) {
-            Toast.makeText(this, "Pairing Secret must be at least " + ChaosConfigStore.MIN_RELAY_SECRET_HEX_LENGTH + " hex chars", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Pairing Secret not configured — import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
             return;
         }
         cfg.updateConnection(url, sec, allowMainSwitch.isChecked());
@@ -1650,10 +1634,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         CharSequence txt = item == null ? null : item.coerceToText(this);
         if (txt != null && ChaosConfigStore.get(this).importVaultJson(txt.toString())) {
             ChaosConfigStore cfg = ChaosConfigStore.get(this);
-            wsUrlInput.setText(cfg.wsUrl());
-            secretInput.setText(cfg.secretHex());
             allowMainSwitch.setChecked(cfg.allowMainDisplay());
             liveMobileNickname = cfg.deviceNickname();
+            refreshAdvancedSyncedFields(cfg);
             ShizukuBridgeManager.get(this).appendLog("Imported pairing vault JSON from clipboard.");
             Toast.makeText(this, "Pairing Vault imported", Toast.LENGTH_SHORT).show();
             fetchConnectedDevicesAsync(false);
@@ -1671,9 +1654,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             if (PackageReplacedReceiver.hasValidRelayConfig(ws, sec)) {
                 String cleanWs = ws.trim();
                 String cleanSec = sec.trim();
-                ChaosConfigStore.get(this).updateConnection(cleanWs, cleanSec, false);
-                if (wsUrlInput != null) wsUrlInput.setText(cleanWs);
-                if (secretInput != null) secretInput.setText(cleanSec);
+                ChaosConfigStore cfg = ChaosConfigStore.get(this);
+                cfg.updateConnection(cleanWs, cleanSec, false);
+                if (allowMainSwitch != null) allowMainSwitch.setChecked(false);
+                refreshAdvancedSyncedFields(cfg);
                 ShizukuBridgeManager.get(this).appendLog("Paired via chaoscontrol:// deep link.");
             }
         }
@@ -1824,9 +1808,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         for (TextView tv : secondaryTexts) tv.setTextColor(p.textSecondary);
         for (Button pb : primaryButtons) stylePrimaryButton(pb, p);
         for (Button sb : secondaryButtons) styleSecondaryButton(sb, p);
-        styleChaosTerminalButton(openChaosTerminalBtn, p);
-        styleInput(wsUrlInput, p);
-        styleInput(secretInput, p);
         allowMainSwitch.setTextColor(p.textPrimary);
         if (keepScreenAwakeSwitch != null) keepScreenAwakeSwitch.setTextColor(p.textPrimary);
         if (wakeScreenForSessionSwitch != null) wakeScreenForSessionSwitch.setTextColor(p.textPrimary);
@@ -1848,16 +1829,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             traceView.setTextColor(p.consoleFg);
         }
         refreshStatuses();
-    }
-
-    private void styleChaosTerminalButton(Button btn, ThemePalette p) {
-        if (btn == null) return;
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(p.ctBtnBg);
-        gd.setStroke(dp(1), p.ctBtnStroke);
-        btn.setTextColor(p.ctBtnFg);
-        gd.setCornerRadius(dp(11));
-        btn.setBackground(gd);
     }
 
     private int currentSystemNightMode() {
@@ -1907,6 +1878,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(0, dp(3), 0, dp(3));
         if (primary) primaryTexts.add(tv); else secondaryTexts.add(tv);
+        return tv;
+    }
+
+    private TextView makeReadOnlyValueText(boolean selectable) {
+        TextView tv = makeText("", 12f, false, true);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextIsSelectable(selectable);
+        tv.setPadding(0, dp(2), 0, dp(6));
         return tv;
     }
 

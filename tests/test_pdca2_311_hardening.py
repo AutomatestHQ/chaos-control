@@ -667,9 +667,10 @@ class TestIssue311Hardening(unittest.TestCase):
         self.assertIn("OwnerPolicy.shouldDecodeStreamFrame(", mirror_src)
         self.assertIn("OwnerPolicy.isMatchingStreamHost(", mirror_src)
 
-        term_src = (JAVA_DIR / "LocalHostTerminalActivity.java").read_text(encoding="utf-8")
-        self.assertIn("OwnerPolicy.runProcessWithBoundedOutputAndTimeout(", term_src)
-        self.assertIn("destroyProcessTreeForcibly(", term_src)
+        self.assertFalse((JAVA_DIR / "LocalHostTerminalActivity.java").exists())
+        owner_src = (JAVA_DIR / "OwnerPolicy.java").read_text(encoding="utf-8")
+        self.assertIn("runProcessWithBoundedOutputAndTimeout(", owner_src)
+        self.assertIn("destroyProcessTreeForcibly(", owner_src)
 
         javac = shutil.which("javac")
         java = shutil.which("java")

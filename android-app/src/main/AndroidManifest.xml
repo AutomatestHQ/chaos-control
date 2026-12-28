@@ -6,11 +6,6 @@
 
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
 
-    <queries>
-        <package android:name="io.shafthq.chaosterm.android" />
-        <package android:name="org.automatest.chaosterminal" />
-    </queries>
-
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -62,12 +57,6 @@
         <activity
             android:name=".LiveScreenMirrorActivity"
             android:exported="false"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
-
-        <activity
-            android:name=".LocalHostTerminalActivity"
-            android:exported="false"
-            android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
 
         <service

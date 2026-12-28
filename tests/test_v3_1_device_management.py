@@ -835,14 +835,12 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
         self.assertGreaterEqual(tuple(int(x) for x in APP_VERSION.split(".")), (4, 0, 1))
 
         queries_el = root.find("queries")
-        self.assertIsNotNone(queries_el, "Missing top-level <queries> in AndroidManifest.xml")
-        assert queries_el is not None
-        queried_pkgs = {
-            p.attrib.get(f"{ANDROID_NS}name", "")
-            for p in queries_el.findall("package")
+        self.assertIsNone(queries_el, "Unused ChaosTerminal <queries> block must be removed (#315)")
+        activity_names = {
+            a.attrib.get(f"{ANDROID_NS}name", "")
+            for a in root.findall("./application/activity")
         }
-        self.assertIn("io.shafthq.chaosterm.android", queried_pkgs)
-        self.assertIn("org.automatest.chaosterminal", queried_pkgs)
+        self.assertNotIn(".LocalHostTerminalActivity", activity_names)
 
         main_java = (
             REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java"
@@ -863,17 +861,120 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
         ):
             self.assertIn(required_inset_token, main_java)
 
-        # 2. Verify conditional Open ChaosTerminal launcher button contract
-        for required_ct_token in (
+        # 2. Verify ChaosTerminal launcher & local/remote terminal UI removed (#315)
+        local_term_path = (
+            REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/LocalHostTerminalActivity.java"
+        )
+        self.assertFalse(local_term_path.exists(), "LocalHostTerminalActivity.java must be deleted (#315)")
+        for removed_tok in (
+            "openChaosTerminalBtn",
             "resolveChaosTerminalLaunchIntent",
+            "refreshChaosTerminalButton",
+            "launchChaosTerminalIfInstalled",
+            "styleChaosTerminalButton",
+            "CHAOSTERM_PKG_PRIMARY",
+            "CHAOSTERM_PKG_FALLBACK",
             "io.shafthq.chaosterm.android",
             "org.automatest.chaosterminal",
             "Open ChaosTerminal",
-            "FLAG_ACTIVITY_NEW_TASK",
-            "Launched ChaosTerminal.",
-            "View.GONE",
+            "localTerminalBtn",
+            "openLocalHostTerminal",
+            "Local Terminal",
+            "LocalHostTerminalActivity",
+            "Remote Terminal",
+            "launchRemoteTerminalForPeer",
+            "wsUrlInput",
+            "secretInput",
+            ", and terminals.",
         ):
-            self.assertIn(required_ct_token, main_java)
+            self.assertNotIn(removed_tok, main_java)
+
+        # 2b. Verify expandable read-only Advanced section with masked secret status (#315)
+        for required_adv_token in (
+            "private boolean advancedExpanded = false;",
+            "advancedSyncedContainer.setVisibility(View.GONE);",
+            "Advanced ▸",
+            "Advanced ▾",
+            '"Collapsed"',
+            '"Expanded"',
+            "setStateDescription",
+            "setContentDescription",
+            "info.setClassName(Button.class.getName());",
+            "android.R.attr.selectableItemBackground",
+            "advancedSyncedContainer",
+            "makeReadOnlyValueText",
+            "private TextView wsUrlValueView;",
+            "private TextView secretStatusValueView;",
+            "private TextView vaultIdentityValueView;",
+            "private TextView deviceIdentityValueView;",
+            "Relay WebSocket URL",
+            "Pairing Secret (HMAC-SHA256)",
+            "Configured (256-bit HMAC)",
+            "Not configured",
+            "E2EE Vault & Owner Identity",
+            "Device Slot & Nickname",
+            "Paste Vault JSON",
+            "refreshAdvancedSyncedFields",
+            "formatSecretStatus",
+            "formatVaultIdentity",
+            "formatDeviceIdentity",
+            "and live screen mirroring.",
+        ):
+            self.assertIn(required_adv_token, main_java)
+
+        # Structural check: Card 2 contains zero EditText / makeInput widgets
+        card2_start = main_java.index("// Card 2: Agent Cloud Relay Pairing")
+        card2_end = main_java.index("// Card 3: Fleet Devices & Connections", card2_start)
+        card2_src = main_java[card2_start:card2_end]
+        self.assertNotIn("EditText", card2_src)
+        self.assertNotIn("makeInput(", card2_src)
+
+        # Structural check: secret/vault formatters never echo raw key material
+        def _extract_method(sig: str) -> str:
+            start = main_java.index(sig)
+            brace = main_java.index("{", start)
+            depth = 0
+            for idx in range(brace, len(main_java)):
+                ch = main_java[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return main_java[brace : idx + 1]
+            raise AssertionError(f"Unclosed method: {sig}")
+
+        sec_fmt = _extract_method("private static String formatSecretStatus(")
+        self.assertIn("== 64", sec_fmt)
+        self.assertIn('"Configured (256-bit HMAC)"', sec_fmt)
+        self.assertIn('"Configured (HMAC)"', sec_fmt)
+        self.assertIn('"Not configured"', sec_fmt)
+        self.assertIn('return "Not configured";', sec_fmt)
+        self.assertIn(
+            'return secretHex.trim().length() == 64 ? "Configured (256-bit HMAC)" : "Configured (HMAC)";',
+            sec_fmt,
+        )
+        self.assertEqual(sec_fmt.count("return "), 2)
+        self.assertNotIn("return secretHex;", sec_fmt)
+        self.assertNotIn("+ secretHex", sec_fmt)
+
+        vault_fmt = _extract_method("private static String formatVaultIdentity(")
+        self.assertNotIn("e2eeKeyHex", vault_fmt)
+        self.assertNotIn("secretHex", vault_fmt)
+
+        kid_fn = _extract_method("private static String computeOwnerKidPrefix(")
+        self.assertIn("Base64.getDecoder().decode", kid_fn)
+        self.assertIn('MessageDigest.getInstance("SHA-256")', kid_fn)
+        self.assertIn("SealedConfig.toLowerHex(digest), 12", kid_fn)
+
+        dev_fmt = _extract_method("private static String formatDeviceIdentity(")
+        self.assertIn("isConfiguredValue(spki)", dev_fmt)
+
+        adv_refresh = _extract_method("private void refreshAdvancedSyncedFields(")
+        self.assertIn("formatSecretStatus(cfg.secretHex())", adv_refresh)
+        self.assertIn("formatVaultIdentity(cfg)", adv_refresh)
+        self.assertIn("formatDeviceIdentity(cfg)", adv_refresh)
+        self.assertNotIn("secretStatusValueView.setText(cfg.secretHex()", adv_refresh)
 
         # 3. Verify Card 3 Connected Devices & renumbered Card 4 Audit Log + background ExecutorService
         for required_cd_token in (
@@ -1140,9 +1241,10 @@ public class ReconnectAndSwipeHarness {
                 [str(aapt2_bin), "dump", "xmltree", str(out_apk), "--file", "AndroidManifest.xml"],
                 text=True,
             )
-            self.assertIn("E: queries", xmltree)
-            self.assertIn("io.shafthq.chaosterm.android", xmltree)
-            self.assertIn("org.automatest.chaosterminal", xmltree)
+            self.assertNotIn("E: queries", xmltree)
+            self.assertNotIn("io.shafthq.chaosterm.android", xmltree)
+            self.assertNotIn("org.automatest.chaosterminal", xmltree)
+            self.assertNotIn("LocalHostTerminalActivity", xmltree)
 
     @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "JDK 17+ required")
     def test_07_chaos_config_store_inplace_upgrade_auto_syncs_e2ee_and_spki_preserving_prefs(self) -> None:
