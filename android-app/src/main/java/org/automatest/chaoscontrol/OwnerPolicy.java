@@ -338,4 +338,39 @@ final class OwnerPolicy {
         }
         return Decision.allow();
     }
+
+    /**
+     * Parses `dumpsys window windows` output per `Window #` block to detect visible FLAG_SECURE windows
+     * on exact `displayId=<id>(?![0-9])`. Fails closed (`true`) on null/empty input.
+     */
+    static boolean parseDumpsysDisplayFlagSecure(String dumpsysOutput, int displayId) {
+        if (dumpsysOutput == null || dumpsysOutput.trim().isEmpty()) {
+            return true;
+        }
+        Pattern displayBoundary = Pattern.compile("displayId=" + displayId + "(?![0-9])");
+        boolean inTargetDisplay = false;
+        boolean isVisible = false;
+        boolean hasSecure = false;
+        for (String line : dumpsysOutput.split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("Window #")) {
+                if (inTargetDisplay && isVisible && hasSecure) {
+                    return true;
+                }
+                inTargetDisplay = false;
+                isVisible = false;
+                hasSecure = false;
+            }
+            if (displayBoundary.matcher(trimmed).find()) {
+                inTargetDisplay = true;
+            }
+            if (trimmed.contains("mViewVisibility=0x0") || trimmed.contains("isOnScreen=true")) {
+                isVisible = true;
+            }
+            if (trimmed.contains("FLAG_SECURE") || trimmed.contains("isSecure=true")) {
+                hasSecure = true;
+            }
+        }
+        return inTargetDisplay && isVisible && hasSecure;
+    }
 }

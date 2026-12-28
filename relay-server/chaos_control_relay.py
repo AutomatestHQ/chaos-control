@@ -6963,49 +6963,29 @@ def _verify_owner_signed_fleet_proof(
 
 
 def _verify_stream_lease_if_sealed(state: RelayState, msg: dict[str, Any], now_ms: int) -> tuple[bool, str, str]:
-    """Enforce CampaignApprovalLease / MAX_APPROVALS=1 when sealed/E2EE mode or owner SPKI pin is active."""
+    """Enforce signed ChaosEnvelope v3 + CampaignApprovalLease / MAX_APPROVALS=1 when sealed/E2EE mode or owner SPKI pin is active."""
     pinned_spki = os.environ.get("OWNER_ECDSA_SPKI_B64", "").strip()
-    if not _require_e2ee_v2_enabled() and not pinned_spki:
+    require_e2ee = _require_e2ee_v2_enabled()
+    if not require_e2ee and not pinned_spki:
         return True, "", ""
+    if not pinned_spki:
+        return (
+            False,
+            "OWNER_SPKI_REQUIRED",
+            "CHAOS_REQUIRE_E2EE_V2=1 requires OWNER_ECDSA_SPKI_B64 to verify signed ChaosEnvelope v3",
+        )
     env_v3 = msg.get("chaos_envelope_v3")
     if isinstance(env_v3, dict) and is_chaos_envelope_v3(env_v3):
         try:
             res = verify_blind_envelope_at_edge(env_v3, owner_pub_spki_b64=pinned_spki, now_ms=now_ms)
-            if res.get("verified") and (res.get("batch_preauthorized") or isinstance(res.get("campaign_lease"), dict)):
+            if res.get("verified") is True and (
+                res.get("batch_preauthorized") is True or isinstance(res.get("campaign_lease"), dict)
+            ):
                 return True, "", ""
             return False, "UNLEASED_MUTATION_FORBIDDEN", "Stream envelope lacks verified campaign_lease or preauthorization"
         except Exception as exc:
             return False, "ENVELOPE_VERIFICATION_FAILED", str(exc)
-    raw_lease = msg.get("campaign_lease")
-    if isinstance(raw_lease, dict):
-        try:
-            state.campaign_ledger._parse_and_validate_lease_fields(
-                raw_lease,
-                ts=now_ms,
-                require_steps_sha=False,
-                conflict_on_window=False,
-            )
-            if pinned_spki:
-                if _chaos_crypto is not None:
-                    _chaos_crypto.verify_campaign_lease(
-                        raw_lease,
-                        owner_pub_spki_b64=pinned_spki,
-                        now_ms=now_ms,
-                    )
-                else:
-                    spki_der, _ = _decode_and_check_owner_spki(pinned_spki)
-                    sig_raw = raw_lease.get("sig_b64")
-                    if not isinstance(sig_raw, str) or not sig_raw.strip():
-                        raise ValueError("campaign_lease missing sig_b64")
-                    sig_der = base64.b64decode(sig_raw.strip(), validate=True)
-                    unsigned = {k: v for k, v in raw_lease.items() if k != "sig_b64"}
-                    payload_b = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                    if not _ecdsa_p256_verify_stdlib(spki_der, payload_b, sig_der):
-                        raise ValueError("campaign_lease ECDSA P-256 signature verification failed")
-            return True, "", ""
-        except Exception as exc:
-            return False, "LEASE_VERIFICATION_FAILED", str(exc)
-    return False, "UNLEASED_MUTATION_FORBIDDEN", "Sealed/E2EE mode requires signed ChaosEnvelope v3 or CampaignApprovalLease"
+    return False, "UNLEASED_MUTATION_FORBIDDEN", "Sealed/E2EE mode requires signed ChaosEnvelope v3 with verified lease or preauthorization"
 
 
 async def _safe_send_ws_json(state: RelayState, target_w: asyncio.StreamWriter, obj: dict[str, Any]) -> bool:

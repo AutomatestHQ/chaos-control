@@ -647,7 +647,7 @@ class SealedBuilderAndZeroPiiGateTests(unittest.TestCase):
             shutil.copytree(
                 REPO_ROOT,
                 neg_repo,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "dist", ".secrets"),
+                ignore=shutil.ignore_patterns(".git", "__pycache__", "dist", ".secrets", ".chaos-engine-state"),
             )
             self.assertEqual(check_zero_pii.audit_repository(neg_repo), [])
 

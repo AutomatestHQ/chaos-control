@@ -6838,7 +6838,13 @@ class DesktopBatchExecutor:
             return self._default_mirror_dispatch(cmd, step)
         return None
 
-    def _default_mirror_dispatch(self, cmd: str, step: dict[str, Any]) -> dict[str, Any]:
+    def _default_mirror_dispatch(
+        self,
+        cmd: str,
+        step: dict[str, Any],
+        *,
+        _verified_envelope: bool = False,
+    ) -> dict[str, Any]:
         """Fallback in-process desktop mirror/stream dispatch wired via cross_os_media_input_bridge + input_takeover."""
         import importlib.util as _ilu
 
@@ -6849,6 +6855,7 @@ class DesktopBatchExecutor:
             spec = _ilu.spec_from_file_location("chaos_cross_os_media_bridge", bridge_p)
             assert spec and spec.loader
             bridge_mod = _ilu.module_from_spec(spec)
+            sys.modules[spec.name] = bridge_mod
             spec.loader.exec_module(bridge_mod)
 
             epoch_guard = getattr(self, "epoch_guard", None)
@@ -6939,16 +6946,16 @@ class DesktopBatchExecutor:
                 req_fps = raw_fps
             if req_ctrl:
                 has_preauth = (
-                    step.get("session_leased") is True
-                    or step.get("batch_preauthorized") is True
-                    or isinstance(step.get("campaign_lease"), dict)
+                    _verified_envelope is True
+                    or isinstance(getattr(self, "_active_lease", None), (cc.BatchApprovalLease, cc.CampaignApprovalLease))
+                    or getattr(self, "_batch_preauthorized", False) is True
                 )
                 if not has_preauth:
                     return {
                         "ok": False,
                         "cmd": cmd,
                         "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                        "error": "mirror.start with request_control=True requires verified CampaignApprovalLease or pre-authorization",
+                        "error": "mirror.start with request_control=True requires verified ChaosEnvelope v3 + CampaignApprovalLease",
                     }
             if req_ctrl and ctrl["active_writer"] is not None and ctrl["active_writer"] != viewer:
                 return {

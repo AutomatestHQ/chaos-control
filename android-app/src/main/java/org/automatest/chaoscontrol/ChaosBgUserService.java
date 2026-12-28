@@ -1850,36 +1850,27 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     }
 
     /**
+     * Parses `dumpsys window windows` output per `Window #` block to detect visible FLAG_SECURE windows
+     * on exact `displayId=<id>(?![0-9])`. Fails closed (`true`) on null/empty input.
+     */
+    static boolean parseDumpsysDisplayFlagSecure(String dumpsysOutput, int displayId) {
+        return OwnerPolicy.parseDumpsysDisplayFlagSecure(dumpsysOutput, displayId);
+    }
+
+    /**
      * Reads actual FLAG_SECURE state from WindowManager for the target display (never trusts caller input).
+     * Fails closed (`true`) on timeout, non-zero exit, empty output, or exception.
      */
     private boolean isDisplayFlagSecure(int displayId) {
         try {
             ProcResult pr = execProcessResult(Arrays.asList("/system/bin/dumpsys", "window", "windows"), 3_000L);
-            if (pr == null || pr.timedOut || pr.output == null || pr.output.isEmpty()) {
-                return false;
+            if (pr == null || pr.timedOut || pr.exitCode != 0 || pr.output == null || pr.output.trim().isEmpty()) {
+                return true;
             }
-            String displayMarker = "displayId=" + displayId;
-            boolean inTargetDisplay = false;
-            boolean isVisible = false;
-            for (String line : pr.output.split("\n")) {
-                String trimmed = line.trim();
-                if (trimmed.startsWith("Window #")) {
-                    inTargetDisplay = false;
-                    isVisible = false;
-                }
-                if (trimmed.contains(displayMarker)) {
-                    inTargetDisplay = true;
-                }
-                if (inTargetDisplay && (trimmed.contains("mViewVisibility=0x0") || trimmed.contains("isOnScreen=true"))) {
-                    isVisible = true;
-                }
-                if (inTargetDisplay && isVisible && (trimmed.contains("FLAG_SECURE") || trimmed.contains("isSecure=true"))) {
-                    return true;
-                }
-            }
+            return parseDumpsysDisplayFlagSecure(pr.output, displayId);
         } catch (Throwable ignored) {
+            return true;
         }
-        return false;
     }
 
     private int resolveTargetDisplayId(JSONObject req) throws Exception {

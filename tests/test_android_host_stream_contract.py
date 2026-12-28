@@ -390,14 +390,22 @@ class AndroidHostStreamContractTests(unittest.TestCase):
                 mock_backend=True,
             )
             try:
-                # Unleased mirror.start with request_control=True fails closed (P1-5)
+                # Unleased mirror.start with request_control=True fails closed (P1-5 / Adv R2 #1)
                 unleased = daemon.handle_mirror_command("mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": 60})
                 self.assertFalse(unleased["ok"])
                 self.assertEqual(unleased["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
 
+                # Untrusted payload session_leased / empty campaign_lease MUST fail closed (no AttributeError!)
+                spoof_leased = daemon.handle_mirror_command(
+                    "mirror.start",
+                    {"viewer_device_id": HOST_ID, "requested_fps": 60, "session_leased": True, "campaign_lease": {}},
+                )
+                self.assertFalse(spoof_leased["ok"])
+                self.assertEqual(spoof_leased["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
                 # Bool / unsupported requested_fps fails closed (P1-5)
                 bad_fps = daemon.handle_mirror_command(
-                    "mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": True, "session_leased": True}
+                    "mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": True}, _verified_envelope=True
                 )
                 self.assertFalse(bad_fps["ok"])
                 self.assertEqual(bad_fps["error_code"], "ERR_UNSUPPORTED_FPS")
@@ -409,9 +417,18 @@ class AndroidHostStreamContractTests(unittest.TestCase):
                 self.assertFalse(no_lock["ok"])
                 self.assertEqual(no_lock["error_code"], "ERR_NOT_ACTIVE_CONTROL_WRITER")
 
-                # Leased mirror.start succeeds
+                # Real owner-signed ChaosEnvelope v3 succeeds without AttributeError
+                signed_env = cc.seal_task_envelope_v3(
+                    {"steps": [{"cmd": "mirror.start", "viewer_device_id": HOST_ID, "requested_fps": 60}]},
+                    vault,
+                    target_nickname="workstation",
+                    target_slot="desktop",
+                    target_device_spki_sha256=str(daemon.device_entry["spki_sha256"]),
+                    batch_preauthorized=True,
+                )
                 st = daemon.handle_mirror_command(
-                    "mirror.start", {"viewer_device_id": HOST_ID, "requested_fps": 60, "session_leased": True}
+                    "mirror.start",
+                    {"viewer_device_id": HOST_ID, "requested_fps": 60, "chaos_envelope_v3": signed_env},
                 )
                 self.assertTrue(st["ok"], st)
                 self.assertEqual(st["generation_epoch"], 1)
@@ -479,6 +496,209 @@ class AndroidHostStreamContractTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         for tok in ("activeProcess", "destroyForcibly()", "local_host_origin"):
             self.assertIn(tok, local_term_java)
+
+    def test_adv_r2_no_verify_campaign_lease_and_relay_fails_closed_without_spki(self) -> None:
+        import importlib.util
+        import os
+        import tempfile
+        from pathlib import Path
+        from security import chaos_crypto as cc
+
+        repo_root = Path(__file__).resolve().parents[1]
+        # 1. Zero references to non-existent cc.verify_campaign_lease in runtime Python files
+        for rel in (
+            "relay-server/chaos_control_relay.py",
+            "desktop-agent/chaos_desktop_daemon.py",
+            "desktop-agent/shaft_mcp_bridge.py",
+        ):
+            src = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("verify_campaign_lease(", src, f"Non-existent verify_campaign_lease found in {rel}")
+
+        # 2. Relay fails closed when CHAOS_REQUIRE_E2EE_V2=1 and OWNER_ECDSA_SPKI_B64 is unset
+        relay_path = repo_root / "relay-server" / "chaos_control_relay.py"
+        spec = importlib.util.spec_from_file_location("chaos_relay_r2_test", relay_path)
+        assert spec and spec.loader
+        relay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(relay)
+
+        old_req = os.environ.get("CHAOS_REQUIRE_E2EE_V2")
+        old_spki = os.environ.get("OWNER_ECDSA_SPKI_B64")
+        try:
+            with tempfile.TemporaryDirectory(prefix="cc_r2_relay_") as td:
+                state = relay.RelayState("c" * 64, devices_state_path=Path(td) / "devices.json")
+                os.environ["CHAOS_REQUIRE_E2EE_V2"] = "1"
+                os.environ.pop("OWNER_ECDSA_SPKI_B64", None)
+                ok_no_spki, code_no_spki, _ = relay._verify_stream_lease_if_sealed(
+                    state, {"campaign_lease": {"campaign_id": "c1"}}, state.now_ms()
+                )
+                self.assertFalse(ok_no_spki)
+                self.assertEqual(code_no_spki, "OWNER_SPKI_REQUIRED")
+
+                # With OWNER_ECDSA_SPKI_B64 pinned: bare campaign_lease dict fails closed; real ChaosEnvelope v3 passes
+                vault = cc.generate_owner_vault(Path(td) / "sec", owner_identifier="owner@example.com")
+                os.environ["OWNER_ECDSA_SPKI_B64"] = vault["owner_pub_spki_b64"]
+                ok_bare, code_bare, _ = relay._verify_stream_lease_if_sealed(
+                    state, {"campaign_lease": {}}, state.now_ms()
+                )
+                self.assertFalse(ok_bare)
+                self.assertEqual(code_bare, "UNLEASED_MUTATION_FORBIDDEN")
+
+                signed_env = cc.seal_task_envelope_v3(
+                    {"steps": [{"cmd": "stream.start", "host_device_id": HOST_ID}]},
+                    vault,
+                    target_nickname="phone",
+                    target_slot="mobile",
+                    target_device_spki_sha256="22" * 32,
+                    batch_preauthorized=True,
+                )
+                ok_env, code_env, err_env = relay._verify_stream_lease_if_sealed(
+                    state, {"chaos_envelope_v3": signed_env}, state.now_ms()
+                )
+                self.assertTrue(ok_env, f"{code_env}: {err_env}")
+        finally:
+            if old_req is None:
+                os.environ.pop("CHAOS_REQUIRE_E2EE_V2", None)
+            else:
+                os.environ["CHAOS_REQUIRE_E2EE_V2"] = old_req
+            if old_spki is None:
+                os.environ.pop("OWNER_ECDSA_SPKI_B64", None)
+            else:
+                os.environ["OWNER_ECDSA_SPKI_B64"] = old_spki
+
+    def test_adv_r2_desktop_batch_executor_rejects_unverified_empty_lease_dict(self) -> None:
+        import importlib.util
+        import tempfile
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        bridge_path = repo_root / "desktop-agent" / "shaft_mcp_bridge.py"
+        spec = importlib.util.spec_from_file_location("chaos_bridge_r2_test", bridge_path)
+        assert spec and spec.loader
+        bmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bmod)
+
+        with tempfile.TemporaryDirectory(prefix="cc_r2_exec_") as td:
+            ex = bmod.DesktopBatchExecutor(
+                nickname="workstation",
+                device_spki_sha256="11" * 32,
+                allowed_workspace_roots=[Path(td)],
+                platform_name="linux",
+                mock_backend=True,
+            )
+            # Untrusted {} campaign_lease / session_leased / batch_preauthorized MUST fail closed!
+            res = ex._default_mirror_dispatch(
+                "mirror.start",
+                {
+                    "viewer_device_id": HOST_ID,
+                    "requested_fps": 60,
+                    "request_control": True,
+                    "campaign_lease": {},
+                    "session_leased": True,
+                    "batch_preauthorized": True,
+                },
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
+
+            # Internal _verified_envelope=True (set strictly post open_and_verify_envelope_v3_with_lease) succeeds
+            ok_res = ex._default_mirror_dispatch(
+                "mirror.start",
+                {"viewer_device_id": HOST_ID, "requested_fps": 60, "request_control": True},
+                _verified_envelope=True,
+            )
+            self.assertTrue(ok_res["ok"], ok_res)
+
+    def test_adv_r2_android_flag_secure_parser_boundary_order_and_fail_closed(self) -> None:
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        bg_src = (
+            repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn("OwnerPolicy.parseDumpsysDisplayFlagSecure", bg_src)
+        self.assertIn("pr == null || pr.timedOut || pr.exitCode != 0 || pr.output == null || pr.output.trim().isEmpty()", bg_src)
+
+        if not (shutil.which("javac") and shutil.which("java")):
+            self.skipTest("JDK 17 not available")
+
+        owner_policy = repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/OwnerPolicy.java"
+        harness_src = """
+package org.automatest.chaoscontrol;
+
+public class FlagSecureTestHarness {
+    private static void check(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg);
+    }
+    public static void main(String[] args) {
+        // 1. Fail closed on null / empty / blank
+        check(OwnerPolicy.parseDumpsysDisplayFlagSecure(null, 0), "null must fail closed");
+        check(OwnerPolicy.parseDumpsysDisplayFlagSecure("", 0), "empty must fail closed");
+        check(OwnerPolicy.parseDumpsysDisplayFlagSecure("   \\n", 1), "blank must fail closed");
+
+        // 2. Exact display boundary: displayId=10 must NOT match displayId=1
+        String disp10Only =
+            "  Window #0 Window{aaa u0 com.bank.app}:\\n" +
+            "    mDisplayId=10 displayId=10\\n" +
+            "    mAttrs={(0,0) fl=FLAG_SECURE}\\n" +
+            "    mViewVisibility=0x0\\n";
+        check(!OwnerPolicy.parseDumpsysDisplayFlagSecure(disp10Only, 1), "displayId=10 must not match displayId=1");
+        check(OwnerPolicy.parseDumpsysDisplayFlagSecure(disp10Only, 10), "displayId=10 must match displayId=10");
+
+        // 3. FLAG_SECURE appearing BEFORE mViewVisibility=0x0 in same block (mid-file and EOF)
+        String flagBeforeVisMid =
+            "  Window #0 Window{bbb u0 com.bank.app}:\\n" +
+            "    fl=FLAG_SECURE\\n" +
+            "    displayId=2\\n" +
+            "    mViewVisibility=0x0\\n" +
+            "  Window #1 Window{ccc u0 com.safe.app}:\\n" +
+            "    displayId=0\\n" +
+            "    mViewVisibility=0x0\\n";
+        check(OwnerPolicy.parseDumpsysDisplayFlagSecure(flagBeforeVisMid, 2), "FLAG_SECURE before visibility mid-file must match");
+
+        String flagBeforeVisEof =
+            "  Window #0 Window{ccc u0 com.safe.app}:\\n" +
+            "    displayId=0\\n" +
+            "    mViewVisibility=0x0\\n" +
+            "  Window #1 Window{ddd u0 com.bank.app}:\\n" +
+            "    isSecure=true\\n" +
+            "    displayId=3\\n" +
+            "    isOnScreen=true\\n";
+        check(OwnerPolicy.parseDumpsysDisplayFlagSecure(flagBeforeVisEof, 3), "FLAG_SECURE before visibility at EOF must match");
+
+        // 4. Separate Window blocks must not bleed state
+        String crossBlock =
+            "  Window #0 Window{eee u0 com.bank.app}:\\n" +
+            "    displayId=4\\n" +
+            "    FLAG_SECURE\\n" +
+            "    mViewVisibility=0x8\\n" +
+            "  Window #1 Window{fff u0 com.safe.app}:\\n" +
+            "    displayId=4\\n" +
+            "    mViewVisibility=0x0\\n";
+        check(!OwnerPolicy.parseDumpsysDisplayFlagSecure(crossBlock, 4), "invisible secure window must not bleed into next visible window");
+        System.out.println("FLAG_SECURE_PARSER_OK");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="cc_r2_java_") as td:
+            tdir = Path(td)
+            pkg_dir = tdir / "org" / "automatest" / "chaoscontrol"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "OwnerPolicy.java").write_text(owner_policy.read_text(encoding="utf-8"), encoding="utf-8")
+            (pkg_dir / "FlagSecureTestHarness.java").write_text(harness_src, encoding="utf-8")
+            comp = subprocess.run(
+                ["javac", "--release", "17", "-d", str(tdir), str(pkg_dir / "OwnerPolicy.java"), str(pkg_dir / "FlagSecureTestHarness.java")],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+            run = subprocess.run(
+                ["java", "-cp", str(tdir), "org.automatest.chaoscontrol.FlagSecureTestHarness"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("FLAG_SECURE_PARSER_OK", run.stdout)
 
 
 if __name__ == "__main__":

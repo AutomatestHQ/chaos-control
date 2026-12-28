@@ -1022,17 +1022,15 @@ class DesktopRelayWsClient:
                                 owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
                                 e2ee_key=self.daemon.vault["e2ee_master_key"],
                                 expected_owner_hash=self.daemon.vault["owner_hash"],
-                                replay_cache=self.daemon._replay_cache,
+                                replay_cache=self.daemon.replay_cache,
                                 expected_target_nickname=self.daemon.nickname,
                                 expected_target_slot="desktop",
                                 expected_device_spki_sha256=str(self.daemon.device_entry["spki_sha256"]),
                             )
                             if isinstance(task_dict, dict):
                                 dispatch_msg.update(task_dict)
-                            if lease_obj is not None:
-                                dispatch_msg["campaign_lease"] = lease_obj
-                                dispatch_msg["session_leased"] = True
-                            verified_stream = True
+                            if isinstance(lease_obj, (cc.BatchApprovalLease, cc.CampaignApprovalLease)) or env_v3.get("batch_preauthorized") is True:
+                                verified_stream = True
                         except Exception as exc:
                             await self._send_json(
                                 writer,
@@ -1050,32 +1048,6 @@ class DesktopRelayWsClient:
                                 },
                             )
                             continue
-                    elif isinstance(msg.get("campaign_lease"), dict):
-                        try:
-                            cc.verify_campaign_lease(
-                                msg["campaign_lease"],
-                                owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
-                                expected_owner_hash=self.daemon.vault["owner_hash"],
-                            )
-                            dispatch_msg["session_leased"] = True
-                            verified_stream = True
-                        except Exception as exc:
-                            await self._send_json(
-                                writer,
-                                {
-                                    "type": "stream.status",
-                                    "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
-                                    "dst_device_id": str(msg.get("src_device_id") or ""),
-                                    "request_id": str(msg.get("request_id") or ""),
-                                    "payload": {
-                                        "ok": False,
-                                        "cmd": mtype,
-                                        "error_code": str(getattr(exc, "code", "LEASE_VERIFICATION_FAILED")),
-                                        "error": scrub_sensitive_telemetry(str(exc)),
-                                    },
-                                },
-                            )
-                            continue
                     if mtype in ("stream.start", "stream.input") and not verified_stream:
                         await self._send_json(
                             writer,
@@ -1088,13 +1060,15 @@ class DesktopRelayWsClient:
                                     "ok": False,
                                     "cmd": mtype,
                                     "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                                    "error": "Signed ChaosEnvelope v3 or CampaignApprovalLease required for remote stream control",
+                                    "error": "Signed ChaosEnvelope v3 with verified CampaignApprovalLease required for remote stream control",
                                 },
                             },
                         )
                         continue
                     stream_res = await self.daemon._run_on_exec_thread(
-                        self.daemon.handle_mirror_command, mtype, dispatch_msg
+                        lambda: self.daemon.handle_mirror_command(
+                            mtype, dispatch_msg, _verified_envelope=verified_stream
+                        )
                     )
                     await self._send_json(
                         writer,
@@ -1447,7 +1421,14 @@ class StandaloneDesktopDaemon:
             allowed_workspace_roots=workspace_roots,
         )
         self.executor._headed_terminal_launcher = self.terminal_launcher
-        self.executor._mirror_dispatch_fn = self.handle_mirror_command
+        self.executor._mirror_dispatch_fn = lambda c, s: self.handle_mirror_command(
+            c,
+            s,
+            _verified_envelope=(
+                isinstance(getattr(self.executor, "_active_lease", None), cc.CampaignApprovalLease)
+                or getattr(self.executor, "_batch_preauthorized", False) is True
+            ),
+        )
         self._mirror_active: bool = False
         self._mirror_fps: int = 0
         self._mirror_viewers: set[str] = set()
@@ -1517,7 +1498,13 @@ class StandaloneDesktopDaemon:
             _input_takeover_mod.emit_takeover_event("node.control_taken")
         return int(new_epoch)
 
-    def handle_mirror_command(self, cmd: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def handle_mirror_command(
+        self,
+        cmd: str,
+        params: dict[str, Any] | None = None,
+        *,
+        _verified_envelope: bool = False,
+    ) -> dict[str, Any]:
         """Handle desktop `mirror.*` / `stream.*` commands via cross_os_media_input_bridge + input_takeover."""
         step = dict(params or {})
         action = str(cmd or "").split(".", 1)[-1].strip().lower()
@@ -1569,31 +1556,36 @@ class StandaloneDesktopDaemon:
             else:
                 req_fps = raw_fps
             if req_ctrl:
-                has_preauth = step.get("session_leased") is True or step.get("batch_preauthorized") is True
-                raw_lease = step.get("campaign_lease")
+                has_preauth = _verified_envelope is True
                 if not has_preauth:
-                    if isinstance(raw_lease, dict):
+                    raw_env = step.get("chaos_envelope_v3")
+                    if isinstance(raw_env, dict) and cc.is_chaos_envelope_v3(raw_env):
                         try:
-                            cc.verify_campaign_lease(
-                                raw_lease,
+                            _task_d, lease_obj = cc.open_and_verify_envelope_v3_with_lease(
+                                raw_env,
                                 owner_pub_spki_b64=self.vault["owner_pub_spki_b64"],
+                                e2ee_key=self.vault["e2ee_master_key"],
                                 expected_owner_hash=self.vault["owner_hash"],
+                                replay_cache=self.replay_cache,
+                                expected_target_nickname=self.nickname,
+                                expected_target_slot="desktop",
+                                expected_device_spki_sha256=str(self.device_entry["spki_sha256"]),
                             )
-                            has_preauth = True
+                            has_preauth = isinstance(lease_obj, (cc.BatchApprovalLease, cc.CampaignApprovalLease)) or raw_env.get("batch_preauthorized") is True
                         except Exception as exc:
                             return {
                                 "ok": False,
                                 "cmd": cmd,
-                                "error_code": str(getattr(exc, "code", "UNLEASED_MUTATION_FORBIDDEN")),
-                                "error": f"Invalid campaign_lease for mirror.start: {exc}",
+                                "error_code": str(getattr(exc, "code", "ENVELOPE_VERIFICATION_FAILED")),
+                                "error": f"Invalid ChaosEnvelope v3 for mirror.start: {exc}",
                             }
-                    else:
-                        return {
-                            "ok": False,
-                            "cmd": cmd,
-                            "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                            "error": "mirror.start with request_control=True requires verified CampaignApprovalLease or pre-authorization",
-                        }
+                if not has_preauth:
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                        "error": "mirror.start with request_control=True requires verified ChaosEnvelope v3 + CampaignApprovalLease",
+                    }
             if req_ctrl and self._mirror_active_writer is not None and self._mirror_active_writer != viewer:
                 return {
                     "ok": False,
