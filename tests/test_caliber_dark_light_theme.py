@@ -220,6 +220,16 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 orig_ma.replace("new int[]{-android.R.attr.state_enabled},", "new int[]{android.R.attr.state_enabled},"),
                 orig_ma.replace("p.switchTrackChecked, p.switchTrackUnchecked", "0x00000000, p.switchTrackUnchecked"),
                 orig_ma.replace("p.switchThumbChecked, p.switchThumbUnchecked", "p.switchThumbChecked, 0x00000000"),
+                orig_ma.replace("0x66", "1"),
+                orig_ma.replace("return (argb & 0x00FFFFFF) | ((alpha & 0xFF) << 24);", "return 0;"),
+                orig_ma.replace(
+                    "trackDrawable.setColor(0xFFFFFFFF);",
+                    "trackDrawable.setColor(0xFFFFFFFF);\n        trackDrawable.setColor(0x00000000);",
+                ),
+                orig_ma.replace(
+                    "sw.setTrackTintList(new ColorStateList(",
+                    "sw.setTrackTintList(null);\n        sw.setTrackTintList(new ColorStateList(",
+                ).replace("p.switchTrackUnchecked}));", "p.switchTrackUnchecked}));\n        sw.setTrackTintList(null);"),
                 orig_ma.replace(
                     "if (pauseSwitch != null) styleSwitch(pauseSwitch, p);",
                     "if (pauseSwitch != null) styleSwitch(pauseSwitch, p);\n        Switch extraSw = new Switch(this);",
@@ -246,6 +256,14 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                     "allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);",
                     "float sneakSp = 16f;\n        allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, sneakSp);",
                 ),
+                orig_ma.replace(
+                    'makeText("1. Shizuku VirtualDisplay Engine", 14f, true, true);',
+                    'MainActivity.this.makeText("1. Shizuku VirtualDisplay Engine", 28f, true, true);',
+                ),
+                orig_ma.replace(
+                    "tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);",
+                    "sp = 28f;\n        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);",
+                ),
             ):
                 self.assertNotEqual(bad_type_ma, orig_ma)
                 ma_p.write_text(bad_type_ma, encoding="utf-8")
@@ -256,6 +274,15 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 orig_ma.replace("gd.setStroke(dp(1), hairline);", "gd.setStroke(dp(1), p.border);"),
                 orig_ma.replace("bg.setStroke(dp(1), hairlineBorder(p));", "bg.setStroke(dp(1), p.accentPrimary);"),
                 orig_ma.replace("dialogBg.setStroke(dp(1), p.border);", "dialogBg.setStroke(dp(1), p.accentPrimary);"),
+                orig_ma.replace("int hairline = hairlineBorder(p);", "int hairline = hairlineBorder(p);\n        hairline = 0xFFC4162A;"),
+                orig_ma.replace(
+                    "private static int hairlineBorder(ThemePalette p) {",
+                    "static class Leak { void f(GradientDrawable g) { g.setStroke(1, 0xFFC4162A); } }\n    private static int hairlineBorder(ThemePalette p) {",
+                ),
+                orig_ma.replace(
+                    "private void applyThemeInPlace() {\n        ThemePalette p = currentPalette();",
+                    "private void applyThemeInPlace() {\n        ThemePalette p = ThemePalette.light();",
+                ),
             ):
                 self.assertNotEqual(bad_frame_ma, orig_ma)
                 ma_p.write_text(bad_frame_ma, encoding="utf-8")
@@ -265,11 +292,18 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 orig_ma.replace('closeBtn.setText("✕");', 'closeBtn.setText("Close");'),
                 orig_ma.replace('closeBtn.setContentDescription("Close dialog");', ""),
                 orig_ma.replace("int sizePx = dp(48);", "int sizePx = dp(24);"),
+                orig_ma.replace("int sizePx = dp(48);", "int sizePx = dp(48);\n        sizePx /= 4;"),
                 orig_ma.replace(".setCustomTitle(titleHeader)", ".setTitle(\"Pair\")", 1),
+                orig_ma.replace(".setCustomTitle(titleHeader)", ".setCustomTitle(titleHeader).setCustomTitle(null)", 1),
                 orig_ma.replace("if (dialogRef[0] != null) dialogRef[0].dismiss();", "", 1),
+                orig_ma.replace("if (dialogRef[0] != null) dialogRef[0].dismiss();", "if (false) dialogRef[0].dismiss();", 1),
                 orig_ma.replace(
                     "showRenameDeviceDialog(\"\", slot, currentNickname);",
                     "new AlertDialog.Builder(this).show();\n        showRenameDeviceDialog(\"\", slot, currentNickname);",
+                ),
+                orig_ma.replace(
+                    "showRenameDeviceDialog(\"\", slot, currentNickname);",
+                    "AlertDialog.Builder b = newThemedDialogBuilder(p);\n        showRenameDeviceDialog(\"\", slot, currentNickname);",
                 ),
             ):
                 self.assertNotEqual(bad_dismiss_ma, orig_ma)
@@ -326,6 +360,10 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 orig_gm.replace('pill.setText("✕ Stop Guide");', 'pill.setText("Stop Guide");'),
                 orig_gm.replace('pill.setContentDescription("Close Guide overlay");', ""),
                 orig_gm.replace("int minTouchPx = dpPx(appCtx, 40f);", "int minTouchPx = dpPx(appCtx, 28f);"),
+                orig_gm.replace("int minTouchPx = dpPx(appCtx, 40f);", "int minTouchPx = dpPx(appCtx, 40f);\n            minTouchPx -= dpPx(appCtx, 39f);"),
+                orig_gm.replace('pill.setText("✕ Stop Guide");', 'pill.setText("✕ Stop Guide");\n            if (false) { pill.setText("bad"); }'),
+                orig_gm.replace('pill.setText("✕ Stop Guide");', 'pill.setText("✕ Stop Guide");\n            pill.setText("bad", TextView.BufferType.NORMAL);'),
+                orig_gm.replace("                detachWindowsOnMain();\n                Runnable cb = onUserStopCallback;", "                if (false) detachWindowsOnMain();\n                Runnable cb = onUserStopCallback;"),
                 orig_gm.replace("                detachWindowsOnMain();\n                Runnable cb = onUserStopCallback;", "                Runnable cb = onUserStopCallback;"),
             ):
                 self.assertNotEqual(bad_gm_dismiss, orig_gm)
@@ -397,6 +435,13 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(dup.returncode, 2)
+            dup_mr = subprocess.run(
+                [java_bin, "-cp", str(helper_dir), "CaliberThemeAstCheck", "--mirror", str(mr_p), "--mirror", str(mr_p)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dup_mr.returncode, 2)
             with mock.patch.object(
                 gate, "_read_batch_response", side_effect=subprocess.TimeoutExpired(["java"], 60)
             ):

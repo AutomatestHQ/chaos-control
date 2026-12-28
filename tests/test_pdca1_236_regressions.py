@@ -398,6 +398,7 @@ class CaliberAstBatchParityTests(unittest.TestCase):
         tp = JAVA_DIR / "ThemePalette.java"
         gm = JAVA_DIR / "ChaosGuideOverlayManager.java"
         ma = JAVA_DIR / "MainActivity.java"
+        mr = JAVA_DIR / "LiveScreenMirrorActivity.java"
         with gate._AST_LOCK:
             helper_dir, java_bin, init_err = gate._ensure_ast_helper_locked()
         self.assertEqual(init_err, "")
@@ -410,8 +411,8 @@ class CaliberAstBatchParityTests(unittest.TestCase):
             bad_ma = Path(td) / "MainActivity.java"
             bad_ma.write_text(bad_src, encoding="utf-8")
             for label, paths in (
-                ("pass", (tp, gm, ma)),
-                ("fail", (tp, gm, bad_ma)),
+                ("pass", (tp, gm, ma, mr)),
+                ("fail", (tp, gm, bad_ma, mr)),
             ):
                 single = subprocess.run(
                     [
@@ -425,6 +426,8 @@ class CaliberAstBatchParityTests(unittest.TestCase):
                         str(paths[1]),
                         "--main",
                         str(paths[2]),
+                        "--mirror",
+                        str(paths[3]),
                     ],
                     check=True,
                     capture_output=True,
@@ -436,7 +439,7 @@ class CaliberAstBatchParityTests(unittest.TestCase):
                         k, v = line.split(":", 1)
                         expected.setdefault(k, []).append(v)
                 batch_out, batch_err = gate._run_ast_check(
-                    tp_path=paths[0], gm_path=paths[1], ma_path=paths[2]
+                    tp_path=paths[0], gm_path=paths[1], ma_path=paths[2], mr_path=paths[3]
                 )
                 self.assertEqual(batch_err, "", label)
                 self.assertEqual(batch_out, expected, label)
