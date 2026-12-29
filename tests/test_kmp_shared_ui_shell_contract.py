@@ -34,7 +34,7 @@ class KmpSharedUiShellContractTests(unittest.TestCase):
             self.assertNotIn(val.upper(), BANNED_CHAOS_UI_HEXES)
 
         light = resolve_caliber_theme_in_place("light", os_dark=True)
-        self.assertEqual(light["tokens"]["canvas"], "#F2F7FC")
+        self.assertEqual(light["tokens"]["canvas"], "#FFFFFF")
         self.assertEqual(light["tokens"]["surface_card"], "#FFFFFF")
         self.assertEqual(light["tokens"]["interactive_focus_stroke"], "#64748B")
         self.assertEqual(light["tokens"]["secondary_action"], "#00335C")

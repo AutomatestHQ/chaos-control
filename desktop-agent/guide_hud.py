@@ -11,6 +11,8 @@ Pure Python stdlib (+ lazy optional `tkinter`), zero `input()`.
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import math
 import os
 import shutil
@@ -26,6 +28,33 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
 
+@functools.lru_cache(maxsize=1)
+def _load_caliber_desktop_kit() -> Any | None:
+    try:
+        if "caliber_desktop_kit" in sys.modules:
+            return sys.modules["caliber_desktop_kit"]
+        kit_path = Path(__file__).resolve().with_name("caliber_desktop_kit.py")
+        if not kit_path.is_file():
+            return None
+        mod_name = "_caliber_desktop_kit"
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, kit_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            return None
+        return mod
+    except Exception:
+        return None
+
+
 TAKEOVER_HOTKEY = "Ctrl+Alt+Shift+C"
 TAKEOVER_ERROR_CODE = "USER_TAKEOVER_EPOCH_REVOKED"
 CONSENT_BORDER_COLOR = "#F59E0B"
@@ -34,7 +63,9 @@ HUD_PILL_FG_DARK = CONSENT_BORDER_COLOR
 HUD_PILL_BG_LIGHT = "#FFFFFF"
 HUD_PILL_FG_LIGHT = "#181D27"
 HUD_STROKE_COLOR = "#C4162A"
+HUD_STROKE_COLOR_DARK = "#E11D48"
 HUD_SECONDARY_STROKE = "#526378"
+HUD_SECONDARY_STROKE_DARK = "#64748B"
 HUD_THEME_MODES = ("system", "light", "dark")
 _MAX_ANNOTATIONS = 32
 _MAX_LABEL_LEN = 128
@@ -158,24 +189,31 @@ def resolve_hud_palette(
     else:
         resolved = norm_mode
     eff_border = _normalize_border_color(border_color)
+    kit = _load_caliber_desktop_kit()
+    light_tokens = getattr(kit, "LIGHT_TOKENS", {}) if kit is not None else {}
+    dark_tokens = getattr(kit, "DARK_TOKENS", {}) if kit is not None else {}
+    if not isinstance(light_tokens, dict):
+        light_tokens = {}
+    if not isinstance(dark_tokens, dict):
+        dark_tokens = {}
     if resolved == "light":
         return {
             "theme_mode": norm_mode,
             "theme": "light",
-            "pill_bg": HUD_PILL_BG_LIGHT,
+            "pill_bg": light_tokens.get("bg_l0_page", HUD_PILL_BG_LIGHT),
             "pill_fg": HUD_PILL_FG_LIGHT,
             "border_color": eff_border,
-            "stroke_color": HUD_STROKE_COLOR,
-            "secondary_stroke": HUD_SECONDARY_STROKE,
+            "stroke_color": light_tokens.get("primary_cta", HUD_STROKE_COLOR),
+            "secondary_stroke": light_tokens.get("border", HUD_SECONDARY_STROKE),
         }
     return {
         "theme_mode": norm_mode,
         "theme": "dark",
-        "pill_bg": HUD_PILL_BG,
+        "pill_bg": dark_tokens.get("bg_l0_page", HUD_PILL_BG),
         "pill_fg": HUD_PILL_FG_DARK,
         "border_color": eff_border,
-        "stroke_color": HUD_STROKE_COLOR,
-        "secondary_stroke": HUD_SECONDARY_STROKE,
+        "stroke_color": dark_tokens.get("primary_cta", HUD_STROKE_COLOR_DARK),
+        "secondary_stroke": dark_tokens.get("border", HUD_SECONDARY_STROKE_DARK),
     }
 
 
