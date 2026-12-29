@@ -328,13 +328,11 @@ class TestPbrShaderAndGpuLookdevGuard(unittest.TestCase):
                     guard.safe_write_pbr_artifact(fifo, b"{}")
 
                 # Confirm dir_fd path defers leaf lstat and calls os.fsync(dfd).
-                orig_lstat = Path.lstat
                 with mock.patch.object(Path, "lstat", side_effect=AssertionError("lstat called before dir_fd")):
                     with mock.patch("core.pbr_shader_and_gpu_lookdev_guard._fsync_dir_fd") as m_fsync:
                         guard.safe_write_pbr_artifact(real_dir / "via_dirfd.json", b"abc")
                         m_fsync.assert_called_once()
                 self.assertEqual((real_dir / "via_dirfd.json").read_bytes(), b"abc")
-                self.assertIsNotNone(orig_lstat)
 
                 # Confirm non-dirfd fallback uses atomic_write_regular_file.
                 fallback_out = real_dir / "fallback.json"
@@ -382,6 +380,47 @@ class TestPbrShaderAndGpuLookdevGuard(unittest.TestCase):
         })
         self.assertTrue(res["ok"])
         self.assertEqual(res["target_role"], "mobile-android")
+
+    def test_r2_hardening_regressions(self) -> None:
+        # Non-sampler uniform DoS stays linear and rejects '('
+        t0 = time.monotonic()
+        dos_shader = "#version 320 es\n" + ("uniform a(" * 6000) + (")" * 6000) + ";\nvoid main(){}"
+        with self.assertRaisesRegex(ValueError, "SAMPLER_DECL_INVALID"):
+            guard.verify_gles32_shader_static(dos_shader, spdx_license="MIT")
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # Inner for-loop reusing active outer loop var rejected
+        reuse_shader = "#version 320 es\nvoid main(){for(int i=0;i<10;i++){for(i=0;i<2;i++){}}}"
+        with self.assertRaisesRegex(ValueError, "LOOP_UNBOUNDED_FORBIDDEN"):
+            guard.verify_gles32_shader_static(reuse_shader, spdx_license="MIT")
+
+        # GLSL ES 3.2 out-param builtin & user out/inout param mutation rejected
+        frexp_shader = "#version 320 es\nvoid main(){for(int i=0;i<10;i++){frexp(0.5, i);}}"
+        with self.assertRaisesRegex(ValueError, "LOOP_UNBOUNDED_FORBIDDEN"):
+            guard.verify_gles32_shader_static(frexp_shader, spdx_license="MIT")
+        user_out_shader = (
+            "#version 320 es\nvoid clobber(out int x){x=0;}\n"
+            "void main(){for(int i=0;i<10;i++){clobber(i);}}"
+        )
+        with self.assertRaisesRegex(ValueError, "LOOP_UNBOUNDED_FORBIDDEN"):
+            guard.verify_gles32_shader_static(user_out_shader, spdx_license="MIT")
+
+        # Wrapped/signed mediump const overflow caught
+        for expr in ("-(70000.0)", "+(70000.0)", "-((70000.0))", "1.0, B = -(70000.0)"):
+            sh = f"#version 320 es\nconst float G=65504.0;\nconst mediump float A = {expr};\nvoid main(){{}}"
+            with self.assertRaisesRegex(ValueError, "MEDIUMP_FP16_OVERFLOW"):
+                guard.verify_gles32_shader_static(sh, spdx_license="MIT")
+
+        # Folded SPDX tokens NO_ASSERTION, NO-NE, UN_KNOWN blocked; NONEMPTY/Apache-2.0 allowed
+        base = "#version 320 es\nvoid main(){}"
+        for bad_spdx in ("NO_ASSERTION", "NO-ASSERTION", "NO_NE", "NO-NE", "UN_KNOWN", "UN-KNOWN", "MIT AND NO_ASSERTION"):
+            with self.assertRaisesRegex(ValueError, "SHADER_SPDX_BLOCKED"):
+                guard.verify_gles32_shader_static(base, spdx_license=bad_spdx)
+        self.assertTrue(guard.verify_gles32_shader_static(base, spdx_license="Apache-2.0")["ok"])
+
+        # Readonly ops validate free_vram_mib when provided
+        with self.assertRaisesRegex(ValueError, "INVALID_INT_POLICY"):
+            guard.validate_pbr_gpu_lease("pbr.inspect_shader", host_role="workstation-gpu", free_vram_mib=-1)
 
 
 if __name__ == "__main__":

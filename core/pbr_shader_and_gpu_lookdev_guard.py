@@ -78,6 +78,12 @@ _EXTRA_BLOCKED_SPDX_RE = re.compile(
     r"|\bDERIVATIVE[-_\s]*PROVENANCE[-_\s]*TAINT\b"
     r"|\bPROPRIETARY\b)"
 )
+_GLSL_OUT_BUILTINS: frozenset[str] = frozenset({
+    "frexp", "modf", "uaddCarry", "usubBorrow", "umulExtended", "imulExtended",
+})
+_EXTRA_BLOCKED_SPDX_TOKENS: frozenset[str] = frozenset({
+    "NOASSERTION", "NONE", "UNKNOWN", "PROPRIETARY",
+})
 _EXTRA_BLOCKED_SPDX_FOLDED: tuple[str, ...] = (
     "CCBYSA",
     "CCBYNC",
@@ -171,11 +177,13 @@ def _verify_spdx_allowed(raw_spdx: Any) -> str:
     if err is not None:
         raise ValueError(f"SHADER_SPDX_BLOCKED:{norm}")
     segments = [seg for seg in re.split(r"[^A-Z0-9]+", norm) if seg]
+    clause_folded = [re.sub(r"[-_]+", "", tok) for tok in re.split(r"[\s():]+", norm) if tok]
     folded = re.sub(r"[-_\s]+", "", norm)
     if (
         _EXTRA_BLOCKED_SPDX_RE.search(norm)
         or any(tok in folded for tok in _EXTRA_BLOCKED_SPDX_FOLDED)
-        or any(seg in ("PROPRIETARY", "NOASSERTION", "NONE", "UNKNOWN") for seg in segments)
+        or any(tok in _EXTRA_BLOCKED_SPDX_TOKENS for tok in clause_folded)
+        or any(seg in _EXTRA_BLOCKED_SPDX_TOKENS for seg in segments)
         or any(norm.startswith(p) for p in BLOCKED_LICENSE_PREFIXES)
     ):
         raise ValueError(f"SHADER_SPDX_BLOCKED:{norm}")
@@ -448,7 +456,81 @@ def _parse_for_header_tokens(header: list[tuple[str, str]]) -> tuple[str, int]:
     return loop_var, iters
 
 
-def _is_loop_var_mutated(tokens: list[tuple[str, str]], idx: int) -> bool:
+def _is_wrapped_by_outer_parens(expr: list[tuple[str, str]]) -> bool:
+    if len(expr) < 2 or expr[0] != ("OP", "(") or expr[-1] != ("OP", ")"):
+        return False
+    depth = 0
+    for pos, tok in enumerate(expr):
+        if tok == ("OP", "("):
+            depth += 1
+        elif tok == ("OP", ")"):
+            depth -= 1
+            if depth == 0 and pos < len(expr) - 1:
+                return False
+    return depth == 0
+
+
+def _collect_out_param_functions(tokens: list[tuple[str, str]]) -> set[str]:
+    out_fns: set[str] = set(_GLSL_OUT_BUILTINS)
+    if not any(tok[0] == "IDENT" and tok[1] in ("out", "inout") for tok in tokens):
+        return out_fns
+    n = len(tokens)
+    brace_depth = 0
+    i = 0
+    while i < n:
+        kind, val = tokens[i]
+        if kind == "OP" and val == "{":
+            brace_depth += 1
+            i += 1
+            continue
+        if kind == "OP" and val == "}":
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+        if brace_depth == 0 and kind == "OP" and val == "(" and i > 0 and tokens[i - 1][0] == "IDENT":
+            fn_name = tokens[i - 1][1]
+            if fn_name in ("for", "if", "while", "switch", "layout"):
+                i += 1
+                continue
+            j = i + 1
+            pdepth = 1
+            has_out = False
+            while j < n and pdepth > 0:
+                if tokens[j] == ("OP", "("):
+                    pdepth += 1
+                elif tokens[j] == ("OP", ")"):
+                    pdepth -= 1
+                elif pdepth == 1 and tokens[j][0] == "IDENT" and tokens[j][1] in ("out", "inout"):
+                    has_out = True
+                j += 1
+            if has_out and j < n and tokens[j] in (("OP", "{"), ("OP", ";")):
+                out_fns.add(fn_name)
+            i = j
+            continue
+        i += 1
+    return out_fns
+
+
+def _is_passed_to_out_function(tokens: list[tuple[str, str]], idx: int, out_fns: set[str]) -> bool:
+    depth = 0
+    j = idx - 1
+    while j >= 0:
+        tok = tokens[j]
+        if tok == ("OP", ")"):
+            depth += 1
+        elif tok == ("OP", "("):
+            if depth == 0:
+                if j > 0 and tokens[j - 1][0] == "IDENT" and tokens[j - 1][1] in out_fns:
+                    return True
+                return False
+            depth -= 1
+        elif depth == 0 and tok in (("OP", ";"), ("OP", "{"), ("OP", "}")):
+            return False
+        j -= 1
+    return False
+
+
+def _is_loop_var_mutated(tokens: list[tuple[str, str]], idx: int, out_fns: set[str]) -> bool:
     n = len(tokens)
     # Check prefix ++/-- (ignoring intervening opening parens).
     j = idx - 1
@@ -461,6 +543,8 @@ def _is_loop_var_mutated(tokens: list[tuple[str, str]], idx: int) -> bool:
     while k < n and tokens[k] == ("OP", ")"):
         k += 1
     if k < n and tokens[k][0] == "OP" and tokens[k][1] in _ASSIGN_MUT_OPS:
+        return True
+    if _is_passed_to_out_function(tokens, idx, out_fns):
         return True
     return False
 
@@ -528,12 +612,17 @@ def _check_mediump_const_decls(tokens: list[tuple[str, str]], idx: int, default_
             if j >= n or pdepth != 0:
                 raise ValueError("INVALID_SHADER_SOURCE")
             expr = tokens[expr_start:j]
-            while len(expr) >= 2 and expr[0] == ("OP", "(") and expr[-1] == ("OP", ")"):
-                expr = expr[1:-1]
             sign = 1.0
-            if len(expr) == 2 and expr[0] in (("OP", "-"), ("OP", "+")):
-                sign = -1.0 if expr[0][1] == "-" else 1.0
-                expr = expr[1:]
+            while True:
+                if _is_wrapped_by_outer_parens(expr):
+                    expr = expr[1:-1]
+                    continue
+                if len(expr) >= 2 and expr[0] in (("OP", "-"), ("OP", "+")):
+                    if expr[0][1] == "-":
+                        sign = -sign
+                    expr = expr[1:]
+                    continue
+                break
             if len(expr) == 1 and expr[0][0] == "NUM" and _FLOAT_CONST_NUM_RE.fullmatch(expr[0][1]):
                 val = sign * float(expr[0][1].rstrip("fF"))
                 if not math.isfinite(val) or abs(val) > MEDIUMP_FP16_MAX:
@@ -558,6 +647,7 @@ def _audit_glsl_tokens(code: str, tokens: list[tuple[str, str]]) -> int:
     loop_stack: list[tuple[str, int, str, int]] = []  # (kind, depth, var, product)
     active_loop_vars: dict[str, int] = {}
     prec_stack: list[str | None] = [None]
+    out_fns = _collect_out_param_functions(tokens)
     has_mediump = any(tok == ("IDENT", "mediump") for tok in tokens)
     if has_mediump and _FP16_GUARD_TOKEN_RE.search(code) is None:
         raise ValueError("MEDIUMP_FP16_GUARD_MISSING")
@@ -583,7 +673,7 @@ def _audit_glsl_tokens(code: str, tokens: list[tuple[str, str]]) -> int:
 
         if kind == "IDENT" and val in active_loop_vars:
             prev_is_dot = i > 0 and tokens[i - 1] == ("OP", ".")
-            if not prev_is_dot and _is_loop_var_mutated(tokens, i):
+            if not prev_is_dot and _is_loop_var_mutated(tokens, i, out_fns):
                 raise ValueError("LOOP_UNBOUNDED_FORBIDDEN")
 
         if kind == "OP" and val == "{":
@@ -684,16 +774,15 @@ def _audit_glsl_tokens(code: str, tokens: list[tuple[str, str]]) -> int:
                         break
                     raise ValueError("SAMPLER_DECL_INVALID")
                 continue
-            # Non-sampler uniform: fail closed on missing terminating semicolon.
+            # Non-sampler uniform: strictly O(n), reject '(' or '{' and advance past ';'.
             semi = j
             while semi < n and tokens[semi] != ("OP", ";"):
-                if tokens[semi] == ("OP", "("):
-                    semi = _skip_balanced_parens(tokens, semi, "SAMPLER_DECL_INVALID") + 1
-                    continue
+                if tokens[semi] in (("OP", "("), ("OP", "{")):
+                    raise ValueError("SAMPLER_DECL_INVALID")
                 semi += 1
             if semi >= n:
                 raise ValueError("SAMPLER_DECL_INVALID")
-            i += 1
+            i = semi + 1
             continue
 
         if kind == "IDENT" and val in ("while", "do"):
@@ -704,6 +793,8 @@ def _audit_glsl_tokens(code: str, tokens: list[tuple[str, str]]) -> int:
                 raise ValueError("LOOP_UNBOUNDED_FORBIDDEN")
             close_idx = _skip_balanced_parens(tokens, i + 1, "LOOP_UNBOUNDED_FORBIDDEN")
             loop_var, iters = _parse_for_header_tokens(tokens[i + 2 : close_idx])
+            if loop_var in active_loop_vars:
+                raise ValueError("LOOP_UNBOUNDED_FORBIDDEN")
             if len(loop_stack) >= _MAX_LOOP_NESTING_DEPTH:
                 raise ValueError(f"LOOP_BOUND_EXCEEDED:nesting>{_MAX_LOOP_NESTING_DEPTH}")
             outer_prod = loop_stack[-1][3] if loop_stack else 1
@@ -796,6 +887,8 @@ def validate_pbr_gpu_lease(
         _require_strict_int(vram_mib_requested, "vram_mib_requested")
         if vram_mib_requested > MAX_VRAM_BUDGET_MIB:
             raise ValueError(f"VRAM_BUDGET_EXCEEDED:{vram_mib_requested}>{MAX_VRAM_BUDGET_MIB}")
+        if free_vram_mib is not None:
+            _require_strict_int(free_vram_mib, "free_vram_mib")
         if gpu_temp_c is not None:
             temp = _require_finite_number(gpu_temp_c, "gpu_temp_c")
             if temp < 0.0 or temp >= float(THERMAL_PAUSE_C):
