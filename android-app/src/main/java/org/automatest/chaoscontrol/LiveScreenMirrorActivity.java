@@ -1,41 +1,55 @@
 package org.automatest.chaoscontrol;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Insets;
+import android.graphics.Matrix;
+import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import org.automatest.chaoscontrol.ui.caliber.CaliberComponentKit;
+import org.automatest.chaoscontrol.ui.caliber.CaliberMotionSpec;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Live E2EE remote screen mirroring & interactive touch/pointer control viewer (#308).
- * Renders remote JPEG/PNG frames, shows live FPS/transport/latency telemetry pill,
- * dispatches normalized [0.0, 1.0] `stream.input` gestures with `generation_epoch`,
- * and offers a 1-tap Stop / Release Control action in Caliber v2.0 DayNight theme.
+ * Live E2EE remote screen mirroring & interactive touch/pointer control viewer (#308 / #346).
+ * Authenticates stream control with PeerStreamCapabilityCert + ECDSA P-256 stream_pop,
+ * maps FIT_CENTER letterboxed coordinates accurately, supports Trackpad vs Direct-Touch,
+ * drag/swipe, long-press, right-click, scroll, soft-keyboard input, modifier bar,
+ * monitor switcher, pinch-to-zoom, and 1-tap Stop & Release Control in Caliber v2.1 DayNight theme.
  */
 public final class LiveScreenMirrorActivity extends Activity implements ChaosRelayService.StreamListener {
+    private static final String LOG_TAG = "LiveScreenMirror";
     static final String EXTRA_TARGET_DEVICE_ID = "target_device_id";
     static final String EXTRA_TARGET_NICKNAME = "target_nickname";
     static final String EXTRA_TARGET_PLATFORM = "target_platform";
@@ -43,10 +57,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private static final int MAX_FRAME_B64_CHARS = 2 * 1024 * 1024;
     private static final int MAX_DECODE_DIM = 1920;
+    private static final long LONG_PRESS_TIMEOUT_MS = 550L;
+    private static final float DRAG_SLOP_DP = 10f;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService decodeExec = Executors.newSingleThreadExecutor();
     private final AtomicBoolean decodeInFlight = new AtomicBoolean(false);
+    private final List<Button> neutralButtons = new ArrayList<>();
+
     private String targetDeviceId = "";
     private String targetNickname = "remote";
     private String targetPlatform = "desktop";
@@ -57,11 +75,48 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private boolean latencyFromTimestamp = false;
     private boolean streamingActive = false;
 
+    private boolean trackpadMode = false;
+    private boolean modCtrl = false;
+    private boolean modAlt = false;
+    private boolean modShift = false;
+    private int activeDisplayIndex = 0;
+
+    private float zoomScale = 1.0f;
+    private ScaleGestureDetector scaleDetector;
+    private boolean scalingActive = false;
+    private float downX = 0f;
+    private float downY = 0f;
+    private float lastMoveX = 0f;
+    private float lastMoveY = 0f;
+    private double cursorNormX = 0.5;
+    private double cursorNormY = 0.5;
+    private boolean movedPastSlop = false;
+    private boolean longPressFired = false;
+    private final Runnable longPressRunnable = () -> {
+        if (!movedPastSlop && !scalingActive) {
+            longPressFired = true;
+            double[] coords = trackpadMode
+                    ? new double[]{cursorNormX, cursorNormY}
+                    : mapPointToNormalized(downX, downY);
+            if (coords != null) {
+                sendNormalizedInput("long_press", coords[0], coords[1]);
+            }
+        }
+    };
+
+    private volatile boolean e2eeErrorActive = false;
+    private Bitmap lastRenderedBitmap = null;
+
     private LinearLayout rootLayout;
     private TextView titleView;
     private TextView telemetryPill;
     private TextView statusBannerView;
     private ImageView frameView;
+    private Button modeToggleBtn;
+    private Button displaySwitchBtn;
+    private Button ctrlBtn;
+    private Button altBtn;
+    private Button shiftBtn;
     private Button stopReleaseBtn;
 
     @Override
@@ -76,6 +131,30 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             targetPlatform = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_PLATFORM), "desktop");
             transportLabel = nonEmpty(getIntent().getStringExtra(EXTRA_TRANSPORT), "WSS");
         }
+        scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScaleBegin(ScaleGestureDetector detector) {
+                scalingActive = true;
+                uiHandler.removeCallbacks(longPressRunnable);
+                return true;
+            }
+
+            @Override
+            public boolean onScale(ScaleGestureDetector detector) {
+                float factor = detector.getScaleFactor();
+                zoomScale = Math.max(1.0f, Math.min(3.0f, zoomScale * factor));
+                if (frameView != null) {
+                    frameView.setScaleX(zoomScale);
+                    frameView.setScaleY(zoomScale);
+                }
+                return true;
+            }
+
+            @Override
+            public void onScaleEnd(ScaleGestureDetector detector) {
+                scalingActive = false;
+            }
+        });
         buildUi();
         applyTheme();
     }
@@ -89,6 +168,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     @Override
     protected void onStop() {
+        uiHandler.removeCallbacks(longPressRunnable);
         ChaosRelayService.setStreamListener(null);
         if (streamingActive) {
             sendStreamStop(false);
@@ -98,12 +178,23 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     @Override
     protected void onDestroy() {
+        uiHandler.removeCallbacks(longPressRunnable);
         decodeExec.shutdownNow();
+        if (frameView != null) {
+            frameView.setImageDrawable(null);
+        }
+        if (lastRenderedBitmap != null && !lastRenderedBitmap.isRecycled()) {
+            lastRenderedBitmap.recycle();
+            lastRenderedBitmap = null;
+        }
         super.onDestroy();
     }
 
     private void buildUi() {
-        final int pad = dp(14);
+        final int pad = dp(12);
+        final int fittsMinPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+        neutralButtons.clear();
+
         rootLayout = new LinearLayout(this);
         rootLayout.setOrientation(LinearLayout.VERTICAL);
         rootLayout.setPadding(pad, pad, pad, pad);
@@ -136,7 +227,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         statusBannerView = new TextView(this);
         statusBannerView.setText("Connecting E2EE stream to " + targetNickname + "...");
         statusBannerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        statusBannerView.setPadding(0, dp(8), 0, dp(8));
+        statusBannerView.setPadding(0, dp(6), 0, dp(6));
         rootLayout.addView(statusBannerView);
 
         frameView = new ImageView(this);
@@ -144,16 +235,86 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         frameView.setContentDescription("Live remote screen mirror canvas");
         LinearLayout.LayoutParams fvLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        fvLp.topMargin = dp(6);
-        fvLp.bottomMargin = dp(10);
+        fvLp.topMargin = dp(4);
+        fvLp.bottomMargin = dp(8);
         frameView.setLayoutParams(fvLp);
-        frameView.setOnTouchListener((v, event) -> handleCanvasTouch(v, event));
+        frameView.setOnTouchListener(this::handleCanvasTouch);
         rootLayout.addView(frameView);
+
+        // Primary remote control row
+        HorizontalScrollView primaryScroll = new HorizontalScrollView(this);
+        primaryScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout primaryBar = new LinearLayout(this);
+        primaryBar.setOrientation(LinearLayout.HORIZONTAL);
+        primaryBar.setPadding(0, 0, 0, dp(6));
+
+        modeToggleBtn = makeToolButton("Touch", fittsMinPx, v -> {
+            trackpadMode = !trackpadMode;
+            modeToggleBtn.setText(trackpadMode ? "Trackpad" : "Touch");
+            statusBannerView.setText(trackpadMode
+                    ? "Trackpad mode active: drag moves pointer, tap clicks."
+                    : "Direct touch mode active: tap or drag on canvas.");
+        });
+        displaySwitchBtn = makeToolButton("Display 0", fittsMinPx, v -> {
+            activeDisplayIndex = activeDisplayIndex == 0 ? 1 : 0;
+            displaySwitchBtn.setText("Display " + activeDisplayIndex);
+            sendStreamStart();
+        });
+        Button rightClickBtn = makeToolButton("R-Click", fittsMinPx, v ->
+                sendNormalizedInput("right_click", cursorNormX, cursorNormY));
+        Button scrollUpBtn = makeToolButton("Scroll Up", fittsMinPx, v -> sendScroll(0.0, 240.0));
+        Button scrollDownBtn = makeToolButton("Scroll Dn", fittsMinPx, v -> sendScroll(0.0, -240.0));
+        Button kbdBtn = makeToolButton("Keyboard", fittsMinPx, v -> showTextInputDialog());
+
+        primaryBar.addView(modeToggleBtn);
+        primaryBar.addView(displaySwitchBtn);
+        primaryBar.addView(rightClickBtn);
+        primaryBar.addView(scrollUpBtn);
+        primaryBar.addView(scrollDownBtn);
+        primaryBar.addView(kbdBtn);
+        primaryScroll.addView(primaryBar);
+        rootLayout.addView(primaryScroll);
+
+        // Modifier + navigation key row
+        HorizontalScrollView modScroll = new HorizontalScrollView(this);
+        modScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout modBar = new LinearLayout(this);
+        modBar.setOrientation(LinearLayout.HORIZONTAL);
+        modBar.setPadding(0, 0, 0, dp(8));
+
+        ctrlBtn = makeToolButton("Ctrl", fittsMinPx, v -> {
+            modCtrl = !modCtrl;
+            ctrlBtn.setText(modCtrl ? "Ctrl*" : "Ctrl");
+        });
+        altBtn = makeToolButton("Alt", fittsMinPx, v -> {
+            modAlt = !modAlt;
+            altBtn.setText(modAlt ? "Alt*" : "Alt");
+        });
+        shiftBtn = makeToolButton("Shift", fittsMinPx, v -> {
+            modShift = !modShift;
+            shiftBtn.setText(modShift ? "Shift*" : "Shift");
+        });
+        Button escBtn = makeToolButton("Esc", fittsMinPx, v -> sendKeyInput("key", "111"));
+        Button backBtn = makeToolButton("Back", fittsMinPx, v -> sendKeyInput("back", "4"));
+        Button homeBtn = makeToolButton("Home", fittsMinPx, v -> sendKeyInput("home", "3"));
+        Button recentsBtn = makeToolButton("Recents", fittsMinPx, v -> sendKeyInput("recents", "187"));
+
+        modBar.addView(ctrlBtn);
+        modBar.addView(altBtn);
+        modBar.addView(shiftBtn);
+        modBar.addView(escBtn);
+        modBar.addView(backBtn);
+        modBar.addView(homeBtn);
+        modBar.addView(recentsBtn);
+        modScroll.addView(modBar);
+        rootLayout.addView(modScroll);
 
         stopReleaseBtn = new Button(this);
         stopReleaseBtn.setText("Stop & Release Control");
         stopReleaseBtn.setAllCaps(false);
+        stopReleaseBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         stopReleaseBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        stopReleaseBtn.setMinimumHeight(fittsMinPx);
         stopReleaseBtn.setPadding(dp(14), dp(11), dp(14), dp(11));
         stopReleaseBtn.setOnClickListener(v -> {
             sendStreamStop(true);
@@ -165,18 +326,158 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         rootLayout.requestApplyInsets();
     }
 
+    private Button makeToolButton(String label, int minHeightPx, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setMinimumHeight(minHeightPx);
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(6);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(listener);
+        neutralButtons.add(b);
+        return b;
+    }
+
+    private void showTextInputDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("Text to send to remote host");
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        new AlertDialog.Builder(this)
+                .setTitle("Send Text")
+                .setView(input)
+                .setPositiveButton("Send", (d, w) -> {
+                    String txt = input.getText() == null ? "" : input.getText().toString();
+                    if (!txt.isEmpty()) {
+                        try {
+                            JSONObject body = new JSONObject()
+                                    .put("src_device_id", ChaosConfigStore.get(this).deviceNickname())
+                                    .put("sender_device_id", ChaosConfigStore.get(this).deviceNickname())
+                                    .put("action", "text")
+                                    .put("text", txt)
+                                    .put("display_id", "display-" + activeDisplayIndex);
+                            sendRichInput(body);
+                        } catch (Exception e) {
+                            Log.w(LOG_TAG, "Failed composing text input: " + e.getClass().getSimpleName());
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private RectF computeRenderedImageRect() {
+        if (frameView == null || frameView.getWidth() <= 0 || frameView.getHeight() <= 0) {
+            return null;
+        }
+        Drawable d = frameView.getDrawable();
+        if (d == null || d.getIntrinsicWidth() <= 0 || d.getIntrinsicHeight() <= 0) {
+            return new RectF(0f, 0f, frameView.getWidth(), frameView.getHeight());
+        }
+        Matrix m = frameView.getImageMatrix();
+        RectF rect = new RectF(0f, 0f, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+        if (m != null) {
+            m.mapRect(rect);
+        }
+        if (rect.width() <= 0f || rect.height() <= 0f) {
+            return new RectF(0f, 0f, frameView.getWidth(), frameView.getHeight());
+        }
+        return rect;
+    }
+
+    private double[] mapPointToNormalized(float viewX, float viewY) {
+        RectF rect = computeRenderedImageRect();
+        if (rect == null || rect.width() <= 0f || rect.height() <= 0f) {
+            return null;
+        }
+        double nx = Math.max(0.0, Math.min(1.0, (double) (viewX - rect.left) / (double) rect.width()));
+        double ny = Math.max(0.0, Math.min(1.0, (double) (viewY - rect.top) / (double) rect.height()));
+        return new double[]{nx, ny};
+    }
+
+    private double[] mapTouchToNormalized(MotionEvent event) {
+        if (event == null) {
+            return null;
+        }
+        return mapPointToNormalized(event.getX(), event.getY());
+    }
+
     private boolean handleCanvasTouch(View v, MotionEvent event) {
         if (event == null || v.getWidth() <= 0 || v.getHeight() <= 0) {
             return false;
         }
+        if (scaleDetector != null) {
+            scaleDetector.onTouchEvent(event);
+        }
+        if (event.getPointerCount() > 1 || scalingActive) {
+            uiHandler.removeCallbacks(longPressRunnable);
+            movedPastSlop = true;
+            return true;
+        }
+        final float slopPx = DRAG_SLOP_DP * getResources().getDisplayMetrics().density;
         int action = event.getActionMasked();
-        if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_DOWN) {
+        if (action == MotionEvent.ACTION_DOWN) {
+            downX = event.getX();
+            downY = event.getY();
+            lastMoveX = downX;
+            lastMoveY = downY;
+            movedPastSlop = false;
+            longPressFired = false;
+            uiHandler.removeCallbacks(longPressRunnable);
+            uiHandler.postDelayed(longPressRunnable, LONG_PRESS_TIMEOUT_MS);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            float dxTotal = event.getX() - downX;
+            float dyTotal = event.getY() - downY;
+            if (Math.hypot(dxTotal, dyTotal) > slopPx) {
+                movedPastSlop = true;
+                uiHandler.removeCallbacks(longPressRunnable);
+            }
+            if (trackpadMode) {
+                double relDx = (double) (event.getX() - lastMoveX) / (double) Math.max(1, v.getWidth());
+                double relDy = (double) (event.getY() - lastMoveY) / (double) Math.max(1, v.getHeight());
+                cursorNormX = Math.max(0.0, Math.min(1.0, cursorNormX + relDx));
+                cursorNormY = Math.max(0.0, Math.min(1.0, cursorNormY + relDy));
+            }
+            lastMoveX = event.getX();
+            lastMoveY = event.getY();
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            uiHandler.removeCallbacks(longPressRunnable);
             return true;
         }
         if (action == MotionEvent.ACTION_UP) {
-            double normX = Math.max(0.0, Math.min(1.0, (double) event.getX() / (double) v.getWidth()));
-            double normY = Math.max(0.0, Math.min(1.0, (double) event.getY() / (double) v.getHeight()));
-            sendNormalizedInput("tap", normX, normY);
+            uiHandler.removeCallbacks(longPressRunnable);
+            if (longPressFired) {
+                return true;
+            }
+            if (trackpadMode) {
+                if (!movedPastSlop) {
+                    sendNormalizedInput("tap", cursorNormX, cursorNormY);
+                }
+                return true;
+            }
+            double[] endNorm = mapTouchToNormalized(event);
+            if (endNorm == null) {
+                return true;
+            }
+            cursorNormX = endNorm[0];
+            cursorNormY = endNorm[1];
+            if (movedPastSlop) {
+                double[] startNorm = mapPointToNormalized(downX, downY);
+                if (startNorm != null) {
+                    sendDragInput(startNorm[0], startNorm[1], endNorm[0], endNorm[1]);
+                }
+            } else {
+                sendNormalizedInput("tap", endNorm[0], endNorm[1]);
+            }
+            return true;
         }
         return true;
     }
@@ -184,49 +485,128 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private void sendStreamStart() {
         streamingActive = true;
         try {
-            JSONObject msg = new JSONObject()
-                    .put("type", "stream.start")
-                    .put("src_device_id", ChaosConfigStore.get(this).deviceNickname())
-                    .put("dst_device_id", targetDeviceId)
-                    .put("host_device_id", targetDeviceId)
-                    .put("viewer_device_id", ChaosConfigStore.get(this).deviceNickname())
+            String nick = ChaosConfigStore.get(this).deviceNickname();
+            JSONObject body = new JSONObject()
+                    .put("src_device_id", nick)
+                    .put("viewer_device_id", nick)
                     .put("requested_fps", 30)
                     .put("request_control", true)
-                    .put("viewer_visible", true);
+                    .put("viewer_visible", true)
+                    .put("display_id", "display-" + activeDisplayIndex);
+            JSONObject msg = ChaosRelayService.buildAuthenticatedStreamPayload(
+                    this, "stream.start", targetDeviceId, generationEpoch, body);
             ChaosRelayService.sendStreamMessageAsync(msg);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            streamingActive = false;
+            Log.w(LOG_TAG, "Failed sending authenticated stream.start: " + t.getClass().getSimpleName());
+            uiHandler.post(() -> {
+                if (!isFinishing() && !isDestroyed() && statusBannerView != null) {
+                    statusBannerView.setText("Stream start error: " + t.getClass().getSimpleName());
+                }
+            });
         }
     }
 
     private void sendStreamStop(boolean releaseTakeover) {
         streamingActive = false;
         try {
-            JSONObject msg = new JSONObject()
-                    .put("type", "stream.stop")
-                    .put("src_device_id", ChaosConfigStore.get(this).deviceNickname())
-                    .put("dst_device_id", targetDeviceId)
-                    .put("host_device_id", targetDeviceId)
-                    .put("viewer_device_id", ChaosConfigStore.get(this).deviceNickname())
-                    .put("takeover", releaseTakeover);
+            String nick = ChaosConfigStore.get(this).deviceNickname();
+            JSONObject body = new JSONObject()
+                    .put("src_device_id", nick)
+                    .put("viewer_device_id", nick)
+                    .put("takeover", releaseTakeover)
+                    .put("display_id", "display-" + activeDisplayIndex);
+            JSONObject msg = ChaosRelayService.buildAuthenticatedStreamPayload(
+                    this, "stream.stop", targetDeviceId, generationEpoch, body);
             ChaosRelayService.sendStreamMessageAsync(msg);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed sending authenticated stream.stop: " + t.getClass().getSimpleName());
         }
     }
 
     private void sendNormalizedInput(String action, double normX, double normY) {
         try {
-            JSONObject msg = new JSONObject()
-                    .put("type", "stream.input")
-                    .put("src_device_id", ChaosConfigStore.get(this).deviceNickname())
-                    .put("dst_device_id", targetDeviceId)
-                    .put("host_device_id", targetDeviceId)
-                    .put("sender_device_id", ChaosConfigStore.get(this).deviceNickname())
+            String nick = ChaosConfigStore.get(this).deviceNickname();
+            JSONObject body = new JSONObject()
+                    .put("src_device_id", nick)
+                    .put("sender_device_id", nick)
                     .put("action", action)
                     .put("norm_x", normX)
                     .put("norm_y", normY)
-                    .put("generation_epoch", generationEpoch);
+                    .put("display_id", "display-" + activeDisplayIndex);
+            sendRichInput(body);
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed sending normalized input: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void sendDragInput(double x1, double y1, double x2, double y2) {
+        try {
+            String nick = ChaosConfigStore.get(this).deviceNickname();
+            JSONObject body = new JSONObject()
+                    .put("src_device_id", nick)
+                    .put("sender_device_id", nick)
+                    .put("action", "drag")
+                    .put("norm_x", x1)
+                    .put("norm_y", y1)
+                    .put("norm_x2", x2)
+                    .put("norm_y2", y2)
+                    .put("duration_ms", 260)
+                    .put("display_id", "display-" + activeDisplayIndex);
+            sendRichInput(body);
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed sending drag input: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void sendScroll(double deltaX, double deltaY) {
+        try {
+            String nick = ChaosConfigStore.get(this).deviceNickname();
+            JSONObject body = new JSONObject()
+                    .put("src_device_id", nick)
+                    .put("sender_device_id", nick)
+                    .put("action", "scroll")
+                    .put("norm_x", cursorNormX)
+                    .put("norm_y", cursorNormY)
+                    .put("delta_x", deltaX)
+                    .put("delta_y", deltaY)
+                    .put("display_id", "display-" + activeDisplayIndex);
+            sendRichInput(body);
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed sending scroll input: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void sendKeyInput(String action, String keycode) {
+        try {
+            String nick = ChaosConfigStore.get(this).deviceNickname();
+            JSONObject body = new JSONObject()
+                    .put("src_device_id", nick)
+                    .put("sender_device_id", nick)
+                    .put("action", action)
+                    .put("keycode", keycode)
+                    .put("ctrl", modCtrl)
+                    .put("alt", modAlt)
+                    .put("shift", modShift)
+                    .put("display_id", "display-" + activeDisplayIndex);
+            sendRichInput(body);
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed sending key input: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void sendRichInput(JSONObject body) {
+        try {
+            JSONObject msg = ChaosRelayService.buildAuthenticatedStreamPayload(
+                    this, "stream.input", targetDeviceId, generationEpoch, body);
             ChaosRelayService.sendStreamMessageAsync(msg);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed sending authenticated stream.input: " + t.getClass().getSimpleName());
+            uiHandler.post(() -> {
+                if (!isFinishing() && !isDestroyed() && statusBannerView != null) {
+                    statusBannerView.setText("Stream input error: " + t.getClass().getSimpleName());
+                }
+            });
         }
     }
 
@@ -241,42 +621,94 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 msg.optString("host_device_id", ""),
                 payload != null ? payload.optString("host_device_id", "") : "");
         final boolean isTargetHost = OwnerPolicy.isMatchingStreamHost(msgHost, targetDeviceId, targetNickname);
-        final String b64 = src.optString("jpeg_base64", src.optString("frame_b64", ""));
+        final String e2eeAlg = src.optString("e2ee_alg", "");
+        final String e2eeCtB64 = src.optString("e2ee_ciphertext_b64", "");
+        final String e2eeNonceB64 = src.optString("e2ee_nonce_b64", "");
+        final String frameState = src.optString("state", "");
+        final boolean isControlStateFrame =
+                "SECURE_SURFACE_PROTECTED".equals(frameState) || "IDLE_LINK_REST".equals(frameState);
 
         if (OwnerPolicy.shouldDecodeStreamFrame(msgType, msgHost, targetDeviceId, targetNickname)
-                && !b64.isEmpty()
-                && b64.length() <= MAX_FRAME_B64_CHARS
-                && decodeInFlight.compareAndSet(false, true)) {
-            try {
-                decodeExec.execute(() -> {
-                    try {
-                        byte[] raw = Base64.decode(b64, Base64.DEFAULT);
-                        BitmapFactory.Options bounds = new BitmapFactory.Options();
-                        bounds.inJustDecodeBounds = true;
-                        BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
-                        int sample = 1;
-                        while (bounds.outWidth / sample > MAX_DECODE_DIM || bounds.outHeight / sample > MAX_DECODE_DIM) {
-                            sample *= 2;
-                        }
-                        BitmapFactory.Options opts = new BitmapFactory.Options();
-                        opts.inSampleSize = sample;
-                        Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
-                        if (bmp != null) {
-                            uiHandler.post(() -> {
-                                if (!isFinishing() && !isDestroyed()) {
-                                    frameView.setImageBitmap(bmp);
-                                } else {
-                                    bmp.recycle();
-                                }
-                            });
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        decodeInFlight.set(false);
+                && !isControlStateFrame) {
+            byte[] decodedNonce = null;
+            if ("AES-256-GCM".equals(e2eeAlg)
+                    && !e2eeNonceB64.isEmpty()
+                    && !e2eeCtB64.isEmpty()
+                    && e2eeCtB64.length() <= MAX_FRAME_B64_CHARS) {
+                try {
+                    byte[] ivCandidate = Base64.decode(e2eeNonceB64, Base64.DEFAULT);
+                    if (ivCandidate != null && ivCandidate.length == 12) {
+                        decodedNonce = ivCandidate;
                     }
-                });
-            } catch (Throwable ignored) {
-                decodeInFlight.set(false);
+                } catch (IllegalArgumentException ignored) {
+                    decodedNonce = null;
+                }
+            }
+            if (decodedNonce == null) {
+                showE2eeError("Stream E2EE error: missing or invalid AES-256-GCM frame.");
+                return;
+            }
+            if (decodeInFlight.compareAndSet(false, true)) {
+                final byte[] iv = decodedNonce;
+                final String frameDisplayId = src.optString("display_id", "display-0");
+                final long frameTsMs = src.optLong("ts_ms", src.optLong("sent_at_ms", 0L));
+                try {
+                    decodeExec.execute(() -> {
+                        try {
+                            byte[] key = ChaosConfigStore.get(LiveScreenMirrorActivity.this).e2eeKeyBytesOrNull();
+                            if (key == null || key.length != 32) {
+                                showE2eeError("Stream E2EE error: master key missing.");
+                                return;
+                            }
+                            byte[] ct = Base64.decode(e2eeCtB64, Base64.DEFAULT);
+                            if (ct == null || ct.length == 0) {
+                                showE2eeError("Stream E2EE error: empty ciphertext.");
+                                return;
+                            }
+                            byte[] aad = ("stream.frame|" + msgHost + "|" + frameDisplayId + "|" + frameTsMs)
+                                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                            cipher.init(
+                                    javax.crypto.Cipher.DECRYPT_MODE,
+                                    new javax.crypto.spec.SecretKeySpec(key, "AES"),
+                                    new javax.crypto.spec.GCMParameterSpec(128, iv));
+                            cipher.updateAAD(aad);
+                            byte[] raw = cipher.doFinal(ct);
+                            BitmapFactory.Options bounds = new BitmapFactory.Options();
+                            bounds.inJustDecodeBounds = true;
+                            BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
+                            int sample = 1;
+                            while (bounds.outWidth / sample > MAX_DECODE_DIM || bounds.outHeight / sample > MAX_DECODE_DIM) {
+                                sample *= 2;
+                            }
+                            BitmapFactory.Options opts = new BitmapFactory.Options();
+                            opts.inSampleSize = sample;
+                            Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+                            if (bmp != null) {
+                                e2eeErrorActive = false;
+                                uiHandler.post(() -> {
+                                    if (!isFinishing() && !isDestroyed()) {
+                                        Bitmap prev = lastRenderedBitmap;
+                                        lastRenderedBitmap = bmp;
+                                        frameView.setImageBitmap(bmp);
+                                        if (prev != null && prev != bmp && !prev.isRecycled()) {
+                                            prev.recycle();
+                                        }
+                                    } else {
+                                        bmp.recycle();
+                                    }
+                                });
+                            }
+                        } catch (Throwable t) {
+                            showE2eeError("Stream E2EE decrypt failed: " + t.getClass().getSimpleName());
+                        } finally {
+                            decodeInFlight.set(false);
+                        }
+                    });
+                } catch (Throwable t) {
+                    decodeInFlight.set(false);
+                    Log.w(LOG_TAG, "Decode dispatch failed: " + t.getClass().getSimpleName());
+                }
             }
         }
 
@@ -305,15 +737,27 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
 
             if ("USER_TAKEOVER_EPOCH_REVOKED".equals(errCode)) {
+                e2eeErrorActive = false;
                 statusBannerView.setText("Control revoked by local user takeover (epoch " + generationEpoch + ").");
             } else if ("SECURE_SURFACE_PROTECTED".equals(state)) {
+                e2eeErrorActive = false;
+                if (frameView != null) {
+                    frameView.setImageBitmap(null);
+                }
+                if (lastRenderedBitmap != null && !lastRenderedBitmap.isRecycled()) {
+                    lastRenderedBitmap.recycle();
+                    lastRenderedBitmap = null;
+                }
                 statusBannerView.setText("Remote window is FLAG_SECURE protected (0 fps).");
                 currentFps = 0;
             } else if ("IDLE_LINK_REST".equals(state)) {
+                e2eeErrorActive = false;
                 statusBannerView.setText("Idle link rest (0 fps).");
                 currentFps = 0;
-            } else if (!state.isEmpty()) {
-                statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") — tap canvas to control.");
+            } else if (!state.isEmpty() && !e2eeErrorActive) {
+                statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") - tap or drag to control.");
+            } else if (!errCode.isEmpty()) {
+                statusBannerView.setText("Stream error: " + errCode);
             }
 
             String latLabel = latencyFromTimestamp ? (lastLatencyMs + "ms") : "--";
@@ -331,9 +775,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private void applyTheme() {
         ThemePalette p = currentPalette();
-        rootLayout.setBackgroundColor(p.bgPage);
-        titleView.setTextColor(p.textPrimary);
-        statusBannerView.setTextColor(p.textSecondary);
+        CaliberComponentKit.Tokens tokens = CaliberComponentKit.tokens(p.dark);
+        rootLayout.setBackgroundColor(tokens.bgL0Page);
+        titleView.setTextColor(tokens.textPrimary);
+        statusBannerView.setTextColor(tokens.textSecondary);
 
         GradientDrawable pillBg = new GradientDrawable();
         pillBg.setColor(p.pillOkBg);
@@ -350,18 +795,37 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
         GradientDrawable canvasBg = new GradientDrawable();
         canvasBg.setColor(p.bgConsole);
-        canvasBg.setCornerRadius(dp(12));
+        canvasBg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(6, 6)));
         canvasBg.setStroke(dp(1), p.border);
         frameView.setBackground(canvasBg);
 
+        for (Button b : neutralButtons) {
+            GradientDrawable nb = new GradientDrawable();
+            nb.setColor(p.btnSecondaryBg);
+            nb.setCornerRadius(dp(8));
+            nb.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);
+            b.setBackground(nb);
+            b.setTextColor(p.btnSecondaryFg);
+        }
+
         GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setColor(p.accentPrimary);
+        btnBg.setColor(tokens.primaryCta);
         btnBg.setCornerRadius(dp(11));
         if (p.dark) {
             btnBg.setStroke(Math.max(1, dp(1)), p.border);
         }
         stopReleaseBtn.setBackground(btnBg);
-        stopReleaseBtn.setTextColor(p.accentOnPrimary);
+        stopReleaseBtn.setTextColor(tokens.onPrimaryCta);
+    }
+
+    private void showE2eeError(String message) {
+        e2eeErrorActive = true;
+        Log.w(LOG_TAG, message);
+        uiHandler.post(() -> {
+            if (!isFinishing() && !isDestroyed() && statusBannerView != null) {
+                statusBannerView.setText(message);
+            }
+        });
     }
 
     private static String nonEmpty(String val, String fallback) {

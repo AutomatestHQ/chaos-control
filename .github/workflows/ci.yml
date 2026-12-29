@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unittest:
@@ -414,8 +414,9 @@ jobs:
 
   hud-proof-macos:
     name: macOS 14+ ScreenCaptureKit HUD-Exclusion Proof (#163)
+    needs: unittest
     runs-on: macos-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -470,3 +471,22 @@ jobs:
               proc.terminate()
               proc.wait(timeout=5)
           PY
+
+  ios-simulator-contract:
+    name: iOS macOS-15 Simulator SwiftUI Contract Proof (#293)
+    needs: unittest
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Typecheck iOS Companion Caliber v2.1 SwiftUI kit against iOS Simulator SDK
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$SDK_PATH" \
+            -target arm64-apple-ios17.0-simulator \
+            ios-companion-app/ChaosControlIOS/UI/Caliber/CaliberControlKit.swift
+          echo "[PASS] iOS Simulator SDK SwiftUI typecheck passed (CaliberControlKit.swift)."

@@ -410,7 +410,8 @@ class RelayV13DeviceManagementTests(unittest.IsolatedAsyncioTestCase):
         code, snap0 = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/devices")
         self.assertEqual(code, 200)
         self.assertTrue(snap0["ok"])
-        self.assertEqual(snap0["relay_version"], "1.3.0")
+        self.assertEqual(snap0["relay_version"], relay.RELAY_VERSION)
+        self.assertEqual(snap0["protocol_version"], "1.3.0")
         mob0, desk0 = snap0["devices"]
         self.assertEqual(mob0["slot"], "mobile")
         self.assertEqual(mob0["nickname"], "phone")

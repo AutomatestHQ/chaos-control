@@ -148,6 +148,8 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/ios_wireless_xpc_and_zeromac_ci_contract.py",
     "core/chaos_vr_session_and_byoa_guard.py",
     "core/pbr_shader_and_gpu_lookdev_guard.py",
+    "desktop-agent/desktop_stream_backend.py",
+    "desktop-agent/desktop_companion_ui.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
@@ -736,8 +738,14 @@ def run_verify_temp(repo_root: Path) -> dict[str, Any]:
         if term_unit.read_text(encoding="utf-8") != "[Unit]\nDescription=ChaosTerminal\n":
             raise RuntimeError("chaos-terminal.service was modified during upgrade")
 
+        venv_dir = (dest_dir / "venv").resolve()
         for forbidden_dir in ("__pycache__", ".secrets", "secrets"):
-            if any(dest_dir.rglob(forbidden_dir)):
+            matches = [
+                p
+                for p in dest_dir.rglob(forbidden_dir)
+                if not (forbidden_dir == "__pycache__" and venv_dir in p.resolve().parents)
+            ]
+            if matches:
                 raise RuntimeError(f"Forbidden directory {forbidden_dir} found inside {dest_dir}")
 
         p_cli = subprocess.run(

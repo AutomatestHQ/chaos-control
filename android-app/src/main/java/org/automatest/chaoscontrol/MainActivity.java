@@ -44,6 +44,8 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.automatest.chaoscontrol.ui.caliber.CaliberComponentKit;
+import org.automatest.chaoscontrol.ui.caliber.CaliberMotionSpec;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -1004,12 +1006,39 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             liveDesktopLastSeenMs = 0L;
         }
         JSONObject fleetObj = resp.optJSONObject("fleet");
-        if (fleetObj != null) {
-            JSONArray fPeers = fleetObj.optJSONArray("peers");
-            JSONArray fConns = fleetObj.optJSONArray("connections");
-            liveFleetPeers = fPeers != null ? fPeers : new JSONArray();
-            liveFleetConnections = fConns != null ? fConns : new JSONArray();
+        JSONArray fPeers = fleetObj != null ? fleetObj.optJSONArray("peers") : null;
+        JSONArray fConns = fleetObj != null ? fleetObj.optJSONArray("connections") : null;
+        if (fPeers != null && fPeers.length() > 0) {
+            liveFleetPeers = fPeers;
+        } else {
+            JSONArray synthPeers = new JSONArray();
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject d = arr.optJSONObject(i);
+                if (d == null) continue;
+                String slot = d.optString("slot", "").trim();
+                if (!"desktop".equals(slot) && !"mobile".equals(slot)) continue;
+                String status = d.optString("status", "");
+                String nick = d.optString("nickname", "").trim();
+                boolean paired = "mobile".equals(slot)
+                        || d.optBoolean("paired", !"unpaired".equals(status) && !nick.isEmpty());
+                if (!paired) continue;
+                String devId = d.optString("device_id", "").trim();
+                if (devId.isEmpty()) devId = nick.isEmpty() ? slot : nick;
+                try {
+                    synthPeers.put(new JSONObject()
+                            .put("device_id", devId)
+                            .put("nickname", nick.isEmpty() ? devId : nick)
+                            .put("platform", d.optString("platform", "desktop".equals(slot) ? "linux" : "android"))
+                            .put("slot", slot)
+                            .put("transport", d.optString("transport", "relay_wss_e2ee"))
+                            .put("online", d.optBoolean("online", false))
+                            .put("disconnected_by_user", d.optBoolean("disconnected_by_user", false)));
+                } catch (Exception ignored) {
+                }
+            }
+            liveFleetPeers = synthPeers;
         }
+        liveFleetConnections = fConns != null ? fConns : new JSONArray();
         renderConnectedDevicesUi();
     }
 
@@ -1092,6 +1121,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void renderDynamicFleetPanel(ThemePalette p) {
         if (fleetPeersContainer == null || fleetConnectionsView == null) return;
         fleetPeersContainer.removeAllViews();
+        final CaliberComponentKit.Tokens caliberTokens = CaliberComponentKit.tokens(p.dark);
+        final int fittsMinPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+        final int animMs = CaliberMotionSpec.frequencyZeroGate(
+                CaliberMotionSpec.MotionContext.PANEL_REVEAL,
+                android.provider.Settings.Global.getFloat(
+                        getContentResolver(),
+                        android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f);
         for (int i = 0; i < liveFleetPeers.length(); i++) {
             JSONObject peer = liveFleetPeers.optJSONObject(i);
             if (peer == null) continue;
@@ -1112,8 +1148,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             blp.topMargin = dp(8);
             box.setLayoutParams(blp);
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(p.bgInput);
-            bg.setCornerRadius(dp(10));
+            bg.setColor(caliberTokens.bgL1Card);
+            bg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
             bg.setStroke(dp(1), hairlineBorder(p));
             box.setBackground(bg);
 
@@ -1125,7 +1161,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             nameTv.setText(nick + "  [" + formatPlatformLabel(plat) + "]");
             nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             nameTv.setTypeface(Typeface.DEFAULT_BOLD);
-            nameTv.setTextColor(p.textPrimary);
+            nameTv.setTextColor(caliberTokens.textPrimary);
             nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView trPill = makePill(transport.contains("wss") ? "WSS" : "HTTP");
@@ -1148,6 +1184,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             Button mirrorBtn = new Button(this);
             mirrorBtn.setText("Mirror & Control");
             mirrorBtn.setAllCaps(false);
+            mirrorBtn.setMinimumHeight(fittsMinPx);
             styleSecondaryButton(mirrorBtn, p);
             mirrorBtn.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1163,6 +1200,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             Button renBtn = new Button(this);
             renBtn.setText("Rename");
             renBtn.setAllCaps(false);
+            renBtn.setMinimumHeight(fittsMinPx);
             styleSecondaryButton(renBtn, p);
             renBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             renBtn.setOnClickListener(v -> showRenameDeviceDialog(devId, slot, nick));
@@ -1170,6 +1208,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             Button discBtn = new Button(this);
             discBtn.setText(disc ? "Reconnect" : "Disconnect");
             discBtn.setAllCaps(false);
+            discBtn.setMinimumHeight(fittsMinPx);
             styleSecondaryButton(discBtn, p);
             discBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             discBtn.setOnClickListener(v -> togglePeerConnectionAsync(devId, slot, disc ? "reconnect" : "disconnect"));
@@ -1178,6 +1217,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             mgmt.addView(discBtn);
             box.addView(mgmt);
 
+            if (animMs > 0) {
+                box.setAlpha(0.92f);
+                box.animate().alpha(1f).setDuration(animMs).start();
+            }
             fleetPeersContainer.addView(box);
         }
 

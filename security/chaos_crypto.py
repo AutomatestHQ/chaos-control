@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import collections
+from collections.abc import Iterable
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -1072,17 +1073,18 @@ def generate_owner_vault(
 
 
 class BoundedReplayCache:
-    """Bounded FIFO nonce ring buffer + per-session monotonic sequence tracker."""
+    """Thread-safe bounded FIFO nonce ring buffer + per-session monotonic sequence tracker."""
 
     def __init__(self, max_entries: int = 4096) -> None:
         if max_entries < 16:
             raise ValueError("max_entries must be >= 16")
         self.max_entries = max_entries
+        self._lock = threading.Lock()
         self._nonce_queue: collections.deque[str] = collections.deque()
         self._nonce_set: set[str] = set()
         self._session_seq: collections.OrderedDict[str, int] = collections.OrderedDict()
 
-    def check(self, nonce_b64: str, session_id: str, seq: int) -> None:
+    def _check_unlocked(self, nonce_b64: str, session_id: str, seq: int) -> None:
         if not nonce_b64:
             raise ChaosSecurityError("REPLAY_DETECTED", "Empty envelope nonce")
         if nonce_b64 in self._nonce_set:
@@ -1096,18 +1098,84 @@ class BoundedReplayCache:
                 f"Non-monotonic sequence {seq} <= {last_seq} for session '{session_id}'",
             )
 
-    def commit(self, nonce_b64: str, session_id: str, seq: int) -> None:
-        self.check(nonce_b64, session_id, seq)
-        if len(self._nonce_queue) >= self.max_entries:
-            oldest = self._nonce_queue.popleft()
-            self._nonce_set.discard(oldest)
-        self._nonce_queue.append(nonce_b64)
-        self._nonce_set.add(nonce_b64)
+    def check(self, nonce_b64: str, session_id: str, seq: int) -> None:
+        with self._lock:
+            self._check_unlocked(nonce_b64, session_id, seq)
 
-        self._session_seq[session_id] = seq
-        self._session_seq.move_to_end(session_id)
-        while len(self._session_seq) > self.max_entries:
-            self._session_seq.popitem(last=False)
+    def commit(self, nonce_b64: str, session_id: str, seq: int) -> None:
+        with self._lock:
+            self._check_unlocked(nonce_b64, session_id, seq)
+            if len(self._nonce_queue) >= self.max_entries:
+                oldest = self._nonce_queue.popleft()
+                self._nonce_set.discard(oldest)
+            self._nonce_queue.append(nonce_b64)
+            self._nonce_set.add(nonce_b64)
+
+            self._session_seq[session_id] = seq
+            self._session_seq.move_to_end(session_id)
+            while len(self._session_seq) > self.max_entries:
+                self._session_seq.popitem(last=False)
+
+    def check_and_record(self, key: str) -> bool:
+        """Atomically record `key` if unseen; return False on replay."""
+        if not isinstance(key, str) or not key:
+            raise ChaosSecurityError("REPLAY_DETECTED", "Empty replay key")
+        with self._lock:
+            if key in self._nonce_set:
+                return False
+            if len(self._nonce_queue) >= self.max_entries:
+                oldest = self._nonce_queue.popleft()
+                self._nonce_set.discard(oldest)
+            self._nonce_queue.append(key)
+            self._nonce_set.add(key)
+            return True
+
+    def contains(self, key: str) -> bool:
+        if not isinstance(key, str) or not key:
+            return False
+        with self._lock:
+            return key in self._nonce_set
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._nonce_set)
+
+
+class TtlStreamPopReplayCache:
+    """Thread-safe TTL-bounded replay cache for stream_pop nonces (never evicts unexpired entries)."""
+
+    def __init__(self, max_entries: int = 4096) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: dict[str, int] = {}
+
+    def check_and_record(self, key: str, *, now_ms: int, ttl_ms: int) -> bool:
+        """Purge only expired entries, reject duplicates, fail closed if full."""
+        if not isinstance(key, str) or not key:
+            raise ChaosSecurityError("STREAM_POP_INVALID", "Empty replay key")
+        if not _is_strict_int(now_ms) or now_ms < 0:
+            raise ChaosSecurityError("STREAM_POP_INVALID", "now_ms must be a non-negative integer")
+        if not _is_strict_int(ttl_ms) or ttl_ms <= 0:
+            raise ChaosSecurityError("STREAM_POP_INVALID", "ttl_ms must be a positive integer")
+        with self._lock:
+            expired = [k for k, exp in self._entries.items() if exp <= now_ms]
+            for k in expired:
+                del self._entries[k]
+            if key in self._entries:
+                raise ChaosSecurityError("STREAM_POP_REPLAYED", "stream_pop challenge_nonce already consumed")
+            if len(self._entries) >= self.max_entries:
+                raise ChaosSecurityError(
+                    "STREAM_POP_REPLAY_CACHE_FULL",
+                    "stream_pop replay cache full; unexpired entries cannot be evicted",
+                )
+            self._entries[key] = now_ms + ttl_ms
+            return True
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._entries)
 
 
 def _check_replay_generic(replay_cache: Any, nonce_b64: str, session_id: str, seq: int, *, commit: bool) -> None:
@@ -4057,3 +4125,417 @@ class DeviceSeqWatermarkStore:
                 )
                 return seq
             return cur
+
+
+# ---------------------------------------------------------------------------
+# Compiled Cryptography Backend Guard
+# ---------------------------------------------------------------------------
+
+
+def require_compiled_cryptography(*, allow_pure_python_test_crypto: bool = False) -> dict[str, Any]:
+    """Fail closed unless the compiled `cryptography` backend is available (or test override set)."""
+    if _HAS_CRYPTOGRAPHY:
+        return {"ok": True, "backend": "cryptography"}
+    if allow_pure_python_test_crypto or os.environ.get("CHAOS_ALLOW_PURE_PYTHON_TEST_CRYPTO") == "1":
+        return {"ok": True, "backend": "stdlib_test"}
+    raise ChaosSecurityError(
+        "CRYPTO_BACKEND_COMPILED_REQUIRED",
+        "Compiled cryptography backend is required for desktop streaming; install cryptography in ~/.local/share/chaos-control/venv or pass --allow-pure-python-test-crypto for CI only.",
+    )
+
+
+# ---------------------------------------------------------------------------
+# PeerStreamCapabilityCert (chaos-peer-stream-cert/v1) + Device-Key PoP
+# ---------------------------------------------------------------------------
+
+PEER_STREAM_CERT_SCHEMA = "chaos-peer-stream-cert/v1"
+STREAM_CAPABILITY_ALLOWED_OPS: frozenset[str] = frozenset({
+    "stream.start",
+    "stream.stop",
+    "stream.frame",
+    "stream.input",
+    "stream.status",
+})
+MAX_PEER_STREAM_CERT_TTL_MS = 30 * 24 * 60 * 60 * 1000
+_STREAM_CERT_MAX_FUTURE_SKEW_MS = 60_000
+
+
+def _canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _decode_p256_spki_der(spki_input: str | bytes) -> bytes:
+    """Accept NIST P-256 SubjectPublicKeyInfo as PEM string, base64 DER string, or raw DER bytes."""
+    if isinstance(spki_input, bytes):
+        der = spki_input
+    elif isinstance(spki_input, str):
+        text = spki_input.strip()
+        if not text:
+            raise ChaosSecurityError("SPKI_INVALID", "SPKI input cannot be empty")
+        if text.startswith(_PEM_PUB_BEGIN):
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if len(lines) < 3 or lines[0] != _PEM_PUB_BEGIN or lines[-1] != _PEM_PUB_END:
+                raise ChaosSecurityError("SPKI_INVALID", "Malformed public key PEM boundaries")
+            if any(ln.startswith("-----") for ln in lines[1:-1]):
+                raise ChaosSecurityError("SPKI_INVALID", "Unexpected extra PEM boundary line")
+            try:
+                der = base64.b64decode("".join(lines[1:-1]), validate=True)
+            except Exception as exc:
+                raise ChaosSecurityError("SPKI_INVALID", f"Invalid base64 in public key PEM: {exc}") from exc
+        else:
+            try:
+                der = _decode_strict_b64(text, "spki_b64", max_len=256)
+            except ValueError as exc:
+                raise ChaosSecurityError("SPKI_INVALID", str(exc)) from exc
+    else:
+        raise ChaosSecurityError("SPKI_INVALID", "SPKI input must be PEM/base64 string or DER bytes")
+    _stdlib_decode_spki_der(der)
+    return der
+
+
+def _validate_stream_host_scope(host_scope: Any) -> str:
+    if not isinstance(host_scope, str):
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "host_scope must be a string")
+    scope = host_scope.strip()
+    if not scope or len(scope) > 128 or any(not (0x21 <= ord(ch) <= 0x7E) for ch in scope):
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "host_scope must be 1..128 printable non-space ASCII chars")
+    return scope
+
+
+def _validate_stream_allowed_ops(allowed_ops: Any) -> list[str]:
+    if isinstance(allowed_ops, (str, bytes)) or not isinstance(allowed_ops, Iterable):
+        raise ChaosSecurityError("STREAM_CERT_SCOPE_FORBIDDEN", "allowed_ops must be a non-empty iterable of stream.* ops")
+    ops: set[str] = set()
+    for item in allowed_ops:
+        if not isinstance(item, str) or item not in STREAM_CAPABILITY_ALLOWED_OPS:
+            raise ChaosSecurityError(
+                "STREAM_CERT_SCOPE_FORBIDDEN",
+                f"Operation {item!r} is forbidden in PeerStreamCapabilityCert",
+            )
+        ops.add(item)
+    if not ops:
+        raise ChaosSecurityError("STREAM_CERT_SCOPE_FORBIDDEN", "allowed_ops cannot be empty")
+    return sorted(ops)
+
+
+def _validate_stream_pop_nonce(nonce: Any) -> str:
+    if not isinstance(nonce, str) or not (16 <= len(nonce) <= 128):
+        raise ChaosSecurityError("STREAM_POP_INVALID", "challenge_nonce must be 16..128 printable non-space ASCII chars")
+    if any(not (0x21 <= ord(ch) <= 0x7E) for ch in nonce):
+        raise ChaosSecurityError("STREAM_POP_INVALID", "challenge_nonce must contain only printable non-space ASCII chars")
+    return nonce
+
+
+def _validate_stream_target_host(target_host: Any) -> str:
+    if (
+        not isinstance(target_host, str)
+        or not (1 <= len(target_host) <= 128)
+        or any(not (0x21 <= ord(ch) <= 0x7E) for ch in target_host)
+    ):
+        raise ChaosSecurityError(
+            "STREAM_POP_INVALID",
+            "target_host must be 1..128 printable non-whitespace ASCII chars",
+        )
+    return target_host
+
+
+def issue_peer_stream_cert(
+    *,
+    owner_priv_pem: str,
+    owner_spki_pem: str,
+    viewer_device_spki_pem: str,
+    host_scope: str = "*",
+    allowed_ops: Iterable[str] = STREAM_CAPABILITY_ALLOWED_OPS,
+    ttl_ms: int = 7 * 24 * 60 * 60 * 1000,
+    cert_epoch: int = 1,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Issue an owner-signed PeerStreamCapabilityCert (chaos-peer-stream-cert/v1) scoped strictly to stream.* ops."""
+    ops_sorted = _validate_stream_allowed_ops(allowed_ops)
+    if not _is_strict_int(ttl_ms) or ttl_ms <= 0 or ttl_ms > MAX_PEER_STREAM_CERT_TTL_MS:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", f"ttl_ms must be in (0, {MAX_PEER_STREAM_CERT_TTL_MS}]")
+    if not _is_strict_int(cert_epoch) or cert_epoch < 1:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "cert_epoch must be a positive integer >= 1")
+    scope = _validate_stream_host_scope(host_scope)
+    if now_ms is None:
+        issued_at_ms = int(time.time() * 1000)
+    elif _is_strict_int(now_ms) and now_ms >= 0:
+        issued_at_ms = now_ms
+    else:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "now_ms must be a non-negative integer")
+    owner_der = _decode_p256_spki_der(owner_spki_pem)
+    viewer_der = _decode_p256_spki_der(viewer_device_spki_pem)
+    owner_spki_sha256 = hashlib.sha256(owner_der).hexdigest()
+    viewer_device_spki_sha256 = hashlib.sha256(viewer_der).hexdigest()
+    claims: dict[str, Any] = {
+        "allowed_ops": ops_sorted,
+        "cert_epoch": cert_epoch,
+        "expires_at_ms": issued_at_ms + ttl_ms,
+        "host_scope": scope,
+        "issued_at_ms": issued_at_ms,
+        "owner_spki_sha256": owner_spki_sha256,
+        "schema": PEER_STREAM_CERT_SCHEMA,
+        "viewer_device_spki_sha256": viewer_device_spki_sha256,
+    }
+    sig_der = ecdsa_p256_sign(owner_priv_pem, _canonical_json_bytes(claims))
+    return {
+        **claims,
+        "signature_b64": base64.b64encode(sig_der).decode("ascii"),
+    }
+
+
+def sign_stream_pop(
+    *,
+    viewer_priv_pem: str,
+    viewer_device_spki_pem: str,
+    cmd: str,
+    target_host: str,
+    generation_epoch: int = 1,
+    challenge_nonce: str | None = None,
+    ts_ms: int | None = None,
+) -> dict[str, Any]:
+    """Sign a fresh ECDSA P-256 device-key proof-of-possession (stream_pop) for a stream.* command."""
+    if not isinstance(cmd, str) or cmd not in STREAM_CAPABILITY_ALLOWED_OPS:
+        raise ChaosSecurityError("STREAM_CERT_SCOPE_FORBIDDEN", f"Command {cmd!r} is outside stream.* capability scope")
+    if not _is_strict_int(generation_epoch) or generation_epoch < 1:
+        raise ChaosSecurityError("STREAM_POP_INVALID", "generation_epoch must be a positive integer >= 1")
+    clean_host = _validate_stream_target_host(target_host)
+    nonce = secrets.token_urlsafe(24) if challenge_nonce is None else _validate_stream_pop_nonce(challenge_nonce)
+    if ts_ms is None:
+        eff_ts_ms = int(time.time() * 1000)
+    elif _is_strict_int(ts_ms) and ts_ms >= 0:
+        eff_ts_ms = ts_ms
+    else:
+        raise ChaosSecurityError("STREAM_POP_INVALID", "ts_ms must be a non-negative integer")
+    viewer_der = _decode_p256_spki_der(viewer_device_spki_pem)
+    claims: dict[str, Any] = {
+        "challenge_nonce": nonce,
+        "cmd": cmd,
+        "generation_epoch": generation_epoch,
+        "target_host": clean_host,
+        "ts_ms": eff_ts_ms,
+        "viewer_device_spki_b64": base64.b64encode(viewer_der).decode("ascii"),
+    }
+    sig_der = ecdsa_p256_sign(viewer_priv_pem, _canonical_json_bytes(claims))
+    return {
+        **claims,
+        "pop_sig_b64": base64.b64encode(sig_der).decode("ascii"),
+    }
+
+
+def verify_peer_stream_cert(
+    cert: dict[str, Any],
+    *,
+    owner_spki_pem: str,
+    revoked_spkis: Iterable[str] = (),
+    min_cert_epoch: int = 1,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Fail-closed verification of a PeerStreamCapabilityCert against pinned owner SPKI and revocation controls."""
+    if not isinstance(cert, dict):
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "cert must be a JSON object")
+    if cert.get("schema") != PEER_STREAM_CERT_SCHEMA:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", f"Expected schema {PEER_STREAM_CERT_SCHEMA!r}")
+    if not _is_strict_int(min_cert_epoch) or min_cert_epoch < 1:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "min_cert_epoch must be a positive integer >= 1")
+    eff_now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if not _is_strict_int(eff_now_ms) or eff_now_ms < 0:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "now_ms must be a non-negative integer")
+
+    cert_epoch = cert.get("cert_epoch")
+    issued_at_ms = cert.get("issued_at_ms")
+    expires_at_ms = cert.get("expires_at_ms")
+    if not _is_strict_int(cert_epoch) or not _is_strict_int(issued_at_ms) or not _is_strict_int(expires_at_ms):
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "cert_epoch, issued_at_ms, and expires_at_ms must be strict integers")
+    if cert_epoch < 1 or cert_epoch < min_cert_epoch:
+        raise ChaosSecurityError("STREAM_CERT_EPOCH_REVOKED", f"cert_epoch {cert_epoch} < min_cert_epoch {min_cert_epoch}")
+
+    owner_der = _decode_p256_spki_der(owner_spki_pem)
+    expected_owner_sha = hashlib.sha256(owner_der).hexdigest()
+    owner_sha = cert.get("owner_spki_sha256")
+    if not _is_hex64(owner_sha) or not hmac.compare_digest(owner_sha, expected_owner_sha):
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "owner_spki_sha256 does not match pinned owner SPKI")
+
+    viewer_sha = cert.get("viewer_device_spki_sha256")
+    if not _is_hex64(viewer_sha):
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "viewer_device_spki_sha256 must be 64 lowercase hex chars")
+
+    rev_norm: set[str] = set()
+    for item in revoked_spkis:
+        if not isinstance(item, str):
+            raise ChaosSecurityError("SPKI_INVALID", "revoked_spkis entries must be strings")
+        pin = item.strip().lower()
+        if not pin:
+            continue
+        if not _is_hex64(pin):
+            raise ChaosSecurityError("SPKI_INVALID", "revoked_spkis contains invalid non-64-hex SPKI pin")
+        rev_norm.add(pin)
+    if viewer_sha in rev_norm:
+        raise ChaosSecurityError("STREAM_CERT_REVOKED", "viewer_device_spki_sha256 is revoked")
+
+    ops_raw = cert.get("allowed_ops")
+    if not isinstance(ops_raw, list):
+        raise ChaosSecurityError("STREAM_CERT_SCOPE_FORBIDDEN", "allowed_ops must be a list of stream.* ops")
+    ops_sorted = _validate_stream_allowed_ops(ops_raw)
+    scope = _validate_stream_host_scope(cert.get("host_scope"))
+
+    if issued_at_ms > eff_now_ms + _STREAM_CERT_MAX_FUTURE_SKEW_MS:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "cert issued_at_ms exceeds future clock-skew bound")
+    if eff_now_ms > expires_at_ms:
+        raise ChaosSecurityError("STREAM_CERT_EXPIRED", "PeerStreamCapabilityCert has expired")
+    ttl = expires_at_ms - issued_at_ms
+    if ttl <= 0 or ttl > MAX_PEER_STREAM_CERT_TTL_MS:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", f"cert TTL {ttl}ms out of (0, {MAX_PEER_STREAM_CERT_TTL_MS}]")
+
+    try:
+        sig_der = _decode_strict_b64(cert.get("signature_b64"), "signature_b64", max_len=256)
+    except ValueError as exc:
+        raise ChaosSecurityError("STREAM_CERT_INVALID", f"Malformed signature_b64: {exc}") from exc
+
+    claims: dict[str, Any] = {
+        "allowed_ops": ops_sorted,
+        "cert_epoch": cert_epoch,
+        "expires_at_ms": expires_at_ms,
+        "host_scope": scope,
+        "issued_at_ms": issued_at_ms,
+        "owner_spki_sha256": owner_sha,
+        "schema": PEER_STREAM_CERT_SCHEMA,
+        "viewer_device_spki_sha256": viewer_sha,
+    }
+    if not ecdsa_p256_verify(owner_der, _canonical_json_bytes(claims), sig_der):
+        raise ChaosSecurityError("STREAM_CERT_INVALID", "Owner ECDSA P-256 certificate signature invalid")
+    return {"ok": True, **claims}
+
+
+def verify_peer_stream_auth(
+    *,
+    cert: dict[str, Any],
+    pop: dict[str, Any],
+    owner_spki_pem: str,
+    expected_cmd: str,
+    expected_host: str = "",
+    revoked_spkis: Iterable[str] = (),
+    min_cert_epoch: int = 1,
+    replay_cache: TtlStreamPopReplayCache | BoundedReplayCache | Any = None,
+    now_ms: int | None = None,
+    max_skew_ms: int = 120_000,
+) -> dict[str, Any]:
+    """Verify PeerStreamCapabilityCert + fresh device-key stream_pop strictly for stream.* commands."""
+    if not isinstance(expected_cmd, str) or expected_cmd not in STREAM_CAPABILITY_ALLOWED_OPS:
+        raise ChaosSecurityError(
+            "STREAM_CERT_SCOPE_FORBIDDEN",
+            f"PeerStreamCapabilityCert is never valid for command {expected_cmd!r}",
+        )
+    if not _is_strict_int(max_skew_ms) or max_skew_ms <= 0:
+        raise ChaosSecurityError("STREAM_POP_INVALID", "max_skew_ms must be a positive integer")
+    eff_now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if not _is_strict_int(eff_now_ms) or eff_now_ms < 0:
+        raise ChaosSecurityError("STREAM_POP_INVALID", "now_ms must be a non-negative integer")
+
+    verified_cert = verify_peer_stream_cert(
+        cert,
+        owner_spki_pem=owner_spki_pem,
+        revoked_spkis=revoked_spkis,
+        min_cert_epoch=min_cert_epoch,
+        now_ms=eff_now_ms,
+    )
+    if expected_cmd not in verified_cert["allowed_ops"]:
+        raise ChaosSecurityError(
+            "STREAM_CERT_SCOPE_FORBIDDEN",
+            f"Command {expected_cmd!r} is not permitted by certificate allowed_ops",
+        )
+    cert_scope = str(verified_cert["host_scope"])
+    clean_expected_host = expected_host.strip() if isinstance(expected_host, str) else ""
+    if cert_scope != "*" and clean_expected_host and not hmac.compare_digest(clean_expected_host, cert_scope):
+        raise ChaosSecurityError(
+            "STREAM_CERT_SCOPE_FORBIDDEN",
+            f"Target host {clean_expected_host!r} outside certificate host_scope {cert_scope!r}",
+        )
+
+    if not isinstance(pop, dict):
+        raise ChaosSecurityError("STREAM_POP_INVALID", "stream_pop must be a JSON object")
+    pop_cmd = pop.get("cmd")
+    if not isinstance(pop_cmd, str) or pop_cmd not in STREAM_CAPABILITY_ALLOWED_OPS:
+        raise ChaosSecurityError("STREAM_CERT_SCOPE_FORBIDDEN", f"stream_pop cmd {pop_cmd!r} is forbidden")
+    if pop_cmd != expected_cmd:
+        raise ChaosSecurityError("STREAM_POP_INVALID", f"stream_pop cmd {pop_cmd!r} does not match {expected_cmd!r}")
+
+    pop_host = _validate_stream_target_host(pop.get("target_host"))
+    if clean_expected_host and not hmac.compare_digest(pop_host, clean_expected_host):
+        raise ChaosSecurityError("STREAM_POP_INVALID", "stream_pop target_host does not match expected_host")
+    if cert_scope != "*" and not hmac.compare_digest(pop_host, cert_scope):
+        raise ChaosSecurityError("STREAM_CERT_SCOPE_FORBIDDEN", "stream_pop target_host outside certificate host_scope")
+
+    gen_epoch = pop.get("generation_epoch")
+    if not _is_strict_int(gen_epoch) or gen_epoch < 1:
+        raise ChaosSecurityError("STREAM_POP_INVALID", "stream_pop generation_epoch must be a positive integer >= 1")
+
+    ts_ms = pop.get("ts_ms")
+    if not _is_strict_int(ts_ms) or ts_ms < 0:
+        raise ChaosSecurityError("STREAM_POP_INVALID", "stream_pop ts_ms must be a non-negative integer")
+    if abs(eff_now_ms - ts_ms) > max_skew_ms:
+        raise ChaosSecurityError("STREAM_POP_EXPIRED", "stream_pop ts_ms exceeds allowed clock skew")
+
+    nonce = _validate_stream_pop_nonce(pop.get("challenge_nonce"))
+    viewer_spki_b64 = pop.get("viewer_device_spki_b64")
+    try:
+        viewer_der = _decode_strict_b64(viewer_spki_b64, "viewer_device_spki_b64", max_len=256)
+        _stdlib_decode_spki_der(viewer_der)
+    except (ValueError, ChaosSecurityError) as exc:
+        raise ChaosSecurityError("STREAM_POP_INVALID", f"Malformed viewer_device_spki_b64: {exc}") from exc
+    viewer_sha = hashlib.sha256(viewer_der).hexdigest()
+    if not hmac.compare_digest(viewer_sha, verified_cert["viewer_device_spki_sha256"]):
+        raise ChaosSecurityError("STREAM_POP_SPKI_MISMATCH", "stream_pop device key does not match certificate")
+
+    try:
+        pop_sig_der = _decode_strict_b64(pop.get("pop_sig_b64"), "pop_sig_b64", max_len=256)
+    except ValueError as exc:
+        raise ChaosSecurityError("STREAM_POP_INVALID", f"Malformed pop_sig_b64: {exc}") from exc
+
+    pop_claims: dict[str, Any] = {
+        "challenge_nonce": nonce,
+        "cmd": pop_cmd,
+        "generation_epoch": gen_epoch,
+        "target_host": pop_host,
+        "ts_ms": ts_ms,
+        "viewer_device_spki_b64": viewer_spki_b64,
+    }
+    if not ecdsa_p256_verify(viewer_der, _canonical_json_bytes(pop_claims), pop_sig_der):
+        raise ChaosSecurityError("STREAM_POP_INVALID", "Device-key ECDSA P-256 PoP signature invalid")
+
+    if replay_cache is not None:
+        replay_key = f"stream_pop:{viewer_sha}:{nonce}"
+        if isinstance(replay_cache, TtlStreamPopReplayCache):
+            replay_cache.check_and_record(replay_key, now_ms=eff_now_ms, ttl_ms=max_skew_ms * 2)
+        elif callable(getattr(replay_cache, "record_with_ttl", None)):
+            if replay_cache.record_with_ttl(replay_key, now_ms=eff_now_ms, ttl_ms=max_skew_ms * 2) is False:
+                raise ChaosSecurityError("STREAM_POP_REPLAYED", "stream_pop challenge_nonce already consumed")
+        elif isinstance(replay_cache, BoundedReplayCache):
+            if not replay_cache.check_and_record(replay_key):
+                raise ChaosSecurityError("STREAM_POP_REPLAYED", "stream_pop challenge_nonce already consumed")
+        elif isinstance(replay_cache, set):
+            if replay_key in replay_cache:
+                raise ChaosSecurityError("STREAM_POP_REPLAYED", "stream_pop challenge_nonce already consumed")
+            replay_cache.add(replay_key)
+        else:
+            try:
+                _check_replay_generic(replay_cache, replay_key, "stream_pop", gen_epoch, commit=True)
+            except ChaosSecurityError as exc:
+                raise ChaosSecurityError("STREAM_POP_REPLAYED", str(exc)) from exc
+
+    return {
+        "ok": True,
+        "viewer_device_spki_sha256": viewer_sha,
+        "cert_epoch": verified_cert["cert_epoch"],
+        "host_scope": cert_scope,
+        "cmd": expected_cmd,
+        "auth_mode": "peer_stream_cert_pop",
+    }

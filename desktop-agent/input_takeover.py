@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any, Callable
 
@@ -10,12 +11,17 @@ from security.chaos_crypto import GenerationEpochGuard
 CALM_WINDOW_MS = 300
 DOUBLE_ESC_MS = 350
 RELEASE_BUDGET_MS = 12
+MAX_TAKEOVER_EVENTS = 256
 _TAKEOVER_EVENTS: list[dict[str, str]] = []
+_TAKEOVER_EVENTS_LOCK = threading.Lock()
 
 
 def emit_takeover_event(event: str) -> dict[str, str]:
     rec = {"event": str(event)}
-    _TAKEOVER_EVENTS.append(rec)
+    with _TAKEOVER_EVENTS_LOCK:
+        _TAKEOVER_EVENTS.append(rec)
+        if len(_TAKEOVER_EVENTS) > MAX_TAKEOVER_EVENTS:
+            del _TAKEOVER_EVENTS[:-MAX_TAKEOVER_EVENTS]
     return rec
 
 

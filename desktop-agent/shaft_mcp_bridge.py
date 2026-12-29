@@ -1931,6 +1931,7 @@ class BaseDesktopUiAdapter:
                 raw = _default_subprocess_runner(
                     argv,
                     stdin_text=payload_json,
+                    env_extra=_discover_linux_display_env() if self.platform_name == "linux" else None,
                     extra_scrub_env=self._extra_scrub_env,
                 )
         except FileNotFoundError as exc:
@@ -2292,6 +2293,13 @@ class BaseDesktopUiAdapter:
             }
         )
         live_ok = True if self._runner is not None else (host_match and not missing and self._probe_live_runtime_ready())
+        display_extra = _discover_linux_display_env() if self.platform_name == "linux" else {}
+        has_display = bool(
+            os.environ.get("DISPLAY")
+            or os.environ.get("WAYLAND_DISPLAY")
+            or display_extra.get("DISPLAY")
+            or display_extra.get("WAYLAND_DISPLAY")
+        )
         if self._runner is not None:
             ui_bg_ready = bool(host_match and not missing)
             fg_ready = bool(host_match and not missing)
@@ -2299,12 +2307,16 @@ class BaseDesktopUiAdapter:
         else:
             ui_bg_ready = bool(live_ok and "act_background" in self._supported_ops)
             if self.platform_name == "linux":
-                ui_bg_ready = ui_bg_ready and bool(wayland_probe["dbus_portal_available"] or runtime["xvfb_available"])
+                ui_bg_ready = ui_bg_ready and bool(
+                    wayland_probe["dbus_portal_available"]
+                    or runtime["xvfb_available"]
+                    or bool(display_extra.get("DISPLAY") or os.environ.get("DISPLAY"))
+                )
             fg_ready = bool(live_ok and "focus_window" in self._supported_ops)
             guide_ready = bool(
                 live_ok
                 and "guide_annotate" in self._supported_ops
-                and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or self.platform_name != "linux")
+                and (has_display or self.platform_name != "linux")
             )
         browser_ready = bool(runtime["browser_engine_ready"])
         return {
@@ -2340,8 +2352,10 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
 
     def _probe_live_runtime_ready(self) -> bool:
         try:
+            display_extra = _discover_linux_display_env()
             res = _default_subprocess_runner(
                 ["python3", "-I", "-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"],
+                env_extra=display_extra or None,
                 timeout_s=3.0,
                 extra_scrub_env=self._extra_scrub_env,
             )
@@ -3089,6 +3103,8 @@ class BrowserSessionManager:
                 except Exception as exc:
                     verdict = dict(verdict, close_error=type(exc).__name__)
             self.worker_guard_events.append(verdict)
+            if len(self.worker_guard_events) > 512:
+                del self.worker_guard_events[:-512]
 
         def _attach_page_cdp_guard(pg: Any) -> Any:
             cdp = self._context.new_cdp_session(pg)

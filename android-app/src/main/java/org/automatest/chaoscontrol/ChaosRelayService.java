@@ -13,6 +13,9 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -21,7 +24,15 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.spec.ECGenParameterSpec;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -52,14 +63,244 @@ public final class ChaosRelayService extends Service {
         void onStreamMessage(JSONObject msg);
     }
 
+    private static final String LOG_TAG = "ChaosRelayService";
+    private static final String KEY_PEER_STREAM_CERT_JSON = "peer_stream_cert_json";
+    private static final SecureRandom STREAM_NONCE_RNG = new SecureRandom();
     private static volatile StreamListener activeStreamListener = null;
     private static volatile Rfc6455TlsWebSocket activeSocketRef = null;
     private volatile String activeRelayDeviceId = "";
     private static final Object STREAM_TX_LOCK = new Object();
     private static ExecutorService streamTxExec = null;
+    private static final Object STREAM_KEY_LOCK = new Object();
+    private static volatile KeyPair cachedStreamKeyPair = null;
+
+    private final Object streamPumpLock = new Object();
+    private ScheduledExecutorService streamPumpExec = null;
+    private ScheduledFuture<?> streamPumpFuture = null;
+    private volatile String streamPumpLastFrameHash = "";
+    private volatile boolean streamPumpSecureNoticeSent = false;
 
     static void setStreamListener(StreamListener listener) {
         activeStreamListener = listener;
+    }
+
+    static KeyPair getOrCreateDeviceStreamKeyPair() {
+        synchronized (STREAM_KEY_LOCK) {
+            if (cachedStreamKeyPair != null) {
+                return cachedStreamKeyPair;
+            }
+            try {
+                ChaosEnvelopeVerifier.ensureDeviceHardwareKey(ChaosEnvelopeVerifier.KEYSTORE_ALIAS_DEVICE_EC);
+                KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+                ks.load(null);
+                java.security.Key key = ks.getKey(ChaosEnvelopeVerifier.KEYSTORE_ALIAS_DEVICE_EC, null);
+                Certificate cert = ks.getCertificate(ChaosEnvelopeVerifier.KEYSTORE_ALIAS_DEVICE_EC);
+                if (key instanceof PrivateKey && cert != null && cert.getPublicKey() != null) {
+                    cachedStreamKeyPair = new KeyPair(cert.getPublicKey(), (PrivateKey) key);
+                    return cachedStreamKeyPair;
+                }
+            } catch (Throwable t) {
+                Log.w(LOG_TAG, "AndroidKeyStore stream key unavailable, using ephemeral P-256: "
+                        + t.getClass().getSimpleName());
+            }
+            try {
+                KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+                kpg.initialize(new ECGenParameterSpec("secp256r1"));
+                cachedStreamKeyPair = kpg.generateKeyPair();
+                return cachedStreamKeyPair;
+            } catch (Exception e) {
+                throw new IllegalStateException("EC P-256 KeyPair generation failed", e);
+            }
+        }
+    }
+
+    static JSONObject getStoredPeerStreamCert(Context ctx) {
+        if (ctx == null) {
+            return null;
+        }
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext()
+                    .getSharedPreferences("chaos_control_prefs", Context.MODE_PRIVATE);
+            String raw = prefs.getString(KEY_PEER_STREAM_CERT_JSON, "");
+            if (raw == null || raw.trim().isEmpty()) {
+                return null;
+            }
+            return new JSONObject(raw.trim());
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed reading stored peer_stream_cert: " + t.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    static JSONObject buildAuthenticatedStreamPayload(
+            Context ctx,
+            String cmd,
+            String targetHost,
+            long generationEpoch,
+            JSONObject body
+    ) throws Exception {
+        JSONObject cert = getStoredPeerStreamCert(ctx);
+        KeyPair kp = getOrCreateDeviceStreamKeyPair();
+        byte[] spkiDer = kp.getPublic().getEncoded();
+        byte[] nonceBytes = new byte[16];
+        STREAM_NONCE_RNG.nextBytes(nonceBytes);
+        String nonceHex = ChaosEnvelopeVerifier.sha256Hex(nonceBytes).substring(0, 32);
+        return ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
+                cert, kp.getPrivate(), spkiDer, cmd, targetHost, generationEpoch,
+                nonceHex, System.currentTimeMillis(), body);
+    }
+
+    private String resolvePinnedOwnerSpkiB64() {
+        String sealed = SealedConfig.OWNER_ECDSA_SPKI_B64;
+        if (sealed != null && !sealed.trim().isEmpty() && !sealed.contains("REPLACE_WITH_")) {
+            return sealed.trim();
+        }
+        try {
+            SharedPreferences prefs = getApplicationContext()
+                    .getSharedPreferences("chaos_control_prefs", Context.MODE_PRIVATE);
+            String stored = prefs.getString(ChaosConfigStore.KEY_SEALED_OWNER_SPKI_B64, "");
+            return stored == null ? "" : stored.trim();
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed reading owner SPKI from prefs: " + t.getClass().getSimpleName());
+            return "";
+        }
+    }
+
+    private void startStreamFramePump(
+            final ShizukuBridgeManager mgr,
+            final ChaosConfigStore cfg,
+            final String replySrcId,
+            final String dstViewerId,
+            final String hostTarget,
+            final int requestedFps,
+            final String screen,
+            final int displayId,
+            final int maxWidth,
+            final int quality
+    ) {
+        final int boundedFps = Math.max(1, Math.min(30, requestedFps));
+        final long periodMs = Math.max(33L, Math.round(1000.0 / boundedFps));
+        stopStreamFramePump();
+        synchronized (streamPumpLock) {
+            streamPumpLastFrameHash = "";
+            streamPumpSecureNoticeSent = false;
+            if (streamPumpExec == null || streamPumpExec.isShutdown() || streamPumpExec.isTerminated()) {
+                streamPumpExec = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "chaoscontrol-stream-pump");
+                    t.setDaemon(true);
+                    return t;
+                });
+            }
+            streamPumpFuture = streamPumpExec.scheduleAtFixedRate(() -> {
+                try {
+                    if (activeSocketRef == null) {
+                        stopStreamFramePump();
+                        return;
+                    }
+                    JSONObject frameReq = new JSONObject()
+                            .put("cmd", "stream.frame")
+                            .put("screen", screen)
+                            .put("display_id", displayId)
+                            .put("max_width", maxWidth)
+                            .put("quality", quality)
+                            .put("viewer_visible", true)
+                            .put("owner_allow_main_display", cfg.allowMainDisplay())
+                            .put("owner_paused", cfg.isPaused())
+                            .put("owner_blocked_packages", new JSONArray(cfg.blockedPackages()));
+                    JSONObject res = mgr.executeRpc(frameReq);
+                    if (res == null) {
+                        return;
+                    }
+                    String st = res.optString("state", "");
+                    if ("IDLE_LINK_REST".equals(st)) {
+                        stopStreamFramePump();
+                        return;
+                    }
+                    if ("SECURE_SURFACE_PROTECTED".equals(st)) {
+                        if (!streamPumpSecureNoticeSent) {
+                            streamPumpSecureNoticeSent = true;
+                            JSONObject secStatus = new JSONObject()
+                                    .put("type", "stream.status")
+                                    .put("src_device_id", replySrcId)
+                                    .put("dst_device_id", dstViewerId)
+                                    .put("host_device_id", hostTarget)
+                                    .put("payload", res);
+                            sendStreamMessageAsync(secStatus);
+                        }
+                        return;
+                    }
+                    streamPumpSecureNoticeSent = false;
+                    String b64 = res.optString("jpeg_base64", res.optString("frame_b64", ""));
+                    if (b64.isEmpty()) {
+                        return;
+                    }
+                    String frameHash = ChaosEnvelopeVerifier.sha256Hex(b64.getBytes(StandardCharsets.UTF_8));
+                    if (frameHash.equals(streamPumpLastFrameHash)) {
+                        return; // 0-fps idle dedup
+                    }
+                    streamPumpLastFrameHash = frameHash;
+                    long tsMs = System.currentTimeMillis();
+                    byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
+                    if (e2eeKey == null || e2eeKey.length != 32) {
+                        Log.w(LOG_TAG, "Skipping stream.frame: E2EE master key unavailable (Blind Relay forbids plaintext)");
+                        return;
+                    }
+                    byte[] rawFrame = java.util.Base64.getDecoder().decode(b64);
+                    byte[] iv = new byte[12];
+                    STREAM_NONCE_RNG.nextBytes(iv);
+                    String dispLabel = displayId >= 0 ? ("display-" + displayId) : "display-0";
+                    byte[] aad = ("stream.frame|" + replySrcId + "|" + dispLabel + "|" + tsMs)
+                            .getBytes(StandardCharsets.UTF_8);
+                    javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                    cipher.init(
+                            javax.crypto.Cipher.ENCRYPT_MODE,
+                            new javax.crypto.spec.SecretKeySpec(e2eeKey, "AES"),
+                            new javax.crypto.spec.GCMParameterSpec(128, iv));
+                    cipher.updateAAD(aad);
+                    byte[] ctAndTag = cipher.doFinal(rawFrame);
+                    res.remove("jpeg_base64");
+                    res.remove("frame_b64");
+                    res.remove("image_b64");
+                    res.put("e2ee_alg", "AES-256-GCM");
+                    res.put("e2ee_nonce_b64", java.util.Base64.getEncoder().encodeToString(iv));
+                    res.put("e2ee_ciphertext_b64", java.util.Base64.getEncoder().encodeToString(ctAndTag));
+                    res.put("display_id", dispLabel);
+                    res.put("target_fps", boundedFps);
+                    res.put("ts_ms", tsMs);
+                    res.put("sent_at_ms", tsMs);
+                    JSONObject frameMsg = new JSONObject()
+                            .put("type", "stream.frame")
+                            .put("src_device_id", replySrcId)
+                            .put("dst_device_id", dstViewerId)
+                            .put("host_device_id", replySrcId)
+                            .put("payload", res);
+                    sendStreamMessageAsync(frameMsg);
+                } catch (Throwable t) {
+                    Log.w(LOG_TAG, "Stream frame pump tick failed: " + t.getClass().getSimpleName());
+                }
+            }, 0L, periodMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void stopStreamFramePump() {
+        synchronized (streamPumpLock) {
+            if (streamPumpFuture != null) {
+                streamPumpFuture.cancel(true);
+                streamPumpFuture = null;
+            }
+            streamPumpLastFrameHash = "";
+            streamPumpSecureNoticeSent = false;
+        }
+    }
+
+    private void shutdownStreamFramePump() {
+        synchronized (streamPumpLock) {
+            stopStreamFramePump();
+            if (streamPumpExec != null) {
+                streamPumpExec.shutdownNow();
+                streamPumpExec = null;
+            }
+        }
     }
 
     private static ExecutorService getOrCreateStreamTxExecutor() {
@@ -395,6 +636,7 @@ public final class ChaosRelayService extends Service {
                     if (activeSocketRef == createdWs) {
                         activeSocketRef = null;
                         activeRelayDeviceId = "";
+                        stopStreamFramePump();
                     }
                     screenWakePolicy.onDisconnect();
                     if (pinger != null) pinger.cancel(true);
@@ -531,19 +773,95 @@ public final class ChaosRelayService extends Service {
                         final String replyHostTarget = hostTarget;
                         final String replySrcId = !activeRelayDeviceId.isEmpty() ? activeRelayDeviceId : localNick;
                         rpcPool.execute(() -> {
+                            final String viewerSrcId = streamMsg.optString("src_device_id", "");
                             try {
-                                JSONObject payloadToVerify = streamMsg.has("chaos_envelope_v3")
-                                        ? streamMsg
-                                        : new JSONObject(streamMsg.toString()).put("cmd", type);
-                                JSONObject res = dispatchAuthenticatedPayload(mgr, payloadToVerify);
+                                JSONObject res;
+                                JSONObject cleanStreamMsg = new JSONObject(streamMsg.toString());
+                                stripUntrustedOriginFlags(cleanStreamMsg);
+                                cleanStreamMsg.put("remote_origin", true);
+                                JSONObject peerCert = cleanStreamMsg.optJSONObject("peer_stream_cert");
+                                JSONObject streamPop = cleanStreamMsg.optJSONObject("stream_pop");
+                                if (peerCert != null || streamPop != null) {
+                                    String verifiedViewerSha = ChaosEnvelopeVerifier.verifyPeerStreamAuth(
+                                            peerCert,
+                                            streamPop,
+                                            resolvePinnedOwnerSpkiB64(),
+                                            type,
+                                            replyHostTarget,
+                                            cfg.revokedSpkis(),
+                                            cfg.minStreamCertEpoch(),
+                                            System.currentTimeMillis());
+                                    cleanStreamMsg.put("peer_stream_viewer_spki_sha256", verifiedViewerSha);
+                                    JSONObject verifiedReq = new JSONObject(cleanStreamMsg.toString());
+                                    verifiedReq.put("cmd", type);
+                                    verifiedReq.put("peer_stream_auth_verified", true);
+                                    verifiedReq.put("peer_stream_viewer_spki_sha256", verifiedViewerSha);
+                                    verifiedReq.put("owner_allow_main_display", cfg.allowMainDisplay());
+                                    verifiedReq.put("owner_paused", cfg.isPaused());
+                                    verifiedReq.put("owner_blocked_packages", new JSONArray(cfg.blockedPackages()));
+                                    res = mgr.executeRpc(verifiedReq);
+                                } else {
+                                    if ("stream.stop".equals(type)
+                                            && cleanStreamMsg.optBoolean("takeover", false)
+                                            && !cleanStreamMsg.has("chaos_envelope_v3")
+                                            && !cleanStreamMsg.has("chaos_envelope_v2")
+                                            && cleanStreamMsg.optJSONObject("campaign_lease") == null) {
+                                        throw new SecurityException(
+                                                "ERR_TAKEOVER_UNAUTHORIZED: unauthenticated remote stream.stop takeover rejected");
+                                    }
+                                    JSONObject payloadToVerify = cleanStreamMsg.has("chaos_envelope_v3")
+                                            ? cleanStreamMsg
+                                            : new JSONObject(cleanStreamMsg.toString()).put("cmd", type);
+                                    res = dispatchAuthenticatedPayload(mgr, payloadToVerify);
+                                }
                                 JSONObject reply = new JSONObject()
                                         .put("type", "stream.status")
                                         .put("src_device_id", replySrcId)
-                                        .put("dst_device_id", streamMsg.optString("src_device_id", ""))
+                                        .put("dst_device_id", viewerSrcId)
                                         .put("host_device_id", replyHostTarget)
                                         .put("payload", res);
                                 sendStreamMessageAsync(reply);
-                            } catch (Throwable ignored) {
+                                if ("stream.start".equals(type)
+                                        && res != null
+                                        && res.optBoolean("ok", false)
+                                        && streamMsg.optBoolean("viewer_visible", true)) {
+                                    startStreamFramePump(
+                                            mgr,
+                                            cfg,
+                                            replySrcId,
+                                            viewerSrcId,
+                                            replyHostTarget,
+                                            streamMsg.optInt("requested_fps", 30),
+                                            streamMsg.optString("screen", "background"),
+                                            streamMsg.optInt("display_id", -1),
+                                            streamMsg.optInt("max_width", 720),
+                                            streamMsg.optInt("quality", 65));
+                                } else if ("stream.stop".equals(type)
+                                        && res != null
+                                        && res.optBoolean("ok", false)
+                                        && ("IDLE_LINK_REST".equals(res.optString("state", ""))
+                                            || streamMsg.optBoolean("takeover", false))) {
+                                    stopStreamFramePump();
+                                }
+                            } catch (Throwable t) {
+                                String errMsg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                                Log.w(LOG_TAG, "Stream control " + type + " failed: " + errMsg);
+                                try {
+                                    JSONObject errPayload = new JSONObject()
+                                            .put("ok", false)
+                                            .put("cmd", type)
+                                            .put("error_code", errMsg.contains(":") ? errMsg.substring(0, errMsg.indexOf(':')).trim() : "STREAM_AUTH_ERROR")
+                                            .put("error", errMsg);
+                                    JSONObject reply = new JSONObject()
+                                            .put("type", "stream.status")
+                                            .put("src_device_id", replySrcId)
+                                            .put("dst_device_id", viewerSrcId)
+                                            .put("host_device_id", replyHostTarget)
+                                            .put("payload", errPayload);
+                                    sendStreamMessageAsync(reply);
+                                } catch (Exception replyErr) {
+                                    Log.w(LOG_TAG, "Failed sending stream.status error: " + replyErr.getClass().getSimpleName());
+                                }
                             }
                         });
                     }
@@ -677,11 +995,25 @@ public final class ChaosRelayService extends Service {
         }
     }
 
+    private static void stripUntrustedOriginFlags(JSONObject obj) {
+        if (obj == null) {
+            return;
+        }
+        obj.remove("local_host_origin");
+        obj.remove("peer_stream_auth_verified");
+        obj.remove("peer_stream_viewer_spki_sha256");
+    }
+
     private JSONObject executeSingleNormalizedRpc(ShizukuBridgeManager mgr, JSONObject stepObj) throws Exception {
         long t0 = System.nanoTime();
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
-        validateTaskEpochIfPresent(mgr, stepObj);
-        JSONObject normalized = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(stepObj.toString()));
+        JSONObject sanitizedStep = new JSONObject(stepObj.toString());
+        stripUntrustedOriginFlags(sanitizedStep);
+        sanitizedStep.put("remote_origin", true);
+        validateTaskEpochIfPresent(mgr, sanitizedStep);
+        JSONObject normalized = new JSONObject(ShaftMcpMobileAdapter.normalizeStepJson(sanitizedStep.toString()));
+        stripUntrustedOriginFlags(normalized);
+        normalized.put("remote_origin", true);
         String cmd = normalized.optString("cmd", "").trim().toLowerCase(Locale.ROOT);
         String surface = normalized.optString("execution_surface", "").trim().toLowerCase(Locale.ROOT);
         boolean isTeardown = ShizukuBridgeManager.isTeardownCmd(cmd, surface);
@@ -793,6 +1125,10 @@ public final class ChaosRelayService extends Service {
         } else {
             step.put("owner_allow_main_display", effectiveAllowMain);
         }
+        step.remove("local_host_origin");
+        step.remove("peer_stream_auth_verified");
+        step.remove("peer_stream_viewer_spki_sha256");
+        step.put("remote_origin", true);
         step.put("owner_paused", paused);
         step.put("owner_blocked_packages", new JSONArray(policy.blockedPackages()));
         return step;
@@ -1194,6 +1530,7 @@ public final class ChaosRelayService extends Service {
 
     private void stopEverything() {
         activeSocketRef = null;
+        stopStreamFramePump();
         shutdownStreamTxExecutor();
         applyStopPlan(reconnectState.onStopEverything());
     }
@@ -1299,6 +1636,7 @@ public final class ChaosRelayService extends Service {
     public void onDestroy() {
         screenWakePolicy.onDestroy();
         stopEverything();
+        shutdownStreamFramePump();
         shutdownStreamTxExecutor();
         rpcPool.shutdownNow();
         heartbeatExec.shutdownNow();
