@@ -298,7 +298,7 @@ public enum CaliberControlKit {
         var bg: UInt32
         var fg: UInt32
         var border: UInt32 = t.borderHex
-        var borderWidth: Double = 1.0
+        let borderWidth: Double = 1.0
         var focusWidth: Double = 0.0
         var opacity: Double = 1.0
         var scale: Double = 1.0
@@ -512,7 +512,7 @@ public struct CaliberActionRow: View {
 
     private func primaryButton(spec: CaliberComponentSpec) -> some View {
         let buttonShape = RoundedRectangle(cornerRadius: spec.outerRadiusPt, style: .continuous)
-        Button(approveTitle, action: onApprove)
+        return Button(approveTitle, action: onApprove)
             .padding(.horizontal, spec.paddingPt)
             .frame(minWidth: spec.minTouchTargetPt, minHeight: spec.minTouchTargetPt)
             .background(Color(caliberHex: spec.bgHex))
