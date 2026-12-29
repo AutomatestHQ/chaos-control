@@ -11,6 +11,15 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.chaos_vr_session_and_byoa_guard import (
+    HOST_DECK_FORBIDDEN_PERMISSIONS,
+    HOST_DECK_LIBRARY_TABS,
+    HOST_DECK_NEW_PERMISSIONS_ALLOWED,
+    HOST_DECK_PAGE1_ACTIONS,
+    HOST_DECK_PAGES,
+    HOST_DECK_PILLARS,
+    HOST_DECK_SEEK_STEP_MS,
+    HOST_DECK_STEREO_MODES,
+    HOST_DECK_TRANSPORT_ACTIONS,
     LEASED_DAD_COPILOT_OPS,
     MAX_APPROVALS,
     MID_RUN_APPROVALS_ALLOWED,
@@ -18,6 +27,8 @@ from core.chaos_vr_session_and_byoa_guard import (
     POST_RUN_APPROVALS_ALLOWED,
     assert_byoa_pack_strictly_local,
     authorize_dad_copilot_vr_op,
+    validate_host_vr_deck_action,
+    validate_host_vr_deck_telemetry,
     validate_host_vr_gpu_job,
 )
 
@@ -286,6 +297,187 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
         for bad_op in ("vr.unknown", "VR.RECENTER"):
             with self.assertRaises(ValueError, msg=bad_op):
                 authorize_dad_copilot_vr_op(bad_op, phase="EXECUTE_SILENTLY", has_valid_lease=True)
+
+    def test_deck_constants_and_disjoint_ops(self) -> None:
+        self.assertEqual(HOST_DECK_PAGES, (0, 1))
+        self.assertEqual(HOST_DECK_PILLARS, frozenset({"LOOK", "EXPERIENCE", "CINEMA"}))
+        self.assertEqual(HOST_DECK_LIBRARY_TABS, frozenset({"WORLDS", "RIDES", "MOVIES"}))
+        self.assertEqual(HOST_DECK_SEEK_STEP_MS, 15_000)
+        self.assertEqual(HOST_DECK_NEW_PERMISSIONS_ALLOWED, 0)
+        self.assertIn("android.permission.RECORD_AUDIO", HOST_DECK_FORBIDDEN_PERMISSIONS)
+        self.assertEqual(HOST_DECK_TRANSPORT_ACTIONS, frozenset({"PLAY_PAUSE", "SEEK_BACK_15S", "SEEK_FWD_15S"}))
+        self.assertTrue(
+            {
+                "LOOK",
+                "EXPERIENCE",
+                "CINEMA",
+                "HALL_FULL_3D",
+                "AUTO_WALK",
+                "STEREO_MODE",
+                "RECLINE",
+                "RECENTER",
+                "PLAY_PAUSE",
+                "SEEK_BACK_15S",
+                "SEEK_FWD_15S",
+                "EXIT_VR",
+            }.issubset(HOST_DECK_PAGE1_ACTIONS)
+        )
+        self.assertIn("vr.deck_state", PHASE0_READONLY_VR_OPS)
+        self.assertFalse(PHASE0_READONLY_VR_OPS & LEASED_DAD_COPILOT_OPS)
+
+    def test_deck_telemetry_valid_and_safety_guards(self) -> None:
+        base = {
+            "page": 0,
+            "active_pillar": "LOOK",
+            "immersive_fullscreen": False,
+            "auto_walk_enabled": True,
+            "stereo_mode": "REALTIME_2D_TO_3D",
+            "recline_enabled": True,  # Saved preference may stay true while isolated to CINEMA in IMU.
+            "cinema_playing": False,
+            "library_tab": "WORLDS",
+            "library_page": 0,
+            "library_page_count": 2,
+            "world_count": 10,
+            "ride_count": 10,
+            "movie_count": 3,
+            "ipd_mm": 54.0,
+            "parallax_deg": 1.0,
+            "audio_cap_dba": 82,
+        }
+        res = validate_host_vr_deck_telemetry(base)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["approvals_consumed"], 0)
+        self.assertEqual(res["max_approvals"], 1)
+        self.assertEqual(res["new_permissions"], 0)
+        self.assertEqual(res["audio_cap_dba"], 82.0)
+
+        p2 = validate_host_vr_deck_telemetry({**base, "page": 1, "active_pillar": "CINEMA", "auto_walk_enabled": False, "cinema_playing": True, "library_tab": "MOVIES", "library_page": 1})
+        self.assertEqual(p2["page"], 1)
+        self.assertEqual(p2["library_tab"], "MOVIES")
+
+        for bad_auto_walk in (
+            {**base, "active_pillar": "CINEMA", "auto_walk_enabled": True},
+            {**base, "active_pillar": "EXPERIENCE", "auto_walk_enabled": True},
+            {**base, "active_pillar": "LOOK", "auto_walk_enabled": True, "cinema_playing": True},
+        ):
+            with self.assertRaises(ValueError):
+                validate_host_vr_deck_telemetry(bad_auto_walk)
+
+        for bad_perm in (
+            {**base, "new_permissions_requested": 1},
+            {**base, "requested_permissions": ["android.permission.RECORD_AUDIO"]},
+            {**base, "requested_permissions": ("android.permission.CAMERA",)},
+        ):
+            with self.assertRaises(PermissionError) as ctx:
+                validate_host_vr_deck_telemetry(bad_perm)
+            self.assertIn("NEW_PERMISSION_FORBIDDEN", str(ctx.exception))
+
+        for bad_telem in (
+            "not-a-mapping",
+            {**base, "page": 2},
+            {**base, "page": True},
+            {**base, "active_pillar": "GAMES"},
+            {**base, "library_tab": "SETTINGS"},
+            {**base, "stereo_mode": "UNKNOWN"},
+            {**base, "auto_walk_enabled": "yes"},
+            {**base, "library_page": 2},
+            {**base, "library_page_count": 0},
+            {**base, "world_count": -1},
+            {**base, "ipd_mm": 75.0},
+            {**base, "parallax_deg": 1.6},
+            {**base, "audio_cap_dba": 82.1},
+            {**base, "audio_cap_dba": float("nan")},
+            {**base, "audio_cap_dba": True},
+            {**base, "new_permissions_requested": False},
+            {**base, "requested_permissions": "android.permission.RECORD_AUDIO"},
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad_telem)):
+                validate_host_vr_deck_telemetry(bad_telem)  # type: ignore[arg-type]
+
+    def test_deck_actions_phase0_and_leased_contracts(self) -> None:
+        read = validate_host_vr_deck_action("vr.deck_state", None, phase="INVESTIGATE", has_valid_lease=False)
+        self.assertEqual(read["approvals_consumed"], 0)
+        self.assertEqual(read["new_permissions"], 0)
+
+        with self.assertRaises(PermissionError):
+            validate_host_vr_deck_action("vr.switch_pillar", {"pillar": "CINEMA"}, phase="INVESTIGATE", has_valid_lease=True)
+        with self.assertRaises(PermissionError):
+            validate_host_vr_deck_action("vr.exit_vr", {}, phase="EXECUTE_SILENTLY", has_valid_lease=False)
+
+        for pillar in HOST_DECK_PILLARS:
+            r = validate_host_vr_deck_action("vr.switch_pillar", {"pillar": pillar}, phase="EXECUTE_SILENTLY", has_valid_lease=True)
+            self.assertEqual(r["approvals_consumed"], 1)
+            self.assertEqual(r["payload"]["pillar"], pillar)
+
+        self.assertEqual(
+            validate_host_vr_deck_action("vr.media_transport", {"action": "SEEK_BACK_15S"}, phase="EXECUTE_SILENTLY", has_valid_lease=True)["payload"]["seek_step_ms"],
+            -15_000,
+        )
+        self.assertEqual(
+            validate_host_vr_deck_action("vr.media_transport", {"action": "SEEK_FWD_15S"}, phase="EXECUTE_SILENTLY", has_valid_lease=True)["payload"]["seek_step_ms"],
+            15_000,
+        )
+        self.assertEqual(
+            validate_host_vr_deck_action("vr.media_transport", {"action": "PLAY_PAUSE"}, phase="EXECUTE_SILENTLY", has_valid_lease=True)["payload"]["seek_step_ms"],
+            0,
+        )
+
+        for tab in HOST_DECK_LIBRARY_TABS:
+            t = validate_host_vr_deck_action("vr.select_library_tab", {"tab": tab}, phase="EXECUTE_SILENTLY", has_valid_lease=True)
+            self.assertEqual(t["payload"]["tab"], tab)
+        item = validate_host_vr_deck_action(
+            "vr.launch_library_item",
+            {"tab": "MOVIES", "item_id": "Toy Story 3D.mp4"},
+            phase="EXECUTE_SILENTLY",
+            has_valid_lease=True,
+        )
+        self.assertEqual(item["payload"], {"tab": "MOVIES", "item_id": "Toy Story 3D.mp4"})
+
+        for mode in HOST_DECK_STEREO_MODES:
+            m = validate_host_vr_deck_action("vr.cycle_stereo_mode", {"stereo_mode": mode}, phase="EXECUTE_SILENTLY", has_valid_lease=True)
+            self.assertEqual(m["payload"]["stereo_mode"], mode)
+        self.assertEqual(
+            validate_host_vr_deck_action("vr.cycle_stereo_mode", None, phase="EXECUTE_SILENTLY", has_valid_lease=True)["payload"],
+            {},
+        )
+        for toggle_op in ("vr.toggle_cinema_view", "vr.toggle_auto_walk", "vr.toggle_recline"):
+            self.assertEqual(
+                validate_host_vr_deck_action(toggle_op, {"enabled": True}, phase="EXECUTE_SILENTLY", has_valid_lease=True)["payload"],
+                {"enabled": True},
+            )
+            self.assertEqual(
+                validate_host_vr_deck_action(toggle_op, {}, phase="EXECUTE_SILENTLY", has_valid_lease=True)["payload"],
+                {},
+            )
+        comfort = validate_host_vr_deck_action(
+            "vr.pause_comfort",
+            {"ipd_mm": 54, "parallax_deg": 0.8, "audio_cap_dba": 80},
+            phase="EXECUTE_SILENTLY",
+            has_valid_lease=True,
+        )
+        self.assertEqual(comfort["payload"], {"ipd_mm": 54.0, "parallax_deg": 0.8, "audio_cap_dba": 80.0})
+
+        with self.assertRaises(PermissionError):
+            validate_host_vr_deck_action(
+                "vr.deck_state",
+                {"requested_permissions": ["android.permission.RECORD_AUDIO"]},
+                phase="INVESTIGATE",
+                has_valid_lease=False,
+            )
+        for op, bad_payload in (
+            ("vr.switch_pillar", "bad"),
+            ("vr.switch_pillar", {"pillar": "GAMES"}),
+            ("vr.media_transport", {"action": "SEEK_60S"}),
+            ("vr.select_library_tab", {"tab": "AUDIO"}),
+            ("vr.launch_library_item", {"tab": "WORLDS", "item_id": ""}),
+            ("vr.launch_library_item", {"tab": "WORLDS", "item_id": "../evil"}),
+            ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "https://evil/a.mp4"}),
+            ("vr.launch_library_item", {"tab": "WORLDS", "item_id": "a" * 129}),
+            ("vr.toggle_auto_walk", {"enabled": "true"}),
+            ("vr.pause_comfort", {"audio_cap_dba": 95}),
+        ):
+            with self.assertRaises(ValueError, msg=f"{op}:{bad_payload!r}"):
+                validate_host_vr_deck_action(op, bad_payload, phase="EXECUTE_SILENTLY", has_valid_lease=True)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
