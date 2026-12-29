@@ -3704,6 +3704,34 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     }
                     return keyPasteRes;
                 }
+                if (replaceAll) {
+                    boolean hasWebView = hasWebViewContext(windows);
+                    boolean imeVisible = hasInputMethodWindow(windows);
+                    boolean hasFocusedInput = hasFocusedInputNode(windows);
+                    boolean focusedSensitive = isFocusedInputSensitive(windows);
+                    if (!focusedSensitive && TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(
+                            true, false, hasWebView, imeVisible, hasFocusedInput)) {
+                        if (text.isEmpty() || (!TextInsertPolicy.containsSensitive(text) && isSafeAsciiImeText(text))) {
+                            return selectAllAndDeleteAndType(displayId, text, submit, ownerPolicy);
+                        }
+                        return res.put("ok", false)
+                                .put("typed", false)
+                                .put("committed", false)
+                                .put("stage", TextInsertPolicy.STAGE_FOCUS)
+                                .put("method", "none")
+                                .put("reason", TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, true, true)
+                                        + " Refusing Ctrl+A/DEL before non-ASCII, spaced, >256-char, or sensitive text without clipboard paste; "
+                                        + "use ui.paste_text(replace_existing=true) or key(ctrl+a) + key(DEL).");
+                    }
+                    return res.put("ok", false)
+                            .put("typed", false)
+                            .put("committed", false)
+                            .put("stage", TextInsertPolicy.STAGE_FOCUS)
+                            .put("method", "none")
+                            .put("reason", focusedSensitive
+                                    ? "Focused input looks sensitive/password; refusing blind Ctrl+A/DEL fallback."
+                                    : TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, hasWebView, true));
+                }
                 return res.put("ok", false)
                         .put("typed", false)
                         .put("committed", false)
@@ -3813,6 +3841,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 res.put("value", TextInsertPolicy.redactEcho(outcome.value, false));
             }
             String reason = (!inserted && !pasteFailReason.isEmpty()) ? pasteFailReason : outcome.reason;
+            if (!inserted && replaceAll && pasteFailReason.isEmpty()) {
+                reason = TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, hasWebViewContext(windows), true);
+            }
             if (!reason.isEmpty()) {
                 res.put("reason", reason);
             }
@@ -3934,6 +3965,163 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
             }
         }
+    }
+
+    private JSONObject selectAllAndDeleteAndType(
+            int displayId,
+            String text,
+            boolean submit,
+            OwnerPolicy ownerPolicy
+    ) throws Exception {
+        if (ownerPolicy != null && !ownerPolicy.blockedPackages().isEmpty()) {
+            Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
+            if (mainVis == null || ownerPolicy.blocksAny(mainVis)) {
+                return errWithCode("type", "BLOCKED_APP_VISIBLE",
+                        "select_all_and_delete denied while owner-blocked or unknown app is visible on Display 0.");
+            }
+        }
+        if (isDeviceLockedSafe(shellCtx)) {
+            return errWithCode("type", "DEVICE_LOCKED",
+                    "select_all_and_delete denied while device is locked.");
+        }
+        if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_A,
+                KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON)) {
+            return errWithCode("type", "KEY_INJECT_FAILED",
+                    "Failed to dispatch Ctrl+A select-all on display " + displayId);
+        }
+        Thread.sleep(80L);
+        if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_DEL, 0)) {
+            return errWithCode("type", "KEY_INJECT_FAILED",
+                    "Failed to dispatch KEYCODE_DEL after Ctrl+A on display " + displayId);
+        }
+        if (!text.isEmpty()) {
+            Thread.sleep(60L);
+            ProcResult pr = execProcessResult(Arrays.asList(
+                    "/system/bin/input", "-d", String.valueOf(displayId), "text", text), 6_000L);
+            if (pr.timedOut || pr.exitCode != 0) {
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("typed", false)
+                        .put("committed", true)
+                        .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
+                        .put("verified", JSONObject.NULL)
+                        .put("stage", TextInsertPolicy.STAGE_INSERT)
+                        .put("method", "select_all_and_delete")
+                        .put("select_all", true)
+                        .put("cleared_with_del", true)
+                        .put("display_id", displayId)
+                        .put("reason", "Cleared active WebView input via Ctrl+A + DEL, but input text failed; do not blindly retry.");
+            }
+        }
+        JSONObject out = new JSONObject()
+                .put("ok", true)
+                .put("typed", true)
+                .put("committed", false)
+                .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
+                .put("verified", JSONObject.NULL)
+                .put("stage", TextInsertPolicy.STAGE_INSERT)
+                .put("method", "select_all_and_delete")
+                .put("select_all", true)
+                .put("cleared_with_del", true)
+                .put("display_id", displayId);
+        if (submit) {
+            boolean enterOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
+            out.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", enterOk);
+        }
+        return out;
+    }
+
+    static boolean hasInputMethodWindow(List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return false;
+        }
+        for (AccessibilityWindowInfo w : windows) {
+            if (w != null && w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean hasFocusedInputNode(List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return false;
+        }
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                continue;
+            }
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root != null && root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isFocusedInputSensitive(List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return false;
+        }
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                continue;
+            }
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null) {
+                continue;
+            }
+            AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (f == null) {
+                continue;
+            }
+            if (f.isPassword()) {
+                return true;
+            }
+            CharSequence hintCs = null;
+            try {
+                hintCs = f.getHintText();
+            } catch (Throwable ignored) {
+            }
+            if (TextInsertPolicy.hintLooksSensitive(hintCs == null ? "" : hintCs.toString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean hasWebViewContext(List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return false;
+        }
+        int[] visited = {0};
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                continue;
+            }
+            AccessibilityNodeInfo root = w.getRoot();
+            if (containsWebViewNode(root, 0, visited)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsWebViewNode(AccessibilityNodeInfo n, int depth, int[] visited) {
+        if (n == null || depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) {
+            return false;
+        }
+        CharSequence cls = n.getClassName();
+        if (cls != null && cls.toString().contains("WebView")) {
+            return true;
+        }
+        int count = n.getChildCount();
+        for (int i = 0; i < count; i++) {
+            if (containsWebViewNode(n.getChild(i), depth + 1, visited)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static AccessibilityNodeInfo findFocusedEditableExpanded(List<AccessibilityWindowInfo> windows) {

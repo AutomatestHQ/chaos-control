@@ -84,6 +84,48 @@ final class TextInsertPolicy {
         return preferPaste ? PASTE_FIRST_PLAN : PLAN_ORDER;
     }
 
+    static boolean isActiveWebViewInputContext(
+            boolean hasWebViewContext,
+            boolean keyboardVisible,
+            boolean hasFocusedInputNode
+    ) {
+        return hasWebViewContext && (keyboardVisible || hasFocusedInputNode);
+    }
+
+    static boolean shouldUseSelectAllAndDeleteFallback(
+            boolean replaceAll,
+            boolean hasEditableTarget,
+            boolean hasWebViewContext,
+            boolean keyboardVisible,
+            boolean hasFocusedInputNode
+    ) {
+        return replaceAll
+                && !hasEditableTarget
+                && isActiveWebViewInputContext(hasWebViewContext, keyboardVisible, hasFocusedInputNode);
+    }
+
+    static String webViewReplaceFallbackDiagnostic(
+            boolean replaceAll,
+            boolean hasWebViewContext,
+            boolean keyInjectAvailable
+    ) {
+        if (!replaceAll) {
+            return "";
+        }
+        if (!keyInjectAvailable) {
+            return "ACTION_SET_TEXT/editable focus unavailable (e.g. CodeMirror 5 hidden 1px textarea in WebView); "
+                    + "accessibility fallback cannot inject Ctrl+A/DEL. Retry with Shizuku/ADB backend or send "
+                    + "key(ctrl+a) + key(DEL) before inserting text.";
+        }
+        if (hasWebViewContext) {
+            return "No standard editable node holds focus in WebView (e.g. CodeMirror 5 hidden 1px textarea); "
+                    + "refusing blind Ctrl+A/DEL without an active IME or focused input node. "
+                    + "Focus the editor or send key(ctrl+a) + key(DEL) explicitly.";
+        }
+        return "No editable field holds focus; refusing blind Ctrl+A/DEL outside an active WebView input context. "
+                + "Focus the editor or send key(ctrl+a) + key(DEL) explicitly.";
+    }
+
     static final class InsertOutcome {
         final boolean ok;
         final boolean committed;

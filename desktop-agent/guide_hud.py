@@ -11,6 +11,8 @@ Pure Python stdlib (+ lazy optional `tkinter`), zero `input()`.
 
 from __future__ import annotations
 
+import functools
+import importlib.util
 import math
 import os
 import shutil
@@ -26,15 +28,45 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.learning_engine import scrub_sensitive_telemetry  # noqa: E402
 
+@functools.lru_cache(maxsize=1)
+def _load_caliber_desktop_kit() -> Any | None:
+    kit_mod = sys.modules.get("caliber_desktop_kit")
+    if kit_mod is not None:
+        return kit_mod
+    kit_path = Path(__file__).resolve().with_name("caliber_desktop_kit.py")
+    if not kit_path.is_file():
+        return None
+    mod_name = "_caliber_desktop_kit"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, kit_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+_CALIBER_KIT = _load_caliber_desktop_kit()
+_CALIBER_LIGHT_TOKENS: dict[str, str] = getattr(_CALIBER_KIT, "LIGHT_TOKENS", {})
+_CALIBER_DARK_TOKENS: dict[str, str] = getattr(_CALIBER_KIT, "DARK_TOKENS", {})
+
 TAKEOVER_HOTKEY = "Ctrl+Alt+Shift+C"
 TAKEOVER_ERROR_CODE = "USER_TAKEOVER_EPOCH_REVOKED"
 CONSENT_BORDER_COLOR = "#F59E0B"
-HUD_PILL_BG = "#0F172A"
+HUD_PILL_BG = _CALIBER_DARK_TOKENS.get("bg_l0_page", "#0F172A")
 HUD_PILL_FG_DARK = CONSENT_BORDER_COLOR
-HUD_PILL_BG_LIGHT = "#FFFFFF"
+HUD_PILL_BG_LIGHT = _CALIBER_LIGHT_TOKENS.get("bg_l0_page", "#FFFFFF")
 HUD_PILL_FG_LIGHT = "#181D27"
-HUD_STROKE_COLOR = "#C4162A"
-HUD_SECONDARY_STROKE = "#526378"
+HUD_STROKE_COLOR = _CALIBER_LIGHT_TOKENS.get("primary_cta", "#C4162A")
+HUD_SECONDARY_STROKE = _CALIBER_LIGHT_TOKENS.get("border", "#526378")
+HUD_SECONDARY_STROKE_DARK = _CALIBER_DARK_TOKENS.get("border", "#64748B")
 HUD_THEME_MODES = ("system", "light", "dark")
 _MAX_ANNOTATIONS = 32
 _MAX_LABEL_LEN = 128
@@ -175,7 +207,7 @@ def resolve_hud_palette(
         "pill_fg": HUD_PILL_FG_DARK,
         "border_color": eff_border,
         "stroke_color": HUD_STROKE_COLOR,
-        "secondary_stroke": HUD_SECONDARY_STROKE,
+        "secondary_stroke": HUD_SECONDARY_STROKE_DARK,
     }
 
 

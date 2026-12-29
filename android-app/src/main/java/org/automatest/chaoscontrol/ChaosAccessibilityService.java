@@ -550,13 +550,17 @@ public final class ChaosAccessibilityService extends AccessibilityService {
     ) throws Exception {
         AccessibilityNodeInfo target = findFocusedEditableRecursive(windows);
         if (target == null) {
+            String reason = replaceAll
+                    ? TextInsertPolicy.webViewReplaceFallbackDiagnostic(
+                            true, ChaosBgUserService.hasWebViewContext(windows), false)
+                    : "No editable node holds focus";
             return new JSONObject()
                     .put("ok", false)
                     .put("typed", false)
                     .put("committed", false)
                     .put("stage", TextInsertPolicy.STAGE_FOCUS)
                     .put("method", "none")
-                    .put("reason", "No editable node holds focus");
+                    .put("reason", reason);
         }
         boolean isPw = target.isPassword();
         boolean isEditable = ChaosBgUserService.isEditableNode(target);
@@ -607,6 +611,10 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         TextInsertPolicy.InsertOutcome outcome = TextInsertPolicy.evaluatePostInsert(
                 performed, canVerify, matched, suppressVerify, after, usedMethod);
         String reason = (!performed && !pasteFailReason.isEmpty()) ? pasteFailReason : outcome.reason;
+        if (!performed && replaceAll && pasteFailReason.isEmpty()) {
+            reason = TextInsertPolicy.webViewReplaceFallbackDiagnostic(
+                    true, ChaosBgUserService.hasWebViewContext(windows), false);
+        }
         JSONObject out = new JSONObject()
                 .put("ok", outcome.ok)
                 .put("typed", performed)

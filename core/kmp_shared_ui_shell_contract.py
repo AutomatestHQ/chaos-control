@@ -53,7 +53,7 @@ CALIBER_V2_DARK_TOKENS = {
 }
 
 CALIBER_V2_LIGHT_TOKENS = {
-    "canvas": "#F2F7FC",
+    "canvas": "#FFFFFF",
     "surface_card": "#FFFFFF",
     "ink_primary": "#181D27",
     "ink_secondary": "#475569",
