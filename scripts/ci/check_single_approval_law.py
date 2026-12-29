@@ -170,6 +170,7 @@ RUNTIME_PYTHON_FILES = (
     "core/render_review_feed_and_fsl_guard.py",
     "core/grounded_ui_span_and_key_isolation_guard.py",
     "core/chaos_vr_session_and_byoa_guard.py",
+    "core/pbr_shader_and_gpu_lookdev_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

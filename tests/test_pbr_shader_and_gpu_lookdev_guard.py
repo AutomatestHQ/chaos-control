@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 from core import pbr_shader_and_gpu_lookdev_guard as guard
 
@@ -34,6 +36,18 @@ class TestPbrShaderAndGpuLookdevGuard(unittest.TestCase):
             guard.validate_pbr_gpu_lease("pbr.inspect_shader", mid_run_approvals=1)
         with self.assertRaisesRegex(PermissionError, "POST_RUN_APPROVAL_FORBIDDEN"):
             guard.validate_pbr_gpu_lease("pbr.inspect_shader", post_run_approvals=1)
+        with self.assertRaisesRegex(ValueError, "PREFER_GPUSCHED_MUST_BE_FALSE"):
+            guard.validate_pbr_gpu_lease("pbr.inspect_shader", prefer_gpusched=True)
+        with self.assertRaisesRegex(ValueError, "INVALID_INT_POLICY"):
+            guard.validate_pbr_gpu_lease("pbr.inspect_shader", vram_mib_requested=-1)
+        with self.assertRaisesRegex(ValueError, "INVALID_INT_POLICY"):
+            guard.validate_pbr_gpu_lease("pbr.inspect_shader", vram_mib_requested=True)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "VRAM_BUDGET_EXCEEDED"):
+            guard.validate_pbr_gpu_lease("pbr.inspect_shader", vram_mib_requested=6000)
+        with self.assertRaisesRegex(ValueError, "GPU_THERMAL_GUARD_EXCEEDED"):
+            guard.validate_pbr_gpu_lease("pbr.inspect_shader", gpu_temp_c=95.0)
+        with self.assertRaisesRegex(ValueError, "INVALID_NUMERIC_POLICY"):
+            guard.validate_pbr_gpu_lease("pbr.inspect_shader", gpu_temp_c=float("nan"))
 
     def test_leased_bake_enforces_lease_gpusched_and_vram(self) -> None:
         with self.assertRaisesRegex(PermissionError, "PBR_LEASE_REQUIRED"):
@@ -87,6 +101,13 @@ class TestPbrShaderAndGpuLookdevGuard(unittest.TestCase):
         for bad_lic in (
             "CC-BY-SA-4.0",
             "MIT AND CC\u2011BY\u2011SA-4.0",
+            "MIT AND CC\u00adBY\u00adSA-4.0",
+            "MIT\x85",
+            "MIT\u180e",
+            "LicenseRef-PROPRIETARY_V2",
+            "MIT AND CC_BY_SA_4.0",
+            "MIT AND CCBYNC-4.0",
+            "MIT AND CCBYND-4.0",
             "MIT OR \uff27\uff30\uff2c-3.0-only",
             "M\u200bIT AND NOASSERTION",
             "NONE",
@@ -108,36 +129,133 @@ class TestPbrShaderAndGpuLookdevGuard(unittest.TestCase):
             guard.verify_gles32_shader_static(_SAFE_SHADER + "\n// http" + "://evil.example/a", spdx_license="MIT")
         with self.assertRaisesRegex(ValueError, "SHADER_REMOTE_URL_FORBIDDEN"):
             guard.verify_gles32_shader_static(_SAFE_SHADER + "\n// ht\u200btps" + "://evil.example/a", spdx_license="MIT")
+        for bad_url in (
+            "// data:,hello",
+            "// data:text/plain;charset=utf-8;base64,SGVsbG8=",
+            "// data:;base64,SGVsbG8=",
+            "//evil.example/shader.glsl",
+            "//EVIL.EXAMPLE:8080/a",
+            "// ht\\\ntps://evil.example/a",
+        ):
+            with self.assertRaisesRegex(ValueError, "SHADER_REMOTE_URL_FORBIDDEN"):
+                guard.verify_gles32_shader_static(_SAFE_SHADER + "\n" + bad_url, spdx_license="MIT")
+        with self.assertRaisesRegex(ValueError, "SHADER_SPDX_BLOCKED"):
+            guard.verify_gles32_shader_static(
+                "// SPDX-License-Identifier: MIT AND CC\u00adBY\u00adSA-4.0\n" + _SAFE_SHADER,
+                spdx_license="MIT",
+            )
         with self.assertRaisesRegex(ValueError, "GLES32_VERSION_HEADER_REQUIRED"):
             guard.verify_gles32_shader_static("// #version 320 es\nvoid main(){}", spdx_license="MIT")
+        with self.assertRaisesRegex(ValueError, "GLES32_PREPROCESSOR_FORBIDDEN"):
+            guard.verify_gles32_shader_static(_SAFE_SHADER + "\n#de\\\nfine MAX_F 65504.0\n", spdx_license="MIT")
+        for directive in (
+            "#define X 1",
+            '#include "a.glsl"',
+            "#if 0\n#endif",
+            "#ifdef FOO\n#endif",
+            "#ifndef FOO\n#endif",
+            "#undef FOO",
+            "#line 1",
+            "#elif 1",
+            "#else",
+            "#endif",
+            "#pragma optimize(off)",
+        ):
+            with self.assertRaisesRegex(ValueError, "GLES32_PREPROCESSOR_FORBIDDEN"):
+                guard.verify_gles32_shader_static(_SAFE_SHADER + "\n" + directive + "\n", spdx_license="MIT")
         with self.assertRaisesRegex(ValueError, "LOOP_BOUND_EXCEEDED"):
             guard.verify_gles32_shader_static(_SAFE_SHADER + "\nfor(int i=0;i<128;i++){}", spdx_license="MIT")
         with self.assertRaisesRegex(ValueError, "LOOP_BOUND_EXCEEDED"):
             guard.verify_gles32_shader_static(_SAFE_SHADER + "\nfor(int i=0;i<=64;i++){}", spdx_license="MIT")
         with self.assertRaisesRegex(ValueError, "LOOP_BOUND_EXCEEDED"):
             guard.verify_gles32_shader_static(_SAFE_SHADER + "\nfor(int i=0;i<0x80;i++){}", spdx_license="MIT")
-        with self.assertRaisesRegex(ValueError, "LOOP_UNBOUNDED_FORBIDDEN"):
-            guard.verify_gles32_shader_static(_SAFE_SHADER + "\nwhile(true){}", spdx_license="MIT")
-        with self.assertRaisesRegex(ValueError, "LOOP_UNBOUNDED_FORBIDDEN"):
-            guard.verify_gles32_shader_static(_SAFE_SHADER + "\nfor(int i=0;i<uN;i++){}", spdx_license="MIT")
+        with self.assertRaisesRegex(ValueError, "LOOP_BOUND_EXCEEDED"):
+            guard.verify_gles32_shader_static(
+                _SAFE_SHADER + "\nvoid f(){for(int i=0;i<5;i++){for(int j=0;j<5;j++){for(int k=0;k<5;k++){}}}}",
+                spdx_license="MIT",
+            )
+        with self.assertRaisesRegex(ValueError, "LOOP_BOUND_EXCEEDED"):
+            guard.verify_gles32_shader_static(
+                _SAFE_SHADER + "\nvoid f(){for(int i=0;i<5;i++) for(int j=0;j<5;j++) for(int k=0;k<5;k++) ;}",
+                spdx_license="MIT",
+            )
+        for bad_loop in (
+            "while(true){}",
+            "for(int i=0;i<uN;i++){}",
+            "for(int i=0;i<10;i++,i--){}",
+            "for(int i=0;i<10||x<2;i++){}",
+            "for(float i=-1.0;i<10.0;i++){}",
+            "for(int i=-1;i<10;i++){}",
+            "for(int i=0;j<10;i++){}",
+            "for(int i=0;i<10;j++){}",
+            "for(int i=10;i>0;i--){}",
+            "for(int i=0;i<10;i+=0){}",
+            "for(int i=0;i<10;i++){i = 0;}",
+            "for(int i=0;i<10;i++){i += 1;}",
+            "for(int i=0;i<10;i++){i--;}",
+            "for(int i=0;i<10;i++){++i;}",
+            "for(int i=0;i<10;i++){(i) = 0;}",
+            "for(int i=0;i<10;i++){if(c){i=0;}}",
+        ):
+            with self.assertRaisesRegex(ValueError, "LOOP_UNBOUNDED_FORBIDDEN"):
+                guard.verify_gles32_shader_static(_SAFE_SHADER + "\nvoid f(){" + bad_loop + "}", spdx_license="MIT")
         with self.assertRaisesRegex(ValueError, "MEDIUMP_FP16_GUARD_MISSING"):
             guard.verify_gles32_shader_static(
                 "#version 320 es\n// 65504.0\nuniform mediump sampler2D uOrm;\nvoid main(){}",
                 spdx_license="MIT",
             )
-        with self.assertRaisesRegex(ValueError, "MEDIUMP_UNSAFE_GGX_DETECTED"):
+        for bad_ggx in (
+            "1.0 - NdotH * NdotH",
+            "1.0f - NdotH * NdotH",
+            "1.0 - (NdotH * NdotH)",
+            "1.0f - ((NdotH) * (NdotH))",
+            "(1.0f) - (NdotH * NdotH)",
+        ):
+            with self.assertRaisesRegex(ValueError, "MEDIUMP_UNSAFE_GGX_DETECTED"):
+                guard.verify_gles32_shader_static(
+                    _SAFE_SHADER.replace("void main(){}", f"void main(){{float a = {bad_ggx};}}"),
+                    spdx_license="MIT",
+                )
+        for bad_const in (
+            "const mediump float BIG = 70000.0;",
+            "const mediump float A = 1.0, BIG = 70000.0;",
+            "const mediump float BIG = -70000.0f;",
+            "precision mediump float;\nconst float A = 1.0, BIG = 70000.0;",
+            "const mediump float BIG = (70000.0);",
+            "const mediump float BIG = 1e400;",
+        ):
+            with self.assertRaisesRegex(ValueError, "MEDIUMP_FP16_OVERFLOW"):
+                guard.verify_gles32_shader_static(_SAFE_SHADER + "\n" + bad_const, spdx_license="MIT")
+        for bad_sampler in (
+            "uniform mediump sampler2D uArr[17];",
+            "uniform sampler2D[20] u;",
+            "uniform sampler2D u[10][10];",
+        ):
+            with self.assertRaisesRegex(ValueError, "SAMPLER_LIMIT_EXCEEDED"):
+                guard.verify_gles32_shader_static(
+                    f"#version 320 es\nconst mediump float MAX_F = 65504.0;\n{bad_sampler}\nvoid main(){{}}",
+                    spdx_license="MIT",
+                )
+        for bad_len in (
+            "uniform sampler2D u[N];",
+            "uniform sampler2D u[10+10];",
+            "uniform sampler2D u[20u];",
+            "uniform sampler2D u[0];",
+            "uniform sampler2D u[];",
+        ):
+            with self.assertRaisesRegex(ValueError, "SAMPLER_ARRAY_LENGTH_INVALID"):
+                guard.verify_gles32_shader_static(
+                    f"#version 320 es\n{bad_len}\nvoid main(){{}}",
+                    spdx_license="MIT",
+                )
+        with self.assertRaisesRegex(ValueError, "SAMPLER_STRUCT_FORBIDDEN"):
             guard.verify_gles32_shader_static(
-                _SAFE_SHADER.replace("void main(){}", "void main(){float a = 1.0 - NdotH * NdotH;}"),
+                "#version 320 es\nstruct S { sampler2D t; };\nvoid main(){}",
                 spdx_license="MIT",
             )
-        with self.assertRaisesRegex(ValueError, "MEDIUMP_FP16_OVERFLOW"):
+        with self.assertRaisesRegex(ValueError, "SAMPLER_DECL_INVALID"):
             guard.verify_gles32_shader_static(
-                _SAFE_SHADER + "\nconst mediump float BIG = 70000.0;",
-                spdx_license="MIT",
-            )
-        with self.assertRaisesRegex(ValueError, "SAMPLER_LIMIT_EXCEEDED"):
-            guard.verify_gles32_shader_static(
-                "#version 320 es\nconst mediump float MAX_F = 65504.0;\nuniform mediump sampler2D uArr[17];\nvoid main(){}",
+                "#version 320 es\nuniform sampler2D u\nvoid main(){}",
                 spdx_license="MIT",
             )
         self.assertTrue(
@@ -146,32 +264,84 @@ class TestPbrShaderAndGpuLookdevGuard(unittest.TestCase):
                 spdx_license="MIT",
             )["ok"]
         )
+        self.assertTrue(
+            guard.verify_gles32_shader_static(
+                _SAFE_SHADER + "\nvoid f(){for(int i=0;i<4;i++){for(int j=0;j<4;j++){for(int k=0;k<4;k++){int x = i;}}}}",
+                spdx_license="MIT",
+            )["ok"]
+        )
+        self.assertTrue(
+            guard.verify_gles32_shader_static(
+                "#version 320 es\nuniform sampler2D uGrid[4][4];\nvoid main(){}",
+                spdx_license="MIT",
+            )["ok"]
+        )
+
+    def test_gles32_linear_time_no_redos(self) -> None:
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "LOOP_UNBOUNDED_FORBIDDEN"):
+            guard.verify_gles32_shader_static("#version 320 es\n" + "for(" * 8000, spdx_license="MIT")
+        with self.assertRaisesRegex(ValueError, "SAMPLER_DECL_INVALID"):
+            guard.verify_gles32_shader_static(
+                "#version 320 es\n" + "uniform sampler2D a " * 4000,
+                spdx_license="MIT",
+            )
+        self.assertLess(time.monotonic() - t0, 1.0)
 
     def test_safe_write_sets_0600_and_rejects_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "preset.json"
             guard.safe_write_pbr_artifact(out, b"{}")
-            mode = stat.S_IMODE(os.stat(out).st_mode)
-            self.assertEqual(mode, 0o600)
-            os.chmod(out, 0o644)
-            guard.safe_write_pbr_artifact(out, b'{"ok":true}')
-            self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+                os.chmod(out, 0o644)
+                guard.safe_write_pbr_artifact(out, b'{"ok":true}')
+                self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+            else:
+                guard.safe_write_pbr_artifact(out, b'{"ok":true}')
             self.assertEqual(out.read_bytes(), b'{"ok":true}')
-
-            link = Path(td) / "link.json"
-            link.symlink_to(out)
-            with self.assertRaisesRegex(PermissionError, "SYMLINK_OUTPUT_FORBIDDEN"):
-                guard.safe_write_pbr_artifact(link, b"{}")
 
             real_dir = Path(td) / "real"
             real_dir.mkdir()
-            dir_link = Path(td) / "dir_link"
-            dir_link.symlink_to(real_dir)
-            with self.assertRaisesRegex(PermissionError, "SYMLINK_OUTPUT_FORBIDDEN"):
-                guard.safe_write_pbr_artifact(dir_link / "child.json", b"{}")
-
             with self.assertRaisesRegex(ValueError, "INVALID_OUTPUT_PATH"):
                 guard.safe_write_pbr_artifact(real_dir / ".." / "escape.json", b"{}")
+            with self.assertRaisesRegex(ValueError, "INVALID_OUTPUT_PATH"):
+                guard.safe_write_pbr_artifact(f"{real_dir}/.", b"{}")
+
+            if os.name == "posix":
+                link = Path(td) / "link.json"
+                link.symlink_to(out)
+                with self.assertRaisesRegex(PermissionError, "SYMLINK_OUTPUT_FORBIDDEN"):
+                    guard.safe_write_pbr_artifact(link, b"{}")
+
+                dir_link = Path(td) / "dir_link"
+                dir_link.symlink_to(real_dir)
+                with self.assertRaisesRegex(PermissionError, "SYMLINK_OUTPUT_FORBIDDEN"):
+                    guard.safe_write_pbr_artifact(dir_link / "child.json", b"{}")
+
+                with self.assertRaisesRegex(PermissionError, "NON_REGULAR_OUTPUT_FORBIDDEN"):
+                    guard.safe_write_pbr_artifact(real_dir, b"{}")
+
+                fifo = real_dir / "pipe"
+                os.mkfifo(fifo)
+                with self.assertRaisesRegex(PermissionError, "NON_REGULAR_OUTPUT_FORBIDDEN"):
+                    guard.safe_write_pbr_artifact(fifo, b"{}")
+
+                # Confirm dir_fd path defers leaf lstat and calls os.fsync(dfd).
+                orig_lstat = Path.lstat
+                with mock.patch.object(Path, "lstat", side_effect=AssertionError("lstat called before dir_fd")):
+                    with mock.patch("core.pbr_shader_and_gpu_lookdev_guard._fsync_dir_fd") as m_fsync:
+                        guard.safe_write_pbr_artifact(real_dir / "via_dirfd.json", b"abc")
+                        m_fsync.assert_called_once()
+                self.assertEqual((real_dir / "via_dirfd.json").read_bytes(), b"abc")
+                self.assertIsNotNone(orig_lstat)
+
+                # Confirm non-dirfd fallback uses atomic_write_regular_file.
+                fallback_out = real_dir / "fallback.json"
+                with mock.patch.object(os, "supports_dir_fd", set()):
+                    guard.safe_write_pbr_artifact(fallback_out, b'{"fb":1}')
+                self.assertEqual(fallback_out.read_bytes(), b'{"fb":1}')
+                self.assertEqual(stat.S_IMODE(os.stat(fallback_out).st_mode), 0o600)
 
     def test_lookdev_policy_and_neutrality(self) -> None:
         with self.assertRaisesRegex(ValueError, "WCAG_BLOOM_FLASH_EXCEEDED"):
