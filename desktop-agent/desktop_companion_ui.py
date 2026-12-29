@@ -767,7 +767,7 @@ class CompanionBackend:
         if self.relay_url:
             try:
                 health = self._relay_request("GET", "/health")
-                relay_version = str(health.get("version") or relay_version)[:32]
+                relay_version = str(health.get("relay_version") or health.get("version") or relay_version)[:32]
                 with self._lock:
                     self._relay_version = relay_version
             except Exception:
@@ -776,10 +776,15 @@ class CompanionBackend:
             epoch = self._session_epoch
             active_dev = self._active_device_id
             streaming = self._streaming
+        surface_spec = caliber_kit.build_tray_surface_spec("dark", os_theme="dark")
+        surface_errs = caliber_kit.validate_desktop_surface(surface_spec)
         return {
             "ok": True,
             "app_version": APP_VERSION,
             "caliber_version": caliber_kit.CALIBER_VERSION,
+            "caliber_data_geometry": caliber_kit.DATA_GEOMETRY,
+            "caliber_surface_valid": len(surface_errs) == 0,
+            "caliber_production_tuner_enabled": caliber_kit.PRODUCTION_TUNER_ENABLED,
             "daemon_rss_mib": _detect_rss_mib(),
             "crypto_backend": _detect_crypto_backend(),
             "x11": _detect_x11_readiness(),
@@ -1011,8 +1016,26 @@ def render_css() -> str:
     fitts = caliber_kit.DESKTOP_FITTS_MIN_PX
     pulse_ms = caliber_kit.resolve_motion_duration_ms("ConfirmPulse")
     morph_ms = caliber_kit.resolve_motion_duration_ms("SharedElementMorph")
+    swap_ms = caliber_kit.resolve_motion_duration_ms("OpticalIconSwap")
+    reveal_ms = caliber_kit.resolve_motion_duration_ms("MaskedDirectionalReveal")
+    scrim_ms = caliber_kit.resolve_motion_duration_ms("StagedFocusScrim")
+    freq_zero_ms = caliber_kit.resolve_motion_duration_ms("FrequencyZeroGate", high_frequency=True)
+    body_weight = caliber_kit.BODY_FONT_WEIGHT
+    display_lh = caliber_kit.DISPLAY_LINE_HEIGHT_RATIO
+    text_align = caliber_kit.TEXT_ALIGN_PROSE
     tabular = caliber_kit.FONT_VARIANT_NUMERIC
     split_token = caliber_kit.DESTRUCTIVE_SPLIT_TOKEN
+    btn_spec = caliber_kit.build_desktop_component_spec("CaliberActionButton", "default", theme="dark")
+    card_spec = caliber_kit.build_desktop_component_spec("CaliberCardSurface", "default", theme="dark")
+    pill_spec = caliber_kit.build_desktop_component_spec("CaliberCalmPill", "default", theme="dark")
+    disclosure_spec = caliber_kit.build_desktop_component_spec("CaliberDisclosurePanel", "default", theme="dark")
+    metric_spec = caliber_kit.build_desktop_component_spec("CaliberMetricTile", "default", theme="dark")
+    toast_spec = caliber_kit.build_desktop_component_spec("CaliberToastBanner", "default", theme="dark")
+    surface_errs = caliber_kit.validate_desktop_surface(
+        caliber_kit.build_tray_surface_spec("dark", os_theme="dark")
+    )
+    if surface_errs:
+        raise RuntimeError("Caliber desktop surface invalid: " + "; ".join(surface_errs))
     return f"""/* Caliber Design System v{caliber_kit.CALIBER_VERSION} stylesheet generated from caliber_desktop_kit.py */
 :root,
 [data-theme="dark"] {{
@@ -1032,6 +1055,14 @@ def render_css() -> str:
   --pill-warn-fg: {dark["pill_warn_fg"]};
   --pill-err-bg: {dark["pill_err_bg"]};
   --pill-err-fg: {dark["pill_err_fg"]};
+  --motion-pulse: {pulse_ms}ms;
+  --motion-morph: {morph_ms}ms;
+  --motion-swap: {swap_ms}ms;
+  --motion-reveal: {reveal_ms}ms;
+  --motion-scrim: {scrim_ms}ms;
+  --motion-zero: {freq_zero_ms}ms;
+  --body-weight: {body_weight};
+  --display-lh: {display_lh};
 }}
 
 [data-theme="light"] {{
@@ -1063,12 +1094,14 @@ html,
 body {{
   margin: 0;
   padding: 0;
-  min-height: 100dvh;
+  min-height: 100svh;
+  overflow-x: clip;
   background-color: var(--bg-l0);
   color: var(--text-primary);
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-weight: var(--body-weight);
   line-height: 1.4;
-  text-align: start;
+  text-align: {text_align};
 }}
 
 .hidden {{
@@ -1080,13 +1113,14 @@ body {{
 }}
 
 .app-shell {{
-  min-height: 100dvh;
+  min-height: 100svh;
   display: flex;
   flex-direction: column;
   padding: 12px;
   gap: 12px;
   max-width: 1440px;
   margin: 0 auto;
+  overflow-x: clip;
 }}
 
 .topbar {{
@@ -1099,32 +1133,40 @@ body {{
   background-color: var(--bg-l1);
   border: 1px solid var(--border);
   border-radius: 16px;
+  min-width: 0;
 }}
 
 .brand-lockup {{
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+}}
+
+.brand-text {{
+  min-width: 0;
 }}
 
 .brand-badge {{
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: {fitts}px;
+  height: {fitts}px;
+  flex-shrink: 0;
   border-radius: 10px;
   background-color: var(--bg-l2);
   border: 1px solid var(--border);
   color: var(--text-primary);
   font-weight: 700;
   font-size: 13px;
+  transition: transform var(--motion-swap) ease;
 }}
 
 .brand-title {{
   margin: 0;
   font-size: 18px;
-  line-height: 1.15;
+  line-height: var(--display-lh);
 }}
 
 .brand-subtitle {{
@@ -1137,6 +1179,7 @@ body {{
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }}
 
 .workspace {{
@@ -1149,9 +1192,9 @@ body {{
 
 .card-surface {{
   background-color: var(--bg-l1);
-  border: 1px solid var(--border);
-  border-radius: 20px;
-  padding: 14px;
+  border: {card_spec.border_width_px}px solid var(--border);
+  border-radius: {card_spec.outer_radius_px}px;
+  padding: {card_spec.padding_px}px;
   min-width: 0;
 }}
 
@@ -1162,6 +1205,7 @@ body {{
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 12px;
+  min-width: 0;
 }}
 
 .section-head h2 {{
@@ -1174,12 +1218,15 @@ body {{
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }}
 
 .device-list {{
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  transition-duration: var(--motion-zero);
 }}
 
 .device-card {{
@@ -1190,6 +1237,7 @@ body {{
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }}
 
 .device-card-head {{
@@ -1241,13 +1289,15 @@ body {{
 .calm-pill {{
   display: inline-flex;
   align-items: center;
-  padding: 4px 10px;
+  padding: 4px {pill_spec.padding_px + 2}px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
-  border: 1px solid var(--border);
+  border: {pill_spec.border_width_px}px solid var(--border);
   background-color: var(--pill-ok-bg);
   color: var(--pill-ok-fg);
+  opacity: {pill_spec.opacity};
+  transition-duration: var(--motion-zero);
 }}
 
 .calm-pill.warn {{
@@ -1264,16 +1314,16 @@ body {{
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: {fitts}px;
+  min-height: {btn_spec.min_hit_target_px}px;
   padding: 0 14px;
   border-radius: 10px;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
-  border: 1px solid var(--border);
+  border: {btn_spec.border_width_px}px solid var(--border);
   background-color: var(--bg-l2);
   color: var(--text-primary);
-  transition: transform {pulse_ms}ms ease, background-color {morph_ms}ms ease, border-color {morph_ms}ms ease, opacity {pulse_ms}ms ease;
+  transition: transform var(--motion-pulse) ease, background-color var(--motion-morph) ease, border-color var(--motion-morph) ease, opacity var(--motion-swap) ease;
 }}
 
 .btn-sm {{
@@ -1354,7 +1404,7 @@ canvas:focus-visible {{
   display: block;
   width: 100%;
   height: auto;
-  max-height: 62dvh;
+  max-height: 62svh;
   object-fit: contain;
   background-color: var(--bg-l0);
   touch-action: none;
@@ -1383,9 +1433,10 @@ canvas:focus-visible {{
 
 .disclosure-panel {{
   background-color: var(--bg-l2);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 10px;
+  border: {disclosure_spec.border_width_px}px solid var(--border);
+  border-radius: {disclosure_spec.outer_radius_px}px;
+  padding: {disclosure_spec.padding_px}px;
+  transition: opacity var(--motion-reveal) ease;
 }}
 
 .disclosure-panel summary {{
@@ -1428,12 +1479,14 @@ canvas:focus-visible {{
 
 .metric-tile {{
   background-color: var(--bg-l2);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px;
+  border: {metric_spec.border_width_px}px solid var(--border);
+  border-radius: {metric_spec.outer_radius_px}px;
+  padding: {metric_spec.padding_px}px;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  transition-duration: var(--motion-zero);
 }}
 
 .metric-label {{
@@ -1445,15 +1498,17 @@ canvas:focus-visible {{
   font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
 }}
 
 .toast-banner {{
   background-color: var(--pill-err-bg);
   color: var(--pill-err-fg);
-  border: 1px solid var(--primary-cta);
-  border-radius: 12px;
-  padding: 10px 14px;
+  border: {toast_spec.border_width_px}px solid var(--primary-cta);
+  border-radius: {toast_spec.outer_radius_px}px;
+  padding: {toast_spec.padding_px}px 14px;
   font-size: 13px;
+  transition: opacity var(--motion-scrim) ease, background-color var(--motion-reveal) ease;
 }}
 
 .empty-note {{
@@ -1468,6 +1523,16 @@ canvas:focus-visible {{
   }}
   .btn-primary:hover {{
     opacity: 0.92;
+  }}
+}}
+
+@media (pointer: coarse) {{
+  .btn,
+  .disclosure-panel summary,
+  .pair-form input,
+  .pair-form select,
+  .rename-row input {{
+    min-height: 48px;
   }}
 }}
 
@@ -1498,13 +1563,29 @@ canvas:focus-visible {{
   }}
 }}
 
+@media (max-width: 375px) {{
+  .topbar,
+  .section-head,
+  .control-bar,
+  .device-actions,
+  .rename-row {{
+    max-width: 100%;
+    min-width: 0;
+  }}
+  .btn {{
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }}
+}}
+
 @media (prefers-reduced-motion: reduce) {{
   *,
   *::before,
   *::after {{
-    transition-duration: 0ms;
-    animation-duration: 0ms;
-    scroll-behavior: auto;
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+    scroll-behavior: auto !important;
   }}
 }}
 """
@@ -1819,11 +1900,26 @@ def render_js() -> str:
 
   function canvasCoords(canvas, ev) {
     var rect = canvas.getBoundingClientRect();
-    var w = Math.max(1, rect.width);
-    var h = Math.max(1, rect.height);
+    var boxW = Math.max(1, rect.width);
+    var boxH = Math.max(1, rect.height);
+    var cw = canvas.width > 0 ? canvas.width : boxW;
+    var ch = canvas.height > 0 ? canvas.height : boxH;
+    var boxRatio = boxW / boxH;
+    var contentRatio = cw / ch;
+    var drawW = boxW;
+    var drawH = boxH;
+    var offsetX = 0;
+    var offsetY = 0;
+    if (contentRatio > boxRatio) {
+      drawH = boxW / contentRatio;
+      offsetY = (boxH - drawH) / 2;
+    } else if (contentRatio < boxRatio) {
+      drawW = boxH * contentRatio;
+      offsetX = (boxW - drawW) / 2;
+    }
     return {
-      x: Math.max(0, Math.min(1, (ev.clientX - rect.left) / w)),
-      y: Math.max(0, Math.min(1, (ev.clientY - rect.top) / h))
+      x: Math.max(0, Math.min(1, (ev.clientX - rect.left - offsetX) / Math.max(1, drawW))),
+      y: Math.max(0, Math.min(1, (ev.clientY - rect.top - offsetY) / Math.max(1, drawH)))
     };
   }
 

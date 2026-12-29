@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import collections
 import concurrent.futures
 import gc
 import hashlib
@@ -107,7 +108,57 @@ _stream_backend_mod = _load_sibling_module("chaos_desktop_stream_backend", "desk
 _CORE_MOD_CACHE: dict[str, Any] = {}
 _MAX_MIRROR_VIEWERS = 32
 _MAX_MIRROR_VIEWER_ID_LEN = 128
+_MAX_HEARTBEAT_RESPONSE_BYTES = 65_536
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
+def _open_heartbeat_request(req: urllib.request.Request, *, timeout: float) -> Any:
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(_NoRedirectHandler(), urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
+def _read_bounded_bytes(resp: Any, max_bytes: int) -> bytes:
+    try:
+        raw = resp.read(max_bytes + 1)
+    except TypeError:
+        raw = resp.read()
+    if len(raw) > max_bytes:
+        raise ValueError(f"response exceeds maximum {max_bytes} bytes")
+    return raw
 _GC_CYCLE_INTERVAL = 64
+_MAX_HEARTBEAT_HISTORY = 128
+_MAX_LEASE_HISTORY = 128
+_MAX_DIAG_RING = 128
+_DIAG_RING: collections.deque[dict[str, Any]] = collections.deque(maxlen=_MAX_DIAG_RING)
+
+
+def _get_rss_mib() -> float | None:
+    """Return current process RSS in MiB using stdlib /proc/self/status or resource fallback."""
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        try:
+            for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return round(int(parts[1]) / 1024.0, 2)
+        except OSError:
+            pass
+    try:
+        import resource
+
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        return round(float(ru) / divisor, 2)
+    except Exception:
+        return None
 
 
 def _spki_b64_to_pem(spki_b64: str) -> str:
@@ -316,6 +367,11 @@ class LoopbackCapabilityGate:
 
 
 def _log_diag(scope: str, exc: BaseException) -> None:
+    _DIAG_RING.append({
+        "scope": str(scope)[:64],
+        "exc_type": type(exc).__name__,
+        "ts_ms": int(time.time() * 1000),
+    })
     safe_stdio_write(sys.stderr, f"[desktop_daemon] {scope}: {type(exc).__name__}\n")
 
 
@@ -1929,6 +1985,12 @@ class StandaloneDesktopDaemon:
         self._session_index_path: Path | None = None
         self._exec_pool_closed: bool = False
         self._gc_cycle_count: int = 0
+        self._heartbeat_history: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=_MAX_HEARTBEAT_HISTORY
+        )
+        self._lease_history: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=_MAX_LEASE_HISTORY
+        )
         self._mirror_monitors: list[Any] = (
             [
                 _cross_os_media_mod.MonitorDescriptor(
@@ -2420,6 +2482,57 @@ class StandaloneDesktopDaemon:
             self._gc_cycle_count = 0
             gc.collect()
 
+    def _ensure_ring_buffers(self) -> None:
+        if not hasattr(self, "_heartbeat_history"):
+            self._heartbeat_history = collections.deque(maxlen=_MAX_HEARTBEAT_HISTORY)
+        if not hasattr(self, "_lease_history"):
+            self._lease_history = collections.deque(maxlen=_MAX_LEASE_HISTORY)
+
+    def memory_and_buffer_telemetry(self) -> dict[str, Any]:
+        """Return bounded process memory, crypto backend, and ring buffer utilization telemetry."""
+        compiled = bool(getattr(cc, "_HAS_CRYPTOGRAPHY", False))
+        with self._state_lock:
+            self._ensure_ring_buffers()
+            hb_len = len(self._heartbeat_history)
+            lease_len = len(self._lease_history)
+            viewer_len = len(self._mirror_viewers)
+        replay_size_fn = getattr(self.replay_cache, "size", None)
+        if callable(replay_size_fn):
+            replay_len = int(replay_size_fn())
+        else:
+            replay_entries = getattr(self.replay_cache, "_entries", None)
+            replay_len = len(replay_entries) if replay_entries is not None else 0
+        pop_size_fn = getattr(self._stream_pop_replay_cache, "size", None)
+        if callable(pop_size_fn):
+            pop_len = int(pop_size_fn())
+        else:
+            pop_entries = getattr(self._stream_pop_replay_cache, "_entries", None)
+            pop_len = len(pop_entries) if pop_entries is not None else 0
+        cap_fn = getattr(self._stream_capturer, "telemetry_summary", None) if self._stream_capturer is not None else None
+        cap_summary = cap_fn() if callable(cap_fn) else None
+        ring_buffers: dict[str, Any] = {
+            "heartbeat_history": {"len": hb_len, "maxlen": _MAX_HEARTBEAT_HISTORY},
+            "lease_history": {"len": lease_len, "maxlen": _MAX_LEASE_HISTORY},
+            "diag_ring": {"len": len(_DIAG_RING), "maxlen": _MAX_DIAG_RING},
+            "mirror_viewers": {"len": viewer_len, "maxlen": _MAX_MIRROR_VIEWERS},
+            "replay_cache": {"len": replay_len, "maxlen": int(getattr(self.replay_cache, "max_entries", 1024))},
+            "stream_pop_replay_cache": {
+                "len": pop_len,
+                "maxlen": int(getattr(self._stream_pop_replay_cache, "max_entries", 4096)),
+            },
+        }
+        if isinstance(cap_summary, dict):
+            ring_buffers["capture_telemetry_ring"] = {
+                "len": int(cap_summary.get("len", 0)),
+                "maxlen": cap_summary.get("maxlen"),
+            }
+        return {
+            "rss_mib": _get_rss_mib(),
+            "compiled_cryptography": compiled,
+            "crypto_backend_fallback": not compiled,
+            "ring_buffers": ring_buffers,
+        }
+
     def _get_session_index(self, db_path: Path) -> Any:
         from session_resurrection import SessionIndex
 
@@ -2522,7 +2635,17 @@ class StandaloneDesktopDaemon:
             return clean_new
 
     def send_heartbeat_once(self, *, reconnect: bool = False, reap_browser: bool = True) -> dict[str, Any]:
+        with self._state_lock:
+            self._ensure_ring_buffers()
+        started_mono = time.monotonic()
         if not self.relay_url or len(self.relay_secret) < 16:
+            with self._state_lock:
+                self._heartbeat_history.append({
+                    "ok": False,
+                    "skipped": True,
+                    "ts_ms": int(time.time() * 1000),
+                    "elapsed_ms": 0.0,
+                })
             return {"ok": False, "skipped": True}
 
         payload = {
@@ -2551,13 +2674,28 @@ class StandaloneDesktopDaemon:
                 if self.heartbeat_timeout_s != 10.0
                 else (10.0 if self._ws_connected else COLD_WAKE_HEARTBEAT_TIMEOUT_S)
             )
-            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            with _open_heartbeat_request(req, timeout=eff_timeout) as resp:
+                raw_body = _read_bounded_bytes(resp, _MAX_HEARTBEAT_RESPONSE_BYTES)
+                data = json.loads(raw_body.decode("utf-8"))
         except urllib.error.HTTPError as he:
-            raw = he.read().decode("utf-8", errors="replace") if he.fp is not None else ""
+            raw = he.read(4096).decode("utf-8", errors="replace") if he.fp is not None else ""
+            with self._state_lock:
+                self._heartbeat_history.append({
+                    "ok": False,
+                    "http_status": int(he.code),
+                    "ts_ms": int(time.time() * 1000),
+                    "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+                })
             return {"ok": False, "http_status": int(he.code), "error": raw[:300]}
         except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
             _log_diag("heartbeat_post", exc)
+            with self._state_lock:
+                self._heartbeat_history.append({
+                    "ok": False,
+                    "error_type": type(exc).__name__,
+                    "ts_ms": int(time.time() * 1000),
+                    "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+                })
             return {"ok": False, "error": str(exc)}
 
         if isinstance(data, dict):
@@ -2579,9 +2717,22 @@ class StandaloneDesktopDaemon:
                         self.registry.touch_heartbeat("desktop")
                     except (cc.ChaosSecurityError, OSError, ValueError) as exc:
                         _log_diag("heartbeat_touch", exc)
+                self._heartbeat_history.append({
+                    "ok": bool(data.get("ok", False)),
+                    "disconnected_by_user": new_disc,
+                    "ts_ms": int(time.time() * 1000),
+                    "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+                })
             if new_disc and reap_browser:
                 self.executor.reap_if_idle(idle_timeout_s=0.0)
             return data
+        with self._state_lock:
+            self._heartbeat_history.append({
+                "ok": False,
+                "error_type": "MalformedResponse",
+                "ts_ms": int(time.time() * 1000),
+                "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+            })
         return {"ok": False, "error": "Malformed heartbeat response"}
 
     def reconnect(self) -> dict[str, Any]:
@@ -2829,6 +2980,15 @@ class StandaloneDesktopDaemon:
 
             out_file = _result_file_path(self.results_dir, task_id)
             _write_0600(out_file, json.dumps(result_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+            with self._state_lock:
+                self._ensure_ring_buffers()
+                self._lease_history.append({
+                    "task_id": task_id,
+                    "ok": bool(result_doc.get("ok", False)),
+                    "error_code": str(result_doc.get("error_code") or ""),
+                    "steps_executed": int(result_doc.get("steps_executed", 0)),
+                    "ts_ms": int(time.time() * 1000),
+                })
             processed_results.append(result_doc)
 
         self.executor.reap_if_idle(idle_timeout_s=self.idle_timeout_s)
@@ -3026,6 +3186,15 @@ def build_status_json(
         "credential_fields_present": False,
         "is_busy": False,
         "attached_clients": 0,
+        "compiled_cryptography": bool(getattr(cc, "_HAS_CRYPTOGRAPHY", False)),
+        "crypto_backend_fallback": not bool(getattr(cc, "_HAS_CRYPTOGRAPHY", False)),
+        "rss_mib": _get_rss_mib(),
+        "ring_buffer_caps": {
+            "heartbeat_history": _MAX_HEARTBEAT_HISTORY,
+            "lease_history": _MAX_LEASE_HISTORY,
+            "diag_ring": _MAX_DIAG_RING,
+            "mirror_viewers": _MAX_MIRROR_VIEWERS,
+        },
     }
     try:
         from core.state_store import SESSION_LOCKS

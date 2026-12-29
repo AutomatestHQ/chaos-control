@@ -13,6 +13,7 @@ import SwiftUI
 #endif
 
 public enum CaliberControlMeta {
+    public static let appDisplayName: String = "Chaos Control"
     public static let caliberVersion: String = "2.1"
     public static let dataGeometry: String = "caliber-v1"
     public static let rubberBandConstant: Double = 0.55

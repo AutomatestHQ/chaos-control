@@ -3191,6 +3191,8 @@ def check_repo(repo_root: Path) -> list[str]:
         *java_files,
         *xml_files,
         repo_root / "desktop-agent/guide_hud.py",
+        repo_root / "desktop-agent/desktop_companion_ui.py",
+        repo_root / "desktop-agent/caliber_desktop_kit.py",
         *svg_files,
     ]
     forbidden_set = set(FORBIDDEN_HEXES)
@@ -3366,6 +3368,33 @@ def check_repo(repo_root: Path) -> list[str]:
         gh_txt = gh_path.read_text(encoding="utf-8")
         if 'HUD_PILL_FG_LIGHT = "#181D27"' not in gh_txt:
             errs.append("guide_hud.py must set HUD_PILL_FG_LIGHT = '#181D27'")
+
+    # Launcher-name parity: Android app_name and qs_tile_label must be "Chaos Control".
+    strings_xml = repo_root / "android-app/src/main/res/values/strings.xml"
+    if not strings_xml.is_file():
+        errs.append("Missing required strings.xml for launcher-name parity check")
+    else:
+        try:
+            s_root = ET.parse(strings_xml).getroot()
+            s_map = {
+                el.attrib.get("name", ""): (el.text or "").strip()
+                for el in s_root.findall("string")
+            }
+            for s_key in ("app_name", "qs_tile_label"):
+                if s_map.get(s_key) != "Chaos Control":
+                    errs.append(
+                        f"android-app/src/main/res/values/strings.xml: {s_key} must be 'Chaos Control', got {s_map.get(s_key)!r}"
+                    )
+        except ET.ParseError as exc:
+            errs.append(f"android-app/src/main/res/values/strings.xml: XML parse error: {exc}")
+
+    # Desktop companion title/header parity check.
+    dcu_path = repo_root / "desktop-agent/desktop_companion_ui.py"
+    if dcu_path.is_file():
+        dcu_txt = dcu_path.read_text(encoding="utf-8")
+        for req_tok in ('APP_DISPLAY_NAME = "Chaos Control"', "<title>Chaos Control</title>", ">Chaos Control<"):
+            if req_tok not in dcu_txt:
+                errs.append(f"desktop-agent/desktop_companion_ui.py missing {req_tok!r}")
 
     # DayNight XML checks
     for rel, exp_bg, exp_tp, exp_ts in (

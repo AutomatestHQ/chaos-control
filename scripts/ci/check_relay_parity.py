@@ -31,6 +31,12 @@ REQUIRED_SYMBOLS: tuple[str, ...] = (
     "drive_task_worker",
     "idle_display_watchdog_loop",
     "handle_client",
+    "_resolve_relay_calver",
+    "_verify_peer_stream_auth_stdlib",
+    "_verify_peer_stream_auth_at_edge",
+    "_record_consumed_stream_pop",
+    "_record_consumed_stream_env_v3",
+    "_stream_payload_has_forbidden_plaintext",
 )
 
 REQUIRED_ROUTES: tuple[str, ...] = (
@@ -41,11 +47,19 @@ REQUIRED_ROUTES: tuple[str, ...] = (
     "/devices/heartbeat",
     "/devices/rename",
     "/devices/disconnect",
+    "/devices/pair",
+    "/devices/unpair",
     "/campaign/register-lease",
     "/rpc",
     "/batch",
     "/goal",
 )
+
+_FORBIDDEN_DECRYPT_CALLS: frozenset[str] = frozenset({
+    "decrypt_envelope",
+    "aes256_gcm_decrypt",
+})
+_REQUIRED_REPLAY_CACHE_FULL_MARKER = "ERR_STREAM_REPLAY_CACHE_FULL"
 
 _ALLOWED_LOCAL_IMPORTS: frozenset[str] = frozenset({"core", "security"})
 _PRIVATE_KEY_RE: re.Pattern[str] = re.compile(
@@ -108,12 +122,23 @@ def analyze_relay(path: Path) -> dict[str, Any]:
     tree = ast.parse(source, filename=str(path))
 
     str_consts: dict[str, str] = {}
+    top_level_assigned_names: set[str] = set()
     functions: list[str] = []
     classes: list[str] = []
     handle_client_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
 
     for stmt in tree.body:
         _update_top_str_consts(stmt, str_consts)
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    top_level_assigned_names.add(target.id)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    for elt in target.elts:
+                        if isinstance(elt, ast.Name):
+                            top_level_assigned_names.add(elt.id)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+            top_level_assigned_names.add(stmt.target.id)
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.append(stmt.name)
             if stmt.name == "handle_client":
@@ -133,8 +158,24 @@ def analyze_relay(path: Path) -> dict[str, Any]:
     external_imports: set[str] = set()
     stdlib_names = sys.stdlib_module_names
 
+    def _handler_catches_import_error(handler: ast.ExceptHandler) -> bool:
+        if handler.type is None:
+            return True
+        if isinstance(handler.type, ast.Name):
+            return handler.type.id in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException")
+        if isinstance(handler.type, ast.Tuple):
+            return any(
+                isinstance(elt, ast.Name)
+                and elt.id in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException")
+                for elt in handler.type.elts
+            )
+        return False
+
+    has_replay_cache_full_marker = False
     for node in ast.walk(tree):
-        if isinstance(node, ast.Try) and node.handlers:
+        if isinstance(node, ast.Constant) and node.value == _REQUIRED_REPLAY_CACHE_FULL_MARKER:
+            has_replay_cache_full_marker = True
+        if isinstance(node, ast.Try) and any(_handler_catches_import_error(h) for h in node.handlers):
             for body_stmt in node.body:
                 for sub in ast.walk(body_stmt):
                     if isinstance(sub, (ast.Import, ast.ImportFrom)):
@@ -147,19 +188,23 @@ def analyze_relay(path: Path) -> dict[str, Any]:
             calls.append(node)
 
     has_input_call = False
+    forbidden_decrypt_calls: set[str] = set()
     for node in calls:
         func = node.func
-        if isinstance(func, ast.Name) and (func.id == "input" or func.id in input_aliases):
-            has_input_call = True
-            break
-        if (
-            isinstance(func, ast.Attribute)
-            and func.attr == "input"
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "builtins"
-        ):
-            has_input_call = True
-            break
+        if isinstance(func, ast.Name):
+            if func.id == "input" or func.id in input_aliases:
+                has_input_call = True
+            if func.id in _FORBIDDEN_DECRYPT_CALLS:
+                forbidden_decrypt_calls.add(func.id)
+        elif isinstance(func, ast.Attribute):
+            if (
+                func.attr == "input"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "builtins"
+            ):
+                has_input_call = True
+            if func.attr in _FORBIDDEN_DECRYPT_CALLS:
+                forbidden_decrypt_calls.add(func.attr)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -176,6 +221,9 @@ def analyze_relay(path: Path) -> dict[str, Any]:
                     external_imports.add(top)
 
     has_private_key_marker = _PRIVATE_KEY_RE.search(source) is not None
+    has_relay_calver_symbols = (
+        "RELAY_VERSION" in top_level_assigned_names and "RELAY_COMMIT_SHA" in top_level_assigned_names
+    )
 
     return {
         "path": str(path),
@@ -186,6 +234,9 @@ def analyze_relay(path: Path) -> dict[str, Any]:
         "routes": sorted(routes),
         "has_input_call": has_input_call,
         "has_private_key_marker": has_private_key_marker,
+        "has_replay_cache_full_marker": has_replay_cache_full_marker,
+        "has_relay_calver_symbols": has_relay_calver_symbols,
+        "forbidden_decrypt_calls": sorted(forbidden_decrypt_calls),
         "external_imports": sorted(external_imports),
     }
 
@@ -312,6 +363,21 @@ def check_parity(
 
     if relay["external_imports"]:
         errors.append(f"unexpected external imports: {', '.join(relay['external_imports'])}")
+
+    if not relay["blind_e2ee_profile"] or not str(relay["blind_e2ee_profile"]).strip():
+        errors.append("BLIND_E2EE_PROFILE missing or empty")
+
+    if not relay["has_relay_calver_symbols"]:
+        errors.append("missing commit-derived CalVer globals: RELAY_VERSION and/or RELAY_COMMIT_SHA")
+
+    if not relay["has_replay_cache_full_marker"]:
+        errors.append(f"missing fail-closed replay cache marker: {_REQUIRED_REPLAY_CACHE_FULL_MARKER}")
+
+    if relay["forbidden_decrypt_calls"]:
+        errors.append(
+            "blind E2EE violation: forbidden decrypt call(s) in relay: "
+            + ", ".join(relay["forbidden_decrypt_calls"])
+        )
 
     upstream: dict[str, Any] | None = None
     drift: list[str] = []
@@ -444,6 +510,21 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional protocol_manifest.json path (auto-detected beside relay when present)",
     )
+    ap.add_argument("--live-url", default=None, help="Optional live relay base URL to run deployment-parity check")
+    ap.add_argument(
+        "--bearer-env",
+        default="CHAOS_RELAY_SECRET",
+        help="With --live-url, environment variable holding Relay Bearer token",
+    )
+    ap.add_argument("--expected-version", default=None, help="With --live-url, expected commit-derived CalVer")
+    ap.add_argument("--expected-commit", default=None, help="With --live-url, expected git commit SHA")
+    ap.add_argument("--match-head", action="store_true", help="With --live-url, match local git HEAD")
+    ap.add_argument(
+        "--match-origin-main",
+        action="store_true",
+        help="With --live-url, match local origin/main",
+    )
+    ap.add_argument("--timeout", type=float, default=10.0, help="With --live-url, HTTP timeout in seconds")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args(argv)
 
@@ -472,6 +553,52 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"ERROR: syntax error while parsing {label} file: {exc}", file=sys.stderr)
         return 1
+
+    if args.live_url:
+        import os
+
+        ci_dir = str(Path(__file__).resolve().parent)
+        added = ci_dir not in sys.path
+        if added:
+            sys.path.insert(0, ci_dir)
+        try:
+            import check_relay_deployment_parity as dep_parity
+        finally:
+            if added and ci_dir in sys.path:
+                sys.path.remove(ci_dir)
+        try:
+            eff_ver, eff_sha = dep_parity.resolve_expected_target(
+                repo_root=Path(__file__).resolve().parents[2],
+                expected_version=args.expected_version,
+                expected_commit=args.expected_commit,
+                match_head=bool(args.match_head),
+                match_origin_main=bool(args.match_origin_main),
+            )
+        except Exception as exc:
+            try:
+                safe_url = dep_parity.validate_relay_base_url(args.live_url)
+            except ValueError:
+                safe_url = "<invalid-url>"
+            dep_result: dict[str, Any] = {
+                "ok": False,
+                "base_url": safe_url,
+                "errors": [str(exc)],
+            }
+        else:
+            bearer = os.environ.get(args.bearer_env, "").strip() if args.bearer_env else ""
+            dep_result = dep_parity.verify_live_relay_parity(
+                args.live_url,
+                bearer_token=bearer,
+                expected_version=eff_ver,
+                expected_commit=eff_sha,
+                timeout_s=args.timeout,
+            )
+        result["deployment_parity"] = dep_result
+        if not dep_result.get("ok"):
+            result["ok"] = False
+            if result["status"] == "ok":
+                result["status"] = "deployment_drift"
+            result["drift"].extend(f"live: {e}" for e in dep_result.get("errors", []))
 
     if args.json:
         print(json.dumps(result, indent=2))
