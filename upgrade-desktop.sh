@@ -96,6 +96,8 @@ REQUIRED_CORE_FILES = (
     "security/chaos_crypto.py",
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",
+    "desktop-agent/desktop_stream_backend.py",
+    "desktop-agent/desktop_companion_ui.py",
 )
 
 PAYLOAD_FILES = (
@@ -520,6 +522,23 @@ chmod +x "$DEST/chaos-control" "$DEST/upgrade-desktop.sh"
 ln -sfn "$DEST/chaos-control" "$BIN_DIR/chaos-control"
 
 echo "[OK] Installed symlink: $BIN_DIR/chaos-control -> $DEST/chaos-control"
+
+if [[ -f "$DEST/desktop-agent/install_service.py" ]]; then
+  if [[ "${CHAOS_SKIP_VENV:-0}" != "1" ]]; then
+    VENV_ARGS=(--provision-venv --install-home "$DEST")
+    if [[ "${CHAOS_SKIP_PIP:-0}" == "1" ]]; then
+      VENV_ARGS+=(--no-pip)
+    fi
+    if ! VENV_ERR="$(python3 "$DEST/desktop-agent/install_service.py" "${VENV_ARGS[@]}" 2>&1 >/dev/null)"; then
+      echo "[WARN] Daemon venv provisioning skipped or incomplete at \"$DEST/venv\" (continuing with existing interpreter): ${VENV_ERR//$'\n'/ }" >&2
+    fi
+  fi
+  if [[ -f "${HOME}/.config/systemd/user/chaos-control-desktop.service" && ! -L "${HOME}/.config/systemd/user/chaos-control-desktop.service" ]]; then
+    if ! UNIT_ERR="$(python3 "$DEST/desktop-agent/install_service.py" --refresh-installed-unit --install-home "$DEST" 2>&1 >/dev/null)"; then
+      echo "[WARN] Failed to refresh existing chaos-control-desktop.service unit: ${UNIT_ERR//$'\n'/ }" >&2
+    fi
+  fi
+fi
 
 LEGACY_UNIT_DIR="${HOME}/.config/systemd/user"
 for legacy_unit in chaos-control.service chaos-control-relay.service chaos-control-tunnel.service; do

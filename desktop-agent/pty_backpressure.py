@@ -9,6 +9,7 @@ from typing import Any
 CONTROL_KINDS = frozenset({"STOP", "LEASE", "PING"})
 OSC133_C = "\x1b]133;C"
 OSC133_D = "\x1b]133;D;"
+MAX_COMMAND_RECEIPTS = 512
 
 
 class PtyBackpressureError(RuntimeError):
@@ -95,6 +96,8 @@ class PtyLane:
                         "duration_ms": None if started is None else (time.perf_counter() - started) * 1000.0,
                     }
                 )
+                if len(self.command_receipts) > MAX_COMMAND_RECEIPTS:
+                    del self.command_receipts[:-MAX_COMMAND_RECEIPTS]
                 self._cmd_started = None
                 self._osc_buf = rest
                 continue

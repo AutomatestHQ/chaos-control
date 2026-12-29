@@ -148,6 +148,8 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/ios_wireless_xpc_and_zeromac_ci_contract.py",
     "core/chaos_vr_session_and_byoa_guard.py",
     "core/pbr_shader_and_gpu_lookdev_guard.py",
+    "desktop-agent/desktop_stream_backend.py",
+    "desktop-agent/desktop_companion_ui.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (

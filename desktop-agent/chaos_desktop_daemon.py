@@ -20,10 +20,12 @@ import argparse
 import asyncio
 import base64
 import concurrent.futures
+import gc
 import hashlib
 import hmac
 import http.client
 import importlib.util
+import inspect
 import json
 import os
 import random
@@ -100,6 +102,43 @@ _cross_os_media_mod = _load_sibling_module("chaos_desktop_cross_os_media_input_b
 _input_takeover_mod = _load_sibling_module("chaos_desktop_input_takeover", "input_takeover.py")
 _acp_mux_mod = _load_sibling_module("chaos_desktop_acp_worker_mux", "acp_worker_mux.py")
 _sandbox_mod = _load_sibling_module("chaos_desktop_sandbox_runner", "sandbox_runner.py")
+_stream_backend_mod = _load_sibling_module("chaos_desktop_stream_backend", "desktop_stream_backend.py")
+
+_CORE_MOD_CACHE: dict[str, Any] = {}
+_MAX_MIRROR_VIEWERS = 32
+_MAX_MIRROR_VIEWER_ID_LEN = 128
+_GC_CYCLE_INTERVAL = 64
+
+
+def _spki_b64_to_pem(spki_b64: str) -> str:
+    clean = "".join(str(spki_b64 or "").split())
+    lines = [clean[i : i + 64] for i in range(0, len(clean), 64)]
+    return "-----BEGIN PUBLIC KEY-----\n" + "\n".join(lines) + "\n-----END PUBLIC KEY-----\n"
+
+
+def enforce_compiled_crypto_for_daemon(*, allow_pure_python_test_crypto: bool = False) -> dict[str, Any]:
+    """Fail-loud unless compiled `cryptography` is loaded or explicit test override is set."""
+    env_override = os.environ.get("CHAOS_ALLOW_PURE_PYTHON_TEST_CRYPTO", "").strip() == "1"
+    allowed = bool(allow_pure_python_test_crypto or env_override)
+    compiled = bool(getattr(cc, "_HAS_CRYPTOGRAPHY", False))
+    if compiled:
+        return {"ok": True, "compiled": True, "override": False}
+    if allowed:
+        return {"ok": True, "compiled": False, "override": True}
+    payload = {
+        "event": "crypto_backend_compiled_required",
+        "error_code": "CRYPTO_BACKEND_COMPILED_REQUIRED",
+        "python": sys.executable,
+        "detail": (
+            "Refusing to run standalone desktop daemon on slow pure-Python crypto fallback; "
+            "use a venv with compiled `cryptography` or pass --allow-pure-python-test-crypto."
+        ),
+    }
+    safe_stdio_write(sys.stderr, json.dumps(payload, sort_keys=True) + "\n")
+    raise cc.ChaosSecurityError(
+        "CRYPTO_BACKEND_COMPILED_REQUIRED",
+        "Compiled `cryptography` backend is required for daemon operation",
+    )
 
 MAX_BATCH_TIMEOUT_MS = 300_000
 MIN_BATCH_TIMEOUT_MS = 1_000
@@ -540,6 +579,9 @@ class DesktopRelayWsClient:
         self._ssl_context = ssl_context
         self._write_lock = asyncio.Lock()
         self._rpc_tasks: set[asyncio.Task[None]] = set()
+        self._timed_out_tasks: set[asyncio.Task[Any]] = set()
+        self._stream_pump_task: asyncio.Task[None] | None = None
+        self._stream_display_id: str = "display-0"
         self._writer: asyncio.StreamWriter | None = None
         self._last_rx_mono: float = 0.0
         self._handshake_done: bool = False
@@ -699,17 +741,22 @@ class DesktopRelayWsClient:
             if isinstance(obj, dict):
                 return obj
 
-    def _run_rpc_envelope_sync(self, payload: Any) -> dict[str, Any]:
+    def _verify_and_extract_rpc_sync(
+        self,
+        payload: Any,
+    ) -> tuple[dict[str, Any] | None, Any | None, str | None, dict[str, Any] | None]:
+        """Verify ChaosEnvelope v3 ONCE on the exec thread; return (task_dict, lease_obj, cur_nick, error_resp)."""
         if not isinstance(payload, dict) or not cc.is_chaos_envelope_v3(payload):
-            return {
+            return None, None, None, {
                 "ok": False,
                 "error_code": "ENVELOPE_REQUIRED",
                 "error": "Desktop WS requires a signed ChaosEnvelope v3 payload",
             }
         should_reap = False
+        revoked_nick = ""
         with self.daemon._state_lock:
             if self.daemon.disconnected_by_user or self.daemon._pending_reconnect:
-                return {
+                return None, None, None, {
                     "ok": False,
                     "error_code": "DEVICE_DISCONNECTED",
                     "error": "Desktop device is currently disconnected by user",
@@ -727,11 +774,75 @@ class DesktopRelayWsClient:
                 cur_nick = self.daemon.nickname
         if should_reap:
             self.daemon.executor.reap_if_idle(idle_timeout_s=0.0)
-            return {
+            return None, None, None, {
                 "ok": False,
                 "error_code": "DEVICE_SPKI_REVOKED",
                 "error": f"Desktop device '{revoked_nick}' has been revoked by owner",
             }
+        try:
+            task_dict, lease_obj = cc.open_and_verify_envelope_v3_with_lease(
+                payload,
+                owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                e2ee_key=self.daemon.vault["e2ee_master_key"],
+                expected_owner_hash=self.daemon.vault["owner_hash"],
+                replay_cache=self.daemon.replay_cache,
+                revoked_spkis=revoked_snap,
+                expected_target_nickname=cur_nick,
+                expected_target_slot="desktop",
+                expected_device_spki_sha256=str(self.daemon.device_entry["spki_sha256"]),
+            )
+            return (task_dict if isinstance(task_dict, dict) else {}), lease_obj, cur_nick, None
+        except Exception as exc:
+            if not isinstance(exc, cc.ChaosSecurityError):
+                _log_diag("rpc_envelope_verify", exc)
+            return None, None, None, {
+                "ok": False,
+                "error_code": str(getattr(exc, "code", "ENVELOPE_VERIFICATION_FAILED")),
+                "error": scrub_sensitive_telemetry(str(exc)),
+            }
+
+    def _run_rpc_envelope_sync(
+        self,
+        payload: Any,
+        *,
+        preverified: tuple[dict[str, Any], Any, str] | None = None,
+    ) -> dict[str, Any]:
+        if preverified is not None:
+            task_dict_pre, lease_pre, cur_nick = preverified
+        else:
+            if not isinstance(payload, dict) or not cc.is_chaos_envelope_v3(payload):
+                return {
+                    "ok": False,
+                    "error_code": "ENVELOPE_REQUIRED",
+                    "error": "Desktop WS requires a signed ChaosEnvelope v3 payload",
+                }
+            should_reap = False
+            with self.daemon._state_lock:
+                if self.daemon.disconnected_by_user or self.daemon._pending_reconnect:
+                    return {
+                        "ok": False,
+                        "error_code": "DEVICE_DISCONNECTED",
+                        "error": "Desktop device is currently disconnected by user",
+                    }
+                self.daemon.registry.reload()
+                active_dev = self.daemon.registry.get_active_device("desktop")
+                if active_dev is None or self.daemon.registry.is_spki_revoked(str(self.daemon.device_entry["spki_sha256"])):
+                    self._revoked = True
+                    should_reap = True
+                    revoked_nick = self.daemon.nickname
+                else:
+                    if active_dev.get("nickname") and active_dev["nickname"] != self.daemon.nickname:
+                        self.daemon.update_local_nickname(str(active_dev["nickname"]))
+                    revoked_snap = set(self.daemon.registry.revoked_spkis)
+                    cur_nick = self.daemon.nickname
+            if should_reap:
+                self.daemon.executor.reap_if_idle(idle_timeout_s=0.0)
+                return {
+                    "ok": False,
+                    "error_code": "DEVICE_SPKI_REVOKED",
+                    "error": f"Desktop device '{revoked_nick}' has been revoked by owner",
+                }
+            task_dict_pre, lease_pre = None, None
 
         task_id = _sanitize_task_id(payload.get("task_id"), fallback="ws-rpc")
         try:
@@ -756,14 +867,40 @@ class DesktopRelayWsClient:
                     "status": replay.get("status"),
                     "model_calls": replay.get("model_calls"),
                 }
-            exec_res = self.daemon.executor.execute_verified_envelope_v3(
-                payload,
-                owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
-                e2ee_key=self.daemon.vault["e2ee_master_key"],
-                expected_owner_hash=self.daemon.vault["owner_hash"],
-                replay_cache=self.daemon.replay_cache,
-                revoked_spkis=revoked_snap,
-            )
+            if preverified is not None and task_dict_pre is not None:
+                exec_res = self.daemon.executor.execute_verified_envelope_v3(
+                    payload,
+                    owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                    e2ee_key=self.daemon.vault["e2ee_master_key"],
+                    expected_owner_hash=self.daemon.vault["owner_hash"],
+                    replay_cache=self.daemon.replay_cache,
+                    revoked_spkis=set(self.daemon.registry.revoked_spkis),
+                    _preverified_task_and_lease=(task_dict_pre, lease_pre),
+                ) if "preverified_task_and_lease" in inspect.signature(
+                    self.daemon.executor.execute_verified_envelope_v3
+                ).parameters or "_preverified_task_and_lease" in inspect.signature(
+                    self.daemon.executor.execute_verified_envelope_v3
+                ).parameters else self.daemon.executor.execute_task_dict(
+                    task_dict_pre,
+                    lease=lease_pre,
+                    batch_preauthorized=bool(payload.get("batch_preauthorized") is True),
+                ) if callable(getattr(self.daemon.executor, "execute_task_dict", None)) else self.daemon.executor.execute_verified_envelope_v3(
+                    payload,
+                    owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                    e2ee_key=self.daemon.vault["e2ee_master_key"],
+                    expected_owner_hash=self.daemon.vault["owner_hash"],
+                    replay_cache=self.daemon.replay_cache,
+                    revoked_spkis=set(self.daemon.registry.revoked_spkis),
+                )
+            else:
+                exec_res = self.daemon.executor.execute_verified_envelope_v3(
+                    payload,
+                    owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                    e2ee_key=self.daemon.vault["e2ee_master_key"],
+                    expected_owner_hash=self.daemon.vault["owner_hash"],
+                    replay_cache=self.daemon.replay_cache,
+                    revoked_spkis=revoked_snap,
+                )
             if playbook_cache is not None and isinstance(exec_res, dict) and "playbook_cache" not in exec_res:
                 exec_res = dict(exec_res)
                 exec_res["playbook_cache"] = playbook_cache
@@ -788,6 +925,8 @@ class DesktopRelayWsClient:
                 "error_code": code,
                 "error": scrub_sensitive_telemetry(str(exc)),
             }
+        finally:
+            self.daemon._maybe_gc_collect()
 
     def _peek_verified_task_dict_for_timeout(self, payload: Any) -> dict[str, Any] | None:
         """Read-only signature check + decrypt of ChaosEnvelope v3 to resolve signed browser/timeout metadata."""
@@ -808,14 +947,316 @@ class DesktopRelayWsClient:
         except Exception:
             return None
 
+    def _verify_stream_message_sync(self, mtype: str, msg: dict[str, Any]) -> dict[str, Any]:
+        """Verify WS `stream.*` auth on the exec thread with registry reload and revocation checks."""
+        with self.daemon._state_lock:
+            if self.daemon.disconnected_by_user or self.daemon._pending_reconnect:
+                return {
+                    "ok": False,
+                    "error_code": "DEVICE_DISCONNECTED",
+                    "error": "Desktop device is currently disconnected by user",
+                }
+            self.daemon.registry.reload()
+            active_dev = self.daemon.registry.get_active_device("desktop")
+            if active_dev is None or self.daemon.registry.is_spki_revoked(str(self.daemon.device_entry["spki_sha256"])):
+                self._revoked = True
+                return {
+                    "ok": False,
+                    "error_code": "DEVICE_SPKI_REVOKED",
+                    "error": f"Desktop device '{self.daemon.nickname}' has been revoked by owner",
+                }
+            if active_dev.get("nickname") and active_dev["nickname"] != self.daemon.nickname:
+                self.daemon.update_local_nickname(str(active_dev["nickname"]))
+            revoked_snap = set(self.daemon.registry.revoked_spkis)
+            cur_nick = self.daemon.nickname
+
+        dispatch_msg = dict(msg)
+        dispatch_msg.pop("_verified_viewer_spki_sha256", None)
+        env_v3 = (
+            msg.get("chaos_envelope_v3")
+            if isinstance(msg.get("chaos_envelope_v3"), dict)
+            else (
+                msg.get("payload")
+                if isinstance(msg.get("payload"), dict) and cc.is_chaos_envelope_v3(msg.get("payload"))
+                else None
+            )
+        )
+        if env_v3 is not None:
+            try:
+                task_dict, lease_obj = cc.open_and_verify_envelope_v3_with_lease(
+                    env_v3,
+                    owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                    e2ee_key=self.daemon.vault["e2ee_master_key"],
+                    expected_owner_hash=self.daemon.vault["owner_hash"],
+                    replay_cache=self.daemon.replay_cache,
+                    revoked_spkis=revoked_snap,
+                    expected_target_nickname=cur_nick,
+                    expected_target_slot="desktop",
+                    expected_device_spki_sha256=str(self.daemon.device_entry["spki_sha256"]),
+                )
+                if isinstance(task_dict, dict):
+                    dispatch_msg.update(task_dict)
+                    dispatch_msg.pop("_verified_viewer_spki_sha256", None)
+                verified = (
+                    isinstance(lease_obj, (cc.BatchApprovalLease, cc.CampaignApprovalLease))
+                    or env_v3.get("batch_preauthorized") is True
+                )
+                return {
+                    "ok": True,
+                    "verified": verified,
+                    "auth_kind": "envelope_v3",
+                    "dispatch_msg": dispatch_msg,
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error_code": str(getattr(exc, "code", "ENVELOPE_VERIFICATION_FAILED")),
+                    "error": scrub_sensitive_telemetry(str(exc)),
+                }
+
+        verify_peer_fn = getattr(cc, "verify_peer_stream_auth", None)
+        peer_cert = (
+            msg.get("peer_stream_cert")
+            if isinstance(msg.get("peer_stream_cert"), dict)
+            else (
+                msg.get("capability_cert")
+                if isinstance(msg.get("capability_cert"), dict)
+                else (msg.get("stream_cert") if isinstance(msg.get("stream_cert"), dict) else None)
+            )
+        )
+        peer_pop = (
+            msg.get("stream_pop")
+            if isinstance(msg.get("stream_pop"), dict)
+            else (msg.get("pop") if isinstance(msg.get("pop"), dict) else None)
+        )
+        if callable(verify_peer_fn) and (peer_cert is not None or peer_pop is not None):
+            if peer_cert is None or peer_pop is None:
+                return {
+                    "ok": False,
+                    "error_code": "STREAM_POP_INVALID",
+                    "error": "Both PeerStreamCapabilityCert and stream_pop dict are required",
+                }
+            try:
+                own_hosts = {
+                    h.lower(): h
+                    for h in (
+                        cur_nick,
+                        f"slot:desktop:{cur_nick}",
+                        str(self.daemon.device_entry.get("device_id") or "").strip(),
+                        str(getattr(self, "_relay_device_id", "") or "").strip(),
+                    )
+                    if h
+                }
+                pop_target = str(peer_pop.get("target_host") or "").strip()
+                expected_host_val = own_hosts.get(pop_target.lower(), cur_nick)
+                raw_reg_epoch = getattr(self.daemon.registry, "min_stream_cert_epoch", 1)
+                if raw_reg_epoch is None or raw_reg_epoch == "":
+                    reg_min_epoch = 1
+                elif isinstance(raw_reg_epoch, bool):
+                    return {
+                        "ok": False,
+                        "error_code": "STREAM_CERT_INVALID",
+                        "error": "registry min_stream_cert_epoch must be a positive integer >= 1",
+                    }
+                elif isinstance(raw_reg_epoch, int):
+                    if raw_reg_epoch < 1:
+                        return {
+                            "ok": False,
+                            "error_code": "STREAM_CERT_INVALID",
+                            "error": "registry min_stream_cert_epoch must be >= 1",
+                        }
+                    reg_min_epoch = raw_reg_epoch
+                elif isinstance(raw_reg_epoch, str):
+                    s_reg = raw_reg_epoch.strip()
+                    if not s_reg:
+                        reg_min_epoch = 1
+                    elif not (s_reg.isascii() and s_reg.isdigit()) or int(s_reg) < 1:
+                        return {
+                            "ok": False,
+                            "error_code": "STREAM_CERT_INVALID",
+                            "error": "registry min_stream_cert_epoch must be a positive integer >= 1",
+                        }
+                    else:
+                        reg_min_epoch = int(s_reg)
+                else:
+                    return {
+                        "ok": False,
+                        "error_code": "STREAM_CERT_INVALID",
+                        "error": "registry min_stream_cert_epoch must be a positive integer >= 1",
+                    }
+                raw_env_epoch = os.environ.get("CHAOS_MIN_STREAM_CERT_EPOCH", "").strip()
+                if not raw_env_epoch:
+                    env_min_epoch = 1
+                elif not (raw_env_epoch.isascii() and raw_env_epoch.isdigit()) or int(raw_env_epoch) < 1:
+                    return {
+                        "ok": False,
+                        "error_code": "STREAM_CERT_INVALID",
+                        "error": "CHAOS_MIN_STREAM_CERT_EPOCH must be a positive integer >= 1",
+                    }
+                else:
+                    env_min_epoch = int(raw_env_epoch)
+                eff_min_cert_epoch = max(1, reg_min_epoch, env_min_epoch)
+                peer_res = verify_peer_fn(
+                    cert=peer_cert,
+                    pop=peer_pop,
+                    owner_spki_pem=_spki_b64_to_pem(self.daemon.vault["owner_pub_spki_b64"]),
+                    expected_cmd=mtype,
+                    expected_host=expected_host_val,
+                    revoked_spkis=revoked_snap,
+                    replay_cache=self.daemon._stream_pop_replay_cache,
+                    min_cert_epoch=eff_min_cert_epoch,
+                )
+                if isinstance(peer_res, dict) and peer_res.get("ok") is False:
+                    return {
+                        "ok": False,
+                        "error_code": str(peer_res.get("error_code") or "PEER_STREAM_AUTH_FAILED"),
+                        "error": scrub_sensitive_telemetry(str(peer_res.get("error") or "Peer stream auth denied")),
+                    }
+                verified_spki = (
+                    str(peer_res.get("viewer_device_spki_sha256") or "").strip().lower()
+                    if isinstance(peer_res, dict)
+                    else ""
+                )
+                if verified_spki:
+                    dispatch_msg["_verified_viewer_spki_sha256"] = verified_spki
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "auth_kind": "peer_stream_cert",
+                    "dispatch_msg": dispatch_msg,
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error_code": str(getattr(exc, "code", "PEER_STREAM_AUTH_FAILED")),
+                    "error": scrub_sensitive_telemetry(str(exc)),
+                }
+
+        return {
+            "ok": True,
+            "verified": False,
+            "auth_kind": "none",
+            "dispatch_msg": dispatch_msg,
+        }
+
+    async def _stop_stream_pump(self) -> None:
+        task = self._stream_pump_task
+        self._stream_pump_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                _log_diag("stream_pump_cancel", exc)
+
+    def _start_stream_pump(self, writer: asyncio.StreamWriter, display_id: str) -> None:
+        old = self._stream_pump_task
+        if old is not None and not old.done():
+            old.cancel()
+        self._stream_display_id = str(display_id or "display-0")
+        self._stream_pump_task = asyncio.create_task(self._stream_pump_loop(writer))
+
+    async def _stream_pump_loop(self, writer: asyncio.StreamWriter) -> None:
+        start_epoch = int(self.daemon.epoch_guard.current())
+        try:
+            while not writer.is_closing() and not self._revoked:
+                with self.daemon._state_lock:
+                    active = bool(self.daemon._mirror_active)
+                    viewers = list(self.daemon._mirror_viewers)
+                    fps = int(self.daemon._mirror_fps or 0)
+                    disp_id = self._stream_display_id
+                    disconnected = bool(self.daemon.disconnected_by_user or self.daemon._pending_reconnect)
+                if not active or not viewers or fps <= 0 or disconnected:
+                    return
+                if int(self.daemon.epoch_guard.current()) != start_epoch:
+                    return
+                eff_fps = min(30, max(1, fps))
+                tick_start = time.monotonic()
+                frame_res = await self.daemon._run_on_exec_thread(
+                    self.daemon.handle_mirror_command,
+                    "stream.frame",
+                    {"display_id": disp_id},
+                )
+                if (
+                    isinstance(frame_res, dict)
+                    and frame_res.get("ok") is True
+                    and not frame_res.get("idle_unchanged")
+                    and frame_res.get("frame_b64")
+                ):
+                    src_id = (
+                        str(getattr(self, "_relay_device_id", "") or "").strip()
+                        or f"slot:desktop:{self.daemon.nickname}"
+                    )
+                    ts_ms = int(frame_res.get("ts_ms") or int(time.time() * 1000))
+                    raw_png = base64.b64decode(str(frame_res["frame_b64"]))
+                    e2ee_key = self.daemon.vault["e2ee_master_key"]
+                    iv = os.urandom(12)
+                    aad = f"stream.frame|{src_id}|{disp_id}|{ts_ms}".encode("utf-8")
+                    ct, tag = cc.aes256_gcm_encrypt(e2ee_key, iv, raw_png, aad)
+                    e2ee_nonce_b64 = base64.b64encode(iv).decode("ascii")
+                    e2ee_ct_b64 = base64.b64encode(ct + tag).decode("ascii")
+                    for viewer in viewers:
+                        await self._send_json(
+                            writer,
+                            {
+                                "type": "stream.frame",
+                                "src_device_id": src_id,
+                                "host_device_id": src_id,
+                                "dst_device_id": viewer,
+                                "display_id": disp_id,
+                                "mime_type": str(frame_res.get("mime_type") or "image/png"),
+                                "e2ee_alg": "AES-256-GCM",
+                                "e2ee_nonce_b64": e2ee_nonce_b64,
+                                "e2ee_ciphertext_b64": e2ee_ct_b64,
+                                "width": int(frame_res.get("width") or 0),
+                                "height": int(frame_res.get("height") or 0),
+                                "ciphertext_sha256": hashlib.sha256(ct + tag).hexdigest(),
+                                "hud_excluded": bool(frame_res.get("hud_excluded", True)),
+                                "ts_ms": ts_ms,
+                                "sent_at_ms": ts_ms,
+                                "target_fps": eff_fps,
+                                "generation_epoch": int(frame_res.get("generation_epoch") or start_epoch),
+                            },
+                        )
+                elapsed = time.monotonic() - tick_start
+                sleep_s = max(0.01, (1.0 / float(eff_fps)) - elapsed)
+                await asyncio.sleep(sleep_s)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log_diag("stream_pump_loop", exc)
+
     async def _handle_rpc_task(self, writer: asyncio.StreamWriter, req_id: str, payload: Any) -> None:
-        peeked_task = self._peek_verified_task_dict_for_timeout(payload)
+        # Verify & decrypt ChaosEnvelope v3 ONCE off the event-loop thread.
+        task_dict, lease_obj, cur_nick, verify_err = await self.daemon._run_on_exec_thread(
+            self._verify_and_extract_rpc_sync, payload
+        )
+        if verify_err is not None:
+            payload = None
+            try:
+                await self._send_json(writer, {"type": "rpc_result", "id": req_id, "result": verify_err})
+            except (OSError, asyncio.TimeoutError, RuntimeError, TypeError, ValueError) as exc:
+                _log_diag("ws_rpc_result_send", exc)
+            if self._revoked:
+                try:
+                    await self._send_frame(writer, 0x8, b"")
+                except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
+                    _log_diag("ws_revoked_close_send", exc)
+                writer.close()
+            return
+
         eff_timeout_s = _resolve_batch_timeout_s(
             payload,
-            task_dict=peeked_task,
+            task_dict=task_dict,
             default_ms=self.daemon.batch_timeout_ms,
         )
-        exec_task = asyncio.create_task(self.daemon._run_on_exec_thread(self._run_rpc_envelope_sync, payload))
+        preverified = (task_dict, lease_obj, cur_nick) if (task_dict is not None and cur_nick is not None) else None
+        exec_task = asyncio.create_task(
+            self.daemon._run_on_exec_thread(self._run_rpc_envelope_sync, payload, preverified=preverified)
+        )
+        payload = None
         started = time.monotonic()
 
         async def _progress_loop() -> None:
@@ -854,13 +1295,22 @@ class DesktopRelayWsClient:
                     abort_fn()
                 except Exception as exc:
                     _log_diag("browser_abort_on_timeout", exc)
-            exec_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            if len(self._timed_out_tasks) < 32:
+                self._timed_out_tasks.add(exec_task)
+                exec_task.add_done_callback(
+                    lambda t: (self._timed_out_tasks.discard(t), t.exception() if not t.cancelled() else None)
+                )
+            else:
+                exec_task.cancel()
             result = {
                 "ok": False,
                 "error_code": "BATCH_TIMEOUT",
                 "error": f"Desktop batch exceeded timeout ({int(eff_timeout_s * 1000)}ms)",
             }
         finally:
+            preverified = None
+            task_dict = None
+            lease_obj = None
             progress_task.cancel()
             try:
                 await progress_task
@@ -952,6 +1402,10 @@ class DesktopRelayWsClient:
             eff_nick = str(auth_resp.get("nickname") or "").strip()
             if eff_nick:
                 await self.daemon._run_on_exec_thread(self.daemon.update_local_nickname, eff_nick)
+            self._relay_device_id = (
+                str(auth_resp.get("device_id") or "").strip()
+                or f"slot:desktop:{eff_nick or self.daemon.nickname}"
+            )
             with self.daemon._state_lock:
                 if self.daemon._disconnect_epoch != pre_disc_epoch:
                     raise ConnectionError("Disconnect state changed during WebSocket authentication")
@@ -1005,62 +1459,53 @@ class DesktopRelayWsClient:
                         self._rpc_tasks.add(task)
                         task.add_done_callback(self._rpc_tasks.discard)
                 elif mtype in ("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status"):
-                    if mtype == "stream.frame":
-                        # Never echo received stream.frame back to relay (prevents relay reflection/echo loops).
+                    if mtype in ("stream.frame", "stream.status"):
+                        # Never echo received stream.frame or relay stream.status ACKs back to relay.
                         continue
-                    dispatch_msg = dict(msg)
-                    env_v3 = (
-                        msg.get("chaos_envelope_v3")
-                        if isinstance(msg.get("chaos_envelope_v3"), dict)
-                        else (msg.get("payload") if isinstance(msg.get("payload"), dict) and cc.is_chaos_envelope_v3(msg.get("payload")) else None)
+                    relay_src_id = (
+                        str(getattr(self, "_relay_device_id", "") or "").strip()
+                        or f"slot:desktop:{self.daemon.nickname}"
                     )
-                    verified_stream = False
-                    if env_v3 is not None:
-                        try:
-                            task_dict, lease_obj = cc.open_and_verify_envelope_v3_with_lease(
-                                env_v3,
-                                owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
-                                e2ee_key=self.daemon.vault["e2ee_master_key"],
-                                expected_owner_hash=self.daemon.vault["owner_hash"],
-                                replay_cache=self.daemon.replay_cache,
-                                expected_target_nickname=self.daemon.nickname,
-                                expected_target_slot="desktop",
-                                expected_device_spki_sha256=str(self.daemon.device_entry["spki_sha256"]),
-                            )
-                            if isinstance(task_dict, dict):
-                                dispatch_msg.update(task_dict)
-                            if isinstance(lease_obj, (cc.BatchApprovalLease, cc.CampaignApprovalLease)) or env_v3.get("batch_preauthorized") is True:
-                                verified_stream = True
-                        except Exception as exc:
-                            await self._send_json(
-                                writer,
-                                {
-                                    "type": "stream.status",
-                                    "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
-                                    "dst_device_id": str(msg.get("src_device_id") or ""),
-                                    "request_id": str(msg.get("request_id") or ""),
-                                    "payload": {
-                                        "ok": False,
-                                        "cmd": mtype,
-                                        "error_code": str(getattr(exc, "code", "ENVELOPE_VERIFICATION_FAILED")),
-                                        "error": scrub_sensitive_telemetry(str(exc)),
-                                    },
-                                },
-                            )
-                            continue
-                    if mtype in ("stream.start", "stream.input") and not verified_stream:
+                    auth_check = await self.daemon._run_on_exec_thread(
+                        self._verify_stream_message_sync, mtype, msg
+                    )
+                    if not auth_check.get("ok"):
                         await self._send_json(
                             writer,
                             {
                                 "type": "stream.status",
-                                "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
+                                "src_device_id": relay_src_id,
+                                "host_device_id": relay_src_id,
+                                "dst_device_id": str(msg.get("src_device_id") or ""),
+                                "request_id": str(msg.get("request_id") or ""),
+                                "payload": {
+                                    "ok": False,
+                                    "cmd": mtype,
+                                    "error_code": str(auth_check.get("error_code") or "ENVELOPE_VERIFICATION_FAILED"),
+                                    "error": str(auth_check.get("error") or "Stream verification failed"),
+                                },
+                            },
+                        )
+                        continue
+                    dispatch_msg = dict(auth_check.get("dispatch_msg") or msg)
+                    verified_stream = bool(auth_check.get("verified"))
+                    if mtype in ("stream.start", "stream.input", "stream.stop") and not verified_stream:
+                        await self._send_json(
+                            writer,
+                            {
+                                "type": "stream.status",
+                                "src_device_id": relay_src_id,
+                                "host_device_id": relay_src_id,
                                 "dst_device_id": str(msg.get("src_device_id") or ""),
                                 "request_id": str(msg.get("request_id") or ""),
                                 "payload": {
                                     "ok": False,
                                     "cmd": mtype,
                                     "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                                    "error": "Signed ChaosEnvelope v3 with verified CampaignApprovalLease required for remote stream control",
+                                    "error": (
+                                        "Signed ChaosEnvelope v3 with verified lease or PeerStreamCapabilityCert "
+                                        "required for remote stream control"
+                                    ),
                                 },
                             },
                         )
@@ -1070,11 +1515,20 @@ class DesktopRelayWsClient:
                             mtype, dispatch_msg, _verified_envelope=verified_stream
                         )
                     )
+                    if mtype == "stream.start" and isinstance(stream_res, dict) and stream_res.get("ok"):
+                        if int(stream_res.get("target_fps") or 0) > 0:
+                            self._start_stream_pump(writer, str(dispatch_msg.get("display_id") or "display-0"))
+                        else:
+                            await self._stop_stream_pump()
+                    elif mtype == "stream.stop" and isinstance(stream_res, dict) and stream_res.get("ok"):
+                        if not self.daemon._mirror_active:
+                            await self._stop_stream_pump()
                     await self._send_json(
                         writer,
                         {
                             "type": "stream.status",
-                            "src_device_id": str(self.daemon.device_entry.get("device_id") or ""),
+                            "src_device_id": relay_src_id,
+                            "host_device_id": relay_src_id,
                             "dst_device_id": str(msg.get("src_device_id") or ""),
                             "request_id": str(msg.get("request_id") or ""),
                             "payload": stream_res,
@@ -1085,6 +1539,7 @@ class DesktopRelayWsClient:
             self._handshake_done = False
             with self.daemon._state_lock:
                 self.daemon._ws_connected = False
+            await self._stop_stream_pump()
             if ping_task is not None:
                 ping_task.cancel()
                 try:
@@ -1097,6 +1552,11 @@ class DesktopRelayWsClient:
                 t.cancel()
             if self._rpc_tasks:
                 await asyncio.gather(*list(self._rpc_tasks), return_exceptions=True)
+            for t in list(self._timed_out_tasks):
+                t.cancel()
+            if self._timed_out_tasks:
+                await asyncio.gather(*list(self._timed_out_tasks), return_exceptions=True)
+                self._timed_out_tasks.clear()
             self._writer = None
             try:
                 writer.close()
@@ -1305,7 +1765,20 @@ class StandaloneDesktopDaemon:
         guide_hud: Any | None = None,
         ios_companion: Any | None = None,
         batch_timeout_ms: int | None = None,
+        require_compiled_crypto: bool = False,
+        allow_pure_python_test_crypto: bool = False,
+        stream_capturer: Any | None = None,
+        stream_input_injector: Any | None = None,
     ) -> None:
+        self._mock_backend = bool(mock_backend)
+        self._allow_pure_python_test_crypto = bool(
+            allow_pure_python_test_crypto
+            or os.environ.get("CHAOS_ALLOW_PURE_PYTHON_TEST_CRYPTO", "").strip() == "1"
+        )
+        if require_compiled_crypto:
+            enforce_compiled_crypto_for_daemon(
+                allow_pure_python_test_crypto=self._allow_pure_python_test_crypto
+            )
         self.nickname = validate_nickname(nickname)
         self.secrets_dir = Path(secrets_dir).expanduser().resolve()
         self.vault = cc.generate_owner_vault(self.secrets_dir)
@@ -1322,6 +1795,7 @@ class StandaloneDesktopDaemon:
         self.queue_dir, self.results_dir = _ensure_0700_bus_tree(self.bus_root, self.nickname)
 
         self.replay_cache = cc.BoundedReplayCache(max_entries=1024)
+        self._stream_pop_replay_cache = cc.TtlStreamPopReplayCache(max_entries=4096)
         self.learning = LearningEngine(self.secrets_dir / "learning")
         self.idle_timeout_s = float(idle_timeout_s)
         sanitized_bt = _sanitize_positive_timeout_ms(batch_timeout_ms)
@@ -1433,7 +1907,27 @@ class StandaloneDesktopDaemon:
         self._mirror_fps: int = 0
         self._mirror_viewers: set[str] = set()
         self._mirror_active_writer: str | None = None
+        self._mirror_active_writer_spki: str | None = None
         self._mirror_pipeline: dict[str, Any] | None = None
+        self._stream_capturer = stream_capturer
+        self._stream_input_injector = stream_input_injector
+        if self._stream_capturer is None and _stream_backend_mod is not None and not self._mock_backend:
+            self._stream_capturer = _stream_backend_mod.DesktopFrameCapturer(
+                platform_name=str(dev.get("platform") or ""),
+            )
+        if self._stream_input_injector is None and _stream_backend_mod is not None and not self._mock_backend:
+            self._stream_input_injector = _stream_backend_mod.DesktopOsInputInjector(
+                platform_name=str(dev.get("platform") or ""),
+                screen_size_fn=(
+                    self._stream_capturer.get_screen_size
+                    if self._stream_capturer is not None
+                    else None
+                ),
+            )
+        self._session_index: Any = None
+        self._session_index_path: Path | None = None
+        self._exec_pool_closed: bool = False
+        self._gc_cycle_count: int = 0
         self._mirror_monitors: list[Any] = (
             [
                 _cross_os_media_mod.MonitorDescriptor(
@@ -1489,7 +1983,9 @@ class StandaloneDesktopDaemon:
 
     def _on_physical_takeover(self, reason: str = "host_hid") -> int:
         new_epoch = self.epoch_guard.bump_takeover()
-        self._mirror_active_writer = None
+        with self._state_lock:
+            self._mirror_active_writer = None
+            self._mirror_active_writer_spki = None
         if self.mirror_arbiter is not None:
             self.mirror_arbiter.generation_epoch = int(new_epoch)
             self.mirror_arbiter.remote_control_active = False
@@ -1512,6 +2008,17 @@ class StandaloneDesktopDaemon:
             return {"ok": False, "cmd": cmd, "error_code": "MEDIA_BRIDGE_UNAVAILABLE"}
 
         if action == "start":
+            if (
+                not self._mock_backend
+                and not getattr(cc, "_HAS_CRYPTOGRAPHY", False)
+                and not self._allow_pure_python_test_crypto
+            ):
+                return {
+                    "ok": False,
+                    "cmd": cmd,
+                    "error_code": "CRYPTO_BACKEND_COMPILED_REQUIRED",
+                    "error": "Compiled `cryptography` backend required before enabling desktop streaming",
+                }
             plat = str(self.device_entry.get("platform") or "linux").strip().lower()
             if plat not in ("linux", "macos", "windows"):
                 plat = "linux"
@@ -1532,12 +2039,12 @@ class StandaloneDesktopDaemon:
             pipeline = _cross_os_media_mod.negotiate_desktop_pipeline(env)
             raw_viewer = step.get("viewer_device_id") if step.get("viewer_device_id") is not None else step.get("src_device_id")
             viewer = raw_viewer.strip() if isinstance(raw_viewer, str) else ""
-            if not viewer:
+            if not viewer or len(viewer) > _MAX_MIRROR_VIEWER_ID_LEN:
                 return {
                     "ok": False,
                     "cmd": cmd,
                     "error_code": "INVALID_VIEWER_ID",
-                    "error": "Non-empty viewer_device_id required",
+                    "error": f"Non-empty viewer_device_id (<= {_MAX_MIRROR_VIEWER_ID_LEN} chars) required",
                 }
             raw_req_ctrl = step.get("request_control", True)
             if not isinstance(raw_req_ctrl, bool):
@@ -1546,12 +2053,16 @@ class StandaloneDesktopDaemon:
             raw_fps = step.get("requested_fps", 30)
             if raw_fps is None:
                 req_fps = 30
-            elif isinstance(raw_fps, bool) or not isinstance(raw_fps, int) or raw_fps not in (0, 30, 60, 90, 120):
+            elif (
+                isinstance(raw_fps, bool)
+                or not isinstance(raw_fps, int)
+                or not (0 <= raw_fps <= 30 or raw_fps in (60, 90, 120))
+            ):
                 return {
                     "ok": False,
                     "cmd": cmd,
                     "error_code": "ERR_UNSUPPORTED_FPS",
-                    "error": f"requested_fps must be an integer in (0, 30, 60, 90, 120), got {raw_fps!r}",
+                    "error": f"requested_fps must be an integer in (0..30, 60, 90, 120), got {raw_fps!r}",
                 }
             else:
                 req_fps = raw_fps
@@ -1586,80 +2097,169 @@ class StandaloneDesktopDaemon:
                         "error_code": "UNLEASED_MUTATION_FORBIDDEN",
                         "error": "mirror.start with request_control=True requires verified ChaosEnvelope v3 + CampaignApprovalLease",
                     }
-            if req_ctrl and self._mirror_active_writer is not None and self._mirror_active_writer != viewer:
-                return {
-                    "ok": False,
-                    "cmd": cmd,
-                    "error_code": "ERR_CONTROL_LOCK_HELD",
-                    "error": f"Control lock held by {self._mirror_active_writer}",
-                }
-            self._mirror_viewers.add(viewer)
-            if req_ctrl:
-                self._mirror_active_writer = viewer
-                self.mirror_arbiter.generation_epoch = int(self.epoch_guard.current())
-                self.mirror_arbiter.remote_control_active = True
-            self._mirror_active = req_fps > 0
-            self._mirror_fps = req_fps
-            self._mirror_pipeline = pipeline
-            return {
-                "ok": True,
-                "cmd": cmd,
-                "state": "STREAMING_ZERO_BFRAME" if req_fps > 0 else "IDLE_LINK_REST",
-                "target_fps": self._mirror_fps,
-                "active_writer_device_id": self._mirror_active_writer,
-                "generation_epoch": int(self.epoch_guard.current()),
-                "pipeline": pipeline,
-            }
-
-        if action == "stop":
-            viewer = str(step.get("viewer_device_id") or step.get("src_device_id") or "")
-            if viewer:
-                self._mirror_viewers.discard(viewer)
-                if self._mirror_active_writer == viewer:
-                    self._mirror_active_writer = None
-            else:
-                self._mirror_viewers.clear()
-                self._mirror_active_writer = None
-            if not self._mirror_viewers:
-                self._mirror_active = False
-                self._mirror_fps = 0
-                self.mirror_arbiter.remote_control_active = False
-            return {
-                "ok": True,
-                "cmd": cmd,
-                "state": "IDLE_LINK_REST" if not self._mirror_active else "STREAMING_ZERO_BFRAME",
-                "target_fps": self._mirror_fps,
-                "active_writer_device_id": self._mirror_active_writer,
-                "generation_epoch": int(self.epoch_guard.current()),
-            }
-
-        if action == "status":
-            return {
-                "ok": True,
-                "cmd": cmd,
-                "state": "STREAMING_ZERO_BFRAME" if self._mirror_active else "IDLE_LINK_REST",
-                "target_fps": self._mirror_fps if self._mirror_active else 0,
-                "viewers_count": len(self._mirror_viewers),
-                "active_writer_device_id": self._mirror_active_writer,
-                "generation_epoch": int(self.epoch_guard.current()),
-                "pipeline": self._mirror_pipeline,
-            }
-
-        if action == "frame":
-            if not self._mirror_active or not self._mirror_viewers:
+            with self._state_lock:
+                if viewer not in self._mirror_viewers and len(self._mirror_viewers) >= _MAX_MIRROR_VIEWERS:
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error_code": "ERR_TOO_MANY_VIEWERS",
+                        "error": f"Maximum viewer limit ({_MAX_MIRROR_VIEWERS}) reached",
+                    }
+                if req_ctrl and self._mirror_active_writer is not None and self._mirror_active_writer != viewer:
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error_code": "ERR_CONTROL_LOCK_HELD",
+                        "error": f"Control lock held by {self._mirror_active_writer}",
+                    }
+                if req_ctrl and self._mirror_active_writer == viewer and self._mirror_active_writer_spki is not None:
+                    raw_vspki = step.get("_verified_viewer_spki_sha256")
+                    caller_spki = raw_vspki.strip().lower() if isinstance(raw_vspki, str) else ""
+                    if not caller_spki or not hmac.compare_digest(caller_spki, self._mirror_active_writer_spki):
+                        return {
+                            "ok": False,
+                            "cmd": cmd,
+                            "error_code": "ERR_CONTROL_LOCK_HELD",
+                            "error": "Caller SPKI does not match active control writer",
+                        }
+                self._mirror_viewers.add(viewer)
+                if req_ctrl:
+                    self._mirror_active_writer = viewer
+                    raw_vspki = step.get("_verified_viewer_spki_sha256")
+                    self._mirror_active_writer_spki = (
+                        raw_vspki.strip().lower()
+                        if isinstance(raw_vspki, str) and raw_vspki.strip()
+                        else None
+                    )
+                    self.mirror_arbiter.generation_epoch = int(self.epoch_guard.current())
+                    self.mirror_arbiter.remote_control_active = True
+                self._mirror_active = req_fps > 0
+                self._mirror_fps = req_fps
+                self._mirror_pipeline = pipeline
                 return {
                     "ok": True,
                     "cmd": cmd,
-                    "state": "IDLE_LINK_REST",
-                    "target_fps": 0,
+                    "state": "STREAMING_ZERO_BFRAME" if req_fps > 0 else "IDLE_LINK_REST",
+                    "target_fps": self._mirror_fps,
+                    "active_writer_device_id": self._mirror_active_writer,
+                    "generation_epoch": int(self.epoch_guard.current()),
+                    "pipeline": pipeline,
+                }
+
+        if action == "stop":
+            viewer = str(step.get("viewer_device_id") or step.get("src_device_id") or "")
+            is_takeover = bool(step.get("takeover", False))
+            reset_idle = False
+            with self._state_lock:
+                if is_takeover and self._mirror_active_writer_spki is not None:
+                    raw_vspki = step.get("_verified_viewer_spki_sha256")
+                    caller_spki = raw_vspki.strip().lower() if isinstance(raw_vspki, str) else ""
+                    if not caller_spki or not hmac.compare_digest(caller_spki, self._mirror_active_writer_spki):
+                        return {
+                            "ok": False,
+                            "cmd": cmd,
+                            "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                            "error": "Caller SPKI does not match active control writer",
+                        }
+                if is_takeover:
+                    self._mirror_active_writer = None
+                    self._mirror_active_writer_spki = None
+                if viewer:
+                    if self._mirror_active_writer == viewer and self._mirror_active_writer_spki is not None:
+                        raw_vspki = step.get("_verified_viewer_spki_sha256")
+                        caller_spki = raw_vspki.strip().lower() if isinstance(raw_vspki, str) else ""
+                        if not caller_spki or not hmac.compare_digest(caller_spki, self._mirror_active_writer_spki):
+                            return {
+                                "ok": False,
+                                "cmd": cmd,
+                                "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                                "error": "Caller SPKI does not match active control writer",
+                            }
+                    self._mirror_viewers.discard(viewer)
+                    if self._mirror_active_writer == viewer:
+                        self._mirror_active_writer = None
+                        self._mirror_active_writer_spki = None
+                else:
+                    self._mirror_viewers.clear()
+                    self._mirror_active_writer = None
+                    self._mirror_active_writer_spki = None
+                if not self._mirror_viewers:
+                    self._mirror_active = False
+                    self._mirror_fps = 0
+                    self._mirror_pipeline = None
+                    self.mirror_arbiter.remote_control_active = False
+                    inflight = getattr(self.mirror_arbiter, "_inflight_event_ids", None)
+                    if inflight is not None and hasattr(inflight, "clear"):
+                        inflight.clear()
+                    reset_idle = True
+                resp_stop = {
+                    "ok": True,
+                    "cmd": cmd,
+                    "state": "IDLE_LINK_REST" if not self._mirror_active else "STREAMING_ZERO_BFRAME",
+                    "target_fps": self._mirror_fps,
+                    "active_writer_device_id": self._mirror_active_writer,
+                    "generation_epoch": int(self.epoch_guard.current()),
+                }
+            if reset_idle and self._stream_capturer is not None and hasattr(self._stream_capturer, "reset_idle_state"):
+                self._stream_capturer.reset_idle_state()
+            return resp_stop
+
+        if action == "status":
+            with self._state_lock:
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "state": "STREAMING_ZERO_BFRAME" if self._mirror_active else "IDLE_LINK_REST",
+                    "target_fps": self._mirror_fps if self._mirror_active else 0,
+                    "viewers_count": len(self._mirror_viewers),
+                    "active_writer_device_id": self._mirror_active_writer,
+                    "generation_epoch": int(self.epoch_guard.current()),
+                    "pipeline": self._mirror_pipeline,
+                }
+
+        if action == "frame":
+            with self._state_lock:
+                if not self._mirror_active or not self._mirror_viewers:
+                    return {
+                        "ok": True,
+                        "cmd": cmd,
+                        "state": "IDLE_LINK_REST",
+                        "target_fps": 0,
+                        "generation_epoch": int(self.epoch_guard.current()),
+                    }
+                target_fps = self._mirror_fps
+            disp = str(step.get("display_id") or "display-0")
+            if self._stream_capturer is not None:
+                cap = self._stream_capturer.capture_frame(
+                    display_id=disp,
+                    force=bool(step.get("force", False)),
+                )
+                self._maybe_gc_collect()
+                if not cap.get("ok"):
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "state": "CAPTURE_ERROR",
+                        "target_fps": 0,
+                        "display_id": disp,
+                        "generation_epoch": int(self.epoch_guard.current()),
+                        "hud_excluded": True,
+                        "error_code": str(cap.get("error_code") or "FRAME_CAPTURE_FAILED"),
+                        "error": str(cap.get("error") or "Frame capture failed"),
+                    }
+                return {
+                    **cap,
+                    "cmd": cmd,
+                    "state": "IDLE_LINK_REST" if cap.get("idle_unchanged") else "STREAMING_ZERO_BFRAME",
+                    "target_fps": target_fps,
                     "generation_epoch": int(self.epoch_guard.current()),
                 }
             return {
                 "ok": True,
                 "cmd": cmd,
                 "state": "STREAMING_ZERO_BFRAME",
-                "target_fps": self._mirror_fps,
-                "display_id": str(step.get("display_id") or "display-0"),
+                "target_fps": target_fps,
+                "display_id": disp,
                 "generation_epoch": int(self.epoch_guard.current()),
                 "hud_excluded": True,
             }
@@ -1682,20 +2282,31 @@ class StandaloneDesktopDaemon:
                     "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
                     "error": "Input requires strict-int generation_epoch matching active epoch",
                 }
-            if self._mirror_active_writer is None or sender != self._mirror_active_writer:
-                return {
-                    "ok": False,
-                    "cmd": cmd,
-                    "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
-                    "error": f"{sender!r} does not hold active control lock",
-                }
-            if not self.mirror_arbiter.remote_control_active:
-                return {
-                    "ok": False,
-                    "cmd": cmd,
-                    "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
-                    "error": "Remote control revoked by physical takeover",
-                }
+            with self._state_lock:
+                if self._mirror_active_writer is None or sender != self._mirror_active_writer:
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                        "error": f"{sender!r} does not hold active control lock",
+                    }
+                if self._mirror_active_writer_spki is not None:
+                    raw_vspki = step.get("_verified_viewer_spki_sha256")
+                    caller_spki = raw_vspki.strip().lower() if isinstance(raw_vspki, str) else ""
+                    if not caller_spki or not hmac.compare_digest(caller_spki, self._mirror_active_writer_spki):
+                        return {
+                            "ok": False,
+                            "cmd": cmd,
+                            "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                            "error": "Caller SPKI does not match active control writer",
+                        }
+                if not self.mirror_arbiter.remote_control_active:
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error_code": "USER_TAKEOVER_EPOCH_REVOKED",
+                        "error": "Remote control revoked by physical takeover",
+                    }
             try:
                 disp = str(step.get("display_id") or "display-0")
                 nx = float(step.get("norm_x", 0.5))
@@ -1707,7 +2318,7 @@ class StandaloneDesktopDaemon:
                     {"action": str(step.get("action") or "move"), "px": px, "py": py, "display_id": disp},
                     expected_epoch=int(self.epoch_guard.current()),
                 )
-                return {
+                resp: dict[str, Any] = {
                     "ok": True,
                     "cmd": cmd,
                     "accepted": True,
@@ -1716,6 +2327,28 @@ class StandaloneDesktopDaemon:
                     "generation_epoch": int(self.epoch_guard.current()),
                     "event_id": tagged["event_id"],
                 }
+                if self._stream_input_injector is not None and not self._mock_backend:
+                    inj_payload = dict(step)
+                    inj_payload["norm_x"] = nx
+                    inj_payload["norm_y"] = ny
+                    inj_res = self._stream_input_injector.inject(inj_payload)
+                    if not inj_res.get("ok"):
+                        return {
+                            "ok": False,
+                            "cmd": cmd,
+                            "accepted": False,
+                            "error_code": str(inj_res.get("error_code") or "INPUT_INJECT_FAILED"),
+                            "error": str(inj_res.get("error") or "OS input injection failed"),
+                            "generation_epoch": int(self.epoch_guard.current()),
+                            "event_id": tagged["event_id"],
+                        }
+                    resp["injected"] = bool(inj_res.get("injected", True))
+                    resp["backend"] = str(inj_res.get("backend") or "")
+                    if inj_res.get("px") is not None:
+                        resp["px"] = int(inj_res["px"])
+                    if inj_res.get("py") is not None:
+                        resp["py"] = int(inj_res["py"])
+                return resp
             except Exception as exc:
                 return {
                     "ok": False,
@@ -1726,7 +2359,14 @@ class StandaloneDesktopDaemon:
         return {"ok": False, "cmd": cmd, "error_code": "UNKNOWN_MIRROR_CMD"}
 
     def start_worker_mux(self) -> dict[str, Any]:
-        """Start the zero-port ACP multiplexer runtime used by live daemon turns."""
+        """Start the zero-port ACP multiplexer runtime used by live daemon turns (idempotent)."""
+        if self.acp_mux_started and getattr(self, "acp_mux_runtime", None) is not None:
+            return {
+                "ok": True,
+                "started": True,
+                "reused": True,
+                "profiles": list(self.acp_mux_runtime["profiles"]),
+            }
         override = os.environ.get("CHAOS_ACP_MUX_DIR", "").strip()
         runtime = Path(override) if override else (Path.home() / ".chaos-control" / "acp-mux")
         runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1773,14 +2413,62 @@ class StandaloneDesktopDaemon:
         )
         return self.acp_mux
 
+    def _maybe_gc_collect(self) -> None:
+        self._gc_cycle_count += 1
+        if self._gc_cycle_count >= _GC_CYCLE_INTERVAL:
+            self._gc_cycle_count = 0
+            gc.collect()
+
+    def _get_session_index(self, db_path: Path) -> Any:
+        from session_resurrection import SessionIndex
+
+        resolved = db_path.resolve()
+        with self._state_lock:
+            if self._session_index is not None and self._session_index_path == resolved:
+                return self._session_index
+            old = self._session_index
+            self._session_index = None
+            self._session_index_path = None
+        if old is not None and callable(getattr(old, "close", None)):
+            try:
+                old.close()
+            except Exception as exc:
+                _log_diag("session_index_close", exc)
+        idx = SessionIndex(resolved)
+        with self._state_lock:
+            self._session_index = idx
+            self._session_index_path = resolved
+        return idx
+
     def close_clients(self) -> None:
-        for obj in (self.guide_hud, self.shaft_client):
+        with self._state_lock:
+            self._mirror_active = False
+            self._mirror_fps = 0
+            self._mirror_viewers.clear()
+            self._mirror_active_writer = None
+            self._mirror_active_writer_spki = None
+            self._mirror_pipeline = None
+            sess_idx = self._session_index
+            self._session_index = None
+            self._session_index_path = None
+        if sess_idx is not None and callable(getattr(sess_idx, "close", None)):
+            try:
+                sess_idx.close()
+            except Exception as exc:
+                _log_diag("close_session_index", exc)
+        for obj in (self._stream_capturer, self._stream_input_injector, self.guide_hud, self.shaft_client):
             close_fn = getattr(obj, "close", None) if obj is not None else None
             if callable(close_fn):
                 try:
                     close_fn()
                 except Exception as exc:
                     _log_diag("close_client", exc)
+        if not self._exec_pool_closed:
+            self._exec_pool_closed = True
+            try:
+                self._exec_pool.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                _log_diag("exec_pool_shutdown", exc)
 
     def _touch_heartbeat_safe(self) -> None:
         with self._state_lock:
@@ -2043,15 +2731,16 @@ class StandaloneDesktopDaemon:
                     workspace = Path(roots[0])
                     if (workspace / ".git").exists():
                         wave_snap = snapshot_workspace(workspace)
+                        if isinstance(wave_snap, dict) and isinstance(wave_snap.get("files"), dict):
+                            wave_snap["files"].clear()
+                            wave_snap.pop("files", None)
                 except Exception as snap_exc:
                     _log_diag("wave_snapshot", snap_exc)
                 try:
-                    from session_resurrection import SessionIndex
-
                     runtime_dir = Path.home() / ".chaos-control" / "run"
                     runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                     tier = "kernel_sandbox" if sys.platform.startswith("linux") else "sandbox"
-                    SessionIndex(Path.home() / ".chaos-control" / "sessions.sqlite").record_spawn(
+                    self._get_session_index(Path.home() / ".chaos-control" / "sessions.sqlite").record_spawn(
                         task_id,
                         argv=["chaos-desktop-daemon", task_id],
                         cwd=str(Path.cwd()),
@@ -2127,11 +2816,15 @@ class StandaloneDesktopDaemon:
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 }
             finally:
+                if isinstance(wave_snap, dict):
+                    wave_snap.pop("files", None)
+                wave_snap = None
                 if locked:
                     from core.session_lock import session_lock_id
                     from core.state_store import SESSION_LOCKS
 
                     SESSION_LOCKS.release(session_lock_id("desktop", self.nickname))
+                self._maybe_gc_collect()
 
             out_file = _result_file_path(self.results_dir, task_id)
             _write_0600(out_file, json.dumps(result_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
@@ -2257,14 +2950,17 @@ def _paired_mobile_spki_present(secrets_dir: str) -> bool:
 
 
 def _load_core_attr(module_file: str, attr: str):
-    import importlib.util
-
-    path = Path(__file__).resolve().parents[1] / "core" / module_file
-    spec = importlib.util.spec_from_file_location("_chaos_" + module_file.replace(".", "_"), path)
-    if spec is None or spec.loader is None or not path.is_file():
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _CORE_MOD_CACHE.get(module_file)
+    if mod is None:
+        path = Path(__file__).resolve().parents[1] / "core" / module_file
+        if not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_chaos_" + module_file.replace(".", "_"), path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _CORE_MOD_CACHE[module_file] = mod
     return getattr(mod, attr, None)
 
 
@@ -2339,16 +3035,9 @@ def build_status_json(
     except Exception:
         pass
     try:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location(
-            "sandbox_runner", Path(__file__).resolve().parent / "sandbox_runner.py"
-        )
-        if spec and spec.loader:
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+        if _sandbox_mod is not None:
             roots = [str(Path.cwd())]
-            payload["sandbox"] = mod.SandboxProfileRunner(roots).doctor()
+            payload["sandbox"] = _sandbox_mod.SandboxProfileRunner(roots).doctor()
     except Exception as exc:
         payload["sandbox"] = {"ok": False, "code": type(exc).__name__}
     try:
@@ -2422,6 +3111,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Clear remote user-disconnect flag on the relay upon startup",
     )
     ap.add_argument("--once", action="store_true", help="Send heartbeat / process pending tasks once and exit")
+    ap.add_argument(
+        "--allow-pure-python-test-crypto",
+        action="store_true",
+        help="Allow pure-Python crypto fallback (test/CI only; never recommended for production)",
+    )
     args = ap.parse_args(argv)
     if args.status_json or args.simulate_mobile_peer:
         report = build_status_json(
@@ -2435,6 +3129,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report.get("ok") and report.get("within_500ms") else 1
     if not args.nickname:
         ap.error("--nickname is required unless --status-json or --simulate-mobile-peer")
+
+    enforce_compiled_crypto_for_daemon(
+        allow_pure_python_test_crypto=bool(args.allow_pure_python_test_crypto)
+    )
 
     roots = args.workspace_root or [str(Path.cwd())]
     try:

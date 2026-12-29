@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import html
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import urllib.parse
@@ -20,12 +22,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+_X11_DISPLAY_RE = re.compile(r"^:[0-9]+(?:\.[0-9]+)?$")
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from core.device_registry import validate_nickname  # noqa: E402
-from core.safe_fs import atomic_write_regular_file  # noqa: E402
+from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
 from core.version import APP_VERSION  # noqa: E402
 from core.version_resolver import resolve_runtime_version  # noqa: E402
 
@@ -91,6 +95,163 @@ def _validate_relay_url(relay_url: str) -> str:
     return clean
 
 
+def default_daemon_venv_python(install_home: Path | None = None) -> Path:
+    base = (install_home or (Path.home() / ".local" / "share" / "chaos-control")).expanduser().resolve()
+    return base / "venv" / "bin" / "python3"
+
+
+def _python_has_compiled_cryptography(python_exe: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [
+                python_exe,
+                "-c",
+                "import cryptography; from cryptography.hazmat.primitives.asymmetric import ec; "
+                "from cryptography.hazmat.primitives.ciphers.aead import AESGCM; print('ok')",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def provision_daemon_venv(
+    venv_dir: Path,
+    *,
+    base_python: str | None = None,
+    allow_pip: bool = True,
+) -> dict[str, Any]:
+    """Create or verify a dedicated daemon venv with compiled `cryptography`."""
+    target = Path(venv_dir).expanduser().resolve()
+    venv_py = target / "bin" / "python3"
+    if venv_py.is_file() and _python_has_compiled_cryptography(str(venv_py)):
+        return {
+            "ok": True,
+            "venv_dir": str(target),
+            "python": str(venv_py),
+            "compiled_cryptography": True,
+            "reused": True,
+        }
+
+    chosen_py = base_python
+    use_system_site = False
+    if chosen_py is None:
+        sys_py = "/usr/bin/python3"
+        if Path(sys_py).is_file() and _python_has_compiled_cryptography(sys_py):
+            chosen_py = sys_py
+            use_system_site = True
+        else:
+            chosen_py = sys.executable or shutil.which("python3") or "python3"
+            if _python_has_compiled_cryptography(chosen_py):
+                use_system_site = True
+    else:
+        if _python_has_compiled_cryptography(chosen_py):
+            use_system_site = True
+
+    cmd = [chosen_py, "-m", "venv"]
+    if use_system_site:
+        cmd.append("--system-site-packages")
+    cmd.append(str(target))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "venv_dir": str(target),
+            "python": str(venv_py),
+            "compiled_cryptography": False,
+            "error_code": "VENV_CREATE_FAILED",
+            "error": (proc.stderr or proc.stdout or "").strip()[:300],
+        }
+
+    if not _python_has_compiled_cryptography(str(venv_py)) and allow_pip:
+        pip_proc = subprocess.run(
+            [str(venv_py), "-m", "pip", "install", "--quiet", "cryptography"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if pip_proc.returncode != 0:
+            return {
+                "ok": False,
+                "venv_dir": str(target),
+                "python": str(venv_py),
+                "compiled_cryptography": False,
+                "error_code": "CRYPTOGRAPHY_INSTALL_FAILED",
+                "error": (pip_proc.stderr or pip_proc.stdout or "").strip()[:300],
+            }
+
+    has_crypto = _python_has_compiled_cryptography(str(venv_py))
+    return {
+        "ok": bool(has_crypto),
+        "venv_dir": str(target),
+        "python": str(venv_py),
+        "compiled_cryptography": bool(has_crypto),
+        "system_site_packages": use_system_site,
+        "reused": False,
+        **({} if has_crypto else {"error_code": "CRYPTOGRAPHY_IMPORT_FAILED"}),
+    }
+
+
+def _detect_safe_x11_env(
+    display: str | None = None,
+    xauthority: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Validate explicit or auto-detected X11 DISPLAY / XAUTHORITY for systemd Environment= lines."""
+    resolved_display: str | None = None
+    if display is not None:
+        clean_d = _validate_systemd_token(display.strip(), "display")
+        if clean_d:
+            if not _X11_DISPLAY_RE.fullmatch(clean_d):
+                raise ValueError(f"display must match :N or :N.M: {clean_d!r}")
+            resolved_display = clean_d
+    else:
+        env_d = str(os.environ.get("DISPLAY") or "").strip()
+        if env_d and _X11_DISPLAY_RE.fullmatch(env_d):
+            try:
+                resolved_display = _validate_systemd_token(env_d, "display")
+            except ValueError:
+                resolved_display = None
+
+    resolved_xauth: str | None = None
+    if xauthority is not None:
+        clean_x = _validate_systemd_token(xauthority.strip(), "xauthority")
+        if clean_x:
+            cand_x = Path(clean_x)
+            try:
+                st_x = os.lstat(cand_x)
+            except FileNotFoundError:
+                st_x = None
+            if st_x is not None:
+                if stat.S_ISLNK(st_x.st_mode) or cand_x.is_symlink():
+                    raise ValueError(f"xauthority must not be a symlink: {clean_x!r}")
+                if not stat.S_ISREG(st_x.st_mode):
+                    raise ValueError(f"xauthority must be a regular file: {clean_x!r}")
+            resolved_xauth = clean_x
+    elif resolved_display is not None:
+        env_x = str(os.environ.get("XAUTHORITY") or "").strip()
+        if env_x:
+            try:
+                cand = Path(env_x)
+                if cand.is_file() and not cand.is_symlink():
+                    resolved_xauth = _validate_systemd_token(str(cand), "xauthority")
+            except (OSError, ValueError):
+                resolved_xauth = None
+        if resolved_xauth is None:
+            default_x = Path.home() / ".Xauthority"
+            try:
+                if default_x.is_file() and not default_x.is_symlink():
+                    resolved_xauth = _validate_systemd_token(str(default_x), "xauthority")
+            except (OSError, ValueError):
+                resolved_xauth = None
+    return resolved_display, resolved_xauth
+
+
 def default_service_manifest_path(platform_name: str, home_dir: Path | None = None) -> Path:
     home = (home_dir or Path.home()).expanduser().resolve()
     plat = platform_name.strip().lower()
@@ -112,6 +273,8 @@ def render_service_manifest(
     relay_url: str = "",
     python_executable: str | None = None,
     daemon_script: str | Path | None = None,
+    display: str | None = None,
+    xauthority: str | None = None,
 ) -> str:
     plat = _validate_no_ctrl(platform_name or "", "platform_name").strip().lower()
     raw_nick = _validate_no_ctrl(nickname, "nickname")
@@ -188,14 +351,24 @@ def render_service_manifest(
             ).get("version")
             or APP_VERSION
         )
+        safe_display, safe_xauth = _detect_safe_x11_env(display=display, xauthority=xauthority)
+        env_lines: list[str] = []
+        if safe_display:
+            env_lines.append(f'Environment="DISPLAY={safe_display}"')
+        if safe_xauth:
+            env_lines.append(f'Environment="XAUTHORITY={safe_xauth}"')
+        env_block = ("\n".join(env_lines) + "\n") if env_lines else ""
         return (
             "[Unit]\n"
             f"Description=ChaosControl v{display_version} Zero-Popup Standalone Desktop Agent\n"
             "After=network-online.target\n\n"
             "[Service]\n"
             "Type=simple\n"
+            f"{env_block}"
             f'ExecStart="{py_exe}" "{daemon_py}" --nickname "{clean_nick}" '
             f'--secrets-dir "{sec_dir}" --workspace-root "{ws_root}"{relay_tail}\n'
+            "MemoryHigh=512M\n"
+            "MemoryMax=1G\n"
             "Restart=on-failure\n"
             "RestartSec=5\n"
             "NoNewPrivileges=true\n"
@@ -426,3 +599,157 @@ def migrate_legacy_v1_artifacts(
         "daemon_reloaded": daemon_reloaded,
         "systemctl_calls": systemctl_calls,
     }
+
+
+def refresh_systemd_user_unit(
+    install_home: Path,
+    *,
+    home_dir: Path | None = None,
+    run_systemctl: bool = True,
+    systemctl_runner: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
+    """Refresh an existing non-symlink chaos-control-desktop.service with CalVer, cgroup bounds, X11 env, and venv python."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    dest = Path(install_home).expanduser().resolve()
+    unit_path = home / ".config" / "systemd" / "user" / "chaos-control-desktop.service"
+    if not unit_path.exists() or unit_path.is_symlink():
+        return {"ok": True, "skipped": True, "reason": "unit_absent_or_symlink", "unit_path": str(unit_path)}
+
+    display_version = str(
+        resolve_runtime_version(
+            repo_root=dest,
+            release_meta_path=dest / "RELEASE_META.json",
+        ).get("version")
+        or APP_VERSION
+    )
+    venv_py = default_daemon_venv_python(dest)
+    use_venv_py = str(venv_py) if (venv_py.is_file() and _python_has_compiled_cryptography(str(venv_py))) else ""
+    safe_display, safe_xauth = _detect_safe_x11_env()
+
+    raw_unit = read_regular_file(unit_path, limit=65_536)
+    if raw_unit is None:
+        return {"ok": True, "skipped": True, "reason": "unit_absent_or_symlink", "unit_path": str(unit_path)}
+    lines = raw_unit.decode("utf-8").splitlines()
+    out_lines: list[str] = []
+    section = ""
+    saw_desc = False
+    saw_mem_high = False
+    saw_mem_max = False
+    saw_display = False
+    saw_xauth = False
+
+    def _flush_service_additions() -> None:
+        nonlocal saw_mem_high, saw_mem_max, saw_display, saw_xauth
+        if safe_display and not saw_display:
+            out_lines.append(f'Environment="DISPLAY={safe_display}"')
+            saw_display = True
+        if safe_xauth and not saw_xauth:
+            out_lines.append(f'Environment="XAUTHORITY={safe_xauth}"')
+            saw_xauth = True
+        if not saw_mem_high:
+            out_lines.append("MemoryHigh=512M")
+            saw_mem_high = True
+        if not saw_mem_max:
+            out_lines.append("MemoryMax=1G")
+            saw_mem_max = True
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if section == "Service":
+                _flush_service_additions()
+            section = stripped[1:-1].strip()
+            out_lines.append(raw_line)
+            continue
+        if section == "Unit" and stripped.startswith("Description="):
+            out_lines.append(f"Description=ChaosControl v{display_version} Zero-Popup Standalone Desktop Agent")
+            saw_desc = True
+            continue
+        if section == "Service":
+            if stripped.startswith("MemoryHigh="):
+                out_lines.append("MemoryHigh=512M")
+                saw_mem_high = True
+                continue
+            if stripped.startswith("MemoryMax="):
+                out_lines.append("MemoryMax=1G")
+                saw_mem_max = True
+                continue
+            if safe_display and re.fullmatch(r'Environment="?DISPLAY=[^"]*"?', stripped):
+                out_lines.append(f'Environment="DISPLAY={safe_display}"')
+                saw_display = True
+                continue
+            if safe_xauth and re.fullmatch(r'Environment="?XAUTHORITY=[^"]*"?', stripped):
+                out_lines.append(f'Environment="XAUTHORITY={safe_xauth}"')
+                saw_xauth = True
+                continue
+            if use_venv_py and stripped.startswith("ExecStart="):
+                _validate_systemd_token(use_venv_py, "python_executable")
+                m_q = re.match(r'^ExecStart="[^"]+"(\s+.*)?$', stripped)
+                m_u = re.match(r'^ExecStart=(?:\\.|[^\s"])+(\s+.*)?$', stripped)
+                if m_q:
+                    out_lines.append(f'ExecStart="{use_venv_py}"{m_q.group(1) or ""}')
+                elif m_u:
+                    out_lines.append(f'ExecStart="{use_venv_py}"{m_u.group(1) or ""}')
+                else:
+                    out_lines.append(raw_line)
+                continue
+        out_lines.append(raw_line)
+
+    if section == "Service":
+        _flush_service_additions()
+    if not saw_desc and out_lines:
+        out_lines.insert(1, f"Description=ChaosControl v{display_version} Zero-Popup Standalone Desktop Agent")
+
+    updated_text = "\n".join(out_lines) + "\n"
+    atomic_write_regular_file(unit_path, updated_text.encode("utf-8"), mode=0o600)
+
+    calls: list[dict[str, Any]] = []
+    skip_sc = os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1"
+    if run_systemctl and not skip_sc:
+        calls.append(_invoke_systemctl(["systemctl", "--user", "daemon-reload"], systemctl_runner=systemctl_runner))
+        is_act = _invoke_systemctl(
+            ["systemctl", "--user", "is-active", "--quiet", "chaos-control-desktop.service"],
+            systemctl_runner=systemctl_runner,
+        )
+        calls.append(is_act)
+        if is_act.get("returncode") == 0:
+            calls.append(
+                _invoke_systemctl(
+                    ["systemctl", "--user", "try-restart", "chaos-control-desktop.service"],
+                    systemctl_runner=systemctl_runner,
+                )
+            )
+    return {
+        "ok": True,
+        "skipped": False,
+        "unit_path": str(unit_path),
+        "version": display_version,
+        "venv_python": use_venv_py or None,
+        "display": safe_display,
+        "xauthority": safe_xauth,
+        "systemctl_calls": calls,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import json
+
+    ap = argparse.ArgumentParser(description="ChaosControl desktop service installer helpers")
+    ap.add_argument("--provision-venv", action="store_true", help="Provision/verify dedicated daemon venv")
+    ap.add_argument("--refresh-installed-unit", action="store_true", help="Refresh existing systemd user unit")
+    ap.add_argument("--install-home", default=str(Path.home() / ".local" / "share" / "chaos-control"))
+    ap.add_argument("--no-pip", action="store_true", help="Skip pip install fallback during venv provisioning")
+    args = ap.parse_args(argv)
+    out: dict[str, Any] = {"ok": True}
+    if args.provision_venv:
+        dest = Path(args.install_home).expanduser().resolve()
+        out["venv"] = provision_daemon_venv(dest / "venv", allow_pip=not args.no_pip)
+    if args.refresh_installed_unit:
+        out["unit_refresh"] = refresh_systemd_user_unit(Path(args.install_home))
+    print(json.dumps(out, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

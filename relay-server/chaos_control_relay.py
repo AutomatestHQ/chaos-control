@@ -153,7 +153,97 @@ async def _deny_unauthorized(
         raise audit_exc
 
 VERSION = "1.3.0"
-RELAY_VERSION = VERSION
+_CALVER_VERSION_RE = re.compile(
+    r"^(?:[1-9]\d*\.\d{8}\.(?:0|[1-9]\d*)|(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$"
+)
+_CALVER_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def _normalize_calver_str(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if cleaned.startswith("v"):
+        cleaned = cleaned[1:]
+    if not _CALVER_VERSION_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _normalize_commit_sha(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().lower()
+    return cleaned if _CALVER_COMMIT_SHA_RE.fullmatch(cleaned) else ""
+
+
+def _read_regular_json_nofollow(path: Path, max_bytes: int = 65_536) -> dict[str, Any] | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        raw = os.read(fd, max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _resolve_relay_calver() -> tuple[str, str]:
+    """Resolve commit-derived relay CalVer and commit SHA with safe standalone fallbacks."""
+    env_sha = _normalize_commit_sha(os.environ.get("RENDER_GIT_COMMIT", ""))
+    env_ver = _normalize_calver_str(os.environ.get("CHAOS_CONTROL_DERIVED_VERSION", ""))
+    if env_ver is not None:
+        return env_ver, env_sha
+
+    try:
+        from core.version_resolver import resolve_runtime_version
+
+        resolved = resolve_runtime_version(
+            repo_root=_REPO_ROOT,
+            release_meta_path=_REPO_ROOT / "RELEASE_META.json",
+            fallback_version=VERSION,
+        )
+        if isinstance(resolved, dict) and resolved.get("source") != "fallback":
+            ver = _normalize_calver_str(resolved.get("version"))
+            if ver is not None:
+                sha = _normalize_commit_sha(resolved.get("commit_sha")) or env_sha
+                return ver, sha
+    except Exception:
+        pass
+
+    meta_candidates: list[Path] = [
+        Path(__file__).resolve().parent / "RELEASE_META.json",
+        _REPO_ROOT / "RELEASE_META.json",
+    ]
+    env_meta = os.environ.get("CHAOS_CONTROL_RELEASE_META_PATH", "").strip()
+    if env_meta:
+        meta_candidates.append(Path(env_meta))
+    for cand in meta_candidates:
+        data = _read_regular_json_nofollow(cand)
+        if not data:
+            continue
+        ver = _normalize_calver_str(data.get("version"))
+        if ver is not None:
+            sha = _normalize_commit_sha(data.get("commit_sha")) or env_sha
+            return ver, sha
+
+    return VERSION, env_sha
+
+
+RELAY_VERSION, RELAY_COMMIT_SHA = _resolve_relay_calver()
 BLIND_E2EE_PROFILE = "1.2.0"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -7027,6 +7117,7 @@ _FORBIDDEN_PERSONAL_NICK_RE = re.compile(
 MAX_FLEET_PEERS = 64
 MAX_FLEET_CONNECTIONS = 128
 MAX_STREAM_SESSIONS = 64
+MAX_STREAM_VIEWERS_PER_SESSION = 32
 MAX_CONSUMED_ENROLLMENT_NONCES = 1024
 MAX_CONSUMED_STREAM_ENV_NONCES = 4096
 
@@ -7226,6 +7317,337 @@ def _verify_stream_env_target_matches_host(
     return True, "", ""
 
 
+_PEER_STREAM_CERT_SCHEMA = "chaos-peer-stream-cert/v1"
+_STREAM_CAPABILITY_ALLOWED_OPS: frozenset[str] = frozenset({
+    "stream.start",
+    "stream.stop",
+    "stream.frame",
+    "stream.input",
+    "stream.status",
+})
+_MAX_PEER_STREAM_CERT_TTL_MS = 30 * 24 * 60 * 60 * 1000
+_STREAM_CERT_MAX_FUTURE_SKEW_MS = 60_000
+_STREAM_POP_DEFAULT_MAX_SKEW_MS = 120_000
+_PEM_PUB_BEGIN = "-----BEGIN PUBLIC KEY-----"
+_PEM_PUB_END = "-----END PUBLIC KEY-----"
+
+
+def _canonical_stream_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _parse_env_revoked_spkis(revoked_spkis: Any = None) -> set[str]:
+    if revoked_spkis is not None:
+        out: set[str] = set()
+        for item in revoked_spkis:
+            if not isinstance(item, str):
+                raise ValueError("SPKI_INVALID: revoked_spkis entries must be strings")
+            pin = item.strip().lower()
+            if not pin:
+                continue
+            if not _HEX64_RE.fullmatch(pin):
+                raise ValueError("SPKI_INVALID: revoked_spkis contains invalid non-64-hex SPKI pin")
+            out.add(pin)
+        return out
+    raw_rev = os.environ.get("CHAOS_REVOKED_SPKIS", "").strip()
+    out = set()
+    if raw_rev:
+        for tok in raw_rev.split(","):
+            pin = tok.strip().lower()
+            if not pin:
+                continue
+            if not _HEX64_RE.fullmatch(pin):
+                raise ValueError("SPKI_INVALID: CHAOS_REVOKED_SPKIS contains invalid non-64-hex SPKI pin")
+            out.add(pin)
+    return out
+
+
+def _parse_env_min_stream_cert_epoch(min_cert_epoch: int | None = None) -> int:
+    if min_cert_epoch is not None:
+        if isinstance(min_cert_epoch, bool) or not isinstance(min_cert_epoch, int) or min_cert_epoch < 1:
+            raise ValueError("STREAM_CERT_INVALID: min_cert_epoch must be a positive integer >= 1")
+        return min_cert_epoch
+    raw = os.environ.get("CHAOS_MIN_STREAM_CERT_EPOCH", "").strip()
+    if not raw:
+        return 1
+    if not raw.isdigit():
+        raise ValueError("STREAM_CERT_INVALID: CHAOS_MIN_STREAM_CERT_EPOCH must be a positive integer >= 1")
+    val = int(raw)
+    if val < 1:
+        raise ValueError("STREAM_CERT_INVALID: CHAOS_MIN_STREAM_CERT_EPOCH must be >= 1")
+    return val
+
+
+def _extract_stream_auth_error_code(exc: Exception, default: str = "STREAM_CERT_INVALID") -> str:
+    code = getattr(exc, "code", None)
+    if isinstance(code, str) and code.strip():
+        return code.strip()
+    head = str(exc).split(":", 1)[0].strip()
+    if head.startswith(("STREAM_CERT_", "STREAM_POP_", "SPKI_INVALID")):
+        return head
+    return default
+
+
+def _verify_peer_stream_auth_stdlib(
+    *,
+    cert: dict[str, Any],
+    pop: dict[str, Any],
+    owner_spki_b64: str,
+    expected_cmd: str,
+    expected_host: str = "",
+    revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
+    min_cert_epoch: int = 1,
+    now_ms: int | None = None,
+    max_skew_ms: int = _STREAM_POP_DEFAULT_MAX_SKEW_MS,
+) -> dict[str, Any]:
+    """Pure-stdlib verifier for PeerStreamCapabilityCert + ECDSA P-256 stream_pop."""
+    if not isinstance(expected_cmd, str) or expected_cmd not in _STREAM_CAPABILITY_ALLOWED_OPS:
+        raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: PeerStreamCapabilityCert forbidden for {expected_cmd!r}")
+    if isinstance(max_skew_ms, bool) or not isinstance(max_skew_ms, int) or max_skew_ms <= 0:
+        raise ValueError("STREAM_POP_INVALID: max_skew_ms must be a positive integer")
+    eff_now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if isinstance(eff_now_ms, bool) or not isinstance(eff_now_ms, int) or eff_now_ms < 0:
+        raise ValueError("STREAM_POP_INVALID: now_ms must be a non-negative integer")
+    if not isinstance(cert, dict):
+        raise ValueError("STREAM_CERT_INVALID: peer_stream_cert must be a JSON object")
+    if cert.get("schema") != _PEER_STREAM_CERT_SCHEMA:
+        raise ValueError(f"STREAM_CERT_INVALID: expected schema {_PEER_STREAM_CERT_SCHEMA!r}")
+
+    eff_min_epoch = _parse_env_min_stream_cert_epoch(min_cert_epoch)
+    cert_epoch = cert.get("cert_epoch")
+    issued_at_ms = cert.get("issued_at_ms")
+    expires_at_ms = cert.get("expires_at_ms")
+    if (
+        isinstance(cert_epoch, bool) or not isinstance(cert_epoch, int)
+        or isinstance(issued_at_ms, bool) or not isinstance(issued_at_ms, int)
+        or isinstance(expires_at_ms, bool) or not isinstance(expires_at_ms, int)
+    ):
+        raise ValueError("STREAM_CERT_INVALID: cert_epoch, issued_at_ms, and expires_at_ms must be strict integers")
+    if cert_epoch < 1 or cert_epoch < eff_min_epoch:
+        raise ValueError(f"STREAM_CERT_EPOCH_REVOKED: cert_epoch {cert_epoch} < min_cert_epoch {eff_min_epoch}")
+
+    owner_der, expected_owner_sha = _decode_and_check_owner_spki(owner_spki_b64)
+    owner_sha = cert.get("owner_spki_sha256")
+    if not isinstance(owner_sha, str) or not _HEX64_RE.fullmatch(owner_sha) or not hmac.compare_digest(owner_sha, expected_owner_sha):
+        raise ValueError("STREAM_CERT_INVALID: owner_spki_sha256 does not match pinned owner SPKI")
+
+    viewer_sha = cert.get("viewer_device_spki_sha256")
+    if not isinstance(viewer_sha, str) or not _HEX64_RE.fullmatch(viewer_sha):
+        raise ValueError("STREAM_CERT_INVALID: viewer_device_spki_sha256 must be 64 lowercase hex chars")
+
+    eff_revoked = _parse_env_revoked_spkis(revoked_spkis)
+    if viewer_sha in eff_revoked:
+        raise ValueError("STREAM_CERT_REVOKED: viewer_device_spki_sha256 is revoked")
+
+    ops_raw = cert.get("allowed_ops")
+    if not isinstance(ops_raw, list) or not ops_raw:
+        raise ValueError("STREAM_CERT_SCOPE_FORBIDDEN: allowed_ops must be a non-empty list of stream.* ops")
+    ops_set: set[str] = set()
+    for item in ops_raw:
+        if not isinstance(item, str) or item not in _STREAM_CAPABILITY_ALLOWED_OPS:
+            raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: op {item!r} forbidden in PeerStreamCapabilityCert")
+        ops_set.add(item)
+    ops_sorted = sorted(ops_set)
+
+    host_scope_raw = cert.get("host_scope")
+    if not isinstance(host_scope_raw, str):
+        raise ValueError("STREAM_CERT_INVALID: host_scope must be a string")
+    host_scope = host_scope_raw.strip()
+    if not host_scope or len(host_scope) > 128 or any(not (0x21 <= ord(ch) <= 0x7E) for ch in host_scope):
+        raise ValueError("STREAM_CERT_INVALID: host_scope must be 1..128 printable non-space ASCII chars")
+
+    if issued_at_ms > eff_now_ms + _STREAM_CERT_MAX_FUTURE_SKEW_MS:
+        raise ValueError("STREAM_CERT_INVALID: cert issued_at_ms exceeds future clock-skew bound")
+    if eff_now_ms > expires_at_ms:
+        raise ValueError("STREAM_CERT_EXPIRED: PeerStreamCapabilityCert has expired")
+    ttl = expires_at_ms - issued_at_ms
+    if ttl <= 0 or ttl > _MAX_PEER_STREAM_CERT_TTL_MS:
+        raise ValueError(f"STREAM_CERT_INVALID: cert TTL {ttl}ms out of (0, {_MAX_PEER_STREAM_CERT_TTL_MS}]")
+
+    try:
+        cert_sig_der = _decode_strict_b64(cert.get("signature_b64"), "signature_b64", max_b64_len=256)
+    except Exception as exc:
+        raise ValueError(f"STREAM_CERT_INVALID: malformed signature_b64: {exc}") from exc
+
+    cert_claims: dict[str, Any] = {
+        "allowed_ops": ops_sorted,
+        "cert_epoch": cert_epoch,
+        "expires_at_ms": expires_at_ms,
+        "host_scope": host_scope,
+        "issued_at_ms": issued_at_ms,
+        "owner_spki_sha256": owner_sha,
+        "schema": _PEER_STREAM_CERT_SCHEMA,
+        "viewer_device_spki_sha256": viewer_sha,
+    }
+    if not _ecdsa_p256_verify_stdlib(owner_der, _canonical_stream_json_bytes(cert_claims), cert_sig_der):
+        raise ValueError("STREAM_CERT_INVALID: owner ECDSA P-256 certificate signature invalid")
+
+    if expected_cmd not in ops_sorted:
+        raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: command {expected_cmd!r} not in cert allowed_ops")
+    clean_expected_host = expected_host.strip() if isinstance(expected_host, str) else ""
+    if host_scope != "*" and clean_expected_host and not hmac.compare_digest(clean_expected_host, host_scope):
+        raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: target host {clean_expected_host!r} outside cert host_scope")
+
+    if not isinstance(pop, dict):
+        raise ValueError("STREAM_POP_INVALID: stream_pop must be a JSON object")
+    pop_cmd = pop.get("cmd")
+    if not isinstance(pop_cmd, str) or pop_cmd not in _STREAM_CAPABILITY_ALLOWED_OPS:
+        raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: stream_pop cmd {pop_cmd!r} forbidden")
+    if pop_cmd != expected_cmd:
+        raise ValueError(f"STREAM_POP_INVALID: stream_pop cmd {pop_cmd!r} does not match {expected_cmd!r}")
+
+    pop_host = pop.get("target_host")
+    if (
+        not isinstance(pop_host, str)
+        or not (1 <= len(pop_host) <= 128)
+        or any(not (0x21 <= ord(ch) <= 0x7E) for ch in pop_host)
+    ):
+        raise ValueError("STREAM_POP_INVALID: target_host must be 1..128 printable non-whitespace ASCII chars")
+    if clean_expected_host and not hmac.compare_digest(pop_host, clean_expected_host):
+        raise ValueError("STREAM_POP_INVALID: stream_pop target_host does not match expected_host")
+    if host_scope != "*" and not hmac.compare_digest(pop_host, host_scope):
+        raise ValueError("STREAM_CERT_SCOPE_FORBIDDEN: stream_pop target_host outside cert host_scope")
+
+    gen_epoch = pop.get("generation_epoch")
+    if isinstance(gen_epoch, bool) or not isinstance(gen_epoch, int) or gen_epoch < 1:
+        raise ValueError("STREAM_POP_INVALID: stream_pop generation_epoch must be a positive integer >= 1")
+    ts_ms = pop.get("ts_ms")
+    if isinstance(ts_ms, bool) or not isinstance(ts_ms, int) or ts_ms < 0:
+        raise ValueError("STREAM_POP_INVALID: stream_pop ts_ms must be a non-negative integer")
+    if abs(eff_now_ms - ts_ms) > max_skew_ms:
+        raise ValueError("STREAM_POP_EXPIRED: stream_pop ts_ms exceeds allowed clock skew")
+
+    nonce = pop.get("challenge_nonce")
+    if not isinstance(nonce, str) or not (16 <= len(nonce) <= 128) or any(not (0x21 <= ord(ch) <= 0x7E) for ch in nonce):
+        raise ValueError("STREAM_POP_INVALID: challenge_nonce must be 16..128 printable non-space ASCII chars")
+
+    viewer_spki_b64 = pop.get("viewer_device_spki_b64")
+    try:
+        viewer_der = _decode_strict_b64(viewer_spki_b64, "viewer_device_spki_b64", max_b64_len=256)
+        _decode_p256_spki_der(viewer_der)
+    except Exception as exc:
+        raise ValueError(f"STREAM_POP_INVALID: malformed viewer_device_spki_b64: {exc}") from exc
+    derived_viewer_sha = hashlib.sha256(viewer_der).hexdigest()
+    if not hmac.compare_digest(derived_viewer_sha, viewer_sha):
+        raise ValueError("STREAM_POP_SPKI_MISMATCH: stream_pop device key does not match certificate")
+
+    try:
+        pop_sig_der = _decode_strict_b64(pop.get("pop_sig_b64"), "pop_sig_b64", max_b64_len=256)
+    except Exception as exc:
+        raise ValueError(f"STREAM_POP_INVALID: malformed pop_sig_b64: {exc}") from exc
+
+    pop_claims: dict[str, Any] = {
+        "challenge_nonce": nonce,
+        "cmd": pop_cmd,
+        "generation_epoch": gen_epoch,
+        "target_host": pop_host,
+        "ts_ms": ts_ms,
+        "viewer_device_spki_b64": viewer_spki_b64,
+    }
+    if not _ecdsa_p256_verify_stdlib(viewer_der, _canonical_stream_json_bytes(pop_claims), pop_sig_der):
+        raise ValueError("STREAM_POP_INVALID: device-key ECDSA P-256 PoP signature invalid")
+
+    return {
+        "ok": True,
+        "viewer_device_spki_sha256": derived_viewer_sha,
+        "cert_epoch": cert_epoch,
+        "host_scope": host_scope,
+        "cmd": expected_cmd,
+        "auth_mode": "peer_stream_cert_pop",
+        "challenge_nonce": nonce,
+    }
+
+
+def _verify_peer_stream_auth_at_edge(
+    *,
+    cert: dict[str, Any],
+    pop: dict[str, Any],
+    owner_spki_b64: str,
+    expected_cmd: str,
+    expected_host: str = "",
+    revoked_spkis: set[str] | frozenset[str] | list[str] | None = None,
+    min_cert_epoch: int | None = None,
+    now_ms: int | None = None,
+    max_skew_ms: int = _STREAM_POP_DEFAULT_MAX_SKEW_MS,
+) -> dict[str, Any]:
+    """Delegate PeerStreamCapabilityCert + PoP verification to security.chaos_crypto when present, else stdlib fallback."""
+    eff_revoked = _parse_env_revoked_spkis(revoked_spkis)
+    eff_min_epoch = _parse_env_min_stream_cert_epoch(min_cert_epoch)
+    if _chaos_crypto is not None and hasattr(_chaos_crypto, "verify_peer_stream_auth"):
+        owner_spki_pem = "\n".join([_PEM_PUB_BEGIN, owner_spki_b64.strip(), _PEM_PUB_END, ""])
+        res = _chaos_crypto.verify_peer_stream_auth(
+            cert=cert,
+            pop=pop,
+            owner_spki_pem=owner_spki_pem,
+            expected_cmd=expected_cmd,
+            expected_host=expected_host,
+            revoked_spkis=eff_revoked,
+            min_cert_epoch=eff_min_epoch,
+            replay_cache=None,
+            now_ms=now_ms,
+            max_skew_ms=max_skew_ms,
+        )
+        return {
+            **res,
+            "challenge_nonce": str(pop.get("challenge_nonce") or ""),
+        }
+    return _verify_peer_stream_auth_stdlib(
+        cert=cert,
+        pop=pop,
+        owner_spki_b64=owner_spki_b64,
+        expected_cmd=expected_cmd,
+        expected_host=expected_host,
+        revoked_spkis=eff_revoked,
+        min_cert_epoch=eff_min_epoch,
+        now_ms=now_ms,
+        max_skew_ms=max_skew_ms,
+    )
+
+
+def _record_consumed_stream_pop(state: RelayState, viewer_sha: str, challenge_nonce: str, now_ms: int) -> tuple[bool, str]:
+    """Track stream_pop nonces in RelayState's bounded stream replay cache (seq=0 prevents cross-epoch reuse)."""
+    fresh_ok, err_code = _record_consumed_stream_env_v3(
+        state,
+        {
+            "nonce_b64": f"stream_pop:{viewer_sha}:{challenge_nonce}",
+            "task_id": "stream_pop",
+            "session_id": viewer_sha,
+            "seq": 0,
+            "expires_at_ms": now_ms + 300_000,
+        },
+        now_ms,
+    )
+    if fresh_ok:
+        return True, ""
+    if err_code == "ERR_STREAM_ENVELOPE_REPLAY":
+        return False, "STREAM_POP_REPLAYED"
+    return False, err_code
+
+
+def _verify_peer_cert_sender_spki(
+    state: RelayState,
+    verified_peer_cert: dict[str, Any],
+    caller_device_id: str,
+) -> tuple[bool, str, str]:
+    cid = caller_device_id.strip() if isinstance(caller_device_id, str) else ""
+    if not cid:
+        return True, "", ""
+    peer = state.fleet_peers.get(cid)
+    if not isinstance(peer, dict):
+        return True, "", ""
+    reg_spki = str(peer.get("spki_sha256") or "").strip().lower()
+    if not reg_spki or not _HEX64_RE.fullmatch(reg_spki):
+        return True, "", ""
+    cert_spki = str(verified_peer_cert.get("viewer_device_spki_sha256") or "").strip().lower()
+    if not cert_spki or not _HEX64_RE.fullmatch(cert_spki) or not hmac.compare_digest(cert_spki, reg_spki):
+        return (
+            False,
+            "STREAM_CERT_SENDER_SPKI_MISMATCH",
+            "peer_stream_cert viewer_device_spki_sha256 does not match caller registered spki_sha256",
+        )
+    return True, "", ""
+
+
 def _verify_stream_lease_if_sealed(
     state: RelayState,
     msg: dict[str, Any],
@@ -7233,8 +7655,11 @@ def _verify_stream_lease_if_sealed(
     *,
     host_id: str = "",
     preverified_env_v3: dict[str, Any] | None = None,
+    expected_cmd: str = "",
+    preverified_peer_cert: dict[str, Any] | None = None,
+    caller_device_id: str = "",
 ) -> tuple[bool, str, str]:
-    """Enforce signed ChaosEnvelope v3 + CampaignApprovalLease / MAX_APPROVALS=1 + host target binding when sealed/E2EE mode or owner SPKI pin is active."""
+    """Enforce signed ChaosEnvelope v3 + CampaignApprovalLease or PeerStreamCapabilityCert + PoP when sealed/E2EE mode or owner SPKI pin is active."""
     pinned_spki = os.environ.get("OWNER_ECDSA_SPKI_B64", "").strip()
     require_e2ee = _require_e2ee_v2_enabled()
     if not require_e2ee and not pinned_spki:
@@ -7245,6 +7670,8 @@ def _verify_stream_lease_if_sealed(
             "OWNER_SPKI_REQUIRED",
             "CHAOS_REQUIRE_E2EE_V2=1 requires OWNER_ECDSA_SPKI_B64 to verify signed ChaosEnvelope v3",
         )
+    if preverified_peer_cert is not None:
+        return _verify_peer_cert_sender_spki(state, preverified_peer_cert, caller_device_id)
     if preverified_env_v3 is not None:
         if host_id:
             ok_t, t_code, t_err = _verify_stream_env_target_matches_host(state, preverified_env_v3, host_id)
@@ -7256,6 +7683,35 @@ def _verify_stream_lease_if_sealed(
         ):
             return True, "", ""
         return False, "UNLEASED_MUTATION_FORBIDDEN", "Stream envelope lacks verified campaign_lease or preauthorization"
+    peer_cert = msg.get("peer_stream_cert")
+    stream_pop = msg.get("stream_pop")
+    if isinstance(peer_cert, dict) and isinstance(stream_pop, dict):
+        eff_cmd = (expected_cmd or str(msg.get("type") or "")).strip().lower()
+        if eff_cmd not in _STREAM_CAPABILITY_ALLOWED_OPS:
+            return False, "STREAM_CERT_SCOPE_FORBIDDEN", f"PeerStreamCapabilityCert forbidden for {eff_cmd!r}"
+        try:
+            res = _verify_peer_stream_auth_at_edge(
+                cert=peer_cert,
+                pop=stream_pop,
+                owner_spki_b64=pinned_spki,
+                expected_cmd=eff_cmd,
+                expected_host=host_id,
+                now_ms=now_ms,
+            )
+        except Exception as exc:
+            return False, _extract_stream_auth_error_code(exc), str(exc)
+        ok_spki, spki_code, spki_err = _verify_peer_cert_sender_spki(state, res, caller_device_id)
+        if not ok_spki:
+            return False, spki_code, spki_err
+        fresh_ok, fresh_code = _record_consumed_stream_pop(
+            state,
+            str(res["viewer_device_spki_sha256"]),
+            str(res["challenge_nonce"]),
+            now_ms,
+        )
+        if not fresh_ok:
+            return False, fresh_code, "stream_pop challenge_nonce already consumed (replay rejected)"
+        return True, "", ""
     env_v3 = msg.get("chaos_envelope_v3")
     if isinstance(env_v3, dict) and is_chaos_envelope_v3(env_v3):
         try:
@@ -7278,7 +7734,7 @@ def _verify_stream_lease_if_sealed(
             return False, "UNLEASED_MUTATION_FORBIDDEN", "Stream envelope lacks verified campaign_lease or preauthorization"
         except Exception as exc:
             return False, "ENVELOPE_VERIFICATION_FAILED", str(exc)
-    return False, "UNLEASED_MUTATION_FORBIDDEN", "Sealed/E2EE mode requires signed ChaosEnvelope v3 with verified lease or preauthorization"
+    return False, "UNLEASED_MUTATION_FORBIDDEN", "Sealed/E2EE mode requires signed ChaosEnvelope v3 or PeerStreamCapabilityCert+stream_pop"
 
 
 async def _safe_send_ws_json(state: RelayState, target_w: asyncio.StreamWriter, obj: dict[str, Any]) -> bool:
@@ -7297,6 +7753,7 @@ async def _handle_ws_stream_message(
     *,
     authed_device_id: str = "",
     preverified_env_v3: dict[str, Any] | None = None,
+    preverified_peer_cert: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Multiplex E2EE `stream.start`/`stop`/`frame`/`input`/`status` with strict authenticated identity, single-writer lock & takeover epoch."""
     mtype = str(msg.get("type") or "").strip().lower()
@@ -7327,7 +7784,10 @@ async def _handle_ws_stream_message(
 
     src_id = resolved_src
     dst_id = str(msg.get("dst_device_id") or msg.get("host_device_id") or "").strip()
-    host_id = str(msg.get("host_device_id") or dst_id or src_id).strip()
+    if mtype == "stream.frame":
+        host_id = str(msg.get("host_device_id") or src_id).strip()
+    else:
+        host_id = str(msg.get("host_device_id") or dst_id or src_id).strip()
     if not host_id or not _WS_DEVICE_ID_RE.fullmatch(host_id):
         return {"type": "stream.status", "ok": False, "error_code": "ERR_INVALID_HOST_DEVICE_ID"}
     now_ms = state.now_ms()
@@ -7367,12 +7827,18 @@ async def _handle_ws_stream_message(
         if not isinstance(raw_vis, bool):
             return {"type": "stream.status", "ok": False, "error_code": "ERR_INVALID_PARAM", "error": "viewer_visible must be bool"}
         visible = raw_vis
-        if req_ctrl:
-            ok_lease, err_code, err_msg = _verify_stream_lease_if_sealed(
-                state, msg, now_ms, host_id=host_id, preverified_env_v3=preverified_env_v3
-            )
-            if not ok_lease:
-                return {"type": "stream.status", "ok": False, "error_code": err_code, "error": err_msg}
+        ok_lease, err_code, err_msg = _verify_stream_lease_if_sealed(
+            state,
+            msg,
+            now_ms,
+            host_id=host_id,
+            preverified_env_v3=preverified_env_v3,
+            expected_cmd=mtype,
+            preverified_peer_cert=preverified_peer_cert,
+            caller_device_id=src_id,
+        )
+        if not ok_lease:
+            return {"type": "stream.status", "ok": False, "error_code": err_code, "error": err_msg}
         if req_ctrl and sess["active_writer_device_id"] not in (None, viewer_id):
             return {
                 "type": "stream.status",
@@ -7380,6 +7846,14 @@ async def _handle_ws_stream_message(
                 "error_code": "ERR_CONTROL_LOCK_HELD",
                 "active_writer_device_id": sess["active_writer_device_id"],
                 "generation_epoch": sess["generation_epoch"],
+            }
+        if viewer_id not in sess["viewers"] and len(sess["viewers"]) >= MAX_STREAM_VIEWERS_PER_SESSION:
+            return {
+                "type": "stream.status",
+                "ok": False,
+                "error_code": "ERR_STREAM_VIEWER_LIMIT_EXCEEDED",
+                "active_viewers": len(sess["viewers"]),
+                "max_viewers": MAX_STREAM_VIEWERS_PER_SESSION,
             }
         cid = f"conn:{viewer_id}->{host_id}:mirror"
         if cid not in state.fleet_connections and len(state.fleet_connections) >= MAX_FLEET_CONNECTIONS:
@@ -7417,12 +7891,14 @@ async def _handle_ws_stream_message(
 
     if mtype == "stream.stop":
         viewer_id = src_id
-        if bool(msg.get("takeover", False)):
+        is_takeover = bool(msg.get("takeover", False))
+        if is_takeover:
             if src_id not in (host_id, sess["active_writer_device_id"]):
                 return {"type": "stream.status", "ok": False, "error_code": "ERR_TAKEOVER_UNAUTHORIZED"}
             sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
             sess["active_writer_device_id"] = None
-        if viewer_id in sess["viewers"]:
+        was_viewer = viewer_id in sess["viewers"]
+        if was_viewer:
             sess["viewers"].remove(viewer_id)
         if sess["active_writer_device_id"] == viewer_id:
             sess["active_writer_device_id"] = None
@@ -7433,7 +7909,7 @@ async def _handle_ws_stream_message(
         state.fleet_connections.pop(f"conn:{viewer_id}->{host_id}:mirror", None)
         await state.save_devices_state_async()
         target_w = state.resolve_writer_for_device(host_id)
-        if target_w is not None and target_w is not sender_writer:
+        if (was_viewer or is_takeover) and target_w is not None and target_w is not sender_writer:
             await _safe_send_ws_json(state, target_w, {**msg, "src_device_id": viewer_id, "viewer_device_id": viewer_id, "dst_device_id": host_id})
         return {"type": "stream.status", "ok": True, **dict(sess)}
 
@@ -7447,7 +7923,14 @@ async def _handle_ws_stream_message(
                 "error": f"stream.input dst_device_id {dst_id!r} must match host_device_id {host_id!r}",
             }
         ok_lease, err_code, err_msg = _verify_stream_lease_if_sealed(
-            state, msg, now_ms, host_id=host_id, preverified_env_v3=preverified_env_v3
+            state,
+            msg,
+            now_ms,
+            host_id=host_id,
+            preverified_env_v3=preverified_env_v3,
+            expected_cmd=mtype,
+            preverified_peer_cert=preverified_peer_cert,
+            caller_device_id=src_id,
         )
         if not ok_lease:
             return {"type": "stream.status", "ok": False, "error_code": err_code, "error": err_msg}
@@ -8446,7 +8929,10 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 {
                     "status": "ok",
                     "service": "chaos-control-relay",
-                    "version": RELAY_VERSION,
+                    "version": VERSION,
+                    "relay_version": RELAY_VERSION,
+                    "protocol_version": VERSION,
+                    "relay_commit_sha": RELAY_COMMIT_SHA,
                     "blind_e2ee_profile": BLIND_E2EE_PROFILE,
                     "e2ee_v2_supported": True,
                     "e2ee_v3_supported": True,
@@ -8634,7 +9120,10 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             now_ms = state.now_ms()
             await _send_http_json(writer, 200, "OK", {
                 "ok": True,
-                "version": RELAY_VERSION,
+                "version": VERSION,
+                "relay_version": RELAY_VERSION,
+                "protocol_version": VERSION,
+                "relay_commit_sha": RELAY_COMMIT_SHA,
                 "blind_e2ee_profile": BLIND_E2EE_PROFILE,
                 "e2ee_v2_supported": True,
                 "e2ee_v3_supported": True,
@@ -8643,6 +9132,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 "desktop_online": state.is_desktop_online(now_ms=now_ms),
                 "phone": state.phone_meta,
                 "devices": state.snapshot_devices(now_ms=now_ms),
+                "fleet": state.snapshot_fleet(now_ms=now_ms),
                 "drive_worker_configured": _drive_credentials() is not None,
                 "legacy_goal_enabled": _legacy_goal_enabled(),
                 "agent_configured": bool(_legacy_goal_enabled() and os.environ.get("AGENT_API_KEY", "").strip()),
@@ -8654,6 +9144,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             await _send_http_json(writer, 200, "OK", {
                 "ok": True,
                 "relay_version": RELAY_VERSION,
+                "protocol_version": VERSION,
+                "relay_commit_sha": RELAY_COMMIT_SHA,
                 "server_time_ms": now_ms,
                 "devices": state.snapshot_devices(now_ms=now_ms),
                 "fleet": state.snapshot_fleet(now_ms=now_ms),
@@ -8700,6 +9192,10 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 return
             pinned_spki = os.environ.get("OWNER_ECDSA_SPKI_B64", "").strip()
             env_v3 = body.get("chaos_envelope_v3")
+            peer_cert = body.get("peer_stream_cert")
+            stream_pop = body.get("stream_pop")
+            has_peer_cert = isinstance(peer_cert, dict) and isinstance(stream_pop, dict)
+            has_env_v3 = isinstance(env_v3, dict) and is_chaos_envelope_v3(env_v3)
             hdr_dev_id = str(headers.get("x-chaos-device-id") or "").strip()
             body_src_id = str(body.get("src_device_id") or "").strip()
             if node_ok:
@@ -8747,8 +9243,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         return
             if (
                 not pinned_spki
-                or not isinstance(env_v3, dict)
-                or not is_chaos_envelope_v3(env_v3)
+                or (not has_env_v3 and not has_peer_cert)
                 or not caller_dev_id
                 or caller_dev_id not in state.fleet_peers
             ):
@@ -8759,7 +9254,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     {
                         "ok": False,
                         "error_code": "ERR_HTTP_STREAM_MUTATION_FORBIDDEN",
-                        "error": "Mutating /stream/* requires authenticated WebSocket connection or paired peer + owner-signed ChaosEnvelope v3",
+                        "error": "Mutating /stream/* requires authenticated WebSocket connection or paired peer + owner-signed ChaosEnvelope v3 or PeerStreamCapabilityCert+stream_pop",
                     },
                 )
                 return
@@ -8832,64 +9327,127 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     )
                     return
             now_ms = state.now_ms()
-            try:
-                edge_res = verify_blind_envelope_at_edge(env_v3, owner_pub_spki_b64=pinned_spki, now_ms=now_ms)
-                if edge_res.get("verified") is not True:
-                    raise ValueError("ENVELOPE_VERIFICATION_FAILED: edge verification did not confirm signature")
-            except Exception as exc:
-                await _send_http_json(
-                    writer,
-                    403,
-                    "Forbidden",
-                    {"ok": False, "error_code": "ENVELOPE_VERIFICATION_FAILED", "error": str(exc)},
+            edge_res: dict[str, Any] | None = None
+            verified_peer_cert: dict[str, Any] | None = None
+            if has_peer_cert:
+                try:
+                    verified_peer_cert = _verify_peer_stream_auth_at_edge(
+                        cert=peer_cert,
+                        pop=stream_pop,
+                        owner_spki_b64=pinned_spki,
+                        expected_cmd=msg_type,
+                        expected_host=host_id,
+                        now_ms=now_ms,
+                    )
+                except Exception as exc:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {
+                            "ok": False,
+                            "error_code": _extract_stream_auth_error_code(exc),
+                            "error": str(exc),
+                        },
+                    )
+                    return
+                ok_spki, spki_code, spki_err = _verify_peer_cert_sender_spki(state, verified_peer_cert, caller_dev_id)
+                if not ok_spki:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {
+                            "ok": False,
+                            "error_code": spki_code,
+                            "error": spki_err,
+                        },
+                    )
+                    return
+                async with state.write_lock:
+                    fresh_pop, replay_code = _record_consumed_stream_pop(
+                        state,
+                        str(verified_peer_cert["viewer_device_spki_sha256"]),
+                        str(verified_peer_cert["challenge_nonce"]),
+                        now_ms,
+                    )
+                if not fresh_pop:
+                    status_c = 503 if replay_code == "ERR_STREAM_REPLAY_CACHE_FULL" else 409
+                    reason_s = "Service Unavailable" if status_c == 503 else "Conflict"
+                    await _send_http_json(
+                        writer,
+                        status_c,
+                        reason_s,
+                        {
+                            "ok": False,
+                            "error_code": replay_code,
+                            "error": (
+                                "Stream envelope replay cache full; retry after active TTL window expires"
+                                if replay_code == "ERR_STREAM_REPLAY_CACHE_FULL"
+                                else "stream_pop challenge_nonce already consumed on /stream/* (replay rejected)"
+                            ),
+                        },
+                    )
+                    return
+            else:
+                try:
+                    edge_res = verify_blind_envelope_at_edge(env_v3, owner_pub_spki_b64=pinned_spki, now_ms=now_ms)
+                    if edge_res.get("verified") is not True:
+                        raise ValueError("ENVELOPE_VERIFICATION_FAILED: edge verification did not confirm signature")
+                except Exception as exc:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {"ok": False, "error_code": "ENVELOPE_VERIFICATION_FAILED", "error": str(exc)},
+                    )
+                    return
+                ok_target, target_code, target_err = _verify_stream_env_target_matches_host(state, edge_res, host_id)
+                if not ok_target:
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {"ok": False, "error_code": target_code, "error": target_err},
+                    )
+                    return
+                needs_stream_lease = msg_type == "stream.input" or (
+                    msg_type == "stream.start" and bool(body.get("request_control", True))
                 )
-                return
-            ok_target, target_code, target_err = _verify_stream_env_target_matches_host(state, edge_res, host_id)
-            if not ok_target:
-                await _send_http_json(
-                    writer,
-                    403,
-                    "Forbidden",
-                    {"ok": False, "error_code": target_code, "error": target_err},
-                )
-                return
-            needs_stream_lease = msg_type == "stream.input" or (
-                msg_type == "stream.start" and bool(body.get("request_control", True))
-            )
-            if needs_stream_lease and not (
-                edge_res.get("batch_preauthorized") is True or isinstance(edge_res.get("campaign_lease"), dict)
-            ):
-                await _send_http_json(
-                    writer,
-                    403,
-                    "Forbidden",
-                    {
-                        "ok": False,
-                        "error_code": "UNLEASED_MUTATION_FORBIDDEN",
-                        "error": "Stream envelope lacks verified campaign_lease or preauthorization",
-                    },
-                )
-                return
-            async with state.write_lock:
-                fresh_env, replay_code = _record_consumed_stream_env_v3(state, env_v3, now_ms)
-            if not fresh_env:
-                status_c = 503 if replay_code == "ERR_STREAM_REPLAY_CACHE_FULL" else 409
-                reason_s = "Service Unavailable" if status_c == 503 else "Conflict"
-                await _send_http_json(
-                    writer,
-                    status_c,
-                    reason_s,
-                    {
-                        "ok": False,
-                        "error_code": replay_code,
-                        "error": (
-                            "Stream envelope replay cache full; retry after active TTL window expires"
-                            if replay_code == "ERR_STREAM_REPLAY_CACHE_FULL"
-                            else "ChaosEnvelope v3 already consumed on /stream/* (replay rejected)"
-                        ),
-                    },
-                )
-                return
+                if needs_stream_lease and not (
+                    edge_res.get("batch_preauthorized") is True or isinstance(edge_res.get("campaign_lease"), dict)
+                ):
+                    await _send_http_json(
+                        writer,
+                        403,
+                        "Forbidden",
+                        {
+                            "ok": False,
+                            "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                            "error": "Stream envelope lacks verified campaign_lease or preauthorization",
+                        },
+                    )
+                    return
+                async with state.write_lock:
+                    fresh_env, replay_code = _record_consumed_stream_env_v3(state, env_v3, now_ms)
+                if not fresh_env:
+                    status_c = 503 if replay_code == "ERR_STREAM_REPLAY_CACHE_FULL" else 409
+                    reason_s = "Service Unavailable" if status_c == 503 else "Conflict"
+                    await _send_http_json(
+                        writer,
+                        status_c,
+                        reason_s,
+                        {
+                            "ok": False,
+                            "error_code": replay_code,
+                            "error": (
+                                "Stream envelope replay cache full; retry after active TTL window expires"
+                                if replay_code == "ERR_STREAM_REPLAY_CACHE_FULL"
+                                else "ChaosEnvelope v3 already consumed on /stream/* (replay rejected)"
+                            ),
+                        },
+                    )
+                    return
             res = await _handle_ws_stream_message(
                 state,
                 writer,
@@ -8897,6 +9455,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 {**body, "type": msg_type},
                 authed_device_id=caller_dev_id,
                 preverified_env_v3=edge_res,
+                preverified_peer_cert=verified_peer_cert,
             )
             err_c = str(res.get("error_code") or "")
             if res.get("ok"):
@@ -8905,7 +9464,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 status_code, reason = 400, "Bad Request"
             elif err_c == "ERR_STREAM_REPLAY_CACHE_FULL":
                 status_code, reason = 503, "Service Unavailable"
-            elif err_c in ("ERR_CONTROL_LOCK_HELD", "USER_TAKEOVER_EPOCH_REVOKED", "ERR_STREAM_ENVELOPE_REPLAY"):
+            elif err_c in ("ERR_CONTROL_LOCK_HELD", "USER_TAKEOVER_EPOCH_REVOKED", "ERR_STREAM_ENVELOPE_REPLAY", "STREAM_POP_REPLAYED"):
                 status_code, reason = 409, "Conflict"
             else:
                 status_code, reason = 403, "Forbidden"

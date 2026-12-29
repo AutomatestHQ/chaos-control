@@ -171,6 +171,8 @@ RUNTIME_PYTHON_FILES = (
     "core/grounded_ui_span_and_key_isolation_guard.py",
     "core/chaos_vr_session_and_byoa_guard.py",
     "core/pbr_shader_and_gpu_lookdev_guard.py",
+    "desktop-agent/desktop_stream_backend.py",
+    "desktop-agent/desktop_companion_ui.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

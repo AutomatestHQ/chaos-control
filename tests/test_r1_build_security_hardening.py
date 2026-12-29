@@ -714,6 +714,8 @@ class BundleParityAndUpgraderTests(unittest.TestCase):
             "security/chaos_crypto.py",
             "desktop-agent/chaos_desktop_daemon.py",
             "desktop-agent/install_service.py",
+            "desktop-agent/desktop_stream_backend.py",
+            "desktop-agent/desktop_companion_ui.py",
         )
         eloop_msg = os.strerror(errno.ELOOP)
         for case, version_src, use_symlink, expected_errs in (

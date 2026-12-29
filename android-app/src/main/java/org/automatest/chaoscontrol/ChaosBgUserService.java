@@ -36,6 +36,7 @@ import android.provider.Settings;
 import android.system.Os;
 import android.text.InputType;
 import android.util.Base64;
+import android.util.Log;
 import android.util.SparseArray;
 import android.view.KeyEvent;
 import android.view.WindowInsets;
@@ -157,15 +158,50 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private final VirtualDisplayWatchdog clientWatchdog = new VirtualDisplayWatchdog(
             ChaosBgUserService::clientAlive, () -> { }, this::releaseDisplaysForIdle);
 
+    private static final String LOG_TAG = "ChaosBgUserService";
     private static final int MAX_CONSUMED_PROJECTION_TOKENS = 256;
     private final Object streamLock = new Object();
     private final Set<String> streamViewers = new LinkedHashSet<>();
     private final LinkedHashSet<String> consumedProjectionTokens = new LinkedHashSet<>();
     private String streamActiveWriter = null;
+    private volatile String streamActiveWriterSpki = "";
     private String streamActiveLeaseId = null;
     private long streamActiveLeaseExpiresAtMs = 0L;
+    private boolean streamActivePeerCertAuth = false;
     private long streamGenerationEpoch = 1L;
     private int streamTargetFps = 0;
+
+    private static void propagateOwnerPolicy(JSONObject dst, JSONObject src) {
+        if (dst == null || src == null) {
+            return;
+        }
+        try {
+            if (src.has("owner_allow_main_display")) {
+                dst.put("owner_allow_main_display", src.optBoolean("owner_allow_main_display", true));
+            }
+            if (src.has("owner_paused")) {
+                dst.put("owner_paused", src.optBoolean("owner_paused", false));
+            }
+            if (src.has("owner_blocked_packages") && !src.isNull("owner_blocked_packages")) {
+                JSONArray blocked = src.optJSONArray("owner_blocked_packages");
+                if (blocked != null) {
+                    dst.put("owner_blocked_packages", new JSONArray(blocked.toString()));
+                }
+            }
+        } catch (Exception e) {
+            Log.w(LOG_TAG, "propagateOwnerPolicy failed: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private static boolean hasValidStreamAuth(JSONObject req, long nowMs) {
+        if (req == null) {
+            return false;
+        }
+        if (req.optBoolean("peer_stream_auth_verified", false)) {
+            return true;
+        }
+        return hasValidStreamCampaignLease(req.optJSONObject("campaign_lease"), nowMs);
+    }
 
     private static boolean hasValidStreamCampaignLease(JSONObject leaseObj, long nowMs) {
         if (leaseObj == null) {
@@ -424,13 +460,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             "foreground", allowMainDisplay, ownerPolicy.blocksAny(visiblePkgs));
                     if (fgErr != null) {
                         return errWithCode(cmd, fgErr,
-                                "Foreground Display-0 attach denied: owner-blocked package visible.");
+                                "Foreground Display-0 attach denied: owner-blocked package visible. "
+                                        + MobileCommandHints.blockedPackageHint(targetPkg));
                     }
                 }
                 OwnerPolicy.Decision dec = ownerPolicy.evaluateStep(
                         effCmd, targetPkg, visiblePkgs, false);
                 if (!dec.allowed && !(isDeeplinkWithoutExplicitPkg && "BLOCKED_APP_TARGET".equals(dec.errorCode))) {
-                    return errWithCode(cmd, dec.errorCode, dec.reason);
+                    String msg = dec.reason;
+                    if (dec.errorCode != null && dec.errorCode.contains("BLOCKED")) {
+                        msg = msg + " " + MobileCommandHints.blockedPackageHint(targetPkg);
+                    }
+                    return errWithCode(cmd, dec.errorCode, msg);
                 }
             }
         }
@@ -731,7 +772,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         Set<String> visPkgs = queryVisiblePackagesOnDisplay(displayId);
                         if (visPkgs == null || visPkgs.isEmpty() || ownerPolicy.blocksAny(visPkgs)) {
                             return errWithCode(cmd, "BLOCKED_APP_TARGET",
-                                    "Chrome VD action denied while owner-blocked or unknown package is visible.");
+                                    "Chrome VD action denied while owner-blocked or unknown package is visible. "
+                                            + MobileCommandHints.blockedPackageHint(""));
                         }
                     }
                     String fgPkg = queryForegroundPackageOnDisplay(displayId);
@@ -774,18 +816,21 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     if (!pkg.isEmpty()) {
                         OwnerPolicy.Decision pkgDec = ownerPolicy.evaluateStep("deeplink", pkg, null, false);
                         if (!pkgDec.allowed) {
-                            return errWithCode(cmd, pkgDec.errorCode, pkgDec.reason);
+                            return errWithCode(cmd, pkgDec.errorCode,
+                                    pkgDec.reason + " " + MobileCommandHints.blockedPackageHint(pkg));
                         }
                     }
                     Set<String> resolved = resolveIntentPackages(uri, pkg);
                     if (resolved == null || (pkg.isEmpty() && resolved.isEmpty())) {
                         return errWithCode(cmd, "BLOCKED_APP_TARGET",
-                                "Unable to resolve deeplink target packages under owner policy.");
+                                "Unable to resolve deeplink target packages under owner policy. "
+                                        + MobileCommandHints.blockedPackageHint(pkg));
                     }
                     for (String rPkg : resolved) {
                         if (ownerPolicy.blocksAny(Collections.singletonList(rPkg))) {
                             return errWithCode(cmd, "BLOCKED_APP_TARGET",
-                                    "Deeplink target resolves to owner-blocked package: " + rPkg);
+                                    "Deeplink target resolves to owner-blocked package: " + rPkg + ". "
+                                            + MobileCommandHints.blockedPackageHint(rPkg));
                         }
                     }
                     if (pkg.isEmpty() && resolved.size() == 1) {
@@ -1002,7 +1047,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
                     if (mainVis == null || ownerPolicy.blocksAny(mainVis)) {
                         return errWithCode(cmd, "BLOCKED_APP_VISIBLE",
-                                "clipboard.set denied while owner-blocked or unknown app is visible on Display 0.");
+                                "clipboard.set denied while owner-blocked or unknown app is visible on Display 0. "
+                                        + MobileCommandHints.blockedPackageHint(""));
                     }
                 }
                 String text = req.getString("text");
@@ -1053,9 +1099,22 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 String focusResourceId = req.optString("resource_id", "").trim();
                 boolean autoFocusSingle = req.optBoolean("auto_focus_single_editable", false);
                 JSONArray focusXy = req.optJSONArray("focus_xy");
+                boolean selectAllFallback = req.optBoolean("select_all_fallback", false);
                 JSONObject res = injectFocusedUnicodeText(
                         displayId, text, replaceAll, preferPaste, fallbackKeyPaste, preserveClipboard, submit,
                         focusResourceId, autoFocusSingle, focusXy, ownerPolicy, allowBlindWebViewReplace);
+                if (!res.optBoolean("ok", false) && selectAllFallback && replaceAll) {
+                    String errCode = res.optString("error_code", "");
+                    String reason = res.optString("reason", "").toLowerCase(Locale.ROOT);
+                    boolean blockedBySensitivity = reason.contains("sensitive") || reason.contains("password");
+                    if (!blockedBySensitivity && !"BLOCKED_APP_VISIBLE".equals(errCode)
+                            && !"DEVICE_LOCKED".equals(errCode)) {
+                        JSONObject fallbackRes = tryCtrlASelectAllFallback(displayId, ownerPolicy, text, submit, cmd);
+                        if (fallbackRes != null) {
+                            res = fallbackRes;
+                        }
+                    }
+                }
                 return attachPostStateIfRequested(res, req, displayId, ownerPolicy);
             }
 
@@ -1696,23 +1755,27 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return errWithCode(cmd, "INVALID_VIEWER_ID", "Non-empty viewer_device_id required");
                 }
                 boolean reqCtrl = req.optBoolean("request_control", true);
+                boolean peerAuthVerified = req.optBoolean("peer_stream_auth_verified", false);
                 long nowMs = System.currentTimeMillis();
                 String leaseId = null;
                 long leaseExpiresAtMs = 0L;
                 if (reqCtrl) {
-                    JSONObject leaseObj = req.optJSONObject("campaign_lease");
-                    if (!hasValidStreamCampaignLease(leaseObj, nowMs)) {
-                        return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
-                                "stream.start with request_control=true requires valid unexpired CampaignApprovalLease");
+                    if (!peerAuthVerified) {
+                        JSONObject leaseObj = req.optJSONObject("campaign_lease");
+                        if (!hasValidStreamCampaignLease(leaseObj, nowMs)) {
+                            return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
+                                    "stream.start with request_control=true requires valid unexpired CampaignApprovalLease or PeerStreamCapabilityCert");
+                        }
+                        leaseId = optNonNullString(leaseObj, "campaign_id").trim();
+                        leaseExpiresAtMs = SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("expires_at_ms"), false);
                     }
-                    leaseId = optNonNullString(leaseObj, "campaign_id").trim();
-                    leaseExpiresAtMs = SwipeValidator.parseStrictIntegralLongOrNull(leaseObj.opt("expires_at_ms"), false);
                 }
                 int reqFps = req.optInt("requested_fps", 30);
                 if (reqFps != 30 && reqFps != 60 && reqFps != 90 && reqFps != 120) {
                     return errWithCode(cmd, "ERR_UNSUPPORTED_FPS", "Unsupported FPS tier: " + reqFps);
                 }
                 String projToken = req.optString("projection_token_id", "").trim();
+                String reqWriterSpki = optNonNullString(req, "peer_stream_viewer_spki_sha256").trim().toLowerCase(Locale.ROOT);
                 synchronized (streamLock) {
                     if (!projToken.isEmpty() && Build.VERSION.SDK_INT >= 34) {
                         if (consumedProjectionTokens.contains(projToken)) {
@@ -1732,11 +1795,21 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         return errWithCode(cmd, "ERR_CONTROL_LOCK_HELD",
                                 "Control lock currently held by " + streamActiveWriter);
                     }
+                    if (reqCtrl && streamActiveWriter != null && streamActiveWriter.equals(viewerId)
+                            && !streamActiveWriterSpki.isEmpty()
+                            && !MessageDigest.isEqual(
+                                    streamActiveWriterSpki.getBytes(StandardCharsets.UTF_8),
+                                    reqWriterSpki.getBytes(StandardCharsets.UTF_8))) {
+                        return errWithCode(cmd, "ERR_CONTROL_LOCK_HELD",
+                                "Control lock SPKI mismatch for active writer");
+                    }
                     streamViewers.add(viewerId);
                     if (reqCtrl) {
                         streamActiveWriter = viewerId;
+                        streamActiveWriterSpki = reqWriterSpki;
                         streamActiveLeaseId = leaseId;
                         streamActiveLeaseExpiresAtMs = leaseExpiresAtMs;
+                        streamActivePeerCertAuth = peerAuthVerified;
                     }
                     streamTargetFps = reqFps;
                     return new JSONObject()
@@ -1747,6 +1820,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             .put("viewers_count", streamViewers.size())
                             .put("active_writer_device_id", streamActiveWriter == null ? JSONObject.NULL : streamActiveWriter)
                             .put("generation_epoch", streamGenerationEpoch)
+                            .put("auth_mode", peerAuthVerified ? "peer_stream_cert" : (leaseId != null ? "campaign_lease" : "observer"))
                             .put("capture_backend", projToken.isEmpty() ? "uid2000_virtual_display" : "media_projection_single_use");
                 }
             }
@@ -1754,38 +1828,59 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             case "stream.stop": {
                 String viewerId = req.optString("viewer_device_id", req.optString("src_device_id", "")).trim();
                 boolean takeover = req.optBoolean("takeover", false);
-                boolean localHostOrigin = req.optBoolean("local_host_origin", false);
+                boolean remoteOrigin = req.optBoolean("remote_origin", false);
+                boolean localHostOrigin = req.optBoolean("local_host_origin", false) && !remoteOrigin;
                 long nowMs = System.currentTimeMillis();
+                boolean peerAuthVerified = req.optBoolean("peer_stream_auth_verified", false);
+                String reqWriterSpki = optNonNullString(req, "peer_stream_viewer_spki_sha256").trim().toLowerCase(Locale.ROOT);
+                JSONObject leaseObj = req.optJSONObject("campaign_lease");
+                String reqLeaseId = hasValidStreamCampaignLease(leaseObj, nowMs)
+                        ? optNonNullString(leaseObj, "campaign_id").trim()
+                        : "";
                 synchronized (streamLock) {
-                    boolean hasValidLease = hasValidStreamCampaignLease(req.optJSONObject("campaign_lease"), nowMs);
+                    boolean hasValidAuth = hasValidStreamAuth(req, nowMs);
+                    boolean matchingActiveLease = streamActiveLeaseId != null && !streamActiveLeaseId.isEmpty()
+                            && streamActiveLeaseId.equals(reqLeaseId) && nowMs <= streamActiveLeaseExpiresAtMs;
+                    boolean spkiMatches = streamActiveWriterSpki.isEmpty()
+                            || MessageDigest.isEqual(
+                                    streamActiveWriterSpki.getBytes(StandardCharsets.UTF_8),
+                                    reqWriterSpki.getBytes(StandardCharsets.UTF_8));
+                    boolean matchingActiveWriter = !viewerId.isEmpty() && viewerId.equals(streamActiveWriter)
+                            && spkiMatches && (!remoteOrigin || peerAuthVerified);
                     if (takeover) {
                         boolean authorizedTakeover = localHostOrigin
-                                || (!viewerId.isEmpty() && viewerId.equals(streamActiveWriter))
-                                || hasValidLease;
+                                || matchingActiveLease
+                                || matchingActiveWriter;
                         if (!authorizedTakeover) {
                             return errWithCode(cmd, "ERR_TAKEOVER_UNAUTHORIZED",
                                     "Caller is not authorized to trigger stream takeover");
                         }
                         streamGenerationEpoch++;
                         streamActiveWriter = null;
+                        streamActiveWriterSpki = "";
                         streamActiveLeaseId = null;
                         streamActiveLeaseExpiresAtMs = 0L;
+                        streamActivePeerCertAuth = false;
                     }
                     if (!viewerId.isEmpty()) {
                         streamViewers.remove(viewerId);
-                        if (viewerId.equals(streamActiveWriter)) {
+                        if (viewerId.equals(streamActiveWriter) && spkiMatches) {
                             streamActiveWriter = null;
+                            streamActiveWriterSpki = "";
                             streamActiveLeaseId = null;
                             streamActiveLeaseExpiresAtMs = 0L;
+                            streamActivePeerCertAuth = false;
                         }
-                    } else if (localHostOrigin || hasValidLease) {
+                    } else if (localHostOrigin || hasValidAuth) {
                         streamViewers.clear();
                         streamActiveWriter = null;
+                        streamActiveWriterSpki = "";
                         streamActiveLeaseId = null;
                         streamActiveLeaseExpiresAtMs = 0L;
+                        streamActivePeerCertAuth = false;
                     } else {
                         return errWithCode(cmd, "INVALID_VIEWER_ID",
-                                "stream.stop without viewer_device_id requires local_host_origin or valid CampaignApprovalLease");
+                                "stream.stop without viewer_device_id requires local_host_origin or valid stream auth");
                     }
                     if (streamViewers.isEmpty()) {
                         streamTargetFps = 0;
@@ -1843,16 +1938,24 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                                 .put("generation_epoch", streamGenerationEpoch);
                     }
                 }
+                int maxWidth = Math.max(160, Math.min(1920, req.optInt("max_width", 720)));
+                int maxShort = Math.max(160, Math.min(1920, req.optInt("max_short", maxWidth)));
+                int maxLong = Math.max(maxShort, Math.min(1920, req.optInt("max_long", Math.max(maxWidth, maxWidth * 16 / 9))));
                 JSONObject shotReq = new JSONObject()
                         .put("cmd", "screenshot")
                         .put("screen", req.optString("screen", "background"))
-                        .put("max_width", req.optInt("max_width", 720))
-                        .put("quality", req.optInt("quality", 65));
+                        .put("display_id", displayId)
+                        .put("max_short", maxShort)
+                        .put("max_long", maxLong)
+                        .put("quality", Math.max(20, Math.min(95, req.optInt("quality", 65))));
+                propagateOwnerPolicy(shotReq, req);
                 JSONObject shot = dispatchCommand("screenshot", shotReq);
+                boolean shotOk = shot.optBoolean("ok", false);
                 shot.put("cmd", cmd);
-                shot.put("state", "STREAMING_ZERO_BFRAME");
+                shot.put("state", shotOk ? "STREAMING_ZERO_BFRAME" : "CAPTURE_ERROR");
+                shot.put("sent_at_ms", System.currentTimeMillis());
                 synchronized (streamLock) {
-                    shot.put("target_fps", streamTargetFps);
+                    shot.put("target_fps", shotOk ? streamTargetFps : 0);
                     shot.put("generation_epoch", streamGenerationEpoch);
                 }
                 return shot;
@@ -1860,25 +1963,41 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
             case "stream.input": {
                 long nowMs = System.currentTimeMillis();
+                boolean peerAuthVerified = req.optBoolean("peer_stream_auth_verified", false);
                 JSONObject leaseObj = req.optJSONObject("campaign_lease");
-                if (!hasValidStreamCampaignLease(leaseObj, nowMs)) {
-                    return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
-                            "stream.input requires valid unexpired CampaignApprovalLease");
+                String reqLeaseId = "";
+                if (!peerAuthVerified) {
+                    if (!hasValidStreamCampaignLease(leaseObj, nowMs)) {
+                        return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
+                                "stream.input requires valid unexpired CampaignApprovalLease or PeerStreamCapabilityCert");
+                    }
+                    reqLeaseId = optNonNullString(leaseObj, "campaign_id").trim();
                 }
-                String reqLeaseId = optNonNullString(leaseObj, "campaign_id").trim();
                 String senderId = req.optString("sender_device_id", req.optString("src_device_id", "")).trim();
                 int displayId = resolveTargetDisplayId(req);
                 boolean flagSecure = isDisplayFlagSecure(displayId);
                 long evEpoch = req.optLong("generation_epoch", -1L);
+                String reqWriterSpki = optNonNullString(req, "peer_stream_viewer_spki_sha256").trim().toLowerCase(Locale.ROOT);
                 synchronized (streamLock) {
                     if (senderId.isEmpty() || streamActiveWriter == null || !streamActiveWriter.equals(senderId)) {
                         return errWithCode(cmd, "ERR_NOT_ACTIVE_CONTROL_WRITER",
                                 "Sender does not hold active control writer lock");
                     }
-                    if (streamActiveLeaseId == null || !streamActiveLeaseId.equals(reqLeaseId)
-                            || nowMs > streamActiveLeaseExpiresAtMs) {
-                        return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
-                                "Active stream CampaignApprovalLease missing, mismatched, or expired");
+                    if (!streamActiveWriterSpki.isEmpty()
+                            && !MessageDigest.isEqual(
+                                    streamActiveWriterSpki.getBytes(StandardCharsets.UTF_8),
+                                    reqWriterSpki.getBytes(StandardCharsets.UTF_8))) {
+                        return errWithCode(cmd, "ERR_NOT_ACTIVE_CONTROL_WRITER",
+                                "Sender SPKI does not match active control writer binding");
+                    }
+                    if (!peerAuthVerified) {
+                        if (streamActiveLeaseId == null || !streamActiveLeaseId.equals(reqLeaseId)
+                                || nowMs > streamActiveLeaseExpiresAtMs) {
+                            return errWithCode(cmd, "UNLEASED_MUTATION_FORBIDDEN",
+                                    streamActivePeerCertAuth
+                                            ? "Caller must present peer_stream_cert + stream_pop or matching CampaignApprovalLease"
+                                            : "Active stream CampaignApprovalLease missing, mismatched, or expired");
+                        }
                     }
                     if (evEpoch != streamGenerationEpoch) {
                         return errWithCode(cmd, "USER_TAKEOVER_EPOCH_REVOKED",
@@ -1889,40 +2008,153 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return errWithCode(cmd, "ERR_SECURE_SURFACE_INPUT_BLOCKED",
                             "Use blind vault injection on FLAG_SECURE windows");
                 }
-                double nx = req.optDouble("norm_x", Double.NaN);
-                double ny = req.optDouble("norm_y", Double.NaN);
-                if (Double.isNaN(nx) || Double.isNaN(ny) || nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) {
-                    return errWithCode(cmd, "ERR_OUT_OF_BOUNDS_COORDS",
-                            "Normalized coordinates must be finite floats in [0.0, 1.0]");
-                }
+                String screen = req.optString("screen", "background");
                 String action = req.optString("action", "tap").trim().toLowerCase(Locale.ROOT);
-                int[] metrics = queryDisplayMetrics(displayId);
-                int dispW = Math.max(1, metrics[0]);
-                int dispH = Math.max(1, metrics[1]);
-                int px = (int) Math.round(nx * Math.max(1, dispW - 1));
-                int py = (int) Math.round(ny * Math.max(1, dispH - 1));
-                if ("tap".equals(action) || "click".equals(action)) {
-                    JSONObject tapReq = new JSONObject()
-                            .put("cmd", "tap")
-                            .put("screen", req.optString("screen", "background"))
+                JSONObject subRes;
+                if ("text".equals(action) || "type".equals(action)) {
+                    String text = req.optString("text", "");
+                    JSONObject typeReq = new JSONObject()
+                            .put("cmd", "type")
+                            .put("screen", screen)
                             .put("display_id", displayId)
-                            .put("x", px)
-                            .put("y", py);
-                    JSONObject tapRes = dispatchCommand("tap", tapReq);
-                    tapRes.put("cmd", cmd);
-                    tapRes.put("accepted", tapRes.optBoolean("ok", false));
-                    tapRes.put("backend", "uid2000_input_manager");
-                    tapRes.put("generation_epoch", evEpoch);
-                    return tapRes;
+                            .put("text", text)
+                            .put("replace_existing", req.optBoolean("replace_existing", false))
+                            .put("press_enter", req.optBoolean("press_enter", false));
+                    propagateOwnerPolicy(typeReq, req);
+                    subRes = dispatchCommand("type", typeReq);
+                } else if ("key".equals(action) || "back".equals(action) || "home".equals(action)
+                        || "recents".equals(action) || "enter".equals(action) || "delete".equals(action)) {
+                    String keyCode;
+                    switch (action) {
+                        case "back":
+                            keyCode = "4";
+                            break;
+                        case "home":
+                            keyCode = "3";
+                            break;
+                        case "recents":
+                            keyCode = "187";
+                            break;
+                        case "enter":
+                            keyCode = "66";
+                            break;
+                        case "delete":
+                            keyCode = "67";
+                            break;
+                        default:
+                            keyCode = optNonNullString(req, "keycode");
+                            if (keyCode.isEmpty()) {
+                                keyCode = optNonNullString(req, "key");
+                            }
+                            break;
+                    }
+                    if (keyCode.isEmpty()) {
+                        return errWithCode(cmd, "MISSING_FIELD", "stream.input action='key' requires 'keycode'");
+                    }
+                    JSONObject keyReq = new JSONObject()
+                            .put("cmd", "key")
+                            .put("screen", screen)
+                            .put("display_id", displayId)
+                            .put("keycode", keyCode);
+                    if (req.has("meta")) {
+                        keyReq.put("meta", req.optInt("meta", 0));
+                    }
+                    if (req.optBoolean("ctrl", false)) keyReq.put("ctrl", true);
+                    if (req.optBoolean("alt", false)) keyReq.put("alt", true);
+                    if (req.optBoolean("shift", false)) keyReq.put("shift", true);
+                    propagateOwnerPolicy(keyReq, req);
+                    subRes = dispatchCommand("key", keyReq);
+                } else {
+                    double nx = req.optDouble("norm_x", Double.NaN);
+                    double ny = req.optDouble("norm_y", Double.NaN);
+                    if (Double.isNaN(nx) || Double.isNaN(ny) || nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) {
+                        return errWithCode(cmd, "ERR_OUT_OF_BOUNDS_COORDS",
+                                "Normalized coordinates must be finite floats in [0.0, 1.0]");
+                    }
+                    int[] metrics = queryDisplayMetrics(displayId);
+                    int dispW = Math.max(1, metrics[0]);
+                    int dispH = Math.max(1, metrics[1]);
+                    int px = (int) Math.round(nx * Math.max(1, dispW - 1));
+                    int py = (int) Math.round(ny * Math.max(1, dispH - 1));
+                    if ("tap".equals(action) || "click".equals(action)) {
+                        JSONObject tapReq = new JSONObject()
+                                .put("cmd", "tap")
+                                .put("screen", screen)
+                                .put("display_id", displayId)
+                                .put("x", px)
+                                .put("y", py);
+                        propagateOwnerPolicy(tapReq, req);
+                        subRes = dispatchCommand("tap", tapReq);
+                    } else if ("long_press".equals(action)) {
+                        long lpMs = Math.max(100L, Math.min(5_000L, req.optLong("long_press_ms", 650L)));
+                        JSONObject tapReq = new JSONObject()
+                                .put("cmd", "tap")
+                                .put("screen", screen)
+                                .put("display_id", displayId)
+                                .put("x", px)
+                                .put("y", py)
+                                .put("long_press_ms", lpMs);
+                        propagateOwnerPolicy(tapReq, req);
+                        subRes = dispatchCommand("tap", tapReq);
+                    } else if ("drag".equals(action) || "swipe".equals(action)) {
+                        double nx2 = req.optDouble("norm_x2", req.optDouble("to_norm_x", Double.NaN));
+                        double ny2 = req.optDouble("norm_y2", req.optDouble("to_norm_y", Double.NaN));
+                        if (Double.isNaN(nx2) || Double.isNaN(ny2) || nx2 < 0.0 || nx2 > 1.0 || ny2 < 0.0 || ny2 > 1.0) {
+                            return errWithCode(cmd, "ERR_OUT_OF_BOUNDS_COORDS",
+                                    "drag/swipe requires finite norm_x2/norm_y2 in [0.0, 1.0]");
+                        }
+                        int px2 = (int) Math.round(nx2 * Math.max(1, dispW - 1));
+                        int py2 = (int) Math.round(ny2 * Math.max(1, dispH - 1));
+                        int durMs = Math.max(50, Math.min(3_000, req.optInt("duration_ms", 260)));
+                        JSONObject swipeReq = new JSONObject()
+                                .put("cmd", "swipe")
+                                .put("screen", screen)
+                                .put("display_id", displayId)
+                                .put("x1", px)
+                                .put("y1", py)
+                                .put("x2", px2)
+                                .put("y2", py2)
+                                .put("duration_ms", durMs);
+                        propagateOwnerPolicy(swipeReq, req);
+                        subRes = dispatchCommand("swipe", swipeReq);
+                    } else if ("scroll".equals(action)) {
+                        double dx = req.optDouble("delta_x", 0.0);
+                        double dy = req.optDouble("delta_y", 0.0);
+                        if (!Double.isFinite(dx) || !Double.isFinite(dy)) {
+                            return errWithCode(cmd, "ERR_OUT_OF_BOUNDS_COORDS",
+                                    "scroll delta_x/delta_y must be finite");
+                        }
+                        int sx2 = Math.max(0, Math.min(dispW - 1, (int) Math.round(px - dx)));
+                        int sy2 = Math.max(0, Math.min(dispH - 1, (int) Math.round(py - dy)));
+                        if (sx2 == px && sy2 == py) {
+                            int step = Math.max(120, dispH / 5);
+                            sy2 = dy >= 0 ? Math.max(0, py - step) : Math.min(dispH - 1, py + step);
+                        }
+                        int durMs = Math.max(120, Math.min(1_500, req.optInt("duration_ms", 240)));
+                        JSONObject swipeReq = new JSONObject()
+                                .put("cmd", "swipe")
+                                .put("screen", screen)
+                                .put("display_id", displayId)
+                                .put("x1", px)
+                                .put("y1", py)
+                                .put("x2", sx2)
+                                .put("y2", sy2)
+                                .put("duration_ms", durMs);
+                        propagateOwnerPolicy(swipeReq, req);
+                        subRes = dispatchCommand("swipe", swipeReq);
+                    } else {
+                        return errWithCode(cmd, "ERR_UNSUPPORTED_INPUT_ACTION",
+                                "Unsupported stream.input action: " + action);
+                    }
+                    subRes.put("px", px);
+                    subRes.put("py", py);
                 }
-                return new JSONObject()
-                        .put("ok", true)
-                        .put("cmd", cmd)
-                        .put("accepted", true)
-                        .put("px", px)
-                        .put("py", py)
-                        .put("backend", "uid2000_input_manager")
-                        .put("generation_epoch", evEpoch);
+                subRes.put("cmd", cmd);
+                subRes.put("action", action);
+                subRes.put("accepted", subRes.optBoolean("ok", false));
+                subRes.put("backend", "uid2000_input_manager");
+                subRes.put("generation_epoch", evEpoch);
+                return subRes;
             }
 
             case "internal.local_shell": {
@@ -3903,7 +4135,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
                 if (mainVis == null || ownerPolicy.blocksAny(mainVis)) {
                     return errWithCode("ui.paste_text", "BLOCKED_APP_VISIBLE",
-                            "Clipboard key paste denied while owner-blocked or unknown app is visible on Display 0.");
+                            "Clipboard key paste denied while owner-blocked or unknown app is visible on Display 0. "
+                                    + MobileCommandHints.blockedPackageHint(""));
                 }
             }
             boolean deviceLocked = isDeviceLockedSafe(shellCtx);
@@ -4009,13 +4242,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             if (targetVis == null || targetVis.isEmpty() || ownerPolicy.blocksAny(targetVis)) {
                 return errWithCode(cmd, "BLOCKED_APP_VISIBLE",
                         "select_all_and_delete denied while owner-blocked or unknown app is visible on display "
-                                + displayId + ".");
+                                + displayId + ". " + MobileCommandHints.blockedPackageHint(""));
             }
             if (displayId != 0) {
                 Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
                 if (mainVis == null || mainVis.isEmpty() || ownerPolicy.blocksAny(mainVis)) {
                     return errWithCode(cmd, "BLOCKED_APP_VISIBLE",
-                            "select_all_and_delete denied while owner-blocked or unknown app is visible on Display 0.");
+                            "select_all_and_delete denied while owner-blocked or unknown app is visible on Display 0. "
+                                    + MobileCommandHints.blockedPackageHint(""));
                 }
             }
         }
@@ -4753,6 +4987,33 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
     }
 
+    private JSONObject tryCtrlASelectAllFallback(
+            int displayId,
+            OwnerPolicy ownerPolicy,
+            String text,
+            boolean submit,
+            String cmd
+    ) {
+        try {
+            boolean safeAscii = text == null || text.isEmpty()
+                    || (!TextInsertPolicy.containsSensitive(text) && isSafeAsciiImeText(text));
+            if (safeAscii) {
+                return selectAllAndDeleteAndType(displayId, text == null ? "" : text, submit, ownerPolicy, cmd);
+            }
+            boolean selected = injectKeyWithModifiers(
+                    displayId, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON);
+            if (!selected) {
+                return errWithCode(cmd, "KEY_INJECT_FAILED",
+                        "Deterministic Ctrl+A select-all fallback failed on display " + displayId);
+            }
+            return null;
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "tryCtrlASelectAllFallback failed on display " + displayId + ": "
+                    + t.getClass().getSimpleName());
+            return null;
+        }
+    }
+
     private A11yClickResult tryA11yClickWithAncestorDetailed(int displayId, int x, int y, int maxLevels) {
         try {
             A11yClickResult res = withDisplayWindows(displayId, windows -> {
@@ -4760,6 +5021,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     return new A11yClickResult(false, "WINDOWS_UNAVAILABLE");
                 }
                 boolean sawClickable = false;
+                String lastFailure = "";
                 Rect scratch = new Rect();
                 List<AccessibilityWindowInfo> orderedWindows = canonicalWindowRoots(windows);
                 // canonicalWindowRoots sorts by layer ascending (background first, topmost last).
@@ -4771,22 +5033,34 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     AccessibilityNodeInfo hit = findDeepestNodeAt(root, x, y, scratch, 0, new int[]{0});
                     AccessibilityNodeInfo cur = hit;
                     for (int lvl = 0; lvl < maxLevels && cur != null; lvl++) {
-                        if (cur.isClickable() && cur.isEnabled()) {
-                            sawClickable = true;
-                            if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                                return new A11yClickResult(true, "");
+                        try {
+                            if (cur.isClickable() && cur.isEnabled()) {
+                                sawClickable = true;
+                                if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                    return new A11yClickResult(true, "");
+                                }
+                                lastFailure = "ACTION_CLICK_RETURNED_FALSE";
                             }
-                            return new A11yClickResult(false, "ACTION_CLICK_RETURNED_FALSE");
+                            cur = cur.getParent();
+                        } catch (Throwable nodeErr) {
+                            lastFailure = ShaftMcpMobileAdapter.classifyA11yFallbackException(nodeErr);
+                            Log.w(LOG_TAG, "tryA11yClickWithAncestorDetailed ancestor lvl=" + lvl
+                                    + " err=" + lastFailure);
+                            break;
                         }
-                        cur = cur.getParent();
                     }
                 }
+                if (sawClickable && (lastFailure.isEmpty() || "ACTION_CLICK_RETURNED_FALSE".equals(lastFailure))) {
+                    return new A11yClickResult(false, "ACTION_CLICK_RETURNED_FALSE");
+                }
                 return new A11yClickResult(false,
-                        sawClickable ? "ACTION_CLICK_RETURNED_FALSE" : "NO_CLICKABLE_NODE_AT_POINT");
+                        lastFailure.isEmpty() ? "NO_CLICKABLE_NODE_AT_POINT" : lastFailure);
             });
             return res == null ? new A11yClickResult(false, "WINDOWS_UNAVAILABLE") : res;
         } catch (Throwable t) {
-            return new A11yClickResult(false, ShaftMcpMobileAdapter.classifyA11yFallbackException(t));
+            String reason = ShaftMcpMobileAdapter.classifyA11yFallbackException(t);
+            Log.w(LOG_TAG, "tryA11yClickWithAncestorDetailed failed on display " + displayId + ": " + reason);
+            return new A11yClickResult(false, reason);
         }
     }
 

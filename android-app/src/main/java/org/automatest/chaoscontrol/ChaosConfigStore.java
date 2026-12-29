@@ -27,6 +27,8 @@ final class ChaosConfigStore {
     static final String KEY_SEALED_OWNER_SPKI_B64 = "sealed_owner_spki_b64";
     static final String KEY_SEALED_DEFAULTS_SHA256 = "sealed_defaults_sha256";
     static final String KEY_BLOCKED_PACKAGES = "blocked_packages_csv";
+    static final String KEY_REVOKED_SPKIS = "revoked_spkis";
+    static final String KEY_MIN_STREAM_CERT_EPOCH = "min_stream_cert_epoch";
     static final String KEY_PAUSED = "owner_paused";
     static final String KEY_RELAY_ENABLED = "relay_enabled";
     static final String KEY_KEEP_SCREEN_AWAKE_DURING_SESSION = "keep_screen_awake_during_session";
@@ -54,6 +56,8 @@ final class ChaosConfigStore {
     private volatile boolean notificationsEnabled;
     private volatile String themeMode; // "system" | "dark" | "light"
     private volatile Set<String> blockedPackages;
+    private volatile Set<String> revokedSpkis;
+    private volatile int minStreamCertEpoch;
     private volatile boolean paused;
     private volatile boolean relayEnabled;
 
@@ -131,6 +135,8 @@ final class ChaosConfigStore {
         this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
         this.themeMode = normalizeThemeMode(prefs.getString("theme_mode", THEME_SYSTEM));
         this.blockedPackages = parseBlockedPackages(prefs.getString(KEY_BLOCKED_PACKAGES, ""));
+        this.revokedSpkis = parseRevokedSpkis(prefs.getString(KEY_REVOKED_SPKIS, ""));
+        this.minStreamCertEpoch = parseMinStreamCertEpoch(prefs.getString(KEY_MIN_STREAM_CERT_EPOCH, "1"));
         this.paused = prefs.getBoolean(KEY_PAUSED, false);
         this.relayEnabled = prefs.getBoolean(KEY_RELAY_ENABLED, false);
     }
@@ -219,6 +225,8 @@ final class ChaosConfigStore {
 
     String themeMode() { return normalizeThemeMode(themeMode); }
     Set<String> blockedPackages() { return blockedPackages; }
+    Set<String> revokedSpkis() { return revokedSpkis; }
+    int minStreamCertEpoch() { return minStreamCertEpoch; }
     boolean isPaused() { return paused; }
     boolean relayEnabled() { return relayEnabled; }
 
@@ -258,6 +266,48 @@ final class ChaosConfigStore {
             this.relayEnabled = enabled;
             // Enqueue directly in Android QueuedWork so stopSelf()/process kill flushes it.
             prefs.edit().putBoolean(KEY_RELAY_ENABLED, enabled).apply();
+        }
+    }
+
+    private static Set<String> parseRevokedSpkis(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return Collections.emptySet();
+        }
+        String[] parts = raw.split("[,\\r\\n]+");
+        TreeSet<String> out = new TreeSet<>();
+        for (String p : parts) {
+            if (p == null) {
+                continue;
+            }
+            String clean = p.trim().toLowerCase(Locale.ROOT);
+            if (isLowerHex64(clean)) {
+                out.add(clean);
+            }
+        }
+        return out.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(new LinkedHashSet<>(out));
+    }
+
+    private static boolean isLowerHex64(String s) {
+        if (s == null || s.length() != 64) {
+            return false;
+        }
+        for (int i = 0; i < 64; i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int parseMinStreamCertEpoch(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return 1;
+        }
+        try {
+            return Math.max(1, Integer.parseInt(raw.trim()));
+        } catch (NumberFormatException ignored) {
+            return 1;
         }
     }
 
