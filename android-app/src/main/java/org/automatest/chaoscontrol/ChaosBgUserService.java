@@ -1261,9 +1261,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             }
                         }
                     }
-                    if (stillRegistered && !rolloverTracker.isIdleExpired()
-                            && rolloverTracker.hasLaunchedOnDisplay(displayId)) {
-                        return errWithCode(cmd, "NO_FRAME_RENDERED_YET", noFrame.getMessage())
+                    if (stillRegistered && !rolloverTracker.isIdleExpired()) {
+                        if (rolloverTracker.hasLaunchedOnDisplay(displayId)) {
+                            return errWithCode(cmd, "NO_FRAME_RENDERED_YET", noFrame.getMessage())
+                                    .put("display_id", noFrame.displayId);
+                        }
+                        return errWithCode(cmd, "DISPLAY_EXPIRED_RELAUNCH_REQUIRED",
+                                "No frame rendered on background display " + noFrame.displayId
+                                        + " yet; launch an app with cmd='launch' before continuing.")
                                 .put("display_id", noFrame.displayId);
                     }
                     int expId = rolloverTracker.lastExpiredDisplayId();

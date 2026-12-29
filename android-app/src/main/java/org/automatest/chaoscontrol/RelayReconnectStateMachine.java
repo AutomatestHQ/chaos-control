@@ -94,6 +94,11 @@ final class RelayReconnectStateMachine {
         double clampedJitter = Double.isFinite(jitterUnit)
                 ? Math.max(0.0d, Math.min(1.0d, jitterUnit))
                 : 0.0d;
+        if (base >= MAX_RECONNECT_BACKOFF_MS) {
+            // Apply downward jitter at the cap to avoid lockstep reconnect storms during outages.
+            long jitterSpan = (long) Math.floor(MAX_RECONNECT_BACKOFF_MS * BACKOFF_JITTER_FRACTION * (1.0d - clampedJitter));
+            return Math.max(MIN_RECONNECT_BACKOFF_MS, MAX_RECONNECT_BACKOFF_MS - jitterSpan);
+        }
         long jitterMs = (long) Math.floor(base * BACKOFF_JITTER_FRACTION * clampedJitter);
         return Math.max(MIN_RECONNECT_BACKOFF_MS, Math.min(MAX_RECONNECT_BACKOFF_MS, base + jitterMs));
     }
@@ -107,6 +112,8 @@ final class RelayReconnectStateMachine {
     private Object loopThread = null;
     private Object activeSocket = null;
     private Object authedSocket = null;
+    private long authedAtNanos = 0L;
+    private boolean hasAuthedAtNanos = false;
 
     StartDecision onActionStart(boolean isExplicitStartAction, int startId) {
         synchronized (lock) {
@@ -177,19 +184,39 @@ final class RelayReconnectStateMachine {
             activeSocket = socket;
             if (authedSocket != null && authedSocket != socket) {
                 authedSocket = null;
+                authedAtNanos = 0L;
+                hasAuthedAtNanos = false;
             }
             return true;
         }
     }
 
     void onAuthed(Object socket, long authReconnectGen) {
+        onAuthed(socket, authReconnectGen, System.nanoTime());
+    }
+
+    void onAuthed(Object socket, long authReconnectGen, long nowNanos) {
         synchronized (lock) {
             if (activeSocket == socket) {
                 authedSocket = socket;
+                authedAtNanos = nowNanos;
+                hasAuthedAtNanos = true;
                 if (authReconnectGen >= 0L && explicitReconnectGen == authReconnectGen) {
                     explicitReconnectPending = false;
                 }
             }
+        }
+    }
+
+    long consumeAuthedSessionDurationMs(Object socket, long nowNanos) {
+        synchronized (lock) {
+            if (socket != null && authedSocket == socket && hasAuthedAtNanos) {
+                long elapsedMs = Math.max(0L, (nowNanos - authedAtNanos) / 1_000_000L);
+                authedAtNanos = 0L;
+                hasAuthedAtNanos = false;
+                return elapsedMs;
+            }
+            return 0L;
         }
     }
 
@@ -204,6 +231,8 @@ final class RelayReconnectStateMachine {
             }
             if (createdSocket != null && authedSocket == createdSocket) {
                 authedSocket = null;
+                authedAtNanos = 0L;
+                hasAuthedAtNanos = false;
             }
             return toClose;
         }
@@ -228,6 +257,8 @@ final class RelayReconnectStateMachine {
             explicitReconnectPending = false;
             activeSocket = null;
             authedSocket = null;
+            authedAtNanos = 0L;
+            hasAuthedAtNanos = false;
             loopThread = null;
             return new DisconnectPlan(true, explicitReconnectGen, latestStartId, s, t);
         }
@@ -242,6 +273,8 @@ final class RelayReconnectStateMachine {
             Object s = activeSocket;
             activeSocket = null;
             authedSocket = null;
+            authedAtNanos = 0L;
+            hasAuthedAtNanos = false;
             Object t = loopThread;
             loopThread = null;
             return new StopPlan(true, explicitReconnectGen, s, t);
@@ -260,6 +293,8 @@ final class RelayReconnectStateMachine {
             activeSocket = null;
             if (authedSocket == s || expectedSocket == null) {
                 authedSocket = null;
+                authedAtNanos = 0L;
+                hasAuthedAtNanos = false;
             }
             Object t = loopThread;
             loopThread = null;

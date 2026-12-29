@@ -2845,12 +2845,32 @@ def _doctor_check_browser_and_shaft_readiness(
     return check, flags
 
 
-_GH_TOKEN_FIX_HINT = (
-    "Export GH_TOKEN in your shell, run 'gh auth login', or load it into the systemd user "
-    "environment via an owner-only (0600) EnvironmentFile= drop-in (never paste raw tokens "
-    "into unit files or shell history). Verify presence with: "
-    "systemctl --user show-environment | grep -c '^GH_TOKEN='"
+_GH_TOKEN_FIX_HINT_GENERIC = (
+    "Set GH_TOKEN without shell history (run 'gh auth login', or use "
+    "'read -rs GH_TOKEN && export GH_TOKEN')."
 )
+_GH_TOKEN_FIX_HINT_LINUX = (
+    f"{_GH_TOKEN_FIX_HINT_GENERIC} For systemd user sessions, store GH_TOKEN in an "
+    "owner-only (0600) ~/.config/environment.d/*.conf file (or run "
+    "'systemctl --user import-environment GH_TOKEN'); a unit's EnvironmentFile= only "
+    "applies to that unit, not show-environment. Verify with: "
+    "systemctl --user show-environment | grep -c '^GH_TOKEN=[^[:space:]]'"
+)
+
+
+def _gh_token_fix_hint() -> str:
+    return _GH_TOKEN_FIX_HINT_LINUX if sys.platform.startswith("linux") else _GH_TOKEN_FIX_HINT_GENERIC
+
+
+def _systemd_env_has_gh_token(stdout: str) -> bool:
+    for line in (stdout or "").splitlines():
+        if not line.startswith("GH_TOKEN="):
+            continue
+        val = line[9:].strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1].strip()
+        return bool(val)
+    return False
 
 
 def _doctor_check_gh_token(
@@ -2861,6 +2881,7 @@ def _doctor_check_gh_token(
     """Check GH_TOKEN presence in current (and, when live, systemd user) env without reading/logging values."""
     has_gh_token = bool((os.environ.get("GH_TOKEN") or "").strip())
     has_github_token = bool((os.environ.get("GITHUB_TOKEN") or "").strip())
+    fix_hint = _gh_token_fix_hint()
     if not has_gh_token:
         detail = (
             "GH_TOKEN is unset or empty (GITHUB_TOKEN is set as fallback, value redacted); "
@@ -2873,7 +2894,7 @@ def _doctor_check_gh_token(
             "name": "gh_token",
             "status": "warn",
             "detail": detail,
-            "fix": _GH_TOKEN_FIX_HINT,
+            "fix": fix_hint,
         }
 
     if (
@@ -2887,25 +2908,11 @@ def _doctor_check_gh_token(
                 ["systemctl", "--user", "show-environment"],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 check=False,
                 timeout=5.0,
             )
-            if proc.returncode == 0:
-                has_systemd_gh = any(
-                    line.startswith("GH_TOKEN=") and bool(line[9:].strip())
-                    for line in (proc.stdout or "").splitlines()
-                )
-                if not has_systemd_gh:
-                    return {
-                        "name": "gh_token",
-                        "status": "warn",
-                        "detail": (
-                            "GH_TOKEN is set in current environment, but missing or empty in "
-                            "systemd user environment (values redacted)."
-                        ),
-                        "fix": _GH_TOKEN_FIX_HINT,
-                    }
-        except (subprocess.TimeoutExpired, TimeoutError, PermissionError, OSError):
+        except (subprocess.TimeoutExpired, TimeoutError, PermissionError, OSError, UnicodeError, ValueError):
             return {
                 "name": "gh_token",
                 "status": "pass",
@@ -2913,6 +2920,25 @@ def _doctor_check_gh_token(
                     "GH_TOKEN is set in current environment (value redacted; "
                     "systemd user environment check unavailable)."
                 ),
+            }
+        if proc.returncode != 0:
+            return {
+                "name": "gh_token",
+                "status": "pass",
+                "detail": (
+                    "GH_TOKEN is set in current environment (value redacted; "
+                    "systemd user environment check unavailable)."
+                ),
+            }
+        if not _systemd_env_has_gh_token(proc.stdout or ""):
+            return {
+                "name": "gh_token",
+                "status": "warn",
+                "detail": (
+                    "GH_TOKEN is set in current environment, but missing or empty in "
+                    "systemd user environment (values redacted)."
+                ),
+                "fix": fix_hint,
             }
 
     return {
@@ -2934,7 +2960,7 @@ def run_doctor_checks(
     systemctl_runner: Callable[[list[str]], Any] | None = None,
     path_env: str | None = None,
 ) -> dict[str, Any]:
-    """Run read-only local node health diagnostics across permissions, vault/SPKI, bus, systemd, PATH, and browser/SHAFT."""
+    """Run read-only local node health diagnostics across permissions, vault/SPKI, bus, systemd, PATH, browser/SHAFT, and GH_TOKEN."""
     home = (home_dir or Path.home()).expanduser().resolve()
     sec_dir = (
         Path(secrets_dir).expanduser()
@@ -3902,7 +3928,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser(
         "doctor",
-        help="Run local node diagnostics (secrets permissions, SPKI/vault, bus, systemd, PATH wrapper, browser/SHAFT).",
+        help="Run local node diagnostics (secrets permissions, SPKI/vault, bus, systemd, PATH wrapper, browser/SHAFT, GH_TOKEN).",
     )
     p_doc.add_argument("--secrets-dir", default="", help="Owner secrets directory (default: ~/.chaos-control/secrets)")
     p_doc.add_argument("--bus-root", default="", help="Local queue/results bus directory (default: ~/.chaos-control/bus)")

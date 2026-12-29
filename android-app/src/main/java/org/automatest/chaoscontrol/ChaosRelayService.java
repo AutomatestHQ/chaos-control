@@ -351,7 +351,7 @@ public final class ChaosRelayService extends Service {
 
                 ScheduledFuture<?> pinger = null;
                 Rfc6455TlsWebSocket createdWs = null;
-                long attemptStartNanos = System.nanoTime();
+                long authedSessionMs = 0L;
                 try {
                     mgr.setRelayState("CONNECTING");
                     updateNotification("Connecting to Agent Relay...");
@@ -398,14 +398,14 @@ public final class ChaosRelayService extends Service {
                     }
                     screenWakePolicy.onDisconnect();
                     if (pinger != null) pinger.cancel(true);
+                    authedSessionMs = reconnectState.consumeAuthedSessionDurationMs(createdWs, System.nanoTime());
                     Rfc6455TlsWebSocket toClose =
                             (Rfc6455TlsWebSocket) reconnectState.onLoopIterationExit(createdWs);
                     if (toClose != null) toClose.close();
                 }
 
                 if (!isCurrentLoop(self)) break;
-                long sessionDurationMs = Math.max(0L, (System.nanoTime() - attemptStartNanos) / 1_000_000L);
-                attempt = RelayReconnectStateMachine.nextAttemptAfterSession(attempt, sessionDurationMs);
+                attempt = RelayReconnectStateMachine.nextAttemptAfterSession(attempt, authedSessionMs);
                 long backoffMs = RelayReconnectStateMachine.computeReconnectBackoffMs(
                         attempt, ThreadLocalRandom.current().nextDouble());
                 long waitSeconds = Math.max(1L, (backoffMs + 500L) / 1_000L);

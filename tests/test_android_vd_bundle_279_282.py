@@ -800,6 +800,24 @@ public final class AndroidVdBundleHarness {
         check(msgAutoFail.contains("241") && msgAutoFail.contains("auto_relaunch failed")
                         && msgAutoFail.contains("owner policy") && !msgAutoFail.contains("''"),
                 "auto_relaunch failure message omits empty package hint and explains policy");
+        String msgNoPkg = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                0, "", false, false, null);
+        check(!msgNoPkg.contains("auto_relaunch=true") && msgNoPkg.contains("cmd='launch' first.")
+                        && !msgNoPkg.contains("display 0"),
+                "empty package and non-positive displayId omit auto_relaunch=true and display 0");
+        String msgPrecedence = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                242, "com.example.app/.Main", true, true, "\u001B[31mNo frame.\u001B[0m\u202E.");
+        check(msgPrecedence.contains("refusing auto_relaunch") && !msgPrecedence.contains("auto_relaunch failed")
+                        && !msgPrecedence.contains("\u001B") && !msgPrecedence.contains("\u202E")
+                        && !msgPrecedence.contains(".)") && msgPrecedence.contains("(No frame)"),
+                "sibling precedence consistent, ANSI/bidi stripped, trailing period trimmed");
+        StringBuilder longCause = new StringBuilder();
+        for (int i = 0; i < 199; i++) longCause.append('x');
+        longCause.append("\uD83D\uDE00tail");
+        String msgLong = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                243, "", false, false, longCause.toString());
+        check(msgLong.contains("\uD83D\uDE00") && !msgLong.contains("tail"),
+                "cause truncation keeps full surrogate pair on code-point boundary");
 
         // classifyA11yFallbackException returns closed non-PII tokens
         check("A11Y_SECURITY_EXCEPTION".equals(

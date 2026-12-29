@@ -274,6 +274,39 @@ public final class VirtualDisplayWatchdog {
             }
         }
 
+        private static String sanitizeDiagnosticText(String raw, int maxCodePoints) {
+            if (raw == null || maxCodePoints <= 0) {
+                return "";
+            }
+            // Strip ANSI CSI escape sequences before control/format character scrubbing.
+            String noAnsi = raw.replaceAll("\\u001B\\[[0-?]*[ -/]*[@-~]", "");
+            StringBuilder out = new StringBuilder();
+            int count = 0;
+            int idx = 0;
+            int len = noAnsi.length();
+            while (idx < len && count < maxCodePoints) {
+                int cp = noAnsi.codePointAt(idx);
+                idx += Character.charCount(cp);
+                int type = Character.getType(cp);
+                if (Character.isISOControl(cp)
+                        || type == Character.LINE_SEPARATOR
+                        || type == Character.PARAGRAPH_SEPARATOR) {
+                    out.append(' ');
+                    count++;
+                } else if (type == Character.FORMAT) {
+                    continue;
+                } else {
+                    out.appendCodePoint(cp);
+                    count++;
+                }
+            }
+            String clean = out.toString().trim();
+            while (clean.endsWith(".")) {
+                clean = clean.substring(0, clean.length() - 1).trim();
+            }
+            return clean;
+        }
+
         public static String formatRecoveryMessage(
                 int expiredDisplayId,
                 String safeLastPackage,
@@ -282,27 +315,22 @@ public final class VirtualDisplayWatchdog {
                 String causeDetail
         ) {
             String dispSuffix = expiredDisplayId > 0 ? " " + expiredDisplayId : "";
-            String cleanPkg = safeLastPackage == null ? "" : safeLastPackage.trim();
+            String cleanPkg = sanitizeDiagnosticText(safeLastPackage, 160);
             String pkgHint = cleanPkg.isEmpty() ? "" : " for '" + cleanPkg + "'";
             StringBuilder msg = new StringBuilder();
-            if (autoRelaunchAttempted) {
-                msg.append("Background display").append(dispSuffix)
-                        .append(" expired and auto_relaunch failed");
-            } else if (hasActiveSiblingDisplay) {
+            if (hasActiveSiblingDisplay) {
                 msg.append("Requested background display").append(dispSuffix)
                         .append(" is missing or expired (another background display is active; refusing auto_relaunch)");
+            } else if (autoRelaunchAttempted) {
+                msg.append("Background display").append(dispSuffix)
+                        .append(" expired and auto_relaunch failed");
             } else {
                 msg.append("Background display").append(dispSuffix)
                         .append(" expired or is missing");
             }
-            if (causeDetail != null) {
-                String cleanCause = causeDetail.replace('\r', ' ').replace('\n', ' ').trim();
-                if (!cleanCause.isEmpty()) {
-                    if (cleanCause.length() > 200) {
-                        cleanCause = cleanCause.substring(0, 200);
-                    }
-                    msg.append(" (").append(cleanCause).append(")");
-                }
+            String cleanCause = sanitizeDiagnosticText(causeDetail, 200);
+            if (!cleanCause.isEmpty()) {
+                msg.append(" (").append(cleanCause).append(")");
             }
             if (hasActiveSiblingDisplay) {
                 msg.append(". Recovery: re-launch with cmd='launch'").append(pkgHint)
@@ -310,9 +338,11 @@ public final class VirtualDisplayWatchdog {
             } else if (autoRelaunchAttempted) {
                 msg.append(". Recovery: re-launch explicitly with cmd='launch'").append(pkgHint)
                         .append(" (ensure the target is not blocked by owner policy or already foreground on display 0).");
-            } else {
+            } else if (!cleanPkg.isEmpty()) {
                 msg.append(". Recovery: re-launch with cmd='launch'").append(pkgHint)
                         .append(" or retry with auto_relaunch=true.");
+            } else {
+                msg.append(". Recovery: re-launch with cmd='launch' first.");
             }
             return msg.toString();
         }
