@@ -34,6 +34,7 @@ import android.os.RemoteException;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.system.Os;
+import android.text.InputType;
 import android.util.Base64;
 import android.util.SparseArray;
 import android.view.KeyEvent;
@@ -1047,13 +1048,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 boolean preferPaste = "ui.paste_text".equals(cmd);
                 boolean fallbackKeyPaste = preferPaste && req.optBoolean("fallback_key_paste", true);
                 boolean preserveClipboard = req.optBoolean("preserve_clipboard", true);
+                boolean allowBlindWebViewReplace = req.optBoolean("allow_blind_webview_replace", false);
                 boolean submit = req.optBoolean("press_enter", false) || req.optBoolean("submit", false);
                 String focusResourceId = req.optString("resource_id", "").trim();
                 boolean autoFocusSingle = req.optBoolean("auto_focus_single_editable", false);
                 JSONArray focusXy = req.optJSONArray("focus_xy");
                 JSONObject res = injectFocusedUnicodeText(
                         displayId, text, replaceAll, preferPaste, fallbackKeyPaste, preserveClipboard, submit,
-                        focusResourceId, autoFocusSingle, focusXy, ownerPolicy);
+                        focusResourceId, autoFocusSingle, focusXy, ownerPolicy, allowBlindWebViewReplace);
                 return attachPostStateIfRequested(res, req, displayId, ownerPolicy);
             }
 
@@ -3640,7 +3642,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             boolean submit
     ) throws Exception {
         return injectFocusedUnicodeText(
-                displayId, text, replaceAll, preferPaste, preferPaste, true, submit, "", false, null, null);
+                displayId, text, replaceAll, preferPaste, preferPaste, true, submit, "", false, null, null, false);
     }
 
     static int[] parseNonNegativeFocusXy(JSONArray focusXy) {
@@ -3673,7 +3675,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             String focusResourceId,
             boolean autoFocusSingle,
             JSONArray focusXy,
-            OwnerPolicy ownerPolicy
+            OwnerPolicy ownerPolicy,
+            boolean allowBlindWebViewReplace
     ) throws Exception {
         int[] parsedFocusXy = parseNonNegativeFocusXy(focusXy);
         if (parsedFocusXy != null) {
@@ -3707,10 +3710,30 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (replaceAll) {
                     boolean hasWebView = hasWebViewContext(windows);
                     boolean imeVisible = hasInputMethodWindow(windows);
-                    boolean hasFocusedInput = hasFocusedInputNode(windows);
+                    AccessibilityNodeInfo focusedInWebView = findFocusedInputInWebView(windows);
+                    boolean hasFocusedInWebView = focusedInWebView != null;
                     boolean focusedSensitive = isFocusedInputSensitive(windows);
-                    if (!focusedSensitive && TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(
-                            true, false, hasWebView, imeVisible, hasFocusedInput)) {
+                    if (focusedSensitive) {
+                        return res.put("ok", false)
+                                .put("typed", false)
+                                .put("committed", false)
+                                .put("stage", TextInsertPolicy.STAGE_FOCUS)
+                                .put("method", "none")
+                                .put("reason", "Focused input looks sensitive/password; refusing blind Ctrl+A/DEL fallback.");
+                    }
+                    boolean needsWebViewSensitivityScan = (!hasFocusedInWebView && allowBlindWebViewReplace)
+                            || (hasFocusedInWebView && isWebViewNode(focusedInWebView));
+                    if (needsWebViewSensitivityScan && hasAnySensitiveNodeInWebView(windows)) {
+                        return res.put("ok", false)
+                                .put("typed", false)
+                                .put("committed", false)
+                                .put("stage", TextInsertPolicy.STAGE_FOCUS)
+                                .put("method", "none")
+                                .put("reason", "Sensitive/password node or hint detected inside WebView; "
+                                        + "refusing blind Ctrl+A/DEL fallback.");
+                    }
+                    if (TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(
+                            true, false, hasWebView, imeVisible, hasFocusedInWebView, allowBlindWebViewReplace)) {
                         if (text.isEmpty() || (!TextInsertPolicy.containsSensitive(text) && isSafeAsciiImeText(text))) {
                             return selectAllAndDeleteAndType(displayId, text, submit, ownerPolicy);
                         }
@@ -3719,8 +3742,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                                 .put("committed", false)
                                 .put("stage", TextInsertPolicy.STAGE_FOCUS)
                                 .put("method", "none")
-                                .put("reason", TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, true, true)
-                                        + " Refusing Ctrl+A/DEL before non-ASCII, spaced, >256-char, or sensitive text without clipboard paste; "
+                                .put("reason", "Refusing Ctrl+A/DEL before non-ASCII, spaced, '%', >256-char, or sensitive text without clipboard paste; "
                                         + "use ui.paste_text(replace_existing=true) or key(ctrl+a) + key(DEL).");
                     }
                     return res.put("ok", false)
@@ -3728,9 +3750,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             .put("committed", false)
                             .put("stage", TextInsertPolicy.STAGE_FOCUS)
                             .put("method", "none")
-                            .put("reason", focusedSensitive
-                                    ? "Focused input looks sensitive/password; refusing blind Ctrl+A/DEL fallback."
-                                    : TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, hasWebView, true));
+                            .put("reason", TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, hasWebView, true));
                 }
                 return res.put("ok", false)
                         .put("typed", false)
@@ -3842,7 +3862,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
             String reason = (!inserted && !pasteFailReason.isEmpty()) ? pasteFailReason : outcome.reason;
             if (!inserted && replaceAll && pasteFailReason.isEmpty()) {
-                reason = TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, hasWebViewContext(windows), true);
+                reason = "Focused editable target rejected replace text insertion (set_text/paste/ime); "
+                        + "refusing blind Ctrl+A/DEL on existing target. Use ui.paste_text or send key(ctrl+a) + key(DEL) explicitly.";
             }
             if (!reason.isEmpty()) {
                 res.put("reason", reason);
@@ -3974,10 +3995,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             OwnerPolicy ownerPolicy
     ) throws Exception {
         if (ownerPolicy != null && !ownerPolicy.blockedPackages().isEmpty()) {
-            Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
-            if (mainVis == null || ownerPolicy.blocksAny(mainVis)) {
+            Set<String> targetVis = queryVisiblePackagesOnDisplay(displayId);
+            if (targetVis == null || targetVis.isEmpty() || ownerPolicy.blocksAny(targetVis)) {
                 return errWithCode("type", "BLOCKED_APP_VISIBLE",
-                        "select_all_and_delete denied while owner-blocked or unknown app is visible on Display 0.");
+                        "select_all_and_delete denied while owner-blocked or unknown app is visible on display "
+                                + displayId + ".");
+            }
+            if (displayId != 0) {
+                Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
+                if (mainVis == null || ownerPolicy.blocksAny(mainVis)) {
+                    return errWithCode("type", "BLOCKED_APP_VISIBLE",
+                            "select_all_and_delete denied while owner-blocked or unknown app is visible on Display 0.");
+                }
             }
         }
         if (isDeviceLockedSafe(shellCtx)) {
@@ -3989,13 +4018,59 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             return errWithCode("type", "KEY_INJECT_FAILED",
                     "Failed to dispatch Ctrl+A select-all on display " + displayId);
         }
-        Thread.sleep(80L);
+        try {
+            Thread.sleep(80L);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("typed", false)
+                    .put("committed", true)
+                    .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
+                    .put("error_code", "INTERRUPTED")
+                    .put("verified", JSONObject.NULL)
+                    .put("stage", TextInsertPolicy.STAGE_INSERT)
+                    .put("method", "select_all_and_delete")
+                    .put("select_all", true)
+                    .put("cleared_with_del", false)
+                    .put("display_id", displayId)
+                    .put("reason", "Interrupted after Ctrl+A before KEYCODE_DEL; do not blindly retry.");
+        }
         if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_DEL, 0)) {
-            return errWithCode("type", "KEY_INJECT_FAILED",
-                    "Failed to dispatch KEYCODE_DEL after Ctrl+A on display " + displayId);
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("typed", false)
+                    .put("committed", true)
+                    .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
+                    .put("error_code", "KEY_INJECT_FAILED")
+                    .put("verified", JSONObject.NULL)
+                    .put("stage", TextInsertPolicy.STAGE_INSERT)
+                    .put("method", "select_all_and_delete")
+                    .put("select_all", true)
+                    .put("cleared_with_del", false)
+                    .put("display_id", displayId)
+                    .put("reason", "Failed to dispatch KEYCODE_DEL after Ctrl+A on display "
+                            + displayId + "; selection may have changed, do not blindly retry.");
         }
         if (!text.isEmpty()) {
-            Thread.sleep(60L);
+            try {
+                Thread.sleep(60L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("typed", false)
+                        .put("committed", true)
+                        .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
+                        .put("error_code", "INTERRUPTED")
+                        .put("verified", JSONObject.NULL)
+                        .put("stage", TextInsertPolicy.STAGE_INSERT)
+                        .put("method", "select_all_and_delete")
+                        .put("select_all", true)
+                        .put("cleared_with_del", true)
+                        .put("display_id", displayId)
+                        .put("reason", "Interrupted after Ctrl+A + DEL before input text; do not blindly retry.");
+            }
             ProcResult pr = execProcessResult(Arrays.asList(
                     "/system/bin/input", "-d", String.valueOf(displayId), "text", text), 6_000L);
             if (pr.timedOut || pr.exitCode != 0) {
@@ -4016,7 +4091,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         JSONObject out = new JSONObject()
                 .put("ok", true)
                 .put("typed", true)
-                .put("committed", false)
+                .put("committed", true)
                 .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
                 .put("verified", JSONObject.NULL)
                 .put("stage", TextInsertPolicy.STAGE_INSERT)
@@ -4027,6 +4102,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         if (submit) {
             boolean enterOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
             out.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", enterOk);
+            if (!enterOk) {
+                out.put("ok", false)
+                        .put("error_code", "KEY_INJECT_FAILED")
+                        .put("reason", "Cleared/typed WebView input via select_all_and_delete, but KEYCODE_ENTER submit failed on display "
+                                + displayId + "; do not blindly retry.");
+            }
         }
         return out;
     }
@@ -4043,18 +4124,93 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return false;
     }
 
-    static boolean hasFocusedInputNode(List<AccessibilityWindowInfo> windows) {
+    private static boolean isWebViewNode(AccessibilityNodeInfo n) {
+        CharSequence cls = n == null ? null : n.getClassName();
+        return cls != null && cls.toString().contains("WebView");
+    }
+
+    private static boolean isInsideWebViewSubtree(AccessibilityNodeInfo node) {
+        AccessibilityNodeInfo cur = node;
+        for (int depth = 0; cur != null && depth <= MAX_TREE_DEPTH; depth++) {
+            if (isWebViewNode(cur)) {
+                return true;
+            }
+            cur = cur.getParent();
+        }
+        return false;
+    }
+
+    static boolean hasFocusedInputInWebView(List<AccessibilityWindowInfo> windows) {
+        return findFocusedInputInWebView(windows) != null;
+    }
+
+    private static AccessibilityNodeInfo findFocusedInputInWebView(List<AccessibilityWindowInfo> windows) {
         if (windows == null) {
-            return false;
+            return null;
         }
         for (AccessibilityWindowInfo w : windows) {
             if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                 continue;
             }
             AccessibilityNodeInfo root = w.getRoot();
-            if (root != null && root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) != null) {
+            if (root == null) {
+                continue;
+            }
+            AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (f != null && isInsideWebViewSubtree(f)) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isPasswordInputType(int inputType) {
+        int cls = inputType & InputType.TYPE_MASK_CLASS;
+        int variation = inputType & InputType.TYPE_MASK_VARIATION;
+        if (cls == InputType.TYPE_CLASS_TEXT) {
+            return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+        }
+        if (cls == InputType.TYPE_CLASS_NUMBER) {
+            return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+        }
+        return false;
+    }
+
+    private static boolean isNodeSensitive(AccessibilityNodeInfo node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.isPassword()) {
+            return true;
+        }
+        try {
+            if (isPasswordInputType(node.getInputType())) {
                 return true;
             }
+        } catch (Throwable ignored) {
+        }
+        try {
+            CharSequence hintCs = node.getHintText();
+            if (hintCs != null && TextInsertPolicy.hintLooksSensitive(hintCs.toString())) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            CharSequence descCs = node.getContentDescription();
+            if (descCs != null && TextInsertPolicy.hintLooksSensitive(descCs.toString())) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            String rid = node.getViewIdResourceName();
+            if (rid != null && TextInsertPolicy.hintLooksSensitive(rid)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
         }
         return false;
     }
@@ -4072,18 +4228,46 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 continue;
             }
             AccessibilityNodeInfo f = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-            if (f == null) {
-                continue;
-            }
-            if (f.isPassword()) {
+            if (f != null && isNodeSensitive(f)) {
                 return true;
             }
-            CharSequence hintCs = null;
-            try {
-                hintCs = f.getHintText();
-            } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static boolean hasAnySensitiveNodeInWebView(List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return false;
+        }
+        int[] visited = {0};
+        for (AccessibilityWindowInfo w : windows) {
+            if (w == null || w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                continue;
             }
-            if (TextInsertPolicy.hintLooksSensitive(hintCs == null ? "" : hintCs.toString())) {
+            AccessibilityNodeInfo root = w.getRoot();
+            if (containsSensitiveNodeInWebView(root, false, 0, visited)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsSensitiveNodeInWebView(
+            AccessibilityNodeInfo n,
+            boolean insideWebView,
+            int depth,
+            int[] visited
+    ) {
+        if (n == null || depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) {
+            return false;
+        }
+        boolean inWv = insideWebView || isWebViewNode(n);
+        if (inWv && isNodeSensitive(n)) {
+            return true;
+        }
+        int count = n.getChildCount();
+        for (int i = 0; i < count; i++) {
+            if (containsSensitiveNodeInWebView(n.getChild(i), inWv, depth + 1, visited)) {
                 return true;
             }
         }
@@ -4424,16 +4608,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     }
 
     private static boolean isSafeAsciiImeText(String text) {
-        if (text == null || text.isEmpty() || text.length() > 256) {
-            return false;
-        }
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c < 0x21 || c > 0x7E) {
-                return false;
-            }
-        }
-        return true;
+        return TextInsertPolicy.isSafeAsciiImeText(text);
     }
 
     private JSONObject attachPostStateIfRequested(

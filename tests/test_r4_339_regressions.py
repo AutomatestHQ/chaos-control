@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -53,25 +54,66 @@ class TestR4_339Regressions(unittest.TestCase):
         kit = _load("caliber_desktop_kit_r4_test", "desktop-agent/caliber_desktop_kit.py")
         gh = _load("guide_hud_r4_test", "desktop-agent/guide_hud.py")
 
+        self.assertEqual(gh._load_caliber_desktop_kit.cache_info().currsize, 0)
         self.assertEqual(gh.HUD_PILL_FG_LIGHT, "#181D27")
         self.assertEqual(gh.CONSENT_BORDER_COLOR, "#F59E0B")
         self.assertEqual(gh.HUD_PILL_BG, kit.DARK_TOKENS["bg_l0_page"])
         self.assertEqual(gh.HUD_PILL_BG_LIGHT, kit.LIGHT_TOKENS["bg_l0_page"])
+        self.assertEqual(gh.HUD_STROKE_COLOR, kit.LIGHT_TOKENS["primary_cta"])
+        self.assertEqual(gh.HUD_STROKE_COLOR_DARK, kit.DARK_TOKENS["primary_cta"])
+        self.assertEqual(gh.HUD_STROKE_COLOR_DARK, "#E11D48")
         self.assertEqual(gh.HUD_SECONDARY_STROKE, kit.LIGHT_TOKENS["border"])
         self.assertEqual(gh.HUD_SECONDARY_STROKE_DARK, kit.DARK_TOKENS["border"])
         self.assertEqual(gh.HUD_SECONDARY_STROKE_DARK, "#64748B")
 
         dark_pal = gh.resolve_hud_palette("dark")
         light_pal = gh.resolve_hud_palette("light")
+        self.assertEqual(gh._load_caliber_desktop_kit.cache_info().currsize, 1)
         self.assertEqual(dark_pal["border_color"], "#F59E0B")
+        self.assertEqual(dark_pal["stroke_color"], "#E11D48")
+        self.assertEqual(light_pal["stroke_color"], "#C4162A")
         self.assertEqual(dark_pal["secondary_stroke"], "#64748B")
         self.assertEqual(light_pal["secondary_stroke"], "#526378")
+        self.assertGreaterEqual(_contrast(dark_pal["stroke_color"], dark_pal["pill_bg"]), 3.0)
         self.assertGreaterEqual(_contrast(dark_pal["secondary_stroke"], dark_pal["pill_bg"]), 3.0)
         self.assertGreaterEqual(_contrast(light_pal["secondary_stroke"], light_pal["pill_bg"]), 3.0)
 
         spec = kit.build_guide_hud_surface_spec("dark", platform="linux", os_theme="dark")
+        self.assertEqual(spec["hud_palette"]["stroke_color"], "#E11D48")
         self.assertEqual(spec["hud_palette"]["secondary_stroke"], "#64748B")
         self.assertEqual(kit.validate_desktop_surface(spec), [])
+
+    def test_guide_hud_standalone_fallback_when_kit_load_fails(self) -> None:
+        gh = _load("guide_hud_r4_fallback_test", "desktop-agent/guide_hud.py")
+        gh._load_caliber_desktop_kit.cache_clear()
+        saved_mod = sys.modules.pop("caliber_desktop_kit", None)
+        saved_priv = sys.modules.pop("_caliber_desktop_kit", None)
+        try:
+            with mock.patch.object(
+                importlib.util, "spec_from_file_location", side_effect=RuntimeError("boom")
+            ):
+                self.assertIsNone(gh._load_caliber_desktop_kit())
+                dark_pal = gh.resolve_hud_palette("dark")
+                light_pal = gh.resolve_hud_palette("light")
+            self.assertEqual(dark_pal["pill_bg"], "#0F172A")
+            self.assertEqual(dark_pal["stroke_color"], "#E11D48")
+            self.assertEqual(dark_pal["secondary_stroke"], "#64748B")
+            self.assertEqual(dark_pal["border_color"], "#F59E0B")
+            self.assertGreaterEqual(_contrast(dark_pal["stroke_color"], dark_pal["pill_bg"]), 3.0)
+            self.assertEqual(light_pal["pill_bg"], "#FFFFFF")
+            self.assertEqual(light_pal["stroke_color"], "#C4162A")
+            self.assertEqual(light_pal["secondary_stroke"], "#526378")
+
+            gh._load_caliber_desktop_kit.cache_clear()
+            with mock.patch.dict(sys.modules, {"caliber_desktop_kit": None}):
+                self.assertIsNone(gh._load_caliber_desktop_kit())
+                self.assertEqual(gh.resolve_hud_palette("dark")["stroke_color"], "#E11D48")
+        finally:
+            gh._load_caliber_desktop_kit.cache_clear()
+            if saved_mod is not None:
+                sys.modules["caliber_desktop_kit"] = saved_mod
+            if saved_priv is not None:
+                sys.modules["_caliber_desktop_kit"] = saved_priv
 
     def test_codemirror_replace_fallback_policy_and_wiring(self) -> None:
         javac = shutil.which("javac")
@@ -92,11 +134,36 @@ public final class Cm5FallbackTest {
         check(!TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, true, true, true, true), "skip when editable target exists");
         check(!TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, false, true, true), "refuse outside WebView");
         check(!TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, false, false), "refuse inactive WebView");
-        check(TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, true, false), "allow WebView + IME");
-        check(TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, false, true), "allow WebView + focused input");
+        check(!TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, false, true), "refuse when imeVisible=false");
+        check(!TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, false, true, true), "refuse opt-in when imeVisible=false");
+        check(!TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, true, false), "refuse focus==null without opt-in");
+        check(!TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, true, false, false), "refuse focus==null with opt-in=false");
+        check(TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, true, true), "allow WebView + IME + focused input");
+        check(TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(true, false, true, true, false, true), "allow opt-in with WebView + IME");
+        check(!TextInsertPolicy.isActiveWebViewInputContext(true, false, true), "active context requires imeVisible");
+        check(!TextInsertPolicy.isActiveWebViewInputContext(true, true, false), "active context requires focused input");
+        check(TextInsertPolicy.isActiveWebViewInputContext(true, true, true), "active context allows WebView + IME + focus");
+
+        check(!TextInsertPolicy.isSafeAsciiImeText("hello%sworld"), "reject %s corruption");
+        check(!TextInsertPolicy.isSafeAsciiImeText("%"), "reject bare %");
+        check(!TextInsertPolicy.isSafeAsciiImeText("a%20b"), "reject encoded %");
+        check(!TextInsertPolicy.isSafeAsciiImeText("hello world"), "reject space");
+        check(!TextInsertPolicy.isSafeAsciiImeText(""), "reject empty");
+        check(TextInsertPolicy.isSafeAsciiImeText("hello_world!"), "allow safe ASCII");
+
+        check(TextInsertPolicy.hintLooksSensitive("password"), "sensitive password");
+        check(TextInsertPolicy.hintLooksSensitive("passcode"), "sensitive passcode");
+        check(TextInsertPolicy.hintLooksSensitive("com.example:id/userPin"), "sensitive viewId pin");
+        check(TextInsertPolicy.hintLooksSensitive("client_secret"), "sensitive secret");
+        check(TextInsertPolicy.hintLooksSensitive("otp_code"), "sensitive otp");
+        check(TextInsertPolicy.hintLooksSensitive("card_cvv"), "sensitive cvv");
+        check(TextInsertPolicy.hintLooksSensitive("ssn_input"), "sensitive ssn");
+        check(!TextInsertPolicy.hintLooksSensitive("code_editor"), "non-sensitive editor");
 
         String a11yDiag = TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, true, false);
         check(a11yDiag.contains("key(ctrl+a)") && a11yDiag.contains("key(DEL)"), "a11y diagnostic guides ctrl+a + DEL");
+        String wvDiag = TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, true, true);
+        check(wvDiag.contains("ui.paste_text") && wvDiag.contains("allow_blind_webview_replace=true"), "wv diagnostic guides safe alternatives");
         String nonWvDiag = TextInsertPolicy.webViewReplaceFallbackDiagnostic(true, false, true);
         check(nonWvDiag.contains("refusing blind Ctrl+A/DEL"), "non-WebView refuses blind delete");
         check(TextInsertPolicy.webViewReplaceFallbackDiagnostic(false, true, false).isEmpty(), "empty when !replaceAll");
@@ -126,6 +193,19 @@ public final class Cm5FallbackTest {
         self.assertIn("TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(", bg_src)
         self.assertIn("selectAllAndDeleteAndType(", bg_src)
         self.assertIn("isFocusedInputSensitive(windows)", bg_src)
+        self.assertIn("findFocusedInputInWebView(windows)", bg_src)
+        self.assertIn("hasAnySensitiveNodeInWebView(windows)", bg_src)
+        self.assertIn("allow_blind_webview_replace", bg_src)
+        self.assertIn("TYPE_TEXT_VARIATION_PASSWORD", bg_src)
+        self.assertIn("TYPE_TEXT_VARIATION_WEB_PASSWORD", bg_src)
+        self.assertIn("TYPE_NUMBER_VARIATION_PASSWORD", bg_src)
+        self.assertIn("TYPE_TEXT_VARIATION_VISIBLE_PASSWORD", bg_src)
+        self.assertIn("node.getContentDescription()", bg_src)
+        self.assertIn("node.getViewIdResourceName()", bg_src)
+        self.assertIn("TextInsertPolicy.isSafeAsciiImeText(text)", bg_src)
+        self.assertIn("queryVisiblePackagesOnDisplay(displayId)", bg_src)
+        self.assertIn("Thread.currentThread().interrupt();", bg_src)
+        self.assertIn("Focused editable target rejected replace text insertion", bg_src)
         self.assertIn("isDeviceLockedSafe(shellCtx)", bg_src)
         self.assertIn("KeyEvent.KEYCODE_DEL", bg_src)
         self.assertIn("TextInsertPolicy.webViewReplaceFallbackDiagnostic(", bg_src)

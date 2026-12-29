@@ -89,7 +89,7 @@ final class TextInsertPolicy {
             boolean keyboardVisible,
             boolean hasFocusedInputNode
     ) {
-        return hasWebViewContext && (keyboardVisible || hasFocusedInputNode);
+        return hasWebViewContext && keyboardVisible && hasFocusedInputNode;
     }
 
     static boolean shouldUseSelectAllAndDeleteFallback(
@@ -99,9 +99,36 @@ final class TextInsertPolicy {
             boolean keyboardVisible,
             boolean hasFocusedInputNode
     ) {
+        return shouldUseSelectAllAndDeleteFallback(
+                replaceAll, hasEditableTarget, hasWebViewContext, keyboardVisible, hasFocusedInputNode, false);
+    }
+
+    static boolean shouldUseSelectAllAndDeleteFallback(
+            boolean replaceAll,
+            boolean hasEditableTarget,
+            boolean hasWebViewContext,
+            boolean keyboardVisible,
+            boolean hasFocusedInputNode,
+            boolean allowBlindWebViewReplace
+    ) {
         return replaceAll
                 && !hasEditableTarget
-                && isActiveWebViewInputContext(hasWebViewContext, keyboardVisible, hasFocusedInputNode);
+                && hasWebViewContext
+                && keyboardVisible
+                && (hasFocusedInputNode || allowBlindWebViewReplace);
+    }
+
+    static boolean isSafeAsciiImeText(String text) {
+        if (text == null || text.isEmpty() || text.length() > 256) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x21 || c > 0x7E || c == '%') {
+                return false;
+            }
+        }
+        return true;
     }
 
     static String webViewReplaceFallbackDiagnostic(
@@ -119,8 +146,9 @@ final class TextInsertPolicy {
         }
         if (hasWebViewContext) {
             return "No standard editable node holds focus in WebView (e.g. CodeMirror 5 hidden 1px textarea); "
-                    + "refusing blind Ctrl+A/DEL without an active IME or focused input node. "
-                    + "Focus the editor or send key(ctrl+a) + key(DEL) explicitly.";
+                    + "refusing automatic Ctrl+A/DEL without both an active IME and a focused input node inside WebView. "
+                    + "Use ui.paste_text, send key(ctrl+a) + key(DEL) explicitly, or pass allow_blind_webview_replace=true "
+                    + "when IME is visible and no sensitive nodes exist.";
         }
         return "No editable field holds focus; refusing blind Ctrl+A/DEL outside an active WebView input context. "
                 + "Focus the editor or send key(ctrl+a) + key(DEL) explicitly.";
