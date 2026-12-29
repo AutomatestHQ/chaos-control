@@ -156,4 +156,29 @@ final class ThemePalette {
                 0xF2FFFFFF, 0xFF0F172A, 0xFF526378,
                 0xFFFFFFFF, 0xFFFFFFFF, 0xFF047857, 0xFF64748B);
     }
+
+    // Caliber Design System v2.1 lightweight pure-JDK helpers (zero android.* imports).
+    static final String CALIBER_SPEC_VERSION = "2.1";
+    static final String DATA_GEOMETRY = "caliber-v1";
+    static final int ANDROID_FITTS_MIN_DP = 48;
+
+    int elevatedSurface() {
+        return elevatedSurface(dark);
+    }
+
+    static int elevatedSurface(boolean dark) {
+        return dark ? 0xFF1E293B : 0xFFF1F5F9;
+    }
+
+    static int primaryCta(boolean dark) {
+        return dark ? 0xFFE11D48 : 0xFFC4162A;
+    }
+
+    static int borderNeutral(boolean dark) {
+        return dark ? 0xFF64748B : 0xFF526378;
+    }
+
+    static boolean shouldCollapseMotion(boolean highFrequency, boolean reducedMotion) {
+        return highFrequency || reducedMotion;
+    }
 }
