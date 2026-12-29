@@ -1261,6 +1261,34 @@ public class ReconnectAndSwipeHarness {
         smDur.onAuthed(sDur, sdDur.explicitReconnectGen, 1_000_000_000L);
         smDur.onLoopIterationExit(sDur);
         eq(smDur.consumeAuthedSessionDurationMs(sDur, 10_000_000_000L), 0L, "loop exit clears authed timestamp");
+        // Wrap-around across Long.MAX_VALUE -> Long.MIN_VALUE and null/lifecycle clears
+        Object sWrap = new Object();
+        ok(smDur.onSocketCreated(tDur, sWrap), "sWrap created");
+        smDur.onAuthed(sWrap, sdDur.explicitReconnectGen, Long.MAX_VALUE - 1_000_000_000L);
+        eq(smDur.consumeAuthedSessionDurationMs(sWrap, Long.MIN_VALUE + 4_000_000_000L), 5_000L, "nanoTime wrap-safe 5000ms");
+        smDur.onAuthed(sWrap, sdDur.explicitReconnectGen, 1_000_000_000L);
+        ok(smDur.onSocketCreated(tDur, new Object()), "replacement socket clears authed timestamp");
+        eq(smDur.consumeAuthedSessionDurationMs(sWrap, 10_000_000_000L), 0L, "replaced socket duration 0ms");
+        smDur.onStopEverything();
+        smDur.onAuthed(null, sdDur.explicitReconnectGen, 1_000_000_000L);
+        eq(smDur.consumeAuthedSessionDurationMs(null, 10_000_000_000L), 0L, "null socket never marks authed");
+        RelayReconnectStateMachine smClr = new RelayReconnectStateMachine();
+        RelayReconnectStateMachine.StartDecision sdClr = smClr.onActionStart(true, 8);
+        Thread tClr = new Thread("tClr");
+        ok(smClr.onLoopThreadCreated(tClr, sdClr.loopGen), "register tClr");
+        Object sClr = new Object();
+        ok(smClr.onSocketCreated(tClr, sClr), "sClr created");
+        smClr.onAuthed(sClr, sdClr.explicitReconnectGen, 1_000_000_000L);
+        smClr.onRemoteDisconnect(sClr);
+        eq(smClr.consumeAuthedSessionDurationMs(sClr, 10_000_000_000L), 0L, "remoteDisconnect clears authed timestamp");
+        RelayReconnectStateMachine.StartDecision sdClr2 = smClr.onActionStart(true, 9);
+        Thread tClr2 = new Thread("tClr2");
+        ok(smClr.onLoopThreadCreated(tClr2, sdClr2.loopGen), "register tClr2");
+        Object sClr2 = new Object();
+        ok(smClr.onSocketCreated(tClr2, sClr2), "sClr2 created");
+        smClr.onAuthed(sClr2, sdClr2.explicitReconnectGen, 1_000_000_000L);
+        ok(smClr.prepareStopForSocket(sClr2, sdClr2.explicitReconnectGen).shouldProceed, "prepareStop succeeds");
+        eq(smClr.consumeAuthedSessionDurationMs(sClr2, 10_000_000_000L), 0L, "prepareStop clears authed timestamp");
 
         // 7. SwipeValidator shared & boundary checks
         Map<String, Object> okSwipe = new HashMap<>();

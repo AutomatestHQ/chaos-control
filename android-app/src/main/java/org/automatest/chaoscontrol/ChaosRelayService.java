@@ -409,6 +409,7 @@ public final class ChaosRelayService extends Service {
                 long backoffMs = RelayReconnectStateMachine.computeReconnectBackoffMs(
                         attempt, ThreadLocalRandom.current().nextDouble());
                 long waitSeconds = Math.max(1L, (backoffMs + 500L) / 1_000L);
+                if (!isCurrentLoop(self)) break;
                 updateNotification("Reconnecting in " + waitSeconds + "s...");
                 try {
                     Thread.sleep(backoffMs);

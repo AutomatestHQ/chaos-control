@@ -197,7 +197,7 @@ final class RelayReconnectStateMachine {
 
     void onAuthed(Object socket, long authReconnectGen, long nowNanos) {
         synchronized (lock) {
-            if (activeSocket == socket) {
+            if (socket != null && activeSocket == socket) {
                 authedSocket = socket;
                 authedAtNanos = nowNanos;
                 hasAuthedAtNanos = true;

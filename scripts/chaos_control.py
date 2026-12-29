@@ -2845,32 +2845,43 @@ def _doctor_check_browser_and_shaft_readiness(
     return check, flags
 
 
-_GH_TOKEN_FIX_HINT_GENERIC = (
-    "Set GH_TOKEN without shell history (run 'gh auth login', or use "
-    "'read -rs GH_TOKEN && export GH_TOKEN')."
+_GH_TOKEN_VERIFY_CMD_LINUX = (
+    "systemctl --user show-environment | grep '^GH_TOKEN=' "
+    "| grep -cvE '^GH_TOKEN=[$]?[\"'\\'']?[[:space:]]*[\"'\\'']?$'"
 )
-_GH_TOKEN_FIX_HINT_LINUX = (
-    f"{_GH_TOKEN_FIX_HINT_GENERIC} For systemd user sessions, store GH_TOKEN in an "
-    "owner-only (0600) ~/.config/environment.d/*.conf file (or run "
-    "'systemctl --user import-environment GH_TOKEN'); a unit's EnvironmentFile= only "
-    "applies to that unit, not show-environment. Verify with: "
-    "systemctl --user show-environment | grep -c '^GH_TOKEN=[^[:space:]]'"
+_GH_TOKEN_FIX_HINT_SHELL_GENERIC = (
+    "Export GH_TOKEN without shell history (bash/zsh: 'read -rs GH_TOKEN && export GH_TOKEN'; "
+    "POSIX sh/PowerShell: load it from your secret store or env file). "
+    "Note: 'gh auth login' configures gh CLI hosts/keyring only and does not set GH_TOKEN."
 )
+_GH_TOKEN_FIX_HINT_SYSTEMD_LINUX = (
+    "Load GH_TOKEN into the systemd user environment with "
+    "'systemctl --user import-environment GH_TOKEN' (immediate) or an owner-only (0600) "
+    "~/.config/environment.d/*.conf file (applies after re-login or "
+    "'systemctl --user daemon-reexec'); a unit's EnvironmentFile= only applies to that unit. "
+    f"Verify with: {_GH_TOKEN_VERIFY_CMD_LINUX}"
+)
+_GH_TOKEN_FIX_HINT_SHELL_LINUX = f"{_GH_TOKEN_FIX_HINT_SHELL_GENERIC} {_GH_TOKEN_FIX_HINT_SYSTEMD_LINUX}"
 
 
-def _gh_token_fix_hint() -> str:
-    return _GH_TOKEN_FIX_HINT_LINUX if sys.platform.startswith("linux") else _GH_TOKEN_FIX_HINT_GENERIC
+def _gh_token_fix_hint(*, systemd_only: bool = False) -> str:
+    if not sys.platform.startswith("linux"):
+        return _GH_TOKEN_FIX_HINT_SHELL_GENERIC
+    return _GH_TOKEN_FIX_HINT_SYSTEMD_LINUX if systemd_only else _GH_TOKEN_FIX_HINT_SHELL_LINUX
 
 
 def _systemd_env_has_gh_token(stdout: str) -> bool:
+    found = False
     for line in (stdout or "").splitlines():
         if not line.startswith("GH_TOKEN="):
             continue
         val = line[9:].strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        if val.startswith("$") and len(val) >= 3 and val[1] == val[-1] and val[1] in ('"', "'"):
+            val = val[2:-1].strip()
+        elif len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
             val = val[1:-1].strip()
-        return bool(val)
-    return False
+        found = bool(val)
+    return found
 
 
 def _doctor_check_gh_token(
@@ -2881,7 +2892,6 @@ def _doctor_check_gh_token(
     """Check GH_TOKEN presence in current (and, when live, systemd user) env without reading/logging values."""
     has_gh_token = bool((os.environ.get("GH_TOKEN") or "").strip())
     has_github_token = bool((os.environ.get("GITHUB_TOKEN") or "").strip())
-    fix_hint = _gh_token_fix_hint()
     if not has_gh_token:
         detail = (
             "GH_TOKEN is unset or empty (GITHUB_TOKEN is set as fallback, value redacted); "
@@ -2894,7 +2904,7 @@ def _doctor_check_gh_token(
             "name": "gh_token",
             "status": "warn",
             "detail": detail,
-            "fix": fix_hint,
+            "fix": _gh_token_fix_hint(systemd_only=False),
         }
 
     if (
@@ -2908,6 +2918,7 @@ def _doctor_check_gh_token(
                 ["systemctl", "--user", "show-environment"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
                 check=False,
                 timeout=5.0,
@@ -2938,7 +2949,7 @@ def _doctor_check_gh_token(
                     "GH_TOKEN is set in current environment, but missing or empty in "
                     "systemd user environment (values redacted)."
                 ),
-                "fix": fix_hint,
+                "fix": _gh_token_fix_hint(systemd_only=True),
             }
 
     return {

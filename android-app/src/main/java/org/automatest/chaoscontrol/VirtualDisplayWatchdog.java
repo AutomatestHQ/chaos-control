@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Detached client-death watchdog for off-screen VirtualDisplays (#150, Android-Dex #220).
@@ -274,16 +275,24 @@ public final class VirtualDisplayWatchdog {
             }
         }
 
+        private static final Pattern ANSI_ESC_RE = Pattern.compile(
+                "\\u001B\\][^\\u0007\\u001B]*(?:\\u0007|\\u001B\\\\)"
+                        + "|\\u001B[PX^_][^\\u001B]*\\u001B\\\\"
+                        + "|(?:\\u001B\\[|\\u009B)[0-?]*[ -/]*[@-~]"
+                        + "|\\u001B[@-Z\\\\-_]"
+        );
+
         private static String sanitizeDiagnosticText(String raw, int maxCodePoints) {
             if (raw == null || maxCodePoints <= 0) {
                 return "";
             }
-            // Strip ANSI CSI escape sequences before control/format character scrubbing.
-            String noAnsi = raw.replaceAll("\\u001B\\[[0-?]*[ -/]*[@-~]", "");
+            // Strip ANSI OSC/DCS/SOS/PM/APC/CSI/C1/2-byte ESC sequences before char scrubbing.
+            String noAnsi = ANSI_ESC_RE.matcher(raw).replaceAll("");
             StringBuilder out = new StringBuilder();
             int count = 0;
             int idx = 0;
             int len = noAnsi.length();
+            boolean prevSpace = false;
             while (idx < len && count < maxCodePoints) {
                 int cp = noAnsi.codePointAt(idx);
                 idx += Character.charCount(cp);
@@ -291,13 +300,17 @@ public final class VirtualDisplayWatchdog {
                 if (Character.isISOControl(cp)
                         || type == Character.LINE_SEPARATOR
                         || type == Character.PARAGRAPH_SEPARATOR) {
-                    out.append(' ');
-                    count++;
-                } else if (type == Character.FORMAT) {
+                    if (!prevSpace && count > 0) {
+                        out.append(' ');
+                        count++;
+                        prevSpace = true;
+                    }
+                } else if (type == Character.FORMAT || type == Character.SURROGATE) {
                     continue;
                 } else {
                     out.appendCodePoint(cp);
                     count++;
+                    prevSpace = Character.isWhitespace(cp);
                 }
             }
             String clean = out.toString().trim();
@@ -340,7 +353,7 @@ public final class VirtualDisplayWatchdog {
                         .append(" (ensure the target is not blocked by owner policy or already foreground on display 0).");
             } else if (!cleanPkg.isEmpty()) {
                 msg.append(". Recovery: re-launch with cmd='launch'").append(pkgHint)
-                        .append(" or retry with auto_relaunch=true.");
+                        .append(" or retry with auto_relaunch=true (outside Phase 0 INVESTIGATE).");
             } else {
                 msg.append(". Recovery: re-launch with cmd='launch' first.");
             }

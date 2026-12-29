@@ -818,6 +818,15 @@ public final class AndroidVdBundleHarness {
                 243, "", false, false, longCause.toString());
         check(msgLong.contains("\uD83D\uDE00") && !msgLong.contains("tail"),
                 "cause truncation keeps full surrogate pair on code-point boundary");
+        check(msgNormal.contains("outside Phase 0 INVESTIGATE"),
+                "auto_relaunch hint notes Phase 0 INVESTIGATE restriction");
+        String msgAnsiAll = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                244, "com.example.app/.Main", false, false,
+                "\u001B]0;evil title\u0007\u001BPdcs\u001B\\\u009B31merr\u0001\u0002\u0003\uD83Dtext");
+        check(!msgAnsiAll.contains("evil title") && !msgAnsiAll.contains("dcs")
+                        && !msgAnsiAll.contains("31m") && !msgAnsiAll.contains("\uD83D")
+                        && msgAnsiAll.contains("(err text)"),
+                "OSC/DCS/C1 ANSI, control runs, and unpaired surrogates sanitized cleanly");
 
         // classifyA11yFallbackException returns closed non-PII tokens
         check("A11Y_SECURITY_EXCEPTION".equals(

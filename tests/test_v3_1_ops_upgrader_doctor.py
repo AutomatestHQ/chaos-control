@@ -653,8 +653,42 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             gh_chk = next(c for c in rep_missing["checks"] if c["name"] == "gh_token")
             self.assertEqual(gh_chk["status"], "warn")
             self.assertIn("GH_TOKEN", gh_chk["detail"])
+            self.assertIn("gh auth login", gh_chk["fix"])
+            self.assertIn("does not set GH_TOKEN", gh_chk["fix"])
+            self.assertIn("import-environment GH_TOKEN", gh_chk["fix"])
             self.assertIn("environment.d", gh_chk["fix"])
-            self.assertIn("systemctl --user show-environment | grep -c '^GH_TOKEN=[^[:space:]]'", gh_chk["fix"])
+            self.assertIn("daemon-reexec", gh_chk["fix"])
+            self.assertIn("grep -cvE", gh_chk["fix"])
+
+            # 1a. CLI `doctor --json` surfaces gh_token warn cleanly and exits 0
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **clean_env,
+                    "HOME": str(paths["home"]),
+                    "PATH": f"{paths['bin_dir']}{os.pathsep}/usr/bin",
+                },
+                clear=True,
+            ):
+                cli_buf = io.StringIO()
+                with redirect_stdout(cli_buf):
+                    cli_rc = sealer_cli.main([
+                        "doctor",
+                        "--secrets-dir",
+                        str(paths["secrets_dir"]),
+                        "--bus-root",
+                        str(paths["bus_root"]),
+                        "--install-dir",
+                        str(paths["install_dir"]),
+                        "--bin-dir",
+                        str(paths["bin_dir"]),
+                        "--skip-systemd",
+                        "--json",
+                    ])
+            self.assertEqual(cli_rc, 0)
+            cli_doc = json.loads(cli_buf.getvalue())
+            self.assertEqual(cli_doc["status"], "warn")
+            self.assertEqual(next(c for c in cli_doc["checks"] if c["name"] == "gh_token")["status"], "warn")
 
             # 1b. Non-Linux host hint omits Linux-only systemctl instructions
             with (
@@ -692,6 +726,8 @@ class DoctorDiagnosticsTests(unittest.TestCase):
                 f"GH_TOKEN=   \nOTHER={other_env_secret}\n",
                 'GH_TOKEN=""\n',
                 "GH_TOKEN=''\n",
+                'GH_TOKEN="   "\n',
+                "GH_TOKEN=$''\n",
             ):
                 with (
                     mock.patch.dict(os.environ, {**clean_env, "GH_TOKEN": gh_sentinel}, clear=True),
@@ -709,6 +745,11 @@ class DoctorDiagnosticsTests(unittest.TestCase):
                     )
                 self.assertEqual(chk_sd_miss["status"], "warn", msg=sd_stdout)
                 self.assertIn("systemd user environment", chk_sd_miss["detail"])
+                self.assertNotIn("read -rs", chk_sd_miss["fix"])
+                self.assertNotIn("gh auth login", chk_sd_miss["fix"])
+                self.assertEqual(mock_run.call_args.args[0], ["systemctl", "--user", "show-environment"])
+                self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 5.0)
+                self.assertEqual(mock_run.call_args.kwargs.get("encoding"), "utf-8")
                 self.assertEqual(mock_run.call_args.kwargs.get("errors"), "replace")
                 self.assertNotIn(gh_sentinel, json.dumps(chk_sd_miss))
                 self.assertNotIn(other_env_secret, json.dumps(chk_sd_miss))
