@@ -113,6 +113,7 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn('"a11y_clicked"', bg_src)
         self.assertIn('"a11y_fallback_reason"', bg_src)
         self.assertIn('"DISPLAY_EXPIRED_RELAUNCH_REQUIRED"', bg_src)
+        self.assertIn("VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(", bg_src)
         self.assertIn('"MISSING_FIELD"', bg_src)
         self.assertIn('"missing_field", "keycode"', bg_src)
         self.assertIn("NoFrameRenderedException", bg_src)
@@ -781,6 +782,24 @@ public final class AndroidVdBundleHarness {
         rt.onBackgroundDeeplinked(52, "");
         check(!rt.isIdleExpired() && rt.hasLaunchedOnDisplay(52) && rt.lastLaunchedTarget().isEmpty(),
                 "onBackgroundDeeplinked with empty target clears stale lastLaunchedTarget and idleExpired");
+
+        // RolloverTracker.formatRecoveryMessage provides actionable, sanitized recovery text (#327)
+        String msgNormal = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                239, "com.example.app/.Main", false, false, null);
+        check(msgNormal.contains("239") && msgNormal.contains("com.example.app/.Main")
+                        && msgNormal.contains("cmd='launch'") && msgNormal.contains("auto_relaunch=true"),
+                "normal expiry message must name display, package, and recovery options");
+        String msgSibling = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                240, "com.example.app/.Main", false, true, "No frame\nrendered");
+        check(msgSibling.contains("240") && msgSibling.contains("refusing auto_relaunch")
+                        && msgSibling.contains("active display_id") && !msgSibling.contains("\n")
+                        && msgSibling.contains("No frame rendered"),
+                "sibling active message must warn and sanitize newlines in cause");
+        String msgAutoFail = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                241, "", true, false, null);
+        check(msgAutoFail.contains("241") && msgAutoFail.contains("auto_relaunch failed")
+                        && msgAutoFail.contains("owner policy") && !msgAutoFail.contains("''"),
+                "auto_relaunch failure message omits empty package hint and explains policy");
 
         // classifyA11yFallbackException returns closed non-PII tokens
         check("A11Y_SECURITY_EXCEPTION".equals(

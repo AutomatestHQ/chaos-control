@@ -2845,6 +2845,83 @@ def _doctor_check_browser_and_shaft_readiness(
     return check, flags
 
 
+_GH_TOKEN_FIX_HINT = (
+    "Export GH_TOKEN in your shell, run 'gh auth login', or load it into the systemd user "
+    "environment via an owner-only (0600) EnvironmentFile= drop-in (never paste raw tokens "
+    "into unit files or shell history). Verify presence with: "
+    "systemctl --user show-environment | grep -c '^GH_TOKEN='"
+)
+
+
+def _doctor_check_gh_token(
+    *,
+    skip_systemd: bool,
+    systemctl_runner: Callable[[list[str]], Any] | None,
+) -> dict[str, Any]:
+    """Check GH_TOKEN presence in current (and, when live, systemd user) env without reading/logging values."""
+    has_gh_token = bool((os.environ.get("GH_TOKEN") or "").strip())
+    has_github_token = bool((os.environ.get("GITHUB_TOKEN") or "").strip())
+    if not has_gh_token:
+        detail = (
+            "GH_TOKEN is unset or empty (GITHUB_TOKEN is set as fallback, value redacted); "
+            "GitHub CLI and broker operations requiring GH_TOKEN may warn or fail."
+            if has_github_token
+            else "GH_TOKEN is unset or empty in the current environment; "
+            "GitHub CLI and broker operations requiring GH_TOKEN may warn or fail."
+        )
+        return {
+            "name": "gh_token",
+            "status": "warn",
+            "detail": detail,
+            "fix": _GH_TOKEN_FIX_HINT,
+        }
+
+    if (
+        not skip_systemd
+        and sys.platform.startswith("linux")
+        and systemctl_runner is None
+        and shutil.which("systemctl") is not None
+    ):
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "show-environment"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5.0,
+            )
+            if proc.returncode == 0:
+                has_systemd_gh = any(
+                    line.startswith("GH_TOKEN=") and bool(line[9:].strip())
+                    for line in (proc.stdout or "").splitlines()
+                )
+                if not has_systemd_gh:
+                    return {
+                        "name": "gh_token",
+                        "status": "warn",
+                        "detail": (
+                            "GH_TOKEN is set in current environment, but missing or empty in "
+                            "systemd user environment (values redacted)."
+                        ),
+                        "fix": _GH_TOKEN_FIX_HINT,
+                    }
+        except (subprocess.TimeoutExpired, TimeoutError, PermissionError, OSError):
+            return {
+                "name": "gh_token",
+                "status": "pass",
+                "detail": (
+                    "GH_TOKEN is set in current environment (value redacted; "
+                    "systemd user environment check unavailable)."
+                ),
+            }
+
+    return {
+        "name": "gh_token",
+        "status": "pass",
+        "detail": "GH_TOKEN is set in the environment (value redacted).",
+    }
+
+
 def run_doctor_checks(
     *,
     secrets_dir: str | Path | None = None,
@@ -2911,8 +2988,12 @@ def run_doctor_checks(
         home=home,
         path_env=path_env,
     )
+    c_gh_token = _doctor_check_gh_token(
+        skip_systemd=skip_systemd,
+        systemctl_runner=systemctl_runner,
+    )
 
-    checks = [c_perms, c_vault, c_bus, c_systemd, c_path, c_browser]
+    checks = [c_perms, c_vault, c_bus, c_systemd, c_path, c_browser, c_gh_token]
     for chk in checks:
         if "detail" in chk:
             chk["detail"] = _scrub_doctor_text(str(chk["detail"]))

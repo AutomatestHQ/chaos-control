@@ -1112,10 +1112,13 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
             "remote_disconnect",
             "Disconnected from mobile device manager.",
             "reconnectState",
+            "nextAttemptAfterSession",
+            "computeReconnectBackoffMs",
             "&reconnect=1",
             "stopSelf(plan.stopStartId)",
         ):
             self.assertIn(required_svc_token, relay_svc_java)
+        self.assertNotIn("ws.connect(12_000);\n                    attempt = 0;", relay_svc_java)
 
         # 5. Verify CWE-798 Zero-PII gate passes across entire repo
         self.assertEqual(check_zero_pii.audit_repository(REPO_ROOT), [])
@@ -1219,6 +1222,23 @@ public class ReconnectAndSwipeHarness {
         ok(sm2d1.shouldStartLoop, "sm2 start");
         ok(sm2.onStopEverything().shouldProceed, "sm2 stop");
         ok(!sm2.onLoopThreadCreated(new Thread("late"), sm2d1.loopGen), "late loop thread blocked");
+
+        // 6b. Bounded reconnect backoff + stable-session reset + overflow/NaN guards (#327)
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(4, 5_000L), 0, "stable session resets attempt");
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(4, 4_999L), 5, "short session increments attempt");
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(-5, 100L), 1, "negative attempt normalizes to 1");
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(Integer.MAX_VALUE, 100L), Integer.MAX_VALUE, "attempt saturates");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(0, 0.0d), 1_000L, "attempt 0 min backoff");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(0, 1.0d), 1_250L, "attempt 0 max jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(1, 0.0d), 2_000L, "attempt 1 base backoff");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(3, 1.0d), 10_000L, "attempt 3 max jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 1.0d), 30_000L, "attempt 5 capped at 30s");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MAX_VALUE, 1.0d), 30_000L, "max int capped");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MIN_VALUE, 0.0d), 1_000L, "min int clamped safely");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, Double.NaN), 4_000L, "NaN jitter defaults to 0");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, Double.POSITIVE_INFINITY), 4_000L, "Inf jitter defaults to 0");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, -1.0d), 4_000L, "negative jitter clamped to 0");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, 9.0d), 5_000L, "oversized jitter clamped to 1");
 
         // 7. SwipeValidator shared & boundary checks
         Map<String, Object> okSwipe = new HashMap<>();

@@ -73,6 +73,31 @@ final class RelayReconnectStateMachine {
         }
     }
 
+    static final long MIN_RECONNECT_BACKOFF_MS = 1_000L;
+    static final long MAX_RECONNECT_BACKOFF_MS = 30_000L;
+    static final long STABLE_SESSION_RESET_MS = 5_000L;
+    static final double BACKOFF_JITTER_FRACTION = 0.25d;
+
+    static int nextAttemptAfterSession(int currentAttempt, long sessionDurationMs) {
+        if (sessionDurationMs >= STABLE_SESSION_RESET_MS) {
+            return 0;
+        }
+        if (currentAttempt < 0) {
+            return 1;
+        }
+        return currentAttempt == Integer.MAX_VALUE ? Integer.MAX_VALUE : currentAttempt + 1;
+    }
+
+    static long computeReconnectBackoffMs(int attempt, double jitterUnit) {
+        int clampedShift = Math.max(0, Math.min(5, attempt));
+        long base = Math.min(MAX_RECONNECT_BACKOFF_MS, MIN_RECONNECT_BACKOFF_MS * (1L << clampedShift));
+        double clampedJitter = Double.isFinite(jitterUnit)
+                ? Math.max(0.0d, Math.min(1.0d, jitterUnit))
+                : 0.0d;
+        long jitterMs = (long) Math.floor(base * BACKOFF_JITTER_FRACTION * clampedJitter);
+        return Math.max(MIN_RECONNECT_BACKOFF_MS, Math.min(MAX_RECONNECT_BACKOFF_MS, base + jitterMs));
+    }
+
     private final Object lock = new Object();
     private boolean running = false;
     private boolean explicitReconnectPending = false;

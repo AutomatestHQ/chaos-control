@@ -458,24 +458,31 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 if (relaunchedId > 0) {
                     req.put("display_id", relaunchedId);
                 } else {
+                    String safePkg = (!rv.lastPackage.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, rv.lastPackage))
+                            ? rv.lastPackage : "";
                     JSONObject exp = errWithCode(cmd, "DISPLAY_EXPIRED_RELAUNCH_REQUIRED",
-                            "Background display expired and auto_relaunch failed; relaunch required.");
+                            VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                                    rv.expiredDisplayId, safePkg, true, false, null));
                     if (rv.expiredDisplayId > 0) {
                         exp.put("expired_display_id", rv.expiredDisplayId);
                     }
-                    if (!rv.lastPackage.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, rv.lastPackage)) {
-                        exp.put("last_package", rv.lastPackage);
+                    if (!safePkg.isEmpty()) {
+                        exp.put("last_package", safePkg);
                     }
                     return exp;
                 }
             } else if (rv.decision == VirtualDisplayWatchdog.RolloverTracker.Decision.EXPIRED_RELAUNCH_REQUIRED) {
+                String safePkg = (!rv.lastPackage.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, rv.lastPackage))
+                        ? rv.lastPackage : "";
+                boolean hasActiveSibling = hasAnyBg && explicitDisplayId > 0 && !requestedExists;
                 JSONObject exp = errWithCode(cmd, "DISPLAY_EXPIRED_RELAUNCH_REQUIRED",
-                        "Background display expired or missing; relaunch the app before continuing.");
+                        VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                                rv.expiredDisplayId, safePkg, false, hasActiveSibling, null));
                 if (rv.expiredDisplayId > 0) {
                     exp.put("expired_display_id", rv.expiredDisplayId);
                 }
-                if (!rv.lastPackage.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, rv.lastPackage)) {
-                    exp.put("last_package", rv.lastPackage);
+                if (!safePkg.isEmpty()) {
+                    exp.put("last_package", safePkg);
                 }
                 return exp;
             }
@@ -1244,23 +1251,38 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             .put("display_state_known", true);
                 } catch (NoFrameRenderedException noFrame) {
                     boolean stillRegistered;
+                    boolean hasOtherBg = false;
                     synchronized (screens) {
                         stillRegistered = screens.get(displayId) == s;
+                        for (Integer id : screens.keySet()) {
+                            if (id != null && id != displayId) {
+                                hasOtherBg = true;
+                                break;
+                            }
+                        }
                     }
                     if (stillRegistered && !rolloverTracker.isIdleExpired()
                             && rolloverTracker.hasLaunchedOnDisplay(displayId)) {
                         return errWithCode(cmd, "NO_FRAME_RENDERED_YET", noFrame.getMessage())
                                 .put("display_id", noFrame.displayId);
                     }
-                    JSONObject exp = errWithCode(cmd, "DISPLAY_EXPIRED_RELAUNCH_REQUIRED", noFrame.getMessage())
-                            .put("display_id", noFrame.displayId);
                     int expId = rolloverTracker.lastExpiredDisplayId();
+                    String lastPkg = rolloverTracker.lastLaunchedTarget();
+                    String safePkg = (!lastPkg.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, lastPkg))
+                            ? lastPkg : "";
+                    JSONObject exp = errWithCode(cmd, "DISPLAY_EXPIRED_RELAUNCH_REQUIRED",
+                            VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                                    expId > 0 ? expId : noFrame.displayId,
+                                    safePkg,
+                                    false,
+                                    hasOtherBg,
+                                    noFrame.getMessage()))
+                            .put("display_id", noFrame.displayId);
                     if (expId > 0) {
                         exp.put("expired_display_id", expId);
                     }
-                    String lastPkg = rolloverTracker.lastLaunchedTarget();
-                    if (!lastPkg.isEmpty() && !isTargetBlockedByOwner(ownerPolicy, lastPkg)) {
-                        exp.put("last_package", lastPkg);
+                    if (!safePkg.isEmpty()) {
+                        exp.put("last_package", safePkg);
                     }
                     return exp;
                 } catch (SecurityException se) {

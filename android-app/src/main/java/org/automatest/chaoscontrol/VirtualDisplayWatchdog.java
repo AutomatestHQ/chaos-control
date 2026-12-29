@@ -273,5 +273,48 @@ public final class VirtualDisplayWatchdog {
                 return new Evaluation(Decision.EXPIRED_RELAUNCH_REQUIRED, expId, lastLaunchedTarget);
             }
         }
+
+        public static String formatRecoveryMessage(
+                int expiredDisplayId,
+                String safeLastPackage,
+                boolean autoRelaunchAttempted,
+                boolean hasActiveSiblingDisplay,
+                String causeDetail
+        ) {
+            String dispSuffix = expiredDisplayId > 0 ? " " + expiredDisplayId : "";
+            String cleanPkg = safeLastPackage == null ? "" : safeLastPackage.trim();
+            String pkgHint = cleanPkg.isEmpty() ? "" : " for '" + cleanPkg + "'";
+            StringBuilder msg = new StringBuilder();
+            if (autoRelaunchAttempted) {
+                msg.append("Background display").append(dispSuffix)
+                        .append(" expired and auto_relaunch failed");
+            } else if (hasActiveSiblingDisplay) {
+                msg.append("Requested background display").append(dispSuffix)
+                        .append(" is missing or expired (another background display is active; refusing auto_relaunch)");
+            } else {
+                msg.append("Background display").append(dispSuffix)
+                        .append(" expired or is missing");
+            }
+            if (causeDetail != null) {
+                String cleanCause = causeDetail.replace('\r', ' ').replace('\n', ' ').trim();
+                if (!cleanCause.isEmpty()) {
+                    if (cleanCause.length() > 200) {
+                        cleanCause = cleanCause.substring(0, 200);
+                    }
+                    msg.append(" (").append(cleanCause).append(")");
+                }
+            }
+            if (hasActiveSiblingDisplay) {
+                msg.append(". Recovery: re-launch with cmd='launch'").append(pkgHint)
+                        .append(" or pass the active display_id.");
+            } else if (autoRelaunchAttempted) {
+                msg.append(". Recovery: re-launch explicitly with cmd='launch'").append(pkgHint)
+                        .append(" (ensure the target is not blocked by owner policy or already foreground on display 0).");
+            } else {
+                msg.append(". Recovery: re-launch with cmd='launch'").append(pkgHint)
+                        .append(" or retry with auto_relaunch=true.");
+            }
+            return msg.toString();
+        }
     }
 }

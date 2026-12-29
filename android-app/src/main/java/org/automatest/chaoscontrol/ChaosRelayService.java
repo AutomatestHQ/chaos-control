@@ -29,6 +29,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -350,6 +351,7 @@ public final class ChaosRelayService extends Service {
 
                 ScheduledFuture<?> pinger = null;
                 Rfc6455TlsWebSocket createdWs = null;
+                long attemptStartNanos = System.nanoTime();
                 try {
                     mgr.setRelayState("CONNECTING");
                     updateNotification("Connecting to Agent Relay...");
@@ -364,7 +366,6 @@ public final class ChaosRelayService extends Service {
                     }
                     createdWs = ws;
                     ws.connect(12_000);
-                    attempt = 0;
 
                     pinger = heartbeatExec.scheduleAtFixedRate(() -> {
                         if (reconnectState.isActiveSocket(self, ws)) {
@@ -403,9 +404,12 @@ public final class ChaosRelayService extends Service {
                 }
 
                 if (!isCurrentLoop(self)) break;
-                attempt++;
-                long backoffMs = Math.min(30_000L, 1_000L * (1L << Math.min(5, attempt)));
-                updateNotification("Reconnecting in " + (backoffMs / 1000L) + "s...");
+                long sessionDurationMs = Math.max(0L, (System.nanoTime() - attemptStartNanos) / 1_000_000L);
+                attempt = RelayReconnectStateMachine.nextAttemptAfterSession(attempt, sessionDurationMs);
+                long backoffMs = RelayReconnectStateMachine.computeReconnectBackoffMs(
+                        attempt, ThreadLocalRandom.current().nextDouble());
+                long waitSeconds = Math.max(1L, (backoffMs + 500L) / 1_000L);
+                updateNotification("Reconnecting in " + waitSeconds + "s...");
                 try {
                     Thread.sleep(backoffMs);
                 } catch (InterruptedException ignored) {
