@@ -152,12 +152,15 @@ def provision_daemon_venv(
         if _python_has_compiled_cryptography(chosen_py):
             use_system_site = True
 
+    sub_env = dict(os.environ)
+    sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    sub_env["PIP_NO_COMPILE"] = "1"
     cmd = [chosen_py, "-m", "venv"]
     if use_system_site:
-        cmd.append("--system-site-packages")
+        cmd.extend(["--system-site-packages", "--without-pip"])
     cmd.append(str(target))
     target.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, timeout=60, check=False)
     if proc.returncode != 0:
         return {
             "ok": False,
@@ -170,7 +173,8 @@ def provision_daemon_venv(
 
     if not _python_has_compiled_cryptography(str(venv_py)) and allow_pip:
         pip_proc = subprocess.run(
-            [str(venv_py), "-m", "pip", "install", "--quiet", "cryptography"],
+            [str(venv_py), "-m", "pip", "install", "--quiet", "--no-compile", "cryptography"],
+            env=sub_env,
             capture_output=True,
             text=True,
             timeout=120,

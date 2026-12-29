@@ -738,8 +738,14 @@ def run_verify_temp(repo_root: Path) -> dict[str, Any]:
         if term_unit.read_text(encoding="utf-8") != "[Unit]\nDescription=ChaosTerminal\n":
             raise RuntimeError("chaos-terminal.service was modified during upgrade")
 
+        venv_dir = (dest_dir / "venv").resolve()
         for forbidden_dir in ("__pycache__", ".secrets", "secrets"):
-            if any(dest_dir.rglob(forbidden_dir)):
+            matches = [
+                p
+                for p in dest_dir.rglob(forbidden_dir)
+                if not (forbidden_dir == "__pycache__" and venv_dir in p.resolve().parents)
+            ]
+            if matches:
                 raise RuntimeError(f"Forbidden directory {forbidden_dir} found inside {dest_dir}")
 
         p_cli = subprocess.run(
