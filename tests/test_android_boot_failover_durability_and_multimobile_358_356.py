@@ -20,8 +20,6 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -48,8 +46,8 @@ def _encode_ccb1_beacon(
     if nonce is None:
         nonce = os.urandom(12)
     pt = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    ct_and_tag = AESGCM(aes_key).encrypt(nonce, pt, aad)
-    return "CCB1." + base64.urlsafe_b64encode(nonce + ct_and_tag).rstrip(b"=").decode("ascii")
+    ct, tag = cc.aes256_gcm_encrypt(aes_key, nonce, pt, aad)
+    return "CCB1." + base64.urlsafe_b64encode(nonce + ct + tag).rstrip(b"=").decode("ascii")
 
 
 def _write_stubs(stubs_dir: Path) -> list[Path]:
