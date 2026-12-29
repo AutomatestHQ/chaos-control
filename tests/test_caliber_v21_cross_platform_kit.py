@@ -82,12 +82,23 @@ public final class CaliberV21Harness {
         check(CaliberMotionSpec.frequencyZeroGate(MotionContext.AUDIT_RECEIPT_SCROLL, false) == 0, "audit scroll 0ms");
         check(CaliberMotionSpec.frequencyZeroGate(MotionContext.FLEET_TO_INSPECTOR, true) == 0, "reduced motion 0ms");
 
-        // Exact RubberBandBoundary formula d' = (0.55 * |d| * R) / (|d| + 0.55 * R).
+        // Exact RubberBandBoundary formula d' = (0.55 * |d| * R) / (|d| + 0.55 * R), overflow-safe.
         double rbPos = CaliberMotionSpec.rubberBandBoundary(100.0, 400.0);
         double expected = (0.55 * 100.0 * 400.0) / (100.0 + 0.55 * 400.0);
         check(Math.abs(rbPos - expected) < 1e-9, "rubberBand positive mismatch");
         check(Math.abs(CaliberMotionSpec.rubberBandBoundary(-100.0, 400.0) + expected) < 1e-9, "rubberBand negative mismatch");
         check(CaliberMotionSpec.rubberBandBoundary(100.0, 0.0) == 0.0, "rubberBand zero dim");
+        double rbExtreme = CaliberMotionSpec.rubberBandBoundary(1e200, 400.0);
+        check(Double.isFinite(rbExtreme) && Math.abs(rbExtreme - (0.55 * 400.0)) < 1e-9, "rubberBand 1e200 limit");
+        double rbNegExtreme = CaliberMotionSpec.rubberBandBoundary(-1e200, 400.0);
+        check(Double.isFinite(rbNegExtreme) && Math.abs(rbNegExtreme + (0.55 * 400.0)) < 1e-9, "rubberBand -1e200 limit");
+        check(Double.isFinite(CaliberMotionSpec.rubberBandBoundary(Double.MAX_VALUE, Double.MAX_VALUE)), "rubberBand MAX_VALUE finite");
+        check(Double.isFinite(CaliberMotionSpec.rubberBandBoundary(100.0, 1e-300)), "rubberBand tiny dim finite");
+        check(!new MotionTiming(LawId.CONFIRM_PULSE, 0, 180, 0.5, 1.0, 1.0, 1.0, true, "bad_scale").isValid(), "sub-floor startScale must fail");
+        check(CaliberMotionSpec.resolveTiming(LawId.CONFIRM_PULSE, false, false).durationMs == 180, "resolveTiming normal");
+        check(CaliberMotionSpec.resolveTiming(LawId.CONFIRM_PULSE, true, false).durationMs == 0, "resolveTiming reduced");
+        check(CaliberMotionSpec.resolveTiming(LawId.CONFIRM_PULSE, false, true).durationMs == 0, "resolveTiming highFreq");
+        check(CaliberMotionSpec.IOS_FITTS_MIN_PT == 48, "iOS Fitts house default 48pt");
 
         // Fitts, Hick, Doherty, Cold-Start, 320px/375px guards.
         check(!CaliberMotionSpec.validateFittsTargetDp(47), "47dp must fail");
@@ -183,9 +194,10 @@ public final class CaliberV21Harness {
             'caliberVersion: String = "2.1"',
             'dataGeometry: String = "caliber-v1"',
             "rubberBandConstant: Double = 0.55",
-            "iosFittsMinPt: Double = 44.0",
+            "iosFittsMinPt: Double = 48.0",
             "dynamicTypeMaxScale: Double = 2.0",
             "minCompactWidthPt: Double = 320.0",
+            ".frame(maxWidth: .infinity, alignment: .leading)",
             "productionTunerEnabled: Bool = false",
             "bgL0PageHex: 0x0F172A",
             "bgL1CardHex: 0x162033",
@@ -198,8 +210,16 @@ public final class CaliberV21Harness {
             "primaryCtaHex: 0xE11D48",
             "kMonospacedNumbersSelector",
             "kSlashedZeroOnSelector",
+            "UIFontMetrics(forTextStyle: .body).scaledFont(for:",
             "ViewThatFits",
             ".spring(duration:",
+            "#available(iOS 17.0, macOS 14.0, *)",
+            "@MainActor",
+            "public static func isReduceMotionEnabled()",
+            "public init(law: CaliberMotionLaw, highFrequency: Bool = false, value: V)",
+            ".strokeBorder(",
+            ".padding(-3)",
+            ".accessibilityAddTraits(id == .actionButton ? .isButton : [])",
             "UIAccessibility.isReduceMotionEnabled",
             "accessibilityReduceMotion",
         ):
@@ -217,8 +237,19 @@ public final class CaliberV21Harness {
         self.assertAlmostEqual(mod.rubber_band_boundary(100.0, 400.0), expected_rb, places=9)
         self.assertAlmostEqual(mod.rubber_band_boundary(-100.0, 400.0), -expected_rb, places=9)
         self.assertEqual(mod.rubber_band_boundary(50.0, 0.0), 0.0)
+        self.assertAlmostEqual(mod.rubber_band_boundary(1e200, 400.0), 0.55 * 400.0, places=9)
+        self.assertAlmostEqual(mod.rubber_band_boundary(-1e200, 400.0), -0.55 * 400.0, places=9)
+        self.assertTrue(mod.math.isfinite(mod.rubber_band_boundary(sys.float_info.max, sys.float_info.max)))
+        self.assertEqual(mod.rubber_band_boundary(float("nan"), 400.0), 0.0)
+        self.assertEqual(mod.rubber_band_boundary(float("inf"), 400.0), 0.0)
         self.assertEqual(mod.resolve_motion_duration_ms("SharedElementMorph", reduced_motion=True), 0)
         self.assertEqual(mod.resolve_motion_duration_ms("SharedElementMorph", high_frequency=True), 0)
+
+        hud1 = mod._load_guide_hud()
+        hud2 = mod._load_guide_hud()
+        self.assertIs(hud1, hud2)
+        if hud1 is not None:
+            self.assertIs(sys.modules.get("_caliber_guide_hud"), hud1)
 
         for plat in ("linux", "windows", "macos"):
             for mode in ("light", "dark"):
@@ -236,10 +267,37 @@ public final class CaliberV21Harness {
                 self.assertTrue(hud["click_through"])
                 self.assertFalse(hud["focus_stolen"])
 
-        leaked = {"data_geometry": "caliber-v1", "dev_tuner": {"x": 1}, "production_enabled": True}
+        leaked = {
+            "caliber_version": "2.1",
+            "data_geometry": "caliber-v1",
+            "dev_tuner": {"x": 1},
+            "production_enabled": True,
+            "nested": {
+                "tuner_presets": [1, 2],
+                "items": [{"tuner_endpoint": "http://127.0.0.1", "production_enabled": True}],
+            },
+        }
         stripped = mod.strip_dev_tuner(leaked, release_build=True)
+        self.assertIn("dev_tuner", leaked)
         self.assertNotIn("dev_tuner", stripped)
+        self.assertNotIn("tuner_presets", stripped["nested"])
+        self.assertNotIn("tuner_endpoint", stripped["nested"]["items"][0])
         self.assertFalse(stripped["production_enabled"])
+        self.assertFalse(stripped["nested"]["items"][0]["production_enabled"])
+
+        valid_surf = mod.build_tray_surface_spec("dark", platform="linux", os_theme="dark")
+        for bad_patch, marker in (
+            ({"max_primary_ctas": True}, "integer"),
+            ({"ack_budget_ms": 50.9}, "integer"),
+            ({"settle_budget_ms": -1}, "0..380"),
+            ({"caliber_version": "1.0"}, "caliber_version"),
+            ({"nested": {"dev_tuner": {}}}, "dev-tuner"),
+            ({"nested": [{"note": "uses " + "dial" + "kit"}]}, "dial" + "kit"),
+            ({"nested": [{"production_enabled": True}]}, "production_enabled"),
+        ):
+            bad = {**valid_surf, **bad_patch}
+            errs = mod.validate_desktop_surface(bad)
+            self.assertTrue(any(marker in e for e in errs), f"{bad_patch} -> {errs}")
 
     def test_ci_gate_passes_and_fails_closed_on_mutations(self) -> None:
         gate = _load_module("caliber_v21_ci_gate_test", CI_GATE_PATH)
@@ -253,14 +311,49 @@ public final class CaliberV21Harness {
                 shutil.copy2(REPO_ROOT / rel, dst)
             self.assertEqual(gate.check_repo(root, run_javac=False), [])
 
+            # Comments containing banned tokens and properly guarded :hover must not trigger false positives.
+            motion_fp = root / gate.TARGET_FILES[0]
+            orig_motion = motion_fp.read_text(encoding="utf-8")
+            motion_fp.write_text(
+                orig_motion + "\n// note: never use scale(0) or #00" + "5596 or dial" + "kit\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(gate.check_repo(root, run_javac=False), [])
+            motion_fp.write_text(orig_motion, encoding="utf-8")
+            desk_fp = root / gate.TARGET_FILES[4]
+            orig_desk = desk_fp.read_text(encoding="utf-8")
+            desk_fp.write_text(
+                orig_desk + '\n_GUARDED_CSS = "@media (hover: hover) { a:hover { color: red; } }"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(gate.check_repo(root, run_javac=False), [])
+            desk_fp.write_text(orig_desk, encoding="utf-8")
+
             mut_targets = [
                 (gate.TARGET_FILES[0], "public static final double RUBBER_BAND_CONSTANT = 0.55d;", "0xFF" + "F2F7FC", "F2F7FC"),
-                (gate.TARGET_FILES[0], "0.97d", "scale(0)", "scale(0)"),
+                (gate.TARGET_FILES[0], "0.97d", "scaleX(0)", "scale(0)"),
+                (gate.TARGET_FILES[0], "0.94d", "startScale = 0.0;", "scale(0)"),
+                (gate.TARGET_FILES[0], "PRODUCTION_TUNER_ENABLED = false", "PRODUCTION_TUNER_ENABLED = true", "PRODUCTION_TUNER_ENABLED"),
                 (gate.TARGET_FILES[1], "0xFF1E293B", "0xFF" + "0B1220", "0B1220"),
+                (gate.TARGET_FILES[1], "0xFF64748B", "Color.rgb(0, 85, 150)", "005596"),
+                (gate.TARGET_FILES[2], "0xFF1E293B", "0xFF" + "06B6D4", "06B6D4"),
                 (gate.TARGET_FILES[3], "0xE11D48", "#" + "E11D48", "allowed only in .java/.py"),
+                (gate.TARGET_FILES[3], ".scaleEffect(s.scale)", ".scaleEffect(x: 0, y: 0)", "scale(0)"),
                 (gate.TARGET_FILES[4], '"#1E293B"', '"#' + 'FFB547"', "FFB547"),
+                (gate.TARGET_FILES[4], '"#F1F5F9"', '"#' + '059"', "005599"),
                 (gate.TARGET_FILES[4], "DESKTOP_FITTS_MIN_PX = 36", "height = 100vh", "100vh"),
-                (gate.TARGET_FILES[4], 'TEXT_ALIGN_PROSE = "start"', 'CSS = "a:hover { color: red; }"', ":hover"),
+                (
+                    gate.TARGET_FILES[4],
+                    'TEXT_ALIGN_PROSE = "start"',
+                    'CSS = "@media (hover: hover) { a:hover { color: red; } } b:hover { color: blue; }"',
+                    ":hover",
+                ),
+                (
+                    gate.TARGET_FILES[4],
+                    'BODY_FONT_WEIGHT = 400',
+                    'CSS_THRASH = """transition:\n  border-width 200ms;"""',
+                    "layout-thrashing",
+                ),
                 (gate.TARGET_FILES[4], 'CALIBER_VERSION = "2.1"', 'CALIBER_VERSION = "2.1" \u2014 x', "U+2014"),
                 (gate.TARGET_FILES[4], "PRODUCTION_TUNER_ENABLED = False", "PRODUCTION_TUNER_ENABLED = True", "PRODUCTION_TUNER_ENABLED"),
                 (gate.TARGET_FILES[4], "Pure Python stdlib", "leaked " + "dial" + "kit", "dial" + "kit"),

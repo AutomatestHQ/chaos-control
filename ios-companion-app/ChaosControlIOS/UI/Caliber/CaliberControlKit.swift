@@ -17,7 +17,7 @@ public enum CaliberControlMeta {
     public static let dataGeometry: String = "caliber-v1"
     public static let rubberBandConstant: Double = 0.55
     public static let minEnterScale: Double = 0.92
-    public static let iosFittsMinPt: Double = 44.0
+    public static let iosFittsMinPt: Double = 48.0
     public static let maxPrimaryCTAs: Int = 1
     public static let dohertyAckBudgetMs: Int = 100
     public static let dohertySettleBudgetMs: Int = 380
@@ -157,7 +157,15 @@ public enum CaliberMotionPhysics {
         }
         let absD = abs(displacement)
         let scaledR = CaliberControlMeta.rubberBandConstant * dimension
-        let resisted = (scaledR * absD) / (absD + scaledR)
+        let resisted: Double
+        if absD >= scaledR {
+            resisted = scaledR / (1.0 + scaledR / absD)
+        } else {
+            resisted = absD / (1.0 + absD / scaledR)
+        }
+        guard resisted.isFinite else {
+            return 0.0
+        }
         return displacement < 0.0 ? -resisted : resisted
     }
 
@@ -165,6 +173,7 @@ public enum CaliberMotionPhysics {
         max(0.0, innerRadius) + max(0.0, padding)
     }
 
+    @MainActor
     public static func isReduceMotionEnabled() -> Bool {
         #if canImport(UIKit)
         return UIAccessibility.isReduceMotionEnabled
@@ -321,8 +330,6 @@ public enum CaliberControlKit {
             }
         case .focusVisible:
             focusWidth = 2.0
-            border = t.focusRingHex
-            borderWidth = 2.0
         case .active:
             if id != .actionButton {
                 bg = t.bgL2ElevatedHex
@@ -390,6 +397,16 @@ public extension Color {
     }
 }
 
+public extension CaliberMotionPhysics {
+    static func animation(for law: CaliberMotionLaw, duration: Double) -> Animation? {
+        guard duration > 0.0 else { return nil }
+        if #available(iOS 17.0, macOS 14.0, *) {
+            return .spring(duration: duration, bounce: law.bounce)
+        }
+        return .spring(response: duration, dampingFraction: max(0.05, 1.0 - law.bounce))
+    }
+}
+
 public struct CaliberNumericStyle: ViewModifier {
     public init() {}
 
@@ -407,7 +424,9 @@ public struct CaliberNumericStyle: ViewModifier {
             ]
         ]
         let desc = base.fontDescriptor.addingAttributes([.featureSettings: features])
-        content.font(Font(UIFont(descriptor: desc, size: 14))).monospacedDigit()
+        let featured = UIFont(descriptor: desc, size: 14)
+        let scaled = UIFontMetrics(forTextStyle: .body).scaledFont(for: featured)
+        content.font(Font(scaled)).monospacedDigit()
         #else
         content.monospacedDigit()
         #endif
@@ -419,23 +438,28 @@ public struct CaliberCompactReflowModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         content
-            .frame(minWidth: CaliberControlMeta.minCompactWidthPt, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .dynamicTypeSize(.xSmall ... .accessibility3)
             .multilineTextAlignment(.leading)
     }
 }
 
-public struct CaliberMotionModifier: ViewModifier {
+public struct CaliberMotionModifier<V: Equatable>: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var envReduceMotion
     public let law: CaliberMotionLaw
     public let highFrequency: Bool
-    public let value: Bool
+    public let value: V
+
+    public init(law: CaliberMotionLaw, highFrequency: Bool = false, value: V) {
+        self.law = law
+        self.highFrequency = highFrequency
+        self.value = value
+    }
 
     public func body(content: Content) -> some View {
         let reduced = envReduceMotion || CaliberMotionPhysics.isReduceMotionEnabled()
         let duration = law.durationSeconds(highFrequency: highFrequency, reduceMotion: reduced)
-        let anim: Animation? = duration == 0.0 ? nil : .spring(duration: duration, bounce: law.bounce)
-        content.animation(anim, value: value)
+        content.animation(CaliberMotionPhysics.animation(for: law, duration: duration), value: value)
     }
 }
 
@@ -486,16 +510,16 @@ public struct CaliberActionRow: View {
     }
 
     private func primaryButton(spec: CaliberComponentSpec) -> some View {
+        let buttonShape = RoundedRectangle(cornerRadius: spec.outerRadiusPt, style: .continuous)
         Button(approveTitle, action: onApprove)
             .padding(.horizontal, spec.paddingPt)
             .frame(minWidth: spec.minTouchTargetPt, minHeight: spec.minTouchTargetPt)
             .background(Color(caliberHex: spec.bgHex))
             .foregroundStyle(Color(caliberHex: spec.fgHex))
+            .clipShape(buttonShape)
             .overlay(
-                RoundedRectangle(cornerRadius: spec.outerRadiusPt)
-                    .stroke(Color(caliberHex: spec.borderHex), lineWidth: spec.borderWidthPt)
+                buttonShape.strokeBorder(Color(caliberHex: spec.borderHex), lineWidth: spec.borderWidthPt)
             )
-            .clipShape(RoundedRectangle(cornerRadius: spec.outerRadiusPt))
     }
 }
 
@@ -550,24 +574,26 @@ public struct CaliberControlComponentView: View {
         .padding(s.paddingPt)
         .frame(minWidth: s.minTouchTargetPt, minHeight: s.minTouchTargetPt, alignment: .leading)
         .background(Color(caliberHex: s.bgHex))
-        .overlay(
-            shape.stroke(Color(caliberHex: s.borderHex), lineWidth: s.borderWidthPt)
-        )
-        .overlay(
-            shape.stroke(
-                Color(caliberHex: s.focusRingHex),
-                lineWidth: s.focusRingWidthPt
-            )
-        )
         .clipShape(shape)
+        .overlay(
+            shape.strokeBorder(Color(caliberHex: s.borderHex), lineWidth: s.borderWidthPt)
+        )
+        .overlay {
+            if s.focusRingWidthPt > 0.0 {
+                RoundedRectangle(cornerRadius: s.outerRadiusPt + 3.0, style: .continuous)
+                    .strokeBorder(Color(caliberHex: s.focusRingHex), lineWidth: s.focusRingWidthPt)
+                    .padding(-3)
+            }
+        }
         .opacity(s.opacity)
         .scaleEffect(s.scale)
         .animation(
-            animDuration == 0.0 ? nil : .spring(duration: animDuration, bounce: id.primaryMotionLaw.bounce),
+            CaliberMotionPhysics.animation(for: id.primaryMotionLaw, duration: animDuration),
             value: state
         )
         .accessibilityLabel(title)
         .accessibilityValue(valueText)
+        .accessibilityAddTraits(id == .actionButton ? .isButton : [])
     }
 }
 #endif

@@ -128,6 +128,7 @@ jobs:
           python3 scripts/ci/check_manifest_lp_parity.py
           python3 scripts/ci/check_caliber_ui_theme.py
           python3 scripts/ci/check_android_stubs_compile.py
+          python3 scripts/ci/check_caliber_v21_motion_and_ux_laws.py
           if [ -f /tmp/android-sdk/platforms/android-35/android.jar ] && [ -d /tmp/shizuku-libs ]; then
             bash android-app/build-apk.sh --verify-only
           elif [ -f /usr/local/lib/android/sdk/platforms/android-35/android.jar ] && [ -d /tmp/shizuku-libs ]; then

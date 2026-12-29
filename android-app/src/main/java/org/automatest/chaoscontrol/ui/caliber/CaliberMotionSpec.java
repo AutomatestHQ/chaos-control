@@ -20,9 +20,9 @@ public final class CaliberMotionSpec {
     // Anti-pop floor: strictly > 0 so no entrance ever starts from a collapsed zero scale.
     public static final double MIN_ENTER_SCALE = 0.92d;
 
-    // [18] Cross-platform Fitts hit-target floors.
+    // [18] Cross-platform Fitts hit-target floors (house default 48dp/48pt exceeds 44pt HIG floor).
     public static final int ANDROID_FITTS_MIN_DP = 48;
-    public static final int IOS_FITTS_MIN_PT = 44;
+    public static final int IOS_FITTS_MIN_PT = 48;
     public static final int WEB_FITTS_MIN_PX = 40;
     public static final int DESKTOP_FITTS_MIN_PX = 36;
     public static final String DESTRUCTIVE_SPLIT_TOKEN = "margin-inline-end: auto";
@@ -126,7 +126,7 @@ public final class CaliberMotionSpec {
                     && durationMs <= DOHERTY_SETTLE_BUDGET_MS
                     && Double.isFinite(startScale)
                     && Double.isFinite(endScale)
-                    && startScale > 0.0d
+                    && startScale >= MIN_ENTER_SCALE
                     && endScale > 0.0d
                     && Double.isFinite(startAlpha)
                     && Double.isFinite(endAlpha)
@@ -194,7 +194,7 @@ public final class CaliberMotionSpec {
 
     /**
      * [14] RubberBandBoundary resistance curve:
-     * d' = (0.55 * |d| * R) / (|d| + 0.55 * R), preserving displacement sign.
+     * d' = (0.55 * |d| * R) / (|d| + 0.55 * R), overflow-safe and sign-preserving.
      */
     public static double rubberBandBoundary(double displacement, double dimension) {
         if (!Double.isFinite(displacement) || !Double.isFinite(dimension) || dimension <= 0.0d || displacement == 0.0d) {
@@ -202,7 +202,12 @@ public final class CaliberMotionSpec {
         }
         double absD = Math.abs(displacement);
         double scaledR = RUBBER_BAND_CONSTANT * dimension;
-        double resisted = (scaledR * absD) / (absD + scaledR);
+        double resisted = (absD >= scaledR)
+                ? (scaledR / (1.0d + scaledR / absD))
+                : (absD / (1.0d + absD / scaledR));
+        if (!Double.isFinite(resisted)) {
+            return 0.0d;
+        }
         return Math.copySign(resisted, displacement);
     }
 
@@ -267,6 +272,46 @@ public final class CaliberMotionSpec {
             return 0;
         }
         return resolveTiming(context, false).durationMs;
+    }
+
+    /** Resolve the canonical timing spec for a given motion law with reduced/high-frequency collapse. */
+    public static MotionTiming resolveTiming(LawId law, boolean reducedMotion, boolean highFrequency) {
+        Objects.requireNonNull(law, "law");
+        if (reducedMotion || highFrequency || law == LawId.FREQUENCY_ZERO_GATE) {
+            return zeroTiming(
+                    law,
+                    law == LawId.FREQUENCY_ZERO_GATE || highFrequency
+                            ? "high_frequency_gate"
+                            : "reduced_motion");
+        }
+        switch (law) {
+            case CONFIRM_PULSE:
+                return confirmPulse(false);
+            case SHARED_ELEMENT_MORPH:
+                return sharedElementMorph(false);
+            case OPTICAL_ICON_SWAP:
+                return opticalIconSwap(false);
+            case RUBBER_BAND_BOUNDARY:
+                return rubberBandTiming(false);
+            case MASKED_DIRECTIONAL_REVEAL:
+                return maskedDirectionalReveal(false);
+            case STAGED_FOCUS_SCRIM:
+                return stagedFocusScrim(false);
+            case FITTS_HIT_TARGET_GUARD:
+            case HICKS_PROGRESSIVE_DISCLOSURE:
+            case DOHERTY_FLOW_BUDGET:
+            default:
+                return new MotionTiming(
+                        law,
+                        0,
+                        180,
+                        0.98d,
+                        1.0d,
+                        0.95d,
+                        1.0d,
+                        true,
+                        "ux_law_transition");
+        }
     }
 
     /** Resolve the canonical timing spec for a given interaction context. */

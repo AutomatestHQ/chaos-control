@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
+import math
 import re
 import shutil
 import subprocess
@@ -60,22 +62,20 @@ MOTION_LAWS: tuple[str, ...] = (
     "DohertyFlowBudget",
 )
 
-# Constructed dynamically so this validator never self-matches.
-FORBIDDEN_HEXES: tuple[str, ...] = (
-    "F2" + "F7FC",
-    "FF" + "B547",
-    "0B" + "1220",
-    "00" + "5596",
-    "00" + "5599",
-    "06" + "080D",
-    "10" + "141C",
-    "16" + "1C28",
-    "FF" + "3B4D",
-    "2F" + "7DFF",
-    "0E" + "A5E9",
-    "14" + "B8A6",
-    "11" + "1827",
-)
+def _load_theme_forbidden_hexes() -> tuple[str, ...]:
+    theme_gate = Path(__file__).resolve().with_name("check_caliber_ui_theme.py")
+    spec = importlib.util.spec_from_file_location("_caliber_ui_theme_hexes", theme_gate)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {theme_gate}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    hexes = tuple(str(h).upper() for h in mod.FORBIDDEN_HEXES)
+    if len(hexes) < 36:
+        raise RuntimeError(f"Expected >= 36 legacy hexes from {theme_gate}, got {len(hexes)}")
+    return hexes
+
+
+FORBIDDEN_HEXES: tuple[str, ...] = _load_theme_forbidden_hexes()
 
 DARK_CTA_HEX = "E1" + "1D48"
 FORBIDDEN_PROD_STRINGS: tuple[str, ...] = (
@@ -85,24 +85,177 @@ FORBIDDEN_PROD_STRINGS: tuple[str, ...] = (
 )
 
 _HEX_TOKEN_RE = re.compile(
-    r"(?:#([0-9A-Fa-f]{8}|[0-9A-Fa-f]{6})\b|0[xX]([0-9A-Fa-f](?:_?[0-9A-Fa-f]){5,7})\b)"
+    r"(?:#([0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{3})\b|0[xX]([0-9A-Fa-f](?:_?[0-9A-Fa-f]){5,7})\b)"
 )
-_SCALE_ZERO_RE = re.compile(
-    r"\b(?:scale|scaleEffect)\s*\(\s*0+(?:\.0+)?[fFdD]?\s*\)",
-    re.I,
+_COLOR_RGB_RE = re.compile(
+    r"(?:Color\.(?:argb\(\s*(?:0[xX][0-9A-Fa-f]+|\d+)\s*,\s*|rgb\(\s*)|(?<![A-Za-z0-9_])(?:rgba?)\(\s*)"
+    r"(0[xX][0-9A-Fa-f]{1,2}|\d+)\s*,\s*(0[xX][0-9A-Fa-f]{1,2}|\d+)\s*,\s*(0[xX][0-9A-Fa-f]{1,2}|\d+)(?:\s*,\s*[^)]+)?\s*\)",
+    re.S,
 )
+_ZERO_NUM = r"0+(?:\.0+)?[fFdD]?(?![0-9.])"
+_SCALE_CALL_RE = re.compile(r"\bscale(?:[XYZ]|3d|Effect)?\s*\(([^()]*)\)", re.I)
+_SCALE_ZERO_ARG_RE = re.compile(rf"(?:^|,)\s*(?:[xyz]\s*:\s*)?{_ZERO_NUM}\s*(?:,|$)", re.I)
+_START_SCALE_ZERO_RE = re.compile(rf"\bstart_?[sS]cale\s*[:=]\s*{_ZERO_NUM}")
 _BARE_100VH_RE = re.compile(r"\b100vh\b", re.I)
-_LAYOUT_THRASH_RE = re.compile(
-    r"(?:transition|animation)\s*:[^;\n]*\b(?:width|height|top|left|margin|padding)\b",
-    re.I,
+_LAYOUT_PROP = (
+    r"(?:width|height|top|left|bottom|right"
+    r"|margin(?:-(?:top|right|bottom|left|inline|block|inline-start|inline-end|block-start|block-end))?"
+    r"|padding(?:-(?:top|right|bottom|left|inline|block|inline-start|inline-end|block-start|block-end))?"
+    r"|flex(?:-(?:basis|grow|shrink))?"
+    r"|border(?:-(?:top|right|bottom|left))?-width)"
 )
-_UNGUARDED_HOVER_RE = re.compile(r":hover\b", re.I)
+_LAYOUT_THRASH_RE = re.compile(
+    rf"(?:transition(?:-property)?|animation)\s*:[^;}}]*\b{_LAYOUT_PROP}\b",
+    re.I | re.S,
+)
+_ANDROID_ANIM_LAYOUT_RE = re.compile(
+    r"(?:ObjectAnimator|PropertyValuesHolder)\.of(?:Float|Int|Argb)\s*\([^;]*?[\"']"
+    r"(?:width|height|top|left|bottom|right|(?:left|right|top|bottom|start|end)?[mM]argin\w*"
+    r"|padding\w*|layout_width|layout_height|minWidth|minHeight|maxWidth|maxHeight|flex\w*|borderWidth)[\"']"
+    r"|android:propertyName\s*=\s*[\"']"
+    r"(?:width|height|top|left|bottom|right|margin\w*|padding\w*|layout_width|layout_height|flex\w*|borderWidth)[\"']",
+    re.S,
+)
+_HOVER_SEL_RE = re.compile(r"(?<!:):hover(?![A-Za-z0-9_-])", re.I)
+_MEDIA_HOVER_RE = re.compile(r"@media\b[^{]*\(\s*hover\s*:\s*hover\s*\)", re.I)
+_NOT_MEDIA_HOVER_RE = re.compile(r"\bnot\s+[^,]*\(\s*hover\s*:\s*hover\s*\)", re.I)
 _EM_DASH = "\u2014"
 
 
-def _hex_tail(raw: str) -> str:
+def _strip_comments(rel: str, txt: str) -> str:
+    """Strip line/block comments while preserving string literals and newlines."""
+    is_py = rel.endswith(".py")
+    is_swift = rel.endswith(".swift")
+    n = len(txt)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = txt[i]
+        nxt = txt[i + 1] if i + 1 < n else ""
+        if is_py and ch == "#":
+            while i < n and txt[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if not is_py and ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and txt[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if not is_py and ch == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                c = txt[i]
+                c2 = txt[i + 1] if i + 1 < n else ""
+                if is_swift and c == "/" and c2 == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif c == "*" and c2 == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+            continue
+        if ch in ('"', "'"):
+            triple = txt[i : i + 3]
+            if triple in ('"""', "'''") and (is_py or ch == '"'):
+                out.append(triple)
+                i += 3
+                while i < n:
+                    if txt[i] == "\\" and i + 1 < n:
+                        out.append(txt[i : i + 2])
+                        i += 2
+                        continue
+                    if txt[i : i + 3] == triple:
+                        out.append(triple)
+                        i += 3
+                        break
+                    out.append(txt[i])
+                    i += 1
+                continue
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                if txt[i] == "\\" and i + 1 < n:
+                    out.append(txt[i : i + 2])
+                    i += 2
+                    continue
+                out.append(txt[i])
+                if txt[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _hex_candidates(raw: str) -> tuple[str, ...]:
     norm = raw.replace("_", "").upper()
-    return norm[-6:]
+    if len(norm) == 3:
+        return ("".join(ch * 2 for ch in norm),)
+    if len(norm) == 4:
+        rgba = "".join(ch * 2 for ch in norm[:3])
+        argb = "".join(ch * 2 for ch in norm[1:])
+        return (rgba, argb) if argb != rgba else (rgba,)
+    if len(norm) == 8:
+        return (norm[2:],)
+    return (norm,)
+
+
+def _parse_int_chan(tok: str) -> int:
+    return int(tok, 16) if tok.lower().startswith("0x") else int(tok, 10)
+
+
+def _has_scale_zero(txt: str) -> bool:
+    if _START_SCALE_ZERO_RE.search(txt):
+        return True
+    for m in _SCALE_CALL_RE.finditer(txt):
+        if _SCALE_ZERO_ARG_RE.search(m.group(1)):
+            return True
+    return False
+
+
+def _has_unguarded_hover(txt: str) -> bool:
+    hover_stack: list[bool] = [False]
+    seg_start = 0
+    i = 0
+    n = len(txt)
+    while i < n:
+        ch = txt[i]
+        if ch == "{":
+            header = txt[seg_start:i]
+            if _HOVER_SEL_RE.search(header) and not hover_stack[-1]:
+                return True
+            is_hover_media = bool(
+                _MEDIA_HOVER_RE.search(header) and not _NOT_MEDIA_HOVER_RE.search(header)
+            )
+            hover_stack.append(True if is_hover_media else hover_stack[-1])
+            seg_start = i + 1
+        elif ch == "}":
+            tail = txt[seg_start:i]
+            if _HOVER_SEL_RE.search(tail) and not hover_stack[-1]:
+                return True
+            if len(hover_stack) > 1:
+                hover_stack.pop()
+            seg_start = i + 1
+        elif ch == ";":
+            seg = txt[seg_start:i]
+            if _HOVER_SEL_RE.search(seg) and not hover_stack[-1]:
+                return True
+            seg_start = i + 1
+        i += 1
+    tail = txt[seg_start:]
+    return bool(_HOVER_SEL_RE.search(tail) and not hover_stack[-1])
 
 
 def _load_desktop_kit(path: Path) -> Any:
@@ -115,31 +268,57 @@ def _load_desktop_kit(path: Path) -> Any:
     return mod
 
 
-def _check_text_hygiene(rel: str, txt: str, errs: list[str]) -> None:
-    if _EM_DASH in txt:
+def _check_stdlib_only_imports(py_path: Path, errs: list[str]) -> None:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    stdlib = sys.stdlib_module_names
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top not in stdlib:
+                    errs.append(f"{py_path.name}: non-stdlib import {alias.name!r}")
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            top = node.module.split(".", 1)[0]
+            if top not in stdlib:
+                errs.append(f"{py_path.name}: non-stdlib import from {node.module!r}")
+
+
+def _check_text_hygiene(rel: str, raw_txt: str, stripped_txt: str, errs: list[str]) -> None:
+    if _EM_DASH in raw_txt:
         errs.append(f"{rel}: contains forbidden U+2014 em-dash")
 
-    low = txt.lower()
+    low = stripped_txt.lower()
     for tok in FORBIDDEN_PROD_STRINGS:
         if tok in low:
             errs.append(f"{rel}: leaked forbidden production tuner/vendor token {tok!r}")
 
     forbidden_set = set(FORBIDDEN_HEXES)
-    for m in _HEX_TOKEN_RE.finditer(txt):
+    for m in _HEX_TOKEN_RE.finditer(stripped_txt):
         raw = m.group(1) or m.group(2)
-        if raw and _hex_tail(raw) in forbidden_set:
-            errs.append(f"{rel}: forbidden legacy hex #{_hex_tail(raw)}")
+        if not raw:
+            continue
+        for hx in _hex_candidates(raw):
+            if hx in forbidden_set:
+                errs.append(f"{rel}: forbidden legacy hex #{hx}")
+                break
 
-    if not rel.endswith((".java", ".py")) and re.search(rf"#{DARK_CTA_HEX}\b", txt, re.I):
+    for m in _COLOR_RGB_RE.finditer(stripped_txt):
+        r, g, b = (_parse_int_chan(m.group(i)) for i in (1, 2, 3))
+        if all(0 <= c <= 255 for c in (r, g, b)):
+            hx = f"{r:02X}{g:02X}{b:02X}"
+            if hx in forbidden_set:
+                errs.append(f"{rel}: forbidden legacy rgb/argb #{hx}")
+
+    if not rel.endswith((".java", ".py")) and re.search(rf"#{DARK_CTA_HEX}\b", stripped_txt, re.I):
         errs.append(f"{rel}: #{DARK_CTA_HEX} literal allowed only in .java/.py dark-mode CTA code")
 
-    if _SCALE_ZERO_RE.search(txt):
+    if _has_scale_zero(stripped_txt):
         errs.append(f"{rel}: contains forbidden scale(0) pop animation")
-    if _BARE_100VH_RE.search(txt):
+    if _BARE_100VH_RE.search(stripped_txt):
         errs.append(f"{rel}: contains bare 100vh mobile container (use 100svh)")
-    if _LAYOUT_THRASH_RE.search(txt):
+    if _LAYOUT_THRASH_RE.search(stripped_txt) or _ANDROID_ANIM_LAYOUT_RE.search(stripped_txt):
         errs.append(f"{rel}: contains layout-thrashing transition/animation")
-    if _UNGUARDED_HOVER_RE.search(txt) and "@media (hover: hover)" not in txt:
+    if _has_unguarded_hover(stripped_txt):
         errs.append(f"{rel}: contains unguarded :hover rule outside @media (hover: hover)")
 
 
@@ -151,6 +330,7 @@ def _check_java_compile(repo_root: Path, errs: list[str]) -> None:
     sources = [
         repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/ui/caliber/CaliberMotionSpec.java",
         repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/ui/caliber/CaliberComponentKit.java",
+        repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java",
     ]
     missing = [str(p.relative_to(repo_root)) for p in sources if not p.is_file()]
     if missing:
@@ -177,14 +357,67 @@ def _check_java_compile(repo_root: Path, errs: list[str]) -> None:
 
 def _check_desktop_runtime(kit_path: Path, errs: list[str]) -> None:
     try:
+        _check_stdlib_only_imports(kit_path, errs)
         mod = _load_desktop_kit(kit_path)
         if getattr(mod, "PRODUCTION_TUNER_ENABLED", True) is not False:
             errs.append("caliber_desktop_kit.py: PRODUCTION_TUNER_ENABLED must be False")
+
+        mod.DevTunerConfig(production_enabled=False).assert_release_safe()
+        try:
+            mod.DevTunerConfig(production_enabled=True).assert_release_safe()
+        except ValueError:
+            pass
+        else:
+            errs.append("caliber_desktop_kit.py: DevTunerConfig(True).assert_release_safe() did not raise")
+
+        for law in mod.MOTION_LAWS:
+            if mod.resolve_motion_duration_ms(law["name"], high_frequency=True) != 0:
+                errs.append(f"caliber_desktop_kit.py: high_frequency=True did not collapse {law['name']} to 0ms")
+            if mod.resolve_motion_duration_ms(law["name"], reduced_motion=True) != 0:
+                errs.append(f"caliber_desktop_kit.py: reduced_motion=True did not collapse {law['name']} to 0ms")
+
+        rb_expected = (0.55 * 100.0 * 400.0) / (100.0 + 0.55 * 400.0)
+        if not math.isclose(mod.rubber_band_boundary(100.0, 400.0), rb_expected, rel_tol=1e-9):
+            errs.append("caliber_desktop_kit.py: rubber_band_boundary(100, 400) mismatch")
+        if not math.isclose(mod.rubber_band_boundary(-100.0, 400.0), -rb_expected, rel_tol=1e-9):
+            errs.append("caliber_desktop_kit.py: rubber_band_boundary(-100, 400) mismatch")
+        for disp, dim in (
+            (1e200, 400.0),
+            (-1e200, 400.0),
+            (100.0, 1e200),
+            (sys.float_info.max, sys.float_info.max),
+            (float("nan"), 400.0),
+            (float("inf"), 400.0),
+        ):
+            val = mod.rubber_band_boundary(disp, dim)
+            if not math.isfinite(val):
+                errs.append(f"caliber_desktop_kit.py: rubber_band_boundary({disp}, {dim}) non-finite: {val}")
+        if not math.isclose(mod.rubber_band_boundary(1e200, 400.0), 0.55 * 400.0, rel_tol=1e-9):
+            errs.append("caliber_desktop_kit.py: rubber_band_boundary(1e200, 400) limit mismatch")
+
+        nested_payload = {
+            "caliber_version": mod.CALIBER_VERSION,
+            "data_geometry": mod.DATA_GEOMETRY,
+            "production_enabled": True,
+            "nested": {
+                "dev_tuner": {"x": 1},
+                "items": [{"tuner_panel": True, "production_enabled": True}],
+            },
+        }
+        stripped = mod.strip_dev_tuner(nested_payload, release_build=True)
+        if "dev_tuner" in stripped["nested"] or "tuner_panel" in stripped["nested"]["items"][0]:
+            errs.append("caliber_desktop_kit.py: strip_dev_tuner leaked nested dev-tuner key")
+        if stripped["production_enabled"] is not False or stripped["nested"]["items"][0]["production_enabled"] is not False:
+            errs.append("caliber_desktop_kit.py: strip_dev_tuner failed to clear production_enabled")
+
         for theme in ("light", "dark"):
             specs = mod.build_all_desktop_component_specs(theme=theme)
             if len(specs) != 12 * 8:
                 errs.append(f"caliber_desktop_kit.py: expected 96 {theme} specs, got {len(specs)}")
                 continue
+            reduced_specs = mod.build_all_desktop_component_specs(theme=theme, reduced_motion=True)
+            if any(s.duration_ms != 0 for s in reduced_specs):
+                errs.append(f"caliber_desktop_kit.py: reduced_motion=True left non-zero duration in {theme}")
             for s in specs:
                 if s.scale <= 0.0:
                     errs.append(f"caliber_desktop_kit.py: {s.component_id}.{s.state} scale <= 0")
@@ -204,9 +437,17 @@ def _check_desktop_runtime(kit_path: Path, errs: list[str]) -> None:
                             f"{s.fg} on {s.bg} = {ratio:.2f}:1"
                         )
             toks = mod.resolve_desktop_tokens(theme)
-            border_ratio = mod.contrast_ratio(toks["border"], toks["bg_l0_page"])
-            if border_ratio < 3.0:
-                errs.append(f"caliber_desktop_kit.py: border contrast < 3.0 in {theme}: {border_ratio:.2f}:1")
+            for surf_key in ("bg_l0_page", "bg_l1_card", "bg_l2_elevated"):
+                border_ratio = mod.contrast_ratio(toks["border"], toks[surf_key])
+                if border_ratio < 3.0:
+                    errs.append(
+                        f"caliber_desktop_kit.py: border contrast < 3.0 in {theme} on {surf_key}: {border_ratio:.2f}:1"
+                    )
+                focus_ratio = mod.contrast_ratio(toks["focus_ring"], toks[surf_key])
+                if focus_ratio < 7.0:
+                    errs.append(
+                        f"caliber_desktop_kit.py: focus_ring contrast < 7.0 in {theme} on {surf_key}: {focus_ratio:.2f}:1"
+                    )
         for surface in (
             mod.build_tray_surface_spec("dark", platform="linux", os_theme="dark"),
             mod.build_fleet_mesh_switcher_spec([], "light", platform="macos", os_theme="light"),
@@ -214,6 +455,13 @@ def _check_desktop_runtime(kit_path: Path, errs: list[str]) -> None:
         ):
             for s_err in mod.validate_desktop_surface(surface):
                 errs.append(f"caliber_desktop_kit.py: {s_err}")
+        for reduced_surface in (
+            mod.build_tray_surface_spec("dark", platform="linux", os_theme="dark", reduced_motion=True),
+            mod.build_fleet_mesh_switcher_spec([], "light", platform="macos", os_theme="light", reduced_motion=True),
+            mod.build_guide_hud_surface_spec("dark", platform="windows", os_theme="dark", reduced_motion=True),
+        ):
+            if reduced_surface.get("settle_budget_ms") != 0:
+                errs.append(f"caliber_desktop_kit.py: reduced_motion surface {reduced_surface.get('surface')} settle != 0")
     except Exception as exc:
         errs.append(f"desktop-agent/caliber_desktop_kit.py runtime check failed: {exc}")
 
@@ -226,9 +474,10 @@ def check_repo(repo_root: Path, *, run_javac: bool = True) -> list[str]:
         if not p.is_file():
             errs.append(f"Missing required Caliber v2.1 file: {rel}")
             continue
-        txt = p.read_text(encoding="utf-8")
-        texts[rel] = txt
-        _check_text_hygiene(rel, txt, errs)
+        raw_txt = p.read_text(encoding="utf-8")
+        stripped_txt = _strip_comments(rel, raw_txt)
+        texts[rel] = stripped_txt
+        _check_text_hygiene(rel, raw_txt, stripped_txt, errs)
 
     motion_rel = TARGET_FILES[0]
     kit_rel = TARGET_FILES[1]
@@ -241,7 +490,17 @@ def check_repo(repo_root: Path, *, run_javac: bool = True) -> list[str]:
         for law in MOTION_LAWS:
             if law not in m_txt:
                 errs.append(f"{motion_rel}: missing motion/UX law {law}")
-        for req in ("0.55d", "ANDROID_FITTS_MIN_DP = 48", "DOHERTY_ACK_BUDGET_MS = 100", "DOHERTY_SETTLE_BUDGET_MS = 380", "MAX_PRIMARY_CTA_PER_SURFACE = 1", "margin-inline-end: auto", "PRODUCTION_TUNER_ENABLED = false"):
+        for req in (
+            "0.55d",
+            "ANDROID_FITTS_MIN_DP = 48",
+            "IOS_FITTS_MIN_PT = 48",
+            "DOHERTY_ACK_BUDGET_MS = 100",
+            "DOHERTY_SETTLE_BUDGET_MS = 380",
+            "MAX_PRIMARY_CTA_PER_SURFACE = 1",
+            "margin-inline-end: auto",
+            "PRODUCTION_TUNER_ENABLED = false",
+            "startScale >= MIN_ENTER_SCALE",
+        ):
             if req not in m_txt:
                 errs.append(f"{motion_rel}: missing required constant {req!r}")
 
@@ -274,7 +533,29 @@ def check_repo(repo_root: Path, *, run_javac: bool = True) -> list[str]:
         for state in STATES:
             if f'"{state}"' not in s_txt:
                 errs.append(f"{swift_rel}: missing state {state}")
-        for req in ("0x1E293B", "0xF1F5F9", "0x64748B", "0xC4162A", f"0x{DARK_CTA_HEX}", "iosFittsMinPt: Double = 44.0", ".spring(duration:", "UIAccessibility.isReduceMotionEnabled", "accessibilityReduceMotion", "kSlashedZeroOnSelector", "dynamicTypeMaxScale: Double = 2.0", "minCompactWidthPt: Double = 320.0", "productionTunerEnabled: Bool = false"):
+        for req in (
+            "0x1E293B",
+            "0xF1F5F9",
+            "0x64748B",
+            "0xC4162A",
+            f"0x{DARK_CTA_HEX}",
+            "iosFittsMinPt: Double = 48.0",
+            ".spring(duration:",
+            "#available(iOS 17.0, macOS 14.0, *)",
+            "@MainActor",
+            "UIAccessibility.isReduceMotionEnabled",
+            "accessibilityReduceMotion",
+            "UIFontMetrics(forTextStyle: .body).scaledFont(for:",
+            "kSlashedZeroOnSelector",
+            "dynamicTypeMaxScale: Double = 2.0",
+            "minCompactWidthPt: Double = 320.0",
+            ".frame(maxWidth: .infinity",
+            ".strokeBorder(",
+            ".padding(-3)",
+            ".accessibilityAddTraits(",
+            "public init(law:",
+            "productionTunerEnabled: Bool = false",
+        ):
             if req not in s_txt:
                 errs.append(f"{swift_rel}: missing required Swift parity marker {req!r}")
 
@@ -294,7 +575,7 @@ def check_repo(repo_root: Path, *, run_javac: bool = True) -> list[str]:
                 errs.append(f"{desk_rel}: missing required desktop token/marker {req!r}")
         _check_desktop_runtime(repo_root / desk_rel, errs)
 
-    if run_javac and motion_rel in texts and kit_rel in texts:
+    if run_javac and motion_rel in texts and kit_rel in texts and tp_rel in texts:
         _check_java_compile(repo_root, errs)
 
     return errs

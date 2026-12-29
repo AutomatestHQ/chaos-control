@@ -14,8 +14,10 @@ Pure Python stdlib, zero external runtime dependencies.
 from __future__ import annotations
 
 import copy
+import functools
 import importlib.util
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -137,6 +139,11 @@ _COMPONENT_META: dict[str, dict[str, Any]] = {
 }
 
 _STRIPPED_DEV_KEYS = ("dev_tuner", "tuner_panel", "tuner_presets", "tuner_endpoint")
+_FORBIDDEN_VENDOR_TOKENS = (
+    "dial" + "kit",
+    "__caliber_" + "tuner__",
+    "impeccable." + "style",
+)
 
 
 @dataclass(frozen=True)
@@ -193,7 +200,7 @@ def contrast_ratio(fg: str, bg: str) -> float:
 
 
 def rubber_band_boundary(displacement: float, dimension: float) -> float:
-    """Exact rubber-band formula: d' = (0.55 * |d| * R) / (|d| + 0.55 * R), sign preserved."""
+    """Overflow-safe rubber-band formula: d' = (0.55 * |d| * R) / (|d| + 0.55 * R), sign preserved."""
     if (
         not math.isfinite(displacement)
         or not math.isfinite(dimension)
@@ -203,7 +210,12 @@ def rubber_band_boundary(displacement: float, dimension: float) -> float:
         return 0.0
     abs_d = abs(displacement)
     scaled_r = RUBBER_BAND_CONSTANT * dimension
-    resisted = (scaled_r * abs_d) / (abs_d + scaled_r)
+    if abs_d >= scaled_r:
+        resisted = scaled_r / (1.0 + scaled_r / abs_d)
+    else:
+        resisted = abs_d / (1.0 + abs_d / scaled_r)
+    if not math.isfinite(resisted):
+        return 0.0
     return math.copysign(resisted, displacement)
 
 
@@ -227,15 +239,25 @@ def resolve_motion_duration_ms(
     return int(law["nominal_ms"])
 
 
+@functools.lru_cache(maxsize=1)
 def _load_guide_hud() -> Any | None:
     hud_path = Path(__file__).resolve().with_name("guide_hud.py")
     if not hud_path.is_file():
         return None
-    spec = importlib.util.spec_from_file_location("_caliber_guide_hud", hud_path)
+    mod_name = "_caliber_guide_hud"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, hud_path)
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
     return mod
 
 
@@ -324,8 +346,6 @@ def build_desktop_component_spec(
         bg = t["bg_l2_elevated"]
     elif state == "focus_visible":
         focus_ring_width = 2
-        border = t["focus_ring"]
-        border_width = 2
     elif state == "active":
         if component_id != "CaliberActionButton":
             bg = t["bg_l2_elevated"]
@@ -391,12 +411,29 @@ def build_all_desktop_component_specs(
     )
 
 
+def _strip_dev_tuner_recursive(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for key, value in obj.items():
+            if isinstance(key, str) and key.lower() in _STRIPPED_DEV_KEYS:
+                continue
+            if key == "production_enabled":
+                out[key] = False
+            else:
+                out[key] = _strip_dev_tuner_recursive(value)
+        return out
+    if isinstance(obj, list):
+        return [_strip_dev_tuner_recursive(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_strip_dev_tuner_recursive(item) for item in obj)
+    return obj
+
+
 def strip_dev_tuner(payload: dict[str, Any], *, release_build: bool = True) -> dict[str, Any]:
-    """Return a clean copy with dev-tuner fields stripped in release builds."""
+    """Return a clean copy with nested dev-tuner fields stripped in release builds."""
     cleaned = copy.deepcopy(payload)
     if release_build:
-        for key in _STRIPPED_DEV_KEYS:
-            cleaned.pop(key, None)
+        cleaned = _strip_dev_tuner_recursive(cleaned)
         cleaned["production_enabled"] = False
     return cleaned
 
@@ -498,7 +535,7 @@ def build_guide_hud_surface_spec(
             "pill_fg": "#F59E0B" if tokens["theme"] == "dark" else "#181D27",
             "border_color": "#F59E0B",
             "stroke_color": "#C4162A",
-            "secondary_stroke": "#526378",
+            "secondary_stroke": "#64748B" if tokens["theme"] == "dark" else "#526378",
         }
     )
     return strip_dev_tuner(
@@ -523,21 +560,69 @@ def build_guide_hud_surface_spec(
     )
 
 
+def _require_strict_int(spec: dict[str, Any], key: str, errs: list[str]) -> int | None:
+    val = spec.get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        errs.append(f"{key} must be an integer, got {type(val).__name__}")
+        return None
+    return val
+
+
+def _scan_nested_surface(obj: Any, path: str, errs: list[str], seen: set[int]) -> None:
+    obj_id = id(obj)
+    if isinstance(obj, (dict, list, tuple)):
+        if obj_id in seen:
+            return
+        seen.add(obj_id)
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            key_path = f"{path}.{key}"
+            if isinstance(key, str):
+                low_key = key.lower()
+                if low_key in _STRIPPED_DEV_KEYS:
+                    errs.append(f"stripped dev-tuner key leaked at {key_path}")
+                for tok in _FORBIDDEN_VENDOR_TOKENS:
+                    if tok in low_key:
+                        errs.append(f"forbidden vendor tuner token {tok!r} at key {key_path}")
+                if key == "production_enabled" and value is not False:
+                    errs.append(f"production_enabled must be False at {key_path}")
+            _scan_nested_surface(value, key_path, errs, seen)
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _scan_nested_surface(item, f"{path}[{idx}]", errs, seen)
+    elif isinstance(obj, str):
+        low_val = obj.lower()
+        for tok in _FORBIDDEN_VENDOR_TOKENS:
+            if tok in low_val:
+                errs.append(f"forbidden vendor tuner token {tok!r} at {path}")
+
+
 def validate_desktop_surface(spec: dict[str, Any]) -> list[str]:
     errs: list[str] = []
+    if not isinstance(spec, dict):
+        return ["surface spec must be a dict"]
     if spec.get("production_enabled") is not False:
         errs.append("production_enabled must be False in release desktop surfaces")
-    for key in _STRIPPED_DEV_KEYS:
-        if key in spec:
-            errs.append(f"stripped dev-tuner key leaked: {key}")
+    if spec.get("caliber_version") != CALIBER_VERSION:
+        errs.append(f"caliber_version must be {CALIBER_VERSION!r}")
     if spec.get("data_geometry") != DATA_GEOMETRY:
         errs.append(f"data_geometry must be {DATA_GEOMETRY!r}")
-    if int(spec.get("fitts_min_px", 0)) < DESKTOP_FITTS_MIN_PX:
+    _scan_nested_surface(spec, "$", errs, set())
+
+    fitts = _require_strict_int(spec, "fitts_min_px", errs)
+    if fitts is not None and fitts < DESKTOP_FITTS_MIN_PX:
         errs.append(f"fitts_min_px below desktop floor {DESKTOP_FITTS_MIN_PX}")
-    if int(spec.get("max_primary_ctas", 99)) > MAX_PRIMARY_CTA_PER_SURFACE:
-        errs.append(f"max_primary_ctas exceeds {MAX_PRIMARY_CTA_PER_SURFACE}")
-    if int(spec.get("ack_budget_ms", 999)) > DOHERTY_ACK_BUDGET_MS:
-        errs.append(f"ack_budget_ms exceeds {DOHERTY_ACK_BUDGET_MS}")
-    if int(spec.get("settle_budget_ms", 999)) > DOHERTY_SETTLE_BUDGET_MS:
-        errs.append(f"settle_budget_ms exceeds {DOHERTY_SETTLE_BUDGET_MS}")
+
+    max_ctas = _require_strict_int(spec, "max_primary_ctas", errs)
+    if max_ctas is not None and (max_ctas < 0 or max_ctas > MAX_PRIMARY_CTA_PER_SURFACE):
+        errs.append(f"max_primary_ctas must be within 0..{MAX_PRIMARY_CTA_PER_SURFACE}")
+
+    ack_ms = _require_strict_int(spec, "ack_budget_ms", errs)
+    if ack_ms is not None and (ack_ms < 0 or ack_ms > DOHERTY_ACK_BUDGET_MS):
+        errs.append(f"ack_budget_ms must be within 0..{DOHERTY_ACK_BUDGET_MS}")
+
+    settle_ms = _require_strict_int(spec, "settle_budget_ms", errs)
+    if settle_ms is not None and (settle_ms < 0 or settle_ms > DOHERTY_SETTLE_BUDGET_MS):
+        errs.append(f"settle_budget_ms must be within 0..{DOHERTY_SETTLE_BUDGET_MS}")
+
     return errs

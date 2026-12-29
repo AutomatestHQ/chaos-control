@@ -317,8 +317,6 @@ public final class CaliberComponentKit {
                 break;
             case FOCUS_VISIBLE:
                 focusRingWidth = 2;
-                border = t.focusRing;
-                borderWidth = 2;
                 break;
             case ACTIVE:
                 if (id != ComponentId.CALIBER_ACTION_BUTTON) {

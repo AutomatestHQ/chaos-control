@@ -177,8 +177,9 @@ def check_android_stubs_compile(repo_root: Path) -> tuple[bool, list[str], str]:
     if not _ACTION_START_RE.search(svc_path.read_text(encoding="utf-8")):
         return False, [], "ChaosRelayService.java ACTION_START visibility or value drifted from stub"
 
+    java_root = repo_root / "android-app/src/main/java"
     pure_jdk = sorted(
-        p for p in pkg_dir.glob("*.java")
+        p for p in java_root.rglob("*.java")
         if not ANDROID_IMPORT_RE.search(p.read_text(encoding="utf-8"))
     )
     stubbed = [pkg_dir / name for name in EXTRA_STUBBED_SOURCES]
