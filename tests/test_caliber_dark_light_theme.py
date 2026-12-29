@@ -106,6 +106,15 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 shutil.copy2(REPO_ROOT / rel, dst)
             self.assertEqual(gate.check_repo(root), [])
 
+            tp_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java"
+            orig_tp = tp_p.read_text(encoding="utf-8")
+            # Test compensating-stroke AST fallback when dark accentPrimary drops below 3.0:1 (e.g. legacy #C4162A).
+            low_dark_tp = orig_tp.replace(
+                "0xFFFFFFFF, 0xFF94A3B8, 0xFFE11D48, 0xFFFFFFFF,",
+                "0xFFFFFFFF, 0xFF94A3B8, 0xFFC4162A, 0xFFFFFFFF,",
+            )
+            self.assertNotEqual(low_dark_tp, orig_tp)
+            tp_p.write_text(low_dark_tp, encoding="utf-8")
             ma_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java"
             orig_ma = ma_p.read_text(encoding="utf-8")
             pb_anchor = "gd.setCornerRadius(dp(10));\n        b.setBackground(gd);\n        b.setTextColor(p.accentOnPrimary);"
@@ -172,6 +181,7 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             ):
                 ma_p.write_text(bad_ma, encoding="utf-8")
                 self.assertTrue(any("stylePrimaryButton" in e for e in gate.check_repo(root)), f"bypass missed: {bad_ma[:80]}")
+            tp_p.write_text(orig_tp, encoding="utf-8")
             # JDK 17 local `var` declaration for GradientDrawable parses with getType() == null and passes.
             ma_p.write_text(
                 orig_ma.replace(
@@ -324,6 +334,25 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 ma_p.write_text(bad_dismiss_ma, encoding="utf-8")
                 d_errs = gate.check_repo(root)
                 self.assertTrue(any("MainActivity dialog dismiss control gate failed" in e for e in d_errs), f"Dismiss bypass missed: {d_errs}")
+            # Single primary CTA + calm dark pill regressions fail closed on canonical palette.
+            for bad_cta in (
+                orig_ma.replace(
+                    '"Shizuku Bound");\n            styleSecondaryButton(grantShizukuBtn, p);',
+                    '"Shizuku Bound");\n            stylePrimaryButton(grantShizukuBtn, p);',
+                ),
+                orig_ma.replace(
+                    '"Stop Agent Relay");\n            styleSecondaryButton(connectToggleBtn, p);',
+                    '"Stop Agent Relay");\n            stylePrimaryButton(connectToggleBtn, p);',
+                ),
+            ):
+                self.assertNotEqual(bad_cta, orig_ma)
+                ma_p.write_text(bad_cta, encoding="utf-8")
+                self.assertTrue(any("single-primary-CTA" in e for e in gate.check_repo(root)))
+            ma_p.write_text(
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "", 1),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("stylePill()" in e for e in gate.check_repo(root)))
             ma_p.write_text(orig_ma, encoding="utf-8")
 
             mr_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java"
@@ -338,6 +367,7 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
 
             gm_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java"
             orig_gm = gm_p.read_text(encoding="utf-8")
+            tp_p.write_text(low_dark_tp, encoding="utf-8")
             for bad_gm in (
                 orig_gm.replace("pal.dark ? pal.hudLabelStroke : pal.accentPrimary", "pal.accentPrimary"),
                 orig_gm.replace(
@@ -389,12 +419,10 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 self.assertTrue(any("ChaosGuideOverlayManager dismiss control gate failed" in e for e in gate.check_repo(root)))
             gm_p.write_text(orig_gm, encoding="utf-8")
 
-            tp_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java"
-            orig_tp = tp_p.read_text(encoding="utf-8")
             tp_p.write_text(
                 orig_tp.replace(
-                    "0xFF181D27, 0xFF475569, 0xFFC4162A, 0xFFFFFFFF,",
-                    "0xFF181D27, 0xFF475569, 0xFFCBD5E1, 0xFFFFFFFF,",
+                    "0xFF0F172A, 0xFF475569, 0xFFC4162A, 0xFFFFFFFF,",
+                    "0xFF0F172A, 0xFF475569, 0xFFCBD5E1, 0xFFFFFFFF,",
                 ),
                 encoding="utf-8",
             )
@@ -402,6 +430,19 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             self.assertTrue(any("light.accentPrimary/bgCard" in e for e in tp_errs))
             self.assertTrue(any("light.accentPrimary/bgPage" in e for e in tp_errs))
             self.assertTrue(any("light.accentPrimary/hudPillBgWorst" in e for e in tp_errs))
+            # Dark accent dropping below 3.0:1 and legacy #F2F7FC fail closed.
+            tp_p.write_text(
+                orig_tp.replace(
+                    "0xFFFFFFFF, 0xFF94A3B8, 0xFFE11D48, 0xFFFFFFFF,",
+                    "0xFFFFFFFF, 0xFF94A3B8, 0xFFC4162A, 0xFFFFFFFF,",
+                ),
+                encoding="utf-8",
+            )
+            dark_errs = gate.check_repo(root)
+            self.assertTrue(any("dark.accentPrimary/bgCard" in e for e in dark_errs))
+            self.assertTrue(any("dark.accentPrimary/bgPage" in e for e in dark_errs))
+            tp_p.write_text(orig_tp.replace("0xFFFFFFFF, 0xFFF8FAFC, 0xFFF8FAFC, 0xFFFFFFFF", "0xFFF2F7FC, 0xFFF8FAFC, 0xFFF8FAFC, 0xFFFFFFFF"), encoding="utf-8")
+            self.assertTrue(any("F2F7FC" in e for e in gate.check_repo(root)))
             tp_p.unlink()
             self.assertTrue(any("ThemePalette.java" in e for e in gate.check_repo(root)))
             tp_p.write_text(
@@ -412,7 +453,7 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             tp_p.write_text(orig_tp.replace("0xFF0F172A", "0xFF162033") + "\n// 0xFF0F172A\n", encoding="utf-8")
             self.assertTrue(any("0xFF0F172A" in e for e in gate.check_repo(root)))
             tp_p.write_text(
-                orig_tp.replace("0xFF181D27, 0xFF475569", "0x00181D27, 0xFF475569"),
+                orig_tp.replace("0xFF0F172A, 0xFF475569", "0x000F172A, 0xFF475569"),
                 encoding="utf-8",
             )
             self.assertTrue(any("must be opaque" in e for e in gate.check_repo(root)))
@@ -494,8 +535,10 @@ public final class PaletteE2Harness {
     public static void main(String[] args) {
         ThemePalette d = ThemePalette.dark();
         ThemePalette l = ThemePalette.light();
-        if (l.bgPage != 0xFFF2F7FC || l.textPrimary != 0xFF181D27) throw new AssertionError("bad light wash/ink");
-        if (l.hudPillBg != 0xF2FFFFFF || l.hudPillFg != 0xFF181D27) throw new AssertionError("bad light hud pill");
+        if (d.accentPrimary != 0xFFE11D48) throw new AssertionError("bad dark accent");
+        if (d.pillOkBg != 0xFF162033 || d.pillWarnBg != 0xFF162033 || d.pillErrBg != 0xFF162033) throw new AssertionError("bad dark calm pill surfaces");
+        if (l.bgPage != 0xFFFFFFFF || l.bgConsole != 0xFFFFFFFF || l.bgCard != 0xFFF8FAFC || l.border != 0xFF526378 || l.textPrimary != 0xFF0F172A) throw new AssertionError("bad light tokens");
+        if (l.hudPillBg != 0xF2FFFFFF || l.hudPillFg != 0xFF0F172A) throw new AssertionError("bad light hud pill");
         if (d.hudPillBg != 0xEE0F172A || d.hudPillFg != 0xFFFFFFFF) throw new AssertionError("bad dark hud pill");
         System.out.printf("DARK=%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X,%06X%n",
             d.bgPage & 0xFFFFFF, d.bgCard & 0xFFFFFF, d.consoleFg & 0xFFFFFF, d.bgConsole & 0xFFFFFF,

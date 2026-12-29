@@ -1760,27 +1760,34 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (!mgr.isShizukuRunning()) {
             stylePill(shizukuPill, "SHIZUKU STOPPED", p.pillErrBg, p.pillErrFg);
             grantShizukuBtn.setText("Shizuku Not Running");
+            styleSecondaryButton(grantShizukuBtn, p);
         } else if (!mgr.hasShizukuPermission()) {
             stylePill(shizukuPill, "PERMISSION NEEDED", p.pillWarnBg, p.pillWarnFg);
             grantShizukuBtn.setText("Grant Shizuku");
+            stylePrimaryButton(grantShizukuBtn, p);
         } else if (mgr.isUserServiceBound()) {
             stylePill(shizukuPill, "UID 2000 READY", p.pillOkBg, p.pillOkFg);
             grantShizukuBtn.setText("Shizuku Bound");
+            styleSecondaryButton(grantShizukuBtn, p);
         } else {
             stylePill(shizukuPill, "GRANTED (IDLE)", p.pillOkBg, p.pillOkFg);
             grantShizukuBtn.setText("Bind UID 2000");
+            stylePrimaryButton(grantShizukuBtn, p);
         }
 
         String rState = mgr.relayState();
         if ("CONNECTED".equals(rState)) {
             stylePill(relayPill, "CONNECTED", p.pillOkBg, p.pillOkFg);
             connectToggleBtn.setText("Stop Agent Relay");
+            styleSecondaryButton(connectToggleBtn, p);
         } else if ("CONNECTING".equals(rState) || "RECONNECTING".equals(rState)) {
             stylePill(relayPill, rState, p.pillWarnBg, p.pillWarnFg);
             connectToggleBtn.setText("Cancel / Stop");
+            styleSecondaryButton(connectToggleBtn, p);
         } else {
             stylePill(relayPill, rState, p.pillErrBg, p.pillErrFg);
             connectToggleBtn.setText("Start Agent Relay");
+            stylePrimaryButton(connectToggleBtn, p);
         }
 
         renderConnectedDevicesUi();
@@ -1976,10 +1983,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void stylePill(TextView pill, String text, int bg, int fg) {
-        pill.setText(text);
+        ThemePalette p = currentPalette();
+        pill.setText(p.dark ? "● " + text : text);
         pill.setTextColor(fg);
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bg);
+        if (p.dark) {
+            gd.setStroke(Math.max(1, dp(1)), p.border);
+        }
         gd.setCornerRadius(dp(999));
         pill.setBackground(gd);
     }
@@ -2086,6 +2097,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
         b.setTextColor(p.accentOnPrimary);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
     }
 
     private Button makeSecondaryButton(String text) {
@@ -2104,6 +2117,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         gd.setStroke(dp(1), p.btnSecondaryStroke);
         b.setTextColor(p.btnSecondaryFg);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        b.setTypeface(Typeface.DEFAULT);
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
     }

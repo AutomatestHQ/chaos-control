@@ -369,6 +369,8 @@ public final class ThemeHarness {
                     (f"{name}.switchThumbUnchecked/TrackUnchecked", sw_th_off, sw_tr_off),
                     (f"{name}.switchTrackUnchecked/bgCard", sw_tr_off, bg_card),
                     (f"{name}.switchTrackUnchecked/bgPage", sw_tr_off, bg_page),
+                    (f"{name}.accentPrimary/bgPage", accent, bg_page),
+                    (f"{name}.accentPrimary/bgCard", accent, bg_card),
                     *(
                         (
                             (f"{name}.switchThumbChecked/bgCard", sw_th_on, bg_card),
@@ -380,6 +382,12 @@ public final class ThemeHarness {
                 ):
                     self.assertGreaterEqual(_contrast_ratio(fg, bg), 3.0, f"Low WCAG SC 1.4.11 contrast for {b_name}: {fg} on {bg}")
                 self.assertNotIn("#005596", parsed[name])
+                self.assertNotIn("#F2F7FC", parsed[name])
+            # Cross-app Caliber v2.0 P0 tokens (#334).
+            self.assertEqual(parsed["DARK"][7], "#E11D48")
+            self.assertEqual((parsed["DARK"][9], parsed["DARK"][11], parsed["DARK"][13]), ("#162033", "#162033", "#162033"))
+            self.assertEqual((parsed["LIGHT"][0], parsed["LIGHT"][1], parsed["LIGHT"][3]), ("#FFFFFF", "#F8FAFC", "#FFFFFF"))
+            self.assertEqual((parsed["LIGHT"][4], parsed["LIGHT"][5]), ("#526378", "#0F172A"))
 
     def test_android_manifest_styles_and_main_activity_contracts(self) -> None:
         manifest = ET.parse(ANDROID_DIR / "AndroidManifest.xml").getroot()
@@ -405,6 +413,7 @@ public final class ThemeHarness {
         self.assertEqual(light_items["android:navigationBarColor"], "#FFFFFF")
         self.assertEqual(light_items["android:windowLightStatusBar"], "true")
         self.assertEqual(light_items["android:windowLightNavigationBar"], "true")
+        self.assertEqual(light_items["android:textColorPrimary"], "#0F172A")
         self.assertEqual(night_parent, "@android:style/Theme.DeviceDefault.NoActionBar")
         self.assertEqual(night_items["android:windowBackground"], "#0F172A")
         self.assertEqual(night_items["android:statusBarColor"], "#0F172A")

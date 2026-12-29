@@ -28,7 +28,7 @@ FORBIDDEN_HEXES = (
     "61D4FF", "1B5FD6", "0A6FBF", "0060A8", "006EC0", "0162AB", "00E5FF", "474747",
     "484848", "083344", "06B6D4", "0B1220", "07111F", "102A31", "00263F", "AF0505",
     "FFB547", "FFC46B", "7FD8C4", "4CC2FF", "8CC8FF", "7CC4FA", "F5FDFF", "DFF5F4",
-    "0EA5E9", "14B8A6", "111827",
+    "0EA5E9", "14B8A6", "111827", "F2F7FC",
 )
 _HEX_TOKEN_RE = re.compile(
     r"(?:#([0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{3})\b|0[xX]([0-9A-Fa-f](?:_?[0-9A-Fa-f]){5,7})\b)"
@@ -374,7 +374,9 @@ public final class CaliberThemeAstCheck {
 
     private static boolean isAllowedTargetMethod(String mName, int argCount) {
         return ("getContext".equals(mName) && argCount == 0)
-                || ("setTextColor".equals(mName) && argCount == 1);
+                || ("setTextColor".equals(mName) && argCount == 1)
+                || ("setTextSize".equals(mName) && argCount == 2)
+                || ("setTypeface".equals(mName) && argCount == 1);
     }
 
     private static boolean isIncOrDec(Tree.Kind kind) {
@@ -2853,9 +2855,14 @@ def check_repo(repo_root: Path) -> list[str]:
             palettes[fn_name] = {
                 "bgPage": bg_page,
                 "bgCard": bg_card,
+                "bgConsole": bg_console,
+                "textPrimary": text_p,
                 "border": border,
                 "accentPrimary": accent,
                 "accentOnPrimary": on_accent,
+                "pillOkBg": ok_bg,
+                "pillWarnBg": warn_bg,
+                "pillErrBg": err_bg,
                 "hudPillBgWorst": hud_bg_worst,
                 "hudLabelStroke": hud_st,
             }
@@ -2890,24 +2897,36 @@ def check_repo(repo_root: Path) -> list[str]:
                     if fn_name == "dark"
                     else ()
                 ),
-                *(
-                    (
-                        (f"{fn_name}.accentPrimary/bgPage", accent, bg_page, 3.0),
-                        (f"{fn_name}.accentPrimary/bgCard", accent, bg_card, 3.0),
-                        (f"{fn_name}.accentPrimary/hudPillBgWorst", accent, hud_bg_worst, 3.0),
-                    )
-                    if fn_name == "light"
-                    else ()
-                ),
+                (f"{fn_name}.accentPrimary/bgPage", accent, bg_page, 3.0),
+                (f"{fn_name}.accentPrimary/bgCard", accent, bg_card, 3.0),
+                (f"{fn_name}.accentPrimary/hudPillBgWorst", accent, hud_bg_worst, 3.0),
                 (f"{fn_name}.hudLabelStroke/WorstBg", hud_st, hud_bg_worst, 3.0),
             ):
                 ratio = _contrast(fg, bg)
                 if ratio < min_r:
                     errs.append(f"WCAG contrast fail for {label}: {fg} on {bg} = {ratio:.2f}:1 < {min_r}:1")
         if all_tokens:
-            for req in ("FFF2F7FC", "FF181D27", "FF0F172A", "FF64748B"):
+            for req in ("FFE11D48", "FF162033", "FF0F172A", "FFF8FAFC", "FF526378", "FF64748B", "FFFFFFFF"):
                 if req not in all_tokens:
                     errs.append(f"ThemePalette.java missing Caliber v2.0 token 0x{req}")
+        dark_p = palettes.get("dark")
+        if dark_p:
+            if dark_p["accentPrimary"] != "#E11D48":
+                errs.append(f"ThemePalette.dark().accentPrimary must be #E11D48, got {dark_p['accentPrimary']}")
+            for pk in ("pillOkBg", "pillWarnBg", "pillErrBg"):
+                if dark_p[pk] != "#162033":
+                    errs.append(f"ThemePalette.dark().{pk} must be calm neutral #162033, got {dark_p[pk]}")
+        light_p = palettes.get("light")
+        if light_p:
+            for lk, exp in (
+                ("bgPage", "#FFFFFF"),
+                ("bgConsole", "#FFFFFF"),
+                ("bgCard", "#F8FAFC"),
+                ("textPrimary", "#0F172A"),
+                ("border", "#526378"),
+            ):
+                if light_p[lk] != exp:
+                    errs.append(f"ThemePalette.light().{lk} must be {exp}, got {light_p[lk]}")
 
     if not gm_path.is_file():
         errs.append("Missing required UI file: android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java")
@@ -2941,7 +2960,7 @@ def check_repo(repo_root: Path) -> list[str]:
 
     # DayNight XML checks
     for rel, exp_tp, exp_ts in (
-        ("android-app/src/main/res/values/styles.xml", "#181D27", "#475569"),
+        ("android-app/src/main/res/values/styles.xml", "#0F172A", "#475569"),
         ("android-app/src/main/res/values-night/styles.xml", "#F2F5F8", "#94A3B8"),
     ):
         sp = repo_root / rel
@@ -3034,6 +3053,42 @@ def check_repo(repo_root: Path) -> list[str]:
         if not ast_err and (ast_res.get("MAIN_DISMISS_ERR") or ast_res.get("MAIN_DISMISS_OK") != ["2"]):
             detail = "; ".join(ast_res.get("MAIN_DISMISS_ERR", [])) or "AST check did not confirm dialog dismiss controls"
             errs.append(f"MainActivity dialog dismiss control gate failed: {detail}")
+        # Single Primary CTA when connected/running + calm dark status pills (#162033 + hairline + dot).
+        def _method_slice(src: str, sig: str) -> str:
+            idx = src.find(sig)
+            if idx < 0:
+                return ""
+            brace = src.find("{", idx)
+            if brace < 0:
+                return ""
+            depth = 0
+            for pos in range(brace, len(src)):
+                ch = src[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src[brace + 1 : pos]
+            return ""
+
+        rs_body = _method_slice(ma_txt, "private void refreshStatuses()")
+        for req_cta in (
+            '"Shizuku Not Running");\n            styleSecondaryButton(grantShizukuBtn, p);',
+            '"Grant Shizuku");\n            stylePrimaryButton(grantShizukuBtn, p);',
+            '"Shizuku Bound");\n            styleSecondaryButton(grantShizukuBtn, p);',
+            '"Bind UID 2000");\n            stylePrimaryButton(grantShizukuBtn, p);',
+            '"Stop Agent Relay");\n            styleSecondaryButton(connectToggleBtn, p);',
+            '"Cancel / Stop");\n            styleSecondaryButton(connectToggleBtn, p);',
+            '"Start Agent Relay");\n            stylePrimaryButton(connectToggleBtn, p);',
+        ):
+            norm_req = re.sub(r"\s+", " ", req_cta)
+            norm_body = re.sub(r"\s+", " ", rs_body)
+            if norm_req not in norm_body:
+                errs.append(f"MainActivity.refreshStatuses() missing single-primary-CTA styling: {norm_req}")
+        pill_body = re.sub(r"\s+", " ", _method_slice(ma_txt, "private void stylePill("))
+        if "gd.setStroke(Math.max(1, dp(1)), p.border);" not in pill_body or '"● "' not in pill_body:
+            errs.append("MainActivity.stylePill() must apply dark hairline stroke (p.border) and semantic dot")
         dark_pal = palettes.get("dark")
         if not ast_err and dark_pal and (
             _contrast(dark_pal["accentPrimary"], dark_pal["bgCard"]) < 3.0
