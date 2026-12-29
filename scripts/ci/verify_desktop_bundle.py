@@ -146,6 +146,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/ios_replaykit_and_guide_hud_guard.py",
     "desktop-agent/macos_host_parity_contract.py",
     "desktop-agent/ios_wireless_xpc_and_zeromac_ci_contract.py",
+    "core/chaos_vr_session_and_byoa_guard.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
