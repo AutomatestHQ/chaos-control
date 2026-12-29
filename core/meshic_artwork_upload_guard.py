@@ -170,7 +170,7 @@ _SVG_LEN_RE = re.compile(
 )
 _SVG_VB_SPLIT_RE = re.compile(r"[\s,]+")
 _CSS_LINE_CONT_RE = re.compile(r"\\(?:\r\n|[\n\r\f])")
-_CSS_HEX_ESC_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?")
+_CSS_HEX_ESC_RE = re.compile(r"\\([0-9a-fA-F]{1,6})(?:\r\n|[\t\n\f\r ])?")
 _CSS_SIMPLE_ESC_RE = re.compile(r"\\([^\n\r\f])")
 _CSS_URL_HEAD_RE = re.compile(r"\burl\s*\(", re.IGNORECASE)
 _CSS_FORBIDDEN_RE = re.compile(
@@ -249,7 +249,7 @@ def _has_forbidden_ctrl(text: str) -> bool:
         ord(ch) <= 0x20
         or 0x7F <= ord(ch) <= 0x9F
         or ord(ch) in _BIDI_CPS
-        or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+        or unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
         for ch in text
     )
 
@@ -306,7 +306,8 @@ def _strip_css_comments(text: str) -> tuple[bool, str]:
 
 
 def _decode_css(raw: str) -> tuple[bool, str]:
-    normalized = _strip_cf_nfkc(_unescape_bounded(raw))
+    # CSS Syntax L3 §3.3 preprocessing: collapse CRLF/CR to single LF before comment/hex-escape decoding.
+    normalized = _strip_cf_nfkc(_unescape_bounded(raw)).replace("\r\n", "\n").replace("\r", "\n")
     ok, text = _strip_css_comments(normalized)
     if not ok:
         return False, ""
@@ -374,7 +375,10 @@ def _check_css_dims(css: str) -> tuple[str | None, int, int]:
         for m in _CSS_DIM_DECL_RE.finditer(block):
             prop = m.group(1).lower()
             raw_val = m.group(2).strip()
-            if raw_val.lower() in _CSS_KEYWORD_DIMS or _SVG_LEN_RE.fullmatch(raw_val) is None:
+            low_val = raw_val.lower()
+            if any(fn in low_val for fn in ("calc(", "min(", "max(", "clamp(")):
+                return "invalid_svg_dimensions", 0, 0
+            if low_val in _CSS_KEYWORD_DIMS or _SVG_LEN_RE.fullmatch(raw_val) is None:
                 continue
             ok_len, px, is_pct = _parse_svg_length_px(raw_val)
             if not ok_len:
@@ -827,6 +831,8 @@ def _validate_webp_chunks(
         p_end = p_start + ck_size
         padded_end = p_end + (ck_size & 1)
         if padded_end > end:
+            return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_chunk")
+        if ck_id == b"VP8X":
             return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_chunk")
         if ck_id == b"VP8 ":
             if ck_size < 10 or (data[p_start] & 1) != 0 or data[p_start + 3 : p_start + 6] != b"\x9d\x01\x2a":

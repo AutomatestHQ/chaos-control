@@ -474,6 +474,31 @@ class TestMeshicArtworkUploadGuard(unittest.TestCase):
             self.assertTrue(seen_flags)
             self.assertTrue(all(f & 0x8000 for f in seen_flags))
 
+    def test_r2_css_crlf_webp_dup_surrogate_and_calc(self) -> None:
+        crlf_payloads = (
+            b'<svg><path style="fill: \\75&#13;&#10;\\72&#13;&#10;\\6c(https://evil.example/x)"/></svg>',
+            b'<svg><style>.a{background:\\75\r\n\\72\r\n\\6c(https://evil.example/x)}</style></svg>',
+            b'<svg><style>@\\69&#13;&#10;\\6d&#13;&#10;port "https://evil.example/a.css";</style></svg>',
+            b'<svg><style>.a{background-image:\\69\r\n\\6d\r\n\\61ge-set("https://evil.example/a.png" 1x)}</style></svg>',
+            b'<svg><path style="fill: \\75\r\n\\72\r\n\\6c\r\n(https://evil.example/x)"/></svg>',
+        )
+        for payload in crlf_payloads:
+            v = guard.validate_svg_upload(payload)
+            self.assertFalse(v.allowed, f"bypassed: {payload!r}")
+
+        # Duplicate trailing VP8X chunk must be rejected
+        base_webp = bytearray(_webp_vp8x(64, 64))
+        dup_vp8x = b"VP8X" + struct.pack("<I", 10) + b"\x00\x00\x00\x00" + (4999).to_bytes(3, "little") + (4999).to_bytes(3, "little")
+        merged = bytes(base_webp) + dup_vp8x
+        merged = b"RIFF" + struct.pack("<I", len(merged) - 8) + merged[8:]
+        self.assertFalse(guard.validate_webp_upload(merged).allowed)
+
+        # Lone surrogate inside URL rejected
+        self.assertFalse(guard.validate_remote_artwork_url("https://cdn.example.com/\ud800.png").allowed)
+
+        # CSS calc() dim rejected
+        self.assertFalse(guard.validate_svg_upload(b"<svg><style>svg{width:calc(5000px + 1px)}</style></svg>").allowed)
+
 
 if __name__ == "__main__":
     unittest.main()
