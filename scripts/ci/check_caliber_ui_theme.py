@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Standalone stdlib + JDK 17 AST CI validator for Caliber Design System v2.0 theme compliance."""
+"""Standalone stdlib + JDK 17 AST CI validator for Caliber Design System v2.0 theme compliance.
+
+Threat Model: This gate prevents accidental theme, typography, framing, Switch contrast, and
+overlay/dialog dismiss-control regressions in reviewed PRs. It is not a Turing-complete verifier
+against deliberate obfuscated evasion (e.g., dead `if (true) return;` branches or arbitrary
+identifier/class shadowing).
+"""
 
 from __future__ import annotations
 
@@ -1090,7 +1096,7 @@ public final class CaliberThemeAstCheck {
                 continue;
             }
             MemberSelectTree ms = (MemberSelectTree) mi.getMethodSelect();
-            String recv = treeName(ms.getExpression());
+            String recv = treeName(unwrapParensAndCasts(ms.getExpression()));
             String method = ms.getIdentifier().toString();
             List<? extends ExpressionTree> args = mi.getArguments();
             if (swParam.equals(recv)) {
@@ -1416,8 +1422,10 @@ public final class CaliberThemeAstCheck {
 
             @Override
             public Void visitVariable(VariableTree node, Void p) {
-                if (!allowDisplayTitle && curMethod != null && "density".equals(node.getName().toString())) {
-                    throw new CheckFailure(className + " local variable shadowing density disallowed");
+                if (!allowDisplayTitle
+                        && (!"ChaosGuideOverlayManager".equals(className) || curMethod != null)
+                        && "density".equals(node.getName().toString())) {
+                    throw new CheckFailure(className + " variable shadowing density disallowed");
                 }
                 return super.visitVariable(node, p);
             }
@@ -1433,7 +1441,8 @@ public final class CaliberThemeAstCheck {
                     MemberSelectTree ms = (MemberSelectTree) sel;
                     methodName = ms.getIdentifier().toString();
                     String recv = treeName(unwrapParens(ms.getExpression()));
-                    isToastMakeText = "Toast".equals(recv) || "android.widget.Toast".equals(recv);
+                    isToastMakeText = ("Toast".equals(recv) || "android.widget.Toast".equals(recv))
+                            && node.getArguments().size() == 3;
                 }
                 List<? extends ExpressionTree> args = node.getArguments();
                 if ("setTextSize".equals(methodName)) {
@@ -1586,6 +1595,9 @@ public final class CaliberThemeAstCheck {
             }
         }
         int[] strokeCounts = new int[2]; // [total, applyThemeInPlace]
+        MethodTree applyThemeMt = requireHairlines
+                ? findUniqueMethod(ct, "applyThemeInPlace", List.of(), false)
+                : null;
         Set<String> classMutated = collectMutatedVars(ct);
         new TreeScanner<Void, Void>() {
             private boolean isApplyTheme;
@@ -1597,7 +1609,7 @@ public final class CaliberThemeAstCheck {
                 boolean prevApply = isApplyTheme;
                 Set<String> prevPal = new HashSet<>(palVars);
                 Set<String> prevHair = new HashSet<>(hairlineVars);
-                isApplyTheme = requireHairlines && "applyThemeInPlace".equals(node.getName().toString());
+                isApplyTheme = (node == applyThemeMt);
                 palVars = new HashSet<>();
                 hairlineVars = new HashSet<>();
                 for (VariableTree param : node.getParameters()) {
@@ -1665,6 +1677,11 @@ public final class CaliberThemeAstCheck {
                     List<? extends ExpressionTree> args = node.getArguments();
                     if (args.size() != 2) {
                         throw new CheckFailure(className + " unexpected setStroke arg count");
+                    }
+                    Double rawW = numericLiteralValue(args.get(0));
+                    Double dpW = minTouchDpArg(args.get(0), "dp", 0);
+                    if ((rawW != null && rawW <= 0.0) || (dpW != null && dpW <= 0.0)) {
+                        throw new CheckFailure(className + " non-positive setStroke width: " + args.get(0));
                     }
                     if (!isNeutralBorderExpr(args.get(1), palVars, hairlineVars, isApplyTheme)) {
                         throw new CheckFailure(className + " non-neutral setStroke color: " + args.get(1));
@@ -1768,7 +1785,7 @@ public final class CaliberThemeAstCheck {
                 continue;
             }
             MemberSelectTree ms = (MemberSelectTree) node.getMethodSelect();
-            String recv = treeName(ms.getExpression());
+            String recv = treeName(unwrapParensAndCasts(ms.getExpression()));
             String mName = ms.getIdentifier().toString();
             List<? extends ExpressionTree> args = node.getArguments();
             if ("wm".equals(recv) && "addView".equals(mName) && args.size() == 2
@@ -1805,6 +1822,22 @@ public final class CaliberThemeAstCheck {
                 throw new CheckFailure("ChaosGuideOverlayManager stop pill missing " + labels[i]);
             }
         }
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree node, Void p) {
+                if (node.getMethodSelect() instanceof MemberSelectTree) {
+                    MemberSelectTree ms = (MemberSelectTree) node.getMethodSelect();
+                    String recv = treeName(unwrapParensAndCasts(ms.getExpression()));
+                    if (("stopPillView".equals(recv) || "pill".equals(recv))
+                            && "setOnClickListener".equals(ms.getIdentifier().toString())
+                            && node.getArguments().size() == 1
+                            && unwrapParensAndCasts(node.getArguments().get(0)).getKind() == Tree.Kind.NULL_LITERAL) {
+                        throw new CheckFailure("ChaosGuideOverlayManager must not clear stop pill click listener");
+                    }
+                }
+                return super.visitMethodInvocation(node, p);
+            }
+        }.scan(mt.getBody(), null);
     }
 
     private static boolean hasUnconditionalLocalCall(Tree listenerArg, String methodName, String ownerClass) {
@@ -2040,7 +2073,7 @@ public final class CaliberThemeAstCheck {
                 continue;
             }
             MemberSelectTree ms = (MemberSelectTree) node.getMethodSelect();
-            String recv = treeName(ms.getExpression());
+            String recv = treeName(unwrapParensAndCasts(ms.getExpression()));
             String mName = ms.getIdentifier().toString();
             List<? extends ExpressionTree> args = node.getArguments();
             if ("header".equals(recv) && "addView".equals(mName) && args.size() == 1
@@ -2054,6 +2087,9 @@ public final class CaliberThemeAstCheck {
                     String cd = args.size() == 1 ? stringLiteralValue(args.get(0)) : null;
                     hdrChecks[1] = cd != null && !cd.trim().isEmpty();
                 } else if ("setOnClickListener".equals(mName) && args.size() == 1) {
+                    if (unwrapParensAndCasts(args.get(0)).getKind() == Tree.Kind.NULL_LITERAL) {
+                        throw new CheckFailure("MainActivity.buildDialogHeader closeBtn must not clear click listener");
+                    }
                     hdrChecks[2] = hasUnconditionalReceiverRun(args.get(0), onDismissParam);
                 } else if ("setMinWidth".equals(mName) || "setMinimumWidth".equals(mName)
                         || "setMinHeight".equals(mName) || "setMinimumHeight".equals(mName)) {

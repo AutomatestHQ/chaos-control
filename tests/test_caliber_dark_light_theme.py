@@ -234,6 +234,10 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                     "if (pauseSwitch != null) styleSwitch(pauseSwitch, p);",
                     "if (pauseSwitch != null) styleSwitch(pauseSwitch, p);\n        Switch extraSw = new Switch(this);",
                 ),
+                orig_ma.replace(
+                    "trackDrawable.setColor(0xFFFFFFFF);",
+                    "trackDrawable.setColor(0xFFFFFFFF);\n        (trackDrawable).setColor(0x00000000);",
+                ),
             ):
                 ma_p.write_text(bad_sw, encoding="utf-8")
                 sw_errs = gate.check_repo(root)
@@ -264,6 +268,10 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                     "tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);",
                     "sp = 28f;\n        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);",
                 ),
+                orig_ma.replace(
+                    'makeText("1. Shizuku VirtualDisplay Engine", 14f, true, true);',
+                    'Toast.makeText("1. Shizuku VirtualDisplay Engine", 28f, true, true);',
+                ),
             ):
                 self.assertNotEqual(bad_type_ma, orig_ma)
                 ma_p.write_text(bad_type_ma, encoding="utf-8")
@@ -283,6 +291,11 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                     "private void applyThemeInPlace() {\n        ThemePalette p = currentPalette();",
                     "private void applyThemeInPlace() {\n        ThemePalette p = ThemePalette.light();",
                 ),
+                orig_ma.replace("gd.setStroke(dp(1), hairline);", "gd.setStroke(0, hairline);"),
+                orig_ma.replace(
+                    "private void applyThemeInPlace() {",
+                    "static class Shadow { void applyThemeInPlace() { ThemePalette p = ThemePalette.dark(); new GradientDrawable().setStroke(1, hairlineBorder(p)); } }\n    private void applyThemeInPlace() {",
+                ).replace("gd.setStroke(dp(1), hairline);", "").replace("conBg.setStroke(dp(1), hairline);", "").replace("trBg.setStroke(dp(1), hairline);", ""),
             ):
                 self.assertNotEqual(bad_frame_ma, orig_ma)
                 ma_p.write_text(bad_frame_ma, encoding="utf-8")
@@ -290,6 +303,7 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 self.assertTrue(any("MainActivity neutral framing gate failed" in e for e in f_errs), f"Neutral framing bypass missed: {f_errs}")
             for bad_dismiss_ma in (
                 orig_ma.replace('closeBtn.setText("✕");', 'closeBtn.setText("Close");'),
+                orig_ma.replace('closeBtn.setText("✕");', 'closeBtn.setText("✕");\n        (closeBtn).setOnClickListener(null);'),
                 orig_ma.replace('closeBtn.setContentDescription("Close dialog");', ""),
                 orig_ma.replace("int sizePx = dp(48);", "int sizePx = dp(24);"),
                 orig_ma.replace("int sizePx = dp(48);", "int sizePx = dp(48);\n        sizePx /= 4;"),
@@ -318,6 +332,8 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             self.assertTrue(any("LiveScreenMirrorActivity typography gate failed" in e for e in gate.check_repo(root)))
             mr_p.write_text(orig_mr.replace("canvasBg.setStroke(dp(1), p.border);", "canvasBg.setStroke(dp(1), p.accentPrimary);"), encoding="utf-8")
             self.assertTrue(any("LiveScreenMirrorActivity neutral framing gate failed" in e for e in gate.check_repo(root)))
+            mr_p.write_text(orig_mr.replace("private static final int MAX_FRAME_B64_CHARS", "private final float density = 3f;\n    private static final int MAX_FRAME_B64_CHARS"), encoding="utf-8")
+            self.assertTrue(any("LiveScreenMirrorActivity typography gate failed" in e for e in gate.check_repo(root)))
             mr_p.write_text(orig_mr, encoding="utf-8")
 
             gm_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosGuideOverlayManager.java"
@@ -363,6 +379,8 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 orig_gm.replace("int minTouchPx = dpPx(appCtx, 40f);", "int minTouchPx = dpPx(appCtx, 40f);\n            minTouchPx -= dpPx(appCtx, 39f);"),
                 orig_gm.replace('pill.setText("✕ Stop Guide");', 'pill.setText("✕ Stop Guide");\n            if (false) { pill.setText("bad"); }'),
                 orig_gm.replace('pill.setText("✕ Stop Guide");', 'pill.setText("✕ Stop Guide");\n            pill.setText("bad", TextView.BufferType.NORMAL);'),
+                orig_gm.replace('pill.setText("✕ Stop Guide");', 'pill.setText("✕ Stop Guide");\n            (pill).setOnClickListener(null);'),
+                orig_gm.replace("styleStopPill(stopPillView, pal);", "styleStopPill(stopPillView, pal);\n        stopPillView.setOnClickListener(null);"),
                 orig_gm.replace("                detachWindowsOnMain();\n                Runnable cb = onUserStopCallback;", "                if (false) detachWindowsOnMain();\n                Runnable cb = onUserStopCallback;"),
                 orig_gm.replace("                detachWindowsOnMain();\n                Runnable cb = onUserStopCallback;", "                Runnable cb = onUserStopCallback;"),
             ):
