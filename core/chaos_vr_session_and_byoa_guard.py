@@ -354,7 +354,9 @@ def _snapshot_plain_dict(obj: Any, name: str) -> dict[str, Any]:
 def _reject_unknown_keys(data: dict[str, Any], allowed: frozenset[str], label: str) -> None:
     extra = sorted(k for k in data if k not in allowed)
     if extra:
-        raise ValueError(f"UNKNOWN_{label}_KEYS: {extra}")
+        preview = [k[:32] + "..." if len(k) > 32 else k for k in extra[:8]]
+        suffix = f" (+{len(extra) - 8} more)" if len(extra) > 8 else ""
+        raise ValueError(f"UNKNOWN_{label}_KEYS: {preview}{suffix}")
 
 
 def _require_int_bound(val: Any, name: str, *, min_val: int, max_val: int | None = None) -> int:
@@ -414,13 +416,22 @@ def _validate_comfort_bounds(data: dict[str, Any]) -> dict[str, float]:
     return out
 
 
-def _validate_library_item_id(val: Any) -> str:
+def _validate_library_item_id(val: Any, *, allow_local_prefix: bool = True) -> str:
+    """Validates a library/world/experience identifier (string-only; openers must enforce O_NOFOLLOW)."""
     if type(val) is not str or not val.isascii() or _has_forbidden_chars(val) or val != val.strip():
         raise ValueError("INVALID_LIBRARY_ITEM_ID: must be trimmed printable ASCII")
     if not val or len(val) > HOST_LIBRARY_ITEM_ID_MAX_LEN:
         raise ValueError("INVALID_LIBRARY_ITEM_ID: length outside (0, 128]")
-    body = val[6:] if val.startswith("local:") else val
-    if not body or body in (".", "..") or ".." in body or any(ch in _ITEM_ID_FORBIDDEN_CHARS for ch in body):
+    body = val[6:] if (allow_local_prefix and val.startswith("local:")) else val
+    if (
+        not body
+        or body != body.strip()
+        or body in (".", "..")
+        or ".." in body
+        or body.startswith(".")
+        or body.endswith(".")
+        or any(ch in _ITEM_ID_FORBIDDEN_CHARS for ch in body)
+    ):
         raise ValueError("INVALID_LIBRARY_ITEM_ID: traversal, delimiters, and URI schemes forbidden")
     return val
 
@@ -443,7 +454,7 @@ def validate_host_vr_deck_telemetry(telemetry: dict[str, Any]) -> dict[str, Any]
     auto_walk = _require_bool(data.get("auto_walk_enabled"), "auto_walk_enabled")
     recline = _require_bool(data.get("recline_enabled"), "recline_enabled")
     playing = _require_bool(data.get("cinema_playing"), "cinema_playing")
-    active_world = _validate_library_item_id(data["active_world"]) if "active_world" in data else None
+    active_world = _validate_library_item_id(data["active_world"], allow_local_prefix=False) if "active_world" in data else None
     rest_mode = _require_ascii_member(data["rest_mode"], "rest_mode", HOST_DECK_REST_MODES) if "rest_mode" in data else None
     parent_drawer_open = _require_bool(data["parent_drawer_open"], "parent_drawer_open") if "parent_drawer_open" in data else None
     if auto_walk and (
@@ -458,13 +469,17 @@ def validate_host_vr_deck_telemetry(telemetry: dict[str, Any]) -> dict[str, Any]
     ride_count = _require_int_bound(data.get("ride_count"), "ride_count", min_val=0)
     movie_count = _require_int_bound(data.get("movie_count"), "movie_count", min_val=0)
     lib_page_count = _require_int_bound(data.get("library_page_count"), "library_page_count", min_val=1)
+    active_count = world_count if library_tab == "WORLDS" else ride_count if library_tab == "RIDES" else movie_count
+    expected_pages = max(1, (active_count + HOST_DECK_LIBRARY_ITEMS_PER_PAGE - 1) // HOST_DECK_LIBRARY_ITEMS_PER_PAGE)
     if page == HOST_DECK_PAGES[1]:
-        active_count = world_count if library_tab == "WORLDS" else ride_count if library_tab == "RIDES" else movie_count
-        expected_pages = max(1, (active_count + HOST_DECK_LIBRARY_ITEMS_PER_PAGE - 1) // HOST_DECK_LIBRARY_ITEMS_PER_PAGE)
         if lib_page_count != expected_pages:
             raise ValueError(
-                f"INVALID_DECK_PAGINATION: library_page_count={lib_page_count} != expected {expected_pages}"
+                f"INVALID_DECK_PAGINATION: library_page_count={_fmt_int(lib_page_count)} != expected {_fmt_int(expected_pages)}"
             )
+    elif lib_page_count > expected_pages:
+        raise ValueError(
+            f"INVALID_DECK_PAGINATION: library_page_count={_fmt_int(lib_page_count)} > expected {_fmt_int(expected_pages)}"
+        )
     lib_page = _require_int_bound(data.get("library_page"), "library_page", min_val=0, max_val=lib_page_count - 1)
     comfort = _validate_comfort_bounds(data)
     result: dict[str, Any] = {
@@ -528,14 +543,19 @@ def validate_host_vr_deck_action(
     elif op == "vr.select_library_tab":
         normalized["tab"] = _require_ascii_member(data.get("tab"), "tab", HOST_DECK_LIBRARY_TABS)
     elif op == "vr.launch_library_item":
-        normalized["tab"] = _require_ascii_member(data.get("tab"), "tab", HOST_DECK_LIBRARY_TABS)
-        normalized["item_id"] = _validate_library_item_id(data.get("item_id"))
+        tab = _require_ascii_member(data.get("tab"), "tab", HOST_DECK_LIBRARY_TABS)
+        normalized["tab"] = tab
+        normalized["item_id"] = _validate_library_item_id(data.get("item_id"), allow_local_prefix=(tab != "WORLDS"))
     elif op == "vr.switch_experience":
-        normalized["experience_id"] = _validate_library_item_id(data.get("experience_id"))
+        normalized["experience_id"] = _validate_library_item_id(data.get("experience_id"), allow_local_prefix=False)
     elif op == "vr.launch_host_vivecraft":
+        missing = sorted(
+            k for k in ("current_temp_c", "pauses_llama_coder", "prefer_gpusched", "rollback_trapped") if k not in data
+        )
+        if missing:
+            raise ValueError(f"MISSING_GPU_JOB_FIELDS: {missing}")
         gpu_req = {k: v for k, v in data.items() if k not in HOST_DECK_PERMISSION_KEYS and k != "current_temp_c"}
-        temp_kw = {"current_temp_c": data["current_temp_c"]} if "current_temp_c" in data else {}
-        gpu_res = validate_host_vr_gpu_job(gpu_req, **temp_kw)
+        gpu_res = validate_host_vr_gpu_job(gpu_req, current_temp_c=data["current_temp_c"])
         normalized.update({
             "vram_mib": gpu_res["vram_mib"],
             "pauses_llama_coder": gpu_res["pauses_llama_coder"],

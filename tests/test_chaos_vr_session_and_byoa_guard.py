@@ -74,8 +74,9 @@ class _SneakyDict(dict):
         return False
 
 
-class _FlipDict(dict):
-    pass
+class _SneakyList(list):
+    def __len__(self) -> int:
+        return 0
 
 
 class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
@@ -394,7 +395,11 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
         self.assertEqual(p2["page"], 1)
         self.assertEqual(p2["library_tab"], "MOVIES")
 
-        # Exact pagination on Page 2 (9 movies -> 2 pages) and lazy Page 1 default (0 movies, 1 page).
+        # Exact pagination on Page 2 (8 movies -> 1 page, 9 movies -> 2 pages) and lazy Page 1 default (0 movies, 1 page).
+        self.assertEqual(
+            validate_host_vr_deck_telemetry({**base, "page": 1, "library_tab": "MOVIES", "movie_count": 8, "library_page_count": 1, "library_page": 0})["library_page_count"],
+            1,
+        )
         self.assertEqual(
             validate_host_vr_deck_telemetry({**base, "page": 1, "library_tab": "MOVIES", "movie_count": 9, "library_page_count": 2, "library_page": 1})["library_page"],
             1,
@@ -422,7 +427,10 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
             {**base, "active_pillar": "LOOK", "auto_walk_enabled": True, "cinema_playing": True},
             {**base, "active_world": "09-zen-lantern-courtyard", "auto_walk_enabled": True},
             {**base, "active_world": "10-emerald-sky-coaster", "auto_walk_enabled": True},
+            {**base, "active_world": "01-caliber-obsidian-cinema", "auto_walk_enabled": True},
+            {**base, "active_world": "experience-360-player", "auto_walk_enabled": True},
             {**base, "rest_mode": "REST_BREAK_20S", "auto_walk_enabled": True},
+            {**base, "rest_mode": "SESSION_CAP_REACHED", "auto_walk_enabled": True},
             {**base, "parent_drawer_open": True, "auto_walk_enabled": True},
         ):
             with self.assertRaises(ValueError, msg=repr(bad_auto_walk)):
@@ -434,21 +442,21 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
             {**base, "requested_permissions": ["android.permission.RECORD_AUDIO"]},
             {**base, "requested_permissions": ("android.permission.CAMERA",)},
             {**base, "requested_permissions": [123]},
+            {**base, "requested_permissions": [{"unhashable": 1}]},
         ):
             with self.assertRaises(PermissionError, msg=repr(bad_perm)) as ctx:
                 validate_host_vr_deck_telemetry(bad_perm)
             self.assertIn("NEW_PERMISSION_FORBIDDEN", str(ctx.exception))
 
         sneaky_t = _SneakyDict(base, new_permissions_requested=1)
-        flip_t = _FlipDict(base)
         missing_key = {k: v for k, v in base.items() if k != "stereo_mode"}
         for idx, bad_telem in enumerate((
             "not-a-mapping",
             sneaky_t,
-            flip_t,
             missing_key,
             {**base, "permissions": ["android.permission.RECORD_AUDIO"]},
             {**base, "requested_permission": "android.permission.CAMERA"},
+            {**base, **{f"extra_key_{i}_" + "x" * 40: 1 for i in range(10)}},
             {**base, 123: "bad-key"},
             {**base, "page": -1},
             {**base, "page": 2},
@@ -467,7 +475,11 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
             {**base, "library_page": -1},
             {**base, "library_page": 2},
             {**base, "library_page_count": 0},
+            {**base, "page": 0, "library_tab": "MOVIES", "movie_count": 0, "library_page_count": 999, "library_page": 998},
             {**base, "page": 1, "library_tab": "MOVIES", "movie_count": 0, "library_page_count": 5, "library_page": 4},
+            {**base, "page": 1, "library_tab": "MOVIES", "movie_count": 0, "library_page_count": 10**5000, "library_page": 0},
+            {**base, "page": 1, "library_tab": "WORLDS", "world_count": 10, "library_page_count": 1, "library_page": 0},
+            {**base, "page": 1, "library_tab": "RIDES", "ride_count": 10, "library_page_count": 1, "library_page": 0},
             {**base, "world_count": -1},
             {**base, "ride_count": -1},
             {**base, "movie_count": -1},
@@ -485,13 +497,18 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
             {**base, "audio_cap_dba": -10**5000},
             {**base, "audio_cap_dba": True},
             {**base, "active_world": "../escape"},
+            {**base, "active_world": "local:09-zen-lantern-courtyard"},
             {**base, "rest_mode": "SKIPPED"},
             {**base, "parent_drawer_open": "no"},
             {**base, "new_permissions_requested": False},
+            {**base, "requested_permissions": _SneakyList(["android.permission.RECORD_AUDIO"])},
             {**base, "requested_permissions": "android.permission.RECORD_AUDIO"},
         )):
             with self.assertRaises(ValueError, msg=f"case-{idx}"):
                 validate_host_vr_deck_telemetry(bad_telem)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError) as huge_pg:
+            validate_host_vr_deck_telemetry({**base, "page": 1, "library_tab": "MOVIES", "movie_count": 0, "library_page_count": 10**5000, "library_page": 0})
+        self.assertIn("INVALID_DECK_PAGINATION", str(huge_pg.exception))
 
     def test_deck_actions_phase0_and_leased_contracts(self) -> None:
         read = validate_host_vr_deck_action("vr.deck_state", None, phase="INVESTIGATE", has_valid_lease=False)
@@ -567,10 +584,32 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             validate_host_vr_deck_action(
                 "vr.launch_host_vivecraft",
-                {"projected_vram_mib": 3070, "rollback_trapped": True, "current_temp_c": 91.0},
+                {
+                    "projected_vram_mib": 3070,
+                    "pauses_llama_coder": True,
+                    "prefer_gpusched": False,
+                    "rollback_trapped": True,
+                    "current_temp_c": 91.0,
+                },
                 phase="EXECUTE_SILENTLY",
                 has_valid_lease=True,
             )
+        with self.assertRaises(PermissionError):
+            validate_host_vr_deck_action(
+                "vr.launch_host_vivecraft",
+                {
+                    "projected_vram_mib": 3070,
+                    "pauses_llama_coder": True,
+                    "prefer_gpusched": False,
+                    "rollback_trapped": True,
+                    "current_temp_c": 65.0,
+                    "new_permissions_requested": 1,
+                },
+                phase="EXECUTE_SILENTLY",
+                has_valid_lease=True,
+            )
+        with self.assertRaises(PermissionError):
+            validate_host_vr_deck_action("vr.launch_host_vivecraft", "not-a-dict", phase="INVESTIGATE", has_valid_lease=True)  # type: ignore[arg-type]
 
         for mode in HOST_DECK_STEREO_MODES:
             m = validate_host_vr_deck_action("vr.cycle_stereo_mode", {"stereo_mode": mode}, phase="EXECUTE_SILENTLY", has_valid_lease=True)
@@ -619,17 +658,29 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
             ("vr.deck_state", {"shell": "id"}),
             ("vr.exit_vr", {"permissions": ["android.permission.RECORD_AUDIO"]}),
             ("vr.switch_experience", {"experience_id": "../evil"}),
+            ("vr.switch_experience", {"experience_id": "local:10-emerald-sky-coaster"}),
             ("vr.switch_experience", {}),
-            ("vr.launch_host_vivecraft", {"projected_vram_mib": 99999, "prefer_gpusched": True, "rollback_trapped": False}),
-            ("vr.launch_host_vivecraft", {"projected_vram_mib": 3070, "pauses_llama_coder": True, "prefer_gpusched": True, "rollback_trapped": True}),
-            ("vr.launch_host_vivecraft", {"projected_vram_mib": 3070, "rollback_trapped": False}),
+            ("vr.launch_host_vivecraft", {"projected_vram_mib": 3070, "rollback_trapped": True}),
+            ("vr.launch_host_vivecraft", {"projected_vram_mib": 3070, "pauses_llama_coder": False, "prefer_gpusched": True, "rollback_trapped": True}),
+            ("vr.launch_host_vivecraft", {"projected_vram_mib": 3070, "prefer_gpusched": False, "rollback_trapped": True, "current_temp_c": 65.0}),
+            ("vr.launch_host_vivecraft", {"projected_vram_mib": 3070, "pauses_llama_coder": True, "prefer_gpusched": False, "rollback_trapped": True, "current_temp_c": _EvilFloat(150.0)}),
+            ("vr.launch_host_vivecraft", {"projected_vram_mib": 99999, "pauses_llama_coder": False, "prefer_gpusched": True, "rollback_trapped": False, "current_temp_c": 65.0}),
+            ("vr.launch_host_vivecraft", {"projected_vram_mib": 3070, "pauses_llama_coder": True, "prefer_gpusched": True, "rollback_trapped": True, "current_temp_c": 65.0}),
+            ("vr.launch_host_vivecraft", {"projected_vram_mib": 3070, "pauses_llama_coder": False, "prefer_gpusched": True, "rollback_trapped": False, "current_temp_c": 65.0}),
+            ("vr.launch_library_item", {"tab": "WORLDS", "item_id": "local:movie.mp4"}),
             ("vr.launch_library_item", {"tab": "WORLDS", "item_id": ""}),
             ("vr.launch_library_item", {"tab": "WORLDS", "item_id": "."}),
             ("vr.launch_library_item", {"tab": "WORLDS", "item_id": ".."}),
             ("vr.launch_library_item", {"tab": "WORLDS", "item_id": "../evil"}),
             ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:"}),
+            ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local: foo.mp4"}),
+            ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:.hidden"}),
+            ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:foo."}),
             ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:."}),
             ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:.."}),
+            ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:a/../b.mp4"}),
+            ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:a\\b.mp4"}),
+            ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:a%20b.mp4"}),
             ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:../evil.mp4"}),
             ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:http://evil/a.mp4"}),
             ("vr.launch_library_item", {"tab": "MOVIES", "item_id": "local:a:b.mp4"}),
@@ -643,6 +694,9 @@ class ChaosVrSessionAndByoaGuardTests(unittest.TestCase):
             ("vr.launch_library_item", {"tab": "MOVIES", "item_id": " movie.mp4 "}),
             ("vr.launch_library_item", {"tab": "WORLDS", "item_id": "a" * 129}),
             ("vr.toggle_auto_walk", {"enabled": "true"}),
+            ("vr.pause_comfort", {"ipd_mm": 49.0}),
+            ("vr.pause_comfort", {"parallax_deg": float("nan")}),
+            ("vr.pause_comfort", {"audio_cap_dba": True}),
             ("vr.pause_comfort", {"audio_cap_dba": 95}),
         ):
             with self.assertRaises(ValueError, msg=f"{op}:{bad_payload!r}"):
