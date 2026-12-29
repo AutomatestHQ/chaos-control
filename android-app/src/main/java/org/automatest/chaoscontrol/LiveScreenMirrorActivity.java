@@ -119,7 +119,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
         titleView = new TextView(this);
         titleView.setText("Mirror: " + targetNickname + " (" + targetPlatform + ")");
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
