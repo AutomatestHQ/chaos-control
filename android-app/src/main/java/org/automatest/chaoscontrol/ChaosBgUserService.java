@@ -3690,7 +3690,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
             }
         }
-        return withDisplayWindows(displayId, windows -> {
+        final boolean[] runSelectAllAndDelete = {false};
+        JSONObject resOut = withDisplayWindows(displayId, windows -> {
             JSONObject res = new JSONObject().put("display_id", displayId);
             AccessibilityNodeInfo target = findFocusedEditableExpanded(windows);
             if (target == null && ((focusResourceId != null && !focusResourceId.isEmpty()) || autoFocusSingle)) {
@@ -3707,7 +3708,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     }
                     return keyPasteRes;
                 }
-                if (replaceAll) {
+                if (!preferPaste && replaceAll) {
                     boolean hasWebView = hasWebViewContext(windows);
                     boolean imeVisible = hasInputMethodWindow(windows);
                     AccessibilityNodeInfo focusedInWebView = findFocusedInputInWebView(windows);
@@ -3723,7 +3724,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     }
                     boolean needsWebViewSensitivityScan = (!hasFocusedInWebView && allowBlindWebViewReplace)
                             || (hasFocusedInWebView && isWebViewNode(focusedInWebView));
-                    if (needsWebViewSensitivityScan && hasAnySensitiveNodeInWebView(windows)) {
+                    boolean focusedSubtreeSensitive = hasFocusedInWebView
+                            && containsSensitiveNodeInWebView(focusedInWebView, true, 0, new int[]{0}, new int[]{0});
+                    if (focusedSubtreeSensitive || (needsWebViewSensitivityScan && hasAnySensitiveNodeInWebView(windows))) {
                         return res.put("ok", false)
                                 .put("typed", false)
                                 .put("committed", false)
@@ -3735,7 +3738,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     if (TextInsertPolicy.shouldUseSelectAllAndDeleteFallback(
                             true, false, hasWebView, imeVisible, hasFocusedInWebView, allowBlindWebViewReplace)) {
                         if (text.isEmpty() || (!TextInsertPolicy.containsSensitive(text) && isSafeAsciiImeText(text))) {
-                            return selectAllAndDeleteAndType(displayId, text, submit, ownerPolicy);
+                            // Exit withDisplayWindows so UiAutomation disconnects before ownerPolicy queries windows.
+                            runSelectAllAndDelete[0] = true;
+                            return null;
                         }
                         return res.put("ok", false)
                                 .put("typed", false)
@@ -3874,6 +3879,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             }
             return res;
         });
+        if (runSelectAllAndDelete[0]) {
+            return selectAllAndDeleteAndType(displayId, text, submit, ownerPolicy, "type");
+        }
+        return resOut;
     }
 
     private JSONObject pasteViaClipboardKeyChord(
@@ -3992,30 +4001,31 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             int displayId,
             String text,
             boolean submit,
-            OwnerPolicy ownerPolicy
+            OwnerPolicy ownerPolicy,
+            String cmd
     ) throws Exception {
         if (ownerPolicy != null && !ownerPolicy.blockedPackages().isEmpty()) {
             Set<String> targetVis = queryVisiblePackagesOnDisplay(displayId);
             if (targetVis == null || targetVis.isEmpty() || ownerPolicy.blocksAny(targetVis)) {
-                return errWithCode("type", "BLOCKED_APP_VISIBLE",
+                return errWithCode(cmd, "BLOCKED_APP_VISIBLE",
                         "select_all_and_delete denied while owner-blocked or unknown app is visible on display "
                                 + displayId + ".");
             }
             if (displayId != 0) {
                 Set<String> mainVis = queryVisiblePackagesOnDisplay(0);
-                if (mainVis == null || ownerPolicy.blocksAny(mainVis)) {
-                    return errWithCode("type", "BLOCKED_APP_VISIBLE",
+                if (mainVis == null || mainVis.isEmpty() || ownerPolicy.blocksAny(mainVis)) {
+                    return errWithCode(cmd, "BLOCKED_APP_VISIBLE",
                             "select_all_and_delete denied while owner-blocked or unknown app is visible on Display 0.");
                 }
             }
         }
         if (isDeviceLockedSafe(shellCtx)) {
-            return errWithCode("type", "DEVICE_LOCKED",
+            return errWithCode(cmd, "DEVICE_LOCKED",
                     "select_all_and_delete denied while device is locked.");
         }
         if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_A,
                 KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON)) {
-            return errWithCode("type", "KEY_INJECT_FAILED",
+            return errWithCode(cmd, "KEY_INJECT_FAILED",
                     "Failed to dispatch Ctrl+A select-all on display " + displayId);
         }
         try {
@@ -4036,7 +4046,26 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     .put("display_id", displayId)
                     .put("reason", "Interrupted after Ctrl+A before KEYCODE_DEL; do not blindly retry.");
         }
-        if (!injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_DEL, 0)) {
+        boolean delOk;
+        try {
+            delOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_DEL, 0);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return new JSONObject()
+                    .put("ok", false)
+                    .put("typed", false)
+                    .put("committed", true)
+                    .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
+                    .put("error_code", "INTERRUPTED")
+                    .put("verified", JSONObject.NULL)
+                    .put("stage", TextInsertPolicy.STAGE_INSERT)
+                    .put("method", "select_all_and_delete")
+                    .put("select_all", true)
+                    .put("cleared_with_del", false)
+                    .put("display_id", displayId)
+                    .put("reason", "Interrupted during KEYCODE_DEL after Ctrl+A; do not blindly retry.");
+        }
+        if (!delOk) {
             return new JSONObject()
                     .put("ok", false)
                     .put("typed", false)
@@ -4071,8 +4100,26 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         .put("display_id", displayId)
                         .put("reason", "Interrupted after Ctrl+A + DEL before input text; do not blindly retry.");
             }
-            ProcResult pr = execProcessResult(Arrays.asList(
-                    "/system/bin/input", "-d", String.valueOf(displayId), "text", text), 6_000L);
+            ProcResult pr;
+            try {
+                pr = execProcessResult(Arrays.asList(
+                        "/system/bin/input", "-d", String.valueOf(displayId), "text", text), 6_000L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return new JSONObject()
+                        .put("ok", false)
+                        .put("typed", false)
+                        .put("committed", true)
+                        .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
+                        .put("error_code", "INTERRUPTED")
+                        .put("verified", JSONObject.NULL)
+                        .put("stage", TextInsertPolicy.STAGE_INSERT)
+                        .put("method", "select_all_and_delete")
+                        .put("select_all", true)
+                        .put("cleared_with_del", true)
+                        .put("display_id", displayId)
+                        .put("reason", "Interrupted during input text after Ctrl+A + DEL; do not blindly retry.");
+            }
             if (pr.timedOut || pr.exitCode != 0) {
                 return new JSONObject()
                         .put("ok", false)
@@ -4090,7 +4137,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         }
         JSONObject out = new JSONObject()
                 .put("ok", true)
-                .put("typed", true)
+                .put("typed", !text.isEmpty())
                 .put("committed", true)
                 .put("outcome", ChaosEnvelopeVerifier.UNKNOWN_NO_RETRY)
                 .put("verified", JSONObject.NULL)
@@ -4100,7 +4147,17 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 .put("cleared_with_del", true)
                 .put("display_id", displayId);
         if (submit) {
-            boolean enterOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
+            boolean enterOk;
+            try {
+                enterOk = injectKeyWithModifiers(displayId, KeyEvent.KEYCODE_ENTER, 0);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return out.put("ok", false)
+                        .put("stage", TextInsertPolicy.STAGE_ENTER)
+                        .put("submitted", false)
+                        .put("error_code", "INTERRUPTED")
+                        .put("reason", "Interrupted during KEYCODE_ENTER submit after select_all_and_delete; do not blindly retry.");
+            }
             out.put("stage", TextInsertPolicy.STAGE_ENTER).put("submitted", enterOk);
             if (!enterOk) {
                 out.put("ok", false)
@@ -4116,9 +4173,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         if (windows == null) {
             return false;
         }
+        Rect bounds = new Rect();
         for (AccessibilityWindowInfo w : windows) {
             if (w != null && w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                return true;
+                bounds.setEmpty();
+                w.getBoundsInScreen(bounds);
+                if (!bounds.isEmpty()) {
+                    return true;
+                }
             }
         }
         return false;
@@ -4182,35 +4244,28 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         if (node == null) {
             return false;
         }
-        if (node.isPassword()) {
-            return true;
-        }
         try {
+            if (node.isPassword()) {
+                return true;
+            }
             if (isPasswordInputType(node.getInputType())) {
                 return true;
             }
-        } catch (Throwable ignored) {
-        }
-        try {
             CharSequence hintCs = node.getHintText();
             if (hintCs != null && TextInsertPolicy.hintLooksSensitive(hintCs.toString())) {
                 return true;
             }
-        } catch (Throwable ignored) {
-        }
-        try {
             CharSequence descCs = node.getContentDescription();
             if (descCs != null && TextInsertPolicy.hintLooksSensitive(descCs.toString())) {
                 return true;
             }
-        } catch (Throwable ignored) {
-        }
-        try {
             String rid = node.getViewIdResourceName();
             if (rid != null && TextInsertPolicy.hintLooksSensitive(rid)) {
                 return true;
             }
         } catch (Throwable ignored) {
+            // Fail closed on binder/runtime errors when inspecting potential password nodes.
+            return true;
         }
         return false;
     }
@@ -4245,7 +4300,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 continue;
             }
             AccessibilityNodeInfo root = w.getRoot();
-            if (containsSensitiveNodeInWebView(root, false, 0, visited)) {
+            if (containsSensitiveNodeInWebView(root, false, 0, visited, new int[]{0})) {
                 return true;
             }
         }
@@ -4256,18 +4311,32 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             AccessibilityNodeInfo n,
             boolean insideWebView,
             int depth,
-            int[] visited
+            int[] visited,
+            int[] wvVisited
     ) {
-        if (n == null || depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) {
+        if (n == null) {
             return false;
         }
-        boolean inWv = insideWebView || isWebViewNode(n);
+        if (insideWebView) {
+            // Fail closed if WebView subtree scan truncates on depth or node cap.
+            if (depth > MAX_TREE_DEPTH || wvVisited[0]++ >= MAX_TREE_SCAN) {
+                return true;
+            }
+        } else {
+            // Fail closed if outer scan truncates before verifying no WebView contains passwords.
+            if (depth > MAX_TREE_DEPTH || visited[0]++ >= MAX_TREE_SCAN) {
+                return true;
+            }
+        }
+        boolean enteringWv = !insideWebView && isWebViewNode(n);
+        boolean inWv = insideWebView || enteringWv;
+        int[] childWvVisited = enteringWv ? new int[]{0} : wvVisited;
         if (inWv && isNodeSensitive(n)) {
             return true;
         }
         int count = n.getChildCount();
         for (int i = 0; i < count; i++) {
-            if (containsSensitiveNodeInWebView(n.getChild(i), inWv, depth + 1, visited)) {
+            if (containsSensitiveNodeInWebView(n.getChild(i), inWv, depth + 1, visited, childWvVisited)) {
                 return true;
             }
         }

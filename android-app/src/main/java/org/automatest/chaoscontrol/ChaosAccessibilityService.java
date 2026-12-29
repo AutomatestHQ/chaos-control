@@ -612,8 +612,8 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                 performed, canVerify, matched, suppressVerify, after, usedMethod);
         String reason = (!performed && !pasteFailReason.isEmpty()) ? pasteFailReason : outcome.reason;
         if (!performed && replaceAll && pasteFailReason.isEmpty()) {
-            reason = TextInsertPolicy.webViewReplaceFallbackDiagnostic(
-                    true, ChaosBgUserService.hasWebViewContext(windows), false);
+            reason = "Focused editable target rejected replace text insertion (set_text/paste); "
+                    + "refusing blind Ctrl+A/DEL on existing target. Use ui.paste_text or send key(ctrl+a) + key(DEL) explicitly.";
         }
         JSONObject out = new JSONObject()
                 .put("ok", outcome.ok)

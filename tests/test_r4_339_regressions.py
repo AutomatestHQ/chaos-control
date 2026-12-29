@@ -211,6 +211,18 @@ public final class Cm5FallbackTest {
         self.assertIn("TextInsertPolicy.webViewReplaceFallbackDiagnostic(", bg_src)
         self.assertIn("TextInsertPolicy.webViewReplaceFallbackDiagnostic(", a11y_src)
         self.assertIn("ChaosBgUserService.hasWebViewContext(windows)", a11y_src)
+        self.assertIn("if (!preferPaste && replaceAll)", bg_src)
+        self.assertIn("runSelectAllAndDelete[0] = true;", bg_src)
+        self.assertIn("if (runSelectAllAndDelete[0]) {", bg_src)
+        self.assertIn("mainVis == null || mainVis.isEmpty() || ownerPolicy.blocksAny(mainVis)", bg_src)
+        self.assertIn("wvVisited[0]++ >= MAX_TREE_SCAN", bg_src)
+        self.assertIn("containsSensitiveNodeInWebView(focusedInWebView, true, 0", bg_src)
+        self.assertIn("!bounds.isEmpty()", bg_src)
+        self.assertIn(".put(\"typed\", !text.isEmpty())", bg_src)
+        self.assertIn("Interrupted during KEYCODE_DEL after Ctrl+A", bg_src)
+        self.assertIn("Interrupted during input text after Ctrl+A + DEL", bg_src)
+        self.assertIn("Interrupted during KEYCODE_ENTER submit after select_all_and_delete", bg_src)
+        self.assertIn("Focused editable target rejected replace text insertion (set_text/paste);", a11y_src)
 
 
 if __name__ == "__main__":
