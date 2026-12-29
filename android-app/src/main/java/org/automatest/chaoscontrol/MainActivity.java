@@ -1983,6 +1983,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void stylePill(TextView pill, String text, int bg, int fg, ThemePalette p) {
+        if (pill == null || p == null) return;
         String safe = text == null ? "" : text;
         pill.setText(p.dark ? "● " + safe : safe);
         pill.setTextColor(fg);

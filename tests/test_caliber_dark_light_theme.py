@@ -347,9 +347,17 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 orig_ma.replace("if (p.dark) {\n            gd.setStroke(Math.max(1, dp(1)), p.border);", "if (!p.dark) {\n            gd.setStroke(Math.max(1, dp(1)), p.border);", 1),
                 orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "", 1),
                 orig_ma.replace('pill.setText(p.dark ? "● " + safe : safe);', 'pill.setText("● " + safe);'),
+                orig_ma.replace('pill.setText(p.dark ? "● " + safe : safe);', 'pill.setText(p.dark ? "● " + safe : "● " + safe);'),
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "setStroke(Math.max(1, dp(1)), p.border);", 1),
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "gd.setStroke(Math.max(1, dp(1)), p.border);\n            gd.setStroke(0, 0);", 1),
+                orig_ma.replace("styleSecondaryButton(grantShizukuBtn, p);", "styleSecondaryButton(connectToggleBtn, p);", 1),
+                orig_ma.replace("stylePrimaryButton(grantShizukuBtn, p);", "stylePrimaryButton(grantShizukuBtn, p);\n            stylePrimaryButton(grantShizukuBtn, p);", 1),
+                orig_ma.replace("consoleView.setText(mgr.snapshotLogs());", "stylePrimaryButton(grantShizukuBtn, p);\n        consoleView.setText(mgr.snapshotLogs());", 1),
                 orig_ma.replace("b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);", ""),
+                orig_ma.replace("b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);", "b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);\n        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);"),
                 orig_ma.replace("b.setTypeface(Typeface.DEFAULT);", ""),
                 orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);", "gd.setStroke(dp(1), p.btnSecondaryStroke);"),
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);", "gd.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);\n        gd.setStroke(0, 0);"),
             ):
                 self.assertNotEqual(bad_cta, orig_ma)
                 ma_p.write_text(bad_cta, encoding="utf-8")
@@ -362,10 +370,18 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             self.assertTrue(any("LiveScreenMirrorActivity typography gate failed" in e for e in gate.check_repo(root)))
             mr_p.write_text(orig_mr.replace("canvasBg.setStroke(dp(1), p.border);", "canvasBg.setStroke(dp(1), p.accentPrimary);"), encoding="utf-8")
             self.assertTrue(any("LiveScreenMirrorActivity neutral framing gate failed" in e for e in gate.check_repo(root)))
-            mr_p.write_text(orig_mr.replace("pillBg.setStroke(Math.max(1, dp(1)), p.border);", ""), encoding="utf-8")
-            self.assertTrue(any("LiveScreenMirrorActivity calm pill gate failed" in e for e in gate.check_repo(root)))
-            mr_p.write_text(orig_mr.replace('telemetryPill.setText(p.dark ? "● " + cleanPill : cleanPill);', 'telemetryPill.setText(cleanPill);'), encoding="utf-8")
-            self.assertTrue(any("LiveScreenMirrorActivity calm pill gate failed" in e for e in gate.check_repo(root)))
+            for bad_mr_pill in (
+                orig_mr.replace("pillBg.setStroke(Math.max(1, dp(1)), p.border);", ""),
+                orig_mr.replace("if (p.dark) {\n            pillBg.setStroke(Math.max(1, dp(1)), p.border);\n        }", "pillBg.setStroke(Math.max(1, dp(1)), p.border);"),
+                orig_mr.replace("pillBg.setStroke(Math.max(1, dp(1)), p.border);", "pillBg.setStroke(Math.max(1, dp(1)), p.border);\n            pillBg.setStroke(0, 0);"),
+                orig_mr.replace('telemetryPill.setText(p.dark ? "● " + cleanPill : cleanPill);', 'telemetryPill.setText(cleanPill);'),
+                orig_mr.replace('telemetryPill.setText(p.dark ? "● " + cleanPill : cleanPill);', 'telemetryPill.setText(p.dark ? "● " + cleanPill : "● " + cleanPill);'),
+                orig_mr.replace('telemetryPill.setText(currentPalette().dark ? "● " + pillLabel : pillLabel);', 'telemetryPill.setText(pillLabel);'),
+                orig_mr.replace('telemetryPill.setText(currentPalette().dark ? "● " + pillLabel : pillLabel);', 'telemetryPill.setText(currentPalette().dark ? "● " + pillLabel : "● " + pillLabel);'),
+            ):
+                self.assertNotEqual(bad_mr_pill, orig_mr)
+                mr_p.write_text(bad_mr_pill, encoding="utf-8")
+                self.assertTrue(any("LiveScreenMirrorActivity calm pill gate failed" in e for e in gate.check_repo(root)), f"Mirror pill bypass missed: {bad_mr_pill[:80]}")
             mr_p.write_text(orig_mr.replace("private static final int MAX_FRAME_B64_CHARS", "private final float density = 3f;\n    private static final int MAX_FRAME_B64_CHARS"), encoding="utf-8")
             self.assertTrue(any("LiveScreenMirrorActivity typography gate failed" in e for e in gate.check_repo(root)))
             mr_p.write_text(orig_mr, encoding="utf-8")
