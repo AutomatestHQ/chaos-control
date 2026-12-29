@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Unit tests for Chaos Control custom artwork upload guard."""
 
 from __future__ import annotations
@@ -7,7 +8,9 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 from core import meshic_artwork_upload_guard as guard
 
@@ -279,6 +282,197 @@ class TestMeshicArtworkUploadGuard(unittest.TestCase):
             guard.render_daemon_banner(columns=float("inf"))  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             guard.render_daemon_banner(screen_reader=1)  # type: ignore[arg-type]
+
+    def test_r1_css_redos_comments_and_url_functions(self) -> None:
+        evil_css = b"<svg><style>" + (b"url(" * 8000) + b"</style></svg>"
+        t0 = time.monotonic()
+        v = guard.validate_svg_upload(evil_css)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(v.allowed)
+        self.assertEqual(v.reason, "blocked_ssrf_css_url")
+        self.assertLess(elapsed, 0.5)
+
+        blocked_cases = [
+            b'<svg><style>a{content:"/*";background:url(https://evil.example/x);content:"*/";}</style></svg>',
+            b'<svg><style>a{content:"x\\"/*";background:url(https://evil.example/x);content:"*/";}</style></svg>',
+            b'<svg><style>a{content:"unclosed}</style></svg>',
+            b'<svg><style>a{content:"x";} */</style></svg>',
+            b'<svg><style>.a{background-image:image-set("https://evil.example/a.png" 1x);}</style></svg>',
+            b'<svg><style>.a{background-image:-webkit-image-set("https://evil.example/a.png" 1x);}</style></svg>',
+            b'<svg><style>.a{background-image:image ("https://evil.example/a.png");}</style></svg>',
+            b'<svg><style>.a{background-image:src("https://evil.example/a.png");}</style></svg>',
+            b'<svg><style>.a{background-image:cross-fade(#a,#b);}</style></svg>',
+            b'<svg><path style="background-image:image-set(\'x.png\' 1x)"/></svg>',
+            b'<svg><path style="fill:cross-fade(#a,#b)"/></svg>',
+            b'<svg><path style="fill:u\\\nrl(https://evil.example/x)"/></svg>',
+            b'<svg><path cursor="url(https://evil.example/c.cur)"/></svg>',
+            b'<svg><path marker="image(https://evil.example/m.png)"/></svg>',
+            b'<svg><path mask-image="image-set(\'https://evil.example/m.png\' 1x)"/></svg>',
+            b'<svg><path background-image="cross-fade(#a,#b)"/></svg>',
+            b'<svg><a ping="https://evil.example/track"><path d="M0,0"/></a></svg>',
+        ]
+        for payload in blocked_cases:
+            with self.subTest(payload=payload):
+                self.assertFalse(guard.validate_svg_upload(payload).allowed)
+
+    def test_r1_smil_duplicates_and_forbidden_targets(self) -> None:
+        cases = [
+            b'<svg><set attributeName="rx" attributeName="href" to="#x"/></svg>',
+            b'<svg><set x:attributeName="rx" attributeName="href" to="#x"/></svg>',
+            b'<svg><path xlink:href="#a" href="https://evil.example/x"/></svg>',
+            b'<svg><set attributeName="fill" to="url(https://evil.example/x)"/></svg>',
+            b'<svg><set attributeName="stroke" to="#x"/></svg>',
+            b'<svg><set attributeName="filter" to="#x"/></svg>',
+            b'<svg><set attributeName="clip-path" to="#x"/></svg>',
+            b'<svg><set attributeName="mask" to="#x"/></svg>',
+            b'<svg><set attributeName="marker" to="#x"/></svg>',
+            b'<svg><set attributeName="marker-start" to="#x"/></svg>',
+            b'<svg><set attributeName="marker-mid" to="#x"/></svg>',
+            b'<svg><set attributeName="marker-end" to="#x"/></svg>',
+            b'<svg><set attributeName="cursor" to="#x"/></svg>',
+            b'<svg><set attributeName="background" to="#x"/></svg>',
+            b'<svg><set attributeName="width" to="99999"/></svg>',
+            b'<svg><set attributeName="height" to="99999"/></svg>',
+            b'<svg><set attributeName="viewBox" to="0 0 9999 9999"/></svg>',
+            b'<svg><set attributeName="style" to="fill:red"/></svg>',
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.assertFalse(guard.validate_svg_upload(payload).allowed)
+
+    def test_r1_svg_one_sided_dims_css_dims_use_dag_and_multi_root(self) -> None:
+        cases = [
+            (b'<svg width="5000" height="100%"/>', "exceeds_16mp_ceiling"),
+            (b'<svg width="5000"/>', "exceeds_16mp_ceiling"),
+            (b'<svg width="100%" height="5000"/>', "exceeds_16mp_ceiling"),
+            (b'<svg width="2000" viewBox="0 0 100 500"/>', "exceeds_16mp_ceiling"),
+            (b'<svg width="64" height="64" style="width: 5000px; height: 5000px"/>', "exceeds_16mp_ceiling"),
+            (b'<svg width="64" height="64" style="width: 5000px"/>', "exceeds_16mp_ceiling"),
+            (b'<svg width="4000" style="height: 4001px"/>', "exceeds_16mp_ceiling"),
+            (b'<svg><style>.b{width:5000px;height:5000px;}</style></svg>', "exceeds_16mp_ceiling"),
+            (
+                b'<svg><defs><g id="a"><path d="M0,0"/></g><g id="b"><use href="#a"/></g></defs><use href="#b"/></svg>',
+                "blocked_nested_use",
+            ),
+            (
+                b'<svg><defs><symbol id="s"><use href="#a"/></symbol></defs><use href="#s"/></svg>',
+                "blocked_nested_use",
+            ),
+            (b'<svg><use id="u1" href="#p"/><use href="#u1"/></svg>', "blocked_nested_use"),
+            (
+                b'<svg>' + (b'<use href="#p"/>' * (guard.MAX_USE_EXPANSIONS + 1)) + b'</svg>',
+                "svg_too_complex",
+            ),
+            (b'<svg width="16" height="16"/><svg width="16" height="16"/>', "blocked_multiple_roots"),
+            (b'<svg width="16" height="16"></svg><svg width="16" height="16"></svg>', "blocked_multiple_roots"),
+        ]
+        for payload, expected_reason in cases:
+            with self.subTest(payload=payload[:80]):
+                v = guard.validate_svg_upload(payload)
+                self.assertFalse(v.allowed)
+                self.assertEqual(v.reason, expected_reason)
+        self.assertTrue(guard.validate_svg_upload(b'<svg width="512" height="100%"/>').allowed)
+        self.assertTrue(guard.validate_svg_upload(b'<svg width="64" height="64" style="fill:#00E5FF;width:64px"/>').allowed)
+
+    def test_r1_webp_reserved_bit01_and_trailing_chunks(self) -> None:
+        def _riff(body: bytes) -> bytes:
+            return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + body
+
+        def _chunk(ck_id: bytes, payload: bytes) -> bytes:
+            pad = b"\x00" if (len(payload) & 1) else b""
+            return ck_id + struct.pack("<I", len(payload)) + payload + pad
+
+        vp8x_64 = _chunk(b"VP8X", b"\x00\x00\x00\x00" + (63).to_bytes(3, "little") + (63).to_bytes(3, "little"))
+        self.assertFalse(
+            guard.validate_webp_upload(
+                _riff(_chunk(b"VP8X", b"\x01\x00\x00\x00" + (63).to_bytes(3, "little") + (63).to_bytes(3, "little")))
+            ).allowed
+        )
+        vp8_bomb = _chunk(b"VP8 ", b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 5000, 5000))
+        self.assertEqual(guard.validate_webp_upload(_riff(vp8x_64 + vp8_bomb)).reason, "exceeds_16mp_ceiling")
+        bits_bomb = (4999) | (4999 << 14)
+        vp8l_bomb = _chunk(b"VP8L", b"\x2f" + struct.pack("<I", bits_bomb))
+        self.assertEqual(guard.validate_webp_upload(_riff(vp8x_64 + vp8l_bomb)).reason, "exceeds_16mp_ceiling")
+        anmf_hdr_bomb = b"\x00" * 6 + (4999).to_bytes(3, "little") + (4999).to_bytes(3, "little") + b"\x00" * 4
+        self.assertEqual(
+            guard.validate_webp_upload(_riff(vp8x_64 + _chunk(b"ANMF", anmf_hdr_bomb))).reason,
+            "exceeds_16mp_ceiling",
+        )
+        anmf_nested_bomb = (
+            b"\x00" * 6 + (63).to_bytes(3, "little") + (63).to_bytes(3, "little") + b"\x00" * 4 + vp8l_bomb
+        )
+        self.assertEqual(
+            guard.validate_webp_upload(_riff(vp8x_64 + _chunk(b"ANMF", anmf_nested_bomb))).reason,
+            "exceeds_16mp_ceiling",
+        )
+        bits_ok = (63) | (63 << 14)
+        vp8l_ok = _chunk(b"VP8L", b"\x2f" + struct.pack("<I", bits_ok))
+        self.assertTrue(guard.validate_webp_upload(_riff(vp8x_64 + vp8l_ok)).allowed)
+
+    def test_r1_ssrf_pinning_ip_literal_and_cf_chars(self) -> None:
+        self.assertEqual(
+            guard.validate_remote_artwork_url(
+                "https://cdn.example.com/art.png",
+                resolved_ip="93.184.216.34",
+            ).reason,
+            "blocked_unpinned_resolved_ip",
+        )
+        self.assertEqual(
+            guard.validate_remote_artwork_url(
+                "https://93.184.216.34/art.png",
+                resolved_ip="1.1.1.1",
+                connect_ip="1.1.1.1",
+            ).reason,
+            "blocked_ip_literal_mismatch",
+        )
+        self.assertTrue(
+            guard.validate_remote_artwork_url(
+                "https://93.184.216.34/art.png",
+                resolved_ip="93.184.216.34",
+                connect_ip="93.184.216.34",
+            ).allowed
+        )
+        self.assertEqual(
+            guard.validate_remote_artwork_url("https://cdn.example.com\u200b/art.png").reason,
+            "blocked_control_url",
+        )
+        self.assertEqual(
+            guard.validate_remote_artwork_url("https://cdn.exa\u200bmple.com/art.png").reason,
+            "blocked_control_url",
+        )
+        self.assertEqual(
+            guard.validate_remote_artwork_url("https://cdn.example.com/a\u2028b.png").reason,
+            "blocked_control_url",
+        )
+
+    def test_r1_banner_surrogate_and_ansi_cf_nfkc(self) -> None:
+        self.assertEqual(guard.sanitize_banner_text("\ud800Hello\udfff!"), "Hello!")
+        self.assertEqual(guard.sanitize_banner_text("\x1b\u200b[31mChaos"), "Chaos")
+        self.assertEqual(guard.sanitize_banner_text("\x1b\uff3b31mChaos"), "Chaos")
+
+    def test_r1_empty_root_dir_and_o_binary_flag(self) -> None:
+        v = guard.validate_upload_file("", "ok.png")
+        self.assertFalse(v.allowed)
+        self.assertEqual(v.reason, "blocked_path_escape")
+        self.assertEqual(guard.validate_upload_file("   ", "ok.png").reason, "blocked_path_escape")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            good = root / "ok.png"
+            good.write_bytes(_png_header(16, 16))
+            seen_flags: list[int] = []
+            real_open = os.open
+
+            def _spy_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+                if path in ("ok.png", str(good)):
+                    seen_flags.append(flags)
+                return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(guard, "_O_BINARY", 0x8000), mock.patch.object(os, "open", side_effect=_spy_open):
+                res = guard.validate_upload_file(root, "ok.png")
+            self.assertTrue(res.allowed)
+            self.assertTrue(seen_flags)
+            self.assertTrue(all(f & 0x8000 for f in seen_flags))
 
 
 if __name__ == "__main__":

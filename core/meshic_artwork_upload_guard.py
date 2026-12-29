@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Fail-closed zero-trust custom artwork upload guard & 5-tier daemon banner.
 
 Invariants:
@@ -33,17 +34,20 @@ MAX_APPROVALS = 1
 MID_RUN_APPROVALS_ALLOWED = 0
 POST_RUN_APPROVALS_ALLOWED = 0
 MAX_PIXELS = 16_000_000
+MAX_DIM_PX = math.isqrt(MAX_PIXELS)
 MAX_SVG_BYTES = 2 * 1024 * 1024
 MAX_RASTER_BYTES = 16 * 1024 * 1024
 MAX_SVG_DATA_URI_BYTES = 512 * 1024
 MAX_SVG_TAGS = 50_000
 MAX_SVG_ATTRS = 200_000
+MAX_USE_EXPANSIONS = 256
 MAX_URL_LENGTH = 2048
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
 
 _ALLOWED_XML_ENTITIES = frozenset({"amp", "lt", "gt", "quot", "apos"})
 _BLOCKED_TAGS: dict[str, str] = {
@@ -70,19 +74,29 @@ _BLOCKED_TAGS: dict[str, str] = {
     "source": "source",
     "track": "track",
 }
-_URL_ATTRS = frozenset({"href", "src", "action", "formaction", "poster", "data"})
+_URL_ATTRS = frozenset({"href", "src", "action", "formaction", "poster", "data", "ping"})
 _CSS_URL_ATTRS = frozenset({
     "fill",
     "stroke",
     "filter",
     "clip-path",
     "mask",
+    "mask-image",
+    "marker",
     "marker-start",
     "marker-mid",
     "marker-end",
+    "cursor",
     "background",
+    "background-image",
 })
-_SMIL_FORBIDDEN_TARGETS = _URL_ATTRS | frozenset({"style", "attributename"})
+_SMIL_FORBIDDEN_TARGETS = _URL_ATTRS | _CSS_URL_ATTRS | frozenset({
+    "style",
+    "attributename",
+    "width",
+    "height",
+    "viewbox",
+})
 _PNG_VALID_DEPTHS: dict[int, frozenset[int]] = {
     0: frozenset({1, 2, 4, 8, 16}),
     2: frozenset({8, 16}),
@@ -155,15 +169,30 @@ _SVG_LEN_RE = re.compile(
     re.IGNORECASE,
 )
 _SVG_VB_SPLIT_RE = re.compile(r"[\s,]+")
-_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_LINE_CONT_RE = re.compile(r"\\(?:\r\n|[\n\r\f])")
 _CSS_HEX_ESC_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[\t\n\f\r ]?")
 _CSS_SIMPLE_ESC_RE = re.compile(r"\\([^\n\r\f])")
-_CSS_URL_RE = re.compile(r"\burl\s*\(([^)]*)\)", re.IGNORECASE)
 _CSS_URL_HEAD_RE = re.compile(r"\burl\s*\(", re.IGNORECASE)
 _CSS_FORBIDDEN_RE = re.compile(
-    r"@import\b|expression\s*\(|-moz-binding\s*:|behavior\s*:|javascript\s*:|vbscript\s*:",
+    r"@import\b|expression\s*\(|-moz-binding\s*:|behavior\s*:|javascript\s*:|vbscript\s*:"
+    r"|\b(?:image-set|image|src|cross-fade)\s*\(",
     re.IGNORECASE,
 )
+_CSS_DIM_DECL_RE = re.compile(
+    r"(?:^|[;{])\s*(?:min-|max-)?(width|height)\s*:\s*([^;!}]+)",
+    re.IGNORECASE,
+)
+_CSS_KEYWORD_DIMS = frozenset({
+    "auto",
+    "inherit",
+    "initial",
+    "unset",
+    "revert",
+    "none",
+    "fit-content",
+    "max-content",
+    "min-content",
+})
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)\Z", re.IGNORECASE)
 _ANSI_ESC_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
@@ -215,15 +244,81 @@ def _strip_cf_nfkc(text: str) -> str:
     return unicodedata.normalize("NFKC", "".join(ch for ch in text if unicodedata.category(ch) != "Cf"))
 
 
-def _decode_css(raw: str) -> str:
-    text = _CSS_COMMENT_RE.sub("", _unescape_bounded(raw))
+def _has_forbidden_ctrl(text: str) -> bool:
+    return any(
+        ord(ch) <= 0x20
+        or 0x7F <= ord(ch) <= 0x9F
+        or ord(ch) in _BIDI_CPS
+        or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+        for ch in text
+    )
+
+
+def _strip_css_comments(text: str) -> tuple[bool, str]:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    quote = ""
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                if i + 1 >= n:
+                    return False, ""
+                out.append(ch)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if i + 1 < n and ((ch == "/" and text[i + 1] == "*") or (ch == "*" and text[i + 1] == "/")):
+                return False, ""
+            if ch == quote:
+                quote = ""
+            elif ch in ("\n", "\r", "\f"):
+                return False, ""
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                return False, ""
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end < 0:
+                return False, ""
+            i = end + 2
+            continue
+        if ch == "*" and i + 1 < n and text[i + 1] == "/":
+            return False, ""
+        out.append(ch)
+        i += 1
+    if quote:
+        return False, ""
+    return True, "".join(out)
+
+
+def _decode_css(raw: str) -> tuple[bool, str]:
+    normalized = _strip_cf_nfkc(_unescape_bounded(raw))
+    ok, text = _strip_css_comments(normalized)
+    if not ok:
+        return False, ""
+    text = _CSS_LINE_CONT_RE.sub("", text)
 
     def _hex_sub(match: re.Match[str]) -> str:
         cp = int(match.group(1), 16)
         return chr(cp) if 0 < cp <= 0x10FFFF else "\ufffd"
 
     text = _CSS_HEX_ESC_RE.sub(_hex_sub, text)
-    return _CSS_SIMPLE_ESC_RE.sub(r"\1", text)
+    text = _CSS_SIMPLE_ESC_RE.sub(r"\1", text)
+    return True, _strip_cf_nfkc(text)
 
 
 def _check_xml_entities(text: str) -> str | None:
@@ -270,21 +365,60 @@ def _check_svg_url(raw_val: str) -> str | None:
     return "blocked_ssrf_href"
 
 
-def _check_css_text(raw_css: str) -> str | None:
-    css = _strip_cf_nfkc(_decode_css(raw_css))
+def _check_css_dims(css: str) -> tuple[str | None, int, int]:
+    max_w = 0
+    max_h = 0
+    for block in css.split("}"):
+        bw = 0
+        bh = 0
+        for m in _CSS_DIM_DECL_RE.finditer(block):
+            prop = m.group(1).lower()
+            raw_val = m.group(2).strip()
+            if raw_val.lower() in _CSS_KEYWORD_DIMS or _SVG_LEN_RE.fullmatch(raw_val) is None:
+                continue
+            ok_len, px, is_pct = _parse_svg_length_px(raw_val)
+            if not ok_len:
+                return "invalid_svg_dimensions", 0, 0
+            if not is_pct:
+                if px > MAX_PIXELS:
+                    return "exceeds_16mp_ceiling", 0, 0
+                if prop == "width":
+                    bw = max(bw, px)
+                else:
+                    bh = max(bh, px)
+        if bw > 0 and bh > 0 and not _check_pixel_ceiling(bw, bh):
+            return "exceeds_16mp_ceiling", 0, 0
+        if (bw > 0 and bh == 0 and bw > MAX_DIM_PX) or (bh > 0 and bw == 0 and bh > MAX_DIM_PX):
+            return "exceeds_16mp_ceiling", 0, 0
+        max_w = max(max_w, bw)
+        max_h = max(max_h, bh)
+    return None, max_w, max_h
+
+
+def _check_css_text(raw_css: str) -> tuple[str | None, int, int]:
+    ok, css = _decode_css(raw_css)
+    if not ok:
+        return "blocked_css_directive", 0, 0
     if any(ord(ch) < 0x20 and ch not in "\t\n\r" or 0x7F <= ord(ch) <= 0x9F for ch in css):
-        return "blocked_control_chars"
-    if "/*" in css or _CSS_FORBIDDEN_RE.search(css):
-        return "blocked_css_directive"
-    for match in _CSS_URL_RE.finditer(css):
-        arg = match.group(1).strip()
+        return "blocked_control_chars", 0, 0
+    if "/*" in css or "*/" in css or _CSS_FORBIDDEN_RE.search(css):
+        return "blocked_css_directive", 0, 0
+    pos = 0
+    n = len(css)
+    while pos < n:
+        match = _CSS_URL_HEAD_RE.search(css, pos)
+        if match is None:
+            break
+        close_idx = css.find(")", match.end())
+        if close_idx < 0:
+            return "blocked_ssrf_css_url", 0, 0
+        arg = css[match.end() : close_idx].strip()
         if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"'):
             arg = arg[1:-1].strip()
         if not _LOCAL_FRAG_RE.fullmatch(arg):
-            return "blocked_ssrf_css_url"
-    if _CSS_URL_HEAD_RE.search(css) and len(_CSS_URL_RE.findall(css)) != len(_CSS_URL_HEAD_RE.findall(css)):
-        return "blocked_ssrf_css_url"
-    return None
+            return "blocked_ssrf_css_url", 0, 0
+        pos = close_idx + 1
+    return _check_css_dims(css)
 
 
 def _parse_svg_length_px(raw_val: str) -> tuple[bool, int, bool]:
@@ -426,6 +560,9 @@ def validate_svg_upload(raw_bytes: bytes) -> UploadVerdict:
     attr_count = 0
     root_w = 0
     root_h = 0
+    elem_stack: list[tuple[str, str | None]] = []
+    ids_containing_use: set[str] = set()
+    all_uses: list[str] = []
 
     while i < n:
         lt = text.find("<", i)
@@ -433,13 +570,16 @@ def validate_svg_upload(raw_bytes: bytes) -> UploadVerdict:
             segment = text[i:]
             if in_style:
                 return UploadVerdict(False, "image/svg+xml", 0, 0, "malformed_style_tag")
+            if seen_root and not elem_stack and segment.strip():
+                return UploadVerdict(False, "image/svg+xml", 0, 0, "blocked_multiple_roots")
             ent_err = _check_xml_entities(segment)
             if ent_err:
                 return UploadVerdict(False, "image/svg+xml", 0, 0, ent_err)
             break
         if not in_style:
-            if not seen_root and text[i:lt].strip():
-                return UploadVerdict(False, "image/svg+xml", 0, 0, "blocked_non_svg_root")
+            if (not seen_root or not elem_stack) and text[i:lt].strip():
+                reason = "blocked_multiple_roots" if seen_root else "blocked_non_svg_root"
+                return UploadVerdict(False, "image/svg+xml", 0, 0, reason)
             ent_err = _check_xml_entities(text[i:lt])
             if ent_err:
                 return UploadVerdict(False, "image/svg+xml", 0, 0, ent_err)
@@ -488,12 +628,15 @@ def validate_svg_upload(raw_bytes: bytes) -> UploadVerdict:
             if local_close in _BLOCKED_TAGS:
                 return UploadVerdict(False, "image/svg+xml", 0, 0, f"blocked_{_BLOCKED_TAGS[local_close]}")
             if in_style and local_close == "style":
-                css_err = _check_css_text(text[style_start:lt])
+                css_err, _, _ = _check_css_text(text[style_start:lt])
                 if css_err:
                     return UploadVerdict(False, "image/svg+xml", 0, 0, css_err)
                 in_style = False
             elif in_style:
                 return UploadVerdict(False, "image/svg+xml", 0, 0, "malformed_style_tag")
+            if not elem_stack or elem_stack[-1][0] != local_close:
+                return UploadVerdict(False, "image/svg+xml", 0, 0, "malformed_tag")
+            elem_stack.pop()
             i = gt + 1
             continue
         if in_style:
@@ -517,6 +660,8 @@ def validate_svg_upload(raw_bytes: bytes) -> UploadVerdict:
             if local_tag != "svg":
                 return UploadVerdict(False, "image/svg+xml", 0, 0, "blocked_non_svg_root")
             seen_root = True
+        elif not elem_stack:
+            return UploadVerdict(False, "image/svg+xml", 0, 0, "blocked_multiple_roots")
         tag_count += 1
         if tag_count > MAX_SVG_TAGS:
             return UploadVerdict(False, "image/svg+xml", 0, 0, "svg_too_complex")
@@ -540,6 +685,8 @@ def validate_svg_upload(raw_bytes: bytes) -> UploadVerdict:
             if ent_err:
                 return UploadVerdict(False, "image/svg+xml", 0, 0, ent_err)
             local_attr = a_name.rsplit(":", 1)[-1].lower()
+            if local_attr in attr_map:
+                return UploadVerdict(False, "image/svg+xml", 0, 0, "blocked_duplicate_attribute")
             attr_map[local_attr] = a_val
             if local_attr.startswith("on") and len(local_attr) > 2:
                 return UploadVerdict(False, "image/svg+xml", 0, 0, "blocked_event_handler")
@@ -548,11 +695,14 @@ def validate_svg_upload(raw_bytes: bytes) -> UploadVerdict:
                 if url_err:
                     return UploadVerdict(False, "image/svg+xml", 0, 0, url_err)
             elif local_attr == "style":
-                css_err = _check_css_text(a_val)
+                css_err, css_w, css_h = _check_css_text(a_val)
                 if css_err:
                     return UploadVerdict(False, "image/svg+xml", 0, 0, css_err)
-            elif local_attr in _CSS_URL_ATTRS and "url" in _decode_css(a_val).lower():
-                css_err = _check_css_text(a_val)
+                if local_tag in ("svg", "image", "feimage"):
+                    tag_w = max(tag_w, css_w)
+                    tag_h = max(tag_h, css_h)
+            elif local_attr in _CSS_URL_ATTRS:
+                css_err, _, _ = _check_css_text(a_val)
                 if css_err:
                     return UploadVerdict(False, "image/svg+xml", 0, 0, css_err)
 
@@ -582,23 +732,57 @@ def validate_svg_upload(raw_bytes: bytes) -> UploadVerdict:
             if target_local in _SMIL_FORBIDDEN_TARGETS or (target_local.startswith("on") and len(target_local) > 2):
                 return UploadVerdict(False, "image/svg+xml", 0, 0, "blocked_smil_target")
 
+        elem_id: str | None = None
+        if "id" in attr_map:
+            raw_id = _strip_cf_nfkc(_unescape_bounded(attr_map["id"])).strip()
+            if raw_id:
+                elem_id = raw_id
+        if local_tag == "use":
+            dec_href = _strip_cf_nfkc(_unescape_bounded(attr_map.get("href", ""))).strip()
+            target_id = dec_href[1:] if dec_href.startswith("#") else dec_href
+            if elem_id is not None:
+                ids_containing_use.add(elem_id)
+            for _, anc_id in elem_stack:
+                if anc_id is not None:
+                    ids_containing_use.add(anc_id)
+            all_uses.append(target_id)
+            if len(all_uses) > MAX_USE_EXPANSIONS:
+                return UploadVerdict(False, "image/svg+xml", 0, 0, "svg_too_complex")
+
         if tag_w > 0 and tag_h > 0 and not _check_pixel_ceiling(tag_w, tag_h):
             return UploadVerdict(False, "image/svg+xml", tag_w, tag_h, "exceeds_16mp_ceiling")
+        if (tag_w > 0 and tag_h == 0 and tag_w > MAX_DIM_PX) or (tag_h > 0 and tag_w == 0 and tag_h > MAX_DIM_PX):
+            return UploadVerdict(False, "image/svg+xml", tag_w, tag_h, "exceeds_16mp_ceiling")
+        if vb_w > 0 and vb_h > 0:
+            if tag_w > 0 and tag_h == 0:
+                est_h = int(math.ceil(tag_w * vb_h / vb_w))
+                if not _check_pixel_ceiling(tag_w, est_h):
+                    return UploadVerdict(False, "image/svg+xml", tag_w, est_h, "exceeds_16mp_ceiling")
+            elif tag_h > 0 and tag_w == 0:
+                est_w = int(math.ceil(tag_h * vb_w / vb_h))
+                if not _check_pixel_ceiling(est_w, tag_h):
+                    return UploadVerdict(False, "image/svg+xml", est_w, tag_h, "exceeds_16mp_ceiling")
         if local_tag == "svg" and root_w == 0 and root_h == 0:
             if tag_w > 0 and tag_h > 0:
                 root_w, root_h = tag_w, tag_h
             elif vb_w > 0 and vb_h > 0:
                 root_w, root_h = vb_w, vb_h
 
-        if local_tag == "style" and not self_closing:
-            in_style = True
-            style_start = gt + 1
+        if not self_closing:
+            elem_stack.append((local_tag, elem_id))
+            if local_tag == "style":
+                in_style = True
+                style_start = gt + 1
         i = gt + 1
 
     if not seen_root:
         return UploadVerdict(False, "image/svg+xml", 0, 0, "missing_svg_root")
     if in_style:
         return UploadVerdict(False, "image/svg+xml", 0, 0, "malformed_style_tag")
+    if elem_stack:
+        return UploadVerdict(False, "image/svg+xml", 0, 0, "malformed_tag")
+    if any(target_id in ids_containing_use for target_id in all_uses):
+        return UploadVerdict(False, "image/svg+xml", 0, 0, "blocked_nested_use")
     return UploadVerdict(True, "image/svg+xml", root_w, root_h, "ok")
 
 
@@ -624,6 +808,63 @@ def validate_png_upload(raw_bytes: bytes) -> UploadVerdict:
     return UploadVerdict(True, "image/png", width, height, "ok")
 
 
+def _validate_webp_chunks(
+    data: bytes,
+    start: int,
+    end: int,
+    canvas_w: int,
+    canvas_h: int,
+    *,
+    allow_anmf: bool,
+) -> UploadVerdict | None:
+    offset = start
+    while offset < end:
+        if offset + 8 > end:
+            return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_chunk")
+        ck_id = data[offset : offset + 4]
+        ck_size = struct.unpack("<I", data[offset + 4 : offset + 8])[0]
+        p_start = offset + 8
+        p_end = p_start + ck_size
+        padded_end = p_end + (ck_size & 1)
+        if padded_end > end:
+            return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_chunk")
+        if ck_id == b"VP8 ":
+            if ck_size < 10 or (data[p_start] & 1) != 0 or data[p_start + 3 : p_start + 6] != b"\x9d\x01\x2a":
+                return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_chunk")
+            cw = struct.unpack("<H", data[p_start + 6 : p_start + 8])[0] & 0x3FFF
+            ch = struct.unpack("<H", data[p_start + 8 : p_start + 10])[0] & 0x3FFF
+            if not _check_pixel_ceiling(cw, ch):
+                return UploadVerdict(False, "image/webp", cw, ch, "exceeds_16mp_ceiling")
+            if cw > canvas_w or ch > canvas_h:
+                return UploadVerdict(False, "image/webp", cw, ch, "invalid_webp_dimensions")
+        elif ck_id == b"VP8L":
+            if ck_size < 5 or data[p_start] != 0x2F:
+                return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_chunk")
+            bits = struct.unpack("<I", data[p_start + 1 : p_start + 5])[0]
+            cw = (bits & 0x3FFF) + 1
+            ch = ((bits >> 14) & 0x3FFF) + 1
+            if ((bits >> 29) & 0x7) != 0:
+                return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_chunk")
+            if not _check_pixel_ceiling(cw, ch):
+                return UploadVerdict(False, "image/webp", cw, ch, "exceeds_16mp_ceiling")
+            if cw > canvas_w or ch > canvas_h:
+                return UploadVerdict(False, "image/webp", cw, ch, "invalid_webp_dimensions")
+        elif ck_id == b"ANMF":
+            if not allow_anmf or ck_size < 16:
+                return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_chunk")
+            fw = int.from_bytes(data[p_start + 6 : p_start + 9], "little") + 1
+            fh = int.from_bytes(data[p_start + 9 : p_start + 12], "little") + 1
+            if not _check_pixel_ceiling(fw, fh):
+                return UploadVerdict(False, "image/webp", fw, fh, "exceeds_16mp_ceiling")
+            if fw > canvas_w or fh > canvas_h:
+                return UploadVerdict(False, "image/webp", fw, fh, "invalid_webp_dimensions")
+            sub_err = _validate_webp_chunks(data, p_start + 16, p_end, fw, fh, allow_anmf=False)
+            if sub_err is not None:
+                return sub_err
+        offset = padded_end
+    return None
+
+
 def validate_webp_upload(raw_bytes: bytes) -> UploadVerdict:
     """Pre-decode WebP RIFF VP8X header parser enforcing <= 16 MP pixel ceiling and byte cap."""
     data = _coerce_bytes(raw_bytes)
@@ -639,12 +880,15 @@ def validate_webp_upload(raw_bytes: bytes) -> UploadVerdict:
     fourcc = data[12:16]
     if fourcc == b"VP8X":
         chunk_size = struct.unpack("<I", data[16:20])[0]
-        if chunk_size != 10 or (data[20] & 0xC0) != 0 or data[21:24] != b"\x00\x00\x00":
+        if chunk_size != 10 or (data[20] & 0xC1) != 0 or data[21:24] != b"\x00\x00\x00":
             return UploadVerdict(False, "image/webp", 0, 0, "invalid_webp_vp8x")
         width = int.from_bytes(data[24:27], "little") + 1
         height = int.from_bytes(data[27:30], "little") + 1
         if not _check_pixel_ceiling(width, height):
             return UploadVerdict(False, "image/webp", width, height, "exceeds_16mp_ceiling")
+        chunk_err = _validate_webp_chunks(data, 30, len(data), width, height, allow_anmf=True)
+        if chunk_err is not None:
+            return chunk_err
         return UploadVerdict(True, "image/webp", width, height, "ok")
     safe_fourcc = _SAFE_FOURCC_RE.sub("_", fourcc.decode("ascii", "replace"))[:8]
     return UploadVerdict(False, "image/webp", 0, 0, f"unsupported_webp_chunk_{safe_fourcc}")
@@ -722,7 +966,7 @@ def _parse_strict_global_ip(ip_text: object) -> ipaddress.IPv4Address | ipaddres
         or not ip_text
         or ip_text != ip_text.strip()
         or "%" in ip_text
-        or any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F or ord(ch) in _BIDI_CPS for ch in ip_text)
+        or _has_forbidden_ctrl(ip_text)
     ):
         return None
     try:
@@ -732,59 +976,61 @@ def _parse_strict_global_ip(ip_text: object) -> ipaddress.IPv4Address | ipaddres
     return None if _is_blocked_ip(ip_obj) else ip_obj
 
 
-def _check_https_url_ssrf(url: object) -> str | None:
+def _check_https_url_ssrf(url: object) -> tuple[str | None, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
     if not isinstance(url, str) or not url or len(url) > MAX_URL_LENGTH:
-        return "blocked_invalid_url"
-    if (
-        url != url.strip()
-        or "\\" in url
-        or any(ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F or ord(ch) in _BIDI_CPS for ch in url)
-    ):
-        return "blocked_control_url"
+        return "blocked_invalid_url", None
+    if url != url.strip() or "\\" in url or _has_forbidden_ctrl(url):
+        return "blocked_control_url", None
     if unicodedata.normalize("NFKC", url) != url:
-        return "blocked_non_nfkc_url"
+        return "blocked_non_nfkc_url", None
     try:
         parsed = urlsplit(url)
     except ValueError:
-        return "blocked_invalid_url"
+        return "blocked_invalid_url", None
     if parsed.scheme.lower() != "https" or not parsed.netloc:
-        return "blocked_url_scheme"
+        return "blocked_url_scheme", None
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc or "%" in parsed.netloc:
-        return "blocked_url_authority"
+        return "blocked_url_authority", None
     netloc = parsed.netloc
     if netloc.startswith("["):
         end_br = netloc.find("]")
         if end_br == -1:
-            return "blocked_invalid_url"
+            return "blocked_invalid_url", None
         rest = netloc[end_br + 1 :]
         if rest and rest != ":443":
-            return "blocked_url_port"
+            return "blocked_url_port", None
     elif ":" in netloc:
         host_part, raw_port = netloc.rsplit(":", 1)
         if not host_part or ":" in host_part or raw_port != "443":
-            return "blocked_url_port"
+            return "blocked_url_port", None
     raw_host = parsed.hostname or ""
     if not raw_host or raw_host.startswith(".") or ".." in raw_host or raw_host.endswith("."):
-        return "blocked_host"
+        return "blocked_host", None
+    if _has_forbidden_ctrl(raw_host):
+        return "blocked_control_url", None
     try:
         host = unicodedata.normalize("NFKC", raw_host).encode("idna").decode("ascii").lower()
     except UnicodeError:
-        return "blocked_host"
+        return "blocked_host", None
+    if _has_forbidden_ctrl(host):
+        return "blocked_control_url", None
     if not host or host.endswith(".") or host in _DENIED_EXACT_HOSTS or any(host.endswith(s) for s in _DENIED_SUFFIXES):
-        return "blocked_host"
+        return "blocked_host", None
     if ":" not in host:
         labels = host.split(".")
         if labels and all(_NUMERIC_LABEL_RE.fullmatch(lbl) for lbl in labels):
             try:
                 if str(ipaddress.IPv4Address(host)) != host:
-                    return "blocked_non_canonical_ip"
+                    return "blocked_non_canonical_ip", None
             except ValueError:
-                return "blocked_non_canonical_ip"
+                return "blocked_non_canonical_ip", None
     try:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
-        return None
-    return "blocked_private_or_metadata_ip" if _is_blocked_ip(ip_obj) else None
+        return None, None
+    if _is_blocked_ip(ip_obj):
+        return "blocked_private_or_metadata_ip", None
+    return None, ip_obj
 
 
 def validate_remote_artwork_url(
@@ -805,23 +1051,27 @@ def validate_remote_artwork_url(
         return UploadVerdict(False, "text/uri-list", 0, 0, "invalid_redirect_chain")
     if len(redirect_chain) > max_redirects:
         return UploadVerdict(False, "text/uri-list", 0, 0, "blocked_redirect_limit")
+    target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     for candidate in (url, *redirect_chain):
-        err = _check_https_url_ssrf(candidate)
+        err, host_ip = _check_https_url_ssrf(candidate)
         if err is not None:
             return UploadVerdict(False, "text/uri-list", 0, 0, err)
+        target_ip = host_ip
     if connect_ip is not None and resolved_ip is None:
         return UploadVerdict(False, "text/uri-list", 0, 0, "blocked_unpinned_connect_ip")
-    pinned = None
-    if resolved_ip is not None:
+    if resolved_ip is not None and connect_ip is None:
+        return UploadVerdict(False, "text/uri-list", 0, 0, "blocked_unpinned_resolved_ip")
+    if resolved_ip is not None and connect_ip is not None:
         pinned = _parse_strict_global_ip(resolved_ip)
         if pinned is None:
             return UploadVerdict(False, "text/uri-list", 0, 0, "blocked_resolved_ip")
-    if connect_ip is not None:
         actual = _parse_strict_global_ip(connect_ip)
         if actual is None:
             return UploadVerdict(False, "text/uri-list", 0, 0, "blocked_connect_ip")
         if actual != pinned:
             return UploadVerdict(False, "text/uri-list", 0, 0, "blocked_dns_rebinding")
+        if target_ip is not None and target_ip != pinned:
+            return UploadVerdict(False, "text/uri-list", 0, 0, "blocked_ip_literal_mismatch")
     return UploadVerdict(True, "text/uri-list", 0, 0, "ok")
 
 
@@ -886,7 +1136,7 @@ def _read_confined_regular_bytes(root_dir: Path, raw_path: Path, max_bytes: int)
                 cur_fd = next_fd
                 os.close(prev_fd)
             try:
-                file_fd = os.open(parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, dir_fd=cur_fd)
+                file_fd = os.open(parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC | _O_BINARY, dir_fd=cur_fd)
             except OSError:
                 return None, "blocked_symlink_or_open"
         finally:
@@ -901,7 +1151,7 @@ def _read_confined_regular_bytes(root_dir: Path, raw_path: Path, max_bytes: int)
         if resolved_parent != real_root and real_root not in resolved_parent.parents:
             return None, "blocked_path_escape"
         try:
-            file_fd = os.open(str(cur), os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+            file_fd = os.open(str(cur), os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC | _O_BINARY)
         except OSError:
             return None, "blocked_symlink_or_open"
 
@@ -942,6 +1192,8 @@ def validate_upload_file(
         return UploadVerdict(False, "application/octet-stream", 0, 0, "invalid_max_bytes")
     if not isinstance(root_dir, (str, Path)) or not isinstance(raw_path, (str, Path)):
         return UploadVerdict(False, "application/octet-stream", 0, 0, "invalid_path_type")
+    if not str(root_dir).strip() or not str(raw_path).strip():
+        return UploadVerdict(False, "application/octet-stream", 0, 0, "blocked_path_escape")
     data, err = _read_confined_regular_bytes(Path(root_dir), Path(raw_path), max_bytes)
     if data is None:
         return UploadVerdict(False, "application/octet-stream", 0, 0, err)
@@ -949,19 +1201,19 @@ def validate_upload_file(
 
 
 def sanitize_banner_text(text: str, *, max_len: int = 64) -> str:
-    """NFKC-normalize and strip ANSI escapes, C0/C1/Cf/bidi controls, and newlines."""
+    """NFKC-normalize and strip ANSI escapes, C0/C1/Cf/Cs/bidi controls, and newlines."""
     if not isinstance(text, str):
         raise ValueError("banner text must be a str")
     if type(max_len) is not int or max_len <= 0:
         raise ValueError("max_len must be a positive int")
-    cleaned = _ANSI_ESC_RE.sub("", text)
-    cleaned = unicodedata.normalize("NFKC", cleaned)
+    cleaned = _strip_cf_nfkc(text)
+    cleaned = _ANSI_ESC_RE.sub("", cleaned)
     cleaned = "".join(
         " "
         if ch in "\t\r\n\u2028\u2029"
         else (
             ch
-            if unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp") and ord(ch) not in _BIDI_CPS
+            if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp") and ord(ch) not in _BIDI_CPS
             else ""
         )
         for ch in cleaned
