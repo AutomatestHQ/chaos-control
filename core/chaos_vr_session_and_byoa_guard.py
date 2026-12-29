@@ -79,7 +79,81 @@ HOST_DECK_PAGE1_ACTIONS: frozenset[str] = frozenset({
     "RESUME",
 })
 HOST_DECK_NEW_PERMISSIONS_ALLOWED = 0
-HOST_DECK_FORBIDDEN_PERMISSIONS: frozenset[str] = frozenset({"android.permission.RECORD_AUDIO"})
+HOST_DECK_FORBIDDEN_PERMISSIONS: frozenset[str] = frozenset({
+    "android.permission.CAMERA",
+    "android.permission.RECORD_AUDIO",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.ACCESS_BACKGROUND_LOCATION",
+    "android.permission.READ_CONTACTS",
+    "android.permission.READ_PHONE_STATE",
+    "android.permission.READ_CALL_LOG",
+    "android.permission.ACCESS_ADSERVICES_AD_ID",
+})
+HOST_DECK_AUTO_WALK_BLOCKED_WORLDS: frozenset[str] = frozenset({
+    "10-emerald-sky-coaster",
+    "01-caliber-obsidian-cinema",
+    "experience-360-player",
+    "09-zen-lantern-courtyard",
+})
+HOST_DECK_REST_MODES: frozenset[str] = frozenset({
+    "ACTIVE",
+    "REST_BREAK_20S",
+    "SESSION_CAP_REACHED",
+})
+HOST_DECK_LIBRARY_ITEMS_PER_PAGE = 8
+HOST_DECK_PERMISSION_KEYS: frozenset[str] = frozenset({
+    "new_permissions_requested",
+    "requested_permissions",
+})
+HOST_DECK_TELEMETRY_REQUIRED_KEYS: frozenset[str] = frozenset({
+    "page",
+    "active_pillar",
+    "immersive_fullscreen",
+    "auto_walk_enabled",
+    "stereo_mode",
+    "recline_enabled",
+    "cinema_playing",
+    "library_tab",
+    "library_page",
+    "library_page_count",
+    "world_count",
+    "ride_count",
+    "movie_count",
+})
+HOST_DECK_TELEMETRY_OPTIONAL_KEYS: frozenset[str] = (
+    HOST_DECK_PERMISSION_KEYS
+    | frozenset({
+        "ipd_mm",
+        "parallax_deg",
+        "audio_cap_dba",
+        "active_world",
+        "rest_mode",
+        "parent_drawer_open",
+    })
+)
+HOST_DECK_ACTION_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    **{op: frozenset() for op in PHASE0_READONLY_VR_OPS},
+    "vr.recenter": frozenset(),
+    "vr.exit_vr": frozenset(),
+    "vr.switch_pillar": frozenset({"pillar"}),
+    "vr.media_transport": frozenset({"action"}),
+    "vr.select_library_tab": frozenset({"tab"}),
+    "vr.launch_library_item": frozenset({"tab", "item_id"}),
+    "vr.cycle_stereo_mode": frozenset({"stereo_mode"}),
+    "vr.toggle_cinema_view": frozenset({"enabled"}),
+    "vr.toggle_auto_walk": frozenset({"enabled"}),
+    "vr.toggle_recline": frozenset({"enabled"}),
+    "vr.pause_comfort": frozenset({"ipd_mm", "parallax_deg", "audio_cap_dba"}),
+    "vr.switch_experience": frozenset({"experience_id"}),
+    "vr.launch_host_vivecraft": frozenset({
+        "projected_vram_mib",
+        "pauses_llama_coder",
+        "prefer_gpusched",
+        "rollback_trapped",
+        "current_temp_c",
+    }),
+}
 HOST_IPD_MIN_MM = 50.0
 HOST_IPD_MAX_MM = 70.0
 HOST_PARALLAX_MIN_DEG = 0.0
@@ -87,6 +161,7 @@ HOST_PARALLAX_MAX_DEG = 1.5
 HOST_AUDIO_CAP_MIN_DBA = 50.0
 HOST_AUDIO_CAP_MAX_DBA = 82.0
 HOST_LIBRARY_ITEM_ID_MAX_LEN = 128
+_ITEM_ID_FORBIDDEN_CHARS: frozenset[str] = frozenset("/\\:%?#;")
 VALID_VR_COPILOT_PHASES: frozenset[str] = frozenset({
     "INVESTIGATE",
     "EXECUTE_SILENTLY",
@@ -266,6 +341,22 @@ def authorize_dad_copilot_vr_op(op: str, *, phase: str, has_valid_lease: bool) -
     return {"ok": True, "op": clean_op, "approvals_consumed": 1, "max_approvals": MAX_APPROVALS}
 
 
+def _snapshot_plain_dict(obj: Any, name: str) -> dict[str, Any]:
+    if type(obj) is not dict:
+        raise ValueError(f"INVALID_REQUEST: {name} must be a plain dict")
+    snap = dict(obj)
+    for k in snap:
+        if type(k) is not str:
+            raise ValueError(f"INVALID_REQUEST: {name} keys must be plain strings")
+    return snap
+
+
+def _reject_unknown_keys(data: dict[str, Any], allowed: frozenset[str], label: str) -> None:
+    extra = sorted(k for k in data if k not in allowed)
+    if extra:
+        raise ValueError(f"UNKNOWN_{label}_KEYS: {extra}")
+
+
 def _require_int_bound(val: Any, name: str, *, min_val: int, max_val: int | None = None) -> int:
     if type(val) is not int or val < min_val or (max_val is not None and val > max_val):
         raise ValueError(f"INVALID_DECK_INT: {name} out of bounds")
@@ -284,15 +375,15 @@ def _require_finite_bound(val: Any, name: str, *, min_val: float, max_val: float
     if type(val) is int:
         if val < min_val or val > max_val:
             raise ValueError(f"COMFORT_OUT_OF_RANGE: {name}={_fmt_int(val)}")
-        return float(val)
+        return 0.0 if val == 0 else float(val)
     if type(val) is float:
         if not math.isfinite(val) or val < min_val or val > max_val:
             raise ValueError(f"COMFORT_OUT_OF_RANGE: {name}={val!r}")
-        return val
+        return 0.0 if val == 0.0 else val
     raise ValueError(f"INVALID_COMFORT_READING: {name} must be a finite int or float")
 
 
-def _assert_zero_new_permissions(data: Mapping[str, Any]) -> None:
+def _assert_zero_new_permissions(data: dict[str, Any]) -> None:
     if "new_permissions_requested" in data:
         count = data["new_permissions_requested"]
         if type(count) is not int:
@@ -311,7 +402,7 @@ def _assert_zero_new_permissions(data: Mapping[str, Any]) -> None:
             raise PermissionError(f"NEW_PERMISSION_FORBIDDEN: glasses-only VR permits 0 new permissions{detail}")
 
 
-def _validate_comfort_bounds(data: Mapping[str, Any]) -> dict[str, float]:
+def _validate_comfort_bounds(data: dict[str, Any]) -> dict[str, float]:
     out: dict[str, float] = {}
     for key, lo, hi in (
         ("ipd_mm", HOST_IPD_MIN_MM, HOST_IPD_MAX_MM),
@@ -328,32 +419,54 @@ def _validate_library_item_id(val: Any) -> str:
         raise ValueError("INVALID_LIBRARY_ITEM_ID: must be trimmed printable ASCII")
     if not val or len(val) > HOST_LIBRARY_ITEM_ID_MAX_LEN:
         raise ValueError("INVALID_LIBRARY_ITEM_ID: length outside (0, 128]")
-    if "/" in val or "\\" in val or ".." in val or ":" in val:
-        raise ValueError("INVALID_LIBRARY_ITEM_ID: path separators, traversal, and URI schemes forbidden")
+    body = val[6:] if val.startswith("local:") else val
+    if not body or body in (".", "..") or ".." in body or any(ch in _ITEM_ID_FORBIDDEN_CHARS for ch in body):
+        raise ValueError("INVALID_LIBRARY_ITEM_ID: traversal, delimiters, and URI schemes forbidden")
     return val
 
 
-def validate_host_vr_deck_telemetry(telemetry: Mapping[str, Any]) -> dict[str, Any]:
-    """Validates Chaos VR 2-page glasses-only DeckRenderState telemetry (0 approvals, 0 new perms)."""
-    if not isinstance(telemetry, Mapping):
-        raise ValueError("INVALID_REQUEST: telemetry must be a mapping")
-    _assert_zero_new_permissions(telemetry)
-    page = _require_int_bound(telemetry.get("page"), "page", min_val=0, max_val=1)
-    pillar = _require_ascii_member(telemetry.get("active_pillar"), "active_pillar", HOST_DECK_PILLARS)
-    library_tab = _require_ascii_member(telemetry.get("library_tab"), "library_tab", HOST_DECK_LIBRARY_TABS)
-    stereo_mode = _require_ascii_member(telemetry.get("stereo_mode"), "stereo_mode", HOST_DECK_STEREO_MODES)
-    immersive = _require_bool(telemetry.get("immersive_fullscreen"), "immersive_fullscreen")
-    auto_walk = _require_bool(telemetry.get("auto_walk_enabled"), "auto_walk_enabled")
-    recline = _require_bool(telemetry.get("recline_enabled"), "recline_enabled")
-    playing = _require_bool(telemetry.get("cinema_playing"), "cinema_playing")
-    if auto_walk and (pillar != "LOOK" or playing):
-        raise ValueError("AUTO_WALK_SAFETY_VIOLATION: auto_walk_enabled requires LOOK pillar and paused playback")
-    lib_page_count = _require_int_bound(telemetry.get("library_page_count"), "library_page_count", min_val=1)
-    lib_page = _require_int_bound(telemetry.get("library_page"), "library_page", min_val=0, max_val=lib_page_count - 1)
-    world_count = _require_int_bound(telemetry.get("world_count"), "world_count", min_val=0)
-    ride_count = _require_int_bound(telemetry.get("ride_count"), "ride_count", min_val=0)
-    movie_count = _require_int_bound(telemetry.get("movie_count"), "movie_count", min_val=0)
-    comfort = _validate_comfort_bounds(telemetry)
+def validate_host_vr_deck_telemetry(telemetry: dict[str, Any]) -> dict[str, Any]:
+    """Validates Chaos VR 2-page glasses-only DeckRenderState telemetry (0 approvals, 0 new perms).
+
+    Expects canonical pure-ASCII CinemaStereoMode.name in ``stereo_mode`` (not localized
+    ``cinemaStereoLabel`` display strings such as ``2D->3D``/non-ASCII ``2D→3D`` or ``360°``).
+    Accepts only plain ``dict`` inputs and snapshots once to prevent TOCTOU/stateful-mapping bypasses.
+    """
+    data = _snapshot_plain_dict(telemetry, "telemetry")
+    _reject_unknown_keys(data, HOST_DECK_TELEMETRY_REQUIRED_KEYS | HOST_DECK_TELEMETRY_OPTIONAL_KEYS, "TELEMETRY")
+    _assert_zero_new_permissions(data)
+    page = _require_int_bound(data.get("page"), "page", min_val=HOST_DECK_PAGES[0], max_val=HOST_DECK_PAGES[-1])
+    pillar = _require_ascii_member(data.get("active_pillar"), "active_pillar", HOST_DECK_PILLARS)
+    library_tab = _require_ascii_member(data.get("library_tab"), "library_tab", HOST_DECK_LIBRARY_TABS)
+    stereo_mode = _require_ascii_member(data.get("stereo_mode"), "stereo_mode", HOST_DECK_STEREO_MODES)
+    immersive = _require_bool(data.get("immersive_fullscreen"), "immersive_fullscreen")
+    auto_walk = _require_bool(data.get("auto_walk_enabled"), "auto_walk_enabled")
+    recline = _require_bool(data.get("recline_enabled"), "recline_enabled")
+    playing = _require_bool(data.get("cinema_playing"), "cinema_playing")
+    active_world = _validate_library_item_id(data["active_world"]) if "active_world" in data else None
+    rest_mode = _require_ascii_member(data["rest_mode"], "rest_mode", HOST_DECK_REST_MODES) if "rest_mode" in data else None
+    parent_drawer_open = _require_bool(data["parent_drawer_open"], "parent_drawer_open") if "parent_drawer_open" in data else None
+    if auto_walk and (
+        pillar != "LOOK"
+        or playing
+        or active_world in HOST_DECK_AUTO_WALK_BLOCKED_WORLDS
+        or (rest_mode is not None and rest_mode != "ACTIVE")
+        or parent_drawer_open is True
+    ):
+        raise ValueError("AUTO_WALK_SAFETY_VIOLATION: auto_walk_enabled blocked by pillar/playback/world/safety state")
+    world_count = _require_int_bound(data.get("world_count"), "world_count", min_val=0)
+    ride_count = _require_int_bound(data.get("ride_count"), "ride_count", min_val=0)
+    movie_count = _require_int_bound(data.get("movie_count"), "movie_count", min_val=0)
+    lib_page_count = _require_int_bound(data.get("library_page_count"), "library_page_count", min_val=1)
+    if page == HOST_DECK_PAGES[1]:
+        active_count = world_count if library_tab == "WORLDS" else ride_count if library_tab == "RIDES" else movie_count
+        expected_pages = max(1, (active_count + HOST_DECK_LIBRARY_ITEMS_PER_PAGE - 1) // HOST_DECK_LIBRARY_ITEMS_PER_PAGE)
+        if lib_page_count != expected_pages:
+            raise ValueError(
+                f"INVALID_DECK_PAGINATION: library_page_count={lib_page_count} != expected {expected_pages}"
+            )
+    lib_page = _require_int_bound(data.get("library_page"), "library_page", min_val=0, max_val=lib_page_count - 1)
+    comfort = _validate_comfort_bounds(data)
     result: dict[str, Any] = {
         "ok": True,
         "approvals_consumed": 0,
@@ -373,25 +486,31 @@ def validate_host_vr_deck_telemetry(telemetry: Mapping[str, Any]) -> dict[str, A
         "ride_count": ride_count,
         "movie_count": movie_count,
     }
+    if active_world is not None:
+        result["active_world"] = active_world
+    if rest_mode is not None:
+        result["rest_mode"] = rest_mode
+    if parent_drawer_open is not None:
+        result["parent_drawer_open"] = parent_drawer_open
     result.update(comfort)
     return result
 
 
 def validate_host_vr_deck_action(
     op: str,
-    payload: Mapping[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
     *,
     phase: str,
     has_valid_lease: bool,
 ) -> dict[str, Any]:
-    """Authorizes and validates Dad Co-Pilot RPCs aligned with Chaos VR's 2-page Control Deck."""
+    """Authorizes and validates Dad Co-Pilot RPCs aligned with Chaos VR's 2-page Control Deck.
+
+    Accepts only plain ``dict`` (or ``None``) payloads, rejects unknown keys, and delegates
+    ``vr.launch_host_vivecraft`` to ``validate_host_vr_gpu_job``.
+    """
     auth = authorize_dad_copilot_vr_op(op, phase=phase, has_valid_lease=has_valid_lease)
-    if payload is None:
-        data: Mapping[str, Any] = {}
-    elif isinstance(payload, Mapping):
-        data = payload
-    else:
-        raise ValueError("INVALID_REQUEST: payload must be a mapping or None")
+    data = {} if payload is None else _snapshot_plain_dict(payload, "payload")
+    _reject_unknown_keys(data, HOST_DECK_ACTION_ALLOWED_KEYS[op] | HOST_DECK_PERMISSION_KEYS, "PAYLOAD")
     _assert_zero_new_permissions(data)
     normalized: dict[str, Any] = {}
     if op == "vr.switch_pillar":
@@ -411,6 +530,18 @@ def validate_host_vr_deck_action(
     elif op == "vr.launch_library_item":
         normalized["tab"] = _require_ascii_member(data.get("tab"), "tab", HOST_DECK_LIBRARY_TABS)
         normalized["item_id"] = _validate_library_item_id(data.get("item_id"))
+    elif op == "vr.switch_experience":
+        normalized["experience_id"] = _validate_library_item_id(data.get("experience_id"))
+    elif op == "vr.launch_host_vivecraft":
+        gpu_req = {k: v for k, v in data.items() if k not in HOST_DECK_PERMISSION_KEYS and k != "current_temp_c"}
+        temp_kw = {"current_temp_c": data["current_temp_c"]} if "current_temp_c" in data else {}
+        gpu_res = validate_host_vr_gpu_job(gpu_req, **temp_kw)
+        normalized.update({
+            "vram_mib": gpu_res["vram_mib"],
+            "pauses_llama_coder": gpu_res["pauses_llama_coder"],
+            "prefer_gpusched": gpu_res["prefer_gpusched"],
+            "rollback_trapped": gpu_res["rollback_trapped"],
+        })
     elif op == "vr.cycle_stereo_mode" and "stereo_mode" in data:
         normalized["stereo_mode"] = _require_ascii_member(data["stereo_mode"], "stereo_mode", HOST_DECK_STEREO_MODES)
     elif op in ("vr.toggle_cinema_view", "vr.toggle_auto_walk", "vr.toggle_recline") and "enabled" in data:
