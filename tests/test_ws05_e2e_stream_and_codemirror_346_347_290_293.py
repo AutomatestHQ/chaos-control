@@ -383,7 +383,7 @@ class TestWs05EndToEndDeliverables(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             secrets_dir = td_path / "secrets"
-            vault = cc.generate_owner_vault(secrets_dir, owner_identifier="owner@local.invalid")
+            vault = cc.generate_owner_vault(secrets_dir, owner_identifier="owner@example.com")
             owner_priv_pem = (secrets_dir / "owner_signing_key.pem").read_text(encoding="utf-8")
             owner_spki_b64 = str(vault["owner_pub_spki_b64"])
             owner_pub_pem = f"-----BEGIN PUBLIC KEY-----\n{owner_spki_b64}\n-----END PUBLIC KEY-----\n"

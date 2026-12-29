@@ -1678,8 +1678,16 @@ public final class ChaosEnvelopeVerifier {
         return parseJsonObjectMap(obj).get(key);
     }
 
-    private static List<String> safeStringList(JSONObject obj, String key) {
-        Object raw = safeOpt(obj, key);
+    private static long mapLongOrDefault(Map<String, Object> map, String key, long fallback) {
+        if (map == null || key == null) {
+            return fallback;
+        }
+        Long parsed = SwipeValidator.parseStrictIntegralLongOrNull(map.get(key), false);
+        return parsed == null ? fallback : parsed.longValue();
+    }
+
+    private static List<String> safeStringList(Map<String, Object> map, String key) {
+        Object raw = (map == null || key == null) ? null : map.get(key);
         if (!(raw instanceof List)) {
             return null;
         }
@@ -1691,13 +1699,17 @@ public final class ChaosEnvelopeVerifier {
         return out;
     }
 
+    private static List<String> safeStringList(JSONObject obj, String key) {
+        return safeStringList(parseJsonObjectMap(obj), key);
+    }
+
     public static String canonicalPeerStreamCertJson(JSONObject cert) {
         if (cert == null) {
             throw new IllegalArgumentException("cert must not be null");
         }
         Map<String, Object> parsed = parseJsonObjectMap(cert);
         Map<String, Object> m = new TreeMap<>();
-        List<String> opsRaw = safeStringList(cert, "allowed_ops");
+        List<String> opsRaw = safeStringList(parsed, "allowed_ops");
         List<String> opsList = opsRaw == null ? new ArrayList<>() : new ArrayList<>(opsRaw);
         Collections.sort(opsList);
         Object hostScopeRaw = parsed.get("host_scope");
@@ -1706,13 +1718,13 @@ public final class ChaosEnvelopeVerifier {
         }
         String hostScopeVal = ((String) hostScopeRaw).trim();
         m.put("allowed_ops", opsList);
-        m.put("cert_epoch", cert.optLong("cert_epoch", 0L));
-        m.put("expires_at_ms", cert.optLong("expires_at_ms", 0L));
+        m.put("cert_epoch", mapLongOrDefault(parsed, "cert_epoch", 0L));
+        m.put("expires_at_ms", mapLongOrDefault(parsed, "expires_at_ms", 0L));
         m.put("host_scope", hostScopeVal);
-        m.put("issued_at_ms", cert.optLong("issued_at_ms", 0L));
-        m.put("owner_spki_sha256", cert.optString("owner_spki_sha256", ""));
-        m.put("schema", cert.optString("schema", ""));
-        m.put("viewer_device_spki_sha256", cert.optString("viewer_device_spki_sha256", ""));
+        m.put("issued_at_ms", mapLongOrDefault(parsed, "issued_at_ms", 0L));
+        m.put("owner_spki_sha256", strVal(parsed.get("owner_spki_sha256"), ""));
+        m.put("schema", strVal(parsed.get("schema"), ""));
+        m.put("viewer_device_spki_sha256", strVal(parsed.get("viewer_device_spki_sha256"), ""));
         return VerifierJson.canonicalize(m);
     }
 
@@ -1720,13 +1732,14 @@ public final class ChaosEnvelopeVerifier {
         if (pop == null) {
             throw new IllegalArgumentException("pop must not be null");
         }
+        Map<String, Object> parsed = parseJsonObjectMap(pop);
         Map<String, Object> m = new TreeMap<>();
-        m.put("challenge_nonce", pop.optString("challenge_nonce", ""));
-        m.put("cmd", pop.optString("cmd", ""));
-        m.put("generation_epoch", pop.optLong("generation_epoch", 0L));
-        m.put("target_host", pop.optString("target_host", ""));
-        m.put("ts_ms", pop.optLong("ts_ms", 0L));
-        m.put("viewer_device_spki_b64", pop.optString("viewer_device_spki_b64", ""));
+        m.put("challenge_nonce", strVal(parsed.get("challenge_nonce"), ""));
+        m.put("cmd", strVal(parsed.get("cmd"), ""));
+        m.put("generation_epoch", mapLongOrDefault(parsed, "generation_epoch", 0L));
+        m.put("target_host", strVal(parsed.get("target_host"), ""));
+        m.put("ts_ms", mapLongOrDefault(parsed, "ts_ms", 0L));
+        m.put("viewer_device_spki_b64", strVal(parsed.get("viewer_device_spki_b64"), ""));
         return VerifierJson.canonicalize(m);
     }
 
@@ -1775,16 +1788,19 @@ public final class ChaosEnvelopeVerifier {
         }
         String expectedOwnerSha = sha256Hex(ownerSpkiDer);
 
-        String schema = cert.optString("schema", "");
+        Map<String, Object> certMap = parseJsonObjectMap(cert);
+        Map<String, Object> popMap = parseJsonObjectMap(pop);
+
+        String schema = strVal(certMap.get("schema"), "");
         if (!PEER_STREAM_CERT_SCHEMA.equals(schema)) {
             throw new SecurityException("STREAM_CERT_SCHEMA_INVALID: unexpected schema '" + schema + "'");
         }
-        String certOwnerSha = cert.optString("owner_spki_sha256", "");
+        String certOwnerSha = strVal(certMap.get("owner_spki_sha256"), "");
         if (!isLowerHex64(certOwnerSha) || !constantTimeEqualsAscii(expectedOwnerSha, certOwnerSha)) {
             throw new SecurityException("STREAM_CERT_OWNER_MISMATCH: owner_spki_sha256 mismatch");
         }
 
-        String certSigB64 = cert.optString("signature_b64", "").trim();
+        String certSigB64 = strVal(certMap.get("signature_b64"), "").trim();
         if (certSigB64.isEmpty()) {
             throw new SecurityException("STREAM_CERT_SIG_MISSING: signature_b64 required");
         }
@@ -1799,7 +1815,7 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("STREAM_CERT_SIG_INVALID: ECDSA P-256 signature verification failed");
         }
 
-        String viewerSha = cert.optString("viewer_device_spki_sha256", "");
+        String viewerSha = strVal(certMap.get("viewer_device_spki_sha256"), "");
         if (!isLowerHex64(viewerSha)) {
             throw new SecurityException("STREAM_CERT_VIEWER_INVALID: viewer_device_spki_sha256 must be 64-char lowercase hex");
         }
@@ -1811,13 +1827,13 @@ public final class ChaosEnvelopeVerifier {
             }
         }
 
-        Long certEpochObj = SwipeValidator.parseStrictIntegralLongOrNull(safeOpt(cert, "cert_epoch"), false);
+        Long certEpochObj = SwipeValidator.parseStrictIntegralLongOrNull(certMap.get("cert_epoch"), false);
         if (certEpochObj == null || certEpochObj.longValue() < Math.max(1, minCertEpoch)) {
             throw new SecurityException("STREAM_CERT_EPOCH_REVOKED: cert_epoch below minimum " + Math.max(1, minCertEpoch));
         }
 
-        Long issuedAtObj = SwipeValidator.parseStrictIntegralLongOrNull(safeOpt(cert, "issued_at_ms"), false);
-        Long expiresAtObj = SwipeValidator.parseStrictIntegralLongOrNull(safeOpt(cert, "expires_at_ms"), false);
+        Long issuedAtObj = SwipeValidator.parseStrictIntegralLongOrNull(certMap.get("issued_at_ms"), false);
+        Long expiresAtObj = SwipeValidator.parseStrictIntegralLongOrNull(certMap.get("expires_at_ms"), false);
         if (issuedAtObj == null || expiresAtObj == null) {
             throw new SecurityException("STREAM_CERT_TTL_INVALID: issued_at_ms and expires_at_ms must be integers");
         }
@@ -1830,7 +1846,7 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("STREAM_CERT_EXPIRED: cert not valid at current timestamp");
         }
 
-        List<String> allowedOps = safeStringList(cert, "allowed_ops");
+        List<String> allowedOps = safeStringList(certMap, "allowed_ops");
         if (allowedOps == null || allowedOps.isEmpty()) {
             throw new SecurityException("STREAM_CERT_SCOPE_FORBIDDEN: allowed_ops must be non-empty");
         }
@@ -1853,7 +1869,7 @@ public final class ChaosEnvelopeVerifier {
         if (!rawExpectedHost.isEmpty() && !isValidStreamTargetHost(rawExpectedHost)) {
             throw new SecurityException("STREAM_CERT_HOST_MISMATCH: expected host must be 1..128 printable non-whitespace ASCII");
         }
-        Object hostScopeRaw = safeOpt(cert, "host_scope");
+        Object hostScopeRaw = certMap.get("host_scope");
         if (!(hostScopeRaw instanceof String)) {
             throw new SecurityException("STREAM_CERT_INVALID: host_scope must be a string");
         }
@@ -1863,11 +1879,11 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("STREAM_CERT_HOST_MISMATCH: host '" + rawExpectedHost + "' outside host_scope");
         }
 
-        String popCmd = pop.optString("cmd", "").trim();
+        String popCmd = strVal(popMap.get("cmd"), "").trim();
         if (!normCmd.equals(popCmd)) {
             throw new SecurityException("STREAM_POP_CMD_MISMATCH: pop.cmd does not match '" + normCmd + "'");
         }
-        Object popHostRaw = safeOpt(pop, "target_host");
+        Object popHostRaw = popMap.get("target_host");
         if (!(popHostRaw instanceof String)) {
             throw new SecurityException("STREAM_POP_HOST_INVALID: pop.target_host must be a string");
         }
@@ -1882,7 +1898,7 @@ public final class ChaosEnvelopeVerifier {
         if (!"*".equals(hs) && !hs.equals(popHost)) {
             throw new SecurityException("STREAM_POP_HOST_MISMATCH: pop.target_host outside cert host_scope");
         }
-        String popViewerB64 = pop.optString("viewer_device_spki_b64", "").trim();
+        String popViewerB64 = strVal(popMap.get("viewer_device_spki_b64"), "").trim();
         if (popViewerB64.isEmpty()) {
             throw new SecurityException("STREAM_POP_SPKI_MISSING: viewer_device_spki_b64 required");
         }
@@ -1896,11 +1912,11 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("STREAM_POP_SPKI_MISMATCH: pop SPKI SHA-256 does not match cert");
         }
 
-        Long popEpochObj = SwipeValidator.parseStrictIntegralLongOrNull(safeOpt(pop, "generation_epoch"), false);
+        Long popEpochObj = SwipeValidator.parseStrictIntegralLongOrNull(popMap.get("generation_epoch"), false);
         if (popEpochObj == null || popEpochObj.longValue() < 1L) {
             throw new SecurityException("STREAM_POP_EPOCH_INVALID: generation_epoch must be positive integer >= 1");
         }
-        Long popTsObj = SwipeValidator.parseStrictIntegralLongOrNull(safeOpt(pop, "ts_ms"), false);
+        Long popTsObj = SwipeValidator.parseStrictIntegralLongOrNull(popMap.get("ts_ms"), false);
         if (popTsObj == null) {
             throw new SecurityException("STREAM_POP_TS_INVALID: ts_ms must be integer");
         }
@@ -1909,7 +1925,7 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("STREAM_POP_TS_SKEW: ts_ms outside +/-" + MAX_STREAM_POP_SKEW_MS + "ms window");
         }
 
-        String challengeNonce = pop.optString("challenge_nonce", "").trim();
+        String challengeNonce = strVal(popMap.get("challenge_nonce"), "").trim();
         if (challengeNonce.length() < 16 || challengeNonce.length() > 128) {
             throw new SecurityException("STREAM_POP_NONCE_INVALID: challenge_nonce length must be in [16, 128]");
         }
@@ -1920,7 +1936,7 @@ public final class ChaosEnvelopeVerifier {
             }
         }
 
-        String popSigB64 = pop.optString("pop_sig_b64", "").trim();
+        String popSigB64 = strVal(popMap.get("pop_sig_b64"), "").trim();
         if (popSigB64.isEmpty()) {
             throw new SecurityException("STREAM_POP_SIG_MISSING: pop_sig_b64 required");
         }
@@ -1982,19 +1998,19 @@ public final class ChaosEnvelopeVerifier {
                     "targetHost must be 1..128 printable non-whitespace ASCII");
         }
         String spkiB64 = Base64.getEncoder().encodeToString(deviceSpkiDer);
-        JSONObject pop = new JSONObject()
-                .put("challenge_nonce", normNonce)
-                .put("cmd", normCmd)
-                .put("generation_epoch", generationEpoch)
-                .put("target_host", targetHost)
-                .put("ts_ms", tsMs)
-                .put("viewer_device_spki_b64", spkiB64);
-        byte[] transcript = canonicalStreamPopJson(pop).getBytes(StandardCharsets.UTF_8);
+        Map<String, Object> popMap = new TreeMap<>();
+        popMap.put("challenge_nonce", normNonce);
+        popMap.put("cmd", normCmd);
+        popMap.put("generation_epoch", generationEpoch);
+        popMap.put("target_host", targetHost);
+        popMap.put("ts_ms", tsMs);
+        popMap.put("viewer_device_spki_b64", spkiB64);
+        byte[] transcript = VerifierJson.canonicalize(popMap).getBytes(StandardCharsets.UTF_8);
         Signature sig = Signature.getInstance("SHA256withECDSA");
         sig.initSign(devicePrivKey);
         sig.update(transcript);
-        pop.put("pop_sig_b64", Base64.getEncoder().encodeToString(sig.sign()));
-        return pop;
+        popMap.put("pop_sig_b64", Base64.getEncoder().encodeToString(sig.sign()));
+        return new JSONObject(VerifierJson.canonicalize(popMap));
     }
 
     public static JSONObject buildAuthenticatedStreamMessage(
@@ -2008,25 +2024,28 @@ public final class ChaosEnvelopeVerifier {
             long tsMs,
             JSONObject body
     ) throws Exception {
-        JSONObject out = (body != null) ? new JSONObject(body.toString()) : new JSONObject();
+        Map<String, Object> outMap = new TreeMap<>();
+        if (body != null) {
+            outMap.putAll(parseJsonObjectMap(body));
+        }
         String normCmd = cmd == null ? "" : cmd.trim();
         String normHost = targetHost == null ? "" : targetHost.trim();
-        out.put("type", normCmd);
-        out.put("cmd", normCmd);
+        outMap.put("type", normCmd);
+        outMap.put("cmd", normCmd);
         if (!normHost.isEmpty()) {
-            out.put("dst_device_id", normHost);
-            out.put("host_device_id", normHost);
+            outMap.put("dst_device_id", normHost);
+            outMap.put("host_device_id", normHost);
         }
-        out.put("generation_epoch", generationEpoch);
+        outMap.put("generation_epoch", generationEpoch);
         if (cert != null) {
-            out.put("peer_stream_cert", cert);
+            outMap.put("peer_stream_cert", parseJsonObjectMap(cert));
         }
         if (devicePrivKey != null && deviceSpkiDer != null && deviceSpkiDer.length > 0) {
             JSONObject pop = signStreamPop(
                     devicePrivKey, deviceSpkiDer, normCmd, normHost, generationEpoch, challengeNonce, tsMs);
-            out.put("stream_pop", pop);
+            outMap.put("stream_pop", parseJsonObjectMap(pop));
         }
-        return out;
+        return new JSONObject(VerifierJson.canonicalize(outMap));
     }
 
     private static void checkNoForbiddenKeys(JSONObject obj) {

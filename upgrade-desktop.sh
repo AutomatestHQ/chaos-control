@@ -529,12 +529,12 @@ if [[ -f "$DEST/desktop-agent/install_service.py" ]]; then
     if [[ "${CHAOS_SKIP_PIP:-0}" == "1" ]]; then
       VENV_ARGS+=(--no-pip)
     fi
-    if ! VENV_ERR="$(python3 "$DEST/desktop-agent/install_service.py" "${VENV_ARGS[@]}" 2>&1 >/dev/null)"; then
+    if ! VENV_ERR="$(PYTHONDONTWRITEBYTECODE=1 python3 -B "$DEST/desktop-agent/install_service.py" "${VENV_ARGS[@]}" 2>&1 >/dev/null)"; then
       echo "[WARN] Daemon venv provisioning skipped or incomplete at \"$DEST/venv\" (continuing with existing interpreter): ${VENV_ERR//$'\n'/ }" >&2
     fi
   fi
   if [[ -f "${HOME}/.config/systemd/user/chaos-control-desktop.service" && ! -L "${HOME}/.config/systemd/user/chaos-control-desktop.service" ]]; then
-    if ! UNIT_ERR="$(python3 "$DEST/desktop-agent/install_service.py" --refresh-installed-unit --install-home "$DEST" 2>&1 >/dev/null)"; then
+    if ! UNIT_ERR="$(PYTHONDONTWRITEBYTECODE=1 python3 -B "$DEST/desktop-agent/install_service.py" --refresh-installed-unit --install-home "$DEST" 2>&1 >/dev/null)"; then
       echo "[WARN] Failed to refresh existing chaos-control-desktop.service unit: ${UNIT_ERR//$'\n'/ }" >&2
     fi
   fi

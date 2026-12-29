@@ -868,30 +868,31 @@ class DesktopRelayWsClient:
                     "model_calls": replay.get("model_calls"),
                 }
             if preverified is not None and task_dict_pre is not None:
-                exec_res = self.daemon.executor.execute_verified_envelope_v3(
-                    payload,
-                    owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
-                    e2ee_key=self.daemon.vault["e2ee_master_key"],
-                    expected_owner_hash=self.daemon.vault["owner_hash"],
-                    replay_cache=self.daemon.replay_cache,
-                    revoked_spkis=set(self.daemon.registry.revoked_spkis),
-                    _preverified_task_and_lease=(task_dict_pre, lease_pre),
-                ) if "preverified_task_and_lease" in inspect.signature(
-                    self.daemon.executor.execute_verified_envelope_v3
-                ).parameters or "_preverified_task_and_lease" in inspect.signature(
-                    self.daemon.executor.execute_verified_envelope_v3
-                ).parameters else self.daemon.executor.execute_task_dict(
-                    task_dict_pre,
-                    lease=lease_pre,
-                    batch_preauthorized=bool(payload.get("batch_preauthorized") is True),
-                ) if callable(getattr(self.daemon.executor, "execute_task_dict", None)) else self.daemon.executor.execute_verified_envelope_v3(
-                    payload,
-                    owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
-                    e2ee_key=self.daemon.vault["e2ee_master_key"],
-                    expected_owner_hash=self.daemon.vault["owner_hash"],
-                    replay_cache=self.daemon.replay_cache,
-                    revoked_spkis=set(self.daemon.registry.revoked_spkis),
-                )
+                exec_fn = getattr(self.daemon.executor, "execute_verified_envelope_v3", None)
+                cls_exec_fn = getattr(type(self.daemon.executor), "execute_verified_envelope_v3", None)
+                body_fn = getattr(self.daemon.executor, "_execute_verified_envelope_v3_body", None)
+                if (
+                    callable(body_fn)
+                    and getattr(exec_fn, "__func__", None) is cls_exec_fn
+                ):
+                    from core.campaign_runner import enforce_upfront_lease_admission
+
+                    enforce_upfront_lease_admission(task_dict_pre)
+                    prev_active_lease = getattr(self.daemon.executor, "_active_lease", None)
+                    self.daemon.executor._active_lease = lease_pre
+                    try:
+                        exec_res = body_fn(task_dict_pre, lease_pre, payload)
+                    finally:
+                        self.daemon.executor._active_lease = prev_active_lease
+                else:
+                    exec_res = exec_fn(
+                        payload,
+                        owner_pub_spki_b64=self.daemon.vault["owner_pub_spki_b64"],
+                        e2ee_key=self.daemon.vault["e2ee_master_key"],
+                        expected_owner_hash=self.daemon.vault["owner_hash"],
+                        replay_cache=self.daemon.replay_cache,
+                        revoked_spkis=set(self.daemon.registry.revoked_spkis),
+                    )
             else:
                 exec_res = self.daemon.executor.execute_verified_envelope_v3(
                     payload,

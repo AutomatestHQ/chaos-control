@@ -967,7 +967,7 @@ class TestDesktopCompanionUIWave6(unittest.TestCase):
             self.assertEqual(str(ctx.exception), "INSECURE_RELAY_URL_NON_LOOPBACK")
         for allowed_url in ("http://127.0.0.1:8787", "http://localhost:8787", "http://[::1]:8787", "https://relay.example.com"):
             self.assertEqual(ui._validate_relay_url(allowed_url), allowed_url)
-        for bad_relay in ("https://user:pass@relay.example", "https://relay.example/?tok=1", "ftp://relay.example"):
+        for bad_relay in ("https://user:pass@example.com", "https://relay.example/?tok=1", "ftp://relay.example"):
             with self.assertRaises(ValueError):
                 ui.CompanionBackend(relay_url=bad_relay)
 
