@@ -309,13 +309,13 @@ public final class ThemeHarness {
                 + d.accentOnPrimary + "," + d.pillOkBg + "," + d.pillOkFg + "," + d.pillWarnBg + ","
                 + d.pillWarnFg + "," + d.pillErrBg + "," + d.pillErrFg + "," + d.consoleFg + ","
                 + d.switchThumbChecked + "," + d.switchThumbUnchecked + ","
-                + d.switchTrackChecked + "," + d.switchTrackUnchecked);
+                + d.switchTrackChecked + "," + d.switchTrackUnchecked + "," + d.hudPillFg);
         System.out.println("LIGHT=" + l.bgPage + "," + l.bgCard + "," + l.bgInput + "," + l.bgConsole + ","
                 + l.border + "," + l.textPrimary + "," + l.textSecondary + "," + l.accentPrimary + ","
                 + l.accentOnPrimary + "," + l.pillOkBg + "," + l.pillOkFg + "," + l.pillWarnBg + ","
                 + l.pillWarnFg + "," + l.pillErrBg + "," + l.pillErrFg + "," + l.consoleFg + ","
                 + l.switchThumbChecked + "," + l.switchThumbUnchecked + ","
-                + l.switchTrackChecked + "," + l.switchTrackUnchecked);
+                + l.switchTrackChecked + "," + l.switchTrackUnchecked + "," + l.hudPillFg);
         System.exit(0);
     }
 }
@@ -343,7 +343,7 @@ public final class ThemeHarness {
                     k, v = line.split("=", 1)
                     parsed[k] = [_argb_to_hex(int(x)) for x in v.split(",")]
             for name in ("DARK", "LIGHT"):
-                bg_page, bg_card, bg_input, bg_console, border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg, console_fg, sw_th_on, sw_th_off, sw_tr_on, sw_tr_off = parsed[name]
+                bg_page, bg_card, bg_input, bg_console, border, text_p, text_s, accent, on_accent, ok_bg, ok_fg, warn_bg, warn_fg, err_bg, err_fg, console_fg, sw_th_on, sw_th_off, sw_tr_on, sw_tr_off, hud_fg = parsed[name]
                 for pair_name, fg, bg in (
                     (f"{name}.textPrimary/bgPage", text_p, bg_page),
                     (f"{name}.textPrimary/bgCard", text_p, bg_card),
@@ -387,7 +387,7 @@ public final class ThemeHarness {
             self.assertEqual(parsed["DARK"][7], "#E11D48")
             self.assertEqual((parsed["DARK"][9], parsed["DARK"][11], parsed["DARK"][13]), ("#162033", "#162033", "#162033"))
             self.assertEqual((parsed["LIGHT"][0], parsed["LIGHT"][1], parsed["LIGHT"][3]), ("#FFFFFF", "#F8FAFC", "#FFFFFF"))
-            self.assertEqual((parsed["LIGHT"][4], parsed["LIGHT"][5]), ("#526378", "#0F172A"))
+            self.assertEqual((parsed["LIGHT"][4], parsed["LIGHT"][5], parsed["LIGHT"][20]), ("#526378", "#0F172A", "#0F172A"))
 
     def test_android_manifest_styles_and_main_activity_contracts(self) -> None:
         manifest = ET.parse(ANDROID_DIR / "AndroidManifest.xml").getroot()

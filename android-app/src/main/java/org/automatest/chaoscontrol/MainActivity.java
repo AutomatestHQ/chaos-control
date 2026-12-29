@@ -1058,10 +1058,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 ? "Android • This Phone • Disconnected"
                 : "Android • This Phone");
         if (mobOnline) {
-            stylePill(mobileStatusPill, "ONLINE", p.pillOkBg, p.pillOkFg);
+            stylePill(mobileStatusPill, "ONLINE", p.pillOkBg, p.pillOkFg, p);
             mobileActionBtn.setText("Disconnect");
         } else {
-            stylePill(mobileStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg);
+            stylePill(mobileStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg, p);
             mobileActionBtn.setText(localActiveOrConnecting ? "Disconnect" : "Reconnect");
         }
 
@@ -1073,16 +1073,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     liveDesktopLastSeenMs, refClock, liveDesktopOnline, liveDesktopDisconnectedByUser);
             desktopSubtitleView.setText(platLabel + " • " + seenLabel);
             if (liveDesktopOnline && !liveDesktopDisconnectedByUser) {
-                stylePill(desktopStatusPill, "ONLINE", p.pillOkBg, p.pillOkFg);
+                stylePill(desktopStatusPill, "ONLINE", p.pillOkBg, p.pillOkFg, p);
             } else {
-                stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg);
+                stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg, p);
             }
             desktopActionsRow.setVisibility(View.VISIBLE);
             desktopActionBtn.setText(liveDesktopDisconnectedByUser ? "Allow Reconnect" : "Disconnect");
         } else {
             desktopNameView.setText("No computer connected yet");
             desktopSubtitleView.setText("Run ./chaos-control enroll-desktop --nickname desktop");
-            stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg);
+            stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg, p);
             desktopActionsRow.setVisibility(View.GONE);
         }
         renderDynamicFleetPanel(p);
@@ -1129,12 +1129,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView trPill = makePill(transport.contains("wss") ? "WSS" : "HTTP");
-            stylePill(trPill, transport.contains("wss") ? "WSS" : "HTTP", p.pillWarnBg, p.pillWarnFg);
+            stylePill(trPill, transport.contains("wss") ? "WSS" : "HTTP", p.pillWarnBg, p.pillWarnFg, p);
 
             TextView stPill = makePill(online && !disc ? "ONLINE" : "OFFLINE");
             stylePill(stPill, online && !disc ? "ONLINE" : "OFFLINE",
                     online && !disc ? p.pillOkBg : p.pillErrBg,
-                    online && !disc ? p.pillOkFg : p.pillErrFg);
+                    online && !disc ? p.pillOkFg : p.pillErrFg, p);
 
             top.addView(nameTv);
             top.addView(trPill);
@@ -1758,34 +1758,34 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         liveMobileNickname = cfg.deviceNickname();
 
         if (!mgr.isShizukuRunning()) {
-            stylePill(shizukuPill, "SHIZUKU STOPPED", p.pillErrBg, p.pillErrFg);
+            stylePill(shizukuPill, "SHIZUKU STOPPED", p.pillErrBg, p.pillErrFg, p);
             grantShizukuBtn.setText("Shizuku Not Running");
             styleSecondaryButton(grantShizukuBtn, p);
         } else if (!mgr.hasShizukuPermission()) {
-            stylePill(shizukuPill, "PERMISSION NEEDED", p.pillWarnBg, p.pillWarnFg);
+            stylePill(shizukuPill, "PERMISSION NEEDED", p.pillWarnBg, p.pillWarnFg, p);
             grantShizukuBtn.setText("Grant Shizuku");
             stylePrimaryButton(grantShizukuBtn, p);
         } else if (mgr.isUserServiceBound()) {
-            stylePill(shizukuPill, "UID 2000 READY", p.pillOkBg, p.pillOkFg);
+            stylePill(shizukuPill, "UID 2000 READY", p.pillOkBg, p.pillOkFg, p);
             grantShizukuBtn.setText("Shizuku Bound");
             styleSecondaryButton(grantShizukuBtn, p);
         } else {
-            stylePill(shizukuPill, "GRANTED (IDLE)", p.pillOkBg, p.pillOkFg);
+            stylePill(shizukuPill, "GRANTED (IDLE)", p.pillOkBg, p.pillOkFg, p);
             grantShizukuBtn.setText("Bind UID 2000");
             stylePrimaryButton(grantShizukuBtn, p);
         }
 
         String rState = mgr.relayState();
         if ("CONNECTED".equals(rState)) {
-            stylePill(relayPill, "CONNECTED", p.pillOkBg, p.pillOkFg);
+            stylePill(relayPill, "CONNECTED", p.pillOkBg, p.pillOkFg, p);
             connectToggleBtn.setText("Stop Agent Relay");
             styleSecondaryButton(connectToggleBtn, p);
         } else if ("CONNECTING".equals(rState) || "RECONNECTING".equals(rState)) {
-            stylePill(relayPill, rState, p.pillWarnBg, p.pillWarnFg);
+            stylePill(relayPill, rState, p.pillWarnBg, p.pillWarnFg, p);
             connectToggleBtn.setText("Cancel / Stop");
             styleSecondaryButton(connectToggleBtn, p);
         } else {
-            stylePill(relayPill, rState, p.pillErrBg, p.pillErrFg);
+            stylePill(relayPill, rState, p.pillErrBg, p.pillErrFg, p);
             connectToggleBtn.setText("Start Agent Relay");
             stylePrimaryButton(connectToggleBtn, p);
         }
@@ -1982,9 +1982,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         return tv;
     }
 
-    private void stylePill(TextView pill, String text, int bg, int fg) {
-        ThemePalette p = currentPalette();
-        pill.setText(p.dark ? "● " + text : text);
+    private void stylePill(TextView pill, String text, int bg, int fg, ThemePalette p) {
+        String safe = text == null ? "" : text;
+        pill.setText(p.dark ? "● " + safe : safe);
         pill.setTextColor(fg);
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bg);
@@ -2099,6 +2099,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         b.setTextColor(p.accentOnPrimary);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setPadding(dp(14), dp(10), dp(14), dp(10));
     }
 
     private Button makeSecondaryButton(String text) {
@@ -2114,10 +2115,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void styleSecondaryButton(Button b, ThemePalette p) {
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(p.btnSecondaryBg);
-        gd.setStroke(dp(1), p.btnSecondaryStroke);
+        gd.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);
         b.setTextColor(p.btnSecondaryFg);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         b.setTypeface(Typeface.DEFAULT);
+        b.setPadding(dp(12), dp(8), dp(12), dp(8));
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
     }

@@ -317,8 +317,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
 
             String latLabel = latencyFromTimestamp ? (lastLatencyMs + "ms") : "--";
-            telemetryPill.setText(String.format(
-                    Locale.US, "%d fps • %s • %s", currentFps, transportLabel, latLabel));
+            String pillLabel = String.format(
+                    Locale.US, "%d fps • %s • %s", currentFps, transportLabel, latLabel);
+            telemetryPill.setText(currentPalette().dark ? "● " + pillLabel : pillLabel);
         });
     }
 
@@ -336,9 +337,16 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
         GradientDrawable pillBg = new GradientDrawable();
         pillBg.setColor(p.pillOkBg);
+        if (p.dark) {
+            pillBg.setStroke(Math.max(1, dp(1)), p.border);
+        }
         pillBg.setCornerRadius(dp(999));
         telemetryPill.setBackground(pillBg);
         telemetryPill.setTextColor(p.pillOkFg);
+        CharSequence rawPill = telemetryPill.getText();
+        String pillTxt = rawPill == null ? "" : rawPill.toString();
+        String cleanPill = pillTxt.startsWith("● ") ? pillTxt.substring(2) : pillTxt;
+        telemetryPill.setText(p.dark ? "● " + cleanPill : cleanPill);
 
         GradientDrawable canvasBg = new GradientDrawable();
         canvasBg.setColor(p.bgConsole);

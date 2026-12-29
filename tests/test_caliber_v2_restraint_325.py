@@ -94,7 +94,7 @@ class CaliberV2Restraint325Tests(unittest.TestCase):
             "advancedSyncedContainer.setVisibility(View.GONE);",
             "Advanced ▸",
             "styleSwitch(allowMainSwitch, p);",
-            'pill.setText(p.dark ? "● " + text : text);',
+            'pill.setText(p.dark ? "● " + safe : safe);',
             "gd.setStroke(Math.max(1, dp(1)), p.border);",
             '"Shizuku Bound");\n            styleSecondaryButton(grantShizukuBtn, p);',
             '"Stop Agent Relay");\n            styleSecondaryButton(connectToggleBtn, p);',

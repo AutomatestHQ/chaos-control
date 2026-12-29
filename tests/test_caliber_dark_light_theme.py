@@ -334,25 +334,26 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 ma_p.write_text(bad_dismiss_ma, encoding="utf-8")
                 d_errs = gate.check_repo(root)
                 self.assertTrue(any("MainActivity dialog dismiss control gate failed" in e for e in d_errs), f"Dismiss bypass missed: {d_errs}")
-            # Single primary CTA + calm dark pill regressions fail closed on canonical palette.
+            # Single primary CTA + calm dark pill AST regressions fail closed on canonical palette.
             for bad_cta in (
-                orig_ma.replace(
-                    '"Shizuku Bound");\n            styleSecondaryButton(grantShizukuBtn, p);',
-                    '"Shizuku Bound");\n            stylePrimaryButton(grantShizukuBtn, p);',
-                ),
-                orig_ma.replace(
-                    '"Stop Agent Relay");\n            styleSecondaryButton(connectToggleBtn, p);',
-                    '"Stop Agent Relay");\n            stylePrimaryButton(connectToggleBtn, p);',
-                ),
+                orig_ma.replace('"Shizuku Not Running");\n            styleSecondaryButton(grantShizukuBtn, p);', '"Shizuku Not Running");\n            stylePrimaryButton(grantShizukuBtn, p);'),
+                orig_ma.replace('"Grant Shizuku");\n            stylePrimaryButton(grantShizukuBtn, p);', '"Grant Shizuku");\n            styleSecondaryButton(grantShizukuBtn, p);'),
+                orig_ma.replace('"Shizuku Bound");\n            styleSecondaryButton(grantShizukuBtn, p);', '"Shizuku Bound");\n            stylePrimaryButton(grantShizukuBtn, p);'),
+                orig_ma.replace('"Bind UID 2000");\n            stylePrimaryButton(grantShizukuBtn, p);', '"Bind UID 2000");\n            styleSecondaryButton(grantShizukuBtn, p);'),
+                orig_ma.replace('"Stop Agent Relay");\n            styleSecondaryButton(connectToggleBtn, p);', '"Stop Agent Relay");\n            stylePrimaryButton(connectToggleBtn, p);'),
+                orig_ma.replace('"Cancel / Stop");\n            styleSecondaryButton(connectToggleBtn, p);', '"Cancel / Stop");\n            stylePrimaryButton(connectToggleBtn, p);'),
+                orig_ma.replace('"Start Agent Relay");\n            stylePrimaryButton(connectToggleBtn, p);', '"Start Agent Relay");\n            styleSecondaryButton(connectToggleBtn, p);'),
+                orig_ma.replace("styleSecondaryButton(grantShizukuBtn, p);", "// styleSecondaryButton(grantShizukuBtn, p);", 1),
+                orig_ma.replace("if (p.dark) {\n            gd.setStroke(Math.max(1, dp(1)), p.border);", "if (!p.dark) {\n            gd.setStroke(Math.max(1, dp(1)), p.border);", 1),
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "", 1),
+                orig_ma.replace('pill.setText(p.dark ? "● " + safe : safe);', 'pill.setText("● " + safe);'),
+                orig_ma.replace("b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);", ""),
+                orig_ma.replace("b.setTypeface(Typeface.DEFAULT);", ""),
+                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);", "gd.setStroke(dp(1), p.btnSecondaryStroke);"),
             ):
                 self.assertNotEqual(bad_cta, orig_ma)
                 ma_p.write_text(bad_cta, encoding="utf-8")
-                self.assertTrue(any("single-primary-CTA" in e for e in gate.check_repo(root)))
-            ma_p.write_text(
-                orig_ma.replace("gd.setStroke(Math.max(1, dp(1)), p.border);", "", 1),
-                encoding="utf-8",
-            )
-            self.assertTrue(any("stylePill()" in e for e in gate.check_repo(root)))
+                self.assertTrue(any("single-primary-CTA/calm-pill" in e for e in gate.check_repo(root)), f"CTA/pill bypass missed: {bad_cta[:80]}")
             ma_p.write_text(orig_ma, encoding="utf-8")
 
             mr_p = root / "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java"
@@ -361,6 +362,10 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             self.assertTrue(any("LiveScreenMirrorActivity typography gate failed" in e for e in gate.check_repo(root)))
             mr_p.write_text(orig_mr.replace("canvasBg.setStroke(dp(1), p.border);", "canvasBg.setStroke(dp(1), p.accentPrimary);"), encoding="utf-8")
             self.assertTrue(any("LiveScreenMirrorActivity neutral framing gate failed" in e for e in gate.check_repo(root)))
+            mr_p.write_text(orig_mr.replace("pillBg.setStroke(Math.max(1, dp(1)), p.border);", ""), encoding="utf-8")
+            self.assertTrue(any("LiveScreenMirrorActivity calm pill gate failed" in e for e in gate.check_repo(root)))
+            mr_p.write_text(orig_mr.replace('telemetryPill.setText(p.dark ? "● " + cleanPill : cleanPill);', 'telemetryPill.setText(cleanPill);'), encoding="utf-8")
+            self.assertTrue(any("LiveScreenMirrorActivity calm pill gate failed" in e for e in gate.check_repo(root)))
             mr_p.write_text(orig_mr.replace("private static final int MAX_FRAME_B64_CHARS", "private final float density = 3f;\n    private static final int MAX_FRAME_B64_CHARS"), encoding="utf-8")
             self.assertTrue(any("LiveScreenMirrorActivity typography gate failed" in e for e in gate.check_repo(root)))
             mr_p.write_text(orig_mr, encoding="utf-8")
@@ -443,6 +448,15 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
             self.assertTrue(any("dark.accentPrimary/bgPage" in e for e in dark_errs))
             tp_p.write_text(orig_tp.replace("0xFFFFFFFF, 0xFFF8FAFC, 0xFFF8FAFC, 0xFFFFFFFF", "0xFFF2F7FC, 0xFFF8FAFC, 0xFFF8FAFC, 0xFFFFFFFF"), encoding="utf-8")
             self.assertTrue(any("F2F7FC" in e for e in gate.check_repo(root)))
+            tp_p.write_text(orig_tp.replace("0xF2FFFFFF, 0xFF0F172A, 0xFF526378,", "0xF2FFFFFF, 0xFF181D27, 0xFF526378,"), encoding="utf-8")
+            self.assertTrue(any("light().hudPillFg" in e for e in gate.check_repo(root)))
+            tp_p.write_text(orig_tp.replace("0xFF162033, 0xFF6EE7B7,", "0xFF064E3B, 0xFF6EE7B7,"), encoding="utf-8")
+            self.assertTrue(any("dark().pillOkBg" in e for e in gate.check_repo(root)))
+            st_p = root / "android-app/src/main/res/values/styles.xml"
+            orig_st = st_p.read_text(encoding="utf-8")
+            st_p.write_text(orig_st.replace('<item name="android:windowBackground">#FFFFFF</item>', '<item name="android:windowBackground">#F2F7FC</item>'), encoding="utf-8")
+            self.assertTrue(any("android:windowBackground" in e for e in gate.check_repo(root)))
+            st_p.write_text(orig_st, encoding="utf-8")
             tp_p.unlink()
             self.assertTrue(any("ThemePalette.java" in e for e in gate.check_repo(root)))
             tp_p.write_text(

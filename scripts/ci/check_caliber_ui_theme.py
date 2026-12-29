@@ -185,6 +185,10 @@ public final class CaliberThemeAstCheck {
                     ? ((AnnotatedTypeTree) t).getUnderlyingType()
                     : ((ParameterizedTypeTree) t).getType();
         }
+        if (t instanceof PrimitiveTypeTree) {
+            String pName = t.toString();
+            return simple.equals(pName) || qualified.equals(pName);
+        }
         String name = treeName(t);
         return simple.equals(name) || qualified.equals(name);
     }
@@ -376,7 +380,8 @@ public final class CaliberThemeAstCheck {
         return ("getContext".equals(mName) && argCount == 0)
                 || ("setTextColor".equals(mName) && argCount == 1)
                 || ("setTextSize".equals(mName) && argCount == 2)
-                || ("setTypeface".equals(mName) && argCount == 1);
+                || ("setTypeface".equals(mName) && argCount == 1)
+                || ("setPadding".equals(mName) && argCount == 4);
     }
 
     private static boolean isIncOrDec(Tree.Kind kind) {
@@ -2325,6 +2330,7 @@ public final class CaliberThemeAstCheck {
                 System.out.println("MAIN_TYPE_ERR:" + sanitizeMsg(cf.getMessage()));
                 System.out.println("MAIN_FRAME_ERR:" + sanitizeMsg(cf.getMessage()));
                 System.out.println("MAIN_DISMISS_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("MAIN_CTA_ERR:" + sanitizeMsg(cf.getMessage()));
             }
             if (mainCu != null) {
                 try {
@@ -2363,6 +2369,12 @@ public final class CaliberThemeAstCheck {
                 } catch (CheckFailure cf) {
                     System.out.println("MAIN_DISMISS_ERR:" + sanitizeMsg(cf.getMessage()));
                 }
+                try {
+                    verifyPrimaryCtaAndCalmPills(mainCu);
+                    System.out.println("MAIN_CTA_OK:1");
+                } catch (CheckFailure cf) {
+                    System.out.println("MAIN_CTA_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
             }
         }
         if (mirrorPath != null) {
@@ -2372,6 +2384,7 @@ public final class CaliberThemeAstCheck {
             } catch (CheckFailure cf) {
                 System.out.println("MIRROR_TYPE_ERR:" + sanitizeMsg(cf.getMessage()));
                 System.out.println("MIRROR_FRAME_ERR:" + sanitizeMsg(cf.getMessage()));
+                System.out.println("MIRROR_PILL_ERR:" + sanitizeMsg(cf.getMessage()));
             }
             if (mirrorCu != null) {
                 try {
@@ -2386,7 +2399,228 @@ public final class CaliberThemeAstCheck {
                 } catch (CheckFailure cf) {
                     System.out.println("MIRROR_FRAME_ERR:" + sanitizeMsg(cf.getMessage()));
                 }
+                try {
+                    verifyMirrorCalmPill(mirrorCu);
+                    System.out.println("MIRROR_PILL_OK:1");
+                } catch (CheckFailure cf) {
+                    System.out.println("MIRROR_PILL_ERR:" + sanitizeMsg(cf.getMessage()));
+                }
             }
+        }
+    }
+
+    private static String methodSimpleName(ExpressionTree sel) {
+        if (sel instanceof IdentifierTree) {
+            return ((IdentifierTree) sel).getName().toString();
+        }
+        if (sel instanceof MemberSelectTree) {
+            return ((MemberSelectTree) sel).getIdentifier().toString();
+        }
+        return null;
+    }
+
+    private static boolean isDotPrefixCond(ConditionalExpressionTree ce, String palVar) {
+        if (!isDarkFlagExpr(ce.getCondition(), palVar)) {
+            return false;
+        }
+        ExpressionTree te = unwrapParens(ce.getTrueExpression());
+        if (te instanceof BinaryTree && te.getKind() == Tree.Kind.PLUS) {
+            ExpressionTree left = unwrapParens(((BinaryTree) te).getLeftOperand());
+            return left instanceof LiteralTree && "● ".equals(((LiteralTree) left).getValue());
+        }
+        return false;
+    }
+
+    private static boolean isDarkBorderStrokeCall(StatementTree stmt, String palVar, String expectedRecv) {
+        if (!(stmt instanceof IfTree)) {
+            return false;
+        }
+        IfTree it = (IfTree) stmt;
+        if (!isDarkFlagExpr(it.getCondition(), palVar) || it.getElseStatement() != null) {
+            return false;
+        }
+        List<StatementTree> stmts = it.getThenStatement() instanceof BlockTree
+                ? new ArrayList<>(((BlockTree) it.getThenStatement()).getStatements())
+                : Collections.singletonList(it.getThenStatement());
+        for (StatementTree s : stmts) {
+            if (s instanceof ExpressionStatementTree) {
+                ExpressionTree e = unwrapParens(((ExpressionStatementTree) s).getExpression());
+                if (e instanceof MethodInvocationTree) {
+                    MethodInvocationTree mi = (MethodInvocationTree) e;
+                    if ("setStroke".equals(methodSimpleName(mi.getMethodSelect())) && mi.getArguments().size() == 2) {
+                        if (expectedRecv != null && mi.getMethodSelect() instanceof MemberSelectTree) {
+                            String recv = treeName(((MemberSelectTree) mi.getMethodSelect()).getExpression());
+                            if (!expectedRecv.equals(recv)) {
+                                continue;
+                            }
+                        }
+                        String w = mi.getArguments().get(0).toString().replaceAll("\\s+", "");
+                        String c = mi.getArguments().get(1).toString().replaceAll("\\s+", "");
+                        if ("Math.max(1,dp(1))".equals(w) && (palVar + ".border").equals(c)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void verifyPrimaryCtaAndCalmPills(CompilationUnitTree cu) {
+        ClassTree ct = findUniqueTopLevelClass(cu, "MainActivity");
+        MethodTree sp = findUniqueMethod(
+                ct,
+                "stylePill",
+                Arrays.asList(
+                        new String[]{"TextView", "android.widget.TextView"},
+                        new String[]{"String", "java.lang.String"},
+                        new String[]{"int", "int"},
+                        new String[]{"int", "int"},
+                        new String[]{"ThemePalette", "org.automatest.chaoscontrol.ThemePalette"}),
+                false);
+        String palName = sp.getParameters().get(4).getName().toString();
+        boolean[] spFlags = new boolean[3]; // [dotCond, darkStroke, outsideStroke]
+        new TreeScanner<Void, Boolean>() {
+            @Override
+            public Void visitIf(IfTree node, Boolean inDarkGuard) {
+                if (isDarkBorderStrokeCall(node, palName, "gd")) {
+                    spFlags[1] = true;
+                    return super.visitIf(node, true);
+                }
+                return super.visitIf(node, inDarkGuard);
+            }
+
+            @Override
+            public Void visitConditionalExpression(ConditionalExpressionTree node, Boolean inDarkGuard) {
+                if (isDotPrefixCond(node, palName)) {
+                    spFlags[0] = true;
+                }
+                return super.visitConditionalExpression(node, inDarkGuard);
+            }
+
+            @Override
+            public Void visitMethodInvocation(MethodInvocationTree node, Boolean inDarkGuard) {
+                if ("setStroke".equals(methodSimpleName(node.getMethodSelect())) && !Boolean.TRUE.equals(inDarkGuard)) {
+                    spFlags[2] = true;
+                }
+                return super.visitMethodInvocation(node, inDarkGuard);
+            }
+        }.scan(sp.getBody(), false);
+        if (!spFlags[0] || !spFlags[1] || spFlags[2]) {
+            throw new CheckFailure("MainActivity.stylePill() must guard p.border stroke and '● ' prefix with if (p.dark) / p.dark ?");
+        }
+
+        MethodTree rs = findUniqueMethod(ct, "refreshStatuses", List.of(), false);
+        Map<String, String> expected = Map.of(
+                "Shizuku Not Running", "styleSecondaryButton",
+                "Grant Shizuku", "stylePrimaryButton",
+                "Shizuku Bound", "styleSecondaryButton",
+                "Bind UID 2000", "stylePrimaryButton",
+                "Stop Agent Relay", "styleSecondaryButton",
+                "Cancel / Stop", "styleSecondaryButton",
+                "Start Agent Relay", "stylePrimaryButton");
+        Set<String> matched = new HashSet<>();
+        new TreeScanner<Void, Void>() {
+            private void checkBranch(StatementTree branch) {
+                if (branch == null || branch instanceof IfTree) {
+                    return;
+                }
+                String label = null;
+                Set<String> styles = new HashSet<>();
+                List<? extends StatementTree> stmts = branch instanceof BlockTree
+                        ? ((BlockTree) branch).getStatements()
+                        : Collections.singletonList(branch);
+                for (StatementTree s : stmts) {
+                    if (!(s instanceof ExpressionStatementTree)) continue;
+                    ExpressionTree e = unwrapParens(((ExpressionStatementTree) s).getExpression());
+                    if (!(e instanceof MethodInvocationTree)) continue;
+                    MethodInvocationTree mi = (MethodInvocationTree) e;
+                    String mn = methodSimpleName(mi.getMethodSelect());
+                    if ("setText".equals(mn) && mi.getArguments().size() == 1) {
+                        ExpressionTree arg = unwrapParens(mi.getArguments().get(0));
+                        if (arg instanceof LiteralTree && arg.getKind() == Tree.Kind.STRING_LITERAL) {
+                            label = (String) ((LiteralTree) arg).getValue();
+                        }
+                    } else if ("stylePrimaryButton".equals(mn) || "styleSecondaryButton".equals(mn)) {
+                        styles.add(mn);
+                    }
+                }
+                if (label != null && expected.containsKey(label)) {
+                    String want = expected.get(label);
+                    if (styles.size() == 1 && styles.contains(want)) {
+                        matched.add(label);
+                    } else {
+                        throw new CheckFailure("MainActivity.refreshStatuses() wrong CTA style for '" + label + "'");
+                    }
+                }
+            }
+
+            @Override
+            public Void visitIf(IfTree node, Void p) {
+                checkBranch(node.getThenStatement());
+                checkBranch(node.getElseStatement());
+                return super.visitIf(node, p);
+            }
+        }.scan(rs.getBody(), null);
+        if (matched.size() != expected.size()) {
+            Set<String> missing = new TreeSet<>(expected.keySet());
+            missing.removeAll(matched);
+            throw new CheckFailure("MainActivity.refreshStatuses() missing single-primary-CTA states: " + missing);
+        }
+
+        MethodTree pb = findUniqueMethod(
+                ct,
+                "stylePrimaryButton",
+                Arrays.asList(
+                        new String[]{"Button", "android.widget.Button"},
+                        new String[]{"ThemePalette", "org.automatest.chaoscontrol.ThemePalette"}),
+                false);
+        String pbTxt = pb.getBody().toString().replaceAll("\\s+", "").toLowerCase(java.util.Locale.ROOT);
+        if ((!pbTxt.contains("settextsize(typedvalue.complex_unit_sp,14f)")
+                && !pbTxt.contains("settextsize(typedvalue.complex_unit_sp,14.0f)"))
+                || !pbTxt.contains("settypeface(typeface.default_bold)")
+                || !pbTxt.contains("setpadding(dp(14),dp(10),dp(14),dp(10))")) {
+            throw new CheckFailure("MainActivity.stylePrimaryButton() must restore 14f bold typography and padding");
+        }
+        MethodTree sb = findUniqueMethod(
+                ct,
+                "styleSecondaryButton",
+                Arrays.asList(
+                        new String[]{"Button", "android.widget.Button"},
+                        new String[]{"ThemePalette", "org.automatest.chaoscontrol.ThemePalette"}),
+                false);
+        String sbTxt = sb.getBody().toString().replaceAll("\\s+", "").toLowerCase(java.util.Locale.ROOT);
+        if (!sbTxt.contains("settextsize(typedvalue.complex_unit_sp,12.5f)")
+                || !sbTxt.contains("settypeface(typeface.default)")
+                || !sbTxt.contains("setpadding(dp(12),dp(8),dp(12),dp(8))")
+                || !sbTxt.contains("setstroke(math.max(1,dp(1)),")) {
+            throw new CheckFailure("MainActivity.styleSecondaryButton() must restore 12.5f regular typography, padding, and min-1px stroke");
+        }
+    }
+
+    private static void verifyMirrorCalmPill(CompilationUnitTree cu) {
+        ClassTree ct = findUniqueTopLevelClass(cu, "LiveScreenMirrorActivity");
+        MethodTree mt = findUniqueMethod(ct, "applyTheme", List.of(), false);
+        boolean[] flags = new boolean[2]; // [darkStroke, dotCond]
+        new TreeScanner<Void, Void>() {
+            @Override
+            public Void visitIf(IfTree node, Void p) {
+                if (isDarkBorderStrokeCall(node, "p", "pillBg")) {
+                    flags[0] = true;
+                }
+                return super.visitIf(node, p);
+            }
+
+            @Override
+            public Void visitConditionalExpression(ConditionalExpressionTree node, Void p) {
+                if (isDotPrefixCond(node, "p")) {
+                    flags[1] = true;
+                }
+                return super.visitConditionalExpression(node, p);
+            }
+        }.scan(mt.getBody(), null);
+        if (!flags[0] || !flags[1]) {
+            throw new CheckFailure("LiveScreenMirrorActivity.applyTheme() must guard telemetryPill p.border stroke and '● ' prefix with p.dark");
         }
     }
 
@@ -2863,6 +3097,7 @@ def check_repo(repo_root: Path) -> list[str]:
                 "pillOkBg": ok_bg,
                 "pillWarnBg": warn_bg,
                 "pillErrBg": err_bg,
+                "hudPillFg": hud_fg,
                 "hudPillBgWorst": hud_bg_worst,
                 "hudLabelStroke": hud_st,
             }
@@ -2911,11 +3146,19 @@ def check_repo(repo_root: Path) -> list[str]:
                     errs.append(f"ThemePalette.java missing Caliber v2.0 token 0x{req}")
         dark_p = palettes.get("dark")
         if dark_p:
-            if dark_p["accentPrimary"] != "#E11D48":
-                errs.append(f"ThemePalette.dark().accentPrimary must be #E11D48, got {dark_p['accentPrimary']}")
-            for pk in ("pillOkBg", "pillWarnBg", "pillErrBg"):
-                if dark_p[pk] != "#162033":
-                    errs.append(f"ThemePalette.dark().{pk} must be calm neutral #162033, got {dark_p[pk]}")
+            for dk, exp in (
+                ("bgPage", "#0F172A"),
+                ("bgCard", "#162033"),
+                ("bgConsole", "#0F172A"),
+                ("textPrimary", "#FFFFFF"),
+                ("border", "#64748B"),
+                ("accentPrimary", "#E11D48"),
+                ("pillOkBg", "#162033"),
+                ("pillWarnBg", "#162033"),
+                ("pillErrBg", "#162033"),
+            ):
+                if dark_p[dk] != exp:
+                    errs.append(f"ThemePalette.dark().{dk} must be {exp}, got {dark_p[dk]}")
         light_p = palettes.get("light")
         if light_p:
             for lk, exp in (
@@ -2924,6 +3167,7 @@ def check_repo(repo_root: Path) -> list[str]:
                 ("bgCard", "#F8FAFC"),
                 ("textPrimary", "#0F172A"),
                 ("border", "#526378"),
+                ("hudPillFg", "#0F172A"),
             ):
                 if light_p[lk] != exp:
                     errs.append(f"ThemePalette.light().{lk} must be {exp}, got {light_p[lk]}")
@@ -2959,15 +3203,18 @@ def check_repo(repo_root: Path) -> list[str]:
             errs.append("guide_hud.py must set HUD_PILL_FG_LIGHT = '#181D27'")
 
     # DayNight XML checks
-    for rel, exp_tp, exp_ts in (
-        ("android-app/src/main/res/values/styles.xml", "#0F172A", "#475569"),
-        ("android-app/src/main/res/values-night/styles.xml", "#F2F5F8", "#94A3B8"),
+    for rel, exp_bg, exp_tp, exp_ts in (
+        ("android-app/src/main/res/values/styles.xml", "#FFFFFF", "#0F172A", "#475569"),
+        ("android-app/src/main/res/values-night/styles.xml", "#0F172A", "#F2F5F8", "#94A3B8"),
     ):
         sp = repo_root / rel
         if sp.is_file():
             root = ET.parse(sp).getroot()
             st = root.find("./style[@name='ChaosControlTheme']")
             items = {el.attrib["name"]: (el.text or "").strip() for el in (st.findall("item") if st is not None else [])}
+            for bk in ("android:windowBackground", "android:statusBarColor", "android:navigationBarColor"):
+                if items.get(bk) != exp_bg:
+                    errs.append(f"{rel}: {bk} != {exp_bg}")
             if items.get("android:textColorPrimary") != exp_tp:
                 errs.append(f"{rel}: android:textColorPrimary != {exp_tp}")
             if items.get("android:textColorSecondary") != exp_ts:
@@ -3053,42 +3300,9 @@ def check_repo(repo_root: Path) -> list[str]:
         if not ast_err and (ast_res.get("MAIN_DISMISS_ERR") or ast_res.get("MAIN_DISMISS_OK") != ["2"]):
             detail = "; ".join(ast_res.get("MAIN_DISMISS_ERR", [])) or "AST check did not confirm dialog dismiss controls"
             errs.append(f"MainActivity dialog dismiss control gate failed: {detail}")
-        # Single Primary CTA when connected/running + calm dark status pills (#162033 + hairline + dot).
-        def _method_slice(src: str, sig: str) -> str:
-            idx = src.find(sig)
-            if idx < 0:
-                return ""
-            brace = src.find("{", idx)
-            if brace < 0:
-                return ""
-            depth = 0
-            for pos in range(brace, len(src)):
-                ch = src[pos]
-                if ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return src[brace + 1 : pos]
-            return ""
-
-        rs_body = _method_slice(ma_txt, "private void refreshStatuses()")
-        for req_cta in (
-            '"Shizuku Not Running");\n            styleSecondaryButton(grantShizukuBtn, p);',
-            '"Grant Shizuku");\n            stylePrimaryButton(grantShizukuBtn, p);',
-            '"Shizuku Bound");\n            styleSecondaryButton(grantShizukuBtn, p);',
-            '"Bind UID 2000");\n            stylePrimaryButton(grantShizukuBtn, p);',
-            '"Stop Agent Relay");\n            styleSecondaryButton(connectToggleBtn, p);',
-            '"Cancel / Stop");\n            styleSecondaryButton(connectToggleBtn, p);',
-            '"Start Agent Relay");\n            stylePrimaryButton(connectToggleBtn, p);',
-        ):
-            norm_req = re.sub(r"\s+", " ", req_cta)
-            norm_body = re.sub(r"\s+", " ", rs_body)
-            if norm_req not in norm_body:
-                errs.append(f"MainActivity.refreshStatuses() missing single-primary-CTA styling: {norm_req}")
-        pill_body = re.sub(r"\s+", " ", _method_slice(ma_txt, "private void stylePill("))
-        if "gd.setStroke(Math.max(1, dp(1)), p.border);" not in pill_body or '"● "' not in pill_body:
-            errs.append("MainActivity.stylePill() must apply dark hairline stroke (p.border) and semantic dot")
+        if not ast_err and (ast_res.get("MAIN_CTA_ERR") or ast_res.get("MAIN_CTA_OK") != ["1"]):
+            detail = "; ".join(ast_res.get("MAIN_CTA_ERR", [])) or "AST check did not confirm single-primary-CTA/calm pills"
+            errs.append(f"MainActivity single-primary-CTA/calm-pill gate failed: {detail}")
         dark_pal = palettes.get("dark")
         if not ast_err and dark_pal and (
             _contrast(dark_pal["accentPrimary"], dark_pal["bgCard"]) < 3.0
@@ -3125,6 +3339,9 @@ def check_repo(repo_root: Path) -> list[str]:
         if ast_res.get("MIRROR_FRAME_ERR") or ast_res.get("MIRROR_FRAME_OK") != ["1"]:
             detail = "; ".join(ast_res.get("MIRROR_FRAME_ERR", [])) or "AST check did not confirm neutral framing"
             errs.append(f"LiveScreenMirrorActivity neutral framing gate failed: {detail}")
+        if ast_res.get("MIRROR_PILL_ERR") or ast_res.get("MIRROR_PILL_OK") != ["1"]:
+            detail = "; ".join(ast_res.get("MIRROR_PILL_ERR", [])) or "AST check did not confirm calm dark telemetry pill"
+            errs.append(f"LiveScreenMirrorActivity calm pill gate failed: {detail}")
 
     return errs
 
