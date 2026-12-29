@@ -21,6 +21,9 @@ TARGET_FILES: tuple[str, ...] = (
     "android-app/src/main/java/org/automatest/chaoscontrol/ThemePalette.java",
     "ios-companion-app/ChaosControlIOS/UI/Caliber/CaliberControlKit.swift",
     "desktop-agent/caliber_desktop_kit.py",
+    "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java",
+    "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java",
+    "desktop-agent/desktop_companion_ui.py",
 )
 
 COMPONENTS: tuple[str, ...] = (
@@ -484,6 +487,9 @@ def check_repo(repo_root: Path, *, run_javac: bool = True) -> list[str]:
     tp_rel = TARGET_FILES[2]
     swift_rel = TARGET_FILES[3]
     desk_rel = TARGET_FILES[4]
+    main_rel = TARGET_FILES[5]
+    mirror_rel = TARGET_FILES[6]
+    desk_ui_rel = TARGET_FILES[7]
 
     if motion_rel in texts:
         m_txt = texts[motion_rel]
@@ -534,6 +540,7 @@ def check_repo(repo_root: Path, *, run_javac: bool = True) -> list[str]:
             if f'"{state}"' not in s_txt:
                 errs.append(f"{swift_rel}: missing state {state}")
         for req in (
+            'appDisplayName: String = "Chaos Control"',
             "0x1E293B",
             "0xF1F5F9",
             "0x64748B",
@@ -574,6 +581,29 @@ def check_repo(repo_root: Path, *, run_javac: bool = True) -> list[str]:
             if req not in d_txt:
                 errs.append(f"{desk_rel}: missing required desktop token/marker {req!r}")
         _check_desktop_runtime(repo_root / desk_rel, errs)
+
+    # Live wiring checks: zero dead Caliber kit files in Android activities.
+    for live_rel in (main_rel, mirror_rel):
+        if live_rel in texts:
+            l_txt = texts[live_rel]
+            for req in ("CaliberComponentKit.spec(", "CaliberComponentKit.tokens(", "CaliberMotionSpec."):
+                if req not in l_txt:
+                    errs.append(f"{live_rel}: missing live Caliber invocation {req!r}")
+
+    # Desktop companion UI live wiring and Caliber v2.1 CSS/text hygiene checks.
+    if desk_ui_rel in texts:
+        du_txt = texts[desk_ui_rel]
+        for req in (
+            "import caliber_desktop_kit as caliber_kit",
+            "caliber_kit.build_desktop_component_spec(",
+            "caliber_kit.validate_desktop_surface(",
+            "caliber_kit.resolve_motion_duration_ms(",
+            "100svh",
+            "prefers-reduced-motion: reduce",
+            "FONT_VARIANT_NUMERIC",
+        ):
+            if req not in du_txt:
+                errs.append(f"{desk_ui_rel}: missing required Caliber v2.1 marker {req!r}")
 
     if run_javac and motion_rel in texts and kit_rel in texts and tp_rel in texts:
         _check_java_compile(repo_root, errs)

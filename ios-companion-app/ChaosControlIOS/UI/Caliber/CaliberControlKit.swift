@@ -13,6 +13,7 @@ import SwiftUI
 #endif
 
 public enum CaliberControlMeta {
+    public static let appDisplayName: String = "Chaos Control"
     public static let caliberVersion: String = "2.1"
     public static let dataGeometry: String = "caliber-v1"
     public static let rubberBandConstant: Double = 0.55
@@ -297,7 +298,7 @@ public enum CaliberControlKit {
         var bg: UInt32
         var fg: UInt32
         var border: UInt32 = t.borderHex
-        var borderWidth: Double = 1.0
+        let borderWidth: Double = 1.0
         var focusWidth: Double = 0.0
         var opacity: Double = 1.0
         var scale: Double = 1.0
@@ -511,7 +512,7 @@ public struct CaliberActionRow: View {
 
     private func primaryButton(spec: CaliberComponentSpec) -> some View {
         let buttonShape = RoundedRectangle(cornerRadius: spec.outerRadiusPt, style: .continuous)
-        Button(approveTitle, action: onApprove)
+        return Button(approveTitle, action: onApprove)
             .padding(.horizontal, spec.paddingPt)
             .frame(minWidth: spec.minTouchTargetPt, minHeight: spec.minTouchTargetPt)
             .background(Color(caliberHex: spec.bgHex))

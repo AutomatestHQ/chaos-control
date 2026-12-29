@@ -10,6 +10,7 @@ real ctypes-backed OS input injection across Linux (X11/XTest + xdotool fallback
 from __future__ import annotations
 
 import base64
+import collections
 import ctypes
 import ctypes.util
 import hashlib
@@ -37,6 +38,7 @@ _DEFAULT_IDLE_HEARTBEAT_S = 5.0
 _DEFAULT_SCROLL_STEPS = 3
 _MAX_PNG_DIMENSION = 16384
 _MAX_INJECT_TEXT_LEN = 4096
+_MAX_CAPTURE_TELEMETRY_RING = 256
 _SAFE_KEY_NAME_RE = re.compile(r"^[A-Za-z0-9_+]+$")
 _ENV_LOCK = threading.Lock()
 
@@ -365,7 +367,18 @@ class DesktopFrameCapturer:
         self.last_sent_ts: float = 0.0
         self.last_width: int = 0
         self.last_height: int = 0
+        self._capture_telemetry_ring: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=_MAX_CAPTURE_TELEMETRY_RING
+        )
         self._lock = threading.Lock()
+
+    def telemetry_summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "len": len(self._capture_telemetry_ring),
+                "maxlen": self._capture_telemetry_ring.maxlen,
+                "last": dict(self._capture_telemetry_ring[-1]) if self._capture_telemetry_ring else None,
+            }
 
     def reset_idle_state(self) -> None:
         with self._lock:
@@ -515,6 +528,14 @@ class DesktopFrameCapturer:
         try:
             raw, src_w, src_h, fmt, bpl, backend, hud_excl = self._capture_raw_os(display_id)
         except Exception as exc:
+            with self._lock:
+                self._capture_telemetry_ring.append({
+                    "ok": False,
+                    "idle_unchanged": False,
+                    "error_code": "FRAME_CAPTURE_FAILED",
+                    "display_id": display_id,
+                    "ts_ms": ts_ms,
+                })
             return {
                 "ok": False,
                 "error_code": "FRAME_CAPTURE_FAILED",
@@ -533,6 +554,16 @@ class DesktopFrameCapturer:
                 and self.last_sent_ts > 0.0
                 and (now_mono - self.last_sent_ts) < self.idle_heartbeat_s
             ):
+                self._capture_telemetry_ring.append({
+                    "ok": True,
+                    "idle_unchanged": True,
+                    "display_id": display_id,
+                    "backend": backend,
+                    "width": src_w,
+                    "height": src_h,
+                    "png_bytes": 0,
+                    "ts_ms": ts_ms,
+                })
                 return {
                     "ok": True,
                     "idle_unchanged": True,
@@ -556,6 +587,16 @@ class DesktopFrameCapturer:
         with self._lock:
             self.last_frame_sha256 = sha
             self.last_sent_ts = now_mono
+            self._capture_telemetry_ring.append({
+                "ok": True,
+                "idle_unchanged": False,
+                "display_id": display_id,
+                "backend": backend,
+                "width": out_w,
+                "height": out_h,
+                "png_bytes": len(png_bytes),
+                "ts_ms": ts_ms,
+            })
         return {
             "ok": True,
             "frame_b64": base64.b64encode(png_bytes).decode("ascii"),

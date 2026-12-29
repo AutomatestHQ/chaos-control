@@ -142,6 +142,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private boolean liveDesktopPaired = false;
     private String liveDesktopNickname = "";
     private String liveDesktopPlatform = "";
+    private String lastRenderedFleetSignature = "";
     private boolean liveDesktopOnline = false;
     private boolean liveDesktopDisconnectedByUser = false;
     private long liveDesktopLastSeenMs = 0L;
@@ -321,6 +322,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             String next = ThemePalette.nextMode(cfg.themeMode());
             cfg.setThemeMode(next);
             applyThemeInPlace();
+            applyMotionPulse(themeBtn, CaliberMotionSpec.opticalIconSwap(isReducedMotionEnabled()));
             ChaosGuideOverlayManager.get(this).refreshTheme();
         });
 
@@ -389,6 +391,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         allowMainSwitch.setText("Allow Main Screen (Display 0) control (keep OFF for background-only)");
         allowMainSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         allowMainSwitch.setChecked(cfg.allowMainDisplay());
+        allowMainSwitch.setMinimumHeight(dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP));
         allowMainSwitch.setPadding(0, dp(8), 0, dp(8));
         card2.addView(allowMainSwitch);
 
@@ -396,6 +399,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         keepScreenAwakeSwitch.setText("Keep screen awake during active remote session");
         keepScreenAwakeSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         keepScreenAwakeSwitch.setChecked(cfg.keepScreenAwakeDuringSession());
+        keepScreenAwakeSwitch.setMinimumHeight(dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP));
         keepScreenAwakeSwitch.setPadding(0, dp(4), 0, dp(8));
         keepScreenAwakeSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             ChaosConfigStore.get(this).setKeepScreenAwakeDuringSession(isChecked);
@@ -414,6 +418,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         wakeScreenForSessionSwitch.setText("Wake sleeping screen for active session & restore sleep");
         wakeScreenForSessionSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         wakeScreenForSessionSwitch.setChecked(cfg.wakeScreenForSession());
+        wakeScreenForSessionSwitch.setMinimumHeight(dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP));
         wakeScreenForSessionSwitch.setPadding(0, dp(2), 0, dp(8));
         wakeScreenForSessionSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             ChaosConfigStore.get(this).setWakeScreenForSession(isChecked);
@@ -630,6 +635,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         consoleView = new TextView(this);
         consoleView.setTypeface(Typeface.MONOSPACE);
         consoleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        consoleView.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
         consoleView.setTextIsSelectable(true);
         int cPad = dp(12);
         consoleView.setPadding(cPad, cPad, cPad, cPad);
@@ -648,6 +654,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         pauseSwitch.setText("Pause automation (also available as Quick Settings tile)");
         pauseSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         pauseSwitch.setChecked(cfg.isPaused());
+        pauseSwitch.setMinimumHeight(dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP));
         pauseSwitch.setPadding(0, dp(6), 0, dp(6));
         pauseSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (updatingPauseUi) {
@@ -738,6 +745,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         traceView = new TextView(this);
         traceView.setTypeface(Typeface.MONOSPACE);
         traceView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        traceView.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
         traceView.setTextIsSelectable(true);
         traceView.setPadding(cPad, cPad, cPad, cPad);
         LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
@@ -956,7 +964,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     hasServerSnapshot = false;
                     renderConnectedDevicesUi();
                     if (userInitiated) {
-                        Toast.makeText(this, "Offline — showing local phone status", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "Offline - showing local phone status", Toast.LENGTH_SHORT).show();
                     }
                 });
             }
@@ -1122,12 +1130,24 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (fleetPeersContainer == null || fleetConnectionsView == null) return;
         fleetPeersContainer.removeAllViews();
         final CaliberComponentKit.Tokens caliberTokens = CaliberComponentKit.tokens(p.dark);
+        final CaliberComponentKit.ComponentSpec peerCardSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_CARD_SURFACE,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
         final int fittsMinPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+        final boolean reduced = isReducedMotionEnabled();
         final int animMs = CaliberMotionSpec.frequencyZeroGate(
-                CaliberMotionSpec.MotionContext.PANEL_REVEAL,
-                android.provider.Settings.Global.getFloat(
-                        getContentResolver(),
-                        android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f);
+                CaliberMotionSpec.MotionContext.PANEL_REVEAL, reduced);
+        StringBuilder sigBuilder = new StringBuilder();
+        for (int i = 0; i < liveFleetPeers.length(); i++) {
+            JSONObject pObj = liveFleetPeers.optJSONObject(i);
+            if (pObj == null) continue;
+            if (sigBuilder.length() > 0) sigBuilder.append('|');
+            sigBuilder.append(pObj.optString("device_id", "")).append(':').append(pObj.optString("slot", ""));
+        }
+        final String fleetSig = sigBuilder.toString();
+        final boolean fleetMembershipChanged = !fleetSig.equals(lastRenderedFleetSignature);
+        lastRenderedFleetSignature = fleetSig;
         for (int i = 0; i < liveFleetPeers.length(); i++) {
             JSONObject peer = liveFleetPeers.optJSONObject(i);
             if (peer == null) continue;
@@ -1148,7 +1168,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             blp.topMargin = dp(8);
             box.setLayoutParams(blp);
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(caliberTokens.bgL1Card);
+            bg.setColor(peerCardSpec.bgArgb);
             bg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
             bg.setStroke(dp(1), hairlineBorder(p));
             box.setBackground(bg);
@@ -1188,7 +1208,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             styleSecondaryButton(mirrorBtn, p);
             mirrorBtn.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-            mirrorBtn.setOnClickListener(v -> launchLiveScreenMirror(devId, nick, plat, transport));
+            mirrorBtn.setOnClickListener(v -> {
+                applyMotionPulse(mirrorBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
+                launchLiveScreenMirror(devId, nick, plat, transport);
+            });
 
             actions.addView(mirrorBtn);
             box.addView(actions);
@@ -1217,9 +1240,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             mgmt.addView(discBtn);
             box.addView(mgmt);
 
-            if (animMs > 0) {
-                box.setAlpha(0.92f);
-                box.animate().alpha(1f).setDuration(animMs).start();
+            if (animMs > 0 && fleetMembershipChanged) {
+                applyMotionPulse(box, CaliberMotionSpec.resolveTiming(
+                        CaliberMotionSpec.MotionContext.PANEL_REVEAL, reduced));
             }
             fleetPeersContainer.addView(box);
         }
@@ -1246,6 +1269,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void launchLiveScreenMirror(String deviceId, String nickname, String platform, String transport) {
+        applyMotionPulse(fleetPeersContainer, CaliberMotionSpec.sharedElementMorph(isReducedMotionEnabled()));
         Intent i = new Intent(this, LiveScreenMirrorActivity.class);
         i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_DEVICE_ID, deviceId);
         i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_NICKNAME, nickname);
@@ -1701,11 +1725,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         String url = cfg.wsUrl().trim();
         String sec = cfg.secretHex().trim();
         if (!ChaosConfigStore.isValidRelayWsUrl(url)) {
-            Toast.makeText(this, "Relay WebSocket URL not configured — import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Relay WebSocket URL not configured: import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
             return;
         }
         if (!ChaosConfigStore.isValidRelaySecretHex(sec)) {
-            Toast.makeText(this, "Pairing Secret not configured — import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Pairing Secret not configured: import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
             return;
         }
         cfg.updateConnection(url, sec, allowMainSwitch.isChecked());
@@ -1891,6 +1915,31 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private void applyThemeInPlace() {
         ThemePalette p = currentPalette();
+        CaliberComponentKit.Tokens caliberTokens = CaliberComponentKit.tokens(p.dark);
+        CaliberComponentKit.ComponentSpec cardSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_CARD_SURFACE,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
+        CaliberComponentKit.ComponentSpec insetSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_DISCLOSURE_PANEL,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
+        CaliberComponentKit.ComponentSpec metricSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_METRIC_TILE,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
+        boolean reduced = isReducedMotionEnabled();
+        CaliberMotionSpec.MotionTiming confirmTiming = CaliberMotionSpec.confirmPulse(reduced);
+        if (!CaliberComponentKit.validateSurface(
+                CaliberMotionSpec.MAX_PRIMARY_CTA_PER_SURFACE,
+                false,
+                true,
+                true,
+                CaliberMotionSpec.ANDROID_FITTS_MIN_DP,
+                confirmTiming.ackMs,
+                confirmTiming.durationMs)) {
+            ShizukuBridgeManager.get(this).appendLog("Caliber v2.1 surface validation failed");
+        }
         if (themeBtn != null) {
             String mode = ChaosConfigStore.get(this).themeMode();
             themeBtn.setText(ThemePalette.modeLabel(mode));
@@ -1899,7 +1948,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         Window w = getWindow();
         if (w != null) {
-            applyLegacySystemBarColors(w, p.bgPage);
+            applyLegacySystemBarColors(w, caliberTokens.bgL0Page);
             WindowInsetsController insetsController = w.getInsetsController();
             if (insetsController != null) {
                 int lightBarsMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -1907,31 +1956,38 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 insetsController.setSystemBarsAppearance(p.dark ? 0 : lightBarsMask, lightBarsMask);
             }
         }
-        rootScroll.setBackgroundColor(p.bgPage);
+        rootScroll.setBackgroundColor(caliberTokens.bgL0Page);
         int hairline = hairlineBorder(p);
+        int cardRadiusPx = dp(CaliberMotionSpec.concentricOuterRadiusDp(6, 8));
+        int insetRadiusPx = dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6));
         for (LinearLayout card : cards) {
             GradientDrawable gd = new GradientDrawable();
-            gd.setColor(p.bgCard);
-            gd.setCornerRadius(dp(14));
+            gd.setColor(cardSpec.bgArgb);
+            gd.setCornerRadius(cardRadiusPx);
             gd.setStroke(dp(1), hairline);
             card.setBackground(gd);
         }
         for (LinearLayout box : insetBoxes) {
             GradientDrawable gd = new GradientDrawable();
             gd.setColor(p.bgInput);
-            gd.setCornerRadius(dp(10));
+            gd.setCornerRadius(insetRadiusPx);
             gd.setStroke(dp(1), hairline);
             box.setBackground(gd);
         }
-        for (TextView tv : primaryTexts) tv.setTextColor(p.textPrimary);
-        for (TextView tv : secondaryTexts) tv.setTextColor(p.textSecondary);
-        for (Button pb : primaryButtons) stylePrimaryButton(pb, p);
+        for (TextView tv : primaryTexts) tv.setTextColor(caliberTokens.textPrimary);
+        for (TextView tv : secondaryTexts) tv.setTextColor(caliberTokens.textSecondary);
+        int fittsMinPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+        for (Button pb : primaryButtons) {
+            stylePrimaryButton(pb, p);
+            pb.setMinimumHeight(fittsMinPx);
+        }
         for (Button sb : secondaryButtons) styleSecondaryButton(sb, p);
         if (allowMainSwitch != null) styleSwitch(allowMainSwitch, p);
         if (keepScreenAwakeSwitch != null) styleSwitch(keepScreenAwakeSwitch, p);
         if (wakeScreenForSessionSwitch != null) styleSwitch(wakeScreenForSessionSwitch, p);
         if (pauseSwitch != null) styleSwitch(pauseSwitch, p);
         if (advancedToggleView != null) {
+            advancedToggleView.setMinHeight(dp(insetSpec.minTouchTargetDp));
             int rippleColor = withAlpha(p.textPrimary, p.dark ? 0x33 : 0x1F);
             GradientDrawable mask = new GradientDrawable();
             mask.setColor(0xFFFFFFFF);
@@ -1943,19 +1999,47 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         GradientDrawable conBg = new GradientDrawable();
         conBg.setColor(p.bgConsole);
-        conBg.setCornerRadius(dp(10));
+        conBg.setCornerRadius(insetRadiusPx);
         conBg.setStroke(dp(1), hairline);
         consoleView.setBackground(conBg);
         consoleView.setTextColor(p.consoleFg);
+        consoleView.setFontFeatureSettings(metricSpec.fontFeatureSettings);
         if (traceView != null) {
             GradientDrawable trBg = new GradientDrawable();
             trBg.setColor(p.bgConsole);
-            trBg.setCornerRadius(dp(10));
+            trBg.setCornerRadius(insetRadiusPx);
             trBg.setStroke(dp(1), hairline);
             traceView.setBackground(trBg);
             traceView.setTextColor(p.consoleFg);
+            traceView.setFontFeatureSettings(metricSpec.fontFeatureSettings);
         }
         refreshStatuses();
+    }
+
+    private boolean isReducedMotionEnabled() {
+        try {
+            return Settings.Global.getFloat(
+                    getContentResolver(),
+                    Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void applyMotionPulse(View view, CaliberMotionSpec.MotionTiming timing) {
+        if (view == null || timing == null || !timing.isValid() || timing.durationMs <= 0) {
+            return;
+        }
+        view.animate().cancel();
+        view.setAlpha((float) timing.startAlpha);
+        view.setScaleX((float) timing.startScale);
+        view.setScaleY((float) timing.startScale);
+        view.animate()
+                .alpha((float) timing.endAlpha)
+                .scaleX((float) timing.endScale)
+                .scaleY((float) timing.endScale)
+                .setDuration(timing.durationMs)
+                .start();
     }
 
     private int currentSystemNightMode() {
@@ -1973,13 +2057,17 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private LinearLayout makeCard() {
+        CaliberComponentKit.ComponentSpec cardSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_CARD_SURFACE,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                currentPalette().dark);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(16);
+        int pad = dp(cardSpec.paddingDp);
         card.setPadding(pad, pad, pad, pad);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(14);
+        lp.topMargin = dp(cardSpec.paddingDp);
         card.setLayoutParams(lp);
         cards.add(card);
         return card;
@@ -2027,9 +2115,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private void stylePill(TextView pill, String text, int bg, int fg, ThemePalette p) {
         if (pill == null || p == null) return;
+        CaliberComponentKit.ComponentSpec pillSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_CALM_PILL,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
         String safe = text == null ? "" : text;
         pill.setText(p.dark ? "● " + safe : safe);
         pill.setTextColor(fg);
+        pill.setAlpha((float) pillSpec.opacity);
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bg);
         if (p.dark) {
@@ -2126,6 +2219,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         b.setAllCaps(false);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setMinimumHeight(dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP));
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
         primaryButtons.add(b);
         stylePrimaryButton(b, currentPalette());
@@ -2157,14 +2251,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void styleSecondaryButton(Button b, ThemePalette p) {
+        CaliberComponentKit.ComponentSpec btnSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_ACTION_BUTTON,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(p.btnSecondaryBg);
         gd.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);
         b.setTextColor(p.btnSecondaryFg);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         b.setTypeface(Typeface.DEFAULT);
+        b.setMinimumHeight(dp(btnSpec.minTouchTargetDp));
         b.setPadding(dp(12), dp(8), dp(12), dp(8));
-        gd.setCornerRadius(dp(10));
+        gd.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
         b.setBackground(gd);
     }
 

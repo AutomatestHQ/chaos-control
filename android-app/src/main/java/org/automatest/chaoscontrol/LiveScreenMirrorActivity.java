@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 import android.util.TypedValue;
@@ -218,6 +219,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         telemetryPill.setText("0 fps • " + transportLabel + " • 0ms");
         telemetryPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         telemetryPill.setTypeface(Typeface.DEFAULT_BOLD);
+        telemetryPill.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
         telemetryPill.setPadding(dp(10), dp(4), dp(10), dp(4));
 
         header.addView(titleView);
@@ -251,6 +253,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         modeToggleBtn = makeToolButton("Touch", fittsMinPx, v -> {
             trackpadMode = !trackpadMode;
             modeToggleBtn.setText(trackpadMode ? "Trackpad" : "Touch");
+            applyMotionPulse(modeToggleBtn, CaliberMotionSpec.opticalIconSwap(isReducedMotionEnabled()));
             statusBannerView.setText(trackpadMode
                     ? "Trackpad mode active: drag moves pointer, tap clicks."
                     : "Direct touch mode active: tap or drag on canvas.");
@@ -258,6 +261,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         displaySwitchBtn = makeToolButton("Display 0", fittsMinPx, v -> {
             activeDisplayIndex = activeDisplayIndex == 0 ? 1 : 0;
             displaySwitchBtn.setText("Display " + activeDisplayIndex);
+            applyMotionPulse(displaySwitchBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
             sendStreamStart();
         });
         Button rightClickBtn = makeToolButton("R-Click", fittsMinPx, v ->
@@ -317,6 +321,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         stopReleaseBtn.setMinimumHeight(fittsMinPx);
         stopReleaseBtn.setPadding(dp(14), dp(11), dp(14), dp(11));
         stopReleaseBtn.setOnClickListener(v -> {
+            applyMotionPulse(stopReleaseBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
             sendStreamStop(true);
             finish();
         });
@@ -776,6 +781,37 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private void applyTheme() {
         ThemePalette p = currentPalette();
         CaliberComponentKit.Tokens tokens = CaliberComponentKit.tokens(p.dark);
+        CaliberComponentKit.ComponentSpec actionSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_ACTION_BUTTON,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
+        CaliberComponentKit.ComponentSpec pillSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_CALM_PILL,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
+        CaliberComponentKit.ComponentSpec cardSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_CARD_SURFACE,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
+        CaliberComponentKit.ComponentSpec statusSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_STATUS_INDICATOR,
+                CaliberComponentKit.ComponentState.DEFAULT,
+                p.dark);
+        boolean reduced = isReducedMotionEnabled();
+        int settleMs = CaliberMotionSpec.frequencyZeroGate(
+                CaliberMotionSpec.MotionContext.APPROVAL_LEASE, reduced);
+        if (!CaliberComponentKit.validateSurface(
+                CaliberMotionSpec.MAX_PRIMARY_CTA_PER_SURFACE,
+                true,
+                false,
+                true,
+                actionSpec.minTouchTargetDp,
+                0,
+                settleMs)) {
+            Log.w(LOG_TAG, "Caliber v2.1 surface validation failed");
+        }
+        int fittsMinPx = dp(actionSpec.minTouchTargetDp);
+
         rootLayout.setBackgroundColor(tokens.bgL0Page);
         titleView.setTextColor(tokens.textPrimary);
         statusBannerView.setTextColor(tokens.textSecondary);
@@ -788,6 +824,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         pillBg.setCornerRadius(dp(999));
         telemetryPill.setBackground(pillBg);
         telemetryPill.setTextColor(p.pillOkFg);
+        telemetryPill.setFontFeatureSettings(statusSpec.fontFeatureSettings);
+        telemetryPill.setAlpha((float) pillSpec.opacity);
         CharSequence rawPill = telemetryPill.getText();
         String pillTxt = rawPill == null ? "" : rawPill.toString();
         String cleanPill = pillTxt.startsWith("● ") ? pillTxt.substring(2) : pillTxt;
@@ -799,23 +837,52 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         canvasBg.setStroke(dp(1), p.border);
         frameView.setBackground(canvasBg);
 
+        int toolCornerPx = dp(CaliberMotionSpec.concentricOuterRadiusDp(2, 6));
         for (Button b : neutralButtons) {
             GradientDrawable nb = new GradientDrawable();
             nb.setColor(p.btnSecondaryBg);
-            nb.setCornerRadius(dp(8));
+            nb.setCornerRadius(toolCornerPx);
             nb.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);
+            b.setMinimumHeight(fittsMinPx);
             b.setBackground(nb);
             b.setTextColor(p.btnSecondaryFg);
         }
 
         GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setColor(tokens.primaryCta);
-        btnBg.setCornerRadius(dp(11));
+        btnBg.setColor(actionSpec.bgArgb);
+        btnBg.setCornerRadius(dp(Math.max(11, cardSpec.innerRadiusDp)));
         if (p.dark) {
             btnBg.setStroke(Math.max(1, dp(1)), p.border);
         }
+        stopReleaseBtn.setMinimumHeight(fittsMinPx);
         stopReleaseBtn.setBackground(btnBg);
-        stopReleaseBtn.setTextColor(tokens.onPrimaryCta);
+        stopReleaseBtn.setTextColor(actionSpec.fgArgb);
+    }
+
+    private boolean isReducedMotionEnabled() {
+        try {
+            return Settings.Global.getFloat(
+                    getContentResolver(),
+                    Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void applyMotionPulse(View view, CaliberMotionSpec.MotionTiming timing) {
+        if (view == null || timing == null || !timing.isValid() || timing.durationMs <= 0) {
+            return;
+        }
+        view.animate().cancel();
+        view.setAlpha((float) timing.startAlpha);
+        view.setScaleX((float) timing.startScale);
+        view.setScaleY((float) timing.startScale);
+        view.animate()
+                .alpha((float) timing.endAlpha)
+                .scaleX((float) timing.endScale)
+                .scaleY((float) timing.endScale)
+                .setDuration(timing.durationMs)
+                .start();
     }
 
     private void showE2eeError(String message) {

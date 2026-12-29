@@ -97,7 +97,10 @@ class CaliberDarkLightThemeE2Tests(unittest.TestCase):
                 "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java",
                 "android-app/src/main/res/values/styles.xml",
                 "android-app/src/main/res/values-night/styles.xml",
+                "android-app/src/main/res/values/strings.xml",
                 "desktop-agent/guide_hud.py",
+                "desktop-agent/desktop_companion_ui.py",
+                "desktop-agent/caliber_desktop_kit.py",
                 "docs/brand/bridge-architecture.svg",
                 "docs/brand/lockup-dark.svg",
             ):
