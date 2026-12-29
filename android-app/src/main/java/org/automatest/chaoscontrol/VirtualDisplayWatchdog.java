@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Detached client-death watchdog for off-screen VirtualDisplays (#150, Android-Dex #220).
@@ -272,6 +273,91 @@ public final class VirtualDisplayWatchdog {
                 }
                 return new Evaluation(Decision.EXPIRED_RELAUNCH_REQUIRED, expId, lastLaunchedTarget);
             }
+        }
+
+        private static final Pattern ANSI_ESC_RE = Pattern.compile(
+                "\\u001B\\][^\\u0007\\u001B]*(?:\\u0007|\\u001B\\\\)"
+                        + "|\\u001B[PX^_][^\\u001B]*\\u001B\\\\"
+                        + "|(?:\\u001B\\[|\\u009B)[0-?]*[ -/]*[@-~]"
+                        + "|\\u001B[@-Z\\\\-_]"
+        );
+
+        private static String sanitizeDiagnosticText(String raw, int maxCodePoints) {
+            if (raw == null || maxCodePoints <= 0) {
+                return "";
+            }
+            // Strip ANSI OSC/DCS/SOS/PM/APC/CSI/C1/2-byte ESC sequences before char scrubbing.
+            String noAnsi = ANSI_ESC_RE.matcher(raw).replaceAll("");
+            StringBuilder out = new StringBuilder();
+            int count = 0;
+            int idx = 0;
+            int len = noAnsi.length();
+            boolean prevSpace = false;
+            while (idx < len && count < maxCodePoints) {
+                int cp = noAnsi.codePointAt(idx);
+                idx += Character.charCount(cp);
+                int type = Character.getType(cp);
+                if (Character.isISOControl(cp)
+                        || type == Character.LINE_SEPARATOR
+                        || type == Character.PARAGRAPH_SEPARATOR) {
+                    if (!prevSpace && count > 0) {
+                        out.append(' ');
+                        count++;
+                        prevSpace = true;
+                    }
+                } else if (type == Character.FORMAT || type == Character.SURROGATE) {
+                    continue;
+                } else {
+                    out.appendCodePoint(cp);
+                    count++;
+                    prevSpace = Character.isWhitespace(cp);
+                }
+            }
+            String clean = out.toString().trim();
+            while (clean.endsWith(".")) {
+                clean = clean.substring(0, clean.length() - 1).trim();
+            }
+            return clean;
+        }
+
+        public static String formatRecoveryMessage(
+                int expiredDisplayId,
+                String safeLastPackage,
+                boolean autoRelaunchAttempted,
+                boolean hasActiveSiblingDisplay,
+                String causeDetail
+        ) {
+            String dispSuffix = expiredDisplayId > 0 ? " " + expiredDisplayId : "";
+            String cleanPkg = sanitizeDiagnosticText(safeLastPackage, 160);
+            String pkgHint = cleanPkg.isEmpty() ? "" : " for '" + cleanPkg + "'";
+            StringBuilder msg = new StringBuilder();
+            if (hasActiveSiblingDisplay) {
+                msg.append("Requested background display").append(dispSuffix)
+                        .append(" is missing or expired (another background display is active; refusing auto_relaunch)");
+            } else if (autoRelaunchAttempted) {
+                msg.append("Background display").append(dispSuffix)
+                        .append(" expired and auto_relaunch failed");
+            } else {
+                msg.append("Background display").append(dispSuffix)
+                        .append(" expired or is missing");
+            }
+            String cleanCause = sanitizeDiagnosticText(causeDetail, 200);
+            if (!cleanCause.isEmpty()) {
+                msg.append(" (").append(cleanCause).append(")");
+            }
+            if (hasActiveSiblingDisplay) {
+                msg.append(". Recovery: re-launch with cmd='launch'").append(pkgHint)
+                        .append(" or pass the active display_id.");
+            } else if (autoRelaunchAttempted) {
+                msg.append(". Recovery: re-launch explicitly with cmd='launch'").append(pkgHint)
+                        .append(" (ensure the target is not blocked by owner policy or already foreground on display 0).");
+            } else if (!cleanPkg.isEmpty()) {
+                msg.append(". Recovery: re-launch with cmd='launch'").append(pkgHint)
+                        .append(" or retry with auto_relaunch=true (outside Phase 0 INVESTIGATE).");
+            } else {
+                msg.append(". Recovery: re-launch with cmd='launch' first.");
+            }
+            return msg.toString();
         }
     }
 }

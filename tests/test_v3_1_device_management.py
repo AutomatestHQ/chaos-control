@@ -1112,10 +1112,15 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
             "remote_disconnect",
             "Disconnected from mobile device manager.",
             "reconnectState",
+            "consumeAuthedSessionDurationMs",
+            "nextAttemptAfterSession",
+            "computeReconnectBackoffMs",
             "&reconnect=1",
             "stopSelf(plan.stopStartId)",
         ):
             self.assertIn(required_svc_token, relay_svc_java)
+        loop_try_body = relay_svc_java.split("long authedSessionMs = 0L;")[1].split("finally {")[0]
+        self.assertNotIn("attempt = 0", loop_try_body)
 
         # 5. Verify CWE-798 Zero-PII gate passes across entire repo
         self.assertEqual(check_zero_pii.audit_repository(REPO_ROOT), [])
@@ -1219,6 +1224,71 @@ public class ReconnectAndSwipeHarness {
         ok(sm2d1.shouldStartLoop, "sm2 start");
         ok(sm2.onStopEverything().shouldProceed, "sm2 stop");
         ok(!sm2.onLoopThreadCreated(new Thread("late"), sm2d1.loopGen), "late loop thread blocked");
+
+        // 6b. Bounded reconnect backoff + cap jitter + auth-gated session reset + overflow/NaN guards (#327)
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(4, 5_000L), 0, "stable session resets attempt");
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(4, 4_999L), 5, "short session increments attempt");
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(-5, 100L), 1, "negative attempt normalizes to 1");
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(Integer.MAX_VALUE, 100L), Integer.MAX_VALUE, "attempt saturates");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(0, 0.0d), 1_000L, "attempt 0 min backoff");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(0, 1.0d), 1_250L, "attempt 0 max jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(1, 0.0d), 2_000L, "attempt 1 base backoff");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(3, 1.0d), 10_000L, "attempt 3 max jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 0.0d), 22_500L, "attempt 5 downward jitter floor");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 0.5d), 26_250L, "attempt 5 mid jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 1.0d), 30_000L, "attempt 5 capped at 30s");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MAX_VALUE, 0.0d), 22_500L, "max int floor jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MAX_VALUE, 1.0d), 30_000L, "max int capped");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MIN_VALUE, 0.0d), 1_000L, "min int clamped safely");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, Double.NaN), 4_000L, "NaN jitter defaults to 0");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, Double.POSITIVE_INFINITY), 4_000L, "Inf jitter defaults to 0");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, -1.0d), 4_000L, "negative jitter clamped to 0");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, 9.0d), 5_000L, "oversized jitter clamped to 1");
+        // Auth-gated session duration: unauthed slow connect (>5s) must return 0L and NOT reset attempt
+        RelayReconnectStateMachine smDur = new RelayReconnectStateMachine();
+        RelayReconnectStateMachine.StartDecision sdDur = smDur.onActionStart(true, 7);
+        Thread tDur = new Thread("tDur");
+        ok(smDur.onLoopThreadCreated(tDur, sdDur.loopGen), "register tDur");
+        Object sDur = new Object();
+        ok(smDur.onSocketCreated(tDur, sDur), "sDur created");
+        eq(smDur.consumeAuthedSessionDurationMs(sDur, 12_000_000_000L), 0L, "unauthed timeout returns 0ms");
+        smDur.onAuthed(sDur, sdDur.explicitReconnectGen, -1_000_000_000L);
+        eq(smDur.consumeAuthedSessionDurationMs(new Object(), 10_000_000_000L), 0L, "stale socket returns 0ms");
+        eq(smDur.consumeAuthedSessionDurationMs(sDur, -400_000_000L), 600L, "short authed session reports 600ms");
+        eq(smDur.consumeAuthedSessionDurationMs(sDur, 10_000_000_000L), 0L, "double consume returns 0ms");
+        smDur.onAuthed(sDur, sdDur.explicitReconnectGen, 1_000_000_000L);
+        eq(smDur.consumeAuthedSessionDurationMs(sDur, 6_000_000_000L), 5_000L, "stable authed session reports 5000ms");
+        smDur.onAuthed(sDur, sdDur.explicitReconnectGen, 1_000_000_000L);
+        smDur.onLoopIterationExit(sDur);
+        eq(smDur.consumeAuthedSessionDurationMs(sDur, 10_000_000_000L), 0L, "loop exit clears authed timestamp");
+        // Wrap-around across Long.MAX_VALUE -> Long.MIN_VALUE and null/lifecycle clears
+        Object sWrap = new Object();
+        ok(smDur.onSocketCreated(tDur, sWrap), "sWrap created");
+        smDur.onAuthed(sWrap, sdDur.explicitReconnectGen, Long.MAX_VALUE - 1_000_000_000L);
+        eq(smDur.consumeAuthedSessionDurationMs(sWrap, Long.MIN_VALUE + 4_000_000_000L), 5_000L, "nanoTime wrap-safe 5000ms");
+        smDur.onAuthed(sWrap, sdDur.explicitReconnectGen, 1_000_000_000L);
+        ok(smDur.onSocketCreated(tDur, new Object()), "replacement socket clears authed timestamp");
+        eq(smDur.consumeAuthedSessionDurationMs(sWrap, 10_000_000_000L), 0L, "replaced socket duration 0ms");
+        smDur.onStopEverything();
+        smDur.onAuthed(null, sdDur.explicitReconnectGen, 1_000_000_000L);
+        eq(smDur.consumeAuthedSessionDurationMs(null, 10_000_000_000L), 0L, "null socket never marks authed");
+        RelayReconnectStateMachine smClr = new RelayReconnectStateMachine();
+        RelayReconnectStateMachine.StartDecision sdClr = smClr.onActionStart(true, 8);
+        Thread tClr = new Thread("tClr");
+        ok(smClr.onLoopThreadCreated(tClr, sdClr.loopGen), "register tClr");
+        Object sClr = new Object();
+        ok(smClr.onSocketCreated(tClr, sClr), "sClr created");
+        smClr.onAuthed(sClr, sdClr.explicitReconnectGen, 1_000_000_000L);
+        smClr.onRemoteDisconnect(sClr);
+        eq(smClr.consumeAuthedSessionDurationMs(sClr, 10_000_000_000L), 0L, "remoteDisconnect clears authed timestamp");
+        RelayReconnectStateMachine.StartDecision sdClr2 = smClr.onActionStart(true, 9);
+        Thread tClr2 = new Thread("tClr2");
+        ok(smClr.onLoopThreadCreated(tClr2, sdClr2.loopGen), "register tClr2");
+        Object sClr2 = new Object();
+        ok(smClr.onSocketCreated(tClr2, sClr2), "sClr2 created");
+        smClr.onAuthed(sClr2, sdClr2.explicitReconnectGen, 1_000_000_000L);
+        ok(smClr.prepareStopForSocket(sClr2, sdClr2.explicitReconnectGen).shouldProceed, "prepareStop succeeds");
+        eq(smClr.consumeAuthedSessionDurationMs(sClr2, 10_000_000_000L), 0L, "prepareStop clears authed timestamp");
 
         // 7. SwipeValidator shared & boundary checks
         Map<String, Object> okSwipe = new HashMap<>();

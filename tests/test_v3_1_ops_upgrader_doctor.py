@@ -476,26 +476,33 @@ class DoctorDiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             paths = self._build_healthy_node(Path(td))
             active_runner = lambda cmd: SimpleNamespace(returncode=0, stdout="active\n")
+            gh_sentinel = "dummy_gh_val"
 
-            report = sealer_cli.run_doctor_checks(
-                secrets_dir=paths["secrets_dir"],
-                bus_root=paths["bus_root"],
-                install_dir=paths["install_dir"],
-                bin_dir=paths["bin_dir"],
-                service_manifest=paths["service_manifest"],
-                home_dir=paths["home"],
-                systemctl_runner=active_runner,
-                path_env=f"{paths['bin_dir']}{os.pathsep}/usr/bin",
-            )
+            with mock.patch.dict(os.environ, {"GH_TOKEN": gh_sentinel}):
+                report = sealer_cli.run_doctor_checks(
+                    secrets_dir=paths["secrets_dir"],
+                    bus_root=paths["bus_root"],
+                    install_dir=paths["install_dir"],
+                    bin_dir=paths["bin_dir"],
+                    service_manifest=paths["service_manifest"],
+                    home_dir=paths["home"],
+                    systemctl_runner=active_runner,
+                    path_env=f"{paths['bin_dir']}{os.pathsep}/usr/bin",
+                )
             self.assertTrue(report["ok"], msg=report)
             self.assertEqual(report["status"], "pass")
-            self.assertEqual(len(report["checks"]), 6)
+            self.assertEqual(len(report["checks"]), 7)
             self.assertTrue(all(c["status"] == "pass" for c in report["checks"]))
+            self.assertNotIn(gh_sentinel, json.dumps(report))
 
             # Also test CLI `--skip-systemd --json` exits 0 and leaks zero secret bytes
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(paths["home"]), "PATH": f"{paths['bin_dir']}{os.pathsep}/usr/bin"},
+                {
+                    "HOME": str(paths["home"]),
+                    "PATH": f"{paths['bin_dir']}{os.pathsep}/usr/bin",
+                    "GH_TOKEN": gh_sentinel,
+                },
             ):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
@@ -523,6 +530,7 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             self.assertNotIn(e2ee_hex, raw_out)
             self.assertNotIn(hmac_hex, raw_out)
             self.assertNotIn(desk_priv, raw_out)
+            self.assertNotIn(gh_sentinel, raw_out)
 
     def test_05_doctor_detects_faults_and_emits_fix_hints(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -616,6 +624,204 @@ class DoctorDiagnosticsTests(unittest.TestCase):
             self.assertFalse(rep_path["ok"])
             path_chk = next(c for c in rep_path["checks"] if c["name"] == "path_wrapper")
             self.assertEqual(path_chk["status"], "fail")
+
+    def test_05b_doctor_gh_token_warning_and_zero_secret_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._build_healthy_node(Path(td))
+            active_runner = lambda cmd: SimpleNamespace(returncode=0, stdout="active\n")
+            common_kw = dict(
+                secrets_dir=paths["secrets_dir"],
+                bus_root=paths["bus_root"],
+                install_dir=paths["install_dir"],
+                bin_dir=paths["bin_dir"],
+                service_manifest=paths["service_manifest"],
+                home_dir=paths["home"],
+                systemctl_runner=active_runner,
+                path_env=f"{paths['bin_dir']}{os.pathsep}/usr/bin",
+            )
+
+            # 1. Both GH_TOKEN and GITHUB_TOKEN unset -> warn with accurate Linux systemd remediation hint
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(sealer_cli.sys, "platform", "linux"),
+            ):
+                rep_missing = sealer_cli.run_doctor_checks(**common_kw)
+            self.assertTrue(rep_missing["ok"])
+            self.assertEqual(rep_missing["status"], "warn")
+            self.assertEqual(rep_missing["exit_code"], 0)
+            gh_chk = next(c for c in rep_missing["checks"] if c["name"] == "gh_token")
+            self.assertEqual(gh_chk["status"], "warn")
+            self.assertIn("GH_TOKEN", gh_chk["detail"])
+            self.assertIn("gh auth login", gh_chk["fix"])
+            self.assertIn("does not set GH_TOKEN", gh_chk["fix"])
+            self.assertIn("import-environment GH_TOKEN", gh_chk["fix"])
+            self.assertIn("environment.d", gh_chk["fix"])
+            self.assertIn("daemon-reexec", gh_chk["fix"])
+            self.assertIn("grep -cvE", gh_chk["fix"])
+
+            # 1a. CLI `doctor --json` surfaces gh_token warn cleanly and exits 0
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **clean_env,
+                    "HOME": str(paths["home"]),
+                    "PATH": f"{paths['bin_dir']}{os.pathsep}/usr/bin",
+                },
+                clear=True,
+            ):
+                cli_buf = io.StringIO()
+                with redirect_stdout(cli_buf):
+                    cli_rc = sealer_cli.main([
+                        "doctor",
+                        "--secrets-dir",
+                        str(paths["secrets_dir"]),
+                        "--bus-root",
+                        str(paths["bus_root"]),
+                        "--install-dir",
+                        str(paths["install_dir"]),
+                        "--bin-dir",
+                        str(paths["bin_dir"]),
+                        "--skip-systemd",
+                        "--json",
+                    ])
+            self.assertEqual(cli_rc, 0)
+            cli_doc = json.loads(cli_buf.getvalue())
+            self.assertEqual(cli_doc["status"], "warn")
+            self.assertEqual(next(c for c in cli_doc["checks"] if c["name"] == "gh_token")["status"], "warn")
+
+            # 1b. Non-Linux host hint omits Linux-only systemctl instructions
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(sealer_cli.sys, "platform", "darwin"),
+            ):
+                chk_nonlinux = sealer_cli._doctor_check_gh_token(
+                    skip_systemd=False,
+                    systemctl_runner=None,
+                )
+            self.assertEqual(chk_nonlinux["status"], "warn")
+            self.assertNotIn("systemctl", chk_nonlinux["fix"])
+
+            # 2. Whitespace GH_TOKEN + GITHUB_TOKEN fallback -> warn, zero value leakage
+            fb_sentinel = "dummy_fb_val"
+            with mock.patch.dict(
+                os.environ,
+                {**clean_env, "GH_TOKEN": "   ", "GITHUB_TOKEN": fb_sentinel},
+                clear=True,
+            ):
+                rep_fb = sealer_cli.run_doctor_checks(**common_kw)
+            self.assertEqual(rep_fb["status"], "warn")
+            self.assertEqual(rep_fb["exit_code"], 0)
+            gh_fb = next(c for c in rep_fb["checks"] if c["name"] == "gh_token")
+            self.assertEqual(gh_fb["status"], "warn")
+            self.assertIn("GITHUB_TOKEN", gh_fb["detail"])
+            self.assertNotIn(fb_sentinel, json.dumps(rep_fb))
+
+            # 3. Shell GH_TOKEN set, live systemd user env missing/empty/quoted-empty -> warn, zero env dump leak
+            gh_sentinel = "dummy_shell_val"
+            other_env_secret = "dummy_other_val"
+            for sd_stdout in (
+                f"OTHER={other_env_secret}\n",
+                f"GH_TOKEN=\nOTHER={other_env_secret}\n",
+                f"GH_TOKEN=   \nOTHER={other_env_secret}\n",
+                'GH_TOKEN=""\n',
+                "GH_TOKEN=''\n",
+                'GH_TOKEN="   "\n',
+                "GH_TOKEN=$''\n",
+            ):
+                with (
+                    mock.patch.dict(os.environ, {**clean_env, "GH_TOKEN": gh_sentinel}, clear=True),
+                    mock.patch.object(sealer_cli.sys, "platform", "linux"),
+                    mock.patch.object(sealer_cli.shutil, "which", return_value="/usr/bin/systemctl"),
+                    mock.patch.object(
+                        sealer_cli.subprocess,
+                        "run",
+                        return_value=SimpleNamespace(returncode=0, stdout=sd_stdout),
+                    ) as mock_run,
+                ):
+                    chk_sd_miss = sealer_cli._doctor_check_gh_token(
+                        skip_systemd=False,
+                        systemctl_runner=None,
+                    )
+                self.assertEqual(chk_sd_miss["status"], "warn", msg=sd_stdout)
+                self.assertIn("systemd user environment", chk_sd_miss["detail"])
+                self.assertNotIn("read -rs", chk_sd_miss["fix"])
+                self.assertNotIn("gh auth login", chk_sd_miss["fix"])
+                self.assertEqual(mock_run.call_args.args[0], ["systemctl", "--user", "show-environment"])
+                self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 5.0)
+                self.assertEqual(mock_run.call_args.kwargs.get("encoding"), "utf-8")
+                self.assertEqual(mock_run.call_args.kwargs.get("errors"), "replace")
+                self.assertNotIn(gh_sentinel, json.dumps(chk_sd_miss))
+                self.assertNotIn(other_env_secret, json.dumps(chk_sd_miss))
+
+            # 4. Shell GH_TOKEN set, live systemd user env also has non-empty GH_TOKEN -> pass, zero leak
+            with (
+                mock.patch.dict(os.environ, {**clean_env, "GH_TOKEN": gh_sentinel}, clear=True),
+                mock.patch.object(sealer_cli.sys, "platform", "linux"),
+                mock.patch.object(sealer_cli.shutil, "which", return_value="/usr/bin/systemctl"),
+                mock.patch.object(
+                    sealer_cli.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(
+                        returncode=0,
+                        stdout=f"GH_TOKEN={gh_sentinel}\nOTHER={other_env_secret}\n",
+                    ),
+                ),
+            ):
+                chk_sd_ok = sealer_cli._doctor_check_gh_token(
+                    skip_systemd=False,
+                    systemctl_runner=None,
+                )
+            self.assertEqual(chk_sd_ok["status"], "pass")
+            self.assertNotIn(gh_sentinel, json.dumps(chk_sd_ok))
+            self.assertNotIn(other_env_secret, json.dumps(chk_sd_ok))
+
+            # 5. rc != 0 and subprocess exceptions -> pass with unavailable note, zero leak
+            for sub_kw in (
+                {"return_value": SimpleNamespace(returncode=1, stdout=other_env_secret, stderr=other_env_secret)},
+                {"side_effect": subprocess.TimeoutExpired(["systemctl"], 5.0)},
+                {"side_effect": OSError(other_env_secret)},
+                {"side_effect": UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")},
+            ):
+                with (
+                    mock.patch.dict(os.environ, {**clean_env, "GH_TOKEN": gh_sentinel}, clear=True),
+                    mock.patch.object(sealer_cli.sys, "platform", "linux"),
+                    mock.patch.object(sealer_cli.shutil, "which", return_value="/usr/bin/systemctl"),
+                    mock.patch.object(sealer_cli.subprocess, "run", **sub_kw),
+                ):
+                    chk_unavail = sealer_cli._doctor_check_gh_token(
+                        skip_systemd=False,
+                        systemctl_runner=None,
+                    )
+                self.assertEqual(chk_unavail["status"], "pass")
+                self.assertIn("unavailable", chk_unavail["detail"])
+                self.assertNotIn(gh_sentinel, json.dumps(chk_unavail))
+                self.assertNotIn(other_env_secret, json.dumps(chk_unavail))
+
+            # 6. skip_systemd=True or missing systemctl never invokes subprocess.run
+            with (
+                mock.patch.dict(os.environ, {**clean_env, "GH_TOKEN": gh_sentinel}, clear=True),
+                mock.patch.object(sealer_cli.sys, "platform", "linux"),
+                mock.patch.object(sealer_cli.shutil, "which", return_value="/usr/bin/systemctl"),
+                mock.patch.object(sealer_cli.subprocess, "run") as mock_skip_run,
+            ):
+                self.assertEqual(
+                    sealer_cli._doctor_check_gh_token(skip_systemd=True, systemctl_runner=None)["status"],
+                    "pass",
+                )
+                mock_skip_run.assert_not_called()
+
+            with (
+                mock.patch.dict(os.environ, {**clean_env, "GH_TOKEN": gh_sentinel}, clear=True),
+                mock.patch.object(sealer_cli.sys, "platform", "linux"),
+                mock.patch.object(sealer_cli.shutil, "which", return_value=None),
+                mock.patch.object(sealer_cli.subprocess, "run") as mock_nosys_run,
+            ):
+                self.assertEqual(
+                    sealer_cli._doctor_check_gh_token(skip_systemd=False, systemctl_runner=None)["status"],
+                    "pass",
+                )
+                mock_nosys_run.assert_not_called()
 
 
 class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):

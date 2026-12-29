@@ -113,6 +113,7 @@ class AndroidVdBundle279To282Tests(unittest.TestCase):
         self.assertIn('"a11y_clicked"', bg_src)
         self.assertIn('"a11y_fallback_reason"', bg_src)
         self.assertIn('"DISPLAY_EXPIRED_RELAUNCH_REQUIRED"', bg_src)
+        self.assertIn("VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(", bg_src)
         self.assertIn('"MISSING_FIELD"', bg_src)
         self.assertIn('"missing_field", "keycode"', bg_src)
         self.assertIn("NoFrameRenderedException", bg_src)
@@ -781,6 +782,51 @@ public final class AndroidVdBundleHarness {
         rt.onBackgroundDeeplinked(52, "");
         check(!rt.isIdleExpired() && rt.hasLaunchedOnDisplay(52) && rt.lastLaunchedTarget().isEmpty(),
                 "onBackgroundDeeplinked with empty target clears stale lastLaunchedTarget and idleExpired");
+
+        // RolloverTracker.formatRecoveryMessage provides actionable, sanitized recovery text (#327)
+        String msgNormal = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                239, "com.example.app/.Main", false, false, null);
+        check(msgNormal.contains("239") && msgNormal.contains("com.example.app/.Main")
+                        && msgNormal.contains("cmd='launch'") && msgNormal.contains("auto_relaunch=true"),
+                "normal expiry message must name display, package, and recovery options");
+        String msgSibling = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                240, "com.example.app/.Main", false, true, "No frame\nrendered");
+        check(msgSibling.contains("240") && msgSibling.contains("refusing auto_relaunch")
+                        && msgSibling.contains("active display_id") && !msgSibling.contains("\n")
+                        && msgSibling.contains("No frame rendered"),
+                "sibling active message must warn and sanitize newlines in cause");
+        String msgAutoFail = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                241, "", true, false, null);
+        check(msgAutoFail.contains("241") && msgAutoFail.contains("auto_relaunch failed")
+                        && msgAutoFail.contains("owner policy") && !msgAutoFail.contains("''"),
+                "auto_relaunch failure message omits empty package hint and explains policy");
+        String msgNoPkg = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                0, "", false, false, null);
+        check(!msgNoPkg.contains("auto_relaunch=true") && msgNoPkg.contains("cmd='launch' first.")
+                        && !msgNoPkg.contains("display 0"),
+                "empty package and non-positive displayId omit auto_relaunch=true and display 0");
+        String msgPrecedence = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                242, "com.example.app/.Main", true, true, "\u001B[31mNo frame.\u001B[0m\u202E.");
+        check(msgPrecedence.contains("refusing auto_relaunch") && !msgPrecedence.contains("auto_relaunch failed")
+                        && !msgPrecedence.contains("\u001B") && !msgPrecedence.contains("\u202E")
+                        && !msgPrecedence.contains(".)") && msgPrecedence.contains("(No frame)"),
+                "sibling precedence consistent, ANSI/bidi stripped, trailing period trimmed");
+        StringBuilder longCause = new StringBuilder();
+        for (int i = 0; i < 199; i++) longCause.append('x');
+        longCause.append("\uD83D\uDE00tail");
+        String msgLong = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                243, "", false, false, longCause.toString());
+        check(msgLong.contains("\uD83D\uDE00") && !msgLong.contains("tail"),
+                "cause truncation keeps full surrogate pair on code-point boundary");
+        check(msgNormal.contains("outside Phase 0 INVESTIGATE"),
+                "auto_relaunch hint notes Phase 0 INVESTIGATE restriction");
+        String msgAnsiAll = VirtualDisplayWatchdog.RolloverTracker.formatRecoveryMessage(
+                244, "com.example.app/.Main", false, false,
+                "\u001B]0;evil title\u0007\u001BPdcs\u001B\\\u009B31merr\u0001\u0002\u0003\uD83Dtext");
+        check(!msgAnsiAll.contains("evil title") && !msgAnsiAll.contains("dcs")
+                        && !msgAnsiAll.contains("31m") && !msgAnsiAll.contains("\uD83D")
+                        && msgAnsiAll.contains("(err text)"),
+                "OSC/DCS/C1 ANSI, control runs, and unpaired surrogates sanitized cleanly");
 
         // classifyA11yFallbackException returns closed non-PII tokens
         check("A11Y_SECURITY_EXCEPTION".equals(

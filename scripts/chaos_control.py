@@ -2845,6 +2845,120 @@ def _doctor_check_browser_and_shaft_readiness(
     return check, flags
 
 
+_GH_TOKEN_VERIFY_CMD_LINUX = (
+    "systemctl --user show-environment | grep '^GH_TOKEN=' "
+    "| grep -cvE '^GH_TOKEN=[$]?[\"'\\'']?[[:space:]]*[\"'\\'']?$'"
+)
+_GH_TOKEN_FIX_HINT_SHELL_GENERIC = (
+    "Export GH_TOKEN without shell history (bash/zsh: 'read -rs GH_TOKEN && export GH_TOKEN'; "
+    "POSIX sh/PowerShell: load it from your secret store or env file). "
+    "Note: 'gh auth login' configures gh CLI hosts/keyring only and does not set GH_TOKEN."
+)
+_GH_TOKEN_FIX_HINT_SYSTEMD_LINUX = (
+    "Load GH_TOKEN into the systemd user environment with "
+    "'systemctl --user import-environment GH_TOKEN' (immediate) or an owner-only (0600) "
+    "~/.config/environment.d/*.conf file (applies after re-login or "
+    "'systemctl --user daemon-reexec'); a unit's EnvironmentFile= only applies to that unit. "
+    f"Verify with: {_GH_TOKEN_VERIFY_CMD_LINUX}"
+)
+_GH_TOKEN_FIX_HINT_SHELL_LINUX = f"{_GH_TOKEN_FIX_HINT_SHELL_GENERIC} {_GH_TOKEN_FIX_HINT_SYSTEMD_LINUX}"
+
+
+def _gh_token_fix_hint(*, systemd_only: bool = False) -> str:
+    if not sys.platform.startswith("linux"):
+        return _GH_TOKEN_FIX_HINT_SHELL_GENERIC
+    return _GH_TOKEN_FIX_HINT_SYSTEMD_LINUX if systemd_only else _GH_TOKEN_FIX_HINT_SHELL_LINUX
+
+
+def _systemd_env_has_gh_token(stdout: str) -> bool:
+    found = False
+    for line in (stdout or "").splitlines():
+        if not line.startswith("GH_TOKEN="):
+            continue
+        val = line[9:].strip()
+        if val.startswith("$") and len(val) >= 3 and val[1] == val[-1] and val[1] in ('"', "'"):
+            val = val[2:-1].strip()
+        elif len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1].strip()
+        found = bool(val)
+    return found
+
+
+def _doctor_check_gh_token(
+    *,
+    skip_systemd: bool,
+    systemctl_runner: Callable[[list[str]], Any] | None,
+) -> dict[str, Any]:
+    """Check GH_TOKEN presence in current (and, when live, systemd user) env without reading/logging values."""
+    has_gh_token = bool((os.environ.get("GH_TOKEN") or "").strip())
+    has_github_token = bool((os.environ.get("GITHUB_TOKEN") or "").strip())
+    if not has_gh_token:
+        detail = (
+            "GH_TOKEN is unset or empty (GITHUB_TOKEN is set as fallback, value redacted); "
+            "GitHub CLI and broker operations requiring GH_TOKEN may warn or fail."
+            if has_github_token
+            else "GH_TOKEN is unset or empty in the current environment; "
+            "GitHub CLI and broker operations requiring GH_TOKEN may warn or fail."
+        )
+        return {
+            "name": "gh_token",
+            "status": "warn",
+            "detail": detail,
+            "fix": _gh_token_fix_hint(systemd_only=False),
+        }
+
+    if (
+        not skip_systemd
+        and sys.platform.startswith("linux")
+        and systemctl_runner is None
+        and shutil.which("systemctl") is not None
+    ):
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "show-environment"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=5.0,
+            )
+        except (subprocess.TimeoutExpired, TimeoutError, PermissionError, OSError, UnicodeError, ValueError):
+            return {
+                "name": "gh_token",
+                "status": "pass",
+                "detail": (
+                    "GH_TOKEN is set in current environment (value redacted; "
+                    "systemd user environment check unavailable)."
+                ),
+            }
+        if proc.returncode != 0:
+            return {
+                "name": "gh_token",
+                "status": "pass",
+                "detail": (
+                    "GH_TOKEN is set in current environment (value redacted; "
+                    "systemd user environment check unavailable)."
+                ),
+            }
+        if not _systemd_env_has_gh_token(proc.stdout or ""):
+            return {
+                "name": "gh_token",
+                "status": "warn",
+                "detail": (
+                    "GH_TOKEN is set in current environment, but missing or empty in "
+                    "systemd user environment (values redacted)."
+                ),
+                "fix": _gh_token_fix_hint(systemd_only=True),
+            }
+
+    return {
+        "name": "gh_token",
+        "status": "pass",
+        "detail": "GH_TOKEN is set in the environment (value redacted).",
+    }
+
+
 def run_doctor_checks(
     *,
     secrets_dir: str | Path | None = None,
@@ -2857,7 +2971,7 @@ def run_doctor_checks(
     systemctl_runner: Callable[[list[str]], Any] | None = None,
     path_env: str | None = None,
 ) -> dict[str, Any]:
-    """Run read-only local node health diagnostics across permissions, vault/SPKI, bus, systemd, PATH, and browser/SHAFT."""
+    """Run read-only local node health diagnostics across permissions, vault/SPKI, bus, systemd, PATH, browser/SHAFT, and GH_TOKEN."""
     home = (home_dir or Path.home()).expanduser().resolve()
     sec_dir = (
         Path(secrets_dir).expanduser()
@@ -2911,8 +3025,12 @@ def run_doctor_checks(
         home=home,
         path_env=path_env,
     )
+    c_gh_token = _doctor_check_gh_token(
+        skip_systemd=skip_systemd,
+        systemctl_runner=systemctl_runner,
+    )
 
-    checks = [c_perms, c_vault, c_bus, c_systemd, c_path, c_browser]
+    checks = [c_perms, c_vault, c_bus, c_systemd, c_path, c_browser, c_gh_token]
     for chk in checks:
         if "detail" in chk:
             chk["detail"] = _scrub_doctor_text(str(chk["detail"]))
@@ -3821,7 +3939,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser(
         "doctor",
-        help="Run local node diagnostics (secrets permissions, SPKI/vault, bus, systemd, PATH wrapper, browser/SHAFT).",
+        help="Run local node diagnostics (secrets permissions, SPKI/vault, bus, systemd, PATH wrapper, browser/SHAFT, GH_TOKEN).",
     )
     p_doc.add_argument("--secrets-dir", default="", help="Owner secrets directory (default: ~/.chaos-control/secrets)")
     p_doc.add_argument("--bus-root", default="", help="Local queue/results bus directory (default: ~/.chaos-control/bus)")
