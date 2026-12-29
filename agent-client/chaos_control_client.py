@@ -28,6 +28,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.device_registry import build_device_capabilities, build_device_guide  # noqa: E402
+from core.multi_transport_failover import (  # noqa: E402
+    MultiTransportFailoverController,
+    TransportCandidate,
+    build_transport_candidates_from_urls,
+    decode_ccb1_beacon,
+)
 from core.planner_adapter import validate_norm1000_value  # noqa: E402
 from core.risk_gate import build_dry_run_preview  # noqa: E402
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
@@ -113,6 +119,68 @@ def _load_config(vault_path: str | None) -> tuple[str, str]:
     return url.rstrip("/"), sec
 
 
+def _load_transport_candidates(vault_path: str | None, *, primary_url: str = "") -> tuple[TransportCandidate, ...]:
+    relay_http = (primary_url or os.environ.get("CHAOS_CONTROL_RELAY_URL", "")).strip()
+    tunnel_http = os.environ.get("CHAOS_CONTROL_TUNNEL_URL", "").strip()
+    lan_http = os.environ.get("CHAOS_CONTROL_LAN_URL", "").strip()
+    beacon = os.environ.get("CHAOS_CONTROL_CCB1_BEACON", "").strip()
+    data: dict[str, Any] = {}
+    if vault_path and os.path.lexists(vault_path):
+        loaded = _read_json_safe(vault_path, limit=65_536, label="vault")
+        if isinstance(loaded, dict):
+            data = loaded
+    relay_http = relay_http or str(data.get("relay_http_url", "")).strip()
+    tunnel_http = tunnel_http or str(data.get("tunnel_http_url", "")).strip()
+    lan_http = lan_http or str(data.get("lan_http_url", "")).strip()
+    beacon = beacon or str(data.get("ccb1_beacon", "")).strip()
+
+    candidates = list(
+        build_transport_candidates_from_urls(
+            relay_http_url=relay_http,
+            tunnel_http_url=tunnel_http,
+            lan_http_url=lan_http,
+        )
+    )
+    if beacon:
+        key_bytes: bytes | None = None
+        key_hex = str(data.get("e2ee_master_key_hex", "")).strip().lower()
+        key_b64 = str(data.get("e2ee_master_key_b64", "")).strip()
+        if len(key_hex) == 64 and re.fullmatch(r"[0-9a-f]{64}", key_hex):
+            key_bytes = bytes.fromhex(key_hex)
+        elif key_b64:
+            try:
+                decoded = base64.b64decode(key_b64)
+                if len(decoded) == 32:
+                    key_bytes = decoded
+            except Exception:
+                key_bytes = None
+        owner_hash = str(data.get("owner_hash", "")).strip()
+        if key_bytes is not None and owner_hash:
+            try:
+                payload = decode_ccb1_beacon(beacon, e2ee_master_key=key_bytes, owner_hash=owner_hash)
+                by_kind = {c.kind: c for c in candidates}
+                for bc in payload.transports:
+                    by_kind[bc.kind] = bc
+                candidates = sorted(
+                    by_kind.values(),
+                    key=lambda c: (c.priority, {"relay": 0, "tunnel": 1, "lan": 2}.get(c.kind, 99)),
+                )
+            except Exception:
+                pass
+    return tuple(candidates)
+
+
+_LAST_TRANSPORT_STATUS: dict[str, Any] = {
+    "transport_mode": "offline",
+    "transport_banner": "Offline",
+    "last_transport_error": "",
+}
+
+
+def get_last_transport_status() -> dict[str, Any]:
+    return dict(_LAST_TRANSPORT_STATUS)
+
+
 _INT32_MAX = 2_147_483_647
 MAX_SCREENSHOT_B64_CHARS = 24 * 1024 * 1024
 MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
@@ -170,13 +238,60 @@ def _connect_ordered_socket(
     raise TimeoutError(f"Timed out connecting to {hostname}:{port}")
 
 
-def _http_json(
+class _PreSendTransportError(OSError):
+    """Raised when transport connect/TLS/pin fails BEFORE transmitting an HTTP request."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def _extract_cert_spki_sha256_der(cert_der: bytes) -> str:
+    """Pure-stdlib DER TLV parser extracting SubjectPublicKeyInfo SHA-256 hex from X.509 cert."""
+    def _read_tlv(buf: bytes, pos: int) -> tuple[int, int, int, int]:
+        tag = buf[pos]
+        pos += 1
+        length = buf[pos]
+        pos += 1
+        if length & 0x80:
+            n_bytes = length & 0x7F
+            length = int.from_bytes(buf[pos : pos + n_bytes], "big")
+            pos += n_bytes
+        return tag, pos, pos + length, pos + length
+
+    _, cert_val, _, _ = _read_tlv(cert_der, 0)
+    _, tbs_val, _, _ = _read_tlv(cert_der, cert_val)
+    cur = tbs_val
+    tag, _, _, nxt = _read_tlv(cert_der, cur)
+    if tag == 0xA0:  # optional version [0]
+        cur = nxt
+    for _ in range(5):  # serial, sigAlg, issuer, validity, subject
+        _, _, _, cur = _read_tlv(cert_der, cur)
+    spki_start = cur
+    _, _, spki_end, _ = _read_tlv(cert_der, spki_start)
+    return hashlib.sha256(cert_der[spki_start:spki_end]).hexdigest()
+
+
+def _verify_tls_spki_pin(tls_sock: ssl.SSLSocket, expected_pin_sha256: str) -> None:
+    clean_pin = (expected_pin_sha256 or "").strip().lower()
+    if not clean_pin:
+        return
+    cert_der = tls_sock.getpeercert(binary_form=True)
+    if not cert_der:
+        raise ssl.SSLError("Missing peer certificate for SPKI pin verification")
+    actual = _extract_cert_spki_sha256_der(cert_der)
+    if not hmac.compare_digest(actual.encode("ascii"), clean_pin.encode("ascii")):
+        raise ssl.SSLError("SPKI_PIN_MISMATCH: peer certificate SPKI pin rejected")
+
+
+def _http_json_single(
     method: str,
     url: str,
     secret: str,
     payload: dict[str, Any] | None = None,
     ca_file: str | None = None,
     timeout: float = 25.0,
+    spki_pin_sha256: str = "",
 ) -> dict[str, Any]:
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
@@ -198,15 +313,22 @@ def _http_json(
         headers["Content-Type"] = "application/json"
 
     deadline = time.monotonic() + max(0.05, float(timeout))
-    raw_sock = _connect_ordered_socket(hostname, port, timeout)
+    try:
+        raw_sock = _connect_ordered_socket(hostname, port, timeout)
+    except (OSError, TimeoutError) as exc:
+        raise _PreSendTransportError(exc) from exc
     conn: http.client.HTTPConnection | None = None
     try:
         remaining = max(0.05, deadline - time.monotonic())
         raw_sock.settimeout(remaining)
         if scheme == "https":
-            ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
-            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
-            raw_sock = tls_sock
+            try:
+                ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
+                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=hostname)
+                _verify_tls_spki_pin(tls_sock, spki_pin_sha256)
+                raw_sock = tls_sock
+            except (OSError, TimeoutError, ssl.SSLError) as exc:
+                raise _PreSendTransportError(exc) from exc
             conn = http.client.HTTPSConnection(hostname, port=port, timeout=remaining, context=ctx)
         else:
             conn = http.client.HTTPConnection(hostname, port=port, timeout=remaining)
@@ -232,6 +354,71 @@ def _http_json(
         except Exception:
             return {"ok": False, "status": status, "error": err_body}
     return json.loads(raw_resp.decode("utf-8"))
+
+
+def _http_json(
+    method: str,
+    url: str,
+    secret: str,
+    payload: dict[str, Any] | None = None,
+    ca_file: str | None = None,
+    timeout: float = 25.0,
+    *,
+    fallback_candidates: tuple[TransportCandidate, ...] = (),
+    failover: MultiTransportFailoverController | None = None,
+) -> dict[str, Any]:
+    global _LAST_TRANSPORT_STATUS
+    parsed = urllib.parse.urlsplit(url)
+    path_and_query = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+    ctrl = failover
+    if ctrl is None and fallback_candidates:
+        ctrl = MultiTransportFailoverController(fallback_candidates)
+    if ctrl is None:
+        return _http_json_single(method, url, secret, payload=payload, ca_file=ca_file, timeout=timeout)
+
+    ordered = ctrl.ordered_attempt_candidates(require_http=True)
+    if not ordered:
+        return _http_json_single(method, url, secret, payload=payload, ca_file=ca_file, timeout=timeout)
+
+    is_non_idempotent_mut = (
+        method.upper() == "POST"
+        and isinstance(payload, dict)
+        and _cc.is_mutating_step(payload)
+    )
+    last_exc: BaseException | None = None
+    for cand in ordered:
+        cand_base = cand.effective_http_url()
+        if not cand_base:
+            continue
+        target_url = f"{cand_base}{path_and_query}"
+        try:
+            res = _http_json_single(
+                method,
+                target_url,
+                secret,
+                payload=payload,
+                ca_file=ca_file,
+                timeout=timeout,
+                spki_pin_sha256=cand.spki_pin_sha256,
+            )
+            ctrl.record_connected(cand.kind)
+            _LAST_TRANSPORT_STATUS = ctrl.status_snapshot()
+            return res
+        except _PreSendTransportError as exc:
+            # Safe to fail over: request was never sent over the wire.
+            last_exc = exc.cause
+            ctrl.record_failure(cand.kind, exc.cause)
+            _LAST_TRANSPORT_STATUS = ctrl.status_snapshot()
+        except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException) as exc:
+            last_exc = exc
+            ctrl.record_failure(cand.kind, exc)
+            _LAST_TRANSPORT_STATUS = ctrl.status_snapshot()
+            if is_non_idempotent_mut:
+                # UNKNOWN_NO_RETRY: never blindly retry a mutating POST after transmission.
+                raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No reachable HTTP transport candidate")
 
 
 def _validate_client_campaign_lease(lease_raw: dict[str, Any]) -> None:
@@ -396,9 +583,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     base_url, secret = _load_config(args.vault)
+    transport_candidates = _load_transport_candidates(args.vault, primary_url=base_url)
+    failover_ctrl = MultiTransportFailoverController(transport_candidates)
 
     if args.cmd == "health":
-        res = _http_json("GET", f"{base_url}/health", secret, ca_file=args.ca_cert)
+        res = _http_json("GET", f"{base_url}/health", secret, ca_file=args.ca_cert, failover=failover_ctrl)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
@@ -418,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         _cc.validate_phase0_investigate_steps(spec)
         ro_steps = spec if isinstance(spec, list) else spec.get("steps", [spec])
         body = {"phase": "INVESTIGATE", "steps": ro_steps, "stop_bg_on_complete": True}
-        res = _http_json("POST", f"{base_url}/batch", secret, payload=body, ca_file=args.ca_cert)
+        res = _http_json("POST", f"{base_url}/batch", secret, payload=body, ca_file=args.ca_cert, failover=failover_ctrl)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
@@ -455,7 +644,7 @@ def main(argv: list[str] | None = None) -> int:
                 "error": str(exc),
             }))
             return 1
-        res = _http_json("POST", f"{base_url}/batch", secret, payload=bundle, ca_file=args.ca_cert)
+        res = _http_json("POST", f"{base_url}/batch", secret, payload=bundle, ca_file=args.ca_cert, failover=failover_ctrl)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
 
@@ -565,7 +754,10 @@ def main(argv: list[str] | None = None) -> int:
         }))
         return 1
 
-    res = _http_json("POST", f"{base_url}/rpc", secret, payload=payload, ca_file=args.ca_cert)
+    http_kwargs: dict[str, Any] = {"payload": payload, "ca_file": args.ca_cert}
+    if failover_ctrl is not None and len(failover_ctrl.candidates()) > 1:
+        http_kwargs["failover"] = failover_ctrl
+    res = _http_json("POST", f"{base_url}/rpc", secret, **http_kwargs)
     if args.cmd == "screenshot" and res.get("ok") and "jpeg_base64" in res:
         out_p = Path(args.output)
         b64_jpeg = res.pop("jpeg_base64")

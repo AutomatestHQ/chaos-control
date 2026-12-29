@@ -57,6 +57,10 @@ if str(DESKTOP_AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(DESKTOP_AGENT_DIR))
 
 import caliber_desktop_kit as caliber_kit  # noqa: E402
+from core.multi_transport_failover import (  # noqa: E402
+    format_transport_banner,
+    scrub_transport_detail,
+)
 from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
 from core.version import APP_VERSION  # noqa: E402
 
@@ -467,6 +471,8 @@ class CompanionBackend:
         device_id: str = "",
         peer_stream_cert: dict[str, Any] | None = None,
         stream_pop_signer: Callable[[str, str, int], dict[str, Any]] | None = None,
+        transport_mode: str = "",
+        transport_banner: str = "",
     ) -> None:
         self.relay_url = _validate_relay_url(relay_url)
         self.secrets_dir = Path(secrets_dir) if secrets_dir else None
@@ -475,6 +481,8 @@ class CompanionBackend:
         self.device_id = _validate_device_id(device_id) if device_id else ""
         self._peer_stream_cert = dict(peer_stream_cert) if isinstance(peer_stream_cert, dict) else None
         self._stream_pop_signer = stream_pop_signer
+        self._transport_mode = str(transport_mode or "").strip().lower()[:24]
+        self._transport_banner = scrub_transport_detail(transport_banner) if transport_banner else ""
         self._lock = threading.Lock()
         self._devices: dict[str, dict[str, Any]] = {}
         self._active_device_id: str | None = None
@@ -764,14 +772,36 @@ class CompanionBackend:
     def get_doctor(self) -> dict[str, Any]:
         with self._lock:
             relay_version = self._relay_version
+            transport_mode = self._transport_mode
+            transport_banner = self._transport_banner
         if self.relay_url:
             try:
                 health = self._relay_request("GET", "/health")
                 relay_version = str(health.get("relay_version") or health.get("version") or relay_version)[:32]
+                raw_mode = str(health.get("transport") or transport_mode or "relay").strip().lower()
+                if raw_mode not in ("relay", "tunnel", "lan"):
+                    raw_mode = "relay"
+                transport_mode = raw_mode
+                raw_banner = str(health.get("transport_banner") or "").strip()
+                transport_banner = (
+                    scrub_transport_detail(raw_banner)
+                    if raw_banner
+                    else format_transport_banner(active_kind=raw_mode, connected=True)
+                )
                 with self._lock:
                     self._relay_version = relay_version
+                    self._transport_mode = transport_mode
+                    self._transport_banner = transport_banner
             except Exception:
                 relay_version = "unreachable"
+                transport_mode = transport_mode or "offline"
+                transport_banner = transport_banner or format_transport_banner(
+                    failed_kind="relay",
+                    error_kind="unreachable",
+                )
+        else:
+            transport_mode = transport_mode or "standalone"
+            transport_banner = transport_banner or "Standalone · Local"
         with self._lock:
             epoch = self._session_epoch
             active_dev = self._active_device_id
@@ -790,6 +820,8 @@ class CompanionBackend:
             "x11": _detect_x11_readiness(),
             "relay_version": relay_version,
             "relay_url": _redact_relay_url(self.relay_url),
+            "transport_mode": transport_mode,
+            "transport_banner": scrub_transport_detail(transport_banner),
             "secrets_dir_configured": self.secrets_dir is not None,
             "active_session_epoch": epoch,
             "active_device_id": active_dev,
@@ -997,6 +1029,7 @@ def render_html() -> str:
             <div class="metric-tile"><span class="metric-label">Crypto Backend</span><span id="doc-crypto" class="metric-value">--</span></div>
             <div class="metric-tile"><span class="metric-label">X11 Ready</span><span id="doc-x11" class="metric-value">--</span></div>
             <div class="metric-tile"><span class="metric-label">Relay Version</span><span id="doc-relay" class="metric-value">--</span></div>
+            <div class="metric-tile"><span class="metric-label">Transport</span><span id="doc-transport" class="metric-value">--</span></div>
             <div class="metric-tile"><span class="metric-label">Session Epoch</span><span id="doc-epoch" class="metric-value">0</span></div>
             <div class="metric-tile"><span class="metric-label">Live FPS</span><span id="doc-fps" class="metric-value">0.0</span></div>
           </div>
@@ -1804,6 +1837,12 @@ def render_js() -> str:
       if (el("doc-crypto")) el("doc-crypto").textContent = String(d.crypto_backend || "unknown");
       if (el("doc-x11")) el("doc-x11").textContent = (d.x11 && d.x11.ready) ? "Ready" : "Unavailable";
       if (el("doc-relay")) el("doc-relay").textContent = String(d.relay_version || "standalone");
+      if (el("doc-transport")) el("doc-transport").textContent = String(d.transport_banner || d.transport_mode || "standalone");
+      if (d.transport_banner) {
+        var b = String(d.transport_banner);
+        var cls = b.indexOf("Connected") === 0 ? "" : (b.indexOf("Offline") === 0 ? "err" : "warn");
+        setConnPill(b, cls);
+      }
       if (el("doc-epoch")) el("doc-epoch").textContent = String(d.active_session_epoch || 0);
       if (el("doc-fps")) el("doc-fps").textContent = String(d.fps || state.lastFps || 0);
     });

@@ -68,11 +68,19 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.campaign_runner import CampaignRunner  # noqa: E402
 from core.device_registry import (  # noqa: E402
+    DESKTOP_PLATFORMS,
+    FLEET_REGISTRY_SCHEMA,
+    FLEET_REGISTRY_VERSION,
+    MOBILE_PLATFORMS,
+    NICKNAME_RE,
     REGISTRY_SCHEMA,
     REGISTRY_SIG_DOMAIN,
     REGISTRY_VERSION,
+    SUBSLOT_ID_RE,
     VALID_SLOTS,
     DeviceRegistry,
+    _RAW_UDID_RE,
+    normalize_nickname_with_notice,
     validate_nickname,
 )
 from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
@@ -987,6 +995,7 @@ def _verify_javac_sealed_admission(scratch_android_dir: Path) -> bool:
             "  public JSONObject() {}\n"
             "  public JSONObject(String s) {}\n"
             "  public boolean has(String k) { return map.containsKey(k); }\n"
+            "  public boolean isNull(String k) { return !map.containsKey(k) || map.get(k) == null; }\n"
             "  public Iterator<String> keys() { return map.keySet().iterator(); }\n"
             "  public String getString(String k) { return String.valueOf(map.get(k)); }\n"
             "  public String optString(String k, String d) { Object v = map.get(k); return v == null ? d : String.valueOf(v); }\n"
@@ -1138,8 +1147,431 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _emit_nickname_notice_if_ascii(raw_target: str) -> None:
+    stripped = (raw_target or "").strip()
+    if not stripped:
+        return
+    lowered = stripped.lower()
+    if NICKNAME_RE.fullmatch(lowered) and lowered != stripped:
+        print(f"Notice: Normalized device nickname '{stripped}' -> '{lowered}'", file=sys.stderr)
+
+
+def _derive_relay_urls(raw_relay_url: str, explicit_ws_url: str) -> tuple[str, str]:
+    clean_ws = (explicit_ws_url or "").strip()
+    clean_http = (raw_relay_url or "").strip().rstrip("/")
+    if not clean_http and not clean_ws:
+        raise SystemExit(
+            "Missing relay URL: pass --relay-url (or CHAOS_RELAY_URL) or --relay-ws-url."
+        )
+    if clean_ws:
+        parsed_ws = urllib.parse.urlsplit(clean_ws)
+        ws_scheme = parsed_ws.scheme.lower()
+        if (
+            ws_scheme not in ("ws", "wss")
+            or not parsed_ws.hostname
+            or parsed_ws.username is not None
+            or parsed_ws.password is not None
+        ):
+            raise SystemExit(
+                f"Invalid --relay-ws-url {clean_ws!r}; expected ws:// or wss:// URL with host and no userinfo."
+            )
+    if clean_http:
+        parsed_http = urllib.parse.urlsplit(clean_http)
+        relay_http_url = clean_http
+    else:
+        parsed_ws = urllib.parse.urlsplit(clean_ws)
+        http_scheme = "https" if parsed_ws.scheme.lower() == "wss" else "http"
+        base_path = parsed_ws.path.rstrip("/")
+        if base_path.endswith("/ws"):
+            base_path = base_path[:-3]
+        relay_http_url = urllib.parse.urlunsplit((http_scheme, parsed_ws.netloc, base_path, "", "")).rstrip("/")
+        parsed_http = urllib.parse.urlsplit(relay_http_url)
+    if clean_ws:
+        relay_ws_url = clean_ws
+    elif parsed_http.scheme.lower() in ("https", "http") and parsed_http.hostname:
+        ws_scheme = "wss" if parsed_http.scheme.lower() == "https" else "ws"
+        ws_path = parsed_http.path.rstrip("/")
+        if not ws_path.endswith("/ws"):
+            ws_path = ws_path + "/ws"
+        relay_ws_url = urllib.parse.urlunsplit((ws_scheme, parsed_http.netloc, ws_path, "", ""))
+    else:
+        relay_ws_url = relay_http_url
+    return relay_http_url, relay_ws_url
+
+
+def _resolve_relay_secret_hex(secrets_dir: Path, relay_secret_env_name: str) -> str:
+    relay_sec_file = secrets_dir / "relay_hmac_secret.hex"
+    env_name = (relay_secret_env_name or "").strip()
+    if env_name:
+        env_secret_val = os.environ.get(env_name, "").strip()
+        if len(env_secret_val) < 32:
+            raise RuntimeError(
+                f"Environment variable '{env_name}' must hold a >=32-char relay HMAC secret"
+            )
+        _write_0600(relay_sec_file, env_secret_val + "\n")
+        return env_secret_val
+    if os.path.lexists(relay_sec_file):
+        return _read_text_and_chmod_0600(
+            relay_sec_file, limit=4_096, label="relay HMAC secret"
+        ).strip()
+    relay_secret_hex = secrets.token_hex(32)
+    _write_0600(relay_sec_file, relay_secret_hex + "\n")
+    return relay_secret_hex
+
+
+def _load_device_vault(
+    vault: dict[str, Any],
+    secrets_dir: Path,
+    device_entry: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Return a device-scoped vault using per-device E2EE master key when enrolled with an isolated vault."""
+    if not isinstance(device_entry, dict) or str(device_entry.get("slot") or "").strip().lower() != "mobile":
+        return vault
+    nick = str(device_entry.get("nickname") or "").strip().lower()
+    if not nick or not NICKNAME_RE.fullmatch(nick):
+        return vault
+    per_dev_path = secrets_dir / f"mobile_pairing_vault_{nick}.json"
+    if os.path.islink(per_dev_path):
+        raise cc.ChaosSecurityError(
+            "SYMLINK_REJECTED",
+            f"Refusing symlinked per-device pairing vault for '{nick}'",
+        )
+    if not os.path.lexists(per_dev_path):
+        return vault
+    doc = _read_strict_json_safe(per_dev_path, limit=65_536, label=f"mobile pairing vault ({nick})")
+    if not isinstance(doc, dict):
+        return vault
+    expected_spki = str(device_entry.get("spki_sha256") or "").strip().lower()
+    vault_spki = str(doc.get("device_spki_sha256") or "").strip().lower()
+    if expected_spki and vault_spki and not hmac.compare_digest(expected_spki.encode("ascii"), vault_spki.encode("ascii")):
+        raise cc.ChaosSecurityError(
+            "TARGET_DEVICE_MISMATCH",
+            f"Per-device vault SPKI mismatch for '{nick}'",
+        )
+    e2ee_hex = str(doc.get("e2ee_master_key_hex") or "").strip().lower()
+    if not HEX64_RE.fullmatch(e2ee_hex):
+        raise cc.ChaosSecurityError(
+            "KEY_INVALID",
+            f"Per-device vault for '{nick}' missing valid 64-hex e2ee_master_key_hex",
+        )
+    scoped = dict(vault)
+    scoped["e2ee_master_key_hex"] = e2ee_hex
+    scoped["e2ee_master_key"] = bytes.fromhex(e2ee_hex)
+    return scoped
+
+
+def _generate_distinct_e2ee_key_hex(primary_hex: str) -> str:
+    clean_primary = (primary_hex or "").strip().lower()
+    while True:
+        cand = secrets.token_hex(32)
+        if cand != clean_primary:
+            return cand
+
+
+def _seal_secondary_mobile_device(
+    *,
+    secrets_dir: Path,
+    owner_email: str,
+    raw_nickname: str,
+    platform: str = "android",
+    aliases: list[str] | None = None,
+    subslot_device_id: str | None = None,
+    device_spki_b64: str = "",
+    relay_url: str = "",
+    relay_ws_url: str = "",
+    relay_secret_env: str = "",
+    relay_spki_pin: str = "",
+    relay_next_spki_pin: str = "",
+    drive_queue_id: str = "",
+    existing_p12: str = "",
+    keystore_alias: str = "",
+    output_path: Path | None = None,
+    verify_only: bool = False,
+    bundle_sealed_source: bool = False,
+    rotate: bool = False,
+) -> dict[str, Any]:
+    """Enroll and seal an isolated secondary named mobile device without touching primary `slots['mobile']`."""
+    secrets_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(secrets_dir, 0o700)
+
+    clean_nick, notice = normalize_nickname_with_notice(raw_nickname)
+    if notice:
+        print(f"Notice: {notice}")
+    if clean_nick in VALID_SLOTS:
+        raise cc.ChaosSecurityError(
+            "NICKNAME_RESERVED",
+            f"Secondary mobile nickname '{clean_nick}' is reserved for canonical slot names {VALID_SLOTS}",
+        )
+
+    vault = cc.generate_owner_vault(secrets_dir, owner_identifier=owner_email or "owner@example.com")
+    registry = DeviceRegistry(vault)
+
+    # Fallback relay URLs from primary pairing vault if not explicitly supplied
+    eff_relay_http_in = (relay_url or "").strip()
+    eff_relay_ws_in = (relay_ws_url or "").strip()
+    primary_vault_path = secrets_dir / "mobile_pairing_vault_v2.json"
+    if not eff_relay_http_in and not eff_relay_ws_in and os.path.lexists(primary_vault_path) and not os.path.islink(primary_vault_path):
+        primary_doc = _read_strict_json_safe(primary_vault_path, limit=65_536, label="primary mobile pairing vault")
+        if isinstance(primary_doc, dict):
+            eff_relay_http_in = str(primary_doc.get("relay_http_url") or "").strip()
+            eff_relay_ws_in = str(primary_doc.get("relay_ws_url") or "").strip()
+    eff_relay_http, eff_relay_ws = _derive_relay_urls(eff_relay_http_in, eff_relay_ws_in)
+    relay_secret_hex = _resolve_relay_secret_hex(secrets_dir, relay_secret_env)
+
+    # Generate fresh per-device P-256 hardware keypair (or verify caller-supplied SPKI)
+    if (device_spki_b64 or "").strip():
+        eff_spki_b64 = device_spki_b64.strip()
+        dev_priv_pem: str | None = None
+    else:
+        dev_priv_pem, dev_spki_der = cc.generate_p256_keypair()
+        eff_spki_b64 = base64.b64encode(dev_spki_der).decode("ascii")
+
+    # Enforce uniqueness against primary slots & other named devices without touching slots["mobile"]
+    entry = registry.register_named_device(
+        slot="mobile",
+        nickname=clean_nick,
+        platform=platform,
+        device_spki_b64=eff_spki_b64,
+        subslot_device_id=subslot_device_id or clean_nick,
+        aliases=aliases,
+        rotate=rotate,
+    )
+    device_spki_sha = str(entry["spki_sha256"]).strip().lower()
+    if dev_priv_pem is not None:
+        _write_0600(secrets_dir / f"device_ecdh_key_{clean_nick}.pem", dev_priv_pem)
+        _write_0600(secrets_dir / f"device_ecdh_pub_{clean_nick}.spki.b64", eff_spki_b64 + "\n")
+
+    fresh_e2ee_hex = _generate_distinct_e2ee_key_hex(str(vault.get("e2ee_master_key_hex") or ""))
+    per_device_vault = {
+        "schema": "chaos-control-pairing-vault/v3",
+        "relay_http_url": eff_relay_http,
+        "relay_ws_url": eff_relay_ws,
+        "relay_secret_hex": relay_secret_hex,
+        "e2ee_master_key_hex": fresh_e2ee_hex,
+        "owner_pub_spki_b64": vault["owner_pub_spki_b64"],
+        "owner_spki_sha256": vault["kid"],
+        "owner_hash": vault["owner_hash"],
+        "device_nickname": clean_nick,
+        "subslot_device_id": entry["subslot_device_id"],
+        "device_spki_sha256": device_spki_sha,
+        "allow_main_display_default": False,
+    }
+    per_device_vault_path = secrets_dir / f"mobile_pairing_vault_{clean_nick}.json"
+    _write_0600(per_device_vault_path, json.dumps(per_device_vault, indent=2, sort_keys=True) + "\n")
+
+    relay_pin, relay_next_pin = _resolve_relay_spki_pins(secrets_dir, relay_spki_pin, relay_next_spki_pin)
+    queue_raw = (drive_queue_id or "").strip() or "local-direct-queue"
+    queue_folder_hash = hashlib.sha256(
+        f"ChaosControl-QueueLock-v2|{vault['owner_hash']}|{queue_raw}|{clean_nick}".encode("utf-8")
+    ).hexdigest()
+
+    sealed_java_code = render_sealed_config_java(
+        owner_hash=vault["owner_hash"],
+        owner_spki_b64=vault["owner_pub_spki_b64"],
+        relay_spki_pin=relay_pin,
+        relay_next_spki_pin=relay_next_pin,
+        queue_folder_hash=queue_folder_hash,
+        device_nickname=clean_nick,
+    )
+    sealed_defaults_code = render_sealed_pairing_defaults_java(
+        ws_url=eff_relay_ws,
+        secret_hex=relay_secret_hex,
+        e2ee_key_hex=fresh_e2ee_hex,
+        device_nickname=clean_nick,
+        device_spki_sha256=device_spki_sha,
+    )
+    for label, txt in (("SealedConfig.java", sealed_java_code), ("SealedPairingDefaults.java", sealed_defaults_code)):
+        if re.search(r"REPLACE_WITH_[A-Z0-9_]+", txt):
+            raise RuntimeError(f"Unsealed placeholder leaked into {label}")
+        if ("BEGIN " + "PRIVATE KEY") in txt or ("BEGIN EC " + "PRIVATE KEY") in txt:
+            raise RuntimeError(f"Private key material leaked into {label}")
+
+    default_out = Path(f"dist/chaos-control-v{APP_VERSION}-{clean_nick}.apk")
+    target_apk = (output_path or default_out).expanduser().resolve()
+    out_dir = target_apk.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    emitted_artifacts: list[Path] = []
+    built_signed_apk = False
+    javac_verified = False
+
+    manifest_doc = {
+        "schema": "chaos-secondary-mobile-seal/v1",
+        "version": APP_VERSION,
+        "device_nickname": clean_nick,
+        "subslot_device_id": entry["subslot_device_id"],
+        "slot": "mobile",
+        "platform": platform,
+        "device_spki_sha256": device_spki_sha,
+        "owner_kid": vault["kid"],
+        "owner_hash": vault["owner_hash"],
+        "queue_subpath": entry["queue_subpath"],
+        "results_subpath": entry["results_subpath"],
+        "relay_ws_url": eff_relay_ws,
+        "relay_http_url": eff_relay_http,
+        "relay_spki_pin_sha256": relay_pin,
+        "relay_next_spki_pin_sha256": relay_next_pin,
+        "pairing_vault_path": str(per_device_vault_path),
+        "verify_only": bool(verify_only),
+    }
+    manifest_path = out_dir / f"sealed-mobile-{clean_nick}.json"
+    _write_0600(manifest_path, json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n")
+    emitted_artifacts.append(manifest_path)
+
+    toolchain = None if verify_only else _discover_android_toolchain()
+    can_build_apk = toolchain is not None and not verify_only and not bundle_sealed_source
+
+    if not verify_only:
+        ks_path, ks_pass, ks_alias = _resolve_signing_keystore(
+            secrets_dir,
+            existing_p12=existing_p12,
+            keystore_alias=keystore_alias,
+        )
+        with tempfile.TemporaryDirectory(prefix=f"chaos_sealed_{clean_nick}_") as scratch_td:
+            scratch_root = Path(scratch_td)
+            os.chmod(scratch_root, 0o700)
+            scratch_android = scratch_root / "android-app"
+            shutil.copytree(REPO_ROOT / "android-app", scratch_android)
+            scratch_core = scratch_root / "core"
+            scratch_core.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / "core" / "version.py", scratch_core / "version.py")
+            for extra_py in ("version_resolver.py", "safe_fs.py"):
+                src_py = REPO_ROOT / "core" / extra_py
+                if src_py.is_file() and not src_py.is_symlink():
+                    shutil.copy2(src_py, scratch_core / extra_py)
+            pkg_target_dir = (
+                scratch_android
+                / "src"
+                / "main"
+                / "java"
+                / "org"
+                / "automatest"
+                / "chaoscontrol"
+            )
+            (pkg_target_dir / "SealedConfig.java").write_text(sealed_java_code, encoding="utf-8")
+            (pkg_target_dir / "SealedPairingDefaults.java").write_text(sealed_defaults_code, encoding="utf-8")
+            for jf in scratch_android.rglob("*.java"):
+                txt = _read_text_safe(jf, limit=1_048_576, label="generated Java file")
+                if re.search(r"REPLACE_WITH_[A-Z0-9_]+", txt):
+                    raise RuntimeError(f"Unsealed placeholder leaked into scratch build file {jf.name}")
+                if ("BEGIN " + "PRIVATE KEY") in txt or ("BEGIN EC " + "PRIVATE KEY") in txt:
+                    raise RuntimeError(f"Private key material leaked into scratch build file {jf.name}")
+            javac_verified = _verify_javac_sealed_admission(scratch_android)
+            if can_build_apk:
+                assert toolchain is not None
+                env = dict(os.environ)
+                env.update(toolchain)
+                env["SIGNING_P12_PATH"] = str(ks_path)
+                env["SIGNING_KS_PASS"] = ks_pass
+                if ks_alias:
+                    env["SIGNING_KS_ALIAS"] = ks_alias
+                else:
+                    env.pop("SIGNING_KS_ALIAS", None)
+                env["OUTPUT_APK_PATH"] = str(target_apk)
+                env["CHAOS_CONTROL_REPO_ROOT"] = str(REPO_ROOT)
+                subprocess.run(
+                    ["bash", str(scratch_android / "build-apk.sh")],
+                    cwd=str(scratch_android),
+                    env=env,
+                    check=True,
+                )
+                os.chmod(target_apk, 0o600)
+                emitted_artifacts.append(target_apk)
+                built_signed_apk = True
+            else:
+                bundle_stem = target_apk.stem if target_apk.suffix == ".apk" else target_apk.name
+                bundle_path = out_dir / f"{bundle_stem}-sealed-source.tar.gz"
+                fd = os.open(bundle_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.close(fd)
+                with tarfile.open(bundle_path, "w:gz") as tf:
+                    tf.add(scratch_android, arcname="android-app")
+                os.chmod(bundle_path, 0o600)
+                emitted_artifacts.append(bundle_path)
+    else:
+        sealed_preview_path = out_dir / f"SealedConfig.{clean_nick}.sealed.java"
+        _write_0600(sealed_preview_path, sealed_java_code)
+        emitted_artifacts.append(sealed_preview_path)
+
+    sha256sums_path = out_dir / "SHA256SUMS.txt"
+    sum_lines = [f"{_sha256_file(art)}  {art.name}" for art in emitted_artifacts]
+    _write_0600(sha256sums_path, "\n".join(sum_lines) + "\n")
+
+    return {
+        "ok": True,
+        "device_nickname": clean_nick,
+        "normalization_notice": notice,
+        "subslot_device_id": entry["subslot_device_id"],
+        "device_spki_sha256": device_spki_sha,
+        "pairing_vault_path": str(per_device_vault_path),
+        "manifest_path": str(manifest_path),
+        "checksums_path": str(sha256sums_path),
+        "queue_subpath": entry["queue_subpath"],
+        "built_signed_apk": built_signed_apk,
+        "javac_verified": javac_verified,
+        "verify_only": bool(verify_only),
+    }
+
+
+def cmd_seal_secondary_mobile(args: argparse.Namespace) -> int:
+    raw_sec = Path(args.secrets_dir).expanduser()
+    with acquire_pairing_lock(raw_sec, label="seal-secondary-mobile"):
+        aliases = [a.strip() for a in (getattr(args, "aliases", "") or "").split(",") if a.strip()]
+        out_p = Path(args.output).expanduser() if getattr(args, "output", "") else None
+        result = _seal_secondary_mobile_device(
+            secrets_dir=raw_sec.resolve(),
+            owner_email=getattr(args, "owner_email", "") or "owner@example.com",
+            raw_nickname=args.nickname,
+            platform=getattr(args, "platform", "android") or "android",
+            aliases=aliases,
+            subslot_device_id=getattr(args, "subslot_device_id", "") or None,
+            device_spki_b64=getattr(args, "device_spki_b64", "") or "",
+            relay_url=getattr(args, "relay_url", "") or "",
+            relay_ws_url=getattr(args, "relay_ws_url", "") or "",
+            relay_secret_env=getattr(args, "relay_secret_env", "") or "",
+            relay_spki_pin=getattr(args, "relay_spki_pin", "") or "",
+            relay_next_spki_pin=getattr(args, "relay_next_spki_pin", "") or "",
+            drive_queue_id=getattr(args, "drive_queue_id", "") or "",
+            existing_p12=getattr(args, "existing_p12", "") or "",
+            keystore_alias=getattr(args, "keystore_alias", "") or "",
+            output_path=out_p,
+            verify_only=bool(getattr(args, "verify_only", False)),
+            bundle_sealed_source=bool(getattr(args, "bundle_sealed_source", False)),
+            rotate=bool(getattr(args, "rotate", False)),
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_init_and_seal(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    named_dev_override = (getattr(args, "named_device", "") or "").strip()
+    if bool(getattr(args, "secondary_mobile", False)) or named_dev_override:
+        raw_nick = named_dev_override or (getattr(args, "device_nickname", "") or "")
+        if not raw_nick:
+            raise SystemExit("--secondary-mobile requires --named-device or --device-nickname.")
+        out_p = Path(args.output).expanduser() if getattr(args, "output", "") else None
+        with acquire_pairing_lock(secrets_dir):
+            result = _seal_secondary_mobile_device(
+                secrets_dir=secrets_dir,
+                owner_email=args.owner_email,
+                raw_nickname=raw_nick,
+                platform="android",
+                relay_url=getattr(args, "relay_url", "") or "",
+                relay_ws_url=getattr(args, "relay_ws_url", "") or "",
+                relay_secret_env=getattr(args, "relay_secret_env", "") or "",
+                relay_spki_pin=getattr(args, "relay_spki_pin", "") or "",
+                relay_next_spki_pin=getattr(args, "relay_next_spki_pin", "") or "",
+                drive_queue_id=getattr(args, "drive_queue_id", "") or "",
+                existing_p12=getattr(args, "existing_p12", "") or "",
+                keystore_alias=getattr(args, "keystore_alias", "") or "",
+                output_path=out_p,
+                verify_only=bool(getattr(args, "verify_only", False)),
+                bundle_sealed_source=bool(getattr(args, "bundle_sealed_source", False)),
+            )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+
     secrets_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(secrets_dir, 0o700)
@@ -1155,71 +1587,22 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         secrets_dir, args.relay_spki_pin, args.relay_next_spki_pin
     )
 
-    relay_sec_file = secrets_dir / "relay_hmac_secret.hex"
-    relay_secret_env_name = (getattr(args, "relay_secret_env", "") or "").strip()
-    if relay_secret_env_name:
-        env_secret_val = os.environ.get(relay_secret_env_name, "").strip()
-        if len(env_secret_val) < 32:
-            raise RuntimeError(
-                f"Environment variable '{relay_secret_env_name}' must hold a >=32-char relay HMAC secret"
-            )
-        relay_secret_hex = env_secret_val
-        _write_0600(relay_sec_file, relay_secret_hex + "\n")
-    elif os.path.lexists(relay_sec_file):
-        loaded_relay = _read_text_and_chmod_0600(
-            relay_sec_file, limit=4_096, label="relay HMAC secret"
-        )
-        relay_secret_hex = loaded_relay.strip()
-    else:
-        relay_secret_hex = secrets.token_hex(32)
-        _write_0600(relay_sec_file, relay_secret_hex + "\n")
+    relay_secret_hex = _resolve_relay_secret_hex(
+        secrets_dir, getattr(args, "relay_secret_env", "") or ""
+    )
 
     queue_raw = (args.drive_queue_id or "").strip() or "local-direct-queue"
     queue_folder_hash = hashlib.sha256(
         f"ChaosControl-QueueLock-v2|{vault['owner_hash']}|{queue_raw}".encode("utf-8")
     ).hexdigest()
 
-    explicit_ws_url = (getattr(args, "relay_ws_url", "") or "").strip()
-    raw_relay_url = (args.relay_url or "").strip().rstrip("/")
-    if not raw_relay_url and not explicit_ws_url:
-        raise SystemExit(
-            "Missing relay URL: pass --relay-url (or CHAOS_RELAY_URL) or --relay-ws-url."
-        )
-    if explicit_ws_url:
-        parsed_ws = urllib.parse.urlsplit(explicit_ws_url)
-        ws_scheme = parsed_ws.scheme.lower()
-        if (
-            ws_scheme not in ("ws", "wss")
-            or not parsed_ws.hostname
-            or parsed_ws.username is not None
-            or parsed_ws.password is not None
-        ):
-            raise SystemExit(
-                f"Invalid --relay-ws-url {explicit_ws_url!r}; expected ws:// or wss:// URL with host and no userinfo."
-            )
-    if raw_relay_url:
-        parsed_http = urllib.parse.urlsplit(raw_relay_url)
-        relay_http_url = raw_relay_url
-    else:
-        parsed_ws = urllib.parse.urlsplit(explicit_ws_url)
-        http_scheme = "https" if parsed_ws.scheme.lower() == "wss" else "http"
-        base_path = parsed_ws.path.rstrip("/")
-        if base_path.endswith("/ws"):
-            base_path = base_path[:-3]
-        relay_http_url = urllib.parse.urlunsplit((http_scheme, parsed_ws.netloc, base_path, "", "")).rstrip("/")
-        parsed_http = urllib.parse.urlsplit(relay_http_url)
-    if explicit_ws_url:
-        relay_ws_url = explicit_ws_url
-    elif parsed_http.scheme.lower() in ("https", "http") and parsed_http.hostname:
-        ws_scheme = "wss" if parsed_http.scheme.lower() == "https" else "ws"
-        ws_path = parsed_http.path.rstrip("/")
-        if not ws_path.endswith("/ws"):
-            ws_path = ws_path + "/ws"
-        relay_ws_url = urllib.parse.urlunsplit((ws_scheme, parsed_http.netloc, ws_path, "", ""))
-    else:
-        relay_ws_url = relay_http_url
+    relay_http_url, relay_ws_url = _derive_relay_urls(
+        args.relay_url or "", getattr(args, "relay_ws_url", "") or ""
+    )
 
-    device_nick = validate_nickname(getattr(args, "device_nickname", "") or "phone")
+    device_nick, nick_notice = normalize_nickname_with_notice(getattr(args, "device_nickname", "") or "phone")
+    if nick_notice:
+        print(f"Notice: {nick_notice}")
     device_spki_sha = cc.spki_sha256_hex(vault["device_ecdh_pub_spki_b64"])
 
     # Initialize signed v3 registry.json (`0600`) in secrets_dir if not yet created
@@ -1664,14 +2047,63 @@ def cmd_pair_phone(args: argparse.Namespace) -> int:
 
         req_doc = _read_strict_json_safe(Path(args.request_file).expanduser(), limit=65_536, label="pairing request")
         verified = cc.verify_zero_pc_pairing_request(req_doc)
-        entry = registry.enroll_device(
-            slot="mobile",
-            nickname=verified["nickname"],
-            platform="android",
-            device_spki_b64=verified["device_spki_b64"],
-            aliases=aliases,
-            rotate=bool(args.rotate),
-        )
+        named_override = (getattr(args, "named_device", "") or "").strip()
+        is_secondary = bool(getattr(args, "secondary_mobile", False)) or bool(named_override)
+        raw_nick = named_override or str(verified["nickname"])
+        clean_nick, nick_notice = normalize_nickname_with_notice(raw_nick)
+        if nick_notice:
+            print(f"Notice: {nick_notice}")
+        verified = {**verified, "nickname": clean_nick}
+        if is_secondary:
+            entry = registry.register_named_device(
+                slot="mobile",
+                nickname=clean_nick,
+                platform="android",
+                device_spki_b64=verified["device_spki_b64"],
+                subslot_device_id=clean_nick,
+                aliases=aliases,
+                rotate=bool(args.rotate),
+            )
+            primary_vault_path = secrets_dir / "mobile_pairing_vault_v2.json"
+            relay_http_url = ""
+            relay_ws_url = ""
+            relay_secret_hex = ""
+            if os.path.lexists(primary_vault_path) and not os.path.islink(primary_vault_path):
+                primary_doc = _read_strict_json_safe(primary_vault_path, limit=65_536, label="primary mobile pairing vault")
+                if isinstance(primary_doc, dict):
+                    relay_http_url = str(primary_doc.get("relay_http_url") or "")
+                    relay_ws_url = str(primary_doc.get("relay_ws_url") or "")
+                    relay_secret_hex = str(primary_doc.get("relay_secret_hex") or "")
+            if not relay_secret_hex:
+                relay_secret_hex = _resolve_relay_secret_hex(secrets_dir, "")
+            fresh_e2ee_hex = _generate_distinct_e2ee_key_hex(str(vault.get("e2ee_master_key_hex") or ""))
+            per_dev_vault = {
+                "schema": "chaos-control-pairing-vault/v3",
+                "relay_http_url": relay_http_url,
+                "relay_ws_url": relay_ws_url,
+                "relay_secret_hex": relay_secret_hex,
+                "e2ee_master_key_hex": fresh_e2ee_hex,
+                "owner_pub_spki_b64": vault["owner_pub_spki_b64"],
+                "owner_spki_sha256": vault["kid"],
+                "owner_hash": vault["owner_hash"],
+                "device_nickname": clean_nick,
+                "subslot_device_id": entry["subslot_device_id"],
+                "device_spki_sha256": entry["spki_sha256"],
+                "allow_main_display_default": False,
+            }
+            _write_0600(
+                secrets_dir / f"mobile_pairing_vault_{clean_nick}.json",
+                json.dumps(per_dev_vault, indent=2, sort_keys=True) + "\n",
+            )
+        else:
+            entry = registry.enroll_device(
+                slot="mobile",
+                nickname=clean_nick,
+                platform="android",
+                device_spki_b64=verified["device_spki_b64"],
+                aliases=aliases,
+                rotate=bool(args.rotate),
+            )
         ack = cc.sign_zero_pc_pairing_ack(verified, vault)
         export_vault_bundle(secrets_dir, vault=vault, registry=registry)
         rendered = json.dumps(ack, indent=2, sort_keys=True) + "\n"
@@ -1913,7 +2345,22 @@ def cmd_devices(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
     vault = cc.generate_owner_vault(secrets_dir)
     registry = DeviceRegistry(vault)
-    devices = registry.list_active_devices()
+    reg_slots = registry.to_dict().get("slots") or {}
+    devices: list[dict[str, Any]] = []
+    for d in registry.list_active_devices():
+        item = dict(d)
+        prim = reg_slots.get(item.get("slot"))
+        is_primary = (
+            isinstance(prim, dict)
+            and prim.get("status") == "active"
+            and prim.get("nickname") == item.get("nickname")
+            and prim.get("spki_sha256") == item.get("spki_sha256")
+        )
+        item["is_primary"] = is_primary
+        item["role"] = "primary" if is_primary else "named"
+        item["subslot_device_id"] = str(item.get("subslot_device_id") or item.get("nickname") or "").strip().lower()
+        item["status"] = str(item.get("status") or "active")
+        devices.append(item)
     if args.json:
         enriched = []
         for d in devices:
@@ -1955,12 +2402,13 @@ def cmd_devices(args: argparse.Namespace) -> int:
         )
         return 0
 
-    print(f"ChaosControl v{_resolved_display_version()} Active Devices ({len(devices)}/2 slots):")
+    print(f"ChaosControl v{_resolved_display_version()} Active Devices ({len(devices)}):")
     if not devices:
         print("  (no devices enrolled)")
     for d in devices:
         print(
             f"  - [{d['slot']}] {d['nickname']} ({d['platform']}) "
+            f"role={d['role']} subslot={d['subslot_device_id']} status={d['status']} "
             f"spki={d['spki_sha256'][:16]}... bus={d['queue_subpath']}"
         )
     return 0
@@ -1979,6 +2427,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         if args.task_file
         else _parse_task_json_inline(args.task_json)
     )
+    if args.target:
+        _emit_nickname_notice_if_ascii(args.target)
     resolved_dev = resolve_target_device(
         registry,
         target=args.target or None,
@@ -2003,9 +2453,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 "UNLEASED_MUTATION_FORBIDDEN: mutating dispatch cannot use --no-batch-lease without CampaignApprovalLease"
             )
 
+    device_vault = _load_device_vault(vault, secrets_dir, resolved_dev)
     envelope_v3 = cc.seal_task_envelope_v3(
         task_dict,
-        vault,
+        device_vault,
         target_nickname=resolved_dev["nickname"],
         target_slot=resolved_dev["slot"],
         target_device_spki_sha256=resolved_dev["spki_sha256"],
@@ -2085,6 +2536,18 @@ def export_vault_bundle(
     if os.path.islink(raw_target):
         raise SystemExit(f"Refusing to write vault bundle through symlink: {raw_target}")
     target = raw_target.parent.resolve() / raw_target.name
+    named_vault_meta: list[dict[str, str]] = []
+    for named_entry in eff_reg.list_named_devices(slot="mobile"):
+        n_nick = str(named_entry.get("nickname") or "").strip().lower()
+        n_vault_file = f"mobile_pairing_vault_{n_nick}.json"
+        n_vault_path = sec_dir / n_vault_file
+        if os.path.lexists(n_vault_path) and not os.path.islink(n_vault_path):
+            named_vault_meta.append({
+                "device_nickname": n_nick,
+                "subslot_device_id": str(named_entry.get("subslot_device_id") or n_nick),
+                "device_spki_sha256": str(named_entry.get("spki_sha256") or ""),
+                "vault_filename": n_vault_file,
+            })
     bundle = {
         "schema": "chaos-control-e2ee-vault/v3",
         "owner_hash": str(eff_vault["owner_hash"]),
@@ -2094,6 +2557,8 @@ def export_vault_bundle(
             "registry.json": json.dumps(reg_doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         },
     }
+    if named_vault_meta:
+        bundle["named_mobile_vault_metadata"] = named_vault_meta
     _write_0600(target, json.dumps(bundle, indent=2, sort_keys=True) + "\n")
     return {"ok": True, "output_path": str(target), "owner_hash": bundle["owner_hash"]}
 
@@ -2112,6 +2577,7 @@ def cmd_revoke(args: argparse.Namespace) -> int:
         secrets_dir = raw_sec.resolve()
         vault = cc.generate_owner_vault(secrets_dir)
         registry = DeviceRegistry(vault)
+        _emit_nickname_notice_if_ascii(args.nickname)
         revoked = registry.revoke_device(args.nickname)
         export_vault_bundle(secrets_dir, vault=vault, registry=registry)
         print(
@@ -2369,7 +2835,9 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
         reg_doc = _read_strict_json_safe(reg_path, limit=262_144, label="device registry")
         if not isinstance(reg_doc, dict):
             raise ValueError("registry.json is not a JSON object")
-        if str(reg_doc.get("version", "")) != REGISTRY_VERSION or reg_doc.get("schema") != REGISTRY_SCHEMA:
+        is_v3 = str(reg_doc.get("version", "")) == REGISTRY_VERSION and reg_doc.get("schema") == REGISTRY_SCHEMA
+        is_v4 = str(reg_doc.get("version", "")) == FLEET_REGISTRY_VERSION and reg_doc.get("schema") == FLEET_REGISTRY_SCHEMA
+        if not (is_v3 or is_v4):
             raise ValueError("Unsupported registry.json schema/version")
         got_kid = str(reg_doc.get("owner_kid", "")).strip().lower()
         if not got_kid or not hmac.compare_digest(expected_kid.encode("ascii"), got_kid.encode("ascii")):
@@ -2400,6 +2868,7 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
         }
         active_devices: list[str] = []
         active_desktop_nick: str | None = None
+        active_spkis: set[str] = set()
         for slot_name in VALID_SLOTS:
             entry = slots.get(slot_name)
             if entry is None:
@@ -2419,9 +2888,58 @@ def _doctor_check_spki_and_vault(sec_dir: Path) -> tuple[dict[str, Any], str | N
                 raise ValueError(f"Device '{nick}' spki_sha256 does not match device_spki_b64")
             if recorded_sha in revoked:
                 raise ValueError(f"Active device '{nick}' SPKI is listed in revoked_spkis")
+            if recorded_sha in active_spkis:
+                raise ValueError(f"Duplicate active hardware SPKI on device '{nick}'")
+            active_spkis.add(recorded_sha)
             active_devices.append(f"{slot_name}:{nick}")
             if slot_name == "desktop":
                 active_desktop_nick = nick
+
+        named = reg_doc.get("named_devices")
+        if named is not None:
+            if not isinstance(named, dict):
+                raise ValueError("Invalid named_devices map in registry.json")
+            for nkey in sorted(named.keys()):
+                nval = named[nkey]
+                if not isinstance(nkey, str) or nkey in VALID_SLOTS or not NICKNAME_RE.fullmatch(nkey) or not isinstance(nval, dict):
+                    raise ValueError(f"Invalid named_devices entry {nkey!r}")
+                nslot = nval.get("slot")
+                if nslot not in VALID_SLOTS:
+                    raise ValueError(f"Invalid slot in named_devices[{nkey!r}]")
+                nplat = nval.get("platform")
+                valid_plats = MOBILE_PLATFORMS if nslot == "mobile" else DESKTOP_PLATFORMS
+                if not isinstance(nplat, str) or nplat not in valid_plats:
+                    raise ValueError(f"Invalid platform in named_devices[{nkey!r}]")
+                prof = nval.get("device_profile")
+                if prof is not None and prof != f"{nslot}-{nplat}":
+                    raise ValueError(f"Invalid device_profile in named_devices[{nkey!r}]")
+                nstatus = nval.get("status")
+                if nstatus not in ("active", "revoked"):
+                    raise ValueError(f"Invalid status in named_devices[{nkey!r}]")
+                sub_id = nval.get("subslot_device_id")
+                if sub_id is not None and (
+                    not isinstance(sub_id, str)
+                    or not SUBSLOT_ID_RE.fullmatch(sub_id)
+                    or _RAW_UDID_RE.fullmatch(sub_id)
+                ):
+                    raise ValueError(f"Invalid subslot_device_id in named_devices[{nkey!r}]")
+                if nval.get("nickname") != nkey:
+                    raise ValueError(f"Nickname mismatch in named_devices[{nkey!r}]")
+                dev_spki_b64 = str(nval.get("device_spki_b64", "")).strip()
+                dev_spki_der = base64.b64decode(dev_spki_b64, validate=True)
+                if len(dev_spki_der) < 65:
+                    raise ValueError(f"Named device '{nkey}' SPKI DER shorter than 65 bytes")
+                computed_sha = hashlib.sha256(dev_spki_der).hexdigest()
+                recorded_sha = str(nval.get("spki_sha256", "")).strip().lower()
+                if not hmac.compare_digest(computed_sha.encode("ascii"), recorded_sha.encode("ascii")):
+                    raise ValueError(f"Named device '{nkey}' spki_sha256 does not match device_spki_b64")
+                if nstatus == "active":
+                    if recorded_sha in revoked:
+                        raise ValueError(f"Active named device '{nkey}' SPKI is listed in revoked_spkis")
+                    if recorded_sha in active_spkis:
+                        raise ValueError(f"Duplicate active hardware SPKI on named device '{nkey}'")
+                    active_spkis.add(recorded_sha)
+                    active_devices.append(f"{nslot}:{nkey}")
     except Exception as exc:
         return (
             {
@@ -3462,6 +3980,8 @@ def cmd_campaign(args: argparse.Namespace) -> int:
     action = args.campaign_action
     if action == "investigate":
         spec = load_task_file(args.spec)
+        if args.target:
+            _emit_nickname_notice_if_ascii(args.target)
         resolved_dev = resolve_target_device(
             registry,
             target=args.target or None,
@@ -3477,9 +3997,10 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             session_id=session_id,
             explicit_seq=getattr(args, "seq", None),
         )
+        device_vault = _load_device_vault(vault, secrets_dir, resolved_dev)
         env_v3 = cc.seal_task_envelope_v3(
             spec,
-            vault,
+            device_vault,
             target_nickname=resolved_dev["nickname"],
             target_slot=resolved_dev["slot"],
             target_device_spki_sha256=resolved_dev["spki_sha256"],
@@ -3520,6 +4041,8 @@ def cmd_campaign(args: argparse.Namespace) -> int:
         plan = load_task_file(args.plan)
         target_info = snap.get("target") if isinstance(snap.get("target"), dict) else {}
         nick = str(args.target or target_info.get("nickname") or "").strip()
+        if nick:
+            _emit_nickname_notice_if_ascii(nick)
         resolved_dev = resolve_target_device(
             registry,
             target=nick or None,
@@ -3534,6 +4057,7 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             target_slot=resolved_dev["slot"],
             target_device_spki_sha256=resolved_dev["spki_sha256"],
             owner_kid=str(vault["kid"]),
+            registry=registry,
         )
         session_id = _resolve_campaign_session_id(getattr(args, "session_id", None), plan)
         seq = _next_campaign_seq(
@@ -3543,9 +4067,10 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             explicit_seq=getattr(args, "seq", None),
             now_ms=lease.issued_at_ms,
         )
+        device_vault = _load_device_vault(vault, secrets_dir, resolved_dev)
         envelope_v3 = cc.seal_task_envelope_v3(
             plan,
-            vault,
+            device_vault,
             target_nickname=resolved_dev["nickname"],
             target_slot=resolved_dev["slot"],
             target_device_spki_sha256=resolved_dev["spki_sha256"],
@@ -3597,18 +4122,24 @@ def cmd_campaign(args: argparse.Namespace) -> int:
             if isinstance(lease_doc.get("envelope_v3"), dict):
                 envelope_v3 = lease_doc["envelope_v3"]
 
+        plan_target_nick = str(plan.get("target_nickname") or "").strip().lower()
+        meta_target_nick = str(
+            target_meta.get("nickname")
+            or (lease_raw.get("target_nickname") if isinstance(lease_raw, dict) else "")
+            or ""
+        ).strip().lower()
+        if plan_target_nick and meta_target_nick and plan_target_nick != meta_target_nick:
+            raise cc.ChaosSecurityError(
+                "TARGET_NICKNAME_MISMATCH",
+                f"Plan target_nickname '{plan_target_nick}' does not match lease target_nickname '{meta_target_nick}'",
+            )
         resolved_slot = str(
             plan.get("target_slot")
             or target_meta.get("slot")
             or (lease_raw.get("target_slot") if isinstance(lease_raw, dict) else "")
             or "desktop"
         ).strip().lower()
-        resolved_nick = str(
-            plan.get("target_nickname")
-            or target_meta.get("nickname")
-            or (lease_raw.get("target_nickname") if isinstance(lease_raw, dict) else "")
-            or ""
-        ).strip().lower()
+        resolved_nick = str(plan_target_nick or meta_target_nick or "").strip().lower()
         resolved_spki = str(
             plan.get("target_device_spki_sha256")
             or target_meta.get("spki_sha256")
@@ -3655,23 +4186,39 @@ def cmd_campaign(args: argparse.Namespace) -> int:
                     "Mobile CampaignApprovalLease requires --bus-root or --relay-url; "
                     "refusing to run mobile actions on DesktopBatchExecutor"
                 )
+            resolved_mobile = None
+            if lease.target_nickname:
+                resolved_mobile = registry.get_active_device(lease.target_nickname)
+            elif lease.target_device_spki_sha256:
+                resolved_mobile = registry.find_device_by_spki(lease.target_device_spki_sha256)
+            elif registry.list_active_devices_for_slot("mobile"):
+                resolved_mobile = resolve_target_device(
+                    registry,
+                    target="mobile",
+                    task=plan,
+                    learned_preferences=learning.get_preferred_device_map(),
+                    enforce_heartbeat=False,
+                )
+            eff_mobile_nick = str((resolved_mobile or {}).get("nickname") or lease.target_nickname or "phone").strip().lower()
+            eff_mobile_spki = str((resolved_mobile or {}).get("spki_sha256") or lease.target_device_spki_sha256 or ("0" * 64)).strip().lower()
             if envelope_v3 is not None:
                 env_out = envelope_v3
             else:
                 exec_session_id = _resolve_campaign_session_id(getattr(args, "session_id", ""), plan)
                 exec_seq = _next_campaign_seq(
                     secrets_dir,
-                    target_nickname=lease.target_nickname or "phone",
+                    target_nickname=eff_mobile_nick,
                     session_id=exec_session_id,
                     explicit_seq=getattr(args, "seq", None),
                     now_ms=lease.issued_at_ms,
                 )
+                device_vault = _load_device_vault(vault, secrets_dir, resolved_mobile)
                 env_out = cc.seal_task_envelope_v3(
                     plan,
-                    vault,
-                    target_nickname=lease.target_nickname or "phone",
+                    device_vault,
+                    target_nickname=eff_mobile_nick,
                     target_slot="mobile",
-                    target_device_spki_sha256=lease.target_device_spki_sha256 or ("0" * 64),
+                    target_device_spki_sha256=eff_mobile_spki,
                     batch_preauthorized=True,
                     phase="EXECUTE_SILENTLY",
                     campaign_lease=lease,
@@ -3701,8 +4248,8 @@ def cmd_campaign(args: argparse.Namespace) -> int:
                     )
                 if args.bus_root:
                     bus_root_p = Path(args.bus_root).expanduser().resolve()
-                    safe_nick = validate_nickname(lease.target_nickname or "phone")
-                    subpath = f"queue/mobile/{safe_nick}"
+                    safe_nick = validate_nickname(eff_mobile_nick)
+                    subpath = f"queue/{safe_nick}"
                     bus_p = _safe_bus_task_path(bus_root_p, subpath, str(env_out["task_id"]))
                     for d in (bus_root_p, bus_root_p / "queue", bus_p.parent):
                         d.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3804,6 +4351,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint (e.g. wss://relay.example.com/ws) to embed in scratch APK")
     p_init.add_argument("--relay-secret-env", default="", help="Optional env var name (e.g. CHAOS_RELAY_SECRET) holding 64-hex relay HMAC secret")
     p_init.add_argument("--device-nickname", default="phone", help="Nickname for the mobile slot in registry.json (default: phone)")
+    p_init.add_argument("--secondary-mobile", action="store_true", help="Enroll and seal as an isolated named secondary mobile device without modifying primary slots['mobile']")
+    p_init.add_argument("--named-device", default="", help="Named secondary mobile device nickname (implies --secondary-mobile)")
     p_init.add_argument("--drive-queue-id", default="", help="Optional private cloud Drive queue folder ID")
     p_init.add_argument("--drive-results-id", default="", help="Optional private cloud Drive results folder ID")
     p_init.add_argument("--relay-spki-pin", default="", help="Optional 64-char SHA-256 hex leaf SPKI pin of relay")
@@ -3856,7 +4405,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_pair.add_argument("--aliases", default="", help="Comma-separated custom aliases")
     p_pair.add_argument("--rotate", action="store_true", help="Rotate existing mobile slot and tombstone old SPKI")
     p_pair.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
+    p_pair.add_argument("--secondary-mobile", action="store_true", help="Register as an isolated named secondary mobile device without modifying primary slots['mobile']")
+    p_pair.add_argument("--named-device", default="", help="Named secondary mobile device nickname (implies --secondary-mobile)")
     p_pair.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_sec_mob = sub.add_parser(
+        "seal-secondary-mobile",
+        help="Enroll and seal an isolated secondary named mobile device with fresh SPKI and E2EE key.",
+    )
+    p_sec_mob.add_argument("--nickname", required=True, help="Secondary mobile device nickname (mixed-case normalized with notice)")
+    p_sec_mob.add_argument("--platform", choices=["android", "ios"], default="android")
+    p_sec_mob.add_argument("--subslot-device-id", default="", help="Optional logical subslot_device_id (defaults to normalized nickname)")
+    p_sec_mob.add_argument("--device-spki-b64", default="", help="Optional caller-supplied hardware SPKI DER (base64); generated fresh if omitted")
+    p_sec_mob.add_argument("--aliases", default="", help="Comma-separated custom aliases")
+    p_sec_mob.add_argument("--rotate", action="store_true", help="Rotate existing named mobile device and tombstone old SPKI")
+    p_sec_mob.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
+    p_sec_mob.add_argument("--relay-url", default=os.environ.get("CHAOS_RELAY_URL", ""), help="HTTPS URL of relay (or inherited from primary mobile vault)")
+    p_sec_mob.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint")
+    p_sec_mob.add_argument("--relay-secret-env", default="", help="Optional env var name holding >=32-char relay HMAC secret")
+    p_sec_mob.add_argument("--relay-spki-pin", default="", help="Optional 64-char SHA-256 hex leaf SPKI pin of relay")
+    p_sec_mob.add_argument("--relay-next-spki-pin", default="", help="Optional 64-char SHA-256 hex standby rotation SPKI pin")
+    p_sec_mob.add_argument("--drive-queue-id", default="", help="Optional private Drive queue folder ID")
+    p_sec_mob.add_argument("--existing-p12", default="", help="Optional path to existing RSA-4096 PKCS#12 release keystore")
+    p_sec_mob.add_argument("--keystore-alias", default="", help="Optional key alias inside PKCS#12 keystore")
+    p_sec_mob.add_argument("--output", default="", help="Optional destination path for sealed APK or manifest base")
+    p_sec_mob.add_argument("--bundle-sealed-source", action="store_true", help="Emit verified sealed Android source archive without running aapt2/d8")
+    p_sec_mob.add_argument("--verify-only", action="store_true", help="Validate inputs and write isolated vault + sealed manifest without JDK/Android SDK rebuild")
+    p_sec_mob.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
 
     p_desk = sub.add_parser("enroll-desktop", help="Enroll standalone Linux, Windows, or macOS desktop node.")
     p_desk.add_argument("--nickname", required=True, help="Desktop nickname (^[a-z0-9][a-z0-9_-]{1,23}$)")
@@ -4016,6 +4591,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     handlers = {
         "init-and-seal": cmd_init_and_seal,
+        "seal-secondary-mobile": cmd_seal_secondary_mobile,
         "seal-task": cmd_seal_task,
         "pair-phone": cmd_pair_phone,
         "enroll-desktop": cmd_enroll_desktop,

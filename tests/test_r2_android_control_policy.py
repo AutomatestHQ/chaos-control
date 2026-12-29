@@ -815,7 +815,13 @@ class AndroidManifestAndRuntimeContractTests(unittest.TestCase):
         filters = recv.findall("intent-filter")
         self.assertEqual(len(filters), 1)
         actions = [a.attrib.get(f"{ANDROID_NS}name") for a in filters[0].findall("action")]
-        self.assertEqual(actions, ["android.intent.action.MY_PACKAGE_REPLACED"])
+        self.assertEqual(
+            actions,
+            [
+                "android.intent.action.MY_PACKAGE_REPLACED",
+                "android.intent.action.BOOT_COMPLETED",
+            ],
+        )
         self.assertEqual(filters[0].findall("category"), [])
         self.assertEqual(filters[0].findall("data"), [])
 

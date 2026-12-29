@@ -41,6 +41,7 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
 
     private final URI uri;
     private final SSLSocketFactory customSslFactory;
+    private final boolean hasExplicitSpkiPin;
     private final SecureRandom rng = new SecureRandom();
     private final Object writeLock = new Object();
 
@@ -50,12 +51,17 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
     private volatile boolean closed = false;
 
     public Rfc6455TlsWebSocket(URI uri) {
-        this(uri, null);
+        this(uri, null, false);
     }
 
     public Rfc6455TlsWebSocket(URI uri, SSLSocketFactory customSslFactory) {
+        this(uri, customSslFactory, false);
+    }
+
+    public Rfc6455TlsWebSocket(URI uri, SSLSocketFactory customSslFactory, boolean hasExplicitSpkiPin) {
         this.uri = uri;
         this.customSslFactory = customSslFactory;
+        this.hasExplicitSpkiPin = hasExplicitSpkiPin;
     }
 
     public void connect(int connectTimeoutMs) throws IOException {
@@ -90,10 +96,14 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
                     : (SSLSocketFactory) SSLSocketFactory.getDefault();
             SSLSocket ssl = (SSLSocket) factory.createSocket(tcp, socketHost, port, true);
             SSLParameters params = ssl.getSSLParameters();
+            boolean isIpLiteral = socketHost.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") || socketHost.contains(":");
+            boolean isLoopback = "127.0.0.1".equals(socketHost)
+                    || "localhost".equalsIgnoreCase(socketHost)
+                    || "::1".equals(socketHost);
             if (!socketHost.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") && !socketHost.contains(":")) {
                 params.setServerNames(Collections.singletonList(new SNIHostName(socketHost)));
             }
-            if (customSslFactory == null) {
+            if (!isLoopback && (!isIpLiteral || !hasExplicitSpkiPin)) {
                 params.setEndpointIdentificationAlgorithm("HTTPS");
             }
             ssl.setSSLParameters(params);

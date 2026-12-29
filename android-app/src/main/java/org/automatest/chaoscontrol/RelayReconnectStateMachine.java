@@ -114,6 +114,8 @@ final class RelayReconnectStateMachine {
     private Object authedSocket = null;
     private long authedAtNanos = 0L;
     private boolean hasAuthedAtNanos = false;
+    private boolean networkWakeRequested = false;
+    private boolean attemptReset = false;
 
     StartDecision onActionStart(boolean isExplicitStartAction, int startId) {
         synchronized (lock) {
@@ -201,6 +203,8 @@ final class RelayReconnectStateMachine {
                 authedSocket = socket;
                 authedAtNanos = nowNanos;
                 hasAuthedAtNanos = true;
+                networkWakeRequested = false;
+                attemptReset = false;
                 if (authReconnectGen >= 0L && explicitReconnectGen == authReconnectGen) {
                     explicitReconnectPending = false;
                 }
@@ -264,12 +268,61 @@ final class RelayReconnectStateMachine {
         }
     }
 
+    /**
+     * Signals a network handoff/availability change. Always marks backoff attempt for reset;
+     * when running and not currently authenticated, returns the loop thread so the caller can
+     * interrupt a sleeping backoff immediately.
+     */
+    Object onNetworkChanged() {
+        synchronized (lock) {
+            attemptReset = true;
+            if (!running) {
+                return null;
+            }
+            if (activeSocket == null || activeSocket != authedSocket) {
+                networkWakeRequested = true;
+                return loopThread;
+            }
+            return null;
+        }
+    }
+
+    boolean consumeNetworkWake() {
+        synchronized (lock) {
+            boolean wasRequested = networkWakeRequested;
+            networkWakeRequested = false;
+            return wasRequested;
+        }
+    }
+
+    boolean consumeAttemptReset() {
+        synchronized (lock) {
+            boolean wasReset = attemptReset;
+            attemptReset = false;
+            return wasReset;
+        }
+    }
+
+    boolean isNetworkWakeRequested() {
+        synchronized (lock) {
+            return networkWakeRequested;
+        }
+    }
+
+    boolean isAttemptResetPending() {
+        synchronized (lock) {
+            return attemptReset;
+        }
+    }
+
     StopPlan onStopEverything() {
         synchronized (lock) {
             running = false;
             loopGen++;
             explicitReconnectGen++;
             explicitReconnectPending = false;
+            networkWakeRequested = false;
+            attemptReset = false;
             Object s = activeSocket;
             activeSocket = null;
             authedSocket = null;

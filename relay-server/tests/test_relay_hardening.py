@@ -745,13 +745,14 @@ class RelayHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pd.uploaded, 1)
 
         # M-7: Stale replaced writer's device_hello must NOT overwrite active mobile nickname
-        r2, w2 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, nickname="fresh_mob", key_bytes=b"r1-live-ws-key-2")
+        # Reconnect with the same nickname ("phone") so w2 legitimately replaces w1 under #356 multi-mobile isolation.
+        r2, w2 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, nickname="phone", key_bytes=b"r1-live-ws-key-2")
         self._spawn_phone_echo(r2, w2, cmds)
-        await _wait_until(lambda: self.state.phone_writer is not None and self.state.devices["mobile"]["nickname"] == "fresh_mob")
+        await _wait_until(lambda: self.state.phone_writer is not None and self.state.devices["mobile"]["nickname"] == "phone")
         w1.write(_ws_client_frame(0x1, json.dumps({"type": "device_hello", "slot": "mobile", "nickname": "stale_mob"}).encode("utf-8")))
         w1.close()
         w2.close()
-        self.assertEqual(self.state.devices["mobile"]["nickname"], "fresh_mob")
+        self.assertEqual(self.state.devices["mobile"]["nickname"], "phone")
 
         # L-3: Non-dict rpc_result normalized cleanly
         r3, w3 = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=b"r1-live-ws-key-3")

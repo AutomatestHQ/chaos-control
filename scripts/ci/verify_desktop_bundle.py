@@ -67,6 +67,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/permission_subset.py",
     "core/playbook_cache.py",
     "core/transport_guards.py",
+    "core/multi_transport_failover.py",
     "core/recipe_verifier.py",
     "core/session_lock.py",
     "core/three_d_lease.py",

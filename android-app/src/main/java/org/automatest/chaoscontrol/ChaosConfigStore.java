@@ -16,8 +16,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
 final class ChaosConfigStore {
@@ -31,6 +29,11 @@ final class ChaosConfigStore {
     static final String KEY_MIN_STREAM_CERT_EPOCH = "min_stream_cert_epoch";
     static final String KEY_PAUSED = "owner_paused";
     static final String KEY_RELAY_ENABLED = "relay_enabled";
+    static final String KEY_TUNNEL_WS_URL = "tunnel_ws_url";
+    static final String KEY_LAN_WS_URL = "lan_ws_url";
+    static final String KEY_CCB1_BEACON = "ccb1_beacon";
+    static final String KEY_SUBSLOT_DEVICE_ID = "subslot_device_id";
+    static final String KEY_LAST_TRANSPORT_BANNER = "last_transport_banner";
     static final String KEY_KEEP_SCREEN_AWAKE_DURING_SESSION = "keep_screen_awake_during_session";
     static final boolean DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION = true;
     static final String KEY_WAKE_SCREEN_FOR_SESSION = "wake_screen_for_active_session_and_restore";
@@ -39,12 +42,16 @@ final class ChaosConfigStore {
     static final String THEME_SYSTEM = "system";
     static final String THEME_LIGHT = "light";
     static final String THEME_DARK = "dark";
-    private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor();
     private static final Object WRITE_LOCK = new Object();
     private static volatile ChaosConfigStore instance;
 
     private final SharedPreferences prefs;
     private volatile String wsUrl;
+    private volatile String tunnelWsUrl;
+    private volatile String lanWsUrl;
+    private volatile String ccb1Beacon;
+    private volatile String subslotDeviceId;
+    private volatile String lastTransportBanner;
     private volatile String secretHex;
     private volatile String e2eeKeyHex;
     private volatile String deviceNickname;
@@ -68,19 +75,20 @@ final class ChaosConfigStore {
     ChaosConfigStore(SharedPreferences prefs) {
         this.prefs = prefs;
 
-        String rawWs = prefs.getString("ws_url", SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
+        String rawWs = safeGetString(prefs, "ws_url", SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
         String resolvedWs = isNonEmpty(rawWs) ? rawWs.trim() : safeTrim(SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
-        String resolvedSecret = prefs.getString("secret_hex", SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX);
-        String resolvedE2ee = prefs.getString("e2ee_key_hex", SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX);
-        String resolvedDevSpki = prefs.getString("device_spki_sha256", SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256);
-        String resolvedOwnerSpki = prefs.getString(KEY_SEALED_OWNER_SPKI_B64, "");
+        String resolvedSecret = safeGetString(prefs, "secret_hex", SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX);
+        String resolvedE2ee = safeGetString(prefs, "e2ee_key_hex", SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX);
+        String resolvedDevSpki = safeGetString(prefs, "device_spki_sha256", SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256);
+        String resolvedOwnerSpki = safeGetString(prefs, KEY_SEALED_OWNER_SPKI_B64, "");
 
-        if (SealedConfig.SEALED_MODE
+        if (prefs != null
+                && SealedConfig.SEALED_MODE
                 && SealedConfig.OWNER_ECDSA_SPKI_B64 != null
                 && !SealedConfig.OWNER_ECDSA_SPKI_B64.isEmpty()
                 && !SealedConfig.OWNER_ECDSA_SPKI_B64.contains("REPLACE_WITH_")) {
             String compiledDefaultsSha = computeCompiledDefaultsSha256();
-            String storedDefaultsSha = prefs.getString(KEY_SEALED_DEFAULTS_SHA256, "");
+            String storedDefaultsSha = safeGetString(prefs, KEY_SEALED_DEFAULTS_SHA256, "");
             boolean ownerChanged = !SealedConfig.OWNER_ECDSA_SPKI_B64.equals(resolvedOwnerSpki);
             boolean defaultsChanged = !compiledDefaultsSha.isEmpty()
                     && !compiledDefaultsSha.equals(storedDefaultsSha);
@@ -97,7 +105,7 @@ final class ChaosConfigStore {
                             .toLowerCase(Locale.ROOT);
                     editor.putString("device_spki_sha256", resolvedDevSpki);
                 }
-                String existingWsPref = prefs.getString("ws_url", "");
+                String existingWsPref = safeGetString(prefs, "ws_url", "");
                 if (isNonEmpty(SealedPairingDefaults.DEFAULT_RELAY_WS_URL) && !isNonEmpty(existingWsPref)) {
                     resolvedWs = SealedPairingDefaults.DEFAULT_RELAY_WS_URL.trim();
                     editor.putString("ws_url", resolvedWs);
@@ -119,26 +127,99 @@ final class ChaosConfigStore {
         }
 
         this.wsUrl = resolvedWs;
+        this.tunnelWsUrl = safeTrim(safeGetString(prefs, KEY_TUNNEL_WS_URL, ""));
+        this.lanWsUrl = safeTrim(safeGetString(prefs, KEY_LAN_WS_URL, ""));
+        this.ccb1Beacon = safeTrim(safeGetString(prefs, KEY_CCB1_BEACON, ""));
+        this.subslotDeviceId = safeTrim(safeGetString(prefs, KEY_SUBSLOT_DEVICE_ID, ""));
+        this.lastTransportBanner = safeTrim(safeGetString(prefs, KEY_LAST_TRANSPORT_BANNER, ""));
         this.secretHex = safeTrim(resolvedSecret);
         this.e2eeKeyHex = safeTrim(resolvedE2ee);
         String defaultNick = isNonEmpty(SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME)
                 ? SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME.trim()
                 : SealedConfig.DEVICE_NICKNAME;
-        this.deviceNickname = prefs.getString("device_nickname", defaultNick);
+        this.deviceNickname = safeGetString(prefs, "device_nickname", defaultNick);
         this.deviceSpkiSha256 = safeTrim(resolvedDevSpki);
         this.sealedOwnerSpkiB64 = safeTrim(resolvedOwnerSpki);
-        this.allowMainDisplay = prefs.getBoolean("allow_main_display", false);
-        this.keepScreenAwakeDuringSession = prefs.getBoolean(
-                KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION);
-        this.wakeScreenForSession = prefs.getBoolean(
-                KEY_WAKE_SCREEN_FOR_SESSION, DEFAULT_WAKE_SCREEN_FOR_SESSION);
-        this.notificationsEnabled = prefs.getBoolean("notifications_enabled", true);
-        this.themeMode = normalizeThemeMode(prefs.getString("theme_mode", THEME_SYSTEM));
-        this.blockedPackages = parseBlockedPackages(prefs.getString(KEY_BLOCKED_PACKAGES, ""));
-        this.revokedSpkis = parseRevokedSpkis(prefs.getString(KEY_REVOKED_SPKIS, ""));
-        this.minStreamCertEpoch = parseMinStreamCertEpoch(prefs.getString(KEY_MIN_STREAM_CERT_EPOCH, "1"));
-        this.paused = prefs.getBoolean(KEY_PAUSED, false);
-        this.relayEnabled = prefs.getBoolean(KEY_RELAY_ENABLED, false);
+        this.allowMainDisplay = safeGetBoolean(prefs, "allow_main_display", false);
+        this.keepScreenAwakeDuringSession = safeGetBoolean(
+                prefs, KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION);
+        this.wakeScreenForSession = safeGetBoolean(
+                prefs, KEY_WAKE_SCREEN_FOR_SESSION, DEFAULT_WAKE_SCREEN_FOR_SESSION);
+        this.notificationsEnabled = safeGetBoolean(prefs, "notifications_enabled", true);
+        String rawTheme = THEME_SYSTEM;
+        if (prefs != null) {
+            try {
+                rawTheme = prefs.getString("theme_mode", THEME_SYSTEM);
+            } catch (RuntimeException ignored) {
+                rawTheme = THEME_SYSTEM;
+            }
+        }
+        this.themeMode = normalizeThemeMode(rawTheme);
+        this.blockedPackages = parseBlockedPackages(safeGetString(prefs, KEY_BLOCKED_PACKAGES, ""));
+        this.revokedSpkis = parseRevokedSpkis(safeGetString(prefs, KEY_REVOKED_SPKIS, ""));
+        this.minStreamCertEpoch = parseMinStreamCertEpoch(safeGetString(prefs, KEY_MIN_STREAM_CERT_EPOCH, "1"));
+        this.paused = safeGetBoolean(prefs, KEY_PAUSED, false);
+        this.relayEnabled = safeGetBoolean(prefs, KEY_RELAY_ENABLED, false);
+    }
+
+    private static String safeGetString(SharedPreferences p, String key, String def) {
+        if (p == null) {
+            return def == null ? "" : def;
+        }
+        try {
+            String v = p.getString(key, def);
+            return v == null ? (def == null ? "" : def) : v;
+        } catch (RuntimeException ignored) {
+            return def == null ? "" : def;
+        }
+    }
+
+    private static boolean safeGetBoolean(SharedPreferences p, String key, boolean def) {
+        if (p == null) {
+            return def;
+        }
+        try {
+            return p.getBoolean(key, def);
+        } catch (RuntimeException ignored) {
+            return def;
+        }
+    }
+
+    /**
+     * Identifies transient Android Keystore / lock-state / credential-encrypted storage failures.
+     * Callers MUST preserve persisted paired vault credentials on these errors instead of wiping.
+     */
+    static boolean isTransientKeystoreError(Throwable t) {
+        Throwable cur = t;
+        for (int depth = 0; cur != null && depth < 8; depth++) {
+            String cls = cur.getClass().getName().toLowerCase(Locale.ROOT);
+            String msg = cur.getMessage() == null ? "" : cur.getMessage().toLowerCase(Locale.ROOT);
+            if (cls.contains("usernotauthenticated")
+                    || cls.contains("keystoreexception")
+                    || cls.contains("strongboxunavailable")
+                    || cls.contains("providerexception")
+                    || cls.contains("keypermanentlyinvalidated")
+                    || cls.contains("invalidkeyexception")) {
+                return true;
+            }
+            if (msg.contains("keystore")
+                    || msg.contains("temporarily locked")
+                    || msg.contains("user not authenticated")
+                    || msg.contains("device locked")
+                    || msg.contains("keymaster")
+                    || msg.contains("keymint")
+                    || msg.contains("direct boot")
+                    || msg.contains("credential encrypted")
+                    || msg.contains("ce storage")) {
+                return true;
+            }
+            Throwable next = cur.getCause();
+            if (next == cur) {
+                break;
+            }
+            cur = next;
+        }
+        return false;
     }
 
     private static boolean isNonEmpty(String s) {
@@ -193,6 +274,11 @@ final class ChaosConfigStore {
     }
 
     String wsUrl() { return wsUrl == null ? "" : wsUrl; }
+    String tunnelWsUrl() { return tunnelWsUrl == null ? "" : tunnelWsUrl; }
+    String lanWsUrl() { return lanWsUrl == null ? "" : lanWsUrl; }
+    String ccb1Beacon() { return ccb1Beacon == null ? "" : ccb1Beacon; }
+    String subslotDeviceId() { return subslotDeviceId == null ? "" : subslotDeviceId; }
+    String lastTransportBanner() { return lastTransportBanner == null ? "" : lastTransportBanner; }
     String secretHex() { return secretHex == null ? "" : secretHex; }
     String e2eeKeyHex() { return e2eeKeyHex == null ? "" : e2eeKeyHex; }
     String sealedOwnerSpkiB64() { return sealedOwnerSpkiB64 == null ? "" : sealedOwnerSpkiB64; }
@@ -229,43 +315,100 @@ final class ChaosConfigStore {
     int minStreamCertEpoch() { return minStreamCertEpoch; }
     boolean isPaused() { return paused; }
     boolean relayEnabled() { return relayEnabled; }
+    boolean isRelayEnabled() { return relayEnabled; }
+
+    private static void flushDurable(SharedPreferences.Editor ed) {
+        if (ed == null) {
+            return;
+        }
+        try {
+            java.lang.reflect.Method commitMethod = ed.getClass().getMethod("commit");
+            commitMethod.invoke(ed);
+            return;
+        } catch (NoSuchMethodException ignored) {
+            // Minimal JDK test stubs only expose apply().
+        } catch (Throwable ignored) {
+            // Fall back to apply() if commit() fails on an exotic wrapper.
+        }
+        ed.apply();
+    }
 
     void setBlockedPackages(Collection<String> packages) {
         Set<String> normalized = normalizeBlockedPackages(packages);
         final String serialized = String.join(",", normalized);
         synchronized (WRITE_LOCK) {
             this.blockedPackages = normalized;
-            IO_EXEC.execute(() -> prefs.edit().putString(KEY_BLOCKED_PACKAGES, serialized).apply());
+            flushDurable(prefs.edit().putString(KEY_BLOCKED_PACKAGES, serialized));
         }
     }
 
     void setPaused(boolean isPaused) {
         synchronized (WRITE_LOCK) {
             this.paused = isPaused;
-            IO_EXEC.execute(() -> prefs.edit().putBoolean(KEY_PAUSED, isPaused).apply());
+            flushDurable(prefs.edit().putBoolean(KEY_PAUSED, isPaused));
+        }
+    }
+
+    void updateFailoverTransports(String newTunnelWsUrl, String newLanWsUrl, String newCcb1Beacon) {
+        synchronized (WRITE_LOCK) {
+            SharedPreferences.Editor ed = prefs.edit();
+            if (newTunnelWsUrl != null) {
+                String clean = newTunnelWsUrl.trim();
+                if (clean.isEmpty() || isValidRelayWsUrl(clean)) {
+                    this.tunnelWsUrl = clean;
+                    ed.putString(KEY_TUNNEL_WS_URL, clean);
+                }
+            }
+            if (newLanWsUrl != null) {
+                String clean = newLanWsUrl.trim();
+                if (clean.isEmpty() || isValidRelayWsUrl(clean)) {
+                    this.lanWsUrl = clean;
+                    ed.putString(KEY_LAN_WS_URL, clean);
+                }
+            }
+            if (newCcb1Beacon != null) {
+                String clean = newCcb1Beacon.trim();
+                this.ccb1Beacon = clean;
+                ed.putString(KEY_CCB1_BEACON, clean);
+            }
+            flushDurable(ed);
+        }
+    }
+
+    void setSubslotDeviceId(String id) {
+        final String clean = id == null ? "" : id.trim();
+        synchronized (WRITE_LOCK) {
+            this.subslotDeviceId = clean;
+            flushDurable(prefs.edit().putString(KEY_SUBSLOT_DEVICE_ID, clean));
+        }
+    }
+
+    void setLastTransportBanner(String banner) {
+        final String clean = banner == null ? "" : banner.trim();
+        synchronized (WRITE_LOCK) {
+            this.lastTransportBanner = clean;
+            flushDurable(prefs.edit().putString(KEY_LAST_TRANSPORT_BANNER, clean));
         }
     }
 
     void setKeepScreenAwakeDuringSession(boolean enabled) {
         synchronized (WRITE_LOCK) {
             this.keepScreenAwakeDuringSession = enabled;
-            // Enqueue directly in SharedPreferences so setting persists reliably across restarts.
-            prefs.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, enabled).apply();
+            flushDurable(prefs.edit().putBoolean(KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, enabled));
         }
     }
 
     void setWakeScreenForSession(boolean enabled) {
         synchronized (WRITE_LOCK) {
             this.wakeScreenForSession = enabled;
-            prefs.edit().putBoolean(KEY_WAKE_SCREEN_FOR_SESSION, enabled).apply();
+            flushDurable(prefs.edit().putBoolean(KEY_WAKE_SCREEN_FOR_SESSION, enabled));
         }
     }
 
     void setRelayEnabled(boolean enabled) {
         synchronized (WRITE_LOCK) {
             this.relayEnabled = enabled;
-            // Enqueue directly in Android QueuedWork so stopSelf()/process kill flushes it.
-            prefs.edit().putBoolean(KEY_RELAY_ENABLED, enabled).apply();
+            flushDurable(prefs.edit().putBoolean(KEY_RELAY_ENABLED, enabled));
         }
     }
 
@@ -403,12 +546,11 @@ final class ChaosConfigStore {
             this.secretHex = cleanSec;
             this.e2eeKeyHex = cleanE2ee;
             this.allowMainDisplay = allowMain;
-            prefs.edit()
+            flushDurable(prefs.edit()
                     .putString("ws_url", cleanUrl)
                     .putString("secret_hex", cleanSec)
                     .putString("e2ee_key_hex", cleanE2ee)
-                    .putBoolean("allow_main_display", allowMain)
-                    .apply();
+                    .putBoolean("allow_main_display", allowMain));
         }
     }
 
@@ -421,12 +563,11 @@ final class ChaosConfigStore {
             this.secretHex = cleanSec;
             this.e2eeKeyHex = cleanE2ee;
             this.allowMainDisplay = allowMain;
-            prefs.edit()
+            flushDurable(prefs.edit()
                     .putString("ws_url", cleanUrl)
                     .putString("secret_hex", cleanSec)
                     .putString("e2ee_key_hex", cleanE2ee)
-                    .putBoolean("allow_main_display", allowMain)
-                    .apply();
+                    .putBoolean("allow_main_display", allowMain));
         }
     }
 
@@ -435,9 +576,7 @@ final class ChaosConfigStore {
         if (cleanNick.isEmpty()) return;
         synchronized (WRITE_LOCK) {
             this.deviceNickname = cleanNick;
-            IO_EXEC.execute(() -> prefs.edit()
-                    .putString("device_nickname", cleanNick)
-                    .apply());
+            flushDurable(prefs.edit().putString("device_nickname", cleanNick));
         }
     }
 
@@ -450,17 +589,16 @@ final class ChaosConfigStore {
             }
             this.deviceSpkiSha256 = cleanSpki;
             final String persistedNick = this.deviceNickname;
-            IO_EXEC.execute(() -> prefs.edit()
+            flushDurable(prefs.edit()
                     .putString("device_nickname", persistedNick)
-                    .putString("device_spki_sha256", cleanSpki)
-                    .apply());
+                    .putString("device_spki_sha256", cleanSpki));
         }
     }
 
     void setNotificationsEnabled(boolean enabled) {
         synchronized (WRITE_LOCK) {
             this.notificationsEnabled = enabled;
-            IO_EXEC.execute(() -> prefs.edit().putBoolean("notifications_enabled", enabled).apply());
+            flushDurable(prefs.edit().putBoolean("notifications_enabled", enabled));
         }
     }
 
@@ -468,7 +606,7 @@ final class ChaosConfigStore {
         final String m = normalizeThemeMode(mode);
         synchronized (WRITE_LOCK) {
             this.themeMode = m;
-            IO_EXEC.execute(() -> prefs.edit().putString("theme_mode", m).apply());
+            flushDurable(prefs.edit().putString("theme_mode", m));
         }
     }
 
@@ -541,6 +679,22 @@ final class ChaosConfigStore {
             final String cleanNick = obj.optString("device_nickname", "").trim().toLowerCase(Locale.ROOT);
             final String cleanSpki = obj.optString("device_spki_sha256", "").trim().toLowerCase(Locale.ROOT);
             final boolean hasIdentity = !cleanNick.isEmpty() || !cleanSpki.isEmpty();
+            final String rawTunnel = obj.has(KEY_TUNNEL_WS_URL) ? obj.optString(KEY_TUNNEL_WS_URL, "") : "";
+            final String cleanTunnel = rawTunnel == null ? "" : rawTunnel.trim();
+            final boolean hasTunnel = !cleanTunnel.isEmpty()
+                    && !"null".equalsIgnoreCase(cleanTunnel)
+                    && isValidRelayWsUrl(cleanTunnel);
+            final String rawLan = obj.has(KEY_LAN_WS_URL) ? obj.optString(KEY_LAN_WS_URL, "") : "";
+            final String cleanLan = rawLan == null ? "" : rawLan.trim();
+            final boolean hasLan = !cleanLan.isEmpty()
+                    && !"null".equalsIgnoreCase(cleanLan)
+                    && isValidRelayWsUrl(cleanLan);
+            final String rawBeacon = obj.has(KEY_CCB1_BEACON) ? obj.optString(KEY_CCB1_BEACON, "") : "";
+            final String cleanBeacon = rawBeacon == null ? "" : rawBeacon.trim();
+            final boolean hasBeacon = !cleanBeacon.isEmpty() && !"null".equalsIgnoreCase(cleanBeacon);
+            final String rawSubslot = obj.has(KEY_SUBSLOT_DEVICE_ID) ? obj.optString(KEY_SUBSLOT_DEVICE_ID, "") : "";
+            final String cleanSubslot = rawSubslot == null ? "" : rawSubslot.trim();
+            final boolean hasSubslot = !cleanSubslot.isEmpty() && !"null".equalsIgnoreCase(cleanSubslot);
             final String cleanUrl = url;
             final String cleanSec = sec;
             synchronized (WRITE_LOCK) {
@@ -555,6 +709,18 @@ final class ChaosConfigStore {
                     }
                     this.deviceSpkiSha256 = cleanSpki;
                 }
+                if (hasTunnel) {
+                    this.tunnelWsUrl = cleanTunnel;
+                }
+                if (hasLan) {
+                    this.lanWsUrl = cleanLan;
+                }
+                if (hasBeacon) {
+                    this.ccb1Beacon = cleanBeacon;
+                }
+                if (hasSubslot) {
+                    this.subslotDeviceId = cleanSubslot;
+                }
                 final String persistedNick = this.deviceNickname;
                 SharedPreferences.Editor ed = prefs.edit()
                         .putString("ws_url", cleanUrl)
@@ -565,7 +731,19 @@ final class ChaosConfigStore {
                     ed.putString("device_nickname", persistedNick)
                             .putString("device_spki_sha256", cleanSpki);
                 }
-                ed.apply();
+                if (hasTunnel) {
+                    ed.putString(KEY_TUNNEL_WS_URL, cleanTunnel);
+                }
+                if (hasLan) {
+                    ed.putString(KEY_LAN_WS_URL, cleanLan);
+                }
+                if (hasBeacon) {
+                    ed.putString(KEY_CCB1_BEACON, cleanBeacon);
+                }
+                if (hasSubslot) {
+                    ed.putString(KEY_SUBSLOT_DEVICE_ID, cleanSubslot);
+                }
+                flushDurable(ed);
             }
             return true;
         } catch (Exception e) {

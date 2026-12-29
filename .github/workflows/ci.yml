@@ -501,5 +501,6 @@ jobs:
           xcrun --sdk iphonesimulator swiftc -typecheck \
             -sdk "$SDK_PATH" \
             -target arm64-apple-ios17.0-simulator \
-            ios-companion-app/ChaosControlIOS/UI/Caliber/CaliberControlKit.swift
-          echo "[PASS] iOS Simulator SDK SwiftUI typecheck passed (CaliberControlKit.swift)."
+            ios-companion-app/ChaosControlIOS/UI/Caliber/CaliberControlKit.swift \
+            ios-companion-app/ChaosControlIOS/Transport/ChaosTransportPersistenceContract.swift
+          echo "[PASS] iOS Simulator SDK SwiftUI typecheck passed (CaliberControlKit.swift + ChaosTransportPersistenceContract.swift)."

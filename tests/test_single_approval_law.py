@@ -159,7 +159,7 @@ class SingleApprovalLawTests(unittest.IsolatedAsyncioTestCase):
         _, _, raw_chal = await relay._ws_read_frame(reader)
         nonce = json.loads(raw_chal.decode("utf-8"))["nonce"]
         sig = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
-        writer.write(_ws_masked(0x1, json.dumps({"type": "auth", "hmac": sig, "device": "S26", "sdk": 35}).encode("utf-8")))
+        writer.write(_ws_masked(0x1, json.dumps({"type": "auth", "hmac": sig, "device": "S26", "nickname": "s26", "sdk": 35}).encode("utf-8")))
         await writer.drain()
         _, _, raw_authed = await relay._ws_read_frame(reader)
         self.assertEqual(json.loads(raw_authed.decode("utf-8")).get("type"), "authed")

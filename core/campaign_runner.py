@@ -31,6 +31,7 @@ from security import chaos_crypto as cc
 
 if TYPE_CHECKING:
     from core.audit_log import CampaignAuditLog
+    from core.device_registry import DeviceRegistry
 
 
 def _log_diag(scope: str, exc: BaseException) -> None:
@@ -573,11 +574,40 @@ class CampaignRunner:
         max_waves: int = cc.DEFAULT_MAX_WAVES,
         wave_index: int = 0,
         now_ms: int | None = None,
+        registry: DeviceRegistry | None = None,
     ) -> cc.CampaignApprovalLease:
         """
         Phase 1: Consume the single upfront approval (MAX_APPROVALS=1) and mint one
         CampaignApprovalLease. A 2nd invocation for the same campaign_id raises ApprovalBudgetExceededError.
         """
+        plan_target_nick = str(plan.get("target_nickname") or "").strip().lower()
+        clean_target_nick = str(target_nickname or "").strip().lower()
+        if plan_target_nick and clean_target_nick and plan_target_nick != clean_target_nick:
+            raise cc.ChaosSecurityError(
+                "TARGET_NICKNAME_MISMATCH",
+                f"Plan target_nickname '{plan_target_nick}' does not match target_nickname '{clean_target_nick}'",
+            )
+        if registry is not None:
+            from core.nickname_router import resolve_target_device
+
+            resolved = resolve_target_device(
+                registry,
+                target=clean_target_nick or plan_target_nick or (str(target_slot or "").strip().lower() or None),
+                task=plan,
+                enforce_heartbeat=False,
+            )
+            clean_target_nick = str(resolved["nickname"]).strip().lower()
+            target_slot = str(resolved["slot"]).strip().lower()
+            resolved_spki = str(resolved["spki_sha256"]).strip().lower()
+            if target_device_spki_sha256 and target_device_spki_sha256.strip().lower() != resolved_spki:
+                raise cc.ChaosSecurityError(
+                    "TARGET_DEVICE_MISMATCH",
+                    "target_device_spki_sha256 does not match resolved device SPKI",
+                )
+            target_device_spki_sha256 = resolved_spki
+        elif not clean_target_nick and plan_target_nick:
+            clean_target_nick = plan_target_nick
+        target_nickname = clean_target_nick
         cid = str(campaign_id or plan.get("campaign_id") or f"camp-{secrets.token_hex(8)}").strip()
         approved_items = plan.get("approved_items")
         if approved_items is None:
@@ -694,6 +724,7 @@ class CampaignRunner:
         epoch_guard: cc.GenerationEpochGuard | None = None,
         audit_log: CampaignAuditLog | None = None,
         receipt_journal: Any | None = None,
+        registry: DeviceRegistry | None = None,
     ) -> dict[str, Any]:
         """
         Phase 2 + Phase 3 single-process multi-wave executor.
@@ -702,6 +733,27 @@ class CampaignRunner:
         """
         if not isinstance(lease, cc.CampaignApprovalLease):
             raise cc.ChaosSecurityError("CAMPAIGN_LEASE_INVALID", "CampaignApprovalLease required")
+        plan_target_nick = str(plan.get("target_nickname") or "").strip().lower()
+        lease_target_nick = str(lease.target_nickname or "").strip().lower()
+        if plan_target_nick and plan_target_nick != lease_target_nick:
+            raise cc.ChaosSecurityError(
+                "TARGET_NICKNAME_MISMATCH",
+                f"Plan target_nickname '{plan_target_nick}' does not match lease target_nickname '{lease_target_nick}'",
+            )
+        if registry is not None:
+            from core.nickname_router import resolve_target_device
+
+            resolved = resolve_target_device(
+                registry,
+                target=lease_target_nick or (str(lease.target_slot or "").strip().lower() or None),
+                task=plan,
+                enforce_heartbeat=False,
+            )
+            if lease.target_device_spki_sha256 and str(lease.target_device_spki_sha256).strip().lower() != str(resolved["spki_sha256"]).strip().lower():
+                raise cc.ChaosSecurityError(
+                    "TARGET_DEVICE_MISMATCH",
+                    "Lease target_device_spki_sha256 does not match resolved device SPKI",
+                )
         self.budget_guard.lock_from_lease(lease)
 
         containers = [k for k in ("cmd", "steps", "item_groups", "waves") if k in plan]
@@ -1078,7 +1130,12 @@ class CampaignRunner:
                 _live_stream.append(mobile_session)
             _safe_audit(
                 "run_start",
-                {"campaign_id": lease.campaign_id, "target_slot": target_slot, "wave_count": len(waves)},
+                {
+                    "campaign_id": lease.campaign_id,
+                    "target_slot": target_slot,
+                    "target_nickname": lease_target_nick,
+                    "wave_count": len(waves),
+                },
             )
             _safe_audit(
                 "plan_digest",
@@ -1259,6 +1316,8 @@ class CampaignRunner:
                     "run_end",
                     {
                         "campaign_id": lease.campaign_id,
+                        "target_slot": target_slot,
+                        "target_nickname": lease_target_nick,
                         "ok": (completed_normally and not transport_aborted),
                         "status": fin_status,
                         "teardown_stop_bg_verified": stop_bg_calls == 1,

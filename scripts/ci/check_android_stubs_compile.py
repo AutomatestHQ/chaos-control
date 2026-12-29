@@ -49,6 +49,7 @@ STUB_FILES: dict[str, str] = {
         "package android.content;\n"
         "public class Intent {\n"
         "    public static final String ACTION_MY_PACKAGE_REPLACED = \"android.intent.action.MY_PACKAGE_REPLACED\";\n"
+        "    public static final String ACTION_BOOT_COMPLETED = \"android.intent.action.BOOT_COMPLETED\";\n"
         "    private String action;\n"
         "    public Intent() {}\n"
         "    public Intent(Context packageContext, Class<?> cls) {}\n"

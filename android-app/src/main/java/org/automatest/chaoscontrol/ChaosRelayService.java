@@ -8,6 +8,9 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -34,8 +37,10 @@ import java.security.spec.ECGenParameterSpec;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import javax.net.ssl.SSLSocketFactory;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -57,7 +62,7 @@ public final class ChaosRelayService extends Service {
     private static final String CHANNEL_ID = "chaos_control_bridge";
     private static final int NOTIF_ID = 7101;
     private static final Set<String> CANONICAL_RELAY_QUERY_KEYS = new HashSet<>(
-            Arrays.asList("role", "slot", "nickname", "platform", "reconnect"));
+            Arrays.asList("role", "slot", "nickname", "platform", "reconnect", "subslot_device_id"));
 
     interface StreamListener {
         void onStreamMessage(JSONObject msg);
@@ -100,8 +105,13 @@ public final class ChaosRelayService extends Service {
                     return cachedStreamKeyPair;
                 }
             } catch (Throwable t) {
-                Log.w(LOG_TAG, "AndroidKeyStore stream key unavailable, using ephemeral P-256: "
-                        + t.getClass().getSimpleName());
+                if (ChaosConfigStore.isTransientKeystoreError(t)) {
+                    Log.w(LOG_TAG, "AndroidKeyStore transiently locked; preserving vault credentials and using ephemeral P-256: "
+                            + t.getClass().getSimpleName());
+                } else {
+                    Log.w(LOG_TAG, "AndroidKeyStore stream key unavailable, using ephemeral P-256: "
+                            + t.getClass().getSimpleName());
+                }
             }
             try {
                 KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
@@ -345,6 +355,15 @@ public final class ChaosRelayService extends Service {
 
     static String buildRelayWsUrl(String rawUrl, String nickname, boolean sendReconnect)
             throws java.io.UnsupportedEncodingException {
+        return buildRelayWsUrl(rawUrl, nickname, null, sendReconnect);
+    }
+
+    static String buildRelayWsUrl(
+            String rawUrl,
+            String nickname,
+            String subslotDeviceId,
+            boolean sendReconnect
+    ) throws java.io.UnsupportedEncodingException {
         if (rawUrl == null) {
             throw new IllegalArgumentException("Relay URL must not be null");
         }
@@ -387,6 +406,11 @@ public final class ChaosRelayService extends Service {
             query.append('&');
         }
         query.append("role=phone&slot=mobile&nickname=").append(encNick).append("&platform=android");
+        String safeSubslot = subslotDeviceId == null ? "" : subslotDeviceId.trim();
+        if (!safeSubslot.isEmpty()) {
+            query.append("&subslot_device_id=")
+                    .append(URLEncoder.encode(safeSubslot, StandardCharsets.UTF_8.name()));
+        }
         if (sendReconnect) {
             query.append("&reconnect=1");
         }
@@ -394,6 +418,7 @@ public final class ChaosRelayService extends Service {
     }
 
     private final RelayReconnectStateMachine reconnectState = new RelayReconnectStateMachine();
+    private ConnectivityManager.NetworkCallback networkCallback;
     private final ExecutorService rpcPool = Executors.newFixedThreadPool(2);
     private final ScheduledExecutorService heartbeatExec = Executors.newSingleThreadScheduledExecutor();
     private final ChaosEnvelopeVerifier envelopeVerifier = new ChaosEnvelopeVerifier();
@@ -517,6 +542,60 @@ public final class ChaosRelayService extends Service {
         ensureChannel();
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
         ChaosGuideOverlayManager.get(this).setOnUserStopCallback(mgr::onUserStopGuide);
+        registerNetworkCallback();
+    }
+
+    private void registerNetworkCallback() {
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm == null || networkCallback != null) {
+                return;
+            }
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    wakeReconnectForNetworkChange();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    wakeReconnectForNetworkChange();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    wakeReconnectForNetworkChange();
+                }
+            };
+            if (Build.VERSION.SDK_INT >= 24) {
+                cm.registerDefaultNetworkCallback(cb);
+                networkCallback = cb;
+            }
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "NetworkCallback registration skipped: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        ConnectivityManager.NetworkCallback cb = networkCallback;
+        networkCallback = null;
+        if (cb == null) {
+            return;
+        }
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                cm.unregisterNetworkCallback(cb);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void wakeReconnectForNetworkChange() {
+        Object loopThread = reconnectState.onNetworkChanged();
+        if (loopThread instanceof Thread) {
+            ((Thread) loopThread).interrupt();
+        }
     }
 
     @Override
@@ -555,7 +634,8 @@ public final class ChaosRelayService extends Service {
                 reconnectState.onActionStart(explicitStart, startId);
         if (explicitStart) {
             ChaosConfigStore cfg = ChaosConfigStore.get(this);
-            if (PackageReplacedReceiver.hasValidRelayConfig(cfg.wsUrl(), cfg.secretHex())) {
+            if (PackageReplacedReceiver.hasValidRelayConfig(
+                    cfg.wsUrl(), cfg.tunnelWsUrl(), cfg.lanWsUrl(), cfg.secretHex())) {
                 reconnectState.runIfCurrentGeneration(
                         decision.explicitReconnectGen, () -> cfg.setRelayEnabled(true));
             }
@@ -576,13 +656,25 @@ public final class ChaosRelayService extends Service {
         final Thread loopThread = new Thread(() -> {
             final Thread self = Thread.currentThread();
             int attempt = 0;
+            int candidateIdx = 0;
             ShizukuBridgeManager mgr = ShizukuBridgeManager.get(ChaosRelayService.this);
             ChaosConfigStore cfg = ChaosConfigStore.get(ChaosRelayService.this);
+            final String ownerHash = (SealedConfig.OWNER_SUB_PBKDF2_SHA256 != null
+                    && !SealedConfig.OWNER_SUB_PBKDF2_SHA256.contains("REPLACE_WITH_"))
+                    ? SealedConfig.OWNER_SUB_PBKDF2_SHA256
+                    : "";
 
             while (isCurrentLoop(self)) {
-                String url = cfg.wsUrl().trim();
                 String secret = cfg.secretHex().trim();
-                if (!PackageReplacedReceiver.hasValidRelayConfig(url, secret)) {
+                List<MultiTransportFailover.Candidate> candidates = MultiTransportFailover.buildCandidates(
+                        cfg.wsUrl(),
+                        cfg.tunnelWsUrl(),
+                        cfg.lanWsUrl(),
+                        cfg.ccb1Beacon(),
+                        cfg.e2eeKeyBytesOrNull(),
+                        ownerHash,
+                        System.currentTimeMillis());
+                if (candidates.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
                     mgr.setRelayState("CONFIG NEEDED");
                     mgr.appendLog("Relay URL or Pairing Secret missing or invalid.");
                     reconnectState.onConfigMissing(self);
@@ -590,18 +682,39 @@ public final class ChaosRelayService extends Service {
                     return;
                 }
 
+                final MultiTransportFailover.Candidate candidate =
+                        MultiTransportFailover.selectNext(candidates, candidateIdx);
+                final MultiTransportFailover.Candidate nextCandidate =
+                        candidates.size() > 1 ? MultiTransportFailover.selectNext(candidates, candidateIdx + 1) : null;
+                final String activeKind = candidate.kind;
                 ScheduledFuture<?> pinger = null;
                 Rfc6455TlsWebSocket createdWs = null;
                 long authedSessionMs = 0L;
                 try {
+                    String connectingBanner = MultiTransportFailover.formatBanner(
+                            "CONNECTING", activeKind, null, null, null);
+                    mgr.setTransportStatus(activeKind, connectingBanner);
                     mgr.setRelayState("CONNECTING");
-                    updateNotification("Connecting to Agent Relay...");
+                    updateNotification(connectingBanner + "...");
                     String nick = cfg.deviceNickname();
+                    String subslotId = cfg.subslotDeviceId();
                     RelayReconnectStateMachine.ConnectParams connectParams = reconnectState.beginConnectAttempt();
                     final long authReconnectGen = connectParams.authReconnectGen;
-                    String wsUrl = buildRelayWsUrl(url, nick, connectParams.sendReconnect);
+                    String wsUrl = buildRelayWsUrl(candidate.wsUrl, nick, subslotId, connectParams.sendReconnect);
                     URI uri = URI.create(wsUrl);
-                    Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
+                    SSLSocketFactory sslFactory = null;
+                    boolean hasExplicitSpkiPin = false;
+                    if ("wss".equalsIgnoreCase(uri.getScheme())) {
+                        boolean requireSealedPin = SealedConfig.SEALED_MODE
+                                && MultiTransportFailover.KIND_RELAY.equals(activeKind)
+                                && candidate.spkiPinSha256.isEmpty();
+                        hasExplicitSpkiPin = !candidate.spkiPinSha256.isEmpty() || requireSealedPin;
+                        if (hasExplicitSpkiPin || MultiTransportFailover.KIND_TUNNEL.equals(activeKind)) {
+                            sslFactory = MultiTransportFailover.buildPinnedSslSocketFactory(
+                                    candidate.spkiPinSha256, requireSealedPin);
+                        }
+                    }
+                    Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri, sslFactory, hasExplicitSpkiPin);
                     if (!reconnectState.onSocketCreated(self, ws)) {
                         break;
                     }
@@ -617,20 +730,30 @@ public final class ChaosRelayService extends Service {
                     ws.readLoop(new Rfc6455TlsWebSocket.Listener() {
                         @Override
                         public void onTextMessage(String text) {
-                            handleIncomingFrame(ws, secret, text, authReconnectGen);
+                            handleIncomingFrame(ws, secret, text, authReconnectGen, activeKind);
                         }
 
                         @Override
                         public void onClosed(String reason) {
                             if (isCurrentLoop(self)) {
-                                mgr.appendLog("Relay socket closed (" + reason + ").");
+                                String redactedReason = MultiTransportFailover.redactSensitive(reason);
+                                mgr.appendLog(candidate.displayLabel() + " socket closed (" + redactedReason + ").");
                             }
                         }
                     });
                 } catch (Exception e) {
                     if (isCurrentLoop(self)) {
+                        String errKind = MultiTransportFailover.classifyThrowable(e);
+                        String failBanner = MultiTransportFailover.formatBanner(
+                                "RECONNECTING",
+                                activeKind,
+                                activeKind,
+                                errKind,
+                                nextCandidate != null ? nextCandidate.kind : null);
+                        mgr.setTransportStatus(activeKind, failBanner);
+                        cfg.setLastTransportBanner(failBanner);
                         mgr.setRelayState("RECONNECTING");
-                        mgr.appendLog("Relay connect error: " + e.getMessage());
+                        mgr.appendLog(failBanner);
                     }
                 } finally {
                     if (activeSocketRef == createdWs) {
@@ -647,7 +770,17 @@ public final class ChaosRelayService extends Service {
                 }
 
                 if (!isCurrentLoop(self)) break;
-                attempt = RelayReconnectStateMachine.nextAttemptAfterSession(attempt, authedSessionMs);
+                if (reconnectState.consumeAttemptReset()) {
+                    attempt = 0;
+                    candidateIdx = 0;
+                } else {
+                    attempt = RelayReconnectStateMachine.nextAttemptAfterSession(attempt, authedSessionMs);
+                    if (authedSessionMs >= RelayReconnectStateMachine.STABLE_SESSION_RESET_MS) {
+                        candidateIdx = 0;
+                    } else if (candidates.size() > 1) {
+                        candidateIdx = (candidateIdx + 1) % candidates.size();
+                    }
+                }
                 long backoffMs = RelayReconnectStateMachine.computeReconnectBackoffMs(
                         attempt, ThreadLocalRandom.current().nextDouble());
                 long waitSeconds = Math.max(1L, (backoffMs + 500L) / 1_000L);
@@ -656,6 +789,14 @@ public final class ChaosRelayService extends Service {
                 try {
                     Thread.sleep(backoffMs);
                 } catch (InterruptedException ignored) {
+                    if (!isCurrentLoop(self)) {
+                        break;
+                    }
+                    if (reconnectState.consumeNetworkWake()) {
+                        attempt = 0;
+                        candidateIdx = 0;
+                        continue;
+                    }
                     break;
                 }
             }
@@ -670,7 +811,13 @@ public final class ChaosRelayService extends Service {
         }
     }
 
-    private void handleIncomingFrame(Rfc6455TlsWebSocket ws, String secret, String rawText, long authReconnectGen) {
+    private void handleIncomingFrame(
+            Rfc6455TlsWebSocket ws,
+            String secret,
+            String rawText,
+            long authReconnectGen,
+            String activeTransportKind
+    ) {
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
         try {
@@ -682,12 +829,30 @@ public final class ChaosRelayService extends Service {
                 String slot = msg.optString("slot", "mobile");
                 if ("device_renamed".equals(event)) {
                     String renamed = msg.optString("nickname", "").trim();
-                    if ("mobile".equals(slot) && !renamed.isEmpty()) {
+                    String eventDeviceId = msg.optString("device_id", "").trim();
+                    String eventSubslot = msg.optString("subslot_device_id", "").trim();
+                    String mySubslot = cfg.subslotDeviceId();
+                    boolean matchesSelf = (eventDeviceId.isEmpty() || activeRelayDeviceId.isEmpty()
+                                    || eventDeviceId.equals(activeRelayDeviceId))
+                            && (eventSubslot.isEmpty() || mySubslot.isEmpty()
+                                    || eventSubslot.equals(mySubslot));
+                    if ("mobile".equals(slot) && matchesSelf && !renamed.isEmpty()) {
                         cfg.setDeviceNickname(renamed);
                         mgr.appendLog("Renamed mobile device to '" + renamed + "'.");
                     }
                 } else if ("remote_disconnect".equals(event)) {
-                    if ("mobile".equals(slot)) {
+                    String eventDeviceId = msg.optString("device_id", "").trim();
+                    String eventSubslot = msg.optString("subslot_device_id", "").trim();
+                    String eventNick = msg.optString("nickname", "").trim().toLowerCase(Locale.ROOT);
+                    String mySubslot = cfg.subslotDeviceId();
+                    String myNick = cfg.deviceNickname();
+                    boolean matchesSelf = (eventDeviceId.isEmpty() || activeRelayDeviceId.isEmpty()
+                                    || eventDeviceId.equals(activeRelayDeviceId))
+                            && (eventSubslot.isEmpty() || mySubslot.isEmpty()
+                                    || eventSubslot.equals(mySubslot))
+                            && (eventNick.isEmpty() || myNick.isEmpty()
+                                    || eventNick.equals(myNick));
+                    if ("mobile".equals(slot) && matchesSelf) {
                         RelayReconnectStateMachine.DisconnectPlan plan = reconnectState.onRemoteDisconnect(ws);
                         if (plan.shouldStop) {
                             reconnectState.runIfCurrentGeneration(
@@ -727,27 +892,42 @@ public final class ChaosRelayService extends Service {
                         .put("sdk", Build.VERSION.SDK_INT)
                         .put("protocol", SealedConfig.SEALED_MODE ? 3 : 1)
                         .put("sealed", SealedConfig.SEALED_MODE);
+                String authSubslot = cfg.subslotDeviceId();
+                if (!authSubslot.isEmpty()) {
+                    auth.put("subslot_device_id", authSubslot);
+                }
                 ws.sendText(auth.toString());
             } else if ("authed".equals(type)) {
                 reconnectState.onAuthed(ws, authReconnectGen);
                 String serverNick = msg.optString("nickname", "").trim();
+                String serverDeviceId = msg.optString("device_id", "").trim();
+                if (!serverDeviceId.isEmpty()) {
+                    activeRelayDeviceId = serverDeviceId;
+                }
                 if (!serverNick.isEmpty() && !serverNick.equals(cfg.deviceNickname())) {
                     cfg.setDeviceNickname(serverNick);
                 }
-                activeRelayDeviceId = msg.optString("device_id", "").trim();
                 JSONObject hello = new JSONObject()
                         .put("type", "device_hello")
                         .put("slot", "mobile")
                         .put("nickname", cfg.deviceNickname())
                         .put("platform", "android")
                         .put("device", Build.MANUFACTURER + " " + Build.MODEL);
+                String helloSubslot = cfg.subslotDeviceId();
+                if (!helloSubslot.isEmpty()) {
+                    hello.put("subslot_device_id", helloSubslot);
+                }
                 ws.sendText(hello.toString());
 
                 activeSocketRef = ws;
+                String connectedBanner = MultiTransportFailover.formatBanner(
+                        "CONNECTED", activeTransportKind, null, null, null);
+                mgr.setTransportStatus(activeTransportKind, connectedBanner);
+                cfg.setLastTransportBanner(connectedBanner);
                 mgr.setRelayState("CONNECTED");
-                mgr.appendLog("Authenticated with Agent Relay (TLS + HMAC-SHA256"
+                mgr.appendLog(connectedBanner + " (TLS + HMAC-SHA256"
                         + (SealedConfig.SEALED_MODE ? " + Sealed E2EE v3" : "") + ").");
-                updateNotification("Connected (" + cfg.deviceNickname() + ") - Ready for Agent tasks");
+                updateNotification(connectedBanner + " (" + cfg.deviceNickname() + ")");
             } else if ("error".equals(type)) {
                 mgr.appendLog("Relay error: " + msg.optString("error"));
             } else if ("stream.start".equals(type) || "stream.stop".equals(type)
@@ -940,7 +1120,8 @@ public final class ChaosRelayService extends Service {
 
             if (envV2 != null) {
                 byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
-                JSONObject innerTask = envelopeVerifier.openAndVerify(envV2, e2eeKey);
+                JSONObject innerTask = envelopeVerifier.openAndVerify(
+                        envV2, e2eeKey, cfg.deviceNickname(), System.currentTimeMillis());
                 if (ChaosEnvelopeVerifier.hasAnyMutatingJson(innerTask)) {
                     throw new SecurityException(
                             "UNLEASED_MUTATION_FORBIDDEN: ChaosEnvelope v2 cannot carry unleased mutations");
@@ -1634,6 +1815,7 @@ public final class ChaosRelayService extends Service {
 
     @Override
     public void onDestroy() {
+        unregisterNetworkCallback();
         screenWakePolicy.onDestroy();
         stopEverything();
         shutdownStreamFramePump();

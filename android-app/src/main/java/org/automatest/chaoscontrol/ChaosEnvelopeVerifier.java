@@ -518,13 +518,28 @@ public final class ChaosEnvelopeVerifier {
     }
 
     public JSONObject openAndVerify(JSONObject envelope, byte[] e2eeMasterKey) {
-        return openAndVerify(envelope, e2eeMasterKey, System.currentTimeMillis());
+        return openAndVerify(envelope, e2eeMasterKey, null, System.currentTimeMillis());
+    }
+
+    public JSONObject openAndVerify(JSONObject envelope, byte[] e2eeMasterKey, long nowMs) {
+        return openAndVerify(envelope, e2eeMasterKey, null, nowMs);
+    }
+
+    public JSONObject openAndVerify(JSONObject envelope, byte[] e2eeMasterKey, String expectedNickname) {
+        return openAndVerify(envelope, e2eeMasterKey, expectedNickname, System.currentTimeMillis());
     }
 
     /**
      * Execute 5-stage fail-closed ChaosEnvelope v2 verification and return inner task JSONObject.
+     * When {@code target_nickname} is present (outer or inner), enforces constant-time match
+     * against {@code expectedNickname} (or {@link SealedConfig#DEVICE_NICKNAME}).
      */
-    public JSONObject openAndVerify(JSONObject envelope, byte[] e2eeMasterKey, long nowMs) {
+    public JSONObject openAndVerify(
+            JSONObject envelope,
+            byte[] e2eeMasterKey,
+            String expectedNickname,
+            long nowMs
+    ) {
         assertConfiguredOrThrow();
         if (envelope == null) {
             throw new SecurityException("ENVELOPE_MALFORMED: null envelope");
@@ -551,6 +566,23 @@ public final class ChaosEnvelopeVerifier {
         String gotOwnerHash = envelope.optString("owner_hash", "").trim().toLowerCase(Locale.ROOT);
         if (gotOwnerHash.isEmpty() || !constantTimeEqualsAscii(expectedOwnerHash, gotOwnerHash)) {
             throw new SecurityException("OWNER_HASH_MISMATCH: owner identity digest mismatch");
+        }
+
+        final String effectiveExpectedNick = (expectedNickname != null && !expectedNickname.trim().isEmpty())
+                ? expectedNickname.trim().toLowerCase(Locale.ROOT)
+                : (SealedConfig.DEVICE_NICKNAME == null ? "" : SealedConfig.DEVICE_NICKNAME.trim().toLowerCase(Locale.ROOT));
+        boolean outerTargetPresent = false;
+        String outerTargetNick = "";
+        if (envelope.has("target_nickname")) {
+            outerTargetNick = envelope.optString("target_nickname", "").trim().toLowerCase(Locale.ROOT);
+            if (!"null".equals(outerTargetNick)) {
+                outerTargetPresent = true;
+                if (outerTargetNick.isEmpty()
+                        || effectiveExpectedNick.isEmpty()
+                        || !constantTimeEqualsAscii(effectiveExpectedNick, outerTargetNick)) {
+                    throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 envelope target_nickname mismatch");
+                }
+            }
         }
 
         final long issuedAtMs;
@@ -600,8 +632,11 @@ public final class ChaosEnvelopeVerifier {
             throw new SecurityException("SIGNATURE_INVALID: ECDSA P-256 signature rejected before decryption");
         }
 
+        final String replaySessionKey = effectiveExpectedNick.isEmpty()
+                ? sessionId
+                : (effectiveExpectedNick + "|" + sessionId);
         synchronized (replayLock) {
-            checkReplayLocked(nonceB64, sessionId, seq);
+            checkReplayLocked(nonceB64, replaySessionKey, seq);
 
             final JSONObject taskObj;
             try {
@@ -620,8 +655,27 @@ public final class ChaosEnvelopeVerifier {
                 throw new SecurityException("GCM_AUTH_FAILED: AES-256-GCM decryption failed", e);
             }
 
+            boolean innerTargetPresent = false;
+            if (taskObj.has("target_nickname")) {
+                String innerTargetNick = taskObj.optString("target_nickname", "").trim().toLowerCase(Locale.ROOT);
+                if (!"null".equals(innerTargetNick)) {
+                    innerTargetPresent = true;
+                    if (innerTargetNick.isEmpty()
+                            || effectiveExpectedNick.isEmpty()
+                            || !constantTimeEqualsAscii(effectiveExpectedNick, innerTargetNick)) {
+                        throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 inner target_nickname mismatch");
+                    }
+                    if (outerTargetPresent && !constantTimeEqualsAscii(outerTargetNick, innerTargetNick)) {
+                        throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 outer/inner target_nickname mismatch");
+                    }
+                }
+            }
+            if (outerTargetPresent && !innerTargetPresent) {
+                throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 outer target_nickname must be authenticated inside plaintext");
+            }
+
             validateAllowlistedCommands(taskObj);
-            commitReplayLocked(nonceB64, sessionId, seq);
+            commitReplayLocked(nonceB64, replaySessionKey, seq);
             return taskObj;
         }
     }
