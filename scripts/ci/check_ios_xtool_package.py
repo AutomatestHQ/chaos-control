@@ -223,13 +223,14 @@ def audit_ios_xtool_package(repo_root: Path) -> list[str]:
             if required_law not in c_txt:
                 errors.append(f"ChaosControlContracts.swift missing required invariant: {required_law}")
 
+    rfc1918_re = re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b")
     for swift_file in sorted(ios_dir.rglob("*.swift")):
         txt = swift_file.read_text(encoding="utf-8")
         low = txt.lower()
         rel = swift_file.relative_to(repo_root)
         if _FORBIDDEN_HEX_BLUE.lower() in low:
             errors.append(f"Caliber v2.1 violation: forbidden legacy blue hex in {rel}")
-        if "192.168." in txt and swift_file.parent.name != "ChaosControlCoreTests" and "ChaosAppleExtensionContracts.swift" != swift_file.name:
+        if swift_file.parent.name != "ChaosControlCoreTests" and rfc1918_re.search(txt):
             errors.append(f"RFC 1918 placeholder forbidden in {rel}")
         for bad in _FORBIDDEN_PROD_STRINGS:
             if bad in low:

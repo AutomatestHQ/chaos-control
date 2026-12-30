@@ -101,7 +101,15 @@ async function generateP256Identity() {
   };
 }
 
-async function signTestEnvelopeV3({ owner, targetNickname, targetDeviceSpkiSha256, taskId, seq }) {
+async function signTestEnvelopeV3({
+  owner,
+  targetNickname,
+  targetDeviceSpkiSha256,
+  taskId,
+  seq,
+  rawP1363 = false,
+  campaignLease = null,
+}) {
   const nowMs = Date.now();
   const nonce = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -127,12 +135,15 @@ async function signTestEnvelopeV3({ owner, targetNickname, targetDeviceSpkiSha25
     task_id: taskId,
     v: 3,
   };
+  if (campaignLease !== null) {
+    aadObj.campaign_lease = campaignLease;
+  }
   const aadBytes = new TextEncoder().encode(canonicalJson(aadObj));
   const transcript = buildSigTranscript(SIG_DOMAIN_PREFIX_V3, aadBytes, iv, ciphertext, tag);
   const p1363Sig = new Uint8Array(
     await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, owner.privateKey, transcript)
   );
-  const derSig = p1363ToDer(p1363Sig);
+  const finalSig = rawP1363 ? p1363Sig : p1363ToDer(p1363Sig);
   return {
     ...aadObj,
     version: "3.0",
@@ -140,7 +151,7 @@ async function signTestEnvelopeV3({ owner, targetNickname, targetDeviceSpkiSha25
     iv_b64: bytesToBase64(iv),
     ciphertext_b64: bytesToBase64(ciphertext),
     tag_b64: bytesToBase64(tag),
-    sig_b64: bytesToBase64(derSig),
+    sig_b64: bytesToBase64(finalSig),
   };
 }
 
@@ -200,7 +211,28 @@ async function verifyEdgeParityMultiMobileFailover(ChaosControlRoom) {
   assert.equal(devJson.ok, true);
   assert.equal(devJson.relay_version, env.CHAOS_RELAY_VERSION);
   assert.equal(devJson.relay_commit_sha, env.CHAOS_RELAY_COMMIT_SHA);
+  assert.equal(Array.isArray(devJson.devices), true, "devices must be an array matching Python snapshot_devices()");
+  assert.equal(devJson.devices.length, 2);
+  assert.equal(devJson.devices[0].slot, "mobile");
+  assert.equal(devJson.devices[0].paired, true);
   assert.equal(devJson.fleet?.schema, "chaos-fleet-registry/v4");
+
+  // Reject duplicate SPKI binding across distinct mobile nicknames (SPKI_CONFLICT)
+  const spkiConflictResp = await room.fetch(
+    new Request("https://relay.example.com/devices/heartbeat", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        slot: "mobile",
+        nickname: "phone3",
+        device_id: "dev-phone3",
+        device_spki_sha256: phoneId.spkiSha256,
+        platform: "android",
+      }),
+    })
+  );
+  assert.equal(spkiConflictResp.status, 409);
+  assert.equal((await spkiConflictResp.json()).error_code, "SPKI_CONFLICT");
   assert.equal(devJson.named_devices.length, 2);
   const byNick = Object.fromEntries(devJson.named_devices.map((d) => [d.nickname, d]));
   assert.equal(byNick.phone.subslot_device_id, "sub-phone-01");
@@ -278,6 +310,59 @@ async function verifyEdgeParityMultiMobileFailover(ChaosControlRoom) {
   assert.equal(phoneRouteJson.routed.target_nickname, "phone");
   assert.equal(phoneRouteJson.routed.device_spki_sha256, phoneId.spkiSha256);
   assert.equal(phoneRouteJson.routed.edge_verified, true);
+
+  // Replay of identical signed envelope MUST fail closed (REPLAY_DETECTED)
+  const replayResp = await room.fetch(
+    new Request("https://relay.example.com/rpc", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        target_nickname: "phone",
+        campaign_id: "camp-phone-1",
+        chaos_envelope_v3: phoneEnv,
+      }),
+    })
+  );
+  assert.equal(replayResp.status, 403);
+  assert.equal((await replayResp.json()).error_code, "REPLAY_DETECTED");
+
+  // Raw 64-byte P1363 non-DER signature MUST fail closed (SIGNATURE_INVALID)
+  const p1363Env = await signTestEnvelopeV3({
+    owner,
+    targetNickname: "phone",
+    targetDeviceSpkiSha256: phoneId.spkiSha256,
+    taskId: "t-p1363",
+    seq: 99,
+    rawP1363: true,
+  });
+  const p1363Resp = await room.fetch(
+    new Request("https://relay.example.com/rpc", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target_nickname: "phone", chaos_envelope_v3: p1363Env }),
+    })
+  );
+  assert.equal(p1363Resp.status, 403);
+  assert.equal((await p1363Resp.json()).error_code, "SIGNATURE_INVALID");
+
+  // Invalid campaign_lease (e.g. empty {} or max_approval_budget != 1) MUST fail closed
+  const badLeaseEnv = await signTestEnvelopeV3({
+    owner,
+    targetNickname: "phone",
+    targetDeviceSpkiSha256: phoneId.spkiSha256,
+    taskId: "t-bad-lease",
+    seq: 100,
+    campaignLease: { max_approval_budget: 99 },
+  });
+  const badLeaseResp = await room.fetch(
+    new Request("https://relay.example.com/rpc", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target_nickname: "phone", chaos_envelope_v3: badLeaseEnv }),
+    })
+  );
+  assert.equal(badLeaseResp.status, 403);
+  assert.equal((await badLeaseResp.json()).error_code, "CAMPAIGN_LEASE_INVALID");
 
   const tampered = { ...phoneEnv, ciphertext_b64: bytesToBase64(new TextEncoder().encode("tampered-payload")) };
   const tamperResp = await room.fetch(

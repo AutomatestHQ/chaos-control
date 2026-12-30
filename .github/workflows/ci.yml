@@ -500,19 +500,28 @@ jobs:
         run: |
           set -euo pipefail
           SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-          xcrun --sdk iphonesimulator swiftc -typecheck \
+          MOD_DIR="$RUNNER_TEMP/ios-sim-core-mod"
+          mkdir -p "$MOD_DIR"
+          xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 \
             -sdk "$SDK_PATH" \
             -target arm64-apple-ios17.0-simulator \
             ios-companion-app/ChaosControlIOS/UI/Caliber/CaliberControlKit.swift \
             ios-companion-app/ChaosControlIOS/Transport/ChaosTransportPersistenceContract.swift \
             ios-companion-app/ChaosControlIOS/Bridge/ChaosCompanionBridgeContract.swift
-          xcrun --sdk iphonesimulator swiftc -typecheck \
+          xcrun --sdk iphonesimulator swiftc -swift-version 6 -parse-as-library \
+            -emit-module -emit-module-path "$MOD_DIR/ChaosControlCore.swiftmodule" \
+            -module-name ChaosControlCore \
             -sdk "$SDK_PATH" \
             -target arm64-apple-ios17.0-simulator \
             ios-app/Sources/ChaosControlCore/CaliberDesignTokens.swift \
             ios-app/Sources/ChaosControlCore/ChaosControlContracts.swift \
             ios-app/Sources/ChaosControlCore/ChaosAppleExtensionContracts.swift
-          echo "[PASS] iOS Simulator SDK SwiftUI & extension contract typecheck passed."
+          xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 -parse-as-library \
+            -I "$MOD_DIR" \
+            -sdk "$SDK_PATH" \
+            -target arm64-apple-ios17.0-simulator \
+            ios-app/Sources/ChaosControlApp/ChaosControlApp.swift
+          echo "[PASS] iOS Simulator SDK Swift 6 SwiftUI & extension contract typecheck passed."
 
       - name: Run unsigned SwiftPM/XCTest contract suite (CaliberControlKit, ChaosBroadcastUploadExt, ChaosLiveActivityExt)
         run: |

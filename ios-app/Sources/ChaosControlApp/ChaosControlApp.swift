@@ -40,6 +40,16 @@ public struct ChaosControlRootView: View {
         CaliberTokens.resolve(dark: isDark)
     }
 
+    private var transportDotHex: UInt32 {
+        if transportBanner.hasPrefix("Connected") {
+            return tokens.pillOkFgHex
+        }
+        if transportBanner.hasPrefix("Offline") || transportBanner.hasPrefix("Error") {
+            return tokens.pillErrFgHex
+        }
+        return tokens.pillWarnFgHex
+    }
+
     @State private var failover = ChaosMultiTransportFailover()
 
     public init() {}
@@ -78,7 +88,7 @@ public struct ChaosControlRootView: View {
                 Spacer()
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(Color(caliberHex: tokens.pillOkFgHex))
+                        .fill(Color(caliberHex: transportDotHex))
                         .frame(width: 6, height: 6)
                     Text(transportBanner)
                         .font(.caption.monospaced())
@@ -316,36 +326,37 @@ public struct ChaosControlRootView: View {
     }
 
     private var diagnosticsSheetView: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("Companion Diagnostics")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
-                Spacer()
-                Button(action: { showDiagnosticsSheet = false }) {
-                    Text("✕")
-                        .font(.body.weight(.semibold))
-                        .frame(
-                            minWidth: CaliberControlMeta.iosFittsMinPt,
-                            minHeight: CaliberControlMeta.iosFittsMinPt
-                        )
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("Companion Diagnostics")
+                        .font(.headline.weight(.semibold))
                         .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
-                        .background(Color(caliberHex: tokens.bgL2ElevatedHex))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color(caliberHex: tokens.borderHex), lineWidth: 1)
-                        )
+                    Spacer()
+                    Button(action: { showDiagnosticsSheet = false }) {
+                        Text("✕")
+                            .font(.body.weight(.semibold))
+                            .frame(
+                                minWidth: CaliberControlMeta.iosFittsMinPt,
+                                minHeight: CaliberControlMeta.iosFittsMinPt
+                            )
+                            .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
+                            .background(Color(caliberHex: tokens.bgL2ElevatedHex))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color(caliberHex: tokens.borderHex), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close")
+                sealedFieldRow(label: "Transport Status", value: transportBanner)
+                sealedFieldRow(label: "Caliber Version", value: CaliberControlMeta.caliberVersion)
+                sealedFieldRow(label: "Mid-Run Approvals", value: "\(ChaosSingleApprovalLaw.midRunApprovalsAllowed)")
             }
-            sealedFieldRow(label: "Transport Status", value: transportBanner)
-            sealedFieldRow(label: "Caliber Version", value: CaliberControlMeta.caliberVersion)
-            sealedFieldRow(label: "Mid-Run Approvals", value: "\(ChaosSingleApprovalLaw.midRunApprovalsAllowed)")
-            Spacer()
+            .padding(16)
         }
-        .padding(16)
         .background(Color(caliberHex: tokens.bgL0PageHex).ignoresSafeArea())
     }
 

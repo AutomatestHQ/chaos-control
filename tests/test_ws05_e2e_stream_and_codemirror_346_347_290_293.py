@@ -1245,7 +1245,7 @@ public class HintsDriver {
             self.assertEqual(run_h.returncode, 0, f"HintsDriver failed:\n{run_h.stderr}")
             self.assertIn("HINTS_OK", run_h.stdout)
 
-        # Real Chrome headless E2E against >= 80 KiB CodeMirror 5 hidden <textarea> + zoomed PopupWindow + clipboard readback
+        # Real Chrome headless E2E against >= 80 KiB CodeMirror 5 hidden <textarea> + zoomed PopupWindow + selection readback
         chrome_bin = shutil.which("google-chrome") or shutil.which("chromium")
         if chrome_bin:
             with tempfile.TemporaryDirectory() as td:
@@ -1269,11 +1269,14 @@ const ta = document.getElementById('cm5-ta');
 const line = '.sqs-block-code { color: #0F172A; border-color: #64748B; padding: 12px; }\\n';
 ta.value = line.repeat(1150);
 ta.focus();
-let clipboardBuf = '';
+let selectionCopyBuf = '';
+ta.addEventListener('copy', () => {
+  selectionCopyBuf = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+});
 ta.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
     ta.select();
-    clipboardBuf = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    ta.dispatchEvent(new Event('copy', { bubbles: true }));
     document.getElementById('floating_popup_container').dataset.dismissed = 'ctrl_a';
   }
 });
@@ -1281,7 +1284,7 @@ const initialLen = ta.value.length;
 const initialBytes = new TextEncoder().encode(ta.value).length;
 ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', keyCode: 65, ctrlKey: true, bubbles: true }));
 const selLen = ta.selectionEnd - ta.selectionStart;
-const clipBytes = new TextEncoder().encode(clipboardBuf).length;
+const clipBytes = new TextEncoder().encode(selectionCopyBuf).length;
 if (selLen === initialLen && initialBytes >= 81920 && clipBytes === initialBytes) {
   ta.value = '/* replaced 80KiB buffer */';
 }

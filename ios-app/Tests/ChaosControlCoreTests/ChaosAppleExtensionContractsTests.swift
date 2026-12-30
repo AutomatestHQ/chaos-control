@@ -156,6 +156,37 @@ final class ChaosAppleExtensionContractsTests: XCTestCase {
             XCTAssertEqual(err as? ChaosExtensionContractError, .rfc1918PlaceholderForbidden)
         }
 
+        for privateLeak in ["10.0." + "0.5", "172.16." + "1.2", "fe80:" + ":1"] {
+            let leakState = ChaosLiveActivityDynamicState(
+                stepLabel: "Host \(privateLeak)",
+                generationEpoch: 3,
+                streamingActive: true
+            )
+            XCTAssertThrowsError(
+                try ChaosLiveActivityExtContract.validateGuidePayload(
+                    staticAttrs: attrs,
+                    dynamicState: leakState,
+                    bannerHeightPt: 120
+                )
+            ) { err in
+                XCTAssertEqual(err as? ChaosExtensionContractError, .rfc1918PlaceholderForbidden)
+            }
+        }
+
+        XCTAssertThrowsError(
+            try ChaosLiveActivityExtContract.triggerStopGuideKillswitch(currentEpoch: Int.max)
+        )
+
+        XCTAssertThrowsError(
+            try ChaosBroadcastUploadExtContract.planBroadcast(
+                iosMajorVersion: 27,
+                pixelFormat: .nv12,
+                targetWidth: Int.max - 1,
+                targetHeight: Int.max - 1,
+                poolDepth: 4
+            )
+        )
+
         let receipt = try ChaosLiveActivityExtContract.triggerStopGuideKillswitch(currentEpoch: 3)
         XCTAssertEqual(receipt.newGenerationEpoch, 4)
         XCTAssertEqual(receipt.haltReason, "USER_STOPPED_GUIDE")

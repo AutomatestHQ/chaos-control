@@ -468,6 +468,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     }
 
     private void showTextInputDialog() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
         final ThemePalette p = currentPalette();
         final CaliberComponentKit.Tokens tokens = CaliberComponentKit.tokens(p.dark);
         final int themeRes = p.dark
@@ -512,7 +515,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         closeBg.setCornerRadius(dp(10));
         closeBtn.setBackground(closeBg);
         closeBtn.setOnClickListener(v -> {
-            if (dialogRef[0] != null) {
+            if (dialogRef[0] != null && dialogRef[0].isShowing()) {
                 dialogRef[0].dismiss();
             }
         });
@@ -559,6 +562,13 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 .setNegativeButton("Cancel", null)
                 .create();
         dialogRef[0] = dialog;
+        if (dialog.getWindow() != null) {
+            GradientDrawable winBg = new GradientDrawable();
+            winBg.setColor(tokens.bgL1Card);
+            winBg.setStroke(Math.max(1, dp(1)), p.border);
+            winBg.setCornerRadius(dp(16));
+            dialog.getWindow().setBackgroundDrawable(winBg);
+        }
         dialog.show();
     }
 

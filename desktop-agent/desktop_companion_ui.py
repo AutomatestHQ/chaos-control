@@ -1121,6 +1121,7 @@ def render_css() -> str:
   --pill-warn-fg: {dark["pill_warn_fg"]};
   --pill-err-bg: {dark["pill_err_bg"]};
   --pill-err-fg: {dark["pill_err_fg"]};
+  --scrim-bg: rgba(15, 23, 42, 0.60);
   --motion-pulse: {pulse_ms}ms;
   --motion-morph: {morph_ms}ms;
   --motion-swap: {swap_ms}ms;
@@ -1148,6 +1149,7 @@ def render_css() -> str:
   --pill-warn-fg: {light["pill_warn_fg"]};
   --pill-err-bg: {light["pill_err_bg"]};
   --pill-err-fg: {light["pill_err_fg"]};
+  --scrim-bg: rgba(15, 23, 42, 0.40);
 }}
 
 *,
@@ -1168,10 +1170,6 @@ body {{
   font-weight: var(--body-weight);
   line-height: 1.4;
   text-align: {text_align};
-}}
-
-.hidden {{
-  display: none;
 }}
 
 .tabular {{
@@ -1639,7 +1637,7 @@ canvas:focus-visible {{
 .modal-scrim {{
   position: fixed;
   inset: 0;
-  background-color: rgba(15, 23, 42, 0.60);
+  background-color: var(--scrim-bg);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1700,7 +1698,8 @@ canvas:focus-visible {{
   .disclosure-panel summary,
   .pair-form input,
   .pair-form select,
-  .rename-row input {{
+  .rename-row input,
+  .sealed-fields input {{
     min-height: 48px;
   }}
 }}
@@ -1757,6 +1756,10 @@ canvas:focus-visible {{
     scroll-behavior: auto !important;
   }}
 }}
+
+.hidden {{
+  display: none !important;
+}}
 """
 
 
@@ -1771,7 +1774,9 @@ def render_js() -> str:
     displayIndex: 0,
     frameCount: 0,
     lastFps: 0,
-    pointerDown: false
+    pointerDown: false,
+    lastDoctor: null,
+    lastModalTrigger: null
   };
 
   function el(id) {
@@ -1795,15 +1800,50 @@ def render_js() -> str:
     b.classList.remove("hidden");
   }
 
+  function renderDiagnosticsModalBody() {
+    var body = el("diagnostics-modal-body");
+    if (!body) return;
+    body.textContent = "";
+    var d = state.lastDoctor || {};
+    var rows = [
+      ["Caliber Spec", "v" + String(d.caliber_version || "2.1") + " (" + String(d.caliber_data_geometry || "caliber-v1") + ")"],
+      ["Approval Law", "MAX_APPROVALS = 1 (zero mid-run popups)"],
+      ["Relay Version", String(d.relay_version || "standalone")],
+      ["Transport", String(d.transport_banner || d.transport_mode || "standalone")],
+      ["Crypto Backend", String(d.crypto_backend || "unknown")],
+      ["RSS Memory", String(d.daemon_rss_mib || 0) + " MiB"],
+      ["Session Epoch", String(d.active_session_epoch || 0)]
+    ];
+    rows.forEach(function (pair) {
+      var row = document.createElement("div");
+      row.className = "metric-tile";
+      var lbl = document.createElement("span");
+      lbl.className = "metric-label";
+      lbl.textContent = pair[0];
+      var val = document.createElement("span");
+      val.className = "metric-value";
+      val.textContent = pair[1];
+      row.appendChild(lbl);
+      row.appendChild(val);
+      body.appendChild(row);
+    });
+  }
+
   function setDiagnosticsModalOpen(open) {
     var modal = el("diagnostics-modal");
     if (!modal) return;
     if (open) {
+      state.lastModalTrigger = document.activeElement;
+      renderDiagnosticsModalBody();
       modal.classList.remove("hidden");
       var closeBtn = el("diagnostics-modal-close");
       if (closeBtn) closeBtn.focus();
     } else {
       modal.classList.add("hidden");
+      if (state.lastModalTrigger && typeof state.lastModalTrigger.focus === "function") {
+        state.lastModalTrigger.focus();
+      }
+      state.lastModalTrigger = null;
     }
   }
 
@@ -1986,6 +2026,7 @@ def render_js() -> str:
     return apiFetch("/api/doctor", "GET").then(function (res) {
       if (!res.ok || !res.data || !res.data.ok) return;
       var d = res.data;
+      state.lastDoctor = d;
       if (el("doc-rss")) el("doc-rss").textContent = String(d.daemon_rss_mib || 0) + " MiB";
       if (el("doc-crypto")) el("doc-crypto").textContent = String(d.crypto_backend || "unknown");
       if (el("doc-x11")) el("doc-x11").textContent = (d.x11 && d.x11.ready) ? "Ready" : "Unavailable";
@@ -2241,8 +2282,25 @@ def render_js() -> str:
       });
     }
     document.addEventListener("keydown", function (ev) {
+      var modal = el("diagnostics-modal");
+      if (!modal || modal.classList.contains("hidden")) return;
       if (ev.key === "Escape") {
         setDiagnosticsModalOpen(false);
+        return;
+      }
+      if (ev.key === "Tab") {
+        var focusables = modal.querySelectorAll("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])");
+        if (focusables.length > 0) {
+          var first = focusables[0];
+          var last = focusables[focusables.length - 1];
+          if (ev.shiftKey && document.activeElement === first) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && document.activeElement === last) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
       }
     });
     var advDetails = el("advanced-disclosure");

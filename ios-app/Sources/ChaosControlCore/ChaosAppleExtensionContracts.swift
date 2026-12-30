@@ -16,6 +16,7 @@ public enum ChaosExtensionContractError: Error, Equatable, Sendable {
     case liveActivityPayloadExceeded(Int)
     case rfc1918PlaceholderForbidden
     case invalidGenerationEpoch(Int)
+    case emptyRequiredField(String)
 }
 
 public enum ChaosBroadcastPixelFormat: String, Equatable, Sendable {
@@ -163,12 +164,32 @@ public enum ChaosBroadcastUploadExtContract {
             throw ChaosExtensionContractError.negativeBudgetInput
         }
 
-        // Hardware NV12 uses 1.5 bytes/pixel (Y plane + interleaved UV plane).
-        let frameBytes = (targetWidth * targetHeight * 3) / 2
-        let totalBytes = (frameBytes * poolDepth) + appGroupRingBufferBytes + encoderOverheadBytes
+        // Hardware NV12 uses 1.5 bytes/pixel (Y plane + interleaved UV plane), overflow-safe.
+        let (pixels, pOverflow) = targetWidth.multipliedReportingOverflow(by: targetHeight)
+        if pOverflow {
+            throw ChaosExtensionContractError.jetsamCeilingExceeded(Int.max)
+        }
+        let (scaledPixels, sOverflow) = pixels.multipliedReportingOverflow(by: 3)
+        if sOverflow {
+            throw ChaosExtensionContractError.jetsamCeilingExceeded(Int.max)
+        }
+        let frameBytes = scaledPixels / 2
+        let (poolBytes, poolOverflow) = frameBytes.multipliedReportingOverflow(by: poolDepth)
+        if poolOverflow {
+            throw ChaosExtensionContractError.jetsamCeilingExceeded(Int.max)
+        }
+        let (withRing, ringOverflow) = poolBytes.addingReportingOverflow(appGroupRingBufferBytes)
+        if ringOverflow {
+            throw ChaosExtensionContractError.jetsamCeilingExceeded(Int.max)
+        }
+        let (totalBytes, totalOverflow) = withRing.addingReportingOverflow(encoderOverheadBytes)
+        if totalOverflow {
+            throw ChaosExtensionContractError.jetsamCeilingExceeded(Int.max)
+        }
         let captureAPI: ChaosBroadcastCaptureAPI =
             iosMajorVersion >= 27 ? .screenCaptureKitStream : .replayKitSampleHandler
-        if iosMajorVersion < 27 && totalBytes > safeWorkingCeilingBytes {
+        let ceiling = iosMajorVersion < 27 ? safeWorkingCeilingBytes : hardJetsamBytes
+        if totalBytes > ceiling {
             throw ChaosExtensionContractError.jetsamCeilingExceeded(totalBytes)
         }
         return ChaosBroadcastMemoryPlan(
@@ -236,11 +257,53 @@ public enum ChaosLiveActivityExtContract {
         let dynamicState: ChaosLiveActivityDynamicState
     }
 
+    private static func containsPrivateOrLinkLocalLiteral(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let ipv4Tokens = lower.split { ch in
+            !(ch.isNumber || ch == ".")
+        }
+        for tok in ipv4Tokens {
+            let parts = tok.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 4,
+                  let a = Int(parts[0]), let b = Int(parts[1]),
+                  let c = Int(parts[2]), let d = Int(parts[3]),
+                  (0...255).contains(a), (0...255).contains(b),
+                  (0...255).contains(c), (0...255).contains(d) else {
+                continue
+            }
+            if a == 10 || (a == 192 && b == 168) || (a == 172 && (16...31).contains(b)) || (a == 169 && b == 254) {
+                return true
+            }
+        }
+        let ipv6Tokens = lower.split { ch in
+            !(ch.isHexDigit || ch == ":")
+        }
+        for tok in ipv6Tokens where tok.contains(":") {
+            let first = tok.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            if first.count == 4, let h = UInt16(first, radix: 16) {
+                // fe80::/10 link-local or fc00::/7 ULA
+                if (h & 0xFFC0) == 0xFE80 || (h & 0xFE00) == 0xFC00 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     public static func validateGuidePayload(
         staticAttrs: ChaosLiveActivityStaticAttributes,
         dynamicState: ChaosLiveActivityDynamicState,
         bannerHeightPt: Int = 120
     ) throws -> Int {
+        guard !staticAttrs.campaignId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ChaosExtensionContractError.emptyRequiredField("campaignId")
+        }
+        guard !staticAttrs.targetNickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ChaosExtensionContractError.emptyRequiredField("targetNickname")
+        }
+        guard !dynamicState.stepLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ChaosExtensionContractError.emptyRequiredField("stepLabel")
+        }
         guard bannerHeightPt > 0 && bannerHeightPt <= maxBannerHeightPt else {
             throw ChaosExtensionContractError.invalidBannerHeight(bannerHeightPt)
         }
@@ -250,7 +313,7 @@ public enum ChaosLiveActivityExtContract {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(Envelope(staticAttrs: staticAttrs, dynamicState: dynamicState))
-        if let text = String(data: data, encoding: .utf8), text.contains("192.168.") {
+        if let text = String(data: data, encoding: .utf8), containsPrivateOrLinkLocalLiteral(text) {
             throw ChaosExtensionContractError.rfc1918PlaceholderForbidden
         }
         if data.count > maxPayloadBytes {
@@ -260,7 +323,7 @@ public enum ChaosLiveActivityExtContract {
     }
 
     public static func triggerStopGuideKillswitch(currentEpoch: Int) throws -> ChaosStopGuideKillswitchReceipt {
-        guard currentEpoch >= 0 else {
+        guard currentEpoch >= 0 && currentEpoch < Int.max else {
             throw ChaosExtensionContractError.invalidGenerationEpoch(currentEpoch)
         }
         return ChaosStopGuideKillswitchReceipt(

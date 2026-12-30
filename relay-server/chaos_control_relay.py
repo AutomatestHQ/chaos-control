@@ -3800,22 +3800,33 @@ class RelayState:
     def snapshot_devices(self, now_ms: int | None = None) -> list[dict[str, Any]]:
         ts = self.now_ms() if now_ms is None else int(now_ms)
         mob = self.devices["mobile"]
-        mob_plat = str(mob.get("platform") or "android")
+        mob_nick = self.primary_mobile_nickname()
+        mob_sess = self.mobile_sessions.get(mob_nick)
+        online_map = self._active_mobile_writer_map()
+        mob_plat = str((mob_sess or {}).get("platform") or mob.get("platform") or "android")
         if mob_plat not in VALID_MOBILE_PLATFORMS:
             mob_plat = "android"
-        mob_online = self.is_mobile_online()
-        mob_disc = bool(mob.get("disconnected_by_user", False))
+        mob_online = mob_nick in online_map
+        mob_disc = bool(
+            mob_sess.get("disconnected_by_user", False)
+            if isinstance(mob_sess, dict)
+            else mob.get("disconnected_by_user", False)
+        )
+        mob_last_seen = max(
+            int(mob.get("last_seen_ms", 0) or 0),
+            int((mob_sess or {}).get("last_seen_ms", 0) or 0),
+        )
         mob_entry: dict[str, Any] = {
             "slot": "mobile",
-            "nickname": str(mob.get("nickname") or "phone"),
+            "nickname": mob_nick,
             "platform": mob_plat,
             "paired": True,
             "status": "online" if mob_online else ("disconnected" if mob_disc else "offline"),
             "online": mob_online,
             "ws_connected": mob_online,
-            "last_seen_ms": int(mob.get("last_seen_ms", 0) or 0),
+            "last_seen_ms": mob_last_seen,
             "disconnected_by_user": mob_disc,
-            "device_id": str(mob.get("device_id") or ""),
+            "device_id": str((mob_sess or {}).get("device_id") or mob.get("device_id") or ""),
             "capabilities": list(mob.get("capabilities") or DEFAULT_MOBILE_CAPABILITIES),
             "readiness": (
                 _sanitize_readiness(mob["readiness"])
@@ -3824,6 +3835,9 @@ class RelayState:
             ),
         }
         _attach_optional_device_fields(mob_entry, mob, "mobile")
+        mob_spki = str((mob_sess or {}).get("device_spki_sha256") or mob.get("device_spki_sha256") or "").strip().lower()
+        if mob_spki:
+            mob_entry["device_spki_sha256"] = mob_spki
 
         desk = self.devices["desktop"]
         desk_enrolled = bool(desk.get("enrolled", False))
@@ -3976,6 +3990,27 @@ class RelayState:
                 "spki_sha256": str(msess.get("device_spki_sha256") or merged.get("spki_sha256") or ""),
             })
             peers_by_id[mdid] = merged
+
+        # Deduplicate stale synthetic fallback ghost peers (`slot:<slot>:<nickname>`) when a real
+        # hardware/explicit device_id exists for the same (slot, nickname) and the synthetic id
+        # has no live WS writer attached.
+        real_peer_by_slot_nick: dict[tuple[str, str], str] = {}
+        for did, peer in peers_by_id.items():
+            pslot = str(peer.get("slot") or "").strip().lower()
+            pnick = str(peer.get("nickname") or "").strip().lower()
+            if pslot and pnick and did != f"slot:{pslot}:{pnick}":
+                cur = real_peer_by_slot_nick.get((pslot, pnick))
+                if cur is None or (bool(peer.get("online")) and not bool(peers_by_id[cur].get("online"))):
+                    real_peer_by_slot_nick[(pslot, pnick)] = did
+        for (pslot, pnick), real_did in real_peer_by_slot_nick.items():
+            ghost_did = f"slot:{pslot}:{pnick}"
+            if ghost_did in peers_by_id:
+                gw = self.fleet_writers.get(ghost_did)
+                ghost_live = bool(gw is not None and not gw.is_closing())
+                if not ghost_live:
+                    peers_by_id.pop(ghost_did, None)
+                    if slot_ids.get(pslot) == ghost_did:
+                        slot_ids[pslot] = real_did
 
         conns = [dict(self.fleet_connections[k]) for k in sorted(self.fleet_connections.keys())]
         return {

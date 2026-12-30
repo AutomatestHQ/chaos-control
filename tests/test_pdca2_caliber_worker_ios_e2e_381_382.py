@@ -258,6 +258,62 @@ class TestPdca2CaliberWorkerIosE2E(unittest.TestCase):
             for forbidden in ("Open Chaos Terminal", "Open ChaosTerminal", "chaosterm://"):
                 self.assertNotIn(forbidden, body, f"{label} leaked {forbidden}")
 
+        # Real headless Chrome computed-style proof: #diagnostics-modal & #auth-banner start
+        # display:none (`.hidden` wins CSS cascade), open to flex, and close back to display:none on '✕' click!
+        chrome_bin = shutil.which("google-chrome") or shutil.which("chromium")
+        if chrome_bin:
+            with tempfile.TemporaryDirectory(prefix="cc-dom-caliber-") as dom_td:
+                harness = Path(dom_td) / "companion_dom_check.html"
+                injected = html.replace(
+                    '<link rel="stylesheet" href="/app.css">',
+                    f"<style>{css}</style>",
+                ).replace(
+                    '<script src="/app.js" defer></script>',
+                    f"""<script>{js}</script><script>
+window.addEventListener('DOMContentLoaded', () => {{
+  const modal = document.getElementById('diagnostics-modal');
+  const openBtn = document.getElementById('open-diagnostics-sheet-btn');
+  const closeBtn = document.getElementById('diagnostics-modal-close');
+  const initDisplay = getComputedStyle(modal).display;
+  openBtn.click();
+  const openDisplay = getComputedStyle(modal).display;
+  const closeRect = closeBtn.getBoundingClientRect();
+  closeBtn.click();
+  const closedDisplay = getComputedStyle(modal).display;
+  document.title = JSON.stringify({{
+    initDisplay,
+    openDisplay,
+    closedDisplay,
+    closeW: Math.round(closeRect.width),
+    closeH: Math.round(closeRect.height),
+    advOpen: document.getElementById('advanced-disclosure').open
+  }});
+}});
+</script>""",
+                )
+                harness.write_text(injected, encoding="utf-8")
+                c_run = subprocess.run(
+                    [
+                        chrome_bin,
+                        "--headless=new",
+                        "--no-sandbox",
+                        "--disable-gpu",
+                        "--dump-dom",
+                        f"file://{harness}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                self.assertEqual(c_run.returncode, 0, c_run.stderr)
+                self.assertIn('"initDisplay":"none"', c_run.stdout)
+                self.assertIn('"openDisplay":"flex"', c_run.stdout)
+                self.assertIn('"closedDisplay":"none"', c_run.stdout)
+                self.assertIn('"closeW":48', c_run.stdout)
+                self.assertIn('"closeH":48', c_run.stdout)
+                self.assertIn('"advOpen":false', c_run.stdout)
+
         # 3. Android LiveScreenMirrorActivity preserves #387 NO-FLAG_SECURE + pan/zoom AND adds 48dp '✕' close on dialog
         mirror_src = (
             REPO_ROOT / "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java"
@@ -554,6 +610,13 @@ console.log(JSON.stringify({
                 ):
                     self.assertIn(required_top, py_dev)
                     self.assertIn(required_top, w["devRes"])
+                self.assertIsInstance(py_dev["devices"], list)
+                self.assertIsInstance(w["devRes"]["devices"], list)
+                self.assertEqual(len(w["devRes"]["devices"]), len(py_dev["devices"]))
+                for idx in range(2):
+                    for key in ("slot", "paired", "status", "online", "ws_connected", "capabilities", "readiness"):
+                        self.assertIn(key, py_dev["devices"][idx])
+                        self.assertIn(key, w["devRes"]["devices"][idx])
                 self.assertEqual(w["devRes"]["relay_version"], py_dev["relay_version"])
                 self.assertEqual(w["devRes"]["relay_commit_sha"], py_dev["relay_commit_sha"])
                 self.assertEqual(w["devRes"]["fleet"]["schema"], py_dev["fleet"]["schema"])
@@ -592,6 +655,7 @@ console.log(JSON.stringify({
                     mid_by_nick = {d["nickname"]: d for d in py_mid["named_devices"]}
                     if not mid_by_nick["phone"]["online"]:
                         break
+                    time.sleep(0.05)  # allow-sleep: polling live relay disconnect state
                 self.assertFalse(mid_by_nick["phone"]["online"])
                 self.assertTrue(mid_by_nick["op13"]["online"])
                 self.assertEqual(mid_by_nick["op13"]["device_spki_sha256"], op13_spki_sha)
@@ -647,6 +711,82 @@ console.log(JSON.stringify({
         for tok in ("ChaosBroadcastUploadExtContract", "ChaosLiveActivityExtContract", "ChaosAppGroupRingFrameHeader"):
             self.assertIn(tok, ext_src)
             self.assertIn(tok, ext_test)
+
+    def test_04_live_relay_devices_primary_offline_and_fleet_ghost_dedup(self) -> None:
+        """Regression proof for live relay /devices bugs:
+        1. Legacy devices[0] MUST NOT report an offline primary mobile (op13) as online=True
+           merely because a different named mobile (phone) is online.
+        2. fleet.peers MUST NOT emit a stale synthetic ghost 'slot:mobile:phone' alongside a
+           real hardware/explicit device_id peer for the same (slot, nickname).
+        """
+        class _LiveWriter:
+            def is_closing(self) -> bool:
+                return False
+
+        with tempfile.TemporaryDirectory(prefix="cc-relay-ghost-") as td:
+            st = _RELAY_MOD.RelayState(
+                secrets.token_hex(16),
+                devices_state_path=Path(td) / "devices.json",
+                access_audit_path=Path(td) / "audit.jsonl",
+            )
+            # Simulate op13 in legacy primary slot (offline), while phone is actively online.
+            st.devices["mobile"].update({
+                "nickname": "op13",
+                "device_id": "Acme Secondary-B",
+                "platform": "android",
+                "disconnected_by_user": False,
+                "last_seen_ms": 1_000,
+            })
+            st.mobile_sessions["op13"] = {
+                "nickname": "op13",
+                "device_id": "Acme Secondary-B",
+                "subslot_device_id": "op13",
+                "device_spki_sha256": "a" * 64,
+                "platform": "android",
+                "online": False,
+                "disconnected_by_user": False,
+                "last_seen_ms": 1_000,
+            }
+            st.mobile_sessions["phone"] = {
+                "nickname": "phone",
+                "device_id": "Acme Primary-A",
+                "subslot_device_id": "phone",
+                "device_spki_sha256": "b" * 64,
+                "platform": "android",
+                "online": True,
+                "disconnected_by_user": False,
+                "last_seen_ms": 9_000,
+            }
+            st.mobile_writers["phone"] = _LiveWriter()
+            # Inject stale synthetic ghost peer slot:mobile:phone into fleet_peers
+            st.fleet_peers["slot:mobile:phone"] = {
+                "device_id": "slot:mobile:phone",
+                "slot": "mobile",
+                "nickname": "phone",
+                "platform": "android",
+                "form_factor": "mobile",
+                "online": False,
+                "last_seen_ms": 500,
+                "disconnected_by_user": False,
+            }
+
+            legacy = st.snapshot_devices(now_ms=10_000)
+            self.assertEqual(legacy[0]["nickname"], "op13")
+            self.assertFalse(legacy[0]["online"], "Offline primary op13 must NOT report online=True when only phone is online")
+            self.assertFalse(legacy[0]["ws_connected"])
+            self.assertEqual(legacy[0]["status"], "offline")
+
+            named = {d["nickname"]: d for d in st.snapshot_named_mobile_devices(now_ms=10_000)}
+            self.assertFalse(named["op13"]["online"])
+            self.assertTrue(named["phone"]["online"])
+
+            fleet = st.snapshot_fleet(now_ms=10_000)
+            peer_ids = [p["device_id"] for p in fleet["peers"]]
+            self.assertNotIn("slot:mobile:phone", peer_ids, f"Stale ghost peer leaked into fleet.peers: {peer_ids}")
+            self.assertIn("Acme Primary-A", peer_ids)
+            phone_peers = [p for p in fleet["peers"] if p["slot"] == "mobile" and p["nickname"] == "phone"]
+            self.assertEqual(len(phone_peers), 1)
+            self.assertTrue(phone_peers[0]["online"])
 
 
 if __name__ == "__main__":
