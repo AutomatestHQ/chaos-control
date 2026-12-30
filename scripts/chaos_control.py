@@ -206,6 +206,15 @@ def _load_install_service_mod() -> Any:
     return mod
 
 
+def _load_tunnel_mod() -> Any:
+    mod_path = REPO_ROOT / "scripts" / "chaos_control_tunnel.py"
+    spec = importlib.util.spec_from_file_location("chaos_control_tunnel_cli", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _load_desktop_daemon_mod() -> Any:
     mod_path = REPO_ROOT / "desktop-agent" / "chaos_desktop_daemon.py"
     spec = importlib.util.spec_from_file_location("chaos_desktop_daemon_cli", mod_path)
@@ -2251,6 +2260,194 @@ def _cmd_enroll_desktop_locked(args: argparse.Namespace, secrets_dir: Path) -> i
     if relay_heartbeat is not None:
         out_summary["relay_heartbeat"] = relay_heartbeat
     print(json.dumps(out_summary, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_setup_workstation_relay(args: argparse.Namespace) -> int:
+    from core.multi_transport_failover import _validate_transport_url, build_transport_candidates_from_urls
+
+    clean_tunnel = str(args.tunnel_url or "").strip().rstrip("/")
+    clean_lan = str(args.lan_url or "").strip().rstrip("/")
+
+    def _to_http_ws(raw_url: str, field_name: str) -> tuple[str, str]:
+        parsed = urllib.parse.urlsplit(raw_url)
+        scheme = parsed.scheme.lower()
+        if scheme in ("ws", "wss"):
+            validated_ws = _validate_transport_url(
+                raw_url,
+                allowed_secure="wss",
+                allowed_loopback="ws",
+                field_name=field_name,
+            )
+            vp = urllib.parse.urlsplit(validated_ws)
+            h_scheme = "https" if scheme == "wss" else "http"
+            path = vp.path[:-3] if vp.path.endswith("/ws") else vp.path
+            http_u = urllib.parse.urlunsplit((h_scheme, vp.netloc, path.rstrip("/"), "", "")).rstrip("/")
+            ws_u = validated_ws
+        else:
+            validated_http = _validate_transport_url(
+                raw_url,
+                allowed_secure="https",
+                allowed_loopback="http",
+                field_name=field_name,
+            )
+            vp = urllib.parse.urlsplit(validated_http)
+            http_u = validated_http.rstrip("/")
+            w_scheme = "wss" if scheme == "https" else "ws"
+            path = (vp.path or "").rstrip("/")
+            if not path.endswith("/ws"):
+                path = f"{path}/ws"
+            ws_u = urllib.parse.urlunsplit((w_scheme, vp.netloc, path, "", ""))
+        return http_u, ws_u
+
+    tunnel_http = tunnel_ws = ""
+    lan_http = lan_ws = ""
+    try:
+        if clean_tunnel:
+            tunnel_http, tunnel_ws = _to_http_ws(clean_tunnel, "tunnel_url")
+        if clean_lan:
+            lan_http, lan_ws = _to_http_ws(clean_lan, "lan_url")
+        if tunnel_http or lan_http:
+            build_transport_candidates_from_urls(
+                tunnel_http_url=tunnel_http,
+                tunnel_ws_url=tunnel_ws,
+                lan_http_url=lan_http,
+                lan_ws_url=lan_ws,
+            )
+    except cc.ChaosSecurityError as exc:
+        raise SystemExit(f"ERROR: invalid transport URL ({exc.code}): {exc}") from None
+
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    relay_secret = os.environ.get(getattr(args, "relay_secret_env", "CHAOS_RELAY_SECRET"), "").strip()
+    if len(relay_secret) < 32:
+        for cand_name in ("owner_vault.json", "mobile_pairing_vault_v2.json"):
+            cand_path = secrets_dir / cand_name
+            if not cand_path.is_file() or cand_path.is_symlink():
+                continue
+            try:
+                doc = json.loads(cand_path.read_text(encoding="utf-8"))
+                cand_sec = str(doc.get("relay_secret_hex") or "").strip()
+                if len(cand_sec) >= 32:
+                    relay_secret = cand_sec
+                    break
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+    if len(relay_secret) < 32:
+        relay_secret = secrets.token_hex(32)
+
+    svc_mod = _load_install_service_mod()
+    res = svc_mod.write_workstation_relay_services(
+        secrets_dir=secrets_dir,
+        relay_secret=relay_secret,
+        port=int(args.port),
+        mode=str(args.mode),
+        hostname=str(args.hostname or ""),
+        token_file=args.token_file or None,
+        unit_dir=args.unit_dir or None,
+        env_file_path=args.env_file or None,
+        cloudflared_bin=str(args.cloudflared_bin or "cloudflared"),
+    )
+
+    desk_cfg_path = secrets_dir / "desktop_relay_config.json"
+    desk_doc: dict[str, Any] = {}
+    if desk_cfg_path.is_file() and not desk_cfg_path.is_symlink():
+        try:
+            loaded = json.loads(desk_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                desk_doc = loaded
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            desk_doc = {}
+
+    local_relay_url = f"http://127.0.0.1:{int(args.port)}"
+    desk_doc["local_relay_url"] = local_relay_url
+    if tunnel_http:
+        desk_doc["tunnel_http_url"] = tunnel_http
+        desk_doc["tunnel_ws_url"] = tunnel_ws
+    if lan_http:
+        desk_doc["lan_http_url"] = lan_http
+        desk_doc["lan_ws_url"] = lan_ws
+    _write_0600(desk_cfg_path, json.dumps(desk_doc, indent=2, sort_keys=True) + "\n")
+
+    mv_updated = False
+    mv_path = secrets_dir / "mobile_pairing_vault_v2.json"
+    if mv_path.is_file() and not mv_path.is_symlink() and (tunnel_http or lan_http):
+        try:
+            mv_doc = json.loads(mv_path.read_text(encoding="utf-8"))
+            if isinstance(mv_doc, dict):
+                if tunnel_http:
+                    mv_doc["tunnel_http_url"] = tunnel_http
+                    mv_doc["tunnel_ws_url"] = tunnel_ws
+                if lan_http:
+                    mv_doc["lan_http_url"] = lan_http
+                    mv_doc["lan_ws_url"] = lan_ws
+                _write_0600(mv_path, json.dumps(mv_doc, indent=2, sort_keys=True) + "\n")
+                mv_updated = True
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "local_relay_url": local_relay_url,
+                "mode": res["mode"],
+                "env_file": res["env_file"],
+                "relay_unit_path": res["relay_unit_path"],
+                "tunnel_unit_path": res["tunnel_unit_path"],
+                "desktop_config_path": str(desk_cfg_path),
+                "mobile_vault_updated": mv_updated,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def cmd_publish_beacon(args: argparse.Namespace) -> int:
+    secrets_dir = Path(args.secrets_dir).expanduser().resolve()
+    tunnel_url = str(args.tunnel_url or "").strip()
+    if not tunnel_url:
+        desk_cfg_path = secrets_dir / "desktop_relay_config.json"
+        if desk_cfg_path.is_file() and not desk_cfg_path.is_symlink():
+            try:
+                desk_doc = json.loads(desk_cfg_path.read_text(encoding="utf-8"))
+                if isinstance(desk_doc, dict):
+                    tunnel_url = str(desk_doc.get("tunnel_http_url") or desk_doc.get("tunnel_ws_url") or "").strip()
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                tunnel_url = ""
+    if not tunnel_url:
+        raise SystemExit("ERROR: --tunnel-url is required (or set tunnel_http_url in desktop_relay_config.json)")
+    if tunnel_url.lower().startswith(("ws://", "wss://")):
+        parsed = urllib.parse.urlsplit(tunnel_url)
+        h_scheme = "https" if parsed.scheme.lower() == "wss" else "http"
+        path = parsed.path[:-3] if parsed.path.endswith("/ws") else parsed.path
+        tunnel_url = urllib.parse.urlunsplit((h_scheme, parsed.netloc, path.rstrip("/"), "", "")).rstrip("/")
+
+    tunnel_mod = _load_tunnel_mod()
+    res = tunnel_mod.build_and_publish_tunnel_beacon(
+        secrets_dir=secrets_dir,
+        tunnel_http_url=tunnel_url,
+        local_relay_url=str(args.local_relay_url or ""),
+        ntfy_base_url=str(args.ntfy_url or "https://ntfy.sh"),
+        ttl_ms=int(args.ttl_ms),
+        device_nickname=str(args.nickname or ""),
+        dry_run=bool(args.dry_run),
+    )
+    summary: dict[str, Any] = {
+        "ok": res["ok"],
+        "seq": res["seq"],
+        "ttl_ms": res["ttl_ms"],
+        "dry_run": res["dry_run"],
+        "http_status": res.get("http_status"),
+        "desktop_config_updated": res["desktop_config_updated"],
+        "mobile_vault_updated": res["mobile_vault_updated"],
+    }
+    if getattr(args, "print_beacon", False):
+        summary["beacon"] = res["beacon"]
+    print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
 
 
@@ -4583,6 +4780,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_cexe.add_argument("--seq", type=int, default=None, help="Optional explicit non-negative envelope sequence number for mobile fallback sealing (default: auto-monotonic)")
     p_cexe.add_argument("--session-id", default="", help="Optional replay session ID for mobile fallback sealing (default: 'default')")
     p_cexe.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+
+    p_swr = sub.add_parser(
+        "setup-workstation-relay",
+        help="Write v4-managed loopback relay + Cloudflare Tunnel systemd user units and update relay configs.",
+    )
+    p_swr.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+    p_swr.add_argument("--port", type=int, default=10000)
+    p_swr.add_argument("--mode", choices=("quick", "named"), default="quick")
+    p_swr.add_argument("--hostname", default="", help="Bare DNS hostname for named tunnel mode")
+    p_swr.add_argument("--token-file", default="", help="0600/0400 token file path for named tunnel mode")
+    p_swr.add_argument("--tunnel-url", default="", help="Optional tunnel HTTP/WS URL to record in configs")
+    p_swr.add_argument("--lan-url", default="", help="Optional LAN HTTP/WS URL to record in configs")
+    p_swr.add_argument("--unit-dir", default="", help="Optional systemd user unit output directory")
+    p_swr.add_argument("--env-file", default="", help="Optional 0600 relay EnvironmentFile output path")
+    p_swr.add_argument("--relay-secret-env", default="CHAOS_RELAY_SECRET")
+    p_swr.add_argument("--cloudflared-bin", default="cloudflared")
+
+    p_pub = sub.add_parser(
+        "publish-beacon",
+        help="Encode and publish an encrypted CCB1. rendezvous beacon with monotonic seq.",
+    )
+    p_pub.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
+    p_pub.add_argument("--tunnel-url", default="", help="Tunnel HTTPS/WSS URL (defaults to config)")
+    p_pub.add_argument("--local-relay-url", default="", help="Optional local loopback relay URL to record")
+    p_pub.add_argument("--ntfy-url", default="https://ntfy.sh", help="ntfy endpoint base URL")
+    p_pub.add_argument("--ttl-ms", type=int, default=21_600_000, help="Beacon TTL in milliseconds (default 6h)")
+    p_pub.add_argument("--nickname", default="", help="Optional device nickname override")
+    p_pub.add_argument("--dry-run", action="store_true", help="Encode and update local config without HTTP POST")
+    p_pub.add_argument("--print-beacon", action="store_true", help="Include encrypted CCB1. token in JSON output")
     return p
 
 
@@ -4595,6 +4821,8 @@ def main(argv: list[str] | None = None) -> int:
         "seal-task": cmd_seal_task,
         "pair-phone": cmd_pair_phone,
         "enroll-desktop": cmd_enroll_desktop,
+        "setup-workstation-relay": cmd_setup_workstation_relay,
+        "publish-beacon": cmd_publish_beacon,
         "reconnect-desktop": cmd_reconnect_desktop,
         "devices": cmd_devices,
         "dispatch": cmd_dispatch,

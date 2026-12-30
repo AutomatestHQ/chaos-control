@@ -25,10 +25,12 @@ STUB_FILES: dict[str, str] = {
         "    interface Editor {\n"
         "        Editor putString(String key, String value);\n"
         "        Editor putBoolean(String key, boolean value);\n"
+        "        Editor putLong(String key, long value);\n"
         "        void apply();\n"
         "    }\n"
         "    String getString(String key, String defValue);\n"
         "    boolean getBoolean(String key, boolean defValue);\n"
+        "    long getLong(String key, long defValue);\n"
         "    Editor edit();\n"
         "}\n"
     ),
@@ -149,6 +151,7 @@ STUB_FILES: dict[str, str] = {
         "package org.automatest.chaoscontrol;\n"
         "public final class ChaosRelayService {\n"
         "    static final String ACTION_START = \"org.automatest.chaoscontrol.START_RELAY\";\n"
+        "    static final String ACTION_RETRY_NOW = \"org.automatest.chaoscontrol.RETRY_NOW\";\n"
         "}\n"
     ),
 }

@@ -260,8 +260,27 @@ _MAX_SECRET_BYTES = 4_096
 _MAX_TASK_BYTES = 2 * 1024 * 1024
 _MAX_WS_MESSAGE_BYTES = 4 * 1024 * 1024
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-_WS_BACKOFF_SCHEDULE_S: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0)
+_WS_BACKOFF_SCHEDULE_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 120.0)
+_WS_STABLE_RESET_S: float = 15.0
+_HB_BACKOFF_MAX_S: float = 120.0
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _compute_ws_backoff_delay_s(
+    schedule: tuple[float, ...],
+    attempt: int,
+    *,
+    rng: Any = None,
+) -> float:
+    """Compute bounded +/-25% jittered WS reconnect delay."""
+    eff_sched = schedule or _WS_BACKOFF_SCHEDULE_S
+    idx = min(max(attempt - 1, 0), len(eff_sched) - 1)
+    base = float(eff_sched[idx])
+    lo = min(eff_sched)
+    hi = max(eff_sched)
+    rand_fn = rng.uniform if rng is not None else random.uniform
+    jitter = float(rand_fn(-0.25, 0.25)) * base
+    return max(lo, min(hi, base + jitter))
 _VALID_SERVER_WS_OPCODES = frozenset({0x0, 0x1, 0x2, 0x8, 0x9, 0xA})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_TASK_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -512,11 +531,12 @@ def resolve_desktop_transport_candidates(
     tunnel_ws_url: str = "",
     lan_url: str = "",
     lan_ws_url: str = "",
+    local_relay_url: str = "",
     ccb1_beacon: str = "",
     e2ee_master_key: bytes | None = None,
     owner_hash: str = "",
 ) -> tuple[TransportCandidate, ...]:
-    """Resolve ordered relay / tunnel / lan candidates from args, env, config, and optional CCB1 beacon."""
+    """Resolve ordered lan / tunnel / relay candidates from args, env, config, and optional CCB1 beacon."""
     desk_cfg_doc: dict[str, Any] = {}
     desk_cfg = secrets_dir / "desktop_relay_config.json"
     if os.path.lexists(desk_cfg):
@@ -527,6 +547,11 @@ def resolve_desktop_transport_candidates(
         except (OSError, ValueError, TypeError) as exc:
             _log_diag("read_desktop_transport_config", exc)
 
+    eff_local_relay = (
+        local_relay_url
+        or os.environ.get("CHAOS_LOCAL_RELAY_URL", "")
+        or str(desk_cfg_doc.get("local_relay_url") or "")
+    ).strip()
     eff_tunnel_http = (
         tunnel_url
         or os.environ.get("CHAOS_TUNNEL_URL", "")
@@ -567,6 +592,40 @@ def resolve_desktop_transport_candidates(
         )
     )
 
+    if eff_local_relay:
+        try:
+            lp = urllib.parse.urlsplit(eff_local_relay)
+            l_host = (lp.hostname or "").strip().lower()
+            l_port = lp.port
+            if (
+                lp.scheme.lower() in ("http", "https", "ws", "wss")
+                and l_host in ("127.0.0.1", "localhost", "::1")
+                and lp.username is None
+                and lp.password is None
+                and not lp.fragment
+                and (l_port is None or (1 <= l_port <= 65535))
+            ):
+                if lp.scheme.lower() in ("ws", "wss"):
+                    local_http = _derive_http_base_from_url(eff_local_relay)
+                    local_ws = _normalize_ws_url(eff_local_relay)
+                else:
+                    local_http = eff_local_relay.rstrip("/")
+                    ws_scheme = "wss" if lp.scheme.lower() == "https" else "ws"
+                    path = (lp.path or "").rstrip("/")
+                    if not path.endswith("/ws"):
+                        path = f"{path}/ws"
+                    local_ws = urllib.parse.urlunsplit((ws_scheme, lp.netloc, path, "", ""))
+                local_cand = TransportCandidate(
+                    kind="lan",
+                    ws_url=local_ws,
+                    http_url=local_http,
+                    priority=-1,
+                )
+                candidates = [c for c in candidates if c.kind != "lan"]
+                candidates.insert(0, local_cand)
+        except (cc.ChaosSecurityError, ValueError, TypeError) as exc:
+            _log_diag("resolve_local_relay_url", exc)
+
     eff_beacon = (
         ccb1_beacon
         or os.environ.get("CHAOS_CCB1_BEACON", "")
@@ -590,13 +649,16 @@ def resolve_desktop_transport_candidates(
                         spki_pin_sha256=existing.spki_pin_sha256,
                         priority=bc.priority,
                     )
+                if existing is not None and existing.priority == -1 and bc.kind == "lan":
+                    continue
                 by_kind[bc.kind] = bc
             candidates = sorted(
                 by_kind.values(),
-                key=lambda c: (c.priority, {"relay": 0, "tunnel": 1, "lan": 2}.get(c.kind, 99)),
+                key=lambda c: (c.priority, {"lan": 0, "tunnel": 1, "relay": 2}.get(c.kind, 99)),
             )
         except (cc.ChaosSecurityError, ValueError, TypeError) as exc:
             _log_diag("decode_ccb1_beacon", exc)
+    candidates.sort(key=lambda c: (c.priority, {"lan": 0, "tunnel": 1, "relay": 2}.get(c.kind, 99)))
     return tuple(candidates)
 
 
@@ -770,6 +832,12 @@ class DesktopRelayWsClient:
         self._handshake_done: bool = False
         self._revoked: bool = False
         self.connected = False
+        self._failure_recorded_for_attempt: bool = False
+        self._next_ws_candidate: TransportCandidate | None = None
+        self._last_error_sig: str = ""
+        self._last_error_type: str = ""
+        self._last_error_msg: str = ""
+        self._last_error_count: int = 0
 
     def _build_target_url(self, ws_url: str | None = None) -> tuple[str, int, str, bool]:
         target_ws_url = ws_url if ws_url is not None else self._active_ws_url or self.relay_ws_url
@@ -802,7 +870,11 @@ class DesktopRelayWsClient:
         return ctx
 
     def _verify_peer_pin(self, writer: asyncio.StreamWriter) -> None:
-        pins = (self._active_ws_pin,) if self._active_ws_pin else self.spki_pins
+        pins = (
+            (self._active_ws_pin,)
+            if self._active_ws_pin
+            else (self.spki_pins if self._active_ws_kind == "relay" else ())
+        )
         if not pins:
             return
         ssl_obj = writer.get_extra_info("ssl_object")
@@ -1525,7 +1597,12 @@ class DesktopRelayWsClient:
             await self._send_frame(writer, 0x9, b"ping")
 
     async def run_once(self) -> None:
-        cand = self.failover.select_next_candidate(require_ws=True) if self.failover is not None else None
+        self._failure_recorded_for_attempt = False
+        if self._next_ws_candidate is not None:
+            cand = self._next_ws_candidate
+            self._next_ws_candidate = None
+        else:
+            cand = self.failover.select_next_candidate(require_ws=True) if self.failover is not None else None
         if cand is not None:
             self._active_ws_kind = cand.kind
             self._active_ws_url = _normalize_ws_url(cand.effective_ws_url())
@@ -1549,6 +1626,7 @@ class DesktopRelayWsClient:
             )
         except Exception as exc:
             if self.failover is not None:
+                self._failure_recorded_for_attempt = True
                 self.failover.record_failure(self._active_ws_kind, exc)
                 if hasattr(self.daemon, "_sync_transport_status"):
                     self.daemon._sync_transport_status()
@@ -1788,71 +1866,125 @@ class DesktopRelayWsClient:
             except (OSError, RuntimeError) as exc:
                 _log_diag("ws_close_writer", exc)
 
+    def _flush_collapsed_error_log(self) -> None:
+        if self._last_error_count > 1:
+            print(
+                f"[desktop_ws] reconnect after error ({self._last_error_type}): {self._last_error_msg} (x{self._last_error_count})",
+                file=sys.stderr,
+                flush=True,
+            )
+        self._last_error_sig = ""
+        self._last_error_type = ""
+        self._last_error_msg = ""
+        self._last_error_count = 0
+
+    def _record_ws_error_log(self, exc: BaseException) -> None:
+        err_type = type(exc).__name__
+        err_msg = scrub_sensitive_telemetry(str(exc))
+        sig = f"{err_type}:{err_msg}"
+        if sig == self._last_error_sig:
+            self._last_error_count += 1
+            return
+        self._flush_collapsed_error_log()
+        self._last_error_sig = sig
+        self._last_error_type = err_type
+        self._last_error_msg = err_msg
+        self._last_error_count = 1
+        print(
+            f"[desktop_ws] reconnect after error ({err_type}): {err_msg}",
+            file=sys.stderr,
+            flush=True,
+        )
+
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
         attempt = 0
-        while (stop_event is None or not stop_event.is_set()) and not self._revoked:
-            if self.daemon.disconnected_by_user and not self.daemon._pending_reconnect:
-                wait_s = self.daemon.heartbeat_interval_s
-                if stop_event is not None:
-                    try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
-                        return
-                    except asyncio.TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(wait_s)
-                if self.daemon.relay_url:
-                    await asyncio.to_thread(self.daemon._probe_relay_heartbeat, reap_browser=False)
-                    if self.daemon.disconnected_by_user:
-                        await self.daemon._run_on_exec_thread(self.daemon.executor.reap_if_idle, 0.0)
-                continue
-            t_start = time.monotonic()
-            try:
-                await self.run_once()
-                if (time.monotonic() - t_start) >= 5.0:
-                    attempt = 0
-                else:
-                    attempt += 1
-                if self.daemon.disconnected_by_user or self._revoked:
-                    continue
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if self.failover is not None and not self.connected:
-                    self.failover.record_failure(self._active_ws_kind, exc)
-                    if hasattr(self.daemon, "_sync_transport_status"):
-                        self.daemon._sync_transport_status()
-                print(
-                    f"[desktop_ws] reconnect after error ({type(exc).__name__}): {scrub_sensitive_telemetry(str(exc))}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                attempt += 1
-            if (stop_event is not None and stop_event.is_set()) or self._revoked:
-                return
-            if self.failover is not None and len(self.failover.candidates()) > 1:
-                next_cand = self.failover.select_next_candidate(require_ws=True)
-                if next_cand is not None and next_cand.kind != self._active_ws_kind:
-                    delay = 0.05
+        try:
+            while (stop_event is None or not stop_event.is_set()) and not self._revoked:
+                if self.daemon.disconnected_by_user and not self.daemon._pending_reconnect:
+                    wait_s = self.daemon.heartbeat_interval_s
                     if stop_event is not None:
                         try:
-                            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                            await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
                             return
                         except asyncio.TimeoutError:
                             pass
                     else:
-                        await asyncio.sleep(delay)
+                        await asyncio.sleep(wait_s)
+                    if self.daemon.relay_url:
+                        await asyncio.to_thread(self.daemon._probe_relay_heartbeat, reap_browser=False)
+                        if self.daemon.disconnected_by_user:
+                            await self.daemon._run_on_exec_thread(self.daemon.executor.reap_if_idle, 0.0)
                     continue
-            base = self.backoff_schedule_s[min(attempt - 1 if attempt > 0 else 0, len(self.backoff_schedule_s) - 1)]
-            delay = base + random.uniform(0.0, 0.25 * base)
-            if stop_event is not None:
+                if self.failover is not None:
+                    open_wait_s = self.failover.next_ready_delay_s(require_ws=True)
+                    if open_wait_s is not None and open_wait_s > 0.0:
+                        if stop_event is not None:
+                            try:
+                                await asyncio.wait_for(stop_event.wait(), timeout=open_wait_s)
+                                return
+                            except asyncio.TimeoutError:
+                                pass
+                        else:
+                            await asyncio.sleep(open_wait_s)
+                        continue
+                t_start = time.monotonic()
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                    await self.run_once()
+                    if (time.monotonic() - t_start) >= _WS_STABLE_RESET_S:
+                        attempt = 0
+                        self._flush_collapsed_error_log()
+                    else:
+                        attempt += 1
+                    if self.daemon.disconnected_by_user or self._revoked:
+                        continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if (
+                        self.failover is not None
+                        and not self.connected
+                        and not self._failure_recorded_for_attempt
+                    ):
+                        self.failover.record_failure(self._active_ws_kind, exc)
+                        if hasattr(self.daemon, "_sync_transport_status"):
+                            self.daemon._sync_transport_status()
+                    self._record_ws_error_log(exc)
+                    attempt += 1
+                if (stop_event is not None and stop_event.is_set()) or self._revoked:
                     return
-                except asyncio.TimeoutError:
-                    pass
-            else:
-                await asyncio.sleep(delay)
+                if self.failover is not None and len(self.failover.candidates()) > 1:
+                    attempt_pool = self.failover.ordered_attempt_candidates(require_ws=True)
+                    fallback_cand = next(
+                        (
+                            c
+                            for c in attempt_pool
+                            if c.kind != self._active_ws_kind and not self.failover.is_circuit_open(c.kind)
+                        ),
+                        None,
+                    )
+                    if fallback_cand is not None:
+                        self._next_ws_candidate = fallback_cand
+                        delay = 0.05
+                        if stop_event is not None:
+                            try:
+                                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                                return
+                            except asyncio.TimeoutError:
+                                pass
+                        else:
+                            await asyncio.sleep(delay)
+                        continue
+                delay = _compute_ws_backoff_delay_s(self.backoff_schedule_s, attempt)
+                if stop_event is not None:
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                        return
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(delay)
+        finally:
+            self._flush_collapsed_error_log()
 
 
 def _sanitize_task_id(raw: Any, fallback: str = "") -> str:
@@ -2195,6 +2327,8 @@ class StandaloneDesktopDaemon:
         self._pending_reconnect: bool = bool(reconnect_on_start)
         self._disconnect_epoch: int = 0
         self._last_heartbeat_mono: float = 0.0
+        self._hb_fail_count: int = 0
+        self._hb_next_probe_mono: float = 0.0
         self.ws_http_keepalive_s: float = WS_HTTP_KEEPALIVE_INTERVAL_S
         self.heartbeat_timeout_s: float = 10.0
         self.ws_connect_timeout_s: float = 10.0
@@ -2209,15 +2343,29 @@ class StandaloneDesktopDaemon:
             if parsed_ws.scheme in ("ws", "wss") and parsed_ws.netloc:
                 http_scheme = "https" if parsed_ws.scheme == "wss" else "http"
                 self.relay_url = f"{http_scheme}://{parsed_ws.netloc}"
-        e2ee_key_raw = self.vault.get("e2ee_master_key_b64") if isinstance(self.vault, dict) else None
         e2ee_key_bytes: bytes | None = None
-        if isinstance(e2ee_key_raw, str) and e2ee_key_raw:
-            try:
-                decoded_k = base64.b64decode(e2ee_key_raw)
-                if len(decoded_k) == 32:
-                    e2ee_key_bytes = decoded_k
-            except (ValueError, TypeError):
-                e2ee_key_bytes = None
+        if isinstance(self.vault, dict):
+            raw_master_bytes = self.vault.get("e2ee_master_key")
+            if isinstance(raw_master_bytes, (bytes, bytearray)) and len(raw_master_bytes) == 32:
+                e2ee_key_bytes = bytes(raw_master_bytes)
+            if e2ee_key_bytes is None:
+                raw_master_hex = self.vault.get("e2ee_master_key_hex")
+                if isinstance(raw_master_hex, str) and len(raw_master_hex.strip()) == 64:
+                    try:
+                        decoded_hex = bytes.fromhex(raw_master_hex.strip())
+                        if len(decoded_hex) == 32:
+                            e2ee_key_bytes = decoded_hex
+                    except ValueError:
+                        e2ee_key_bytes = None
+            if e2ee_key_bytes is None:
+                e2ee_key_raw = self.vault.get("e2ee_master_key_b64")
+                if isinstance(e2ee_key_raw, str) and e2ee_key_raw:
+                    try:
+                        decoded_k = base64.b64decode(e2ee_key_raw)
+                        if len(decoded_k) == 32:
+                            e2ee_key_bytes = decoded_k
+                    except (ValueError, TypeError):
+                        e2ee_key_bytes = None
         owner_hash_str = str(self.vault.get("owner_hash") or "") if isinstance(self.vault, dict) else ""
         transport_cands = resolve_desktop_transport_candidates(
             self.secrets_dir,
@@ -2853,6 +3001,19 @@ class StandaloneDesktopDaemon:
         started_mono = time.monotonic()
         failover_ctrl = self._ensure_failover()
         attempt_cands = list(failover_ctrl.ordered_attempt_candidates(require_http=True))
+        if attempt_cands:
+            non_open_cands = [c for c in attempt_cands if not failover_ctrl.is_circuit_open(c.kind)]
+            if not non_open_cands:
+                with self._state_lock:
+                    self._heartbeat_history.append({
+                        "ok": False,
+                        "skipped": True,
+                        "error": "All transport circuits open",
+                        "ts_ms": int(time.time() * 1000),
+                        "elapsed_ms": 0.0,
+                    })
+                return {"ok": False, "skipped": True, "error": "All transport circuits open"}
+            attempt_cands = non_open_cands
         if not attempt_cands and self.relay_url:
             attempt_cands = [TransportCandidate(kind="relay", http_url=self.relay_url.rstrip("/"))]
         if not attempt_cands or len(self.relay_secret) < 16:
@@ -3001,12 +3162,21 @@ class StandaloneDesktopDaemon:
         with self._state_lock:
             want_reconn = self._pending_reconnect
         resp = self.send_heartbeat_once(reconnect=want_reconn, reap_browser=reap_browser)
+        now_mono = time.monotonic()
         if isinstance(resp, dict) and resp.get("ok") is True:
             with self._state_lock:
-                self._last_heartbeat_mono = time.monotonic()
+                self._last_heartbeat_mono = now_mono
+                self._hb_fail_count = 0
+                self._hb_next_probe_mono = 0.0
                 if not bool(resp.get("disconnected_by_user", False)):
                     self._pending_reconnect = False
             return True
+        with self._state_lock:
+            self._last_heartbeat_mono = now_mono
+            fails = int(getattr(self, "_hb_fail_count", 0)) + 1
+            self._hb_fail_count = fails
+            backoff_s = min(_HB_BACKOFF_MAX_S, self.heartbeat_interval_s * (2 ** min(fails - 1, 4)))
+            self._hb_next_probe_mono = now_mono + backoff_s
         return False
 
     def _list_pending_task_files(self) -> list[Path]:
@@ -3019,16 +3189,19 @@ class StandaloneDesktopDaemon:
         )
 
     def process_queue_once(self, *, now_ms: int | None = None) -> list[dict[str, Any]]:
-        has_relay = bool(self.relay_url and len(self.relay_secret) >= 16)
+        has_transport = bool(self.relay_url or self._ensure_failover().candidates())
+        has_relay = bool(has_transport and len(self.relay_secret) >= 16)
         probed_this_tick = False
         heartbeat_ok = True
         if has_relay and not self._ws_connected:
             now_mono = time.monotonic()
-            if (
-                self._last_heartbeat_mono == 0.0
-                or self._pending_reconnect
-                or (now_mono - self._last_heartbeat_mono) >= self.heartbeat_interval_s
-            ):
+            next_probe = float(getattr(self, "_hb_next_probe_mono", 0.0))
+            due_for_probe = (
+                now_mono >= next_probe
+                if next_probe > 0.0
+                else (now_mono - self._last_heartbeat_mono) >= self.heartbeat_interval_s
+            )
+            if self._last_heartbeat_mono == 0.0 or self._pending_reconnect or due_for_probe:
                 probed_this_tick = True
                 heartbeat_ok = self._probe_relay_heartbeat()
 
@@ -3248,6 +3421,16 @@ class StandaloneDesktopDaemon:
         self.executor.reap_if_idle(idle_timeout_s=self.idle_timeout_s)
         return processed_results
 
+    def _effective_initial_ws_url(self) -> str:
+        if self.relay_ws_url:
+            return self.relay_ws_url
+        cands = self._ensure_failover().candidates()
+        for cand in cands:
+            ws_u = cand.effective_ws_url()
+            if ws_u:
+                return ws_u
+        return ""
+
     async def serve_forever_async(
         self,
         poll_interval_s: float = 2.0,
@@ -3257,10 +3440,11 @@ class StandaloneDesktopDaemon:
         install_proactor_accept_reset_shield(asyncio.get_running_loop())
         ws_client: DesktopRelayWsClient | None = None
         ws_task: asyncio.Task[None] | None = None
-        if self.relay_ws_url and len(self.relay_secret) >= 16:
+        eff_ws_url = self._effective_initial_ws_url()
+        if eff_ws_url and len(self.relay_secret) >= 16:
             ws_client = DesktopRelayWsClient(
                 self,
-                relay_ws_url=self.relay_ws_url,
+                relay_ws_url=eff_ws_url,
                 relay_secret=self.relay_secret,
                 spki_pins=self.relay_spki_pins,
             )
@@ -3299,7 +3483,7 @@ class StandaloneDesktopDaemon:
                 self._exec_pool.shutdown(wait=False, cancel_futures=True)
 
     def serve_forever(self, poll_interval_s: float = 2.0) -> None:
-        if self.relay_ws_url and len(self.relay_secret) >= 16:
+        if self._effective_initial_ws_url() and len(self.relay_secret) >= 16:
             asyncio.run(self.serve_forever_async(poll_interval_s=poll_interval_s))
             return
         while True:

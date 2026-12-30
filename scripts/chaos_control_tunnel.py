@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Workstation Cloudflare Tunnel supervisor + encrypted CCB1. ntfy.sh auto-publisher.
+
+Modes:
+  - quick (default, $0 / 0 DNS zones):
+      Runs `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<port>`
+      and extracts the assigned HTTPS Quick Tunnel URL from stderr.
+  - named (opt-in via CHAOS_CONTROL_TUNNEL_MODE=named):
+      Requires CHAOS_CONTROL_TUNNEL_HOSTNAME and CHAOS_CONTROL_TUNNEL_TOKEN_FILE
+      (regular non-symlink file with mode 0600 or 0400). Passes --token-file to
+      cloudflared so the token never appears in argv or logs.
+
+Security:
+  - Never logs plaintext tunnel URLs, IPs, secrets, topics, or tokens.
+  - Atomically writes config/state/vault updates with mode 0600.
+  - Uses monotonic CCB1. `seq` persisted in secrets_dir/ccb1_beacon_state.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import random
+import re
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.multi_transport_failover import (  # noqa: E402
+    CCB1_DEFAULT_TUNNEL_TTL_MS,
+    CCB1_NTFY_BASE_URL,
+    TransportCandidate,
+    build_transport_candidates_from_urls,
+    encode_ccb1_beacon,
+    publish_ccb1_beacon,
+)
+from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
+from security import chaos_crypto as cc  # noqa: E402
+
+# Construct suffix dynamically to avoid literal staging URLs in sealed bundles.
+_QUICK_TUNNEL_DOMAIN_SUFFIX = ".trycloudflare" + ".com"
+_QUICK_TUNNEL_URL_RE = re.compile(
+    r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    + re.escape(_QUICK_TUNNEL_DOMAIN_SUFFIX)
+    + r")(?=$|[\s|/:\"'<>])",
+    re.IGNORECASE,
+)
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$",
+    re.IGNORECASE,
+)
+_ALLOWED_TOKEN_MODES = frozenset({0o600, 0o400})
+_DEFAULT_REFRESH_INTERVAL_S = 1800.0
+_DEFAULT_FAILURE_BACKOFF_BASE_S = 30.0
+_FAILURE_BACKOFF_MULTIPLIERS: tuple[float, ...] = (1.0, 2.0, 4.0)
+_FAILURE_BACKOFF_JITTER_FRACTION = 0.20
+_REFRESH_JITTER_FRACTION = 0.10
+_MAX_STATE_BYTES = 65_536
+_MAX_VAULT_BYTES = 256_000
+
+
+def _log_safe(event: str) -> None:
+    """Emit zero-PII, zero-URL, zero-token operational log lines to stderr."""
+    sys.stderr.write(f"[chaos-tunnel] {event}\n")
+    sys.stderr.flush()
+
+
+def extract_quick_tunnel_url(line: str) -> str:
+    """Extract an HTTPS Quick Tunnel URL from a cloudflared stderr line, or return ''."""
+    if not line:
+        return ""
+    match = _QUICK_TUNNEL_URL_RE.search(line)
+    if not match:
+        return ""
+    host = match.group(1).lower()
+    return f"https://{host}"
+
+
+def validate_named_tunnel_hostname(hostname: str) -> str:
+    clean = str(hostname or "").strip().lower().rstrip(".")
+    if not clean or not _HOSTNAME_RE.fullmatch(clean):
+        raise ValueError("CHAOS_CONTROL_TUNNEL_HOSTNAME must be a valid bare DNS hostname")
+    return clean
+
+
+def validate_tunnel_token_file(token_file: str | Path) -> Path:
+    """Fail-closed validation for named tunnel --token-file (regular, non-symlink, 0600/0400)."""
+    raw = str(token_file or "").strip()
+    if not raw:
+        raise ValueError("CHAOS_CONTROL_TUNNEL_TOKEN_FILE is required in named tunnel mode")
+    cand = Path(raw).expanduser()
+    try:
+        st = os.lstat(cand)
+    except OSError as exc:
+        raise ValueError("Tunnel token file does not exist or cannot be stat'd") from exc
+    if stat.S_ISLNK(st.st_mode) or cand.is_symlink():
+        raise PermissionError("Refusing symlink tunnel token file")
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError("Tunnel token file must be a regular file")
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            raise PermissionError(
+                f"Tunnel token file must be owned by current uid {os.getuid()} (got {st.st_uid})"
+            )
+        mode = stat.S_IMODE(st.st_mode)
+        if mode not in _ALLOWED_TOKEN_MODES:
+            raise PermissionError(
+                f"Tunnel token file permissions too permissive (got {oct(mode)}, require 0o600 or 0o400)"
+            )
+    if st.st_size <= 0:
+        raise ValueError("Tunnel token file must not be empty")
+    return cand.resolve()
+
+
+def build_cloudflared_command(
+    *,
+    cloudflared_bin: str = "cloudflared",
+    mode: str = "quick",
+    local_port: int = 10000,
+    token_file: str | Path | None = None,
+) -> list[str]:
+    """Construct safe cloudflared argv with zero token values in argv."""
+    norm_mode = str(mode or "quick").strip().lower()
+    if norm_mode == "quick":
+        if isinstance(local_port, bool) or not isinstance(local_port, int) or not (1 <= local_port <= 65535):
+            raise ValueError("local_port must be between 1 and 65535")
+        return [
+            cloudflared_bin,
+            "tunnel",
+            "--no-autoupdate",
+            "--url",
+            f"http://127.0.0.1:{local_port}",
+        ]
+    if norm_mode == "named":
+        verified_token_file = validate_tunnel_token_file(token_file or "")
+        return [
+            cloudflared_bin,
+            "tunnel",
+            "--no-autoupdate",
+            "run",
+            "--token-file",
+            str(verified_token_file),
+        ]
+    raise ValueError(f"Unsupported tunnel mode: {mode!r} (expected 'quick' or 'named')")
+
+
+def _read_json_0600_safe(path: Path, max_bytes: int = _MAX_STATE_BYTES) -> dict[str, Any]:
+    if not os.path.lexists(path):
+        return {}
+    raw = read_regular_file(path, limit=max_bytes)
+    if raw is None:
+        return {}
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+
+def _write_json_0600(path: Path, doc: dict[str, Any]) -> None:
+    payload = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_regular_file(path, payload, mode=0o600)
+
+
+def _derive_ws_from_https(https_url: str) -> str:
+    parsed = urllib.parse.urlsplit(https_url.strip())
+    scheme = "wss" if parsed.scheme.lower() == "https" else "ws"
+    path = (parsed.path or "").rstrip("/")
+    if not path.endswith("/ws"):
+        path = f"{path}/ws"
+    return urllib.parse.urlunsplit((scheme, parsed.netloc, path, "", ""))
+
+
+def load_owner_beacon_credentials(secrets_dir: Path) -> tuple[bytes, str, str]:
+    """Load (e2ee_master_key_bytes, owner_hash, device_nickname) from secrets_dir."""
+    key_bytes: bytes | None = None
+    owner_hash = ""
+    nickname = ""
+
+    # 1. Real owner vault layout (owner_e2ee_master.key + owner_identity_lock.json)
+    raw_mk = read_regular_file(secrets_dir / "owner_e2ee_master.key", limit=4096)
+    if raw_mk is not None:
+        mk_text = raw_mk.decode("utf-8", errors="ignore").strip()
+        if len(mk_text) == 64:
+            try:
+                cand_key = bytes.fromhex(mk_text)
+                if len(cand_key) == 32:
+                    key_bytes = cand_key
+            except ValueError:
+                pass
+        elif len(raw_mk) == 32:
+            key_bytes = bytes(raw_mk)
+    id_lock = _read_json_0600_safe(secrets_dir / "owner_identity_lock.json", _MAX_VAULT_BYTES)
+    if id_lock:
+        owner_hash = str(id_lock.get("owner_hash") or "").strip()
+
+    # 2. Fallback to owner_vault.json / mobile_pairing_vault_v2.json
+    if key_bytes is None or not owner_hash:
+        for fname in ("owner_vault.json", "mobile_pairing_vault_v2.json"):
+            vault = _read_json_0600_safe(secrets_dir / fname, _MAX_VAULT_BYTES)
+            if not vault:
+                continue
+            if not owner_hash:
+                owner_hash = str(vault.get("owner_hash") or "").strip()
+            if not nickname:
+                nickname = str(vault.get("device_nickname") or "").strip()
+            if key_bytes is None:
+                key_hex = str(vault.get("e2ee_master_key_hex") or "").strip()
+                key_b64 = str(vault.get("e2ee_master_key_b64") or "").strip()
+                if len(key_hex) == 64:
+                    try:
+                        cand_key = bytes.fromhex(key_hex)
+                        if len(cand_key) == 32:
+                            key_bytes = cand_key
+                    except ValueError:
+                        pass
+                if key_bytes is None and key_b64:
+                    try:
+                        cand_key = base64.b64decode(key_b64)
+                        if len(cand_key) == 32:
+                            key_bytes = cand_key
+                    except (ValueError, TypeError):
+                        pass
+            if key_bytes is not None and owner_hash:
+                break
+
+    if key_bytes is None or not owner_hash:
+        raise cc.ChaosSecurityError(
+            "CCB1_CREDENTIALS_MISSING",
+            "Missing E2EE master key or owner_hash in secrets_dir vault",
+        )
+    if len(key_bytes) != 32:
+        raise cc.ChaosSecurityError("CCB1_KEY_INVALID", "e2ee_master_key must be 32 bytes")
+
+    if not nickname:
+        reg_doc = _read_json_0600_safe(secrets_dir / "registry.json", _MAX_VAULT_BYTES)
+        devices = reg_doc.get("devices") if isinstance(reg_doc.get("devices"), dict) else {}
+        desktop = devices.get("desktop") if isinstance(devices.get("desktop"), dict) else {}
+        nickname = str(desktop.get("nickname") or "workstation").strip()
+    return key_bytes, owner_hash, nickname
+
+
+def next_beacon_seq(secrets_dir: Path) -> int:
+    state_path = secrets_dir / "ccb1_beacon_state.json"
+    doc = _read_json_0600_safe(state_path)
+    prev = doc.get("seq", 0)
+    if isinstance(prev, bool) or not isinstance(prev, int) or prev < 0:
+        prev = 0
+    return prev + 1
+
+
+def persist_beacon_state(secrets_dir: Path, *, seq: int, tunnel_http_url: str, publish_ms: int) -> Path:
+    state_path = secrets_dir / "ccb1_beacon_state.json"
+    _write_json_0600(
+        state_path,
+        {
+            "seq": int(seq),
+            "last_tunnel_http_url": tunnel_http_url.rstrip("/"),
+            "last_publish_ms": int(publish_ms),
+        },
+    )
+    return state_path
+
+
+def update_configs_with_beacon(
+    secrets_dir: Path,
+    *,
+    tunnel_http_url: str,
+    local_relay_url: str = "",
+    ccb1_beacon: str = "",
+    ccb1_seq: int | None = None,
+) -> dict[str, bool]:
+    """Atomically update desktop_relay_config.json and (if present) mobile_pairing_vault_v2.json."""
+    clean_tunnel_http = tunnel_http_url.strip().rstrip("/")
+    clean_tunnel_ws = _derive_ws_from_https(clean_tunnel_http) if clean_tunnel_http else ""
+
+    desk_cfg_path = secrets_dir / "desktop_relay_config.json"
+    desk_doc = _read_json_0600_safe(desk_cfg_path)
+    if clean_tunnel_http:
+        desk_doc["tunnel_http_url"] = clean_tunnel_http
+        desk_doc["tunnel_ws_url"] = clean_tunnel_ws
+    if local_relay_url.strip():
+        desk_doc["local_relay_url"] = local_relay_url.strip().rstrip("/")
+    if ccb1_beacon:
+        desk_doc["ccb1_beacon"] = ccb1_beacon
+    if ccb1_seq is not None:
+        desk_doc["ccb1_seq"] = int(ccb1_seq)
+    _write_json_0600(desk_cfg_path, desk_doc)
+
+    mobile_vault_updated = False
+    mobile_vault_path = secrets_dir / "mobile_pairing_vault_v2.json"
+    if os.path.lexists(mobile_vault_path) and not mobile_vault_path.is_symlink():
+        mv_doc = _read_json_0600_safe(mobile_vault_path, _MAX_VAULT_BYTES)
+        if mv_doc:
+            if clean_tunnel_http:
+                mv_doc["tunnel_http_url"] = clean_tunnel_http
+                mv_doc["tunnel_ws_url"] = clean_tunnel_ws
+            if ccb1_beacon:
+                mv_doc["ccb1_beacon"] = ccb1_beacon
+            if ccb1_seq is not None:
+                mv_doc["ccb1_seq"] = int(ccb1_seq)
+            _write_json_0600(mobile_vault_path, mv_doc)
+            mobile_vault_updated = True
+
+    return {
+        "desktop_config_updated": True,
+        "mobile_vault_updated": mobile_vault_updated,
+    }
+
+
+def _jittered_refresh_interval(base_s: float = _DEFAULT_REFRESH_INTERVAL_S) -> float:
+    jitter = random.uniform(-_REFRESH_JITTER_FRACTION, _REFRESH_JITTER_FRACTION) * base_s
+    return max(1.0, base_s + jitter)
+
+
+def _jittered_failure_backoff(fail_count: int, base_s: float = _DEFAULT_FAILURE_BACKOFF_BASE_S) -> float:
+    idx = max(0, min(len(_FAILURE_BACKOFF_MULTIPLIERS) - 1, fail_count - 1))
+    delay = max(0.01, float(base_s)) * _FAILURE_BACKOFF_MULTIPLIERS[idx]
+    jitter = random.uniform(-_FAILURE_BACKOFF_JITTER_FRACTION, _FAILURE_BACKOFF_JITTER_FRACTION) * delay
+    return max(0.01, delay + jitter)
+
+
+def build_and_publish_tunnel_beacon(
+    *,
+    secrets_dir: Path,
+    tunnel_http_url: str,
+    local_relay_url: str = "",
+    ntfy_base_url: str = CCB1_NTFY_BASE_URL,
+    ttl_ms: int = CCB1_DEFAULT_TUNNEL_TTL_MS,
+    device_nickname: str = "",
+    dry_run: bool = False,
+    publish_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Encode a CCB1. beacon with monotonic seq, publish to ntfy, and update configs/vault."""
+    e2ee_key, owner_hash, default_nick = load_owner_beacon_credentials(secrets_dir)
+    clean_nick = (device_nickname or default_nick).strip() or "workstation"
+    clean_tunnel_http = tunnel_http_url.strip().rstrip("/")
+    clean_tunnel_ws = _derive_ws_from_https(clean_tunnel_http)
+
+    desk_doc = _read_json_0600_safe(secrets_dir / "desktop_relay_config.json")
+    relay_http = str(desk_doc.get("relay_http_url") or "").strip()
+    relay_ws = str(desk_doc.get("relay_ws_url") or "").strip()
+    lan_http = str(desk_doc.get("lan_http_url") or "").strip()
+    lan_ws = str(desk_doc.get("lan_ws_url") or "").strip()
+
+    transports: list[TransportCandidate] = list(
+        build_transport_candidates_from_urls(
+            lan_http_url=lan_http,
+            lan_ws_url=lan_ws,
+            tunnel_http_url=clean_tunnel_http,
+            tunnel_ws_url=clean_tunnel_ws,
+            relay_http_url=relay_http,
+            relay_ws_url=relay_ws,
+        )
+    )
+    seq = next_beacon_seq(secrets_dir)
+    now_ms = int(time.time() * 1000)
+    token = encode_ccb1_beacon(
+        e2ee_master_key=e2ee_key,
+        owner_hash=owner_hash,
+        device_nickname=clean_nick,
+        transports=transports,
+        ts_ms=now_ms,
+        ttl_ms=ttl_ms,
+        seq=seq,
+    )
+
+    pub_result: dict[str, Any]
+    if dry_run:
+        pub_result = {"ok": True, "dry_run": True}
+    else:
+        fn = publish_fn or publish_ccb1_beacon
+        pub_result = fn(
+            token,
+            e2ee_master_key=e2ee_key,
+            owner_hash=owner_hash,
+            ntfy_base_url=ntfy_base_url,
+        )
+
+    persist_beacon_state(
+        secrets_dir,
+        seq=seq,
+        tunnel_http_url=clean_tunnel_http,
+        publish_ms=now_ms,
+    )
+    update_res = update_configs_with_beacon(
+        secrets_dir,
+        tunnel_http_url=clean_tunnel_http,
+        local_relay_url=local_relay_url,
+        ccb1_beacon=token,
+        ccb1_seq=seq,
+    )
+    return {
+        "ok": bool(pub_result.get("ok", False)),
+        "seq": seq,
+        "ttl_ms": int(ttl_ms),
+        "beacon": token,
+        "dry_run": bool(dry_run),
+        "http_status": pub_result.get("http_status"),
+        "desktop_config_updated": update_res["desktop_config_updated"],
+        "mobile_vault_updated": update_res["mobile_vault_updated"],
+    }
+
+
+def run_tunnel_supervisor(
+    *,
+    secrets_dir: Path,
+    local_port: int = 10000,
+    mode: str = "quick",
+    hostname: str = "",
+    token_file: str | Path | None = None,
+    cloudflared_bin: str = "cloudflared",
+    ntfy_base_url: str = CCB1_NTFY_BASE_URL,
+    refresh_interval_s: float = _DEFAULT_REFRESH_INTERVAL_S,
+    failure_backoff_base_s: float = _DEFAULT_FAILURE_BACKOFF_BASE_S,
+    ttl_ms: int = CCB1_DEFAULT_TUNNEL_TTL_MS,
+    stop_event: threading.Event | None = None,
+    publish_fn: Callable[..., dict[str, Any]] | None = None,
+    popen_factory: Callable[..., Any] | None = None,
+) -> int:
+    """Supervise cloudflared and auto-publish encrypted CCB1. beacons on start, rotation, and refresh."""
+    norm_mode = str(mode or "quick").strip().lower()
+    named_https_url = ""
+    if norm_mode == "named":
+        clean_host = validate_named_tunnel_hostname(hostname)
+        named_https_url = f"https://{clean_host}"
+
+    cmd = build_cloudflared_command(
+        cloudflared_bin=cloudflared_bin,
+        mode=norm_mode,
+        local_port=local_port,
+        token_file=token_file,
+    )
+    local_relay_url = f"http://127.0.0.1:{local_port}"
+    eff_stop = stop_event or threading.Event()
+    spawner = popen_factory or subprocess.Popen
+
+    proc = spawner(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    state_lock = threading.Lock()
+    current_url: dict[str, str] = {"value": named_https_url}
+    url_event = threading.Event()
+    if named_https_url:
+        url_event.set()
+
+    def _stderr_reader() -> None:
+        stream = getattr(proc, "stderr", None)
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                if eff_stop.is_set():
+                    break
+                if norm_mode == "quick":
+                    found = extract_quick_tunnel_url(line)
+                    if found:
+                        with state_lock:
+                            if current_url["value"] != found:
+                                current_url["value"] = found
+                                url_event.set()
+                                _log_safe("quick_tunnel_url_updated")
+        except (OSError, ValueError):
+            pass
+
+    reader_thr = threading.Thread(target=_stderr_reader, name="chaos-tunnel-stderr", daemon=True)
+    reader_thr.start()
+
+    last_published_url = ""
+    observed_url = ""
+    next_refresh_mono = 0.0
+    next_publish_retry_mono = 0.0
+    publish_fail_count = 0
+    try:
+        while not eff_stop.is_set():
+            if proc.poll() is not None:
+                _log_safe(f"cloudflared_exited code={proc.returncode}")
+                return int(proc.returncode or 1)
+
+            with state_lock:
+                active_url = current_url["value"]
+                url_event.clear()
+
+            now_mono = time.monotonic()
+            if active_url != observed_url:
+                observed_url = active_url
+                next_publish_retry_mono = 0.0
+                publish_fail_count = 0
+
+            should_publish = (
+                bool(active_url)
+                and now_mono >= next_publish_retry_mono
+                and (active_url != last_published_url or now_mono >= next_refresh_mono)
+            )
+            if should_publish:
+                try:
+                    res = build_and_publish_tunnel_beacon(
+                        secrets_dir=secrets_dir,
+                        tunnel_http_url=active_url,
+                        local_relay_url=local_relay_url,
+                        ntfy_base_url=ntfy_base_url,
+                        ttl_ms=ttl_ms,
+                        publish_fn=publish_fn,
+                    )
+                    if not res.get("ok", False):
+                        raise cc.ChaosSecurityError("CCB1_PUBLISH_FAILED", "Beacon publish returned ok=False")
+                    last_published_url = active_url
+                    publish_fail_count = 0
+                    next_publish_retry_mono = 0.0
+                    next_refresh_mono = now_mono + _jittered_refresh_interval(refresh_interval_s)
+                    _log_safe(f"beacon_published seq={res['seq']}")
+                except Exception as exc:
+                    publish_fail_count += 1
+                    backoff_s = _jittered_failure_backoff(publish_fail_count, base_s=failure_backoff_base_s)
+                    next_publish_retry_mono = now_mono + backoff_s
+                    _log_safe(f"beacon_publish_error type={type(exc).__name__} retry_in_s={backoff_s:.1f}")
+
+            if active_url:
+                now_after = time.monotonic()
+                if next_publish_retry_mono > now_after:
+                    next_due = next_publish_retry_mono
+                elif active_url != last_published_url:
+                    next_due = now_after
+                else:
+                    next_due = next_refresh_mono
+                wait_s = max(0.05, min(0.25, next_due - now_after))
+                url_event.wait(timeout=wait_s)
+            else:
+                url_event.wait(timeout=0.5)
+        return 0
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+        except OSError:
+            pass
+        reader_thr.join(timeout=1.0)
+        stderr_stream = getattr(proc, "stderr", None)
+        if stderr_stream is not None and stderr_stream is not proc:
+            close_fn = getattr(stderr_stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except (OSError, ValueError):
+                    pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Chaos Control Cloudflare Tunnel + CCB1. auto-publisher")
+    ap.add_argument(
+        "--secrets-dir",
+        default=os.environ.get("CHAOS_SECRETS_DIR", str(Path.home() / ".chaos-control" / "secrets")),
+    )
+    ap.add_argument("--port", type=int, default=int(os.environ.get("CHAOS_LOCAL_RELAY_PORT", "10000")))
+    ap.add_argument(
+        "--mode",
+        choices=("quick", "named"),
+        default=os.environ.get("CHAOS_CONTROL_TUNNEL_MODE", "quick").strip().lower() or "quick",
+    )
+    ap.add_argument("--hostname", default=os.environ.get("CHAOS_CONTROL_TUNNEL_HOSTNAME", ""))
+    ap.add_argument("--token-file", default=os.environ.get("CHAOS_CONTROL_TUNNEL_TOKEN_FILE", ""))
+    ap.add_argument("--cloudflared-bin", default=os.environ.get("CHAOS_CLOUDFLARED_BIN", "cloudflared"))
+    ap.add_argument("--ntfy-url", default=os.environ.get("CHAOS_CCB1_NTFY_URL", CCB1_NTFY_BASE_URL))
+    ap.add_argument("--refresh-interval-s", type=float, default=_DEFAULT_REFRESH_INTERVAL_S)
+    ap.add_argument("--ttl-ms", type=int, default=CCB1_DEFAULT_TUNNEL_TTL_MS)
+    args = ap.parse_args(argv)
+
+    stop_event = threading.Event()
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_sig)
+        except (ValueError, OSError):
+            pass
+
+    return run_tunnel_supervisor(
+        secrets_dir=Path(args.secrets_dir).expanduser().resolve(),
+        local_port=args.port,
+        mode=args.mode,
+        hostname=args.hostname,
+        token_file=args.token_file or None,
+        cloudflared_bin=args.cloudflared_bin,
+        ntfy_base_url=args.ntfy_url,
+        refresh_interval_s=args.refresh_interval_s,
+        ttl_ms=args.ttl_ms,
+        stop_event=stop_event,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

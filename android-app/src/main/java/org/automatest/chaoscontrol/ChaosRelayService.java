@@ -58,6 +58,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class ChaosRelayService extends Service {
     static final String ACTION_START = "org.automatest.chaoscontrol.START_RELAY";
     static final String ACTION_STOP = "org.automatest.chaoscontrol.STOP_RELAY";
+    static final String ACTION_RETRY_NOW = "org.automatest.chaoscontrol.RETRY_NOW";
     static final String ACTION_SYNC_SCREEN_WAKE = "org.automatest.chaoscontrol.SYNC_SCREEN_WAKE";
     private static final String CHANNEL_ID = "chaos_control_bridge";
     private static final int NOTIF_ID = 7101;
@@ -418,6 +419,19 @@ public final class ChaosRelayService extends Service {
     }
 
     private final RelayReconnectStateMachine reconnectState = new RelayReconnectStateMachine();
+    private final MultiTransportFailover.FailoverPlanner failoverPlanner =
+            new MultiTransportFailover.FailoverPlanner();
+    private final Ccb1BeaconFetcher beaconFetcher = new Ccb1BeaconFetcher();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean destroyed = false;
+    private final Runnable pendingNetworkDebounceRunnable = () -> {
+        if (destroyed) {
+            return;
+        }
+        RelayReconnectStateMachine.NetworkChangeDecision dec =
+                reconnectState.flushPendingNetworkChange(System.currentTimeMillis());
+        applyNetworkDecision(dec, reconnectState.currentFingerprint());
+    };
     private ConnectivityManager.NetworkCallback networkCallback;
     private final ExecutorService rpcPool = Executors.newFixedThreadPool(2);
     private final ScheduledExecutorService heartbeatExec = Executors.newSingleThreadScheduledExecutor();
@@ -554,29 +568,132 @@ public final class ChaosRelayService extends Service {
             ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    wakeReconnectForNetworkChange();
+                    handleNetworkEvent(cm, network, null, true);
                 }
 
                 @Override
                 public void onLost(Network network) {
-                    wakeReconnectForNetworkChange();
+                    if (destroyed) {
+                        return;
+                    }
+                    long lostHandle = network != null ? network.getNetworkHandle() : -1L;
+                    RelayReconnectStateMachine.NetworkChangeDecision dec =
+                            reconnectState.onNetworkLost(lostHandle, System.currentTimeMillis());
+                    if (!reconnectState.hasPendingNetworkChange()) {
+                        mainHandler.removeCallbacks(pendingNetworkDebounceRunnable);
+                    }
+                    applyNetworkDecision(dec, RelayReconnectStateMachine.NetworkFingerprint.offline());
                 }
 
                 @Override
                 public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                    wakeReconnectForNetworkChange();
+                    handleNetworkEvent(cm, network, caps, true);
                 }
             };
             if (Build.VERSION.SDK_INT >= 24) {
                 cm.registerDefaultNetworkCallback(cb);
                 networkCallback = cb;
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    handleNetworkEvent(cm, active, cm.getNetworkCapabilities(active), true);
+                }
             }
         } catch (Throwable t) {
             Log.w(LOG_TAG, "NetworkCallback registration skipped: " + t.getClass().getSimpleName());
         }
     }
 
+    private void handleNetworkEvent(
+            ConnectivityManager cm,
+            Network network,
+            NetworkCapabilities providedCaps,
+            boolean connected
+    ) {
+        if (destroyed) {
+            return;
+        }
+        if (!connected || network == null) {
+            mainHandler.removeCallbacks(pendingNetworkDebounceRunnable);
+            RelayReconnectStateMachine.NetworkFingerprint offlineFp =
+                    RelayReconnectStateMachine.NetworkFingerprint.offline();
+            applyNetworkDecision(
+                    reconnectState.onNetworkFingerprintChanged(offlineFp, System.currentTimeMillis()),
+                    offlineFp);
+            return;
+        }
+        NetworkCapabilities caps = providedCaps;
+        if (caps == null && cm != null) {
+            try {
+                caps = cm.getNetworkCapabilities(network);
+            } catch (Throwable ignored) {
+                caps = null;
+            }
+        }
+        int mask = 0;
+        boolean validated = false;
+        if (caps != null) {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                mask |= RelayReconnectStateMachine.NetworkFingerprint.TRANSPORT_WIFI;
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                mask |= RelayReconnectStateMachine.NetworkFingerprint.TRANSPORT_CELLULAR;
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                mask |= RelayReconnectStateMachine.NetworkFingerprint.TRANSPORT_ETHERNET;
+            }
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                mask |= RelayReconnectStateMachine.NetworkFingerprint.TRANSPORT_VPN;
+            }
+            validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        }
+        RelayReconnectStateMachine.NetworkFingerprint fp =
+                new RelayReconnectStateMachine.NetworkFingerprint(
+                        network.getNetworkHandle(), mask, validated, true);
+        RelayReconnectStateMachine.NetworkChangeDecision dec =
+                reconnectState.onNetworkFingerprintChanged(fp, System.currentTimeMillis());
+        if (dec.action == RelayReconnectStateMachine.NetworkChangeDecision.Action.DEBOUNCE_PENDING) {
+            if (destroyed) {
+                return;
+            }
+            mainHandler.removeCallbacks(pendingNetworkDebounceRunnable);
+            mainHandler.postDelayed(
+                    pendingNetworkDebounceRunnable,
+                    RelayReconnectStateMachine.NETWORK_CHANGE_DEBOUNCE_MS);
+            return;
+        }
+        if (dec.action != RelayReconnectStateMachine.NetworkChangeDecision.Action.IGNORED) {
+            mainHandler.removeCallbacks(pendingNetworkDebounceRunnable);
+        }
+        applyNetworkDecision(dec, fp);
+    }
+
+    private void applyNetworkDecision(
+            RelayReconnectStateMachine.NetworkChangeDecision dec,
+            RelayReconnectStateMachine.NetworkFingerprint fp
+    ) {
+        if (dec == null || dec.action == RelayReconnectStateMachine.NetworkChangeDecision.Action.IGNORED) {
+            return;
+        }
+        if (dec.action == RelayReconnectStateMachine.NetworkChangeDecision.Action.OFFLINE) {
+            if (reconnectState.isRunning() && activeSocketRef == null) {
+                ShizukuBridgeManager.get(this).setRelayState("NO_NETWORK");
+                updateNotification("Waiting for validated network...");
+            }
+            return;
+        }
+        if (dec.action == RelayReconnectStateMachine.NetworkChangeDecision.Action.WAKE_RESET
+                && fp != null
+                && fp.isWifiOrEthernet()) {
+            failoverPlanner.resetLanCircuit();
+        }
+        if (dec.shouldWake && dec.threadToInterrupt instanceof Thread) {
+            ((Thread) dec.threadToInterrupt).interrupt();
+        }
+    }
+
     private void unregisterNetworkCallback() {
+        mainHandler.removeCallbacks(pendingNetworkDebounceRunnable);
         ConnectivityManager.NetworkCallback cb = networkCallback;
         networkCallback = null;
         if (cb == null) {
@@ -628,14 +745,26 @@ public final class ChaosRelayService extends Service {
             }
         }
 
+        boolean isRetryNow = ACTION_RETRY_NOW.equals(action);
+        if (isRetryNow) {
+            failoverPlanner.resetForManualRetry();
+            beaconFetcher.cancelActiveFetch();
+            Object pendingSock = reconnectState.pendingUnauthedSocket();
+            Object wakeThread = reconnectState.requestManualRetry();
+            closeAndInterrupt(pendingSock, wakeThread);
+            if (reconnectState.isRunning()) {
+                return START_STICKY;
+            }
+        }
+
         promoteToForeground("Connecting outbound WSS to Agent Relay...");
-        boolean explicitStart = intent != null && ACTION_START.equals(action);
+        boolean explicitStart = intent != null && (ACTION_START.equals(action) || isRetryNow);
         RelayReconnectStateMachine.StartDecision decision =
                 reconnectState.onActionStart(explicitStart, startId);
         if (explicitStart) {
             ChaosConfigStore cfg = ChaosConfigStore.get(this);
             if (PackageReplacedReceiver.hasValidRelayConfig(
-                    cfg.wsUrl(), cfg.tunnelWsUrl(), cfg.lanWsUrl(), cfg.secretHex())) {
+                    cfg.wsUrl(), cfg.tunnelWsUrl(), cfg.lanWsUrl(), cfg.ccb1Beacon(), cfg.secretHex())) {
                 reconnectState.runIfCurrentGeneration(
                         decision.explicitReconnectGen, () -> cfg.setRelayEnabled(true));
             }
@@ -648,6 +777,41 @@ public final class ChaosRelayService extends Service {
         return START_STICKY;
     }
 
+    private static long computeBeaconAgeMs(ChaosConfigStore cfg, long nowMs) {
+        long lastTs = cfg.ccb1LastTsMs();
+        return lastTs > 0L ? Math.max(0L, nowMs - lastTs) : -1L;
+    }
+
+    private boolean tryFetchCcb1Beacon(
+            ChaosConfigStore cfg,
+            ShizukuBridgeManager mgr,
+            String ownerHash,
+            long nowMs
+    ) {
+        if (!cfg.ccb1AutoFetchEnabled() || ownerHash == null || ownerHash.isEmpty()) {
+            return false;
+        }
+        byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
+        if (e2eeKey == null || e2eeKey.length != 32) {
+            return false;
+        }
+        Ccb1BeaconFetcher.FetchResult res = beaconFetcher.fetchNow(e2eeKey, ownerHash, nowMs);
+        if (res.status == Ccb1BeaconFetcher.Status.UPDATED) {
+            cfg.updateFailoverTransports(
+                    res.tunnelWsUrl.isEmpty() ? null : res.tunnelWsUrl,
+                    res.lanWsUrl.isEmpty() ? null : res.lanWsUrl,
+                    res.beaconToken);
+            cfg.updateCcb1Cursor(res.seq, res.tsMs);
+            failoverPlanner.markTunnelBeaconRefreshed(nowMs);
+            mgr.appendLog("CCB1 beacon updated (seq=" + res.seq + "); tunnel circuit half-open.");
+            return true;
+        }
+        if (res.status == Ccb1BeaconFetcher.Status.FAILED && !res.errorKind.isEmpty()) {
+            mgr.appendLog("CCB1 beacon fetch skipped (" + MultiTransportFailover.redactSensitive(res.errorKind) + ").");
+        }
+        return false;
+    }
+
     private boolean isCurrentLoop(Thread self) {
         return reconnectState.isCurrentLoop(self);
     }
@@ -657,6 +821,7 @@ public final class ChaosRelayService extends Service {
             final Thread self = Thread.currentThread();
             int attempt = 0;
             int candidateIdx = 0;
+            boolean coldStartBeaconAttempted = false;
             ShizukuBridgeManager mgr = ShizukuBridgeManager.get(ChaosRelayService.this);
             ChaosConfigStore cfg = ChaosConfigStore.get(ChaosRelayService.this);
             final String ownerHash = (SealedConfig.OWNER_SUB_PBKDF2_SHA256 != null
@@ -664,22 +829,131 @@ public final class ChaosRelayService extends Service {
                     ? SealedConfig.OWNER_SUB_PBKDF2_SHA256
                     : "";
 
+            // Restore persisted Sticky LKG and monotonic CCB1 cursor across restarts.
+            if (!cfg.lkgKind().isEmpty() && !cfg.lkgWsUrl().isEmpty()) {
+                failoverPlanner.setStickyLkg(cfg.lkgKind(), cfg.lkgWsUrl(), cfg.lkgSucceededAtMs());
+            }
+            beaconFetcher.seedCursor(cfg.ccb1LastSeq(), cfg.ccb1LastTsMs());
+
             while (isCurrentLoop(self)) {
+                boolean manualRetry = reconnectState.consumeManualRetry();
+                if (reconnectState.isOffline() && !manualRetry) {
+                    mgr.setRelayState("NO_NETWORK");
+                    mgr.updateTransportDiagnostics(
+                            "",
+                            "offline",
+                            0L,
+                            computeBeaconAgeMs(cfg, System.currentTimeMillis()),
+                            failoverPlanner.diagnosticsSummary(System.currentTimeMillis()));
+                    updateNotification("Waiting for validated network...");
+                    try {
+                        Thread.sleep(15_000L);
+                    } catch (InterruptedException ignored) {
+                        if (!isCurrentLoop(self)) {
+                            break;
+                        }
+                        if (reconnectState.consumeNetworkWake()) {
+                            if (reconnectState.consumeAttemptReset()) {
+                                attempt = 0;
+                            }
+                            candidateIdx = 0;
+                            continue;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+
+                long nowMs = System.currentTimeMillis();
                 String secret = cfg.secretHex().trim();
-                List<MultiTransportFailover.Candidate> candidates = MultiTransportFailover.buildCandidates(
+                if (!ChaosConfigStore.isValidRelaySecretHex(secret)) {
+                    mgr.setRelayState("CONFIG NEEDED");
+                    mgr.appendLog("Pairing Secret missing or invalid.");
+                    reconnectState.onConfigMissing(self);
+                    stopSelf();
+                    return;
+                }
+
+                if (manualRetry) {
+                    tryFetchCcb1Beacon(cfg, mgr, ownerHash, nowMs);
+                    if (!isCurrentLoop(self)) break;
+                    failoverPlanner.resetForManualRetry();
+                    attempt = 0;
+                    candidateIdx = 0;
+                }
+
+                List<MultiTransportFailover.Candidate> allCandidates = MultiTransportFailover.buildCandidates(
                         cfg.wsUrl(),
                         cfg.tunnelWsUrl(),
                         cfg.lanWsUrl(),
                         cfg.ccb1Beacon(),
                         cfg.e2eeKeyBytesOrNull(),
                         ownerHash,
-                        System.currentTimeMillis());
-                if (candidates.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
+                        nowMs);
+
+                if (allCandidates.isEmpty() || (failoverPlanner.stickyLkg() == null && !coldStartBeaconAttempted)) {
+                    coldStartBeaconAttempted = true;
+                    boolean fetched = tryFetchCcb1Beacon(cfg, mgr, ownerHash, nowMs);
+                    if (!isCurrentLoop(self)) break;
+                    if (fetched) {
+                        nowMs = System.currentTimeMillis();
+                        allCandidates = MultiTransportFailover.buildCandidates(
+                                cfg.wsUrl(),
+                                cfg.tunnelWsUrl(),
+                                cfg.lanWsUrl(),
+                                cfg.ccb1Beacon(),
+                                cfg.e2eeKeyBytesOrNull(),
+                                ownerHash,
+                                nowMs);
+                    }
+                }
+
+                if (allCandidates.isEmpty()) {
                     mgr.setRelayState("CONFIG NEEDED");
-                    mgr.appendLog("Relay URL or Pairing Secret missing or invalid.");
+                    mgr.appendLog("Relay/Tunnel/LAN URL missing or invalid.");
                     reconnectState.onConfigMissing(self);
                     stopSelf();
                     return;
+                }
+
+                RelayReconnectStateMachine.NetworkFingerprint fp = reconnectState.currentFingerprint();
+                boolean isWifiOrEthernet = fp == null || fp.isWifiOrEthernet();
+                boolean isCellularOnly = fp != null && fp.isCellularOnly();
+
+                List<MultiTransportFailover.Candidate> candidates = failoverPlanner.planCandidates(
+                        allCandidates, isWifiOrEthernet, isCellularOnly, nowMs);
+                if (candidates.isEmpty()) {
+                    long nextDelay = failoverPlanner.nextEligibleDelayMs(
+                            allCandidates, isWifiOrEthernet, isCellularOnly, nowMs);
+                    if (nextDelay < 0L) {
+                        nextDelay = RelayReconnectStateMachine.computeReconnectBackoffMs(
+                                attempt, ThreadLocalRandom.current().nextDouble());
+                    }
+                    long waitMs = Math.max(
+                            RelayReconnectStateMachine.MIN_RECONNECT_BACKOFF_MS,
+                            Math.min(RelayReconnectStateMachine.MAX_RECONNECT_BACKOFF_MS, nextDelay));
+                    long waitSeconds = Math.max(1L, (waitMs + 500L) / 1_000L);
+                    String summary = failoverPlanner.diagnosticsSummary(nowMs);
+                    mgr.updateTransportDiagnostics(
+                            "", "circuits_open", nowMs + waitMs, computeBeaconAgeMs(cfg, nowMs), summary);
+                    mgr.setRelayState("RECONNECTING");
+                    updateNotification("All paths cooling down · retry in " + waitSeconds + "s...");
+                    try {
+                        Thread.sleep(waitMs);
+                    } catch (InterruptedException ignored) {
+                        if (!isCurrentLoop(self)) {
+                            break;
+                        }
+                        if (reconnectState.consumeNetworkWake()) {
+                            if (reconnectState.consumeAttemptReset()) {
+                                attempt = 0;
+                            }
+                            candidateIdx = 0;
+                            continue;
+                        }
+                        break;
+                    }
+                    continue;
                 }
 
                 final MultiTransportFailover.Candidate candidate =
@@ -690,10 +964,18 @@ public final class ChaosRelayService extends Service {
                 ScheduledFuture<?> pinger = null;
                 Rfc6455TlsWebSocket createdWs = null;
                 long authedSessionMs = 0L;
+                boolean attemptSucceeded = false;
+                boolean beaconUpdated = false;
                 try {
                     String connectingBanner = MultiTransportFailover.formatBanner(
                             "CONNECTING", activeKind, null, null, null);
                     mgr.setTransportStatus(activeKind, connectingBanner);
+                    mgr.updateTransportDiagnostics(
+                            activeKind,
+                            "",
+                            0L,
+                            computeBeaconAgeMs(cfg, nowMs),
+                            failoverPlanner.diagnosticsSummary(nowMs));
                     mgr.setRelayState("CONNECTING");
                     updateNotification(connectingBanner + "...");
                     String nick = cfg.deviceNickname();
@@ -719,7 +1001,17 @@ public final class ChaosRelayService extends Service {
                         break;
                     }
                     createdWs = ws;
-                    ws.connect(12_000);
+                    if (MultiTransportFailover.KIND_LAN.equals(activeKind)) {
+                        ws.connect(
+                                Rfc6455TlsWebSocket.LAN_IP_CONNECT_TIMEOUT_MS,
+                                3_000,
+                                Rfc6455TlsWebSocket.HANDSHAKE_SO_TIMEOUT_MS);
+                    } else {
+                        ws.connect(
+                                Rfc6455TlsWebSocket.WAN_IP_CONNECT_TIMEOUT_MS,
+                                Rfc6455TlsWebSocket.WAN_TOTAL_CONNECT_CAP_MS,
+                                Rfc6455TlsWebSocket.HANDSHAKE_SO_TIMEOUT_MS);
+                    }
 
                     pinger = heartbeatExec.scheduleAtFixedRate(() -> {
                         if (reconnectState.isActiveSocket(self, ws)) {
@@ -730,7 +1022,7 @@ public final class ChaosRelayService extends Service {
                     ws.readLoop(new Rfc6455TlsWebSocket.Listener() {
                         @Override
                         public void onTextMessage(String text) {
-                            handleIncomingFrame(ws, secret, text, authReconnectGen, activeKind);
+                            handleIncomingFrame(ws, secret, text, authReconnectGen, candidate);
                         }
 
                         @Override
@@ -743,7 +1035,17 @@ public final class ChaosRelayService extends Service {
                     });
                 } catch (Exception e) {
                     if (isCurrentLoop(self)) {
+                        long failNowMs = System.currentTimeMillis();
                         String errKind = MultiTransportFailover.classifyThrowable(e);
+                        MultiTransportFailover.FailoverPlanner.FailureOutcome outcome =
+                                failoverPlanner.recordFailure(candidate, failNowMs);
+                        if (outcome.lkgDropped) {
+                            cfg.clearStickyLkg();
+                        }
+                        if (outcome.shouldRefreshTunnelBeacon) {
+                            beaconUpdated = tryFetchCcb1Beacon(cfg, mgr, ownerHash, failNowMs);
+                            if (!isCurrentLoop(self)) break;
+                        }
                         String failBanner = MultiTransportFailover.formatBanner(
                                 "RECONNECTING",
                                 activeKind,
@@ -754,6 +1056,12 @@ public final class ChaosRelayService extends Service {
                         cfg.setLastTransportBanner(failBanner);
                         mgr.setRelayState("RECONNECTING");
                         mgr.appendLog(failBanner);
+                        mgr.updateTransportDiagnostics(
+                                activeKind,
+                                errKind,
+                                0L,
+                                computeBeaconAgeMs(cfg, failNowMs),
+                                failoverPlanner.diagnosticsSummary(failNowMs));
                     }
                 } finally {
                     if (activeSocketRef == createdWs) {
@@ -764,18 +1072,25 @@ public final class ChaosRelayService extends Service {
                     screenWakePolicy.onDisconnect();
                     if (pinger != null) pinger.cancel(true);
                     authedSessionMs = reconnectState.consumeAuthedSessionDurationMs(createdWs, System.nanoTime());
+                    attemptSucceeded = authedSessionMs >= RelayReconnectStateMachine.STABLE_SESSION_RESET_MS;
                     Rfc6455TlsWebSocket toClose =
                             (Rfc6455TlsWebSocket) reconnectState.onLoopIterationExit(createdWs);
                     if (toClose != null) toClose.close();
                 }
 
                 if (!isCurrentLoop(self)) break;
+                if (beaconUpdated) {
+                    reconnectState.consumeAttemptReset();
+                    attempt = 0;
+                    candidateIdx = 0;
+                    continue;
+                }
                 if (reconnectState.consumeAttemptReset()) {
                     attempt = 0;
                     candidateIdx = 0;
                 } else {
                     attempt = RelayReconnectStateMachine.nextAttemptAfterSession(attempt, authedSessionMs);
-                    if (authedSessionMs >= RelayReconnectStateMachine.STABLE_SESSION_RESET_MS) {
+                    if (attemptSucceeded) {
                         candidateIdx = 0;
                     } else if (candidates.size() > 1) {
                         candidateIdx = (candidateIdx + 1) % candidates.size();
@@ -784,6 +1099,13 @@ public final class ChaosRelayService extends Service {
                 long backoffMs = RelayReconnectStateMachine.computeReconnectBackoffMs(
                         attempt, ThreadLocalRandom.current().nextDouble());
                 long waitSeconds = Math.max(1L, (backoffMs + 500L) / 1_000L);
+                long sleepStartMs = System.currentTimeMillis();
+                mgr.updateTransportDiagnostics(
+                        activeKind,
+                        mgr.lastFailureClass(),
+                        sleepStartMs + backoffMs,
+                        computeBeaconAgeMs(cfg, sleepStartMs),
+                        failoverPlanner.diagnosticsSummary(sleepStartMs));
                 if (!isCurrentLoop(self)) break;
                 updateNotification("Reconnecting in " + waitSeconds + "s...");
                 try {
@@ -793,7 +1115,9 @@ public final class ChaosRelayService extends Service {
                         break;
                     }
                     if (reconnectState.consumeNetworkWake()) {
-                        attempt = 0;
+                        if (reconnectState.consumeAttemptReset()) {
+                            attempt = 0;
+                        }
                         candidateIdx = 0;
                         continue;
                     }
@@ -816,8 +1140,9 @@ public final class ChaosRelayService extends Service {
             String secret,
             String rawText,
             long authReconnectGen,
-            String activeTransportKind
+            MultiTransportFailover.Candidate candidate
     ) {
+        final String activeTransportKind = candidate.kind;
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
         try {
@@ -922,9 +1247,18 @@ public final class ChaosRelayService extends Service {
                 ws.sendText(hello.toString());
 
                 activeSocketRef = ws;
+                long authedNowMs = System.currentTimeMillis();
+                failoverPlanner.recordSuccess(candidate, authedNowMs);
+                cfg.setStickyLkg(candidate.kind, candidate.wsUrl, authedNowMs);
                 String connectedBanner = MultiTransportFailover.formatBanner(
                         "CONNECTED", activeTransportKind, null, null, null);
                 mgr.setTransportStatus(activeTransportKind, connectedBanner);
+                mgr.updateTransportDiagnostics(
+                        activeTransportKind,
+                        "",
+                        0L,
+                        computeBeaconAgeMs(cfg, authedNowMs),
+                        failoverPlanner.diagnosticsSummary(authedNowMs));
                 cfg.setLastTransportBanner(connectedBanner);
                 mgr.setRelayState("CONNECTED");
                 mgr.appendLog(connectedBanner + " (TLS + HMAC-SHA256"
@@ -1713,6 +2047,7 @@ public final class ChaosRelayService extends Service {
 
     private void stopEverything() {
         activeSocketRef = null;
+        beaconFetcher.cancelActiveFetch();
         stopStreamFramePump();
         shutdownStreamTxExecutor();
         applyStopPlan(reconnectState.onStopEverything());
@@ -1817,6 +2152,7 @@ public final class ChaosRelayService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         unregisterNetworkCallback();
         screenWakePolicy.onDestroy();
         stopEverything();

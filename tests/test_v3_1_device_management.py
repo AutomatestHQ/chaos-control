@@ -1226,25 +1226,32 @@ public class ReconnectAndSwipeHarness {
         ok(sm2.onStopEverything().shouldProceed, "sm2 stop");
         ok(!sm2.onLoopThreadCreated(new Thread("late"), sm2d1.loopGen), "late loop thread blocked");
 
-        // 6b. Bounded reconnect backoff + cap jitter + auth-gated session reset + overflow/NaN guards (#327)
-        eq(RelayReconnectStateMachine.nextAttemptAfterSession(4, 5_000L), 0, "stable session resets attempt");
-        eq(RelayReconnectStateMachine.nextAttemptAfterSession(4, 4_999L), 5, "short session increments attempt");
+        // 6b. Bounded reconnect backoff (1s..120s ±25% jitter) + auth-gated 15s session reset + overflow/NaN guards (#327/#367)
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(4, 15_000L), 0, "stable 15s session resets attempt");
+        eq(RelayReconnectStateMachine.nextAttemptAfterSession(4, 14_999L), 5, "short session increments attempt");
         eq(RelayReconnectStateMachine.nextAttemptAfterSession(-5, 100L), 1, "negative attempt normalizes to 1");
         eq(RelayReconnectStateMachine.nextAttemptAfterSession(Integer.MAX_VALUE, 100L), Integer.MAX_VALUE, "attempt saturates");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(0, 0.0d), 1_000L, "attempt 0 min backoff");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(0, 0.0d), 1_000L, "attempt 0 min backoff clamped at 1s");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(0, 0.5d), 1_000L, "attempt 0 nominal backoff");
         eq(RelayReconnectStateMachine.computeReconnectBackoffMs(0, 1.0d), 1_250L, "attempt 0 max jitter");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(1, 0.0d), 2_000L, "attempt 1 base backoff");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(1, 0.0d), 1_500L, "attempt 1 lower jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(1, 0.5d), 2_000L, "attempt 1 base backoff");
         eq(RelayReconnectStateMachine.computeReconnectBackoffMs(3, 1.0d), 10_000L, "attempt 3 max jitter");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 0.0d), 22_500L, "attempt 5 downward jitter floor");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 0.5d), 26_250L, "attempt 5 mid jitter");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 1.0d), 30_000L, "attempt 5 capped at 30s");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MAX_VALUE, 0.0d), 22_500L, "max int floor jitter");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MAX_VALUE, 1.0d), 30_000L, "max int capped");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(4, 0.5d), 15_000L, "attempt 4 nominal 15s");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 0.0d), 22_500L, "attempt 5 lower jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 0.5d), 30_000L, "attempt 5 nominal 30s");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(5, 1.0d), 37_500L, "attempt 5 upper jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(6, 0.5d), 60_000L, "attempt 6 nominal 60s");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(7, 0.0d), 90_000L, "attempt 7 lower jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(7, 0.5d), 120_000L, "attempt 7 nominal 120s");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(7, 1.0d), 120_000L, "attempt 7 capped at 120s");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MAX_VALUE, 0.0d), 90_000L, "max int lower jitter");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MAX_VALUE, 1.0d), 120_000L, "max int capped at 120s");
         eq(RelayReconnectStateMachine.computeReconnectBackoffMs(Integer.MIN_VALUE, 0.0d), 1_000L, "min int clamped safely");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, Double.NaN), 4_000L, "NaN jitter defaults to 0");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, Double.POSITIVE_INFINITY), 4_000L, "Inf jitter defaults to 0");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, -1.0d), 4_000L, "negative jitter clamped to 0");
-        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, 9.0d), 5_000L, "oversized jitter clamped to 1");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, Double.NaN), 4_000L, "NaN jitter defaults to 0.5 nominal");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, Double.POSITIVE_INFINITY), 4_000L, "Inf jitter defaults to 0.5 nominal");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, -1.0d), 3_000L, "negative jitter clamped to 0 (-25%)");
+        eq(RelayReconnectStateMachine.computeReconnectBackoffMs(2, 9.0d), 5_000L, "oversized jitter clamped to 1 (+25%)");
         // Auth-gated session duration: unauthed slow connect (>5s) must return 0L and NOT reset attempt
         RelayReconnectStateMachine smDur = new RelayReconnectStateMachine();
         RelayReconnectStateMachine.StartDecision sdDur = smDur.onActionStart(true, 7);
@@ -1577,10 +1584,12 @@ public class ReconnectAndSwipeHarness {
                 "  interface Editor {\n"
                 "    Editor putString(String key, String value);\n"
                 "    Editor putBoolean(String key, boolean value);\n"
+                "    Editor putLong(String key, long value);\n"
                 "    void apply();\n"
                 "  }\n"
                 "  String getString(String key, String defValue);\n"
                 "  boolean getBoolean(String key, boolean defValue);\n"
+                "  long getLong(String key, long defValue);\n"
                 "  Editor edit();\n"
                 "}\n",
                 encoding="utf-8",
@@ -1672,6 +1681,13 @@ public final class UpgradeSyncHarness {
         }
 
         @Override
+        public synchronized long getLong(String key, long defValue) {
+            return props.containsKey("L:" + key)
+                    ? Long.parseLong(props.getProperty("L:" + key))
+                    : defValue;
+        }
+
+        @Override
         public Editor edit() {
             return new Editor() {
                 private final Properties staged = new Properties();
@@ -1685,6 +1701,12 @@ public final class UpgradeSyncHarness {
                 @Override
                 public Editor putBoolean(String key, boolean value) {
                     staged.setProperty("B:" + key, Boolean.toString(value));
+                    return this;
+                }
+
+                @Override
+                public Editor putLong(String key, long value) {
+                    staged.setProperty("L:" + key, Long.toString(value));
                     return this;
                 }
 

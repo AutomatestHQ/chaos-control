@@ -107,6 +107,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private LinearLayout advancedSyncedContainer;
     private boolean advancedExpanded = false;
     private TextView wsUrlValueView;
+    private TextView tunnelWsUrlValueView;
+    private TextView lanWsUrlValueView;
+    private TextView transportDiagnosticsValueView;
     private TextView secretStatusValueView;
     private TextView vaultIdentityValueView;
     private TextView deviceIdentityValueView;
@@ -115,6 +118,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private Switch wakeScreenForSessionSwitch;
     private Button importVaultBtn;
     private Button connectToggleBtn;
+    private Button retryNowBtn;
 
     // Card 3: Fleet Devices & Connections (M:N Mesh + legacy Mobile/Desktop slots)
     private Button refreshDevicesBtn;
@@ -447,6 +451,22 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         connectToggleBtn.setOnClickListener(v -> toggleRelayService());
         card2.addView(connectToggleBtn);
 
+        retryNowBtn = makeSecondaryButton("Retry Now");
+        LinearLayout.LayoutParams retryLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        retryLp.topMargin = dp(6);
+        retryNowBtn.setLayoutParams(retryLp);
+        retryNowBtn.setVisibility(View.GONE);
+        retryNowBtn.setOnClickListener(v -> {
+            try {
+                Intent retryIntent = new Intent(this, ChaosRelayService.class)
+                        .setAction(ChaosRelayService.ACTION_RETRY_NOW);
+                startForegroundService(retryIntent);
+            } catch (Throwable ignored) {
+            }
+        });
+        card2.addView(retryNowBtn);
+
         advancedToggleView = makeText("Advanced ▸", 12.5f, true, false);
         advancedToggleView.setPadding(dp(6), dp(10), dp(6), dp(8));
         advancedToggleView.setMinHeight(dp(48));
@@ -472,6 +492,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         advancedSyncedContainer.addView(makeText("Relay WebSocket URL", 11f, true, false));
         wsUrlValueView = makeReadOnlyValueText(true);
         advancedSyncedContainer.addView(wsUrlValueView);
+
+        advancedSyncedContainer.addView(makeText("Tunnel WebSocket URL", 11f, true, false));
+        tunnelWsUrlValueView = makeReadOnlyValueText(true);
+        advancedSyncedContainer.addView(tunnelWsUrlValueView);
+
+        advancedSyncedContainer.addView(makeText("LAN WebSocket URL", 11f, true, false));
+        lanWsUrlValueView = makeReadOnlyValueText(true);
+        advancedSyncedContainer.addView(lanWsUrlValueView);
+
+        advancedSyncedContainer.addView(makeText("Transport Diagnostics", 11f, true, false));
+        transportDiagnosticsValueView = makeReadOnlyValueText(true);
+        advancedSyncedContainer.addView(transportDiagnosticsValueView);
 
         advancedSyncedContainer.addView(makeText("Pairing Secret (HMAC-SHA256)", 11f, true, false));
         secretStatusValueView = makeReadOnlyValueText(false);
@@ -787,6 +819,17 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             String ws = cfg.wsUrl().trim();
             wsUrlValueView.setText(ws.isEmpty() ? "(not configured)" : ws);
         }
+        if (tunnelWsUrlValueView != null) {
+            String tunnel = cfg.tunnelWsUrl().trim();
+            tunnelWsUrlValueView.setText(tunnel.isEmpty() ? "(not configured)" : tunnel);
+        }
+        if (lanWsUrlValueView != null) {
+            String lan = cfg.lanWsUrl().trim();
+            lanWsUrlValueView.setText(lan.isEmpty() ? "(not configured)" : lan);
+        }
+        if (transportDiagnosticsValueView != null) {
+            transportDiagnosticsValueView.setText(formatTransportDiagnostics(ShizukuBridgeManager.get(this)));
+        }
         if (secretStatusValueView != null) {
             secretStatusValueView.setText(formatSecretStatus(cfg.secretHex()));
         }
@@ -796,6 +839,34 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (deviceIdentityValueView != null) {
             deviceIdentityValueView.setText(formatDeviceIdentity(cfg));
         }
+    }
+
+    private static String formatTransportDiagnostics(ShizukuBridgeManager mgr) {
+        String path = mgr.activeTransportPath();
+        if (path == null || path.isEmpty()) {
+            path = mgr.activeTransport();
+        }
+        String err = MultiTransportFailover.redactSensitive(mgr.lastFailureClass());
+        long nextRetryAt = mgr.nextRetryAtMs();
+        long nowMs = System.currentTimeMillis();
+        String retryText = nextRetryAt > nowMs
+                ? ("in " + Math.max(1L, (nextRetryAt - nowMs + 999L) / 1_000L) + "s")
+                : "none";
+        long ageMs = mgr.beaconAgeMs();
+        String beaconText = ageMs >= 0L
+                ? ((ageMs / 1_000L) + "s ago")
+                : "none";
+        String circuits = MultiTransportFailover.redactSensitive(mgr.circuitSummary());
+        StringBuilder sb = new StringBuilder();
+        sb.append("Path: ").append(path == null || path.isEmpty() ? "idle" : MultiTransportFailover.labelForKind(path));
+        if (!err.isEmpty()) {
+            sb.append(" · Failure: ").append(err);
+        }
+        sb.append("\nNext retry: ").append(retryText).append(" · Beacon age: ").append(beaconText);
+        if (!circuits.isEmpty()) {
+            sb.append("\nCircuits: ").append(circuits);
+        }
+        return sb.toString();
     }
 
     private static boolean isConfiguredValue(String value) {
@@ -1898,7 +1969,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void toggleRelayService() {
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
         String state = mgr.relayState();
-        if ("CONNECTED".equals(state) || "CONNECTING".equals(state) || "RECONNECTING".equals(state)) {
+        if ("CONNECTED".equals(state)
+                || "CONNECTING".equals(state)
+                || "RECONNECTING".equals(state)
+                || "NO_NETWORK".equals(state)) {
             startService(new Intent(this, ChaosRelayService.class).setAction(ChaosRelayService.ACTION_STOP));
             uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 800L);
             return;
@@ -1910,13 +1984,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void startRelayFromConfigIfValid() {
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
         String url = cfg.wsUrl().trim();
+        String tunnelUrl = cfg.tunnelWsUrl().trim();
+        String lanUrl = cfg.lanWsUrl().trim();
+        String ccb1 = cfg.ccb1Beacon().trim();
         String sec = cfg.secretHex().trim();
-        if (!ChaosConfigStore.isValidRelayWsUrl(url)) {
-            Toast.makeText(this, "Relay WebSocket URL not configured: import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
-            return;
-        }
         if (!ChaosConfigStore.isValidRelaySecretHex(sec)) {
             Toast.makeText(this, "Pairing Secret not configured: import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!PackageReplacedReceiver.hasValidRelayConfig(url, tunnelUrl, lanUrl, ccb1, sec)) {
+            Toast.makeText(this, "No valid Relay, Tunnel, LAN, or CCB1 transport configured: import Vault JSON under Advanced", Toast.LENGTH_SHORT).show();
             return;
         }
         cfg.updateConnection(url, sec, allowMainSwitch.isChecked());
@@ -2034,7 +2111,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             stylePill(relayPill, "CONNECTED", p.pillOkBg, p.pillOkFg, p);
             connectToggleBtn.setText("Stop Agent Relay");
             styleSecondaryButton(connectToggleBtn, p);
-        } else if ("CONNECTING".equals(rState) || "RECONNECTING".equals(rState)) {
+        } else if ("CONNECTING".equals(rState) || "RECONNECTING".equals(rState) || "NO_NETWORK".equals(rState)) {
             stylePill(relayPill, rState, p.pillWarnBg, p.pillWarnFg, p);
             connectToggleBtn.setText("Cancel / Stop");
             styleSecondaryButton(connectToggleBtn, p);
@@ -2042,6 +2119,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             stylePill(relayPill, rState, p.pillErrBg, p.pillErrFg, p);
             connectToggleBtn.setText("Start Agent Relay");
             stylePrimaryButton(connectToggleBtn, p);
+        }
+        if (retryNowBtn != null) {
+            boolean showRetry = "RECONNECTING".equals(rState) || "NO_NETWORK".equals(rState);
+            retryNowBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+            if (showRetry) {
+                styleSecondaryButton(retryNowBtn, p);
+            }
+        }
+        if (transportDiagnosticsValueView != null) {
+            transportDiagnosticsValueView.setText(formatTransportDiagnostics(mgr));
         }
         if (transportBannerView != null) {
             String banner = mgr.transportBanner();

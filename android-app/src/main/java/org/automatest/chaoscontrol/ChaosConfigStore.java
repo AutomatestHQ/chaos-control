@@ -20,6 +20,7 @@ import java.util.regex.Pattern;
 
 final class ChaosConfigStore {
     private static final String PREFS = "chaos_control_prefs";
+    private static final String CCB1_PREFIX = "CCB1.";
     private static final Pattern STRICT_ANDROID_PACKAGE_RE =
             Pattern.compile("^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$");
     static final String KEY_SEALED_OWNER_SPKI_B64 = "sealed_owner_spki_b64";
@@ -32,6 +33,12 @@ final class ChaosConfigStore {
     static final String KEY_TUNNEL_WS_URL = "tunnel_ws_url";
     static final String KEY_LAN_WS_URL = "lan_ws_url";
     static final String KEY_CCB1_BEACON = "ccb1_beacon";
+    static final String KEY_CCB1_AUTO_FETCH_ENABLED = "ccb1_auto_fetch_enabled";
+    static final String KEY_CCB1_LAST_SEQ = "ccb1_last_seq";
+    static final String KEY_CCB1_LAST_TS_MS = "ccb1_last_ts_ms";
+    static final String KEY_LKG_KIND = "lkg_kind";
+    static final String KEY_LKG_WS_URL = "lkg_ws_url";
+    static final String KEY_LKG_SUCCEEDED_AT_MS = "lkg_succeeded_at_ms";
     static final String KEY_SUBSLOT_DEVICE_ID = "subslot_device_id";
     static final String KEY_LAST_TRANSPORT_BANNER = "last_transport_banner";
     static final String KEY_KEEP_SCREEN_AWAKE_DURING_SESSION = "keep_screen_awake_during_session";
@@ -50,6 +57,12 @@ final class ChaosConfigStore {
     private volatile String tunnelWsUrl;
     private volatile String lanWsUrl;
     private volatile String ccb1Beacon;
+    private volatile boolean ccb1AutoFetchEnabled;
+    private volatile long ccb1LastSeq;
+    private volatile long ccb1LastTsMs;
+    private volatile String lkgKind;
+    private volatile String lkgWsUrl;
+    private volatile long lkgSucceededAtMs;
     private volatile String subslotDeviceId;
     private volatile String lastTransportBanner;
     private volatile String secretHex;
@@ -81,6 +94,13 @@ final class ChaosConfigStore {
         String resolvedE2ee = safeGetString(prefs, "e2ee_key_hex", SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX);
         String resolvedDevSpki = safeGetString(prefs, "device_spki_sha256", SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256);
         String resolvedOwnerSpki = safeGetString(prefs, KEY_SEALED_OWNER_SPKI_B64, "");
+        String defaultTunnel = readOptionalDefaultString("DEFAULT_TUNNEL_WS_URL");
+        String defaultLan = readOptionalDefaultString("DEFAULT_LAN_WS_URL");
+        String defaultBeacon = readOptionalDefaultString("DEFAULT_CCB1_BEACON");
+        boolean defaultAutoFetch = readOptionalDefaultBoolean("DEFAULT_CCB1_AUTO_FETCH_ENABLED", true);
+        String resolvedTunnel = safeGetString(prefs, KEY_TUNNEL_WS_URL, defaultTunnel);
+        String resolvedLan = safeGetString(prefs, KEY_LAN_WS_URL, defaultLan);
+        String resolvedBeacon = safeGetString(prefs, KEY_CCB1_BEACON, defaultBeacon);
 
         if (prefs != null
                 && SealedConfig.SEALED_MODE
@@ -114,6 +134,21 @@ final class ChaosConfigStore {
                     resolvedSecret = SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX.trim();
                     editor.putString("secret_hex", resolvedSecret);
                 }
+                String existingTunnelPref = safeGetString(prefs, KEY_TUNNEL_WS_URL, "");
+                if (isNonEmpty(defaultTunnel) && !isNonEmpty(existingTunnelPref)) {
+                    resolvedTunnel = defaultTunnel.trim();
+                    editor.putString(KEY_TUNNEL_WS_URL, resolvedTunnel);
+                }
+                String existingLanPref = safeGetString(prefs, KEY_LAN_WS_URL, "");
+                if (isNonEmpty(defaultLan) && !isNonEmpty(existingLanPref)) {
+                    resolvedLan = defaultLan.trim();
+                    editor.putString(KEY_LAN_WS_URL, resolvedLan);
+                }
+                String existingBeaconPref = safeGetString(prefs, KEY_CCB1_BEACON, "");
+                if (isNonEmpty(defaultBeacon) && !isNonEmpty(existingBeaconPref)) {
+                    resolvedBeacon = defaultBeacon.trim();
+                    editor.putString(KEY_CCB1_BEACON, resolvedBeacon);
+                }
                 resolvedOwnerSpki = SealedConfig.OWNER_ECDSA_SPKI_B64;
                 editor.putString(KEY_SEALED_OWNER_SPKI_B64, resolvedOwnerSpki);
                 if (!compiledDefaultsSha.isEmpty()) {
@@ -127,9 +162,15 @@ final class ChaosConfigStore {
         }
 
         this.wsUrl = resolvedWs;
-        this.tunnelWsUrl = safeTrim(safeGetString(prefs, KEY_TUNNEL_WS_URL, ""));
-        this.lanWsUrl = safeTrim(safeGetString(prefs, KEY_LAN_WS_URL, ""));
-        this.ccb1Beacon = safeTrim(safeGetString(prefs, KEY_CCB1_BEACON, ""));
+        this.tunnelWsUrl = safeTrim(resolvedTunnel);
+        this.lanWsUrl = safeTrim(resolvedLan);
+        this.ccb1Beacon = safeTrim(resolvedBeacon);
+        this.ccb1AutoFetchEnabled = safeGetBoolean(prefs, KEY_CCB1_AUTO_FETCH_ENABLED, defaultAutoFetch);
+        this.ccb1LastSeq = Math.max(0L, safeGetLong(prefs, KEY_CCB1_LAST_SEQ, 0L));
+        this.ccb1LastTsMs = Math.max(0L, safeGetLong(prefs, KEY_CCB1_LAST_TS_MS, 0L));
+        this.lkgKind = safeTrim(safeGetString(prefs, KEY_LKG_KIND, ""));
+        this.lkgWsUrl = safeTrim(safeGetString(prefs, KEY_LKG_WS_URL, ""));
+        this.lkgSucceededAtMs = Math.max(0L, safeGetLong(prefs, KEY_LKG_SUCCEEDED_AT_MS, 0L));
         this.subslotDeviceId = safeTrim(safeGetString(prefs, KEY_SUBSLOT_DEVICE_ID, ""));
         this.lastTransportBanner = safeTrim(safeGetString(prefs, KEY_LAST_TRANSPORT_BANNER, ""));
         this.secretHex = safeTrim(resolvedSecret);
@@ -185,6 +226,70 @@ final class ChaosConfigStore {
         }
     }
 
+    private static String readOptionalDefaultString(String fieldName) {
+        try {
+            java.lang.reflect.Field f = SealedPairingDefaults.class.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            Object v = f.get(null);
+            return v instanceof String ? safeTrim((String) v) : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static boolean readOptionalDefaultBoolean(String fieldName, boolean def) {
+        try {
+            java.lang.reflect.Field f = SealedPairingDefaults.class.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            Object v = f.get(null);
+            return v instanceof Boolean ? (Boolean) v : def;
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
+    private static long safeGetLong(SharedPreferences p, String key, long def) {
+        if (p == null) {
+            return def;
+        }
+        try {
+            java.lang.reflect.Method m = p.getClass().getMethod("getLong", String.class, long.class);
+            Object v = m.invoke(p, key, def);
+            if (v instanceof Number) {
+                return ((Number) v).longValue();
+            }
+        } catch (NoSuchMethodException ignored) {
+            // Minimal JDK test stubs omit getLong; fall back to string representation.
+        } catch (Throwable ignored) {
+            return def;
+        }
+        String raw = safeGetString(p, key, "");
+        if (raw.isEmpty()) {
+            return def;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return def;
+        }
+    }
+
+    private static void safePutLong(SharedPreferences.Editor ed, String key, long val) {
+        if (ed == null) {
+            return;
+        }
+        try {
+            java.lang.reflect.Method m = ed.getClass().getMethod("putLong", String.class, long.class);
+            m.invoke(ed, key, val);
+            return;
+        } catch (NoSuchMethodException ignored) {
+            // Minimal JDK test stubs omit putLong; fall back to string representation.
+        } catch (Throwable ignored) {
+            // Fall back to putString on exotic wrappers.
+        }
+        ed.putString(key, Long.toString(val));
+    }
+
     /**
      * Identifies transient Android Keystore / lock-state / credential-encrypted storage failures.
      * Callers MUST preserve persisted paired vault credentials on these errors instead of wiping.
@@ -235,7 +340,11 @@ final class ChaosConfigStore {
         String devSpki = safeTrim(SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256).toLowerCase(Locale.ROOT);
         String ws = safeTrim(SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
         String sec = safeTrim(SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX);
-        if (e2ee.isEmpty() && devSpki.isEmpty() && ws.isEmpty() && sec.isEmpty()) {
+        String tunnel = readOptionalDefaultString("DEFAULT_TUNNEL_WS_URL");
+        String lan = readOptionalDefaultString("DEFAULT_LAN_WS_URL");
+        String beacon = readOptionalDefaultString("DEFAULT_CCB1_BEACON");
+        if (e2ee.isEmpty() && devSpki.isEmpty() && ws.isEmpty() && sec.isEmpty()
+                && tunnel.isEmpty() && lan.isEmpty() && beacon.isEmpty()) {
             return "";
         }
         try {
@@ -248,6 +357,9 @@ final class ChaosConfigStore {
                     + devSpki + "|"
                     + ws + "|"
                     + sec;
+            if (!tunnel.isEmpty() || !lan.isEmpty() || !beacon.isEmpty()) {
+                material = material + "|" + tunnel + "|" + lan + "|" + beacon;
+            }
             byte[] digest = MessageDigest.getInstance("SHA-256")
                     .digest(material.getBytes(StandardCharsets.UTF_8));
             return SealedConfig.toLowerHex(digest);
@@ -277,6 +389,12 @@ final class ChaosConfigStore {
     String tunnelWsUrl() { return tunnelWsUrl == null ? "" : tunnelWsUrl; }
     String lanWsUrl() { return lanWsUrl == null ? "" : lanWsUrl; }
     String ccb1Beacon() { return ccb1Beacon == null ? "" : ccb1Beacon; }
+    boolean ccb1AutoFetchEnabled() { return ccb1AutoFetchEnabled; }
+    long ccb1LastSeq() { return ccb1LastSeq; }
+    long ccb1LastTsMs() { return ccb1LastTsMs; }
+    String lkgKind() { return lkgKind == null ? "" : lkgKind; }
+    String lkgWsUrl() { return lkgWsUrl == null ? "" : lkgWsUrl; }
+    long lkgSucceededAtMs() { return lkgSucceededAtMs; }
     String subslotDeviceId() { return subslotDeviceId == null ? "" : subslotDeviceId; }
     String lastTransportBanner() { return lastTransportBanner == null ? "" : lastTransportBanner; }
     String secretHex() { return secretHex == null ? "" : secretHex; }
@@ -380,6 +498,59 @@ final class ChaosConfigStore {
         synchronized (WRITE_LOCK) {
             this.subslotDeviceId = clean;
             flushDurable(prefs.edit().putString(KEY_SUBSLOT_DEVICE_ID, clean));
+        }
+    }
+
+    void setStickyLkg(String kind, String wsUrl, long succeededAtMs) {
+        final String cleanKind = kind == null ? "" : kind.trim().toLowerCase(Locale.ROOT);
+        final String cleanUrl = wsUrl == null ? "" : wsUrl.trim();
+        if (cleanKind.isEmpty() || !isValidRelayWsUrl(cleanUrl)) {
+            return;
+        }
+        synchronized (WRITE_LOCK) {
+            this.lkgKind = cleanKind;
+            this.lkgWsUrl = cleanUrl;
+            this.lkgSucceededAtMs = Math.max(0L, succeededAtMs);
+            SharedPreferences.Editor ed = prefs.edit()
+                    .putString(KEY_LKG_KIND, cleanKind)
+                    .putString(KEY_LKG_WS_URL, cleanUrl);
+            safePutLong(ed, KEY_LKG_SUCCEEDED_AT_MS, this.lkgSucceededAtMs);
+            flushDurable(ed);
+        }
+    }
+
+    void clearStickyLkg() {
+        synchronized (WRITE_LOCK) {
+            this.lkgKind = "";
+            this.lkgWsUrl = "";
+            this.lkgSucceededAtMs = 0L;
+            SharedPreferences.Editor ed = prefs.edit()
+                    .putString(KEY_LKG_KIND, "")
+                    .putString(KEY_LKG_WS_URL, "");
+            safePutLong(ed, KEY_LKG_SUCCEEDED_AT_MS, 0L);
+            flushDurable(ed);
+        }
+    }
+
+    void setCcb1AutoFetchEnabled(boolean enabled) {
+        synchronized (WRITE_LOCK) {
+            this.ccb1AutoFetchEnabled = enabled;
+            flushDurable(prefs.edit().putBoolean(KEY_CCB1_AUTO_FETCH_ENABLED, enabled));
+        }
+    }
+
+    void updateCcb1Cursor(long seq, long tsMs) {
+        synchronized (WRITE_LOCK) {
+            long cleanSeq = Math.max(0L, seq);
+            long cleanTs = Math.max(0L, tsMs);
+            if (cleanSeq > this.ccb1LastSeq || (cleanSeq == this.ccb1LastSeq && cleanTs > this.ccb1LastTsMs)) {
+                this.ccb1LastSeq = cleanSeq;
+                this.ccb1LastTsMs = cleanTs;
+                SharedPreferences.Editor ed = prefs.edit();
+                safePutLong(ed, KEY_CCB1_LAST_SEQ, cleanSeq);
+                safePutLong(ed, KEY_CCB1_LAST_TS_MS, cleanTs);
+                flushDurable(ed);
+            }
         }
     }
 
@@ -628,8 +799,13 @@ final class ChaosConfigStore {
             if ("wss".equals(scheme)) {
                 return true;
             }
+            String cleanHost = (host.startsWith("[") && host.endsWith("]") && host.length() > 2)
+                    ? host.substring(1, host.length() - 1)
+                    : host;
             return "ws".equals(scheme)
-                    && ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host));
+                    && ("127.0.0.1".equals(cleanHost)
+                        || "localhost".equalsIgnoreCase(cleanHost)
+                        || "::1".equals(cleanHost));
         } catch (IllegalArgumentException ignored) {
             return false;
         }
@@ -667,18 +843,6 @@ final class ChaosConfigStore {
                 }
             }
             String sec = obj.optString("relay_secret_hex", "").trim();
-            if (!isValidRelayWsUrl(url) || !isValidRelaySecretHex(sec)) {
-                return false;
-            }
-            final boolean keyPresent = obj.has("e2ee_master_key_hex");
-            final String rawE2ee = keyPresent ? obj.optString("e2ee_master_key_hex", "") : "";
-            final String trimmedE2ee = rawE2ee == null ? "" : rawE2ee.trim();
-            final boolean hasE2ee = keyPresent && !trimmedE2ee.isEmpty() && !"null".equalsIgnoreCase(trimmedE2ee);
-            final String jsonE2ee = hasE2ee ? trimmedE2ee : "";
-            final boolean allowMain = obj.optBoolean("allow_main_display_default", false);
-            final String cleanNick = obj.optString("device_nickname", "").trim().toLowerCase(Locale.ROOT);
-            final String cleanSpki = obj.optString("device_spki_sha256", "").trim().toLowerCase(Locale.ROOT);
-            final boolean hasIdentity = !cleanNick.isEmpty() || !cleanSpki.isEmpty();
             final String rawTunnel = obj.has(KEY_TUNNEL_WS_URL) ? obj.optString(KEY_TUNNEL_WS_URL, "") : "";
             final String cleanTunnel = rawTunnel == null ? "" : rawTunnel.trim();
             final boolean hasTunnel = !cleanTunnel.isEmpty()
@@ -692,6 +856,23 @@ final class ChaosConfigStore {
             final String rawBeacon = obj.has(KEY_CCB1_BEACON) ? obj.optString(KEY_CCB1_BEACON, "") : "";
             final String cleanBeacon = rawBeacon == null ? "" : rawBeacon.trim();
             final boolean hasBeacon = !cleanBeacon.isEmpty() && !"null".equalsIgnoreCase(cleanBeacon);
+            final boolean hasValidBeaconPrefix = hasBeacon
+                    && cleanBeacon.startsWith(CCB1_PREFIX)
+                    && cleanBeacon.length() > CCB1_PREFIX.length();
+            final boolean hasRelayUrl = isValidRelayWsUrl(url);
+            if (!isValidRelaySecretHex(sec)
+                    || (!hasRelayUrl && !hasTunnel && !hasLan && !hasValidBeaconPrefix)) {
+                return false;
+            }
+            final boolean keyPresent = obj.has("e2ee_master_key_hex");
+            final String rawE2ee = keyPresent ? obj.optString("e2ee_master_key_hex", "") : "";
+            final String trimmedE2ee = rawE2ee == null ? "" : rawE2ee.trim();
+            final boolean hasE2ee = keyPresent && !trimmedE2ee.isEmpty() && !"null".equalsIgnoreCase(trimmedE2ee);
+            final String jsonE2ee = hasE2ee ? trimmedE2ee : "";
+            final boolean allowMain = obj.optBoolean("allow_main_display_default", false);
+            final String cleanNick = obj.optString("device_nickname", "").trim().toLowerCase(Locale.ROOT);
+            final String cleanSpki = obj.optString("device_spki_sha256", "").trim().toLowerCase(Locale.ROOT);
+            final boolean hasIdentity = !cleanNick.isEmpty() || !cleanSpki.isEmpty();
             final String rawSubslot = obj.has(KEY_SUBSLOT_DEVICE_ID) ? obj.optString(KEY_SUBSLOT_DEVICE_ID, "") : "";
             final String cleanSubslot = rawSubslot == null ? "" : rawSubslot.trim();
             final boolean hasSubslot = !cleanSubslot.isEmpty() && !"null".equalsIgnoreCase(cleanSubslot);
@@ -699,7 +880,9 @@ final class ChaosConfigStore {
             final String cleanSec = sec;
             synchronized (WRITE_LOCK) {
                 final String effE2ee = hasE2ee ? jsonE2ee : safeTrim(this.e2eeKeyHex);
-                this.wsUrl = cleanUrl;
+                if (hasRelayUrl) {
+                    this.wsUrl = cleanUrl;
+                }
                 this.secretHex = cleanSec;
                 this.e2eeKeyHex = effE2ee;
                 this.allowMainDisplay = allowMain;
@@ -715,7 +898,7 @@ final class ChaosConfigStore {
                 if (hasLan) {
                     this.lanWsUrl = cleanLan;
                 }
-                if (hasBeacon) {
+                if (hasValidBeaconPrefix) {
                     this.ccb1Beacon = cleanBeacon;
                 }
                 if (hasSubslot) {
@@ -723,10 +906,12 @@ final class ChaosConfigStore {
                 }
                 final String persistedNick = this.deviceNickname;
                 SharedPreferences.Editor ed = prefs.edit()
-                        .putString("ws_url", cleanUrl)
                         .putString("secret_hex", cleanSec)
                         .putString("e2ee_key_hex", effE2ee)
                         .putBoolean("allow_main_display", allowMain);
+                if (hasRelayUrl) {
+                    ed.putString("ws_url", cleanUrl);
+                }
                 if (hasIdentity) {
                     ed.putString("device_nickname", persistedNick)
                             .putString("device_spki_sha256", cleanSpki);
@@ -737,7 +922,7 @@ final class ChaosConfigStore {
                 if (hasLan) {
                     ed.putString(KEY_LAN_WS_URL, cleanLan);
                 }
-                if (hasBeacon) {
+                if (hasValidBeaconPrefix) {
                     ed.putString(KEY_CCB1_BEACON, cleanBeacon);
                 }
                 if (hasSubslot) {

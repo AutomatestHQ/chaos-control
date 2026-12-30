@@ -7,9 +7,12 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -18,6 +21,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -34,6 +40,18 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private static final int MAX_FRAME_BYTES = 6 * 1024 * 1024;
 
+    static final int LAN_IP_CONNECT_TIMEOUT_MS = 1_500;
+    static final int WAN_IP_CONNECT_TIMEOUT_MS = 3_500;
+    static final int WAN_TOTAL_CONNECT_CAP_MS = 7_000;
+    static final int HANDSHAKE_SO_TIMEOUT_MS = 5_000;
+    private static final int MAX_CONNECT_IPS = 4;
+
+    public interface AddressResolver {
+        InetAddress[] resolveAll(String host) throws UnknownHostException;
+    }
+
+    private static final AddressResolver DEFAULT_RESOLVER = InetAddress::getAllByName;
+
     public interface Listener {
         void onTextMessage(String text);
         void onClosed(String reason);
@@ -42,8 +60,11 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
     private final URI uri;
     private final SSLSocketFactory customSslFactory;
     private final boolean hasExplicitSpkiPin;
+    private final AddressResolver addressResolver;
     private final SecureRandom rng = new SecureRandom();
     private final Object writeLock = new Object();
+    private final AtomicReference<Socket> activeSocket = new AtomicReference<>();
+    private final AtomicBoolean cancelled = new AtomicBoolean(false);
 
     private volatile Socket rawSocket;
     private volatile InputStream in;
@@ -51,20 +72,37 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
     private volatile boolean closed = false;
 
     public Rfc6455TlsWebSocket(URI uri) {
-        this(uri, null, false);
+        this(uri, null, false, DEFAULT_RESOLVER);
     }
 
     public Rfc6455TlsWebSocket(URI uri, SSLSocketFactory customSslFactory) {
-        this(uri, customSslFactory, false);
+        this(uri, customSslFactory, false, DEFAULT_RESOLVER);
     }
 
     public Rfc6455TlsWebSocket(URI uri, SSLSocketFactory customSslFactory, boolean hasExplicitSpkiPin) {
+        this(uri, customSslFactory, hasExplicitSpkiPin, DEFAULT_RESOLVER);
+    }
+
+    public Rfc6455TlsWebSocket(
+            URI uri,
+            SSLSocketFactory customSslFactory,
+            boolean hasExplicitSpkiPin,
+            AddressResolver addressResolver
+    ) {
         this.uri = uri;
         this.customSslFactory = customSslFactory;
         this.hasExplicitSpkiPin = hasExplicitSpkiPin;
+        this.addressResolver = addressResolver != null ? addressResolver : DEFAULT_RESOLVER;
     }
 
     public void connect(int connectTimeoutMs) throws IOException {
+        connect(connectTimeoutMs, connectTimeoutMs, HANDSHAKE_SO_TIMEOUT_MS);
+    }
+
+    public void connect(int perIpTimeoutMs, int totalCapMs, int handshakeSoTimeoutMs) throws IOException {
+        if (cancelled.get() || closed) {
+            throw new IOException("WebSocket connect cancelled");
+        }
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         boolean tls = "wss".equals(scheme);
         if (!tls && !"ws".equals(scheme)) {
@@ -77,45 +115,128 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
                 || (rawPort != -1 && (rawPort < 1 || rawPort > 65535))) {
             throw new IOException("Invalid WebSocket URI: " + uri);
         }
-        if (!tls && !("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))) {
-            throw new IOException("Cleartext ws:// is forbidden for non-loopback hosts.");
-        }
-        int port = rawPort != -1 ? rawPort : (tls ? 443 : 80);
         String socketHost = (host.startsWith("[") && host.endsWith("]") && host.length() > 2)
                 ? host.substring(1, host.length() - 1)
                 : host;
+        if (!tls && !("127.0.0.1".equals(socketHost)
+                || "localhost".equalsIgnoreCase(socketHost)
+                || "::1".equals(socketHost))) {
+            throw new IOException("Cleartext ws:// is forbidden for non-loopback hosts.");
+        }
+        int port = rawPort != -1 ? rawPort : (tls ? 443 : 80);
 
-        Socket tcp = new Socket();
-        tcp.connect(new InetSocketAddress(socketHost, port), connectTimeoutMs);
-        tcp.setTcpNoDelay(true);
-        tcp.setKeepAlive(true);
+        int effPerIp = Math.max(1, perIpTimeoutMs);
+        int effCap = totalCapMs > 0 ? Math.max(effPerIp, totalCapMs) : effPerIp;
+        int effHsTimeout = handshakeSoTimeoutMs > 0 ? handshakeSoTimeoutMs : HANDSHAKE_SO_TIMEOUT_MS;
 
-        if (tls) {
-            SSLSocketFactory factory = customSslFactory != null
-                    ? customSslFactory
-                    : (SSLSocketFactory) SSLSocketFactory.getDefault();
-            SSLSocket ssl = (SSLSocket) factory.createSocket(tcp, socketHost, port, true);
-            SSLParameters params = ssl.getSSLParameters();
-            boolean isIpLiteral = socketHost.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") || socketHost.contains(":");
-            boolean isLoopback = "127.0.0.1".equals(socketHost)
-                    || "localhost".equalsIgnoreCase(socketHost)
-                    || "::1".equals(socketHost);
-            if (!socketHost.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") && !socketHost.contains(":")) {
-                params.setServerNames(Collections.singletonList(new SNIHostName(socketHost)));
+        InetAddress[] resolved = addressResolver.resolveAll(socketHost);
+        if (resolved == null || resolved.length == 0) {
+            throw new UnknownHostException("No addresses resolved for " + socketHost);
+        }
+        int ipLimit = Math.min(MAX_CONNECT_IPS, resolved.length);
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effCap);
+        Socket connectedTcp = null;
+        IOException lastConnectErr = null;
+        for (int i = 0; i < ipLimit; i++) {
+            if (cancelled.get() || closed) {
+                throw new IOException("WebSocket connect cancelled");
             }
-            if (!isLoopback && (!isIpLiteral || !hasExplicitSpkiPin)) {
-                params.setEndpointIdentificationAlgorithm("HTTPS");
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            if (i > 0 && remainingMs <= 0L) {
+                lastConnectErr = new SocketTimeoutException("Connect timeout cap exceeded");
+                break;
             }
-            ssl.setSSLParameters(params);
-            ssl.startHandshake();
-            this.rawSocket = ssl;
-        } else {
-            this.rawSocket = tcp;
+            int attemptTimeoutMs = (int) Math.max(1L, Math.min(effPerIp, remainingMs > 0L ? remainingMs : effPerIp));
+            Socket tcp = new Socket();
+            activeSocket.set(tcp);
+            if (cancelled.get() || closed) {
+                activeSocket.compareAndSet(tcp, null);
+                safeClose(tcp);
+                throw new IOException("WebSocket connect cancelled");
+            }
+            try {
+                tcp.connect(new InetSocketAddress(resolved[i], port), attemptTimeoutMs);
+                if (cancelled.get() || closed) {
+                    activeSocket.compareAndSet(tcp, null);
+                    safeClose(tcp);
+                    throw new IOException("WebSocket connect cancelled");
+                }
+                connectedTcp = tcp;
+                break;
+            } catch (IOException ex) {
+                activeSocket.compareAndSet(tcp, null);
+                safeClose(tcp);
+                if (cancelled.get() || closed) {
+                    throw new IOException("WebSocket connect cancelled", ex);
+                }
+                lastConnectErr = ex;
+            }
+        }
+        if (connectedTcp == null) {
+            if (lastConnectErr != null) {
+                throw lastConnectErr;
+            }
+            throw new IOException("Failed to connect to " + socketHost);
         }
 
-        this.in = new BufferedInputStream(this.rawSocket.getInputStream(), 32768);
-        this.out = new BufferedOutputStream(this.rawSocket.getOutputStream(), 32768);
-        performOpeningHandshake(host, port, tls);
+        boolean connected = false;
+        try {
+            connectedTcp.setTcpNoDelay(true);
+            connectedTcp.setKeepAlive(true);
+            connectedTcp.setSoTimeout(effHsTimeout);
+
+            if (tls) {
+                SSLSocketFactory factory = customSslFactory != null
+                        ? customSslFactory
+                        : (SSLSocketFactory) SSLSocketFactory.getDefault();
+                SSLSocket ssl = (SSLSocket) factory.createSocket(connectedTcp, socketHost, port, true);
+                activeSocket.set(ssl);
+                if (cancelled.get() || closed) {
+                    activeSocket.compareAndSet(ssl, null);
+                    safeClose(ssl);
+                    throw new IOException("WebSocket connect cancelled");
+                }
+                SSLParameters params = ssl.getSSLParameters();
+                boolean isIpLiteral = socketHost.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") || socketHost.contains(":");
+                boolean isLoopback = "127.0.0.1".equals(socketHost)
+                        || "localhost".equalsIgnoreCase(socketHost)
+                        || "::1".equals(socketHost);
+                if (!socketHost.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") && !socketHost.contains(":")) {
+                    params.setServerNames(Collections.singletonList(new SNIHostName(socketHost)));
+                }
+                if (!isLoopback && (!isIpLiteral || !hasExplicitSpkiPin)) {
+                    params.setEndpointIdentificationAlgorithm("HTTPS");
+                }
+                ssl.setSSLParameters(params);
+                ssl.setSoTimeout(effHsTimeout);
+                ssl.startHandshake();
+                this.rawSocket = ssl;
+            } else {
+                this.rawSocket = connectedTcp;
+            }
+
+            if (cancelled.get() || closed) {
+                throw new IOException("WebSocket connect cancelled");
+            }
+            this.in = new BufferedInputStream(this.rawSocket.getInputStream(), 32768);
+            this.out = new BufferedOutputStream(this.rawSocket.getOutputStream(), 32768);
+            performOpeningHandshake(host, port, tls);
+            if (cancelled.get() || closed) {
+                throw new IOException("WebSocket connect cancelled");
+            }
+            this.rawSocket.setSoTimeout(0);
+            connected = true;
+        } catch (IOException ex) {
+            if (cancelled.get()) {
+                throw new IOException("WebSocket connect cancelled", ex);
+            }
+            throw ex;
+        } finally {
+            if (!connected) {
+                close();
+                safeClose(connectedTcp);
+            }
+        }
     }
 
     private void performOpeningHandshake(String host, int port, boolean tls) throws IOException {
@@ -335,13 +456,24 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
         return buf;
     }
 
-    @Override
-    public void close() {
-        closed = true;
-        Socket s = rawSocket;
-        rawSocket = null;
+    private static void safeClose(Socket s) {
         if (s != null) {
             try { s.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    @Override
+    public void close() {
+        cancelled.set(true);
+        closed = true;
+        Socket active = activeSocket.getAndSet(null);
+        Socket raw = rawSocket;
+        rawSocket = null;
+        if (active != null) {
+            safeClose(active);
+        }
+        if (raw != null && raw != active) {
+            safeClose(raw);
         }
     }
 }

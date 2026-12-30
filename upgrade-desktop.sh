@@ -542,7 +542,11 @@ fi
 
 LEGACY_UNIT_DIR="${HOME}/.config/systemd/user"
 for legacy_unit in chaos-control.service chaos-control-relay.service chaos-control-tunnel.service; do
-  if [[ -e "${LEGACY_UNIT_DIR}/${legacy_unit}" || -L "${LEGACY_UNIT_DIR}/${legacy_unit}" ]]; then
+  unit_path="${LEGACY_UNIT_DIR}/${legacy_unit}"
+  if [[ -e "${unit_path}" || -L "${unit_path}" ]]; then
+    if [[ ( "${legacy_unit}" == "chaos-control-relay.service" || "${legacy_unit}" == "chaos-control-tunnel.service" ) && ! -L "${unit_path}" && -f "${unit_path}" ]] && grep -qxF "# X-ChaosControl-Managed: v4" "${unit_path}" 2>/dev/null; then
+      continue
+    fi
     echo "[INFO] Legacy unit ${legacy_unit} detected; run 'chaos-control enroll-desktop --nickname <nick> --platform linux --install-service --migrate-legacy' to migrate to chaos-control-desktop.service."
   fi
 done

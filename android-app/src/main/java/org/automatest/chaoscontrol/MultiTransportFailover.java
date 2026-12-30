@@ -112,13 +112,370 @@ final class MultiTransportFailover {
         final int version;
         final long tsMs;
         final long ttlMs;
+        final long seq;
         final List<Candidate> candidates;
 
         DecodedBeacon(int version, long tsMs, long ttlMs, List<Candidate> candidates) {
+            this(version, tsMs, ttlMs, 0L, candidates);
+        }
+
+        DecodedBeacon(int version, long tsMs, long ttlMs, long seq, List<Candidate> candidates) {
             this.version = version;
             this.tsMs = tsMs;
             this.ttlMs = ttlMs;
+            this.seq = seq;
             this.candidates = Collections.unmodifiableList(new ArrayList<>(candidates));
+        }
+    }
+
+    enum CircuitState {
+        CLOSED,
+        OPEN,
+        HALF_OPEN
+    }
+
+    /**
+     * Thread-safe pure-JDK failover planner enforcing LAN -> Tunnel -> Relay priority,
+     * Sticky LKG promotion (dropped after 2 consecutive failures), cellular LAN-skip,
+     * and per-transport circuit breakers with escalation ladders.
+     */
+    static final class FailoverPlanner {
+        static final int LAN_FAILURE_THRESHOLD = 2;
+        static final long[] LAN_COOLDOWN_LADDER_MS = {60_000L};
+
+        static final int TUNNEL_BEACON_REFRESH_THRESHOLD = 2;
+        static final int TUNNEL_FAILURE_THRESHOLD = 3;
+        static final long[] TUNNEL_COOLDOWN_LADDER_MS = {30_000L, 60_000L, 120_000L, 300_000L};
+
+        static final int RELAY_FAILURE_THRESHOLD = 2;
+        static final long[] RELAY_COOLDOWN_LADDER_MS = {600_000L, 1_800_000L, 3_600_000L};
+
+        static final int LKG_DROP_FAILURE_THRESHOLD = 2;
+
+        static final class StickyLkg {
+            final String kind;
+            final String wsUrl;
+            final long succeededAtMs;
+
+            StickyLkg(String kind, String wsUrl, long succeededAtMs) {
+                this.kind = normalizeKind(kind);
+                this.wsUrl = wsUrl == null ? "" : wsUrl.trim();
+                this.succeededAtMs = succeededAtMs;
+            }
+        }
+
+        static final class FailureOutcome {
+            final boolean shouldRefreshTunnelBeacon;
+            final boolean lkgDropped;
+            final CircuitState newState;
+            final long openUntilMs;
+
+            FailureOutcome(
+                    boolean shouldRefreshTunnelBeacon,
+                    boolean lkgDropped,
+                    CircuitState newState,
+                    long openUntilMs
+            ) {
+                this.shouldRefreshTunnelBeacon = shouldRefreshTunnelBeacon;
+                this.lkgDropped = lkgDropped;
+                this.newState = newState;
+                this.openUntilMs = openUntilMs;
+            }
+        }
+
+        private static final class CircuitBreaker {
+            CircuitState state = CircuitState.CLOSED;
+            int consecutiveFailures = 0;
+            int openEscalationIndex = 0;
+            long openUntilMs = 0L;
+
+            boolean isEligible(long nowMs) {
+                if (state == CircuitState.OPEN) {
+                    if (nowMs >= openUntilMs) {
+                        state = CircuitState.HALF_OPEN;
+                        openUntilMs = 0L;
+                        return true;
+                    }
+                    return false;
+                }
+                return true;
+            }
+
+            void recordSuccess() {
+                state = CircuitState.CLOSED;
+                consecutiveFailures = 0;
+                openEscalationIndex = 0;
+                openUntilMs = 0L;
+            }
+
+            void recordFailure(long nowMs, int threshold, long[] ladderMs) {
+                consecutiveFailures++;
+                if (state == CircuitState.HALF_OPEN || consecutiveFailures >= threshold) {
+                    int idx = Math.min(openEscalationIndex, ladderMs.length - 1);
+                    long cooldown = ladderMs[idx];
+                    openEscalationIndex = Math.min(openEscalationIndex + 1, ladderMs.length - 1);
+                    state = CircuitState.OPEN;
+                    openUntilMs = nowMs + cooldown;
+                }
+            }
+
+            void setHalfOpen() {
+                state = CircuitState.HALF_OPEN;
+                openUntilMs = 0L;
+                consecutiveFailures = 0;
+            }
+
+            void resetClosed() {
+                state = CircuitState.CLOSED;
+                openUntilMs = 0L;
+                consecutiveFailures = 0;
+                openEscalationIndex = 0;
+            }
+        }
+
+        private final Object lock = new Object();
+        private final Map<String, CircuitBreaker> breakers = new LinkedHashMap<>();
+        private StickyLkg lkg = null;
+        private int lkgConsecutiveFailures = 0;
+
+        FailoverPlanner() {
+            breakers.put(KIND_LAN, new CircuitBreaker());
+            breakers.put(KIND_TUNNEL, new CircuitBreaker());
+            breakers.put(KIND_RELAY, new CircuitBreaker());
+        }
+
+        private CircuitBreaker breakerFor(String kind) {
+            String norm = normalizeKind(kind);
+            CircuitBreaker cb = breakers.get(norm);
+            if (cb == null) {
+                cb = new CircuitBreaker();
+                breakers.put(norm, cb);
+            }
+            return cb;
+        }
+
+        void setStickyLkg(String kind, String wsUrl, long succeededAtMs) {
+            if (kind == null || kind.trim().isEmpty() || !isValidTransportWsUrl(wsUrl)) {
+                return;
+            }
+            synchronized (lock) {
+                this.lkg = new StickyLkg(kind, wsUrl, succeededAtMs);
+                this.lkgConsecutiveFailures = 0;
+            }
+        }
+
+        StickyLkg stickyLkg() {
+            synchronized (lock) {
+                return lkg;
+            }
+        }
+
+        void clearStickyLkg() {
+            synchronized (lock) {
+                lkg = null;
+                lkgConsecutiveFailures = 0;
+            }
+        }
+
+        CircuitState circuitState(String kind) {
+            synchronized (lock) {
+                return breakerFor(kind).state;
+            }
+        }
+
+        CircuitState circuitState(String kind, long nowMs) {
+            synchronized (lock) {
+                CircuitBreaker cb = breakerFor(kind);
+                cb.isEligible(nowMs);
+                return cb.state;
+            }
+        }
+
+        long circuitOpenUntilMs(String kind) {
+            synchronized (lock) {
+                return breakerFor(kind).openUntilMs;
+            }
+        }
+
+        int consecutiveFailures(String kind) {
+            synchronized (lock) {
+                return breakerFor(kind).consecutiveFailures;
+            }
+        }
+
+        void resetLanCircuit() {
+            synchronized (lock) {
+                breakerFor(KIND_LAN).resetClosed();
+            }
+        }
+
+        void markTunnelBeaconRefreshed(long nowMs) {
+            synchronized (lock) {
+                breakerFor(KIND_TUNNEL).setHalfOpen();
+            }
+        }
+
+        void resetForManualRetry() {
+            synchronized (lock) {
+                for (CircuitBreaker cb : breakers.values()) {
+                    if (cb.state != CircuitState.CLOSED || cb.consecutiveFailures > 0 || cb.openUntilMs > 0L) {
+                        cb.setHalfOpen();
+                    }
+                }
+            }
+        }
+
+        void recordSuccess(Candidate candidate, long nowMs) {
+            if (candidate == null) {
+                return;
+            }
+            synchronized (lock) {
+                breakerFor(candidate.kind).recordSuccess();
+                lkg = new StickyLkg(candidate.kind, candidate.wsUrl, nowMs);
+                lkgConsecutiveFailures = 0;
+            }
+        }
+
+        FailureOutcome recordFailure(Candidate candidate, long nowMs) {
+            if (candidate == null) {
+                return new FailureOutcome(false, false, CircuitState.CLOSED, 0L);
+            }
+            synchronized (lock) {
+                boolean lkgDropped = false;
+                if (lkg != null
+                        && lkg.kind.equals(candidate.kind)
+                        && lkg.wsUrl.equals(candidate.wsUrl)) {
+                    lkgConsecutiveFailures++;
+                    if (lkgConsecutiveFailures >= LKG_DROP_FAILURE_THRESHOLD) {
+                        lkg = null;
+                        lkgConsecutiveFailures = 0;
+                        lkgDropped = true;
+                    }
+                }
+
+                CircuitBreaker cb = breakerFor(candidate.kind);
+                int threshold;
+                long[] ladder;
+                if (KIND_LAN.equals(candidate.kind)) {
+                    threshold = LAN_FAILURE_THRESHOLD;
+                    ladder = LAN_COOLDOWN_LADDER_MS;
+                } else if (KIND_TUNNEL.equals(candidate.kind)) {
+                    threshold = TUNNEL_FAILURE_THRESHOLD;
+                    ladder = TUNNEL_COOLDOWN_LADDER_MS;
+                } else {
+                    threshold = RELAY_FAILURE_THRESHOLD;
+                    ladder = RELAY_COOLDOWN_LADDER_MS;
+                }
+                cb.recordFailure(nowMs, threshold, ladder);
+                boolean refreshBeacon = KIND_TUNNEL.equals(candidate.kind)
+                        && cb.consecutiveFailures >= TUNNEL_BEACON_REFRESH_THRESHOLD;
+                return new FailureOutcome(refreshBeacon, lkgDropped, cb.state, cb.openUntilMs);
+            }
+        }
+
+        List<Candidate> planCandidates(
+                List<Candidate> allCandidates,
+                boolean isWifiOrEthernet,
+                boolean isCellularOnly,
+                long nowMs
+        ) {
+            if (allCandidates == null || allCandidates.isEmpty()) {
+                return Collections.emptyList();
+            }
+            boolean lanAllowed = isWifiOrEthernet && !isCellularOnly;
+            synchronized (lock) {
+                List<Candidate> eligible = new ArrayList<>(allCandidates.size());
+                for (Candidate c : allCandidates) {
+                    if (c == null) {
+                        continue;
+                    }
+                    if (KIND_LAN.equals(c.kind) && !lanAllowed) {
+                        continue;
+                    }
+                    if (!breakerFor(c.kind).isEligible(nowMs)) {
+                        continue;
+                    }
+                    eligible.add(c);
+                }
+                eligible.sort(Comparator.comparingInt((Candidate c) -> kindRank(c.kind))
+                        .thenComparingInt(c -> c.priority));
+
+                if (lkg != null && !(isCellularOnly && KIND_LAN.equals(lkg.kind))) {
+                    int lkgIdx = -1;
+                    for (int i = 0; i < eligible.size(); i++) {
+                        Candidate c = eligible.get(i);
+                        if (lkg.kind.equals(c.kind) && lkg.wsUrl.equals(c.wsUrl)) {
+                            lkgIdx = i;
+                            break;
+                        }
+                    }
+                    if (lkgIdx > 0) {
+                        Candidate promoted = eligible.remove(lkgIdx);
+                        eligible.add(0, promoted);
+                    }
+                }
+                return Collections.unmodifiableList(eligible);
+            }
+        }
+
+        long nextEligibleDelayMs(
+                List<Candidate> allCandidates,
+                boolean isWifiOrEthernet,
+                boolean isCellularOnly,
+                long nowMs
+        ) {
+            if (allCandidates == null || allCandidates.isEmpty()) {
+                return -1L;
+            }
+            boolean lanAllowed = isWifiOrEthernet && !isCellularOnly;
+            synchronized (lock) {
+                long shortestWait = Long.MAX_VALUE;
+                for (Candidate c : allCandidates) {
+                    if (c == null) {
+                        continue;
+                    }
+                    if (KIND_LAN.equals(c.kind) && !lanAllowed) {
+                        continue;
+                    }
+                    CircuitBreaker cb = breakerFor(c.kind);
+                    if (cb.isEligible(nowMs)) {
+                        return 0L;
+                    }
+                    long wait = Math.max(1L, cb.openUntilMs - nowMs);
+                    if (wait < shortestWait) {
+                        shortestWait = wait;
+                    }
+                }
+                return shortestWait == Long.MAX_VALUE ? -1L : shortestWait;
+            }
+        }
+
+        String diagnosticsSummary(long nowMs) {
+            synchronized (lock) {
+                StringBuilder sb = new StringBuilder();
+                String[] kinds = {KIND_LAN, KIND_TUNNEL, KIND_RELAY};
+                for (int i = 0; i < kinds.length; i++) {
+                    if (i > 0) {
+                        sb.append(' ');
+                    }
+                    String k = kinds[i];
+                    CircuitBreaker cb = breakerFor(k);
+                    cb.isEligible(nowMs);
+                    sb.append(labelForKind(k)).append(':');
+                    if (cb.state == CircuitState.OPEN) {
+                        long remSec = Math.max(1L, (cb.openUntilMs - nowMs + 999L) / 1_000L);
+                        sb.append("open(").append(remSec).append("s)");
+                    } else if (cb.state == CircuitState.HALF_OPEN) {
+                        sb.append("half-open");
+                    } else {
+                        sb.append("closed");
+                    }
+                }
+                if (lkg != null) {
+                    sb.append(" \u00b7 LKG:").append(labelForKind(lkg.kind));
+                }
+                return sb.toString();
+            }
         }
     }
 
@@ -137,9 +494,9 @@ final class MultiTransportFailover {
 
     static int kindRank(String kind) {
         String norm = normalizeKind(kind);
-        if (KIND_RELAY.equals(norm)) return 0;
+        if (KIND_LAN.equals(norm)) return 0;
         if (KIND_TUNNEL.equals(norm)) return 1;
-        if (KIND_LAN.equals(norm)) return 2;
+        if (KIND_RELAY.equals(norm)) return 2;
         return 3;
     }
 
@@ -377,6 +734,14 @@ final class MultiTransportFailover {
                 throw new SecurityException("CCB1_MALFORMED: invalid device_nickname");
             }
         }
+        long seq = 0L;
+        if (obj.containsKey("seq") && obj.get("seq") != null) {
+            long parsedSeq = asStrictLong(obj.get("seq"), Long.MIN_VALUE);
+            if (parsedSeq < 0L) {
+                throw new SecurityException("CCB1_MALFORMED: seq must be a non-negative integer");
+            }
+            seq = parsedSeq;
+        }
 
         Object rawTransports = obj.get("transports");
         if (!(rawTransports instanceof List) || ((List<?>) rawTransports).isEmpty()) {
@@ -437,7 +802,7 @@ final class MultiTransportFailover {
         }
         out.sort(Comparator.comparingInt((Candidate c) -> kindRank(c.kind))
                 .thenComparingInt(c -> c.priority));
-        return new DecodedBeacon((int) version, tsMs, ttlMs, out);
+        return new DecodedBeacon((int) version, tsMs, ttlMs, seq, out);
     }
 
     static List<Candidate> buildCandidates(
@@ -741,7 +1106,7 @@ final class MultiTransportFailover {
     /**
      * Minimal strict pure-JDK JSON parser used by CCB1 beacon decoding (zero org.json dependency).
      */
-    private static final class MiniJsonParser {
+    static final class MiniJsonParser {
         private final String s;
         private int i = 0;
 
