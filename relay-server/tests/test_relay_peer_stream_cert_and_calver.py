@@ -971,8 +971,8 @@ class TestRelayEndpointsCalVerAndPeerStreamCert(unittest.IsolatedAsyncioTestCase
         self.assertEqual(frames[1]["src_subslot_device_id"], "sub-op13")
         self.assertNotIn("subslot_device_id", frames[1])
 
-        # 3. Non-WS caller (e.g. HTTP /stream/start writer not registered in mobile_writers/phone_writer):
-        #    strips spoofed src_nickname / subslot and does NOT leak primary mobile nickname.
+        # 3. Non-WS / unregistered writer (even if stale ws_nickname is passed):
+        #    strips spoofed src_nickname / subslot and does NOT leak primary or stale nickname.
         http_w = _FakeWriter()
         cert2, pop2 = self._cert_and_pop("stream.start", cert_epoch=2, nonce="http-strip-start-0002")
         http_res = await relay._handle_ws_stream_message(
@@ -990,6 +990,7 @@ class TestRelayEndpointsCalVerAndPeerStreamCert(unittest.IsolatedAsyncioTestCase
                 "stream_pop": pop2,
             },
             authed_device_id=self.viewer_id,
+            ws_nickname="stale-evicted-nick",
         )
         self.assertTrue(http_res["ok"], http_res)
         frames = host_w.decoded_json_frames()

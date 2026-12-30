@@ -1825,47 +1825,230 @@ public final class ProdCertInterop {
                     self.assertNotIn("conflict-op13-vs-prim", conflict_keys)
                     self.assertEqual(conflict_keys.get("valid-primary"), primary_key)
 
-                    # 6. Unsafe permissions (0644) and symlink on stream_viewer_spki_bindings.json fail closed!
+                    # 6. Unsafe permissions (0644) and symlink on stream_viewer_spki_bindings.json fail closed
+                    #    WITHOUT consuming replay nonce!
                     os.chmod(bindings_path, 0o644)
+                    retry_req = _build_signed_cert_request(
+                        viewer_priv_pem=p1_priv,
+                        viewer_spki_der=p1_pub,
+                        e2ee_key=primary_key,
+                        viewer_nick="phone-primary",
+                        request_id="req-bad-store",
+                    )
                     try:
                         self.assertEqual(ws_client._resolve_viewer_e2ee_keys_sync(["valid-primary"]), {})
-                        bad_store_res = ws_client._handle_stream_cert_request_sync(
-                            _build_signed_cert_request(
-                                viewer_priv_pem=p1_priv,
-                                viewer_spki_der=p1_pub,
-                                e2ee_key=primary_key,
-                                viewer_nick="phone-primary",
-                                request_id="req-bad-store",
-                            )
-                        )
+                        bad_store_res = ws_client._handle_stream_cert_request_sync(retry_req)
                         self.assertFalse(bad_store_res["ok"])
                         self.assertEqual(bad_store_res["error_code"], "STREAM_BINDING_STORE_UNSAFE")
                     finally:
                         os.chmod(bindings_path, 0o600)
+                    # Same nonce still succeeds once permissions are fixed (was not burned on fail-fast)
+                    recovered_res = ws_client._handle_stream_cert_request_sync(retry_req)
+                    self.assertTrue(recovered_res["ok"], recovered_res)
 
-                    # 7. Bounded to 64 most-recent entries
-                    many_bindings = {
-                        f"{i:064x}": {"nickname": "op13", "is_primary": False, "bound_at_ms": 1_000 + i}
-                        for i in range(70)
+                    # 7. Per-device cap (8) prevents single-device eviction DoS; global cap (64) bounds store!
+                    mixed_bindings: dict[str, dict[str, Any]] = {
+                        p1_spki_sha: {
+                            "nickname": "",
+                            "is_primary": True,
+                            "bound_at_ms": 500,
+                            "device_spki_sha256": p1_spki_sha,
+                        },
                     }
-                    pruned = cdd._save_stream_viewer_spki_bindings(secrets_dir, many_bindings)
+                    # 15 entries from one device ("op13") must NOT evict primary or other devices
+                    for i in range(15):
+                        mixed_bindings[f"{0x100 + i:064x}"] = {
+                            "nickname": "op13",
+                            "is_primary": False,
+                            "bound_at_ms": 2_000 + i,
+                            "device_spki_sha256": op13_enroll_sha,
+                        }
+                    # Add 9 distinct devices x 8 entries = 72 entries (> 64 global cap)
+                    for d in range(9):
+                        for j in range(8):
+                            mixed_bindings[f"{0x1000 + d * 100 + j:064x}"] = {
+                                "nickname": f"dev-{d}",
+                                "is_primary": False,
+                                "bound_at_ms": 1_000 + d * 10 + j,
+                                "device_spki_sha256": op13_enroll_sha,
+                            }
+                    pruned = cdd._save_stream_viewer_spki_bindings(secrets_dir, mixed_bindings)
                     self.assertEqual(len(pruned), 64)
-                    self.assertNotIn(f"{0:064x}", pruned)
-                    self.assertIn(f"{69:064x}", pruned)
+                    self.assertEqual(sum(1 for r in pruned.values() if r["nickname"] == "op13"), 8)
                     self.assertEqual(stat.S_IMODE(os.lstat(bindings_path).st_mode), 0o600)
 
-                    # Restore op13 binding and verify missing isolated vault NEVER falls back to primary_key!
+                    # Per-device isolation check: 20 fresh op13 bindings never evict older primary/pixel-other
+                    iso_bindings: dict[str, dict[str, Any]] = {
+                        p1_spki_sha: {
+                            "nickname": "",
+                            "is_primary": True,
+                            "bound_at_ms": 100,
+                            "device_spki_sha256": p1_spki_sha,
+                        },
+                        other_enroll_sha: {
+                            "nickname": "pixel-other",
+                            "is_primary": False,
+                            "bound_at_ms": 101,
+                            "device_spki_sha256": other_enroll_sha,
+                        },
+                    }
+                    for i in range(20):
+                        iso_bindings[f"{0x200 + i:064x}"] = {
+                            "nickname": "op13",
+                            "is_primary": False,
+                            "bound_at_ms": 5_000 + i,
+                            "device_spki_sha256": op13_enroll_sha,
+                        }
+                    iso_pruned = cdd._save_stream_viewer_spki_bindings(secrets_dir, iso_bindings)
+                    self.assertIn(p1_spki_sha, iso_pruned)
+                    self.assertIn(other_enroll_sha, iso_pruned)
+                    self.assertEqual(sum(1 for r in iso_pruned.values() if r["nickname"] == "op13"), 8)
+
+                    # 7b. Unbound SPKI + empty src_nickname (e.g. evicted/HTTP /stream/start) fails closed
+                    #     (NEVER falls back to primary_key when named devices exist!)
+                    bindings_path.write_text("{}", encoding="utf-8")
+                    os.chmod(bindings_path, 0o600)
+                    with daemon._state_lock:
+                        daemon._mirror_viewer_meta["OnePlus CPH2649"] = {
+                            "spki_sha256": op13_ks_sha,
+                            "subslot_device_id": "",
+                            "src_nickname": "",
+                        }
+                    self.assertNotIn(
+                        "OnePlus CPH2649",
+                        ws_client._resolve_viewer_e2ee_keys_sync(["OnePlus CPH2649"]),
+                    )
+
+                    # 7c. Malformed binding records (>64 entries, primary w/ nick, named w/o enrolled spki,
+                    #     bool/negative bound_at_ms, non-hex64 key, >64KiB) all fail closed on load!
+                    for bad_case, bad_raw in (
+                        ("primary_with_nick", json.dumps({p1_spki_sha: {"nickname": "op13", "is_primary": True, "bound_at_ms": 1, "device_spki_sha256": p1_spki_sha}})),
+                        ("named_missing_nick", json.dumps({op13_ks_sha: {"nickname": "", "is_primary": False, "bound_at_ms": 1, "device_spki_sha256": op13_enroll_sha}})),
+                        ("named_missing_dev_spki", json.dumps({op13_ks_sha: {"nickname": "op13", "is_primary": False, "bound_at_ms": 1}})),
+                        ("bool_bound_at", json.dumps({op13_ks_sha: {"nickname": "op13", "is_primary": False, "bound_at_ms": True, "device_spki_sha256": op13_enroll_sha}})),
+                        ("neg_bound_at", json.dumps({op13_ks_sha: {"nickname": "op13", "is_primary": False, "bound_at_ms": -5, "device_spki_sha256": op13_enroll_sha}})),
+                        ("non_hex64_key", json.dumps({"not-hex64": {"nickname": "op13", "is_primary": False, "bound_at_ms": 1, "device_spki_sha256": op13_enroll_sha}})),
+                        ("over_64_entries", json.dumps({f"{i:064x}": {"nickname": "op13", "is_primary": False, "bound_at_ms": i, "device_spki_sha256": op13_enroll_sha} for i in range(65)})),
+                        ("oversized_64kib", "{" + (" " * 70_000) + "}"),
+                    ):
+                        with self.subTest(malformed_binding=bad_case):
+                            bindings_path.write_text(bad_raw, encoding="utf-8")
+                            os.chmod(bindings_path, 0o600)
+                            loaded, ok_flag = cdd._load_stream_viewer_spki_bindings(secrets_dir)
+                            self.assertFalse(ok_flag, f"Expected fail-closed for {bad_case}")
+                            self.assertEqual(loaded, {})
+
+                    # 7d. View-only stream.start(request_control=False) & stream.stop with colliding
+                    #     viewer_device_id and different SPKI MUST be rejected (ERR_VIEWER_IDENTITY_CONFLICT)!
+                    start_ok_v = daemon.handle_mirror_command(
+                        "stream.start",
+                        {
+                            "viewer_device_id": "ViewOnly CPH2649",
+                            "requested_fps": 30,
+                            "request_control": False,
+                            "_verified_viewer_spki_sha256": op13_ks_sha,
+                            "src_nickname": "op13",
+                        },
+                        _verified_envelope=True,
+                    )
+                    self.assertTrue(start_ok_v["ok"], start_ok_v)
+                    collide_res = daemon.handle_mirror_command(
+                        "stream.start",
+                        {
+                            "viewer_device_id": "ViewOnly CPH2649",
+                            "requested_fps": 30,
+                            "request_control": False,
+                            "_verified_viewer_spki_sha256": p1_spki_sha,
+                            "src_nickname": "phone-primary",
+                        },
+                        _verified_envelope=True,
+                    )
+                    self.assertFalse(collide_res["ok"])
+                    self.assertEqual(collide_res["error_code"], "ERR_VIEWER_IDENTITY_CONFLICT")
+                    collide_stop = daemon.handle_mirror_command(
+                        "stream.stop",
+                        {
+                            "viewer_device_id": "ViewOnly CPH2649",
+                            "_verified_viewer_spki_sha256": p1_spki_sha,
+                        },
+                        _verified_envelope=True,
+                    )
+                    self.assertFalse(collide_stop["ok"])
+                    self.assertEqual(collide_stop["error_code"], "ERR_VIEWER_IDENTITY_CONFLICT")
+                    with daemon._state_lock:
+                        self.assertEqual(daemon._mirror_viewer_meta["ViewOnly CPH2649"]["spki_sha256"], op13_ks_sha)
+                        self.assertEqual(daemon._mirror_viewer_meta["ViewOnly CPH2649"]["src_nickname"], "op13")
+                    ok_stop_v = daemon.handle_mirror_command(
+                        "stream.stop",
+                        {
+                            "viewer_device_id": "ViewOnly CPH2649",
+                            "_verified_viewer_spki_sha256": op13_ks_sha,
+                        },
+                        _verified_envelope=True,
+                    )
+                    self.assertTrue(ok_stop_v["ok"], ok_stop_v)
+
+                    # 7e. Revoking "op13" and re-registering a NEW device with nickname "op13" MUST invalidate
+                    #     the pre-revocation Keystore SPKI binding (device_spki_sha256 mismatch)!
                     cdd._save_stream_viewer_spki_bindings(
                         secrets_dir,
-                        {op13_ks_sha: {"nickname": "op13", "is_primary": False, "bound_at_ms": int(time.time() * 1000)}},
+                        {
+                            op13_ks_sha: {
+                                "nickname": "op13",
+                                "is_primary": False,
+                                "bound_at_ms": int(time.time() * 1000),
+                                "device_spki_sha256": op13_enroll_sha,
+                            }
+                        },
                     )
-                    op13_vault_path.unlink()
+                    reg.reload()
+                    reg.revoke_device("op13")
+                    _, op13_new_enroll_pub = cc.generate_p256_keypair()
+                    op13_new_enroll_b64 = base64.b64encode(op13_new_enroll_pub).decode("ascii")
+                    op13_new_enroll_sha = hashlib.sha256(op13_new_enroll_pub).hexdigest()
+                    op13_new_key = os.urandom(32)
+                    reg.register_named_device(
+                        nickname="op13",
+                        slot="mobile",
+                        platform="android",
+                        device_spki_b64=op13_new_enroll_b64,
+                        subslot_device_id="",
+                    )
+                    op13_vault_path.write_text(
+                        json.dumps(
+                            {
+                                "owner_hash": vault["owner_hash"],
+                                "device_spki_sha256": op13_new_enroll_sha,
+                                "e2ee_master_key_hex": op13_new_key.hex(),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.chmod(op13_vault_path, 0o600)
                     with daemon._state_lock:
                         daemon._mirror_viewer_meta["OnePlus CPH2649"] = {
                             "spki_sha256": op13_ks_sha,
                             "subslot_device_id": "",
                             "src_nickname": "op13",
                         }
+                    self.assertNotIn(
+                        "OnePlus CPH2649",
+                        ws_client._resolve_viewer_e2ee_keys_sync(["OnePlus CPH2649"]),
+                    )
+
+                    # Restore op13 binding with new enrollment SPKI and verify missing isolated vault NEVER falls back to primary_key!
+                    cdd._save_stream_viewer_spki_bindings(
+                        secrets_dir,
+                        {
+                            op13_ks_sha: {
+                                "nickname": "op13",
+                                "is_primary": False,
+                                "bound_at_ms": int(time.time() * 1000),
+                                "device_spki_sha256": op13_new_enroll_sha,
+                            }
+                        },
+                    )
+                    op13_vault_path.unlink()
                     self.assertNotIn(
                         "OnePlus CPH2649",
                         ws_client._resolve_viewer_e2ee_keys_sync(["OnePlus CPH2649"]),
@@ -1879,7 +2062,7 @@ public final class ProdCertInterop {
                         ws_client._resolve_viewer_e2ee_keys_sync(["OnePlus CPH2649"]),
                     )
 
-                    # Symlinked stream_viewer_spki_bindings.json fails closed!
+                    # Symlinked stream_viewer_spki_bindings.json fails closed on BOTH read AND cert issuance!
                     decoy = root / "decoy_bindings.json"
                     decoy.write_text("{}", encoding="utf-8")
                     os.chmod(decoy, 0o600)
@@ -1887,6 +2070,17 @@ public final class ProdCertInterop {
                     bindings_path.symlink_to(decoy)
                     try:
                         self.assertEqual(ws_client._resolve_viewer_e2ee_keys_sync(["valid-primary"]), {})
+                        sym_cert_res = ws_client._handle_stream_cert_request_sync(
+                            _build_signed_cert_request(
+                                viewer_priv_pem=p1_priv,
+                                viewer_spki_der=p1_pub,
+                                e2ee_key=primary_key,
+                                viewer_nick="phone-primary",
+                                request_id="req-sym-store",
+                            )
+                        )
+                        self.assertFalse(sym_cert_res["ok"])
+                        self.assertEqual(sym_cert_res["error_code"], "STREAM_BINDING_STORE_UNSAFE")
                     finally:
                         bindings_path.unlink()
                 finally:

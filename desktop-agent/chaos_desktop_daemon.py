@@ -78,6 +78,7 @@ _STREAM_CERT_REQ_MAX_SKEW_MS = 120_000
 _STREAM_CERT_DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000
 _STREAM_VIEWER_SPKI_BINDINGS_FILE = "stream_viewer_spki_bindings.json"
 _MAX_STREAM_VIEWER_SPKI_BINDINGS = 64
+_MAX_STREAM_VIEWER_SPKI_BINDINGS_PER_DEVICE = 8
 _MAX_STREAM_VIEWER_SPKI_BINDINGS_BYTES = 65_536
 
 
@@ -128,10 +129,10 @@ def _load_named_mobile_e2ee_catalog(
     *,
     owner_hash: str,
     primary_key: bytes,
-) -> tuple[dict[str, bytes], set[str], dict[str, str], dict[str, bytes]]:
+) -> tuple[dict[str, bytes], set[str], dict[str, str], dict[str, bytes], dict[str, str]]:
     """Load isolated 32-byte E2EE keys for active non-revoked named mobile devices.
 
-    Returns (active_keys_by_ident, all_named_mobile_idents, ident_to_nick, nick_to_key).
+    Returns (active_keys_by_ident, all_named_mobile_idents, ident_to_nick, nick_to_key, nick_to_enrolled_spki).
     Any identifier in all_named_mobile_idents must NEVER fall back to primary_key if its
     isolated vault is missing, tampered, or revoked.
     """
@@ -139,11 +140,12 @@ def _load_named_mobile_e2ee_catalog(
     all_named_idents: set[str] = set()
     ident_to_nick: dict[str, str] = {}
     nick_to_key: dict[str, bytes] = {}
+    nick_to_enrolled_spki: dict[str, str] = {}
     ambiguous_idents: set[str] = set()
     raw_data = getattr(registry, "_data", None)
     named = raw_data.get("named_devices") if isinstance(raw_data, dict) else None
     if not isinstance(named, dict) or not named:
-        return active_keys, all_named_idents, ident_to_nick, nick_to_key
+        return active_keys, all_named_idents, ident_to_nick, nick_to_key, nick_to_enrolled_spki
 
     revoked_spkis = {str(x).strip().lower() for x in getattr(registry, "revoked_spkis", ()) if str(x).strip()}
     expected_oh = str(owner_hash or "").strip().lower()
@@ -218,6 +220,7 @@ def _load_named_mobile_e2ee_catalog(
             continue
         seen_keys.append(dev_key)
         nick_to_key[nick] = dev_key
+        nick_to_enrolled_spki[nick] = expected_spki
         for ident in idents:
             if ident in active_keys and not hmac.compare_digest(active_keys[ident], dev_key):
                 ambiguous_idents.add(ident)
@@ -227,7 +230,7 @@ def _load_named_mobile_e2ee_catalog(
                 active_keys[ident] = dev_key
                 ident_to_nick[ident] = nick
 
-    return active_keys, all_named_idents, ident_to_nick, nick_to_key
+    return active_keys, all_named_idents, ident_to_nick, nick_to_key, nick_to_enrolled_spki
 
 
 def _load_named_mobile_e2ee_keys(
@@ -238,13 +241,36 @@ def _load_named_mobile_e2ee_keys(
     primary_key: bytes,
 ) -> tuple[dict[str, bytes], set[str]]:
     """Load isolated 32-byte E2EE keys for active non-revoked named mobile devices."""
-    active_keys, all_named_idents, _ident_to_nick, _nick_to_key = _load_named_mobile_e2ee_catalog(
+    active_keys, all_named_idents, _ident_to_nick, _nick_to_key, _nick_to_spki = _load_named_mobile_e2ee_catalog(
         secrets_dir,
         registry,
         owner_hash=owner_hash,
         primary_key=primary_key,
     )
     return active_keys, all_named_idents
+
+
+def _extract_primary_mobile_identity(registry: DeviceRegistry) -> tuple[set[str], str]:
+    """Return (primary_mobile_idents, enrolled_spki_sha256) for the active non-revoked primary mobile device."""
+    active_primary = registry.get_active_device("mobile")
+    if not isinstance(active_primary, dict):
+        return set(), ""
+    revoked_spkis = {str(x).strip().lower() for x in getattr(registry, "revoked_spkis", ()) if str(x).strip()}
+    raw_spki = str(active_primary.get("spki_sha256") or "").strip().lower()
+    if not _HEX64_RE.fullmatch(raw_spki) or raw_spki in revoked_spkis:
+        return set(), ""
+    idents: set[str] = {f"spki:{raw_spki}"}
+    nick = str(active_primary.get("nickname") or "").strip().lower()
+    for raw_val in (
+        nick,
+        f"slot:mobile:{nick}" if nick else "",
+        f"mobile:{nick}" if nick else "",
+        str(active_primary.get("device_id") or ""),
+        str(active_primary.get("subslot_device_id") or ""),
+    ):
+        for tok in _normalize_mobile_viewer_aliases(raw_val):
+            idents.add(tok)
+    return idents, raw_spki
 
 
 def _load_stream_viewer_spki_bindings(secrets_dir: Path) -> tuple[dict[str, dict[str, Any]], bool]:
@@ -289,7 +315,7 @@ def _load_stream_viewer_spki_bindings(secrets_dir: Path) -> tuple[dict[str, dict
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return {}, False
-    if not isinstance(doc, dict):
+    if not isinstance(doc, dict) or len(doc) > _MAX_STREAM_VIEWER_SPKI_BINDINGS:
         return {}, False
 
     validated: dict[str, dict[str, Any]] = {}
@@ -301,9 +327,15 @@ def _load_stream_viewer_spki_bindings(secrets_dir: Path) -> tuple[dict[str, dict
         is_primary = rec.get("is_primary")
         raw_nick = rec.get("nickname")
         bound_at_ms = rec.get("bound_at_ms")
+        raw_dev_spki = rec.get("device_spki_sha256", "")
         if not isinstance(is_primary, bool):
             return {}, False
         if not isinstance(raw_nick, str):
+            return {}, False
+        if not isinstance(raw_dev_spki, str):
+            return {}, False
+        clean_dev_spki = raw_dev_spki.strip().lower()
+        if clean_dev_spki and not _HEX64_RE.fullmatch(clean_dev_spki):
             return {}, False
         clean_nick = raw_nick.strip().lower()
         if is_primary:
@@ -312,12 +344,15 @@ def _load_stream_viewer_spki_bindings(secrets_dir: Path) -> tuple[dict[str, dict
         else:
             if not _NAMED_DEVICE_NICK_RE.fullmatch(clean_nick):
                 return {}, False
+            if not _HEX64_RE.fullmatch(clean_dev_spki):
+                return {}, False
         if isinstance(bound_at_ms, bool) or not isinstance(bound_at_ms, int) or bound_at_ms < 0:
             return {}, False
         validated[spki] = {
             "nickname": clean_nick,
             "is_primary": is_primary,
             "bound_at_ms": bound_at_ms,
+            "device_spki_sha256": clean_dev_spki,
         }
     return validated, True
 
@@ -328,7 +363,7 @@ def _save_stream_viewer_spki_bindings(
     *,
     prefer_spki: str = "",
 ) -> dict[str, dict[str, Any]]:
-    """Prune to 64 most-recent entries and atomically write stream_viewer_spki_bindings.json (0600 O_NOFOLLOW)."""
+    """Prune per-device (8) and globally (64) by recency and atomically write stream_viewer_spki_bindings.json (0600 O_NOFOLLOW)."""
     path = secrets_dir / _STREAM_VIEWER_SPKI_BINDINGS_FILE
     if is_link_or_junction(path):
         raise OSError(errno.ELOOP, f"Refusing symlink/junction: {path.name}")
@@ -337,7 +372,16 @@ def _save_stream_viewer_spki_bindings(
         key=lambda item: (int(item[1].get("bound_at_ms", 0)), item[0] == prefer_spki, item[0]),
         reverse=True,
     )
-    pruned = {spki: dict(rec) for spki, rec in ordered[:_MAX_STREAM_VIEWER_SPKI_BINDINGS]}
+    per_device_kept: list[tuple[str, dict[str, Any]]] = []
+    bucket_counts: dict[tuple[bool, str], int] = {}
+    for spki, rec in ordered:
+        bucket = (bool(rec.get("is_primary", False)), str(rec.get("nickname") or "").strip().lower())
+        cnt = bucket_counts.get(bucket, 0)
+        if cnt >= _MAX_STREAM_VIEWER_SPKI_BINDINGS_PER_DEVICE:
+            continue
+        bucket_counts[bucket] = cnt + 1
+        per_device_kept.append((spki, rec))
+    pruned = {spki: dict(rec) for spki, rec in per_device_kept[:_MAX_STREAM_VIEWER_SPKI_BINDINGS]}
     payload = json.dumps(pruned, sort_keys=True, separators=(",", ":")).encode("utf-8")
     atomic_write_regular_file(path, payload, mode=0o600)
     return pruned
@@ -1549,12 +1593,13 @@ class DesktopRelayWsClient:
                     "error_code": "STREAM_CERT_INVALID",
                     "error": epoch_err,
                 }
-            named_keys, all_named_idents, ident_to_nick, _nick_to_key = _load_named_mobile_e2ee_catalog(
+            named_keys, all_named_idents, ident_to_nick, _nick_to_key, nick_to_enrolled_spki = _load_named_mobile_e2ee_catalog(
                 self.daemon.secrets_dir,
                 self.daemon.registry,
                 owner_hash=owner_hash,
                 primary_key=primary_key,
             )
+            _primary_idents, primary_enrolled_spki = _extract_primary_mobile_identity(self.daemon.registry)
 
         raw_priv = _read_private_secret_file(self.daemon.secrets_dir / "owner_signing_key.pem", limit=16_384)
         if raw_priv is None:
@@ -1722,6 +1767,7 @@ class DesktopRelayWsClient:
 
         selected_key: bytes | None = None
         matched_named_nick = ""
+        bound_enrolled_spki = ""
         is_primary = False
         if relay_matched_named or nick_matched_named or is_secondary_mobile_prefix:
             if relay_matched_named and nick_matched_named:
@@ -1746,7 +1792,8 @@ class DesktopRelayWsClient:
             elif nick_matched_named:
                 selected_key = nick_named_key
                 matched_named_nick = nick_named_nick
-            if selected_key is None or not matched_named_nick:
+            bound_enrolled_spki = nick_to_enrolled_spki.get(matched_named_nick, "")
+            if selected_key is None or not matched_named_nick or not _HEX64_RE.fullmatch(bound_enrolled_spki):
                 return {
                     "ok": False,
                     "request_id": req_id,
@@ -1755,6 +1802,7 @@ class DesktopRelayWsClient:
                 }
         else:
             selected_key = primary_key
+            bound_enrolled_spki = primary_enrolled_spki
             is_primary = True
 
         mac_msg = (
@@ -1767,6 +1815,16 @@ class DesktopRelayWsClient:
                 "request_id": req_id,
                 "error_code": "STREAM_CERT_AUTH_MAC_INVALID",
                 "error": "HMAC-SHA256 auth_mac_hex verification failed",
+            }
+
+        with self.daemon._state_lock:
+            _pre_bindings, pre_disk_ok = _load_stream_viewer_spki_bindings(self.daemon.secrets_dir)
+        if not pre_disk_ok:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_BINDING_STORE_UNSAFE",
+                "error": "stream_viewer_spki_bindings.json failed security validation",
             }
 
         try:
@@ -1814,6 +1872,7 @@ class DesktopRelayWsClient:
                 "nickname": matched_named_nick,
                 "is_primary": is_primary,
                 "bound_at_ms": now_ms,
+                "device_spki_sha256": bound_enrolled_spki,
             }
             try:
                 pruned = _save_stream_viewer_spki_bindings(
@@ -1846,12 +1905,13 @@ class DesktopRelayWsClient:
                 str(x).strip().lower() for x in getattr(self.daemon.registry, "revoked_spkis", ()) if str(x).strip()
             }
             viewer_meta = {k: dict(v) for k, v in self.daemon._mirror_viewer_meta.items()}
-            named_keys, all_named_idents, ident_to_nick, nick_to_key = _load_named_mobile_e2ee_catalog(
+            named_keys, all_named_idents, ident_to_nick, nick_to_key, nick_to_enrolled_spki = _load_named_mobile_e2ee_catalog(
                 self.daemon.secrets_dir,
                 self.daemon.registry,
                 owner_hash=owner_hash,
                 primary_key=primary_key,
             )
+            primary_idents, primary_enrolled_spki = _extract_primary_mobile_identity(self.daemon.registry)
             spki_bindings, bindings_ok = _load_stream_viewer_spki_bindings(self.daemon.secrets_dir)
             if bindings_ok:
                 self.daemon._stream_viewer_spki_bindings = dict(spki_bindings)
@@ -1896,9 +1956,18 @@ class DesktopRelayWsClient:
 
             binding = spki_bindings.get(spki_sha) if spki_sha else None
             if binding is not None:
+                bound_dev_spki = str(binding.get("device_spki_sha256") or "").strip().lower()
                 if binding.get("is_primary") is False:
                     bound_nick = str(binding.get("nickname") or "").strip().lower()
-                    if not bound_nick or token_hit_unresolvable_named:
+                    cur_enrolled_spki = nick_to_enrolled_spki.get(bound_nick, "")
+                    if (
+                        not bound_nick
+                        or token_hit_unresolvable_named
+                        or not _HEX64_RE.fullmatch(bound_dev_spki)
+                        or not _HEX64_RE.fullmatch(cur_enrolled_spki)
+                        or cur_enrolled_spki in revoked_spkis
+                        or not hmac.compare_digest(bound_dev_spki, cur_enrolled_spki)
+                    ):
                         continue
                     if matched_token_nicks and matched_token_nicks != {bound_nick}:
                         continue
@@ -1913,6 +1982,11 @@ class DesktopRelayWsClient:
                 else:
                     if token_hit_any_named or is_secondary_prefix:
                         continue
+                    if bound_dev_spki and (
+                        not primary_enrolled_spki
+                        or not hmac.compare_digest(bound_dev_spki, primary_enrolled_spki)
+                    ):
+                        continue
                     resolved[viewer] = primary_key
             elif token_hit_any_named or is_secondary_prefix:
                 if not token_hit_unresolvable_named and len(matched_token_nicks) == 1:
@@ -1920,6 +1994,8 @@ class DesktopRelayWsClient:
                     nk = nick_to_key.get(only_nick)
                     if nk is not None:
                         resolved[viewer] = nk
+            elif all_named_idents and spki_sha and not any(tok in primary_idents for tok in tokens):
+                continue
             else:
                 resolved[viewer] = primary_key
         return resolved
@@ -1974,6 +2050,11 @@ class DesktopRelayWsClient:
                 if isinstance(task_dict, dict):
                     dispatch_msg.update(task_dict)
                     dispatch_msg.pop("_verified_viewer_spki_sha256", None)
+                    for relay_hdr in ("src_nickname", "src_subslot_device_id"):
+                        if relay_hdr in msg:
+                            dispatch_msg[relay_hdr] = msg[relay_hdr]
+                        else:
+                            dispatch_msg.pop(relay_hdr, None)
                 verified = (
                     isinstance(lease_obj, (cc.BatchApprovalLease, cc.CampaignApprovalLease))
                     or env_v3.get("batch_preauthorized") is True
@@ -3291,13 +3372,23 @@ class StandaloneDesktopDaemon:
                             "error_code": "ERR_CONTROL_LOCK_HELD",
                             "error": "Caller SPKI does not match active control writer",
                         }
-                self._mirror_viewers.add(viewer)
                 raw_vspki = step.get("_verified_viewer_spki_sha256")
                 clean_vspki = (
                     raw_vspki.strip().lower()
                     if isinstance(raw_vspki, str) and raw_vspki.strip()
                     else ""
                 )
+                if viewer in self._mirror_viewers:
+                    existing_meta = self._mirror_viewer_meta.get(viewer) or {}
+                    existing_spki = str(existing_meta.get("spki_sha256") or "").strip().lower()
+                    if existing_spki and (not clean_vspki or not hmac.compare_digest(existing_spki, clean_vspki)):
+                        return {
+                            "ok": False,
+                            "cmd": cmd,
+                            "error_code": "ERR_VIEWER_IDENTITY_CONFLICT",
+                            "error": "Caller SPKI conflicts with active viewer session for this viewer_device_id",
+                        }
+                self._mirror_viewers.add(viewer)
                 clean_vsubslot = str(
                     step.get("src_subslot_device_id") or step.get("subslot_device_id") or ""
                 ).strip()
@@ -3344,9 +3435,9 @@ class StandaloneDesktopDaemon:
                     self._mirror_active_writer = None
                     self._mirror_active_writer_spki = None
                 if viewer:
+                    raw_vspki = step.get("_verified_viewer_spki_sha256")
+                    caller_spki = raw_vspki.strip().lower() if isinstance(raw_vspki, str) else ""
                     if self._mirror_active_writer == viewer and self._mirror_active_writer_spki is not None:
-                        raw_vspki = step.get("_verified_viewer_spki_sha256")
-                        caller_spki = raw_vspki.strip().lower() if isinstance(raw_vspki, str) else ""
                         if not caller_spki or not hmac.compare_digest(caller_spki, self._mirror_active_writer_spki):
                             return {
                                 "ok": False,
@@ -3354,6 +3445,15 @@ class StandaloneDesktopDaemon:
                                 "error_code": "ERR_NOT_ACTIVE_CONTROL_WRITER",
                                 "error": "Caller SPKI does not match active control writer",
                             }
+                    existing_meta = self._mirror_viewer_meta.get(viewer) or {}
+                    existing_spki = str(existing_meta.get("spki_sha256") or "").strip().lower()
+                    if existing_spki and caller_spki and not hmac.compare_digest(caller_spki, existing_spki):
+                        return {
+                            "ok": False,
+                            "cmd": cmd,
+                            "error_code": "ERR_VIEWER_IDENTITY_CONFLICT",
+                            "error": "Caller SPKI conflicts with active viewer session for this viewer_device_id",
+                        }
                     self._mirror_viewers.discard(viewer)
                     self._mirror_viewer_meta.pop(viewer, None)
                     if self._mirror_active_writer == viewer:

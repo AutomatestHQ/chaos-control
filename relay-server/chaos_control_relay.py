@@ -8745,7 +8745,7 @@ def _resolve_mobile_authoritative_nickname(
     )
     if is_registered_mobile_ws:
         return str(state._nickname_for_mobile_writer(sender_writer, fallback=ws_nickname) or "").strip()
-    return str(ws_nickname or "").strip()
+    return ""
 
 
 def _resolve_mobile_subslot_for_writer(
