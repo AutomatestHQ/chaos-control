@@ -248,6 +248,18 @@ public final class Pdca3Harness {
         check("[NetworkError]".equals(
                 CaliberAsyncAction.redactErrorCode("deadbeef1234")),
                 "short hex must collapse to [NetworkError]");
+        check("[NetworkError]".equals(
+                CaliberAsyncAction.redactErrorCode("SkLiveAbc12345Error")),
+                "crafted *Error suffix must NOT bypass allowlist");
+        check("[NetworkError]".equals(
+                CaliberAsyncAction.redactErrorCode("Host19216811Exception")),
+                "crafted *Exception suffix must NOT bypass allowlist");
+        check("[HTTP 500]".equals(
+                CaliberAsyncAction.redactErrorCode("HTTP 500 host.internal/upstream")),
+                "HTTP status must truncate trailing host/detail");
+        check("[NetworkError]".equals(
+                CaliberAsyncAction.redactErrorCode("HTTP 500 host.internal/secret")),
+                "HTTP string containing secret keyword collapses to [NetworkError]");
         check("[HTTP 503]".equals(CaliberAsyncAction.redactErrorCode("HTTP 503")), "HTTP 503 allowed");
         check("[USER_TAKEOVER_EPOCH_REVOKED]".equals(
                 CaliberAsyncAction.redactErrorCode("USER_TAKEOVER_EPOCH_REVOKED")), "allowlisted stream code");
@@ -283,6 +295,8 @@ public final class Pdca3Harness {
         check(!lifecycleAct.isInFlight() && lifecycleAct.phase() == CaliberAsyncAction.Phase.IDLE, "detach clears loading");
         check(!lifecycleAct.completeSuccess(p1.token, t0 + 100L, false).accepted, "detached rejects late success");
         check(!lifecycleAct.tryBegin(t0 + 200L, false).accepted, "detached rejects new begins");
+        lifecycleAct.attach();
+        check(lifecycleAct.tryBegin(t0 + 300L, false).accepted, "re-attached accepts new begin");
 
         // 5. Changed-row highlight diff (only changed peers highlighted)
         Map<String, String> prev = new LinkedHashMap<>();
@@ -322,6 +336,15 @@ public final class Pdca3Harness {
         ConnectionSnapshot.PeerView offlineIosPeer = new ConnectionSnapshot.PeerView(
                 "Acme iPhone-C", "iphone", "ios", "mobile", "relay_wss_e2ee",
                 false, false, serverNow - 20L * 60_000L, false, false);
+        ConnectionSnapshot.PeerView disconnectedPeer = new ConnectionSnapshot.PeerView(
+                "Acme Secondary-D", "disc-peer", "android", "mobile", "relay_wss_e2ee",
+                false, true, serverNow - 20L * 60_000L, false, false);
+        ConnectionSnapshot.PeerView briefBlipPeer = new ConnectionSnapshot.PeerView(
+                "Acme Secondary-E", "blip-peer", "android", "mobile", "relay_wss_e2ee",
+                false, false, serverNow - 5_000L, false, false);
+        ConnectionSnapshot.PeerView selfOfflinePeer = new ConnectionSnapshot.PeerView(
+                "Acme Self-F", "self-phone", "android", "mobile", "relay_wss_e2ee",
+                false, false, serverNow - 20L * 60_000L, false, true);
         List<ConnectionSnapshot.PeerView> peersWithSleeper = Arrays.asList(onlinePeer, sleepingPeer);
         check(DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(peersWithSleeper, serverNow),
                 "detects sleeping offline Android peer");
@@ -329,6 +352,12 @@ public final class Pdca3Harness {
                 "online Android peer is not sleeping");
         check(!DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(Collections.singletonList(offlineIosPeer), serverNow),
                 "offline iOS peer must NOT trigger Android OEM Doze hint");
+        check(!DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(Collections.singletonList(disconnectedPeer), serverNow),
+                "user-disconnected peer must NOT trigger Doze hint");
+        check(!DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(Collections.singletonList(briefBlipPeer), serverNow),
+                "5s transient offline blip must NOT trigger Doze hint");
+        check(!DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(Collections.singletonList(selfOfflinePeer), serverNow),
+                "self peer must NOT count as remote sleeping peer");
         check(DozeExemptionPolicy.evaluate(false, false) == DozeExemptionPolicy.Status.NEEDS_EXEMPTION,
                 "unexempted local device -> NEEDS_EXEMPTION");
         check(DozeExemptionPolicy.evaluate(true, true) == DozeExemptionPolicy.Status.PEER_SLEEPING_HINT,
@@ -339,6 +368,8 @@ public final class Pdca3Harness {
                 .contains("OxygenOS"), "OxygenOS OEM hint");
         check(DozeExemptionPolicy.body(DozeExemptionPolicy.Status.NEEDS_EXEMPTION, "Samsung")
                 .contains("OneUI"), "OneUI OEM hint");
+        check(DozeExemptionPolicy.body(DozeExemptionPolicy.Status.NEEDS_EXEMPTION, "Xiaomi")
+                .contains("HyperOS"), "HyperOS OEM hint");
         check("package:org.automatest.chaoscontrol".equals(
                 DozeExemptionPolicy.packageUriString("org.automatest.chaoscontrol")), "package URI");
 
@@ -574,10 +605,17 @@ public final class Pdca3Harness {
         daily_yml = (REPO_ROOT / ".github/workflows/release-daily.yml").read_text(encoding="utf-8")
         dep_yml = (REPO_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8")
 
-        # 1. ci.yml non-cancelling main + isolated Linux/Windows merge-readiness gate
+        # 1. ci.yml non-cancelling main + isolated Linux/Windows merge-readiness gate + persist-credentials: false
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", ci_yml)
         self.assertIn("merge-readiness:", ci_yml)
         self.assertIn("needs: [unittest, verify, hud-proof-wayland, hud-proof-win32]", ci_yml)
+        checkout_count = len(re.findall(r"uses:\s*actions/checkout@", ci_yml))
+        persist_false_count = len(re.findall(r"persist-credentials:\s*false", ci_yml))
+        self.assertEqual(
+            checkout_count,
+            persist_false_count,
+            f"All {checkout_count} checkout steps in ci.yml must set persist-credentials: false (found {persist_false_count})",
+        )
         # Ensure merge-readiness does NOT depend on starved macOS jobs
         mr_block = ci_yml.split("merge-readiness:", 1)[1]
         for mac_job in ("hud-proof-macos", "ios-simulator-contract", "ios-xtool-ipa"):

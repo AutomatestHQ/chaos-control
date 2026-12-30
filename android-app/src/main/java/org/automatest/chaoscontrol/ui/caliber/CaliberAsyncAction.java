@@ -323,6 +323,7 @@ public final class CaliberAsyncAction {
     }
 
     private static final Set<String> SAFE_ERROR_CODES = createSafeErrorCodes();
+    private static final Set<String> SAFE_EXCEPTION_CLASSES = createSafeExceptionClasses();
 
     private static Set<String> createSafeErrorCodes() {
         Set<String> s = new LinkedHashSet<>();
@@ -337,6 +338,31 @@ public final class CaliberAsyncAction {
         s.add("USER_TAKEOVER_EPOCH_REVOKED");
         s.add("E2EEDecryptError");
         s.add("HUD_EXCLUSION_INCOMPLETE");
+        return Collections.unmodifiableSet(s);
+    }
+
+    private static Set<String> createSafeExceptionClasses() {
+        Set<String> s = new LinkedHashSet<>();
+        s.add("SocketTimeoutException");
+        s.add("UnknownHostException");
+        s.add("ConnectException");
+        s.add("SSLHandshakeException");
+        s.add("SSLPeerUnverifiedException");
+        s.add("SSLException");
+        s.add("SocketException");
+        s.add("EOFException");
+        s.add("NoRouteToHostException");
+        s.add("ProtocolException");
+        s.add("MalformedURLException");
+        s.add("IOException");
+        s.add("JSONException");
+        s.add("IllegalStateException");
+        s.add("IllegalArgumentException");
+        s.add("SecurityException");
+        s.add("GeneralSecurityException");
+        s.add("AEADBadTagException");
+        s.add("TimeoutException");
+        s.add("InterruptedException");
         return Collections.unmodifiableSet(s);
     }
 
@@ -390,7 +416,7 @@ public final class CaliberAsyncAction {
         if (SAFE_ERROR_CODES.contains(clean)) {
             return "[" + clean + "]";
         }
-        if (isSafeExceptionClassName(clean)) {
+        if (SAFE_EXCEPTION_CLASSES.contains(clean)) {
             return "[" + clean + "]";
         }
         if (lower.contains("timeout")) {
@@ -416,29 +442,6 @@ public final class CaliberAsyncAction {
 
     private static boolean isAsciiDigit(char c) {
         return c >= '0' && c <= '9';
-    }
-
-    private static boolean isSafeExceptionClassName(String s) {
-        if (s == null || s.length() < 6 || s.length() > 40) {
-            return false;
-        }
-        if (!(s.endsWith("Exception") || s.endsWith("Error"))) {
-            return false;
-        }
-        char first = s.charAt(0);
-        if (first < 'A' || first > 'Z') {
-            return false;
-        }
-        for (int i = 1; i < s.length(); i++) {
-            char c = s.charAt(i);
-            boolean ok = (c >= 'A' && c <= 'Z')
-                    || (c >= 'a' && c <= 'z')
-                    || (c >= '0' && c <= '9');
-            if (!ok) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /** Formats tabular-nums freshness timestamp: "Updated just now" or "Updated HH:MM". */

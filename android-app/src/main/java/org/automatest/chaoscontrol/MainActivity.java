@@ -83,6 +83,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
@@ -111,6 +112,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private final ExecutorService userActionExec = Executors.newSingleThreadExecutor();
     private final AtomicBoolean devicesPollInFlight = new AtomicBoolean(false);
     private final AtomicBoolean selfTestInFlight = new AtomicBoolean(false);
+    private final AtomicLong devicesSnapshotSeq = new AtomicLong(0L);
+    private long lastAppliedSnapshotSeq = 0L;
 
     private final CaliberAsyncAction refreshAction = CaliberAsyncAction.forRefresh();
     private final CaliberAsyncAction connectAction = CaliberAsyncAction.forConnect();
@@ -335,6 +338,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         activityResumed = true;
         mirrorAction.reset();
         connectAction.reset();
+        activeConnectToken = -1L;
         int nightMode = currentSystemNightMode();
         if (nightMode != lastNightMode) {
             lastNightMode = nightMode;
@@ -1485,6 +1489,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 return;
             }
         }
+        final long snapshotSeq = devicesSnapshotSeq.incrementAndGet();
         ExecutorService exec = userInitiated ? userActionExec : deviceApiExec;
         try {
             exec.execute(() -> {
@@ -1494,6 +1499,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     if (status == 200 && resp.optBoolean("ok", false)) {
                         runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed()) return;
+                            if (snapshotSeq < lastAppliedSnapshotSeq) {
+                                if (userInitiated) {
+                                    CaliberAsyncAction.TransitionResult settled = refreshAction.completeSuccess(
+                                            actionToken, System.currentTimeMillis(), isReducedMotionEnabled());
+                                    applyRefreshActionTransition(settled, null);
+                                }
+                                return;
+                            }
+                            lastAppliedSnapshotSeq = snapshotSeq;
                             applyDevicesSnapshotFromJson(resp, userInitiated);
                             if (userInitiated) {
                                 long nowMs = System.currentTimeMillis();
@@ -2128,7 +2142,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 }
                 performCaliberHaptic(mirrorBtn, tr.haptic);
                 applyOpticalLabelSwap(mirrorBtn, tr.displayLabel, tr.tapScale, tr.motionDurationMs);
-                launchLiveScreenMirror(devId, nick, plat, transport);
+                try {
+                    launchLiveScreenMirror(devId, nick, plat, transport);
+                } catch (Throwable t) {
+                    mirrorAction.reset();
+                    mirrorBtn.setText("Mirror & Control");
+                    showCaliberToastBanner(
+                            CaliberAsyncAction.formatErrorBanner("Mirror", CaliberAsyncAction.redactErrorTag(t)),
+                            null);
+                }
             });
 
             actions.addView(mirrorBtn);

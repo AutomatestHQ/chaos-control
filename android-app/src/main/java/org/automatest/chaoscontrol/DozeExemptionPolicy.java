@@ -15,6 +15,7 @@ import java.util.Locale;
 public final class DozeExemptionPolicy {
     public static final int MIN_TOUCH_TARGET_DP = CaliberMotionSpec.ANDROID_FITTS_MIN_DP;
     public static final boolean MID_RUN_POPUP_ALLOWED = false;
+    public static final long SLEEPING_OFFLINE_GRACE_MS = 60_000L;
     public static final String ACTION_REQUEST_EXEMPTION =
             "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS";
     public static final String ACTION_SETTINGS_FALLBACK =
@@ -64,7 +65,7 @@ public final class DozeExemptionPolicy {
                 continue;
             }
             if (!peer.online && !peer.disconnectedByUser && peer.lastSeenMs > 0L) {
-                if (serverTimeMs <= 0L || serverTimeMs >= peer.lastSeenMs) {
+                if (serverTimeMs <= 0L || (serverTimeMs - peer.lastSeenMs) >= SLEEPING_OFFLINE_GRACE_MS) {
                     return true;
                 }
             }

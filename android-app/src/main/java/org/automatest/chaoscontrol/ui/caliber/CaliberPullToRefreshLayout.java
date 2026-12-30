@@ -48,6 +48,7 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
     private int topInsetPx = 0;
     private float startY = 0f;
     private float startX = 0f;
+    private float lastRawDy = 0f;
     private float currentPullPx = 0f;
 
     public CaliberPullToRefreshLayout(Context context) {
@@ -210,6 +211,7 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
             activePointerId = ev.getPointerId(0);
             startX = ev.getX(0);
             startY = ev.getY(0);
+            lastRawDy = 0f;
             return false;
         }
         if (action == MotionEvent.ACTION_MOVE) {
@@ -253,6 +255,7 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
                 return false;
             }
             float rawDy = Math.max(0f, ev.getY(idx) - startY);
+            lastRawDy = rawDy;
             double resisted = CaliberMotionSpec.rubberBandBoundary(rawDy, maxPullDistancePx * 2.0d);
             currentPullPx = (float) Math.min(maxPullDistancePx, Math.max(0.0d, resisted));
             float progress = Math.min(1f, currentPullPx / Math.max(1f, triggerDistancePx));
@@ -301,7 +304,7 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
             if (newIndex < ev.getPointerCount()) {
                 activePointerId = ev.getPointerId(newIndex);
                 startX = ev.getX(newIndex);
-                startY = ev.getY(newIndex);
+                startY = ev.getY(newIndex) - lastRawDy;
             } else {
                 activePointerId = MotionEvent.INVALID_POINTER_ID;
                 trackingDown = false;

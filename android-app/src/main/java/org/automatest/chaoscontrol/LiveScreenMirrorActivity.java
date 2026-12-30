@@ -66,6 +66,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private static final int MAX_DECODE_DIM = 1920;
     private static final long LONG_PRESS_TIMEOUT_MS = 550L;
     private static final long CERT_PROVISION_TIMEOUT_MS = 10_000L;
+    private static final long STREAM_START_TIMEOUT_MS = 10_000L;
+    private static final long RELAY_RETRY_POLL_DELAY_MS = 1_500L;
     private static final float DRAG_SLOP_DP = 10f;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -163,6 +165,25 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
         }
     };
+    private final Runnable streamStartTimeoutRunnable = () -> {
+        if (!isFinishing() && !isDestroyed() && retryAction.isInFlight()) {
+            settleRetryError("SocketTimeoutException");
+            if (lastRenderedBitmap == null) {
+                showCanvasOverlay(
+                        "Stream timed out",
+                        "No live frame arrived from " + targetNickname + " [SocketTimeoutException]. Tap Retry.",
+                        true);
+            }
+            if (statusBannerView != null) {
+                statusBannerView.setText("Stream timed out [SocketTimeoutException]. Tap Retry.");
+            }
+        }
+    };
+    private final Runnable delayedRetryConnectRunnable = () -> {
+        if (!isFinishing() && !isDestroyed() && retryAction.isInFlight()) {
+            ensureCertAndStartStream();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -221,6 +242,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     protected void onStop() {
         uiHandler.removeCallbacks(longPressRunnable);
         uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
         if (pendingRetryResetRunnable != null) {
             uiHandler.removeCallbacks(pendingRetryResetRunnable);
             pendingRetryResetRunnable = null;
@@ -929,17 +952,31 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         }
         e2eeErrorActive = false;
         pendingStreamStart = true;
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
         if (!ChaosRelayService.isRelayConnected()) {
             try {
                 startService(new Intent(this, ChaosRelayService.class)
                         .setAction(ChaosRelayService.ACTION_RETRY_NOW));
             } catch (Throwable ignored) {
             }
+            showCanvasOverlay(
+                    "Reconnecting relay...",
+                    "Waiting for relay reconnection to reach " + targetNickname + ".",
+                    true);
+            if (statusBannerView != null) {
+                statusBannerView.setText("Reconnecting relay...");
+            }
+            uiHandler.postDelayed(delayedRetryConnectRunnable, RELAY_RETRY_POLL_DELAY_MS);
+            uiHandler.postDelayed(streamStartTimeoutRunnable, STREAM_START_TIMEOUT_MS);
+            return;
         }
         ensureCertAndStartStream();
     }
 
     private void settleRetrySuccess() {
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
         if (activeRetryToken <= 0L) {
             return;
         }
@@ -972,6 +1009,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     }
 
     private void resetRetryActionQuietly() {
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
         if (pendingRetryResetRunnable != null) {
             uiHandler.removeCallbacks(pendingRetryResetRunnable);
             pendingRetryResetRunnable = null;
@@ -984,6 +1023,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     }
 
     private void settleRetryError(String rawErr) {
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
         if (activeRetryToken <= 0L) {
             showMirrorToastBanner(
                     CaliberAsyncAction.formatErrorBanner("Stream", CaliberAsyncAction.redactErrorCode(rawErr)));
@@ -1157,6 +1198,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         }
                     }
                 });
+            } else if (retryAction.isInFlight()) {
+                uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+                uiHandler.postDelayed(streamStartTimeoutRunnable, STREAM_START_TIMEOUT_MS);
             }
         } catch (Throwable t) {
             streamingActive = false;
@@ -1307,13 +1351,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     String reason = !certErrCode.isEmpty()
                             ? certErrCode
                             : (!certErr.isEmpty() ? certErr : "STREAM_CERT_REJECTED");
+                    String safeReason = CaliberAsyncAction.redactErrorCode(reason);
                     settleRetryError(reason);
                     showCanvasOverlay(
                             "Stream certificate rejected",
-                            "Certificate provisioning failed (" + reason + "). Tap Retry.",
+                            "Certificate provisioning failed " + safeReason + ". Tap Retry.",
                             true);
                     if (statusBannerView != null) {
-                        statusBannerView.setText("Stream cert error: " + reason);
+                        statusBannerView.setText("Stream cert error " + safeReason);
                     }
                 }
             });
@@ -1410,6 +1455,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                                         bmp.recycle();
                                     }
                                 });
+                            } else {
+                                showE2eeError("Stream frame decode failed.");
                             }
                         } catch (Throwable t) {
                             showE2eeError("Stream E2EE decrypt failed: " + t.getClass().getSimpleName());
@@ -1484,8 +1531,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                             true);
                 }
                 currentFps = 0;
-            } else if (!state.isEmpty() && !e2eeErrorActive) {
-                statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") - tap or drag to control.");
             } else if (!errCode.isEmpty()) {
                 if ("STREAM_CERT_EPOCH_REVOKED".equals(errCode)
                         || "STREAM_CERT_EXPIRED".equals(errCode)
@@ -1493,14 +1538,17 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         || "STREAM_CERT_HOST_MISMATCH".equals(errCode)) {
                     ChaosRelayService.clearStoredPeerStreamCert(this);
                 }
+                String safeErr = CaliberAsyncAction.redactErrorCode(errCode);
                 settleRetryError(errCode);
-                statusBannerView.setText("Stream error: " + errCode);
+                statusBannerView.setText("Stream error " + safeErr);
                 if (lastRenderedBitmap == null) {
                     showCanvasOverlay(
                             "Mirror unavailable",
-                            "Stream error: " + errCode + ". Tap Retry.",
+                            "Stream error " + safeErr + ". Tap Retry.",
                             true);
                 }
+            } else if (!state.isEmpty() && !e2eeErrorActive) {
+                statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") - tap or drag to control.");
             }
 
             String latLabel = latencyFromTimestamp ? (lastLatencyMs + "ms") : "--";
