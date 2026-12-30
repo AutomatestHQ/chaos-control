@@ -1812,6 +1812,7 @@ MOBILE_PHASE0_READONLY_OPS: frozenset[str] = frozenset({
     "ui.wait_idle",
     "ui.wait_ms",
     "ui.wait_tree_settle",
+    "vr.copilot.status",
     "wait_ms",
 })
 
@@ -1897,6 +1898,8 @@ MUTATING_OPS: frozenset[str] = frozenset({
     "ui.type",
     "vault.enter_pin",
     "vault.fill",
+    "vr.copilot.pause",
+    "vr.copilot.rest_sanctuary",
     "workspace.shadow_restore",
 })
 
@@ -1953,6 +1956,9 @@ SHARED_V3_COMMANDS: frozenset[str] = frozenset({
     "ui.wait_idle",
     "ui.wait_ms",
     "ui.wait_tree_settle",
+    "vr.copilot.pause",
+    "vr.copilot.rest_sanctuary",
+    "vr.copilot.status",
     "wait_ms",
 })
 

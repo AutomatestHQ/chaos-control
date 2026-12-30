@@ -2447,6 +2447,7 @@ _FALLBACK_READONLY_OPS: frozenset[str] = frozenset({
     "ui.wait_idle",
     "ui.wait_ms",
     "ui.wait_tree_settle",
+    "vr.copilot.status",
     "wait_ms",
 })
 
@@ -2501,6 +2502,8 @@ _FALLBACK_ALLOWED_MOBILE_V3: frozenset[str] = _FALLBACK_READONLY_OPS | frozenset
     "ui.replace_text",
     "ui.tap",
     "ui.type",
+    "vr.copilot.pause",
+    "vr.copilot.rest_sanctuary",
 })
 
 _FALLBACK_MOBILE_READONLY_OPS: frozenset[str] = _FALLBACK_READONLY_OPS
@@ -2559,6 +2562,8 @@ _FALLBACK_MUTATING_OPS: frozenset[str] = frozenset({
     "ui.type",
     "vault.enter_pin",
     "vault.fill",
+    "vr.copilot.pause",
+    "vr.copilot.rest_sanctuary",
     "workspace.shadow_restore",
 })
 

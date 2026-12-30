@@ -231,6 +231,9 @@ public final class ChaosEnvelopeVerifier {
                     "ui.wait_idle",
                     "ui.wait_ms",
                     "ui.wait_tree_settle",
+                    "vr.copilot.pause",
+                    "vr.copilot.rest_sanctuary",
+                    "vr.copilot.status",
                     "wait_ms"
             ))
     );
@@ -262,6 +265,7 @@ public final class ChaosEnvelopeVerifier {
                     "ui.wait_idle",
                     "ui.wait_ms",
                     "ui.wait_tree_settle",
+                    "vr.copilot.status",
                     "wait_ms"
             ))
     );
@@ -346,6 +350,8 @@ public final class ChaosEnvelopeVerifier {
                     "ui.type",
                     "vault.enter_pin",
                     "vault.fill",
+                    "vr.copilot.pause",
+                    "vr.copilot.rest_sanctuary",
                     "workspace.shadow_restore"
             ))
     );
