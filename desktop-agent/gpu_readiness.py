@@ -279,3 +279,57 @@ def select_ffmpeg_encoder(
         },
         "thermal_state": ready["thermal_state"],
     }
+
+
+def evaluate_workstation_guard_preflight(
+    *,
+    requested_cores: tuple[int, ...] = (0, 1, 2, 3),
+    projected_peak_vram_mib: int = 3800,
+    resident_vram_mib: int = 2400,
+    free_vram_mib: int = 2048,
+    gpu_temp_c: float = 72.0,
+    canary_passed: bool = True,
+    cuda_no_sysmem_fallback: bool = True,
+    op13_healthy: bool = True,
+) -> dict[str, Any]:
+    """Unified workstation admission gate wiring Wave VSK (#352), CMC (#354), STR (#360), and OVM (#361)."""
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    _repo_root = str(_Path(__file__).resolve().parents[1])
+    if _repo_root not in _sys.path:
+        _sys.path.insert(0, _repo_root)
+    from core import byte_cap_media_and_clipboard_guard as _vsk
+    from core import strata_runtime_canary_and_failover_guard as _str_guard
+    from core import vr_cinema_intent_and_gpu_offload_guard as _cmc
+
+    budget = _vsk.validate_shared_workstation_budget(
+        requested_cores,
+        projected_peak_vram_mib,
+    )
+    cinema = _cmc.evaluate_workstation_cinema_offload_budget(
+        resident_vram_mib=resident_vram_mib,
+        gpu_temp_c=gpu_temp_c,
+    )
+    canary = _str_guard.evaluate_startup_canary(
+        canary_passed=canary_passed,
+        cuda_no_sysmem_fallback=cuda_no_sysmem_fallback,
+        used_vram_mib=projected_peak_vram_mib,
+        free_vram_mib=free_vram_mib,
+        op13_healthy=op13_healthy,
+    )
+    return {
+        "ok": bool(budget.allowed and cinema["ok"] and canary.status == "HEALTHY"),
+        "workstation_budget": {
+            "allowed": budget.allowed,
+            "reason": budget.reason,
+            "bounded_affinity_mask": list(budget.bounded_affinity_mask),
+        },
+        "cinema_offload": cinema,
+        "strata_canary": {
+            "status": canary.status,
+            "active_endpoint": canary.active_endpoint,
+            "approvals_required": canary.approvals_required,
+            "reasons": list(canary.reasons),
+        },
+    }

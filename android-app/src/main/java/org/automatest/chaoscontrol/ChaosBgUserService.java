@@ -3446,7 +3446,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private String queryForegroundPackageOnDisplay(int displayId) {
         try {
             return withDisplayWindows(displayId, ChaosBgUserService::findForegroundPackage);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "queryForegroundPackageOnDisplay(" + displayId + ") failed: " + t.getClass().getSimpleName());
             return null;
         }
     }
@@ -3472,7 +3473,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 return Boolean.FALSE;
             });
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "queryHasWindowForPackage(" + displayId + ") failed: " + t.getClass().getSimpleName());
             return null;
         }
     }
