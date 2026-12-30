@@ -41,6 +41,17 @@ _XCTRACE_DEVICE_RE = re.compile(
 _XCTRACE_MAC_HOST_RE = re.compile(
     r"(?i)(?<![a-z])(?:macbook(?:pro|air)?|imac(?:\s*pro)?|mac\s*(?:mini|studio|pro))(?![a-z])"
 )
+_XTOOL_DEVICE_RE = re.compile(
+    r"^.+?\s+\[(usb|network|wifi)\]\s*:\s*([A-Za-z0-9][A-Za-z0-9-]{7,127})$",
+    re.IGNORECASE,
+)
+_XTOOL_AUTH_PII_RE = re.compile(
+    r"(?i)(?:"
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    r"|bearer\s+[^\s'\"<>]+"
+    r"|(?:apple[_-]?id|password|token|cookie|session|auth(?:orization)?)\s*[:=]\s*[^\s,;]+"
+    r")"
+)
 
 
 def validate_wda_port(port: Any) -> int:
@@ -132,8 +143,37 @@ def _parse_xctrace_devices(stdout: str) -> list[dict[str, str]]:
     return out
 
 
+def _redact_xtool_text(raw: str) -> str:
+    """Scrub emails, tokens, and auth credentials from xtool CLI output."""
+    if not raw:
+        return ""
+    return _XTOOL_AUTH_PII_RE.sub("[redacted]", raw)
+
+
+def _parse_xtool_devices(stdout: str) -> list[dict[str, str]]:
+    """Parse `xtool devices --no-wait` lines (`<deviceName> [<usb|network>]: <udid>`) without keeping PII names."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    cleaned_output = _redact_xtool_text(stdout or "")
+    for raw_line in cleaned_output.splitlines():
+        line = raw_line.strip()
+        if not line or len(line) > _MAX_XCTRACE_LINE:
+            continue
+        m = _XTOOL_DEVICE_RE.fullmatch(line)
+        if not m:
+            continue
+        raw_conn = m.group(1).strip().lower()
+        udid = m.group(2).strip()
+        if not _UDID_LINE_RE.fullmatch(udid) or udid in seen:
+            continue
+        seen.add(udid)
+        transport = "usb" if raw_conn == "usb" else "wifi"
+        out.append({"udid": udid, "transport": transport})
+    return out
+
+
 def default_discover_ios_devices(timeout_s: float = DEFAULT_DISCOVERY_TIMEOUT_S) -> list[dict[str, Any]]:
-    """Discover tethered USB/Wi-Fi iOS devices via `idevice_id` or `xcrun` (`shell=False`)."""
+    """Discover tethered USB/Wi-Fi iOS devices via `idevice_id`, `xcrun`, or `xtool` (`shell=False`)."""
     eff_timeout = _validate_timeout(timeout_s, "discovery_timeout_s")
     found: list[dict[str, Any]] = []
 
@@ -170,9 +210,28 @@ def default_discover_ios_devices(timeout_s: float = DEFAULT_DISCOVERY_TIMEOUT_S)
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
+            found.extend(_parse_xctrace_devices(proc.stdout))
+        if found:
+            return found
+
+    xtool_bin = shutil.which("xtool")
+    if xtool_bin:
+        try:
+            proc = subprocess.run(
+                [xtool_bin, "devices", "--no-wait"],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
             return found
         if proc.returncode == 0:
-            found.extend(_parse_xctrace_devices(proc.stdout))
+            found.extend(_parse_xtool_devices(proc.stdout))
     return found
 
 

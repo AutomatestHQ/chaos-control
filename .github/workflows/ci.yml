@@ -133,6 +133,7 @@ jobs:
           python3 scripts/ci/check_caliber_ui_theme.py
           python3 scripts/ci/check_android_stubs_compile.py
           python3 scripts/ci/check_caliber_v21_motion_and_ux_laws.py
+          python3 scripts/ci/check_ios_xtool_package.py
           if [ -f /tmp/android-sdk/platforms/android-35/android.jar ] && [ -d /tmp/shizuku-libs ]; then
             bash android-app/build-apk.sh --verify-only
           elif [ -f /usr/local/lib/android/sdk/platforms/android-35/android.jar ] && [ -d /tmp/shizuku-libs ]; then
@@ -147,7 +148,8 @@ jobs:
         run: |
           bash -n upgrade-desktop.sh
           bash -n android-app/build-apk.sh
-          if command -v shellcheck >/dev/null 2>&1; then shellcheck upgrade-desktop.sh android-app/build-apk.sh; fi
+          bash -n scripts/install_companion_and_mobile.sh
+          if command -v shellcheck >/dev/null 2>&1; then shellcheck upgrade-desktop.sh android-app/build-apk.sh scripts/install_companion_and_mobile.sh; fi
           python3 scripts/codegen/sync_protocol_manifest.py --check
           python3 scripts/ci/verify_desktop_bundle.py --verify-temp
           python3 scripts/ci/verify_desktop_bundle.py --verify-jws
@@ -505,3 +507,90 @@ jobs:
             ios-companion-app/ChaosControlIOS/Transport/ChaosTransportPersistenceContract.swift \
             ios-companion-app/ChaosControlIOS/Bridge/ChaosCompanionBridgeContract.swift
           echo "[PASS] iOS Simulator SDK SwiftUI typecheck passed (CaliberControlKit.swift + ChaosTransportPersistenceContract.swift + ChaosCompanionBridgeContract.swift)."
+
+  ios-xtool-ipa:
+    name: iOS macOS-15 Zero-Secret xtool .ipa Build & Verify (#372)
+    needs: unittest
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (full history for CalVer)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install SHA-256-pinned xtool v1.27.0 (zero Apple secrets)
+        run: |
+          set -euo pipefail
+          XTOOL_VER="1.27.0"
+          XTOOL_SHA256="cdb817bb7cb68dc625c077373ade66ba9e8b19bf42c511d82494a67de12091b3"
+          XTOOL_DIR="$RUNNER_TEMP/xtool-bin"
+          mkdir -p "$XTOOL_DIR"
+          curl -fsSL -o "$XTOOL_DIR/xtool.app.zip" \
+            "https://github.com/xtool-org/xtool/releases/download/${XTOOL_VER}/xtool.app.zip"
+          echo "${XTOOL_SHA256}  $XTOOL_DIR/xtool.app.zip" | shasum -a 256 -c -
+          ditto -xk "$XTOOL_DIR/xtool.app.zip" "$XTOOL_DIR"
+          XTOOL_BIN="$XTOOL_DIR/xtool.app/Contents/Resources/bin/xtool"
+          chmod +x "$XTOOL_BIN"
+          echo "$XTOOL_DIR/xtool.app/Contents/Resources/bin" >> "$GITHUB_PATH"
+          "$XTOOL_BIN" --help | head -n 5
+          "$XTOOL_BIN" devices --help | head -n 15
+
+      - name: Stamp CalVer into Info.xtool.plist, run swift test & build release .ipa
+        id: build_ipa
+        run: |
+          set -euo pipefail
+          META_JSON="$(python3 scripts/release/cc_version.py --stamp-ios-plist ios-app/Support/Info.xtool.plist)"
+          echo "$META_JSON"
+          CALVER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "$META_JSON")"
+          CF_VER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["cf_bundle_version"])' "$META_JSON")"
+          echo "calver=${CALVER}" >> "$GITHUB_OUTPUT"
+          echo "cf_ver=${CF_VER}" >> "$GITHUB_OUTPUT"
+          (
+            cd ios-app
+            swift test
+            xtool dev build -c release --ipa
+          )
+          IPA_SRC="ios-app/xtool/ChaosControlApp.ipa"
+          test -f "$IPA_SRC"
+          OUT_DIR="$RUNNER_TEMP/ios-ipa-out"
+          mkdir -p "$OUT_DIR"
+          IPA_OUT="$OUT_DIR/chaos-control-v${CALVER}-ios-unsigned.ipa"
+          cp "$IPA_SRC" "$IPA_OUT"
+          echo "ipa_path=${IPA_OUT}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=chaos-control-v${CALVER}-ios-unsigned.ipa" >> "$GITHUB_OUTPUT"
+          unzip -l "$IPA_OUT"
+          python3 - "$IPA_OUT" "$CALVER" "$CF_VER" <<'PY'
+          import plistlib, re, sys, zipfile
+
+          ipa_path, expected_ver, expected_cf_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+          with zipfile.ZipFile(ipa_path, "r") as zf:
+              names = set(zf.namelist())
+              assert "Payload/ChaosControlApp.app/Info.plist" in names, f"Missing Info.plist in {sorted(names)[:20]}"
+              assert "Payload/ChaosControlApp.app/ChaosControlApp" in names, f"Missing Mach-O binary in {sorted(names)[:20]}"
+              binary_magic = zf.read("Payload/ChaosControlApp.app/ChaosControlApp")[:4]
+              assert binary_magic in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"), f"Unexpected Mach-O magic: {binary_magic!r}"
+              info = plistlib.loads(zf.read("Payload/ChaosControlApp.app/Info.plist"))
+              assert info.get("DTPlatformName") == "iphoneos", info.get("DTPlatformName")
+              assert info.get("CFBundleIdentifier") == "org.automatest.chaoscontrol", info.get("CFBundleIdentifier")
+              assert info.get("CFBundleShortVersionString") == expected_ver, info.get("CFBundleShortVersionString")
+              assert str(info.get("CFBundleVersion")) == expected_cf_ver, info.get("CFBundleVersion")
+              assert info.get("CFBundleExecutable") == "ChaosControlApp", info.get("CFBundleExecutable")
+              assert info.get("CADisableMinimumFrameDurationOnPhone") is True
+              raw_str = str(info)
+              assert not re.search(r"\$\([^)]+\)", raw_str), f"Unexpanded macro in Info.plist: {raw_str}"
+              print("[PASS] Verified authentic arm64-apple-ios .ipa:", info.get("CFBundleIdentifier"), expected_ver, expected_cf_ver)
+          PY
+
+      - name: Upload verified unsigned CalVer .ipa artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chaos-control-ios-unsigned-ipa
+          path: ${{ steps.build_ipa.outputs.ipa_path }}
+          retention-days: 14

@@ -1,0 +1,9 @@
+.DS_Store
+/.build
+/xtool
+/Packages
+/.swiftpm
+/DerivedData
+xcuserdata/
+*.ipa
+*.app

@@ -47,7 +47,31 @@ Zero-trust, multi-device, zero-popup background automation monorepo (`Automatest
 - **Multi-Device, Desktop & Offline Sealing (`v4.0.0` / Skill `v4.1`):** Non-focus-stealing `desktop.act_background` (`AT-SPI2` / `UIA` / `AXUIElement`), Wayland Portal `0600` `restore_token` + `libei` fallback, `blocked_apps.json`, `ui.drag`, `desktop-agent/guide_hud.py`, `desktop-agent/ios_companion.py`, `shaft-cli` browser ops, `300s` heartbeated leases, 3-tier playbooks, `agent-client/offline_drive_sealer.py` + Drive Queue Bus docs, layered `doctor` taxonomy, secret scrubbing, and `ZeroPcPairingManager` single-instance lock.
 - **Zero-Trust Supply Chain & Reproducible Release Prep:** `relay-server/Dockerfile`, pinned `android-app/shizuku-13.1.5.sha256`, `build-apk.sh --verify-only`, `core/safe_fs.py` (`O_NOFOLLOW | O_NONBLOCK`, `0600` atomic writes), 40-char SHA GitHub Action pinning, and deterministic `scripts/release/build_v4_release_assets.py`.
 
-## Quick Start — Zero-Default Bootstrap
+## Quick Start — Interactive Setup & Signing (Linux / macOS / Windows)
+
+Run one command to interactively install the **Chaos Control** companion server, build/sign your personal Android APK, or sideload the verified CalVer iOS `.ipa` via **`xtool`** (`xtool auth && xtool install <ipa>` — **zero Apple `Xcode.xip` required**!):
+
+**Linux / macOS / WSL2 (single-line deterministic command):**
+
+```bash
+git clone https://github.com/AutomatestHQ/chaos-control.git && cd chaos-control && python3 scripts/install_and_sign.py
+```
+
+**Windows PowerShell (single-line deterministic command):**
+
+```powershell
+git clone https://github.com/AutomatestHQ/chaos-control.git; Set-Location chaos-control; py -3 scripts/install_and_sign.py
+```
+
+> Already inside a cloned repo? Run `python3 scripts/install_and_sign.py` (or `./scripts/install_companion_and_mobile.sh` / `.\scripts\install_companion_and_mobile.ps1`). Supports `[1] Companion Server`, `[2] Signed Android APK`, `[3] Signed iOS IPA`, `[4] Companion + APK`, `[5] All`, plus `--non-interactive` and `--dry-run`.
+
+**Single-line baby-steps agentic prompt (paste into any AI coding agent):**
+
+```text
+Clone https://github.com/AutomatestHQ/chaos-control (or use my current checkout), run `python3 scripts/install_and_sign.py --dry-run --json` first to inspect my OS and missing prerequisites, then guide me step-by-step in plain baby steps—asking ONLY for the minimum missing values (kept strictly in local env vars, never committed)—to install the Chaos Control companion server and build/sign my Android APK or install the SHA-256-verified iOS .ipa via xtool without needing Xcode.xip.
+```
+
+### Advanced Zero-Default Manual CLI Bootstrap
 
 Hardcoded personal relay URLs and device nicknames are removed. Supply your own values explicitly:
 
@@ -99,6 +123,8 @@ See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for Option A (c
 | `security/chaos_crypto.py` | Zero-Trust Crypto Engine (`v2` + `v3`) | `ChaosEnvelope v2/v3`, `BatchApprovalLease`, `CampaignApprovalLease`, slot-aware allowlists, taint wrapping, Zero-PC pairing crypto. |
 | `mcp_server.py` | MCP Gateway | Fail-closed `stdio` (default) or loopback `127.0.0.1` HTTP server exposing Phase 0 read-only tools and signed campaign execution. |
 | `android-app/` | Android Shizuku Agent (`v4.0.3`) | `org.automatest.chaoscontrol` (`versionCode=38`), Caliber v2.0 adaptive/monochrome/status icons, hybrid a11y fallback, Display-0 foreground attach, `OwnerPolicy` + Quick Settings pause epoch revocation, `build-apk.sh --verify-only`, `shizuku-13.1.5.sha256`, unsealed templates. |
+| `ios-app/` | Native `xtool` + SwiftPM iOS App | `org.automatest.chaoscontrol` (`Package.swift`, `xtool.yml`, zero-macro `Support/Info.xtool.plist` with `DTPlatformName=iphoneos`), Caliber v2.1 obsidian-first SwiftUI Tier-1 client (`MAX_APPROVALS = 1`), zero-secret `macos-15` `.ipa` CI builds & `xtool install` sideloading. |
+| `scripts/install_and_sign.py` | Cross-OS Interactive Setup & Signer | Stdlib-only (`+0` deps) Linux/macOS/Windows interactive menu (`[1]..[5]`, `--non-interactive`, `--dry-run`) + `scripts/install_companion_and_mobile.{sh,ps1}` wrappers. |
 | `assets/brand/` & `assets/fonts/caliber-duo/` | Caliber Duo v1.0.0 Assets (`#233`) | Verified `chaos-control-lockup-{light,dark}.svg` (`1077.8x240`, `caliber-v1`), full Caliber Duo v1.0.0 suite (4/4 `.woff2`, 4/4 `.ttf`, `caliber-duo.css` weights `400/500/600/700`, `caliber-duo-font-manifest.json`), and Android `android-app/src/main/res/font/caliber_*.ttf`. |
 | `docs/brand/` | Caliber v2.0 Brand Registry (`caliber-v1`) | Canonical `symbol-primary.svg`, `lockup-light.svg`, `lockup-dark.svg`, `favicon.svg`, `play-store-512.png`, animated `bridge-architecture.svg`, `BRAND.md`, and SHA-256 `brand-manifest.json`. |
 | `desktop-agent/` | Standalone Desktop & iOS Companion (`v4.0.0`) | `chaos_desktop_daemon.py`, `shaft_mcp_client.py` (`ShaftMcpClient`), `shaft_mcp_bridge.py`, `guide_hud.py`, `ios_companion.py`, `install_service.py` (least-privilege Linux/Windows/macOS manifests). |

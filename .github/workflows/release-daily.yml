@@ -19,13 +19,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  daily-release:
-    name: Derive CalVer, Verify Gates & Publish Daily Release
+  daily-release-build:
+    name: Derive CalVer, Verify Gates & Build Linux Tarballs
     if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    permissions:
-      contents: write
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      target_sha: ${{ steps.ver.outputs.target_sha }}
+      cf_bundle_version: ${{ steps.ver.outputs.cf_bundle_version }}
     steps:
       - name: Checkout repository (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,13 +52,15 @@ jobs:
           python3 scripts/release/cc_version.py --verify-release-meta "$STAGE_DIR/RELEASE_META.json" > /dev/null
           VERSION="$(python3 -c 'import json, sys; fh = open(sys.argv[1], encoding="utf-8"); data = json.load(fh); fh.close(); print(data["version"])' "$STAGE_DIR/RELEASE_META.json")"
           TARGET_SHA="$(python3 -c 'import json, sys; fh = open(sys.argv[1], encoding="utf-8"); data = json.load(fh); fh.close(); print(data["commit_sha"])' "$STAGE_DIR/RELEASE_META.json")"
+          CF_VER="$(python3 -c 'import json, sys; fh = open(sys.argv[1], encoding="utf-8"); data = json.load(fh); fh.close(); print(data["android_version_code"])' "$STAGE_DIR/RELEASE_META.json")"
           TAG="v${VERSION}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "cf_bundle_version=${CF_VER}" >> "$GITHUB_OUTPUT"
           echo "stage_dir=${STAGE_DIR}" >> "$GITHUB_OUTPUT"
 
-      - name: Run All 6 ChaosControl CI Gates & Build Release Assets
+      - name: Run ChaosControl CI Gates & Build Release Tarballs
         env:
           CHAOS_CONTROL_DERIVED_VERSION: ${{ steps.ver.outputs.version }}
           STAGE_DIR: ${{ steps.ver.outputs.stage_dir }}
@@ -63,31 +68,143 @@ jobs:
           set -euo pipefail
           python3 scripts/release/bump_version.py --check
           python3 scripts/ci/check_zero_pii.py
+          python3 scripts/ci/check_provider_device_neutrality.py
           python3 scripts/ci/check_single_approval_law.py
           python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py
           python3 scripts/ci/check_manifest_lp_parity.py
+          python3 scripts/ci/check_ios_xtool_package.py
           python3 scripts/ci/verify_desktop_bundle.py --verify-temp
           python3 -m unittest -v tests/test_cc_calver_versioning.py
           python3 scripts/release/build_v4_release_assets.py \
             --output-dir "$STAGE_DIR" \
             --version "$CHAOS_CONTROL_DERIVED_VERSION"
-          (
-            cd "$STAGE_DIR"
-            export LC_ALL=C
-            mapfile -t ASSETS < <(printf '%s\n' *.tar.gz RELEASE_META.json | sort)
-            sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
-            sha256sum -c SHA256SUMS.txt
-          )
 
-      - name: Publish Daily GitHub Release (idempotent)
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: daily-release-linux-assets
+          path: |
+            ${{ steps.ver.outputs.stage_dir }}/*.tar.gz
+            ${{ steps.ver.outputs.stage_dir }}/RELEASE_META.json
+          retention-days: 3
+
+  build-ios-ipa:
+    name: Build Zero-Secret Unsigned iOS .ipa via xtool (macos-15)
+    needs: daily-release-build
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.daily-release-build.outputs.target_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install SHA-256-pinned xtool v1.27.0 (zero Apple secrets)
+        run: |
+          set -euo pipefail
+          XTOOL_VER="1.27.0"
+          XTOOL_SHA256="cdb817bb7cb68dc625c077373ade66ba9e8b19bf42c511d82494a67de12091b3"
+          XTOOL_DIR="$RUNNER_TEMP/xtool-bin"
+          mkdir -p "$XTOOL_DIR"
+          curl -fsSL -o "$XTOOL_DIR/xtool.app.zip" \
+            "https://github.com/xtool-org/xtool/releases/download/${XTOOL_VER}/xtool.app.zip"
+          echo "${XTOOL_SHA256}  $XTOOL_DIR/xtool.app.zip" | shasum -a 256 -c -
+          ditto -xk "$XTOOL_DIR/xtool.app.zip" "$XTOOL_DIR"
+          chmod +x "$XTOOL_DIR/xtool.app/Contents/Resources/bin/xtool"
+          echo "$XTOOL_DIR/xtool.app/Contents/Resources/bin" >> "$GITHUB_PATH"
+
+      - name: Stamp CalVer, run swift test, build & verify unsigned .ipa
+        id: ipa
+        env:
+          CALVER: ${{ needs.daily-release-build.outputs.version }}
+          CF_VER: ${{ needs.daily-release-build.outputs.cf_bundle_version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/cc_version.py \
+            --stamp-ios-plist ios-app/Support/Info.xtool.plist \
+            --version "$CALVER"
+          (
+            cd ios-app
+            swift test
+            xtool dev build -c release --ipa
+          )
+          OUT_DIR="$RUNNER_TEMP/ios-release"
+          mkdir -p "$OUT_DIR"
+          IPA_OUT="$OUT_DIR/chaos-control-v${CALVER}-ios-unsigned.ipa"
+          cp "ios-app/xtool/ChaosControlApp.ipa" "$IPA_OUT"
+          echo "ipa_path=${IPA_OUT}" >> "$GITHUB_OUTPUT"
+          unzip -l "$IPA_OUT"
+          python3 - "$IPA_OUT" "$CALVER" "$CF_VER" <<'PY'
+          import plistlib, re, sys, zipfile
+
+          ipa_path, expected_ver, expected_cf_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+          with zipfile.ZipFile(ipa_path, "r") as zf:
+              names = set(zf.namelist())
+              assert "Payload/ChaosControlApp.app/Info.plist" in names
+              assert "Payload/ChaosControlApp.app/ChaosControlApp" in names
+              binary_magic = zf.read("Payload/ChaosControlApp.app/ChaosControlApp")[:4]
+              assert binary_magic in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"), f"Unexpected Mach-O magic: {binary_magic!r}"
+              info = plistlib.loads(zf.read("Payload/ChaosControlApp.app/Info.plist"))
+              assert info.get("DTPlatformName") == "iphoneos", info.get("DTPlatformName")
+              assert info.get("CFBundleIdentifier") == "org.automatest.chaoscontrol"
+              assert info.get("CFBundleExecutable") == "ChaosControlApp", info.get("CFBundleExecutable")
+              assert info.get("CADisableMinimumFrameDurationOnPhone") is True
+              assert info.get("CFBundleShortVersionString") == expected_ver
+              assert str(info.get("CFBundleVersion")) == expected_cf_ver
+              assert not re.search(r"\$\([^)]+\)", str(info))
+          PY
+
+      - name: Upload verified unsigned .ipa artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: daily-release-ios-ipa
+          path: ${{ steps.ipa.outputs.ipa_path }}
+          retention-days: 3
+
+  publish-release:
+    name: Compute SHA256SUMS.txt & Publish Daily Release
+    needs: [daily-release-build, build-ios-ipa]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: daily-release-linux-assets
+          path: ${{ runner.temp }}/publish-stage
+
+      - name: Download iOS unsigned .ipa asset
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: daily-release-ios-ipa
+          path: ${{ runner.temp }}/publish-stage
+
+      - name: Compute & verify sorted SHA256SUMS.txt and publish GitHub Release (idempotent)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.ver.outputs.tag }}
-          TARGET_SHA: ${{ steps.ver.outputs.target_sha }}
-          STAGE_DIR: ${{ steps.ver.outputs.stage_dir }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.daily-release-build.outputs.tag }}
+          TARGET_SHA: ${{ needs.daily-release-build.outputs.target_sha }}
+          STAGE_DIR: ${{ runner.temp }}/publish-stage
           IS_PRERELEASE: ${{ inputs.prerelease == true }}
         run: |
           set -euo pipefail
+          (
+            cd "$STAGE_DIR"
+            export LC_ALL=C
+            mapfile -t ASSETS < <(printf '%s\n' *.tar.gz *.ipa RELEASE_META.json | sort)
+            sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
           if VIEW_ERR="$(gh release view "$TAG" 2>&1 >/dev/null)"; then
             echo "Release $TAG already exists; skipping duplicate daily publish."
             exit 0
@@ -101,6 +218,6 @@ jobs:
           fi
           gh release create "$TAG" "$STAGE_DIR"/* \
             --target "$TARGET_SHA" \
-            --title "ChaosControl ${TAG}" \
+            --title "Chaos Control ${TAG}" \
             --generate-notes \
             "${EXTRA[@]}"
