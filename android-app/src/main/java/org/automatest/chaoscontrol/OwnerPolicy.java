@@ -446,14 +446,16 @@ final class OwnerPolicy {
         if (raw instanceof Number) {
             if (raw instanceof Float || raw instanceof Double) {
                 double d = ((Number) raw).doubleValue();
-                if (!Double.isFinite(d) || d != Math.rint(d)) {
+                if (!Double.isFinite(d) || d < 0.0 || d > 65535.0 || d != Math.rint(d)) {
                     return -1;
                 }
-                long v = (long) d;
-                return (v >= 0L && v <= 65535L) ? (int) v : -1;
+                return Math.toIntExact(Math.round(d));
             }
             long v = ((Number) raw).longValue();
-            return (v >= 0L && v <= 65535L) ? (int) v : -1;
+            if (v < 0L || v > 65535L) {
+                return -1;
+            }
+            return Math.toIntExact(v);
         }
         if (raw instanceof String) {
             String s = ((String) raw).trim().toLowerCase(Locale.ROOT);
