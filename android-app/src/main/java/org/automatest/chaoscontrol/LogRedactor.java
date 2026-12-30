@@ -50,7 +50,7 @@ public final class LogRedactor {
     );
 
     private static final Pattern KV_SECRET_PATTERN = Pattern.compile(
-            "(?i)(?<![A-Za-z0-9])(authorization|set-cookie|cookie|access_?token|refresh_?token|id_?token|auth_?token|session_?token|relay_?secret|client_?secret|pairing_?secret|private_?key|signing_?key|e2ee_?key|api_?key|secret_?hex|sig_?b64|token|secret|password|passwd|pass|auth|key|android_?id|serial_?no|serialno|serial)([\"']?\\s*[=:]\\s*[\"']?)(?!<redacted>|(?:bearer|basic|token|digest)\\s+<redacted>)([^\"'\\s&,;)\\]}>]+)"
+            "(?i)(?<![A-Za-z0-9])(authorization|set-cookie|cookie|access_?token|refresh_?token|id_?token|auth_?token|session_?token|relay_?secret|client_?secret|pairing_?secret|private_?key|signing_?key|e2ee_?key|api_?key|secret_?hex|sig_?b64|spki_?b64|spki_?sha256|auth_?mac(?:_?hex)?|hmac|token|secret|password|passwd|pass|auth|key|android_?id|serial_?no|serialno|serial)([\"']?\\s*[=:]\\s*[\"']?)(?!<redacted>|(?:bearer|basic|token|digest)\\s+<redacted>)([^\"'\\s&,;)\\]}>]+)"
     );
 
     private static final Pattern JWT_PATTERN = Pattern.compile(

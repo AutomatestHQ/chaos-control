@@ -435,6 +435,47 @@ final class OwnerPolicy {
     }
 
     /**
+     * Parses a stream {@code display_id} value (integer {@code 0}, {@code 1}, ... or canonical
+     * string {@code "display-0"}, {@code "display-1"}, {@code "0"}) into a non-negative integer
+     * display ID, or {@code -1} when absent or invalid (#396).
+     */
+    static int parseStreamDisplayId(Object raw) {
+        if (raw == null) {
+            return -1;
+        }
+        if (raw instanceof Number) {
+            if (raw instanceof Float || raw instanceof Double) {
+                double d = ((Number) raw).doubleValue();
+                if (!Double.isFinite(d) || d != Math.rint(d)) {
+                    return -1;
+                }
+                long v = (long) d;
+                return (v >= 0L && v <= 65535L) ? (int) v : -1;
+            }
+            long v = ((Number) raw).longValue();
+            return (v >= 0L && v <= 65535L) ? (int) v : -1;
+        }
+        if (raw instanceof String) {
+            String s = ((String) raw).trim().toLowerCase(Locale.ROOT);
+            if (s.startsWith("display-")) {
+                s = s.substring("display-".length()).trim();
+            }
+            if (s.isEmpty() || s.length() > 5) {
+                return -1;
+            }
+            for (int i = 0; i < s.length(); i++) {
+                char ch = s.charAt(i);
+                if (ch < '0' || ch > '9') {
+                    return -1;
+                }
+            }
+            int v = Integer.parseInt(s);
+            return (v >= 0 && v <= 65535) ? v : -1;
+        }
+        return -1;
+    }
+
+    /**
      * Exact-match targeting check for incoming stream host control commands (#311).
      * Never uses substring `.contains(...)` matching against SPKI prefixes.
      */

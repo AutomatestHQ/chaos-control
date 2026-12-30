@@ -111,6 +111,39 @@ public final class AuditLogBuffer {
         appendScrubbed(effCat, effLevel, scrubbed, tsMs);
     }
 
+    /**
+     * Formats an exception tag and strictly redacted short cause for Card 4 audit entries (#396),
+     * guaranteeing zero leakage of secrets, tokens, SPKIs, IPs, or raw keys.
+     */
+    public static String formatRedactedThrowable(Throwable t) {
+        if (t == null) {
+            return "UnknownError";
+        }
+        String cls = t.getClass().getSimpleName();
+        if (cls == null || cls.isEmpty()) {
+            cls = "Error";
+        }
+        String rawMsg = t.getMessage();
+        if (rawMsg == null || rawMsg.trim().isEmpty()) {
+            return cls;
+        }
+        String clean = LogRedactor.scrub(rawMsg.replace('\r', ' ').replace('\n', ' ').trim());
+        if (clean.length() > 140) {
+            clean = clean.substring(0, 140) + "...";
+        }
+        return clean.isEmpty() ? cls : (cls + ": " + clean);
+    }
+
+    /**
+     * Records a strictly redacted stream/RPC error event into this audit log buffer (#396).
+     */
+    public synchronized void appendRedactedError(Category category, String contextPrefix, Throwable error, long tsMs) {
+        String prefix = contextPrefix == null ? "Stream error" : LogRedactor.scrub(contextPrefix.trim());
+        String detail = formatRedactedThrowable(error);
+        String msg = prefix.isEmpty() ? detail : (prefix + ": " + detail);
+        append(category == null ? Category.ERRORS : category, Level.ERROR, msg, tsMs);
+    }
+
     private void appendScrubbed(Category category, Level level, String scrubbed, long tsMs) {
         String templateKey = normalizeTemplate(scrubbed);
         Entry incoming = new Entry(tsMs, tsMs, category, level, templateKey, scrubbed, 1);

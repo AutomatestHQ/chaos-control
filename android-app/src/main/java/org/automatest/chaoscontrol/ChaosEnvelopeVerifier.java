@@ -1811,7 +1811,7 @@ public final class ChaosEnvelopeVerifier {
         return VerifierJson.canonicalize(m);
     }
 
-    private static boolean isValidStreamTargetHost(String host) {
+    public static boolean isValidStreamTargetHost(String host) {
         if (host == null || host.isEmpty() || host.length() > 128) {
             return false;
         }
@@ -1822,6 +1822,95 @@ public final class ChaosEnvelopeVerifier {
             }
         }
         return true;
+    }
+
+    private static boolean isRelaySafeStreamTargetHost(String host) {
+        if (!isValidStreamTargetHost(host) || host.length() < 2) {
+            return false;
+        }
+        char first = host.charAt(0);
+        boolean alphaNumFirst = (first >= 'A' && first <= 'Z')
+                || (first >= 'a' && first <= 'z')
+                || (first >= '0' && first <= '9');
+        if (!alphaNumFirst) {
+            return false;
+        }
+        for (int i = 1; i < host.length(); i++) {
+            char ch = host.charAt(i);
+            boolean ok = (ch >= 'A' && ch <= 'Z')
+                    || (ch >= 'a' && ch <= 'z')
+                    || (ch >= '0' && ch <= '9')
+                    || ch == '.' || ch == '_' || ch == ':' || ch == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Resolves a canonical whitespace-free printable ASCII stream target host for PeerStreamCapabilityCert
+     * PoP signing and relay routing (#396).
+     * Prefers valid {@code deviceId}, else valid {@code nickname}, else a sanitized non-whitespace ASCII
+     * fallback (never returning an empty or whitespace-containing string).
+     */
+    public static String resolveCanonicalStreamTargetHost(String deviceId, String nickname) {
+        String cleanDeviceId = deviceId == null ? "" : deviceId.trim();
+        if (isRelaySafeStreamTargetHost(cleanDeviceId)) {
+            return cleanDeviceId;
+        }
+        String cleanNick = nickname == null ? "" : nickname.trim();
+        if (isRelaySafeStreamTargetHost(cleanNick)) {
+            return cleanNick;
+        }
+        String source = !cleanDeviceId.isEmpty() ? cleanDeviceId : cleanNick;
+        if (!source.isEmpty()) {
+            StringBuilder sb = new StringBuilder(Math.min(128, source.length()));
+            boolean lastDash = false;
+            for (int i = 0; i < source.length() && sb.length() < 128; i++) {
+                char ch = source.charAt(i);
+                if (Character.isWhitespace(ch)) {
+                    if (sb.length() > 0 && !lastDash) {
+                        sb.append('-');
+                        lastDash = true;
+                    }
+                } else if ((ch >= 'A' && ch <= 'Z')
+                        || (ch >= 'a' && ch <= 'z')
+                        || (ch >= '0' && ch <= '9')
+                        || ch == '.' || ch == '_' || ch == ':' || ch == '-') {
+                    if (ch == '-') {
+                        if (sb.length() > 0 && !lastDash) {
+                            sb.append('-');
+                            lastDash = true;
+                        }
+                    } else {
+                        sb.append(ch);
+                        lastDash = false;
+                    }
+                }
+            }
+            int end = sb.length();
+            while (end > 0 && sb.charAt(end - 1) == '-') {
+                end--;
+            }
+            String sanitized = sb.substring(0, end);
+            if (!sanitized.isEmpty()) {
+                char first = sanitized.charAt(0);
+                boolean alphaNumFirst = (first >= 'A' && first <= 'Z')
+                        || (first >= 'a' && first <= 'z')
+                        || (first >= '0' && first <= '9');
+                if (!alphaNumFirst) {
+                    sanitized = "h-" + sanitized;
+                }
+                if (sanitized.length() > 128) {
+                    sanitized = sanitized.substring(0, 128);
+                }
+                if (sanitized.length() >= 2 && isValidStreamTargetHost(sanitized)) {
+                    return sanitized;
+                }
+            }
+        }
+        return "remote-host";
     }
 
     public static String verifyPeerStreamAuth(

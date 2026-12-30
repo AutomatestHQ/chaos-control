@@ -3889,7 +3889,12 @@ class RelayState:
         if w is not None and not w.is_closing():
             return w
         key_l = key.lower()
-        mob_nick_key = key_l.split(":", 1)[1].strip() if key_l.startswith("mobile:") else key_l
+        if key_l.startswith("slot:mobile:"):
+            mob_nick_key = key_l.split(":", 2)[2].strip()
+        elif key_l.startswith("mobile:"):
+            mob_nick_key = key_l.split(":", 1)[1].strip()
+        else:
+            mob_nick_key = key_l
         mw = self.mobile_writers.get(mob_nick_key)
         if mw is not None and not mw.is_closing():
             sess = self.mobile_sessions.get(mob_nick_key)
@@ -8873,9 +8878,25 @@ async def _handle_ws_stream_cert_message(
         target_w: asyncio.StreamWriter | None = None
         if target_hint:
             cand = state.resolve_writer_for_device(target_hint)
+            hint_l = target_hint.lower()
+            is_mobile_hint = (
+                _is_mobile_writer(cand)
+                or hint_l == "mobile"
+                or hint_l.startswith("mobile:")
+                or hint_l.startswith("slot:mobile:")
+                or hint_l in state.mobile_sessions
+                or any(
+                    str((peer or {}).get("slot") or "").strip().lower() == "mobile"
+                    and (
+                        pid == target_hint
+                        or str((peer or {}).get("nickname") or "").strip().lower() == hint_l
+                    )
+                    for pid, peer in state.fleet_peers.items()
+                )
+            )
             if _is_desktop_writer(cand):
                 target_w = cand
-            else:
+            elif not is_mobile_hint:
                 return {
                     "type": "stream.cert_response",
                     "ok": False,
@@ -8883,7 +8904,7 @@ async def _handle_ws_stream_cert_message(
                     "error": f"Requested desktop issuer {target_hint!r} is offline",
                     "request_id": req_id,
                 }
-        else:
+        if target_w is None:
             if _is_desktop_writer(state.desktop_writer):
                 target_w = state.desktop_writer
             if target_w is None:
@@ -8968,18 +8989,51 @@ async def _handle_ws_stream_message(
     if not resolved_src:
         resolved_src = str(state.devices[sender_slot].get("device_id") or f"slot:{sender_slot}")
 
+    # Collect strictly server-authoritative aliases owned by this authenticated connection (#396)
+    # so Android peers whose hardware device_id contains whitespace (e.g. "OnePlus CPH2649")
+    # may authenticate and route streams using their whitespace-free relay-bound nickname ("op13").
+    allowed_src_ids: set[str] = {resolved_src}
+    auth_mob_nick = ""
+    if sender_slot == "mobile":
+        auth_mob_nick = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
+        if auth_mob_nick:
+            allowed_src_ids.add(auth_mob_nick)
+            allowed_src_ids.add(f"slot:mobile:{auth_mob_nick}")
+            allowed_src_ids.add(f"mobile:{auth_mob_nick}")
+    elif sender_slot == "desktop":
+        desk_peer = state.fleet_peers.get(resolved_src)
+        desk_nick = str((desk_peer or {}).get("nickname") or "").strip()
+        if not desk_nick and state.desktop_writer is sender_writer:
+            desk_nick = str(state.devices["desktop"].get("nickname") or "").strip()
+        if desk_nick:
+            allowed_src_ids.add(desk_nick)
+            allowed_src_ids.add(f"slot:desktop:{desk_nick}")
+
+    claimed_src_alias = ""
     for id_field in ("src_device_id", "viewer_device_id", "sender_device_id"):
         if id_field in msg and msg[id_field] is not None:
             claimed = str(msg[id_field]).strip()
-            if claimed and claimed != resolved_src:
-                return {
-                    "type": "stream.status",
-                    "ok": False,
-                    "error_code": "ERR_SENDER_IDENTITY_SPOOFED",
-                    "error": f"Payload {id_field} {claimed!r} does not match authenticated identity {resolved_src!r}",
-                }
+            if claimed:
+                if claimed not in allowed_src_ids:
+                    return {
+                        "type": "stream.status",
+                        "ok": False,
+                        "error_code": "ERR_SENDER_IDENTITY_SPOOFED",
+                        "error": f"Payload {id_field} {claimed!r} does not match authenticated identity {resolved_src!r}",
+                    }
+                if claimed_src_alias and claimed != claimed_src_alias:
+                    return {
+                        "type": "stream.status",
+                        "ok": False,
+                        "error_code": "ERR_SENDER_IDENTITY_SPOOFED",
+                        "error": f"Conflicting sender identity fields {claimed_src_alias!r} vs {claimed!r}",
+                    }
+                claimed_src_alias = claimed
 
-    src_id = resolved_src
+    # Preserve exact authenticated alias claimed by sender (backward-compatible for legacy hardware IDs
+    # while letting Android-to-Android clients use their whitespace-free relay-bound nickname, #396).
+    src_id = claimed_src_alias or resolved_src
+
     dst_id = str(msg.get("dst_device_id") or msg.get("host_device_id") or "").strip()
     if mtype == "stream.frame":
         host_id = str(msg.get("host_device_id") or src_id).strip()
@@ -9100,7 +9154,11 @@ async def _handle_ws_stream_message(
         viewer_id = src_id
         is_takeover = bool(msg.get("takeover", False))
         if is_takeover:
-            if src_id not in (host_id, sess["active_writer_device_id"]):
+            if not (
+                host_id in allowed_src_ids
+                or src_id in (host_id, sess["active_writer_device_id"])
+                or sess["active_writer_device_id"] in allowed_src_ids
+            ):
                 return {"type": "stream.status", "ok": False, "error_code": "ERR_TAKEOVER_UNAUTHORIZED"}
             sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
             sess["active_writer_device_id"] = None
@@ -9179,14 +9237,15 @@ async def _handle_ws_stream_message(
         }
 
     if mtype == "stream.frame":
-        # Only the authenticated host_device_id may emit stream.frame for its session.
-        if src_id != host_id:
+        # Only the authenticated host_device_id (or its server-authoritative alias) may emit stream.frame.
+        if src_id != host_id and host_id not in allowed_src_ids:
             return {
                 "type": "stream.status",
                 "ok": False,
                 "error_code": "ERR_NOT_STREAM_HOST",
                 "error": f"Only authenticated host {host_id!r} may emit stream.frame (got {src_id!r})",
             }
+        eff_frame_src = host_id
         flag_sec = bool(msg.get("flag_secure", False))
         viewer_vis = bool(msg.get("viewer_visible", True))
         if flag_sec:
@@ -9205,7 +9264,11 @@ async def _handle_ws_stream_message(
         for rid in recipients:
             tw = state.resolve_writer_for_device(rid)
             if tw is not None and tw is not sender_writer:
-                if await _safe_send_ws_json(state, tw, {**msg, "src_device_id": src_id, "dst_device_id": rid}):
+                if await _safe_send_ws_json(
+                    state,
+                    tw,
+                    {**msg, "src_device_id": eff_frame_src, "host_device_id": eff_frame_src, "dst_device_id": rid},
+                ):
                     routed_to.append(rid)
         return {
             "type": "stream.status",
@@ -9216,13 +9279,30 @@ async def _handle_ws_stream_message(
             "generation_epoch": sess["generation_epoch"],
         }
 
-    # stream.status (supports takeover epoch bump notification from host or active writer)
+    # stream.status (supports takeover epoch bump notification and host->viewer status forwarding)
     if bool(msg.get("takeover", False)):
-        if src_id not in (host_id, sess["active_writer_device_id"]):
+        if not (
+            host_id in allowed_src_ids
+            or src_id in (host_id, sess["active_writer_device_id"])
+            or sess["active_writer_device_id"] in allowed_src_ids
+        ):
             return {"type": "stream.status", "ok": False, "error_code": "ERR_TAKEOVER_UNAUTHORIZED"}
         sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
         sess["active_writer_device_id"] = None
         sess["updated_at_ms"] = now_ms
+    if (
+        (src_id == host_id or host_id in allowed_src_ids)
+        and dst_id
+        and dst_id != host_id
+        and (dst_id in sess["viewers"] or dst_id == sess["active_writer_device_id"] or isinstance(msg.get("payload"), dict))
+    ):
+        tw = state.resolve_writer_for_device(dst_id)
+        if tw is not None and tw is not sender_writer:
+            await _safe_send_ws_json(
+                state,
+                tw,
+                {**msg, "type": "stream.status", "src_device_id": host_id, "host_device_id": host_id, "dst_device_id": dst_id},
+            )
     return {"type": "stream.status", "ok": True, **dict(sess)}
 
 
