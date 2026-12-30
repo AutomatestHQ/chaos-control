@@ -20,7 +20,13 @@ from typing import Any
 
 from security import chaos_crypto as cc
 
-from .device_registry import DeviceRegistry, VALID_DEVICE_PROFILES, resolve_device_profile
+from .device_registry import (
+    DEFAULT_SLOT_ALIASES,
+    DeviceRegistry,
+    VALID_DEVICE_PROFILES,
+    VALID_SLOTS,
+    resolve_device_profile,
+)
 
 DEFAULT_HEARTBEAT_TTL_MS = 300_000
 
@@ -236,10 +242,78 @@ def _infer_required_slot(
     return slot
 
 
+def _norm_target_token(value: str) -> str:
+    return " ".join((value or "").strip().lower().split())
+
+
+def _resolve_explicit_target(
+    registry: DeviceRegistry,
+    active: list[dict[str, Any]],
+    explicit_target: str,
+    *,
+    app_key: str,
+) -> dict[str, Any]:
+    clean_target = _norm_target_token(explicit_target)
+
+    # Bare slot names (`mobile`, `desktop`) are ambiguous when 2+ devices occupy that slot.
+    if clean_target in VALID_SLOTS:
+        slot_devs = registry.list_active_devices_for_slot(clean_target)
+        if not slot_devs:
+            raise DeviceNotEnrolledError(explicit_target)
+        if len(slot_devs) > 1:
+            raise AmbiguousDeviceTargetError(
+                [str(d["nickname"]) for d in slot_devs],
+                app_or_domain=app_key,
+            )
+        return slot_devs[0]
+
+    # Exact nickname match (case-insensitive) always routes deterministically (e.g. `phone`, `OnePlus13` -> `oneplus13`).
+    for dev in active:
+        if _norm_target_token(str(dev.get("nickname") or "")) == clean_target:
+            return dev
+
+    # Exact subslot_device_id match.
+    for dev in active:
+        sub_id = str(dev.get("subslot_device_id") or "").strip()
+        if sub_id and _norm_target_token(sub_id) == clean_target:
+            return dev
+
+    # Default slot aliases (e.g. `android`, `my phone`) fail closed when 2+ devices occupy that slot.
+    for slot_name in VALID_SLOTS:
+        default_aliases = {_norm_target_token(a) for a in DEFAULT_SLOT_ALIASES[slot_name]}
+        if clean_target in default_aliases:
+            slot_devs = registry.list_active_devices_for_slot(slot_name)
+            if len(slot_devs) > 1:
+                raise AmbiguousDeviceTargetError(
+                    [str(d["nickname"]) for d in slot_devs],
+                    app_or_domain=app_key,
+                )
+            if len(slot_devs) == 1:
+                return slot_devs[0]
+            raise DeviceNotEnrolledError(explicit_target)
+
+    # Custom alias match across active devices.
+    alias_matches = [
+        dev
+        for dev in active
+        if clean_target in {_norm_target_token(str(a)) for a in (dev.get("aliases") or [])}
+    ]
+    if len(alias_matches) == 1:
+        return alias_matches[0]
+    if len(alias_matches) > 1:
+        raise AmbiguousDeviceTargetError(
+            [str(d["nickname"]) for d in alias_matches],
+            app_or_domain=app_key,
+        )
+    raise DeviceNotEnrolledError(explicit_target)
+
+
 def resolve_target_device(
     registry: DeviceRegistry,
     *,
     target: str | None = None,
+    target_device_id: str | None = None,
+    target_spki_sha256: str | None = None,
     task: dict[str, Any] | None = None,
     app_or_domain: str | None = None,
     capability: str | None = None,
@@ -250,7 +324,7 @@ def resolve_target_device(
 ) -> dict[str, Any]:
     """
     Resolve a target device entry from `registry` using the 3-tier resolution order:
-      Tier 1: Explicit nickname / alias / slot match (+ heartbeat TTL check).
+      Tier 1: Explicit SPKI / device_id / nickname / alias / slot match (+ heartbeat TTL check).
       Tier 2: Capability, command, or Android reverse-DNS package inference.
       Tier 3: Learned `preferred_device_by_app` lookup (or sole enrolled compatible device),
               raising `AmbiguousDeviceTargetError` when multiple candidates qualify and no
@@ -259,18 +333,58 @@ def resolve_target_device(
     curr_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
     active = registry.list_active_devices()
     if not active:
-        raise DeviceNotEnrolledError(target or app_or_domain or "no active devices in registry")
+        raise DeviceNotEnrolledError(target or target_device_id or target_spki_sha256 or app_or_domain or "no active devices in registry")
 
     explicit_target = (
         target
         or (str(task.get("target_nickname") or task.get("target") or "") if isinstance(task, dict) else "")
     ).strip()
+    eff_spki = (
+        target_spki_sha256
+        or (str(task.get("target_device_spki_sha256") or "") if isinstance(task, dict) else "")
+    ).strip().lower()
+    eff_device_id = (
+        target_device_id
+        or (str(task.get("target_device_id") or "") if isinstance(task, dict) else "")
+    ).strip()
+    app_key = _normalize_app_key(task, app_or_domain)
 
-    # Tier 1: Explicit nickname / alias / slot match
-    if explicit_target:
-        matched = registry.get_active_device(explicit_target)
-        if matched is None:
-            raise DeviceNotEnrolledError(explicit_target)
+    # Optional hardware SPKI / device_id selectors
+    id_matched: dict[str, Any] | None = None
+    if eff_spki:
+        id_matched = registry.find_device_by_spki(eff_spki)
+        if id_matched is None:
+            raise DeviceNotEnrolledError(f"spki:{eff_spki[:16]}")
+    if eff_device_id:
+        eff_id_norm = eff_device_id.lower()
+        found_by_id: dict[str, Any] | None = None
+        for dev in active:
+            if str(dev.get("device_id") or "").strip().lower() == eff_id_norm:
+                found_by_id = dev
+                break
+        if found_by_id is None:
+            found_by_id = registry.find_device_by_subslot_id(eff_id_norm)
+        if found_by_id is None:
+            raise DeviceNotEnrolledError(f"device_id:{eff_device_id}")
+        if id_matched is not None and str(id_matched.get("spki_sha256") or "") != str(found_by_id.get("spki_sha256") or ""):
+            raise cc.ChaosSecurityError(
+                "TARGET_DEVICE_MISMATCH",
+                "target_spki_sha256 and target_device_id refer to different devices",
+            )
+        id_matched = found_by_id
+
+    # Tier 1: Explicit nickname / alias / slot match (or SPKI/device_id lookup)
+    if explicit_target or id_matched is not None:
+        if explicit_target:
+            matched = _resolve_explicit_target(registry, active, explicit_target, app_key=app_key)
+            if id_matched is not None and str(id_matched.get("spki_sha256") or "") != str(matched.get("spki_sha256") or ""):
+                raise cc.ChaosSecurityError(
+                    "TARGET_DEVICE_MISMATCH",
+                    f"Explicit target '{matched['nickname']}' does not match requested device_id/SPKI",
+                )
+        else:
+            assert id_matched is not None
+            matched = id_matched
         req_slot, req_profile = _infer_required_slot_and_profile(task, app_or_domain, capability)
         if req_slot is not None and matched["slot"] != req_slot:
             raise cc.ChaosSecurityError(
@@ -290,7 +404,6 @@ def resolve_target_device(
             enforce_heartbeat=enforce_heartbeat,
         )
 
-    app_key = _normalize_app_key(task, app_or_domain)
     prefs = {str(k).strip().lower(): str(v).strip().lower() for k, v in (learned_preferences or {}).items()}
 
     # Tier 2: Capability / profile / command / reverse-DNS package inference

@@ -64,6 +64,8 @@ final class ShizukuBridgeManager {
     private volatile boolean batchLeaseWarm = false;
     private volatile long lastBatchActivityMs = 0L;
     private volatile String relayState = "DISCONNECTED";
+    private volatile String activeTransport = "";
+    private volatile String transportBanner = "";
     private volatile CountDownLatch bindLatch;
     private final Runnable batchWatchdogTask = () -> {
         if (batchLeaseWarm && (System.currentTimeMillis() - lastBatchActivityMs) >= BATCH_LEASE_WATCHDOG_MS) {
@@ -164,9 +166,20 @@ final class ShizukuBridgeManager {
     }
 
     String relayState() { return relayState; }
+    String activeTransport() { return activeTransport; }
+    String transportBanner() { return transportBanner; }
 
     void setRelayState(String state) {
         this.relayState = state;
+        if ("DISCONNECTED".equals(state)) {
+            this.activeTransport = "";
+        }
+        notifyListeners();
+    }
+
+    void setTransportStatus(String transport, String banner) {
+        this.activeTransport = transport == null ? "" : transport.trim();
+        this.transportBanner = banner == null ? "" : banner.trim();
         notifyListeners();
     }
 

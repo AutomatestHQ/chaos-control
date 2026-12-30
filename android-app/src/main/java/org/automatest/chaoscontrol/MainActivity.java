@@ -57,6 +57,8 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -100,6 +102,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private Button releaseScreenBtn;
 
     private TextView relayPill;
+    private TextView transportBannerView;
     private TextView advancedToggleView;
     private LinearLayout advancedSyncedContainer;
     private boolean advancedExpanded = false;
@@ -386,6 +389,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         c2Head.addView(c2Title);
         c2Head.addView(relayPill);
         card2.addView(c2Head);
+
+        transportBannerView = makeText("", 12.5f, false, false);
+        transportBannerView.setVisibility(View.GONE);
+        transportBannerView.setPadding(0, dp(4), 0, dp(4));
+        card2.addView(transportBannerView);
 
         allowMainSwitch = new Switch(this);
         allowMainSwitch.setText("Allow Main Screen (Display 0) control (keep OFF for background-only)");
@@ -890,53 +898,107 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private JSONObject executeRelayRestCall(String method, String endpointPath, JSONObject bodyObj) throws Exception {
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
-        String baseUrl = resolveRelayHttpBaseUrl(cfg.wsUrl());
         String secret = cfg.secretHex();
-        if (baseUrl.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
+        if (!ChaosConfigStore.isValidRelaySecretHex(secret)) {
             throw new IllegalStateException("Relay URL or Pairing Secret not configured");
         }
-        HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + endpointPath).openConnection();
-        try {
-            conn.setRequestMethod(method);
-            conn.setConnectTimeout(5_000);
-            conn.setReadTimeout(5_000);
-            conn.setUseCaches(false);
-            conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT);
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("Authorization", "Bearer " + secret);
-            if (bodyObj != null) {
-                byte[] payloadBytes = bodyObj.toString().getBytes(StandardCharsets.UTF_8);
-                conn.setDoOutput(true);
-                conn.setFixedLengthStreamingMode(payloadBytes.length);
-                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(payloadBytes);
-                }
+        String ownerHash = (SealedConfig.OWNER_SUB_PBKDF2_SHA256 != null
+                && !SealedConfig.OWNER_SUB_PBKDF2_SHA256.contains("REPLACE_WITH_"))
+                ? SealedConfig.OWNER_SUB_PBKDF2_SHA256
+                : "";
+        List<MultiTransportFailover.Candidate> candidates = MultiTransportFailover.buildCandidates(
+                cfg.wsUrl(),
+                cfg.tunnelWsUrl(),
+                cfg.lanWsUrl(),
+                cfg.ccb1Beacon(),
+                cfg.e2eeKeyBytesOrNull(),
+                ownerHash,
+                System.currentTimeMillis());
+        if (candidates.isEmpty()) {
+            throw new IllegalStateException("Relay URL or Pairing Secret not configured");
+        }
+        final boolean isMutatingMethod = !("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method));
+        Exception lastErr = null;
+        for (MultiTransportFailover.Candidate cand : candidates) {
+            String baseUrl = !cand.httpUrl.isEmpty()
+                    ? cand.httpUrl
+                    : resolveRelayHttpBaseUrl(cand.wsUrl);
+            if (baseUrl.isEmpty()) {
+                continue;
             }
-            int code = conn.getResponseCode();
-            InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-            StringBuilder sb = new StringBuilder();
-            if (stream != null) {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        sb.append(line);
+            boolean requestSent = false;
+            HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + endpointPath).openConnection();
+            try {
+                if (conn instanceof HttpsURLConnection) {
+                    boolean requireSealedPin = SealedConfig.SEALED_MODE
+                            && MultiTransportFailover.KIND_RELAY.equals(cand.kind)
+                            && cand.spkiPinSha256.isEmpty();
+                    boolean hasPin = !cand.spkiPinSha256.isEmpty() || requireSealedPin;
+                    if (hasPin || MultiTransportFailover.KIND_TUNNEL.equals(cand.kind)) {
+                        SSLSocketFactory sf = MultiTransportFailover.buildPinnedSslSocketFactory(
+                                cand.spkiPinSha256, requireSealedPin);
+                        ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
                     }
                 }
+                conn.setRequestMethod(method);
+                conn.setConnectTimeout(5_000);
+                conn.setReadTimeout(5_000);
+                conn.setInstanceFollowRedirects(false);
+                conn.setUseCaches(false);
+                conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT);
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("Authorization", "Bearer " + secret);
+                if (bodyObj != null) {
+                    byte[] payloadBytes = bodyObj.toString().getBytes(StandardCharsets.UTF_8);
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(payloadBytes.length);
+                    conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                    try (OutputStream os = conn.getOutputStream()) {
+                        requestSent = true;
+                        os.write(payloadBytes);
+                    }
+                } else {
+                    conn.connect();
+                    requestSent = true;
+                }
+                int code = conn.getResponseCode();
+                InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+                StringBuilder sb = new StringBuilder();
+                if (stream != null) {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            sb.append(line);
+                        }
+                    }
+                }
+                JSONObject parsed = sb.length() > 0 ? new JSONObject(sb.toString()) : new JSONObject();
+                parsed.put("_http_status", code);
+                return parsed;
+            } catch (Exception e) {
+                if (isMutatingMethod && requestSent) {
+                    // UNKNOWN_NO_RETRY: never blindly retry a mutating POST after wire transmission.
+                    throw e;
+                }
+                lastErr = e;
+            } finally {
+                conn.disconnect();
             }
-            JSONObject parsed = sb.length() > 0 ? new JSONObject(sb.toString()) : new JSONObject();
-            parsed.put("_http_status", code);
-            return parsed;
-        } finally {
-            conn.disconnect();
         }
+        if (lastErr != null) {
+            throw lastErr;
+        }
+        throw new IllegalStateException("No reachable relay transport candidate");
     }
 
     private void fetchConnectedDevicesAsync(boolean userInitiated) {
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
-        final String baseUrl = resolveRelayHttpBaseUrl(cfg.wsUrl());
+        final boolean hasTransport = !resolveRelayHttpBaseUrl(cfg.wsUrl()).isEmpty()
+                || !resolveRelayHttpBaseUrl(cfg.tunnelWsUrl()).isEmpty()
+                || !resolveRelayHttpBaseUrl(cfg.lanWsUrl()).isEmpty()
+                || !cfg.ccb1Beacon().isEmpty();
         final String secret = cfg.secretHex();
-        if (baseUrl.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
+        if (!hasTransport || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
             hasServerSnapshot = false;
             renderConnectedDevicesUi();
             return;
@@ -971,40 +1033,163 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         });
     }
 
+    private boolean isSelfMobileSnapshotEntry(JSONObject entry, ChaosConfigStore cfg) {
+        if (entry == null || cfg == null) return false;
+        String mySubslot = cfg.subslotDeviceId().trim();
+        String mySpki = cfg.deviceSpkiSha256().trim().toLowerCase(Locale.ROOT);
+        String myNick = cfg.deviceNickname().trim().toLowerCase(Locale.ROOT);
+
+        String entrySubslot = entry.optString("subslot_device_id", "").trim();
+        String entryDevId = entry.optString("device_id", "").trim();
+        String entrySpki = entry.optString("device_spki_sha256", "").trim().toLowerCase(Locale.ROOT);
+        String entryNick = entry.optString("nickname", "").trim().toLowerCase(Locale.ROOT);
+
+        if (!mySubslot.isEmpty() && (!entrySubslot.isEmpty() || !entryDevId.isEmpty())) {
+            if (mySubslot.equals(entrySubslot) || mySubslot.equals(entryDevId)) {
+                return true;
+            }
+            return false;
+        }
+        if (!mySpki.isEmpty() && !entrySpki.isEmpty()) {
+            return mySpki.equals(entrySpki);
+        }
+        if (!entryNick.isEmpty() && !myNick.isEmpty()) {
+            return myNick.equals(entryNick);
+        }
+        return false;
+    }
+
+    private void addNamedDevicesIntoPeers(
+            Object rawNamed,
+            JSONArray outPeers,
+            java.util.Set<String> seenKeys
+    ) {
+        if (rawNamed instanceof JSONArray) {
+            JSONArray namedArr = (JSONArray) rawNamed;
+            for (int i = 0; i < namedArr.length(); i++) {
+                JSONObject nd = namedArr.optJSONObject(i);
+                appendPeerEntryIfNew(nd, "", outPeers, seenKeys);
+            }
+        } else if (rawNamed instanceof JSONObject) {
+            JSONObject namedMap = (JSONObject) rawNamed;
+            java.util.Iterator<String> keys = namedMap.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                JSONObject nd = namedMap.optJSONObject(key);
+                appendPeerEntryIfNew(nd, key, outPeers, seenKeys);
+            }
+        }
+    }
+
+    private void appendPeerEntryIfNew(
+            JSONObject d,
+            String fallbackNick,
+            JSONArray outPeers,
+            java.util.Set<String> seenKeys
+    ) {
+        if (d == null) return;
+        String slot = d.optString("slot", "mobile").trim();
+        if (slot.isEmpty()) slot = "mobile";
+        String status = d.optString("status", "");
+        String nick = d.optString("nickname", fallbackNick == null ? "" : fallbackNick).trim();
+        boolean paired = "mobile".equals(slot)
+                || d.optBoolean("paired", !"unpaired".equals(status) && !nick.isEmpty());
+        if (!paired) return;
+        String devId = d.optString("device_id", "").trim();
+        if (devId.isEmpty()) devId = nick.isEmpty() ? slot : nick;
+        String dedupKey = devId.isEmpty() ? (slot + ":" + nick.toLowerCase(Locale.ROOT)) : devId;
+        if (!seenKeys.add(dedupKey)) return;
+        try {
+            JSONObject peer = new JSONObject()
+                    .put("device_id", devId)
+                    .put("nickname", nick.isEmpty() ? devId : nick)
+                    .put("platform", d.optString("platform", "desktop".equals(slot) ? "linux" : "android"))
+                    .put("slot", slot)
+                    .put("transport", d.optString("transport", "relay_wss_e2ee"))
+                    .put("online", d.optBoolean("online", false))
+                    .put("disconnected_by_user", d.optBoolean("disconnected_by_user", false));
+            String spki = d.optString("device_spki_sha256", "").trim();
+            if (!spki.isEmpty()) peer.put("device_spki_sha256", spki);
+            String subslot = d.optString("subslot_device_id", "").trim();
+            if (!subslot.isEmpty()) peer.put("subslot_device_id", subslot);
+            outPeers.put(peer);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void applyDevicesSnapshotFromJson(JSONObject resp) {
         JSONArray arr = resp.optJSONArray("devices");
-        if (arr == null) return;
+        Object rawNamed = resp.opt("named_devices");
+        JSONObject fleetObj = resp.optJSONObject("fleet");
+        JSONArray fPeers = fleetObj != null ? fleetObj.optJSONArray("peers") : null;
+        JSONArray fConns = fleetObj != null ? fleetObj.optJSONArray("connections") : null;
+        if (arr == null && rawNamed == null && fPeers == null) return;
+
         hasServerSnapshot = true;
         liveServerTimeMs = resp.optLong("server_time_ms", System.currentTimeMillis());
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
         boolean sawDesktop = false;
+        boolean sawSelfMobile = false;
+        int mobileCount = 0;
+        JSONObject soleMobile = null;
 
-        for (int i = 0; i < arr.length(); i++) {
-            JSONObject d = arr.optJSONObject(i);
+        JSONArray mergedPeers = new JSONArray();
+        java.util.Set<String> seenKeys = new java.util.LinkedHashSet<>();
+        if (fPeers != null) {
+            for (int i = 0; i < fPeers.length(); i++) {
+                appendPeerEntryIfNew(fPeers.optJSONObject(i), "", mergedPeers, seenKeys);
+            }
+        }
+        addNamedDevicesIntoPeers(rawNamed, mergedPeers, seenKeys);
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                appendPeerEntryIfNew(arr.optJSONObject(i), "", mergedPeers, seenKeys);
+            }
+        }
+
+        for (int i = 0; i < mergedPeers.length(); i++) {
+            JSONObject d = mergedPeers.optJSONObject(i);
             if (d == null) continue;
             String slot = d.optString("slot", "");
             if ("mobile".equals(slot)) {
-                String nick = d.optString("nickname", "").trim();
-                if (!nick.isEmpty()) {
-                    liveMobileNickname = nick;
-                    ChaosConfigStore.get(this).setDeviceNickname(nick);
+                mobileCount++;
+                soleMobile = d;
+                if (isSelfMobileSnapshotEntry(d, cfg)) {
+                    sawSelfMobile = true;
+                    String nick = d.optString("nickname", "").trim();
+                    if (!nick.isEmpty()) {
+                        liveMobileNickname = nick;
+                        cfg.setDeviceNickname(nick);
+                    }
+                    liveMobileOnline = d.optBoolean("online", false);
+                    liveMobileDisconnectedByUser = d.optBoolean("disconnected_by_user", false);
                 }
-                liveMobileOnline = d.optBoolean("online", false);
-                liveMobileDisconnectedByUser = d.optBoolean("disconnected_by_user", false);
-            } else if ("desktop".equals(slot)) {
-                String status = d.optString("status", "");
-                boolean paired = d.optBoolean("paired", !"unpaired".equals(status)
-                        && !d.optString("nickname", "").trim().isEmpty());
-                if (paired) {
-                    sawDesktop = true;
-                    liveDesktopPaired = true;
-                    liveDesktopNickname = d.optString("nickname", "desktop").trim();
-                    liveDesktopPlatform = d.optString("platform", "linux").trim();
-                    liveDesktopOnline = d.optBoolean("online", false);
-                    liveDesktopDisconnectedByUser = d.optBoolean("disconnected_by_user", false);
-                    liveDesktopLastSeenMs = d.optLong("last_seen_ms", 0L);
-                }
+            } else if ("desktop".equals(slot) && !sawDesktop) {
+                sawDesktop = true;
+                liveDesktopPaired = true;
+                liveDesktopNickname = d.optString("nickname", "desktop").trim();
+                liveDesktopPlatform = d.optString("platform", "linux").trim();
+                liveDesktopOnline = d.optBoolean("online", false);
+                liveDesktopDisconnectedByUser = d.optBoolean("disconnected_by_user", false);
+                liveDesktopLastSeenMs = d.optLong("last_seen_ms", 0L);
             }
         }
+
+        if (!sawSelfMobile && mobileCount == 1 && soleMobile != null
+                && soleMobile.optString("subslot_device_id", "").trim().isEmpty()
+                && soleMobile.optString("device_spki_sha256", "").trim().isEmpty()) {
+            String nick = soleMobile.optString("nickname", "").trim();
+            if (!nick.isEmpty()) {
+                liveMobileNickname = nick;
+                cfg.setDeviceNickname(nick);
+            }
+            liveMobileOnline = soleMobile.optBoolean("online", false);
+            liveMobileDisconnectedByUser = soleMobile.optBoolean("disconnected_by_user", false);
+        } else if (!sawSelfMobile && mobileCount > 1) {
+            // Multiple mobiles present and none matched local identity: keep local nickname intact.
+            liveMobileNickname = cfg.deviceNickname();
+        }
+
         if (!sawDesktop) {
             liveDesktopPaired = false;
             liveDesktopOnline = false;
@@ -1013,39 +1198,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             liveDesktopPlatform = "";
             liveDesktopLastSeenMs = 0L;
         }
-        JSONObject fleetObj = resp.optJSONObject("fleet");
-        JSONArray fPeers = fleetObj != null ? fleetObj.optJSONArray("peers") : null;
-        JSONArray fConns = fleetObj != null ? fleetObj.optJSONArray("connections") : null;
-        if (fPeers != null && fPeers.length() > 0) {
-            liveFleetPeers = fPeers;
-        } else {
-            JSONArray synthPeers = new JSONArray();
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject d = arr.optJSONObject(i);
-                if (d == null) continue;
-                String slot = d.optString("slot", "").trim();
-                if (!"desktop".equals(slot) && !"mobile".equals(slot)) continue;
-                String status = d.optString("status", "");
-                String nick = d.optString("nickname", "").trim();
-                boolean paired = "mobile".equals(slot)
-                        || d.optBoolean("paired", !"unpaired".equals(status) && !nick.isEmpty());
-                if (!paired) continue;
-                String devId = d.optString("device_id", "").trim();
-                if (devId.isEmpty()) devId = nick.isEmpty() ? slot : nick;
-                try {
-                    synthPeers.put(new JSONObject()
-                            .put("device_id", devId)
-                            .put("nickname", nick.isEmpty() ? devId : nick)
-                            .put("platform", d.optString("platform", "desktop".equals(slot) ? "linux" : "android"))
-                            .put("slot", slot)
-                            .put("transport", d.optString("transport", "relay_wss_e2ee"))
-                            .put("online", d.optBoolean("online", false))
-                            .put("disconnected_by_user", d.optBoolean("disconnected_by_user", false)));
-                } catch (Exception ignored) {
-                }
-            }
-            liveFleetPeers = synthPeers;
-        }
+
+        liveFleetPeers = mergedPeers;
         liveFleetConnections = fConns != null ? fConns : new JSONArray();
         renderConnectedDevicesUi();
     }
@@ -1184,8 +1338,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             nameTv.setTextColor(caliberTokens.textPrimary);
             nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView trPill = makePill(transport.contains("wss") ? "WSS" : "HTTP");
-            stylePill(trPill, transport.contains("wss") ? "WSS" : "HTTP", p.pillWarnBg, p.pillWarnFg, p);
+            String trBadge = transport.toLowerCase(Locale.ROOT).contains("lan")
+                    ? "LAN"
+                    : (transport.toLowerCase(Locale.ROOT).contains("tunnel")
+                            ? "Tunnel"
+                            : (transport.contains("wss") ? "WSS" : "HTTP"));
+            TextView trPill = makePill(trBadge);
+            stylePill(trPill, trBadge, p.pillWarnBg, p.pillWarnFg, p);
 
             TextView stPill = makePill(online && !disc ? "ONLINE" : "OFFLINE");
             stylePill(stPill, online && !disc ? "ONLINE" : "OFFLINE",
@@ -1274,7 +1433,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_DEVICE_ID, deviceId);
         i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_NICKNAME, nickname);
         i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_PLATFORM, platform);
-        i.putExtra(LiveScreenMirrorActivity.EXTRA_TRANSPORT, transport.contains("wss") ? "WSS" : "LAN");
+        String normTransport = transport == null ? "" : transport.toLowerCase(Locale.ROOT);
+        String extraTransport = normTransport.contains("tunnel")
+                ? "TUNNEL"
+                : (normTransport.contains("wss") ? "WSS" : "LAN");
+        i.putExtra(LiveScreenMirrorActivity.EXTRA_TRANSPORT, extraTransport);
         startActivity(i);
     }
 
@@ -1564,7 +1727,25 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
     }
 
+    private boolean isSelfMobileDeviceId(String deviceId, ChaosConfigStore cfg) {
+        if (deviceId == null || deviceId.trim().isEmpty()) {
+            return true;
+        }
+        String cleanId = deviceId.trim();
+        String mySubslot = cfg.subslotDeviceId().trim();
+        String myNick = cfg.deviceNickname().trim().toLowerCase(Locale.ROOT);
+        if (!mySubslot.isEmpty()) {
+            return cleanId.equals(mySubslot) || cleanId.equals("slot:mobile:" + myNick);
+        }
+        if (cleanId.startsWith("slot:mobile:")) {
+            return cleanId.substring("slot:mobile:".length()).trim().toLowerCase(Locale.ROOT).equals(myNick);
+        }
+        return cleanId.equals(myNick);
+    }
+
     private void performDeviceRenameAsync(final String deviceId, final String slot, final String newNickname) {
+        final ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        final boolean isSelfMobile = "mobile".equals(slot) && isSelfMobileDeviceId(deviceId, cfg);
         deviceApiExec.execute(() -> {
             try {
                 JSONObject req = new JSONObject()
@@ -1576,16 +1757,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 JSONObject resp = executeRelayRestCall("POST", "/devices/rename", req);
                 int code = resp.optInt("_http_status", 0);
                 if (code == 200 && resp.optBoolean("ok", false)) {
-                    if ("mobile".equals(slot)) {
-                        ChaosConfigStore.get(this).setDeviceNickname(newNickname);
+                    if (isSelfMobile) {
+                        cfg.setDeviceNickname(newNickname);
                     }
                     ShizukuBridgeManager.get(this).appendLog(
                             "Renamed " + slot + " device to '" + newNickname + "'.");
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed()) return;
-                        if ("mobile".equals(slot)) {
+                        if (isSelfMobile) {
                             liveMobileNickname = newNickname;
-                        } else {
+                        } else if ("desktop".equals(slot)) {
                             liveDesktopNickname = newNickname;
                         }
                         applyDevicesSnapshotFromJson(resp);
@@ -1599,8 +1780,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     });
                 }
             } catch (Throwable t) {
-                if ("mobile".equals(slot)) {
-                    ChaosConfigStore.get(this).setDeviceNickname(newNickname);
+                if (isSelfMobile) {
+                    cfg.setDeviceNickname(newNickname);
                     ShizukuBridgeManager.get(this).appendLog(
                             "Renamed mobile device to '" + newNickname + "'.");
                     runOnUiThread(() -> {
@@ -1611,7 +1792,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 } else {
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed()) return;
-                        Toast.makeText(this, "Relay unreachable: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                        Toast.makeText(this, "Relay unreachable: " + MultiTransportFailover.classifyThrowable(t), Toast.LENGTH_LONG).show();
                     });
                 }
             }
@@ -1638,7 +1819,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             renderConnectedDevicesUi();
             deviceApiExec.execute(() -> {
                 try {
-                    JSONObject req = new JSONObject().put("slot", "mobile").put("action", "disconnect");
+                    JSONObject req = new JSONObject()
+                            .put("slot", "mobile")
+                            .put("target_nickname", nick)
+                            .put("action", "disconnect");
                     JSONObject resp = executeRelayRestCall("POST", "/devices/disconnect", req);
                     if (resp.optInt("_http_status", 0) == 200) {
                         runOnUiThread(() -> {
@@ -1653,7 +1837,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             liveMobileDisconnectedByUser = false;
             deviceApiExec.execute(() -> {
                 try {
-                    JSONObject req = new JSONObject().put("slot", "mobile").put("action", "reconnect");
+                    JSONObject req = new JSONObject()
+                            .put("slot", "mobile")
+                            .put("target_nickname", nick)
+                            .put("action", "reconnect");
                     executeRelayRestCall("POST", "/devices/disconnect", req);
                 } catch (Throwable ignored) {
                 }
@@ -1855,6 +2042,20 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             stylePill(relayPill, rState, p.pillErrBg, p.pillErrFg, p);
             connectToggleBtn.setText("Start Agent Relay");
             stylePrimaryButton(connectToggleBtn, p);
+        }
+        if (transportBannerView != null) {
+            String banner = mgr.transportBanner();
+            if (banner == null || banner.trim().isEmpty()) {
+                banner = cfg.lastTransportBanner();
+            }
+            String safeBanner = MultiTransportFailover.redactSensitive(banner);
+            if (!safeBanner.isEmpty()) {
+                transportBannerView.setText(safeBanner);
+                transportBannerView.setTextColor(CaliberComponentKit.tokens(p.dark).textSecondary);
+                transportBannerView.setVisibility(View.VISIBLE);
+            } else {
+                transportBannerView.setVisibility(View.GONE);
+            }
         }
 
         renderConnectedDevicesUi();

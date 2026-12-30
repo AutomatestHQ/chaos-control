@@ -767,15 +767,23 @@ class EdgeCryptoHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         self._tasks.append(asyncio.create_task(_loop()))
 
-    async def _connect_phone(self, key_bytes: bytes) -> tuple[list[dict[str, Any]], asyncio.StreamWriter]:
+    async def _connect_phone(
+        self,
+        key_bytes: bytes,
+        *,
+        nickname: str | None = None,
+    ) -> tuple[list[dict[str, Any]], asyncio.StreamWriter]:
         cmds: list[dict[str, Any]] = []
-        reader, writer = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, key_bytes=key_bytes)
+        ws_kwargs: dict[str, Any] = {"key_bytes": key_bytes}
+        if nickname is not None:
+            ws_kwargs["nickname"] = nickname
+        reader, writer = await _open_authed_ws("127.0.0.1", self.port, TEST_SECRET, **ws_kwargs)
         self._spawn_phone_echo(reader, writer, cmds)
         await _wait_until(self.state.is_mobile_online)
         return cmds, writer
 
     async def _exercise_endpoint_edge_checks(self, route: str, ws_key: bytes) -> list[dict[str, Any]]:
-        cmds, writer = await self._connect_phone(ws_key)
+        cmds, writer = await self._connect_phone(ws_key, nickname=ENV_V3["target_nickname"])
         try:
             code, body = await asyncio.to_thread(_http_call, "POST", f"{self.base_url}{route}", _clone(ENV_V2))
             self.assertEqual(code, 200)
@@ -816,7 +824,7 @@ class EdgeCryptoHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         *,
         register_lease: bool,
     ) -> list[dict[str, Any]]:
-        cmds, writer = await self._connect_phone(ws_key)
+        cmds, writer = await self._connect_phone(ws_key, nickname=ENV_V3["target_nickname"])
         revoked_csv = f"  {'a' * 64} , {ENV_V3['target_device_spki_sha256'].upper()} , {'B' * 64}  "
         try:
             if register_lease:
@@ -920,7 +928,7 @@ class EdgeCryptoHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
             writer.close()
 
     async def test_drive_task_payload_v3_edge_verification_end_to_end(self) -> None:
-        cmds, writer = await self._connect_phone(b"edge-drv-v3-key!")
+        cmds, writer = await self._connect_phone(b"edge-drv-v3-key!", nickname=ENV_V3["target_nickname"])
         revoked_csv = f"  {'a' * 64} , {ENV_V3['target_device_spki_sha256'].upper()} , {'B' * 64}  "
         try:
             res = await relay._execute_drive_task_payload(self.state, "edge-drive-v3-ok", _clone(ENV_V3))

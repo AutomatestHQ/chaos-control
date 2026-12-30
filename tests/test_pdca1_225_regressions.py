@@ -171,7 +171,8 @@ public final class ReceiverHarness {
     public static void main(String[] args) throws Exception {
         String mode = args[0];
         String sec = "0123456789abcdef0123456789abcdef";
-        check(!PackageReplacedReceiver.shouldRestartRelay("android.intent.action.BOOT_COMPLETED", true, true, true, "wss://r.example.com/ws", sec), "wrong action");
+        check(!PackageReplacedReceiver.shouldRestartRelay("android.intent.action.AIRPLANE_MODE", true, true, true, "wss://r.example.com/ws", sec), "wrong action");
+        check(PackageReplacedReceiver.shouldRestartRelay("android.intent.action.BOOT_COMPLETED", true, true, true, "wss://r.example.com/ws", sec), "boot completed restarts when sealed+enabled");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, false, true, true, "wss://r.example.com/ws", sec), "unsealed");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, false, true, "wss://r.example.com/ws", sec), "invalid seal");
         check(!PackageReplacedReceiver.shouldRestartRelay(Intent.ACTION_MY_PACKAGE_REPLACED, true, true, false, "wss://r.example.com/ws", sec), "pref false");
@@ -275,7 +276,7 @@ public final class ReceiverHarness {
         // Null + wrong action fail closed
         rx.onReceive(null, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
         rx.onReceive(ctx, null);
-        rx.onReceive(ctx, new Intent().setAction("android.intent.action.BOOT_COMPLETED"));
+        rx.onReceive(ctx, new Intent().setAction("android.intent.action.AIRPLANE_MODE"));
         check(ctx.startFgCalls == 0, "null/wrong action must not start service");
 
         rx.onReceive(ctx, new Intent().setAction(Intent.ACTION_MY_PACKAGE_REPLACED));
@@ -363,7 +364,7 @@ public final class ReceiverHarness {
         self.assertIn("cfg.setRelayEnabled(true)", svc_src)
         self.assertIn("ChaosConfigStore.get(this).setRelayEnabled(false);", svc_src)
         self.assertIn("cfg.setRelayEnabled(false)", svc_src)
-        self.assertIn("PackageReplacedReceiver.hasValidRelayConfig(url, secret)", svc_src)
+        self.assertIn("PackageReplacedReceiver.hasValidRelayConfig(", svc_src)
         self.assertNotIn("url.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)", svc_src)
         self.assertIn("ChaosConfigStore.isValidRelayWsUrl(url)", ma_src)
         self.assertNotIn('url.startsWith("wss://")', ma_src)

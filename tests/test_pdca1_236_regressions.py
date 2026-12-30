@@ -80,7 +80,8 @@ class RelayUrlAndIpv6TlsHarnessTests(unittest.TestCase):
         ma_src = (JAVA_DIR / "MainActivity.java").read_text(encoding="utf-8")
         cs_src = (JAVA_DIR / "ChaosConfigStore.java").read_text(encoding="utf-8")
         m_valid = _extract_method(cs_src, "static boolean isValidRelayWsUrl(String wsUrl)")
-        m_build = _extract_method(svc_src, "static String buildRelayWsUrl(")
+        m_build = _extract_method(svc_src, "static String buildRelayWsUrl(String rawUrl, String nickname, boolean sendReconnect)")
+        m_build_subslot = _extract_method(svc_src, "static String buildRelayWsUrl(\n            String rawUrl,")
         m_http = _extract_method(ma_src, "static String resolveRelayHttpBaseUrl(String rawWsUrl)")
         m_keys = re.search(
             r"private static final Set<String> CANONICAL_RELAY_QUERY_KEYS =.*?;",
@@ -89,7 +90,7 @@ class RelayUrlAndIpv6TlsHarnessTests(unittest.TestCase):
         )
         assert m_keys is not None, "CANONICAL_RELAY_QUERY_KEYS not found in ChaosRelayService.java"
         canonical_keys_decl = m_keys.group(0)
-        self.assertIn("buildRelayWsUrl(url, nick, connectParams.sendReconnect)", svc_src)
+        self.assertIn("buildRelayWsUrl(candidate.wsUrl, nick, subslotId, connectParams.sendReconnect)", svc_src)
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -116,6 +117,7 @@ class RelayUrlAndIpv6TlsHarnessTests(unittest.TestCase):
                 "public final class RelayUrlHarness {\n"
                 f"    {canonical_keys_decl}\n"
                 f"    {m_build}\n"
+                f"    {m_build_subslot}\n"
                 f"    {m_http}\n"
                 "    private static void eq(String got, String exp) {\n"
                 '        if (!exp.equals(got)) throw new AssertionError("Expected [" + exp + "] got [" + got + "]");\n'

@@ -813,6 +813,57 @@ def extract_chaos_envelope_v2(obj: Any) -> dict[str, Any] | None:
     return None
 
 
+def _normalize_mobile_nickname(raw: Any, fallback: str = "phone") -> str:
+    cand = str(raw or "").strip().lower()
+    if cand and DEVICE_NICKNAME_RE.fullmatch(cand):
+        return cand
+    fb = str(fallback or "phone").strip().lower()
+    if fb and DEVICE_NICKNAME_RE.fullmatch(fb):
+        return fb
+    return "phone"
+
+
+def _extract_target_mobile(
+    outer: dict[str, Any] | None,
+    env: dict[str, Any] | None = None,
+    edge_meta: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract normalized (target_nickname, target_device_id) from signed envelope/edge/request fields."""
+    raw_nick: Any = None
+    raw_did: Any = None
+    if isinstance(edge_meta, dict) and edge_meta.get("target_nickname"):
+        raw_nick = edge_meta.get("target_nickname")
+    if isinstance(env, dict) and is_chaos_envelope_v3(env):
+        if env.get("target_nickname"):
+            raw_nick = env.get("target_nickname")
+        if env.get("target_device_id"):
+            raw_did = env.get("target_device_id")
+    if isinstance(outer, dict):
+        outer_nick = outer.get("target_nickname")
+        outer_did = outer.get("target_device_id")
+        if outer_nick is not None and str(outer_nick).strip():
+            if raw_nick is not None and str(raw_nick).strip().lower() != str(outer_nick).strip().lower():
+                raise ValueError("Conflicting outer and envelope target_nickname")
+            raw_nick = outer_nick
+        if outer_did is not None and str(outer_did).strip():
+            if raw_did is not None and str(raw_did).strip() != str(outer_did).strip():
+                raise ValueError("Conflicting outer and envelope target_device_id")
+            raw_did = outer_did
+    norm_nick = str(raw_nick).strip().lower() if (raw_nick is not None and str(raw_nick).strip()) else None
+    norm_did = str(raw_did).strip() if (raw_did is not None and str(raw_did).strip()) else None
+    if norm_nick is not None and not DEVICE_NICKNAME_RE.fullmatch(norm_nick):
+        raise ValueError(f"INVALID_TARGET_NICKNAME: invalid target_nickname {norm_nick!r}")
+    return norm_nick, norm_did
+
+
+def _unpack_pending_owner(owner: tuple[Any, ...]) -> tuple[asyncio.StreamWriter | None, str, str]:
+    if len(owner) >= 3:
+        return owner[0], str(owner[1]), str(owner[2])
+    if len(owner) == 2:
+        return owner[0], str(owner[1]), ""
+    return None, "", ""
+
+
 def _resolve_envelope_target_slot(env: dict[str, Any]) -> str:
     if is_chaos_envelope_v3(env):
         raw_slot = env.get("target_slot")
@@ -3257,6 +3308,8 @@ def _normalize_unique_wrapper_keys(doc: dict[str, Any], label: str) -> dict[str,
         "chaos_envelope_v2",
         "chaos_envelope_v3",
         "target_slot",
+        "target_nickname",
+        "target_device_id",
         "phase",
         "timeout_ms",
         "batch_timeout_ms",
@@ -3403,7 +3456,7 @@ class RelayState:
         self.desktop_writer: asyncio.StreamWriter | None = None
         self.phone_meta: dict[str, Any] | None = None
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._pending_owners: dict[str, tuple[asyncio.StreamWriter, str]] = {}
+        self._pending_owners: dict[str, tuple[Any, ...]] = {}
         self._pending_heartbeats: dict[str, int] = {}
         self.write_lock = asyncio.Lock()
         self._writer_locks: weakref.WeakKeyDictionary[asyncio.StreamWriter, asyncio.Lock] = (
@@ -3411,6 +3464,9 @@ class RelayState:
         )
         self.task_lock = asyncio.Lock()
         self.desktop_task_lock = asyncio.Lock()
+        self.mobile_writers: dict[str, asyncio.StreamWriter] = {}
+        self.mobile_sessions: dict[str, dict[str, Any]] = {}
+        self._mobile_disconnect_epoch: dict[str, int] = {}
         self.bg_display_active: bool = False
         self.last_phone_activity: float = 0.0
         self.last_desktop_activity: float = 0.0
@@ -3512,9 +3568,217 @@ class RelayState:
     def set_clock_ms(self, fn: Callable[[], int]) -> None:
         self._clock_ms = fn
 
+    def primary_mobile_nickname(self) -> str:
+        raw = str(self.devices["mobile"].get("nickname") or "phone").strip().lower()
+        return raw if DEVICE_NICKNAME_RE.fullmatch(raw) else "phone"
+
+    def _active_mobile_writer_map(self) -> dict[str, asyncio.StreamWriter]:
+        active: dict[str, asyncio.StreamWriter] = {}
+        seen_writers: set[int] = set()
+        for nick, w in self.mobile_writers.items():
+            if w is None or (hasattr(w, "is_closing") and w.is_closing()):
+                continue
+            sess = self.mobile_sessions.get(nick)
+            if isinstance(sess, dict) and sess.get("disconnected_by_user", False):
+                continue
+            active[nick] = w
+            seen_writers.add(id(w))
+        if (
+            self.phone_writer is not None
+            and not (hasattr(self.phone_writer, "is_closing") and self.phone_writer.is_closing())
+            and not self.devices["mobile"].get("disconnected_by_user", False)
+            and id(self.phone_writer) not in seen_writers
+        ):
+            active[self.primary_mobile_nickname()] = self.phone_writer
+        return active
+
+    def _ensure_mobile_session(self, nick: str, *, primary: bool = False) -> dict[str, Any]:
+        norm_nick = _normalize_mobile_nickname(nick, fallback=self.primary_mobile_nickname())
+        sess = self.mobile_sessions.get(norm_nick)
+        if sess is None:
+            now_ms = self.now_ms()
+            sess = {
+                "nickname": norm_nick,
+                "device_id": "",
+                "subslot_device_id": "",
+                "device_spki_sha256": "",
+                "platform": "android",
+                "device_profile": "",
+                "online": False,
+                "disconnected_by_user": False,
+                "bg_display_active": False,
+                "last_activity": 0.0,
+                "connected_at_ms": now_ms,
+                "last_seen_ms": 0,
+                "disconnect_epoch": int(self._mobile_disconnect_epoch.get(norm_nick, 0) or 0),
+                "takeover_epoch": 1,
+                "task_lock": self.task_lock if primary else asyncio.Lock(),
+                "active_runs": 0,
+                "renamed_on_server": False,
+            }
+            self.mobile_sessions[norm_nick] = sess
+        elif primary:
+            sess["task_lock"] = self.task_lock
+        return sess
+
+    def _nickname_for_mobile_writer(self, writer: asyncio.StreamWriter, fallback: str = "") -> str:
+        for nick, w in self.mobile_writers.items():
+            if w is writer:
+                return nick
+        if self.phone_writer is writer:
+            return self.primary_mobile_nickname()
+        return _normalize_mobile_nickname(fallback, fallback=self.primary_mobile_nickname())
+
+    def resolve_mobile_target(
+        self,
+        *,
+        target_nickname: str | None = None,
+        target_device_id: str | None = None,
+    ) -> tuple[str | None, asyncio.StreamWriter | None, dict[str, Any] | None, str | None, str | None, int]:
+        online_map = self._active_mobile_writer_map()
+        req_nick = str(target_nickname or "").strip().lower()
+        req_dev_id = str(target_device_id or "").strip()
+
+        if req_dev_id and req_dev_id.lower() == "mobile" and not req_nick:
+            req_dev_id = ""
+        elif req_dev_id and req_dev_id.lower().startswith("mobile:") and not req_nick:
+            req_nick = req_dev_id.split(":", 1)[1].strip().lower()
+            req_dev_id = ""
+
+        if req_nick:
+            if req_nick in online_map:
+                w = online_map[req_nick]
+                sess = self.mobile_sessions.get(req_nick)
+                return req_nick, w, sess, None, None, 200
+            if req_nick in self.mobile_sessions:
+                return (
+                    req_nick,
+                    None,
+                    self.mobile_sessions[req_nick],
+                    "TARGET_DEVICE_OFFLINE",
+                    f"Target mobile device '{req_nick}' is offline or disconnected",
+                    503,
+                )
+            if req_nick == self.primary_mobile_nickname():
+                return (
+                    req_nick,
+                    None,
+                    None,
+                    "TARGET_DEVICE_OFFLINE",
+                    PHONE_DISCONNECTED_MSG,
+                    503,
+                )
+            return (
+                req_nick,
+                None,
+                None,
+                "UNKNOWN_DEVICE_TARGET",
+                f"Unknown mobile device target '{req_nick}'",
+                404,
+            )
+
+        if req_dev_id:
+            for nick, sess in self.mobile_sessions.items():
+                if (
+                    str(sess.get("device_id") or "") == req_dev_id
+                    or (sess.get("subslot_device_id") and str(sess.get("subslot_device_id") or "") == req_dev_id)
+                ):
+                    if nick in online_map:
+                        return nick, online_map[nick], sess, None, None, 200
+                    return (
+                        nick,
+                        None,
+                        sess,
+                        "TARGET_DEVICE_OFFLINE",
+                        f"Target mobile device '{nick}' is offline or disconnected",
+                        503,
+                    )
+            prim_nick = self.primary_mobile_nickname()
+            if str(self.devices["mobile"].get("device_id") or "") == req_dev_id:
+                if prim_nick in online_map:
+                    return prim_nick, online_map[prim_nick], self.mobile_sessions.get(prim_nick), None, None, 200
+                return prim_nick, None, self.mobile_sessions.get(prim_nick), "TARGET_DEVICE_OFFLINE", PHONE_DISCONNECTED_MSG, 503
+            return (
+                None,
+                None,
+                None,
+                "UNKNOWN_DEVICE_TARGET",
+                f"Unknown mobile device_id '{req_dev_id}'",
+                404,
+            )
+
+        if len(online_map) == 1:
+            only_nick, only_w = next(iter(online_map.items()))
+            return only_nick, only_w, self.mobile_sessions.get(only_nick), None, None, 200
+        if len(online_map) >= 2:
+            cands = ", ".join(sorted(online_map.keys()))
+            return (
+                None,
+                None,
+                None,
+                "AMBIGUOUS_DEVICE_TARGET",
+                f"Multiple mobile devices online ({cands}); specify target_nickname",
+                409,
+            )
+        return None, None, None, "TARGET_DEVICE_OFFLINE", PHONE_DISCONNECTED_MSG, 503
+
     def is_mobile_online(self) -> bool:
-        mob = self.devices["mobile"]
-        return bool(self.phone_writer is not None and not mob.get("disconnected_by_user", False))
+        return bool(self._active_mobile_writer_map())
+
+    def snapshot_named_mobile_devices(self, now_ms: int | None = None) -> list[dict[str, Any]]:
+        _ = now_ms
+        online_map = self._active_mobile_writer_map()
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for nick in sorted(self.mobile_sessions.keys()):
+            sess = self.mobile_sessions[nick]
+            seen.add(nick)
+            is_up = nick in online_map
+            out.append({
+                "nickname": nick,
+                "device_id": str(sess.get("device_id") or ""),
+                "subslot_device_id": str(sess.get("subslot_device_id") or ""),
+                "platform": str(sess.get("platform") or "android"),
+                "device_profile": str(sess.get("device_profile") or ""),
+                "online": is_up,
+                "ws_connected": is_up,
+                "disconnected_by_user": bool(sess.get("disconnected_by_user", False)),
+                "bg_display_active": bool(sess.get("bg_display_active", False)),
+                "disconnect_epoch": int(sess.get("disconnect_epoch", 0) or 0),
+                "takeover_epoch": int(sess.get("takeover_epoch", 1) or 1),
+                "last_seen_ms": int(sess.get("last_seen_ms", 0) or 0),
+            })
+        prim_nick = self.primary_mobile_nickname()
+        if prim_nick not in seen:
+            mob = self.devices["mobile"]
+            is_up = prim_nick in online_map
+            if is_up or mob.get("device_id") or mob.get("disconnected_by_user") or not out:
+                out.append({
+                    "nickname": prim_nick,
+                    "device_id": str(mob.get("device_id") or ""),
+                    "subslot_device_id": str(mob.get("subslot_device_id") or ""),
+                    "platform": str(mob.get("platform") or "android"),
+                    "device_profile": str(mob.get("device_profile") or ""),
+                    "online": is_up,
+                    "ws_connected": is_up,
+                    "disconnected_by_user": bool(mob.get("disconnected_by_user", False)),
+                    "bg_display_active": bool(self.bg_display_active),
+                    "disconnect_epoch": int(self._disconnect_epoch.get("mobile", 0) or 0),
+                    "takeover_epoch": int(self._takeover_epoch),
+                    "last_seen_ms": int(mob.get("last_seen_ms", 0) or 0),
+                })
+        out.sort(key=lambda d: str(d.get("nickname") or ""))
+        return out
+
+    def _effective_mobile_takeover_epoch(
+        self,
+        target_writer: asyncio.StreamWriter | None,
+        target_sess: dict[str, Any] | None,
+    ) -> int:
+        sess_ep = int(target_sess.get("takeover_epoch", 1) or 1) if isinstance(target_sess, dict) else 1
+        if target_writer is not None and self.phone_writer is not None and target_writer is not self.phone_writer:
+            return sess_ep
+        return max(int(self._takeover_epoch), sess_ep)
 
     def is_desktop_ws_online(self) -> bool:
         desk = self.devices["desktop"]
@@ -3607,6 +3871,18 @@ class RelayState:
         w = self.fleet_writers.get(key)
         if w is not None and not w.is_closing():
             return w
+        key_l = key.lower()
+        mob_nick_key = key_l.split(":", 1)[1].strip() if key_l.startswith("mobile:") else key_l
+        mw = self.mobile_writers.get(mob_nick_key)
+        if mw is not None and not mw.is_closing():
+            sess = self.mobile_sessions.get(mob_nick_key)
+            if not (isinstance(sess, dict) and sess.get("disconnected_by_user", False)):
+                return mw
+        for mnick, msess in self.mobile_sessions.items():
+            if str(msess.get("device_id") or "") == key:
+                mw2 = self.mobile_writers.get(mnick)
+                if mw2 is not None and not mw2.is_closing() and not msess.get("disconnected_by_user", False):
+                    return mw2
         if key == "mobile" or (self.devices["mobile"].get("device_id") and key == self.devices["mobile"].get("device_id")):
             return self.phone_writer
         if key == "desktop" or (self.devices["desktop"].get("device_id") and key == self.devices["desktop"].get("device_id")):
@@ -3674,6 +3950,30 @@ class RelayState:
             })
             peers_by_id[did] = merged
 
+        for mnick, msess in sorted(self.mobile_sessions.items()):
+            mdid = str(msess.get("device_id") or "").strip() or f"slot:mobile:{mnick}"
+            mw = self.mobile_writers.get(mnick)
+            m_up = bool(mw is not None and not mw.is_closing() and not msess.get("disconnected_by_user", False))
+            m_disc = bool(msess.get("disconnected_by_user", False))
+            merged = dict(peers_by_id.get(mdid, {}))
+            merged.update({
+                "device_id": mdid,
+                "slot": "mobile",
+                "nickname": mnick,
+                "platform": str(msess.get("platform") or merged.get("platform") or "android"),
+                "form_factor": "mobile",
+                "paired": True,
+                "online": m_up,
+                "ws_connected": m_up,
+                "status": "online" if m_up else ("disconnected" if m_disc else "offline"),
+                "transport": "relay_wss_e2ee" if m_up else "relay_http",
+                "last_seen_ms": max(int(msess.get("last_seen_ms", 0) or 0), int(merged.get("last_seen_ms", 0) or 0)),
+                "disconnected_by_user": m_disc,
+                "capabilities": list(merged.get("capabilities") or DEFAULT_MOBILE_CAPABILITIES),
+                "spki_sha256": str(msess.get("device_spki_sha256") or merged.get("spki_sha256") or ""),
+            })
+            peers_by_id[mdid] = merged
+
         conns = [dict(self.fleet_connections[k]) for k in sorted(self.fleet_connections.keys())]
         return {
             "schema": "chaos-fleet-registry/v4",
@@ -3689,12 +3989,34 @@ class RelayState:
         with self._state_seq_lock:
             self._state_save_seq += 1
             seq = self._state_save_seq
+            saved_mobile_sessions: dict[str, dict[str, Any]] = {}
+            for mnick, msess in self.mobile_sessions.items():
+                if not isinstance(msess, dict):
+                    continue
+                saved_mobile_sessions[mnick] = {
+                    "nickname": str(msess.get("nickname") or mnick),
+                    "device_id": str(msess.get("device_id") or "")[:128],
+                    "subslot_device_id": str(msess.get("subslot_device_id") or "")[:128],
+                    "device_spki_sha256": str(msess.get("device_spki_sha256") or "")[:64],
+                    "platform": str(msess.get("platform") or "android")[:32],
+                    "device_profile": str(msess.get("device_profile") or "")[:64],
+                    "disconnected_by_user": bool(msess.get("disconnected_by_user", False)),
+                    "renamed_on_server": bool(msess.get("renamed_on_server", False)),
+                    "last_seen_ms": int(msess.get("last_seen_ms") or 0),
+                    "connected_at_ms": int(msess.get("connected_at_ms") or 0),
+                    "disconnect_epoch": int(msess.get("disconnect_epoch") or 0),
+                    "takeover_epoch": max(1, int(msess.get("takeover_epoch") or 1)),
+                }
             doc = {
                 "schema": "chaos-relay-devices-state/v1.3",
                 "updated_at_ms": self.now_ms(),
                 "devices": self.devices if devices_override is None else devices_override,
                 "fleet_peers": self.fleet_peers,
                 "fleet_connections": self.fleet_connections,
+                "mobile_sessions": saved_mobile_sessions,
+                "mobile_disconnect_epoch": {
+                    str(k): int(v) for k, v in self._mobile_disconnect_epoch.items() if isinstance(k, str) and k
+                },
             }
             raw = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
             return seq, raw
@@ -3799,6 +4121,37 @@ class RelayState:
                 for cid, cval in saved_conns.items():
                     if isinstance(cid, str) and cid and isinstance(cval, dict):
                         self.fleet_connections[cid] = dict(cval)
+            saved_m_epochs = doc.get("mobile_disconnect_epoch")
+            if isinstance(saved_m_epochs, dict):
+                for mnick, mepoch in saved_m_epochs.items():
+                    if isinstance(mnick, str) and DEVICE_NICKNAME_RE.fullmatch(mnick.strip().lower()):
+                        self._mobile_disconnect_epoch[mnick.strip().lower()] = max(0, int(mepoch or 0))
+            saved_m_sessions = doc.get("mobile_sessions")
+            if isinstance(saved_m_sessions, dict):
+                prim_nick = self.primary_mobile_nickname()
+                for mnick, msess in saved_m_sessions.items():
+                    if not isinstance(mnick, str) or not isinstance(msess, dict):
+                        continue
+                    norm_m = mnick.strip().lower()
+                    if not DEVICE_NICKNAME_RE.fullmatch(norm_m):
+                        continue
+                    restored = self._ensure_mobile_session(norm_m, primary=(norm_m == prim_nick))
+                    restored["device_id"] = str(msess.get("device_id") or "")[:128]
+                    restored["subslot_device_id"] = str(msess.get("subslot_device_id") or "")[:128]
+                    restored["device_spki_sha256"] = str(msess.get("device_spki_sha256") or "")[:64]
+                    plat_m = str(msess.get("platform") or "android").strip().lower()
+                    restored["platform"] = plat_m if plat_m in VALID_MOBILE_PLATFORMS else "android"
+                    restored["device_profile"] = str(msess.get("device_profile") or "")[:64]
+                    restored["online"] = False
+                    restored["bg_display_active"] = False
+                    restored["disconnected_by_user"] = bool(msess.get("disconnected_by_user", False))
+                    restored["renamed_on_server"] = bool(msess.get("renamed_on_server", False))
+                    restored["last_seen_ms"] = int(msess.get("last_seen_ms") or 0)
+                    restored["connected_at_ms"] = int(msess.get("connected_at_ms") or 0)
+                    d_ep = max(int(msess.get("disconnect_epoch") or 0), int(self._mobile_disconnect_epoch.get(norm_m, 0) or 0))
+                    restored["disconnect_epoch"] = d_ep
+                    self._mobile_disconnect_epoch[norm_m] = d_ep
+                    restored["takeover_epoch"] = max(1, int(msess.get("takeover_epoch") or 1))
         except Exception as exc:
             print(f"[devices_state] load warning: {exc}", file=sys.stderr, flush=True)
 
@@ -3925,8 +4278,8 @@ async def _send_ws_frame_locked(
 def _fail_pending_for_writer(state: RelayState, writer: asyncio.StreamWriter, error_msg: str) -> None:
     req_ids = [
         req_id
-        for req_id, (owner_writer, _slot) in list(state._pending_owners.items())
-        if owner_writer is writer
+        for req_id, owner in list(state._pending_owners.items())
+        if _unpack_pending_owner(owner)[0] is writer
     ]
     for req_id in req_ids:
         state._pending_owners.pop(req_id, None)
@@ -3935,12 +4288,22 @@ def _fail_pending_for_writer(state: RelayState, writer: asyncio.StreamWriter, er
             fut.set_result({"ok": False, "error": error_msg})
 
 
-def _fail_pending_for_slot(state: RelayState, slot: str, error_msg: str) -> None:
-    req_ids = [
-        req_id
-        for req_id, (_owner_writer, owner_slot) in list(state._pending_owners.items())
-        if owner_slot == slot
-    ]
+def _fail_pending_for_slot(
+    state: RelayState,
+    slot: str,
+    error_msg: str,
+    *,
+    nickname: str | None = None,
+) -> None:
+    norm_nick = str(nickname or "").strip().lower() if nickname is not None else None
+    req_ids: list[str] = []
+    for req_id, owner in list(state._pending_owners.items()):
+        _owner_w, owner_slot, owner_nick = _unpack_pending_owner(owner)
+        if owner_slot != slot:
+            continue
+        if norm_nick is not None and owner_nick != norm_nick:
+            continue
+        req_ids.append(req_id)
     for req_id in req_ids:
         state._pending_owners.pop(req_id, None)
         fut = state.pending.pop(req_id, None)
@@ -3954,17 +4317,56 @@ async def send_slot_action(
     payload: dict[str, Any],
     timeout_s: float = 20.0,
     max_timeout_s: float = 60.0,
+    target_nickname: str | None = None,
+    target_device_id: str | None = None,
 ) -> dict[str, Any]:
     """Send a single JSON action command (or blind ChaosEnvelope v2/v3) to the connected device slot."""
     if slot not in VALID_DEVICE_SLOTS:
         return {"ok": False, "error": f"Invalid slot {slot!r}"}
 
     is_mobile = slot == "mobile"
-    disc_msg = PHONE_DISCONNECTED_MSG if is_mobile else DESKTOP_DISCONNECTED_MSG
-    label = "Phone" if is_mobile else "Desktop"
-    target_writer = state.phone_writer if is_mobile else state.desktop_writer
-    if target_writer is None or state.devices[slot].get("disconnected_by_user", False):
-        return {"ok": False, "error": disc_msg}
+    target_nick: str | None = None
+    target_sess: dict[str, Any] | None = None
+    is_primary_mobile = False
+    if is_mobile:
+        target_nick, target_writer, target_sess, err_code, err_msg, _err_status = state.resolve_mobile_target(
+            target_nickname=target_nickname,
+            target_device_id=target_device_id,
+        )
+        if target_writer is None:
+            out_err: dict[str, Any] = {
+                "ok": False,
+                "error_code": err_code or "TARGET_DEVICE_OFFLINE",
+                "error": err_msg or PHONE_DISCONNECTED_MSG,
+            }
+            if err_code == "AMBIGUOUS_DEVICE_TARGET":
+                out_err["candidates"] = sorted(state._active_mobile_writer_map().keys())
+            return out_err
+        is_primary_mobile = (target_writer is state.phone_writer)
+        disc_msg = (
+            f"Target mobile device '{target_nick}' is offline or disconnected"
+            if target_nick and target_nick != state.primary_mobile_nickname()
+            else PHONE_DISCONNECTED_MSG
+        )
+        label = f"Phone({target_nick})" if target_nick else "Phone"
+    else:
+        disc_msg = DESKTOP_DISCONNECTED_MSG
+        label = "Desktop"
+        target_writer = state.desktop_writer
+        if target_writer is None or state.devices[slot].get("disconnected_by_user", False):
+            return {"ok": False, "error": disc_msg}
+
+    def _is_target_still_live() -> bool:
+        if is_mobile:
+            if target_sess is not None and target_sess.get("disconnected_by_user", False):
+                return False
+            closing = hasattr(target_writer, "is_closing") and target_writer.is_closing()
+            if target_nick and state.mobile_writers.get(target_nick) is target_writer:
+                return not closing
+            if is_primary_mobile and state.phone_writer is target_writer:
+                return not state.devices["mobile"].get("disconnected_by_user", False) and not closing
+            return False
+        return state.desktop_writer is target_writer and not state.devices[slot].get("disconnected_by_user", False)
 
     eff_timeout = max(1.0, min(max_timeout_s, float(timeout_s)))
     if "timeout_ms" in payload or "batch_timeout_ms" in payload:
@@ -3978,10 +4380,9 @@ async def send_slot_action(
     req_id = str(uuid.uuid4())
     fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     state.pending[req_id] = fut
-    state._pending_owners[req_id] = (target_writer, slot)
+    state._pending_owners[req_id] = (target_writer, slot, target_nick or "")
     try:
-        cur_writer = state.phone_writer if is_mobile else state.desktop_writer
-        if cur_writer is not target_writer or state.devices[slot].get("disconnected_by_user", False):
+        if not _is_target_still_live():
             raise ConnectionError(disc_msg)
         frame = json.dumps({"type": "rpc", "id": req_id, "payload": payload}).encode("utf-8")
         try:
@@ -3990,20 +4391,22 @@ async def send_slot_action(
                 target_writer,
                 1,
                 frame,
-                pre_send_check=lambda: (
-                    (state.phone_writer if is_mobile else state.desktop_writer) is target_writer
-                    and not state.devices[slot].get("disconnected_by_user", False)
-                    and not fut.done()
-                ),
+                pre_send_check=lambda: _is_target_still_live() and not fut.done(),
             )
         except asyncio.TimeoutError:
-            if (state.phone_writer if is_mobile else state.desktop_writer) is target_writer:
-                if is_mobile:
+            if is_mobile:
+                if target_nick and state.mobile_writers.get(target_nick) is target_writer:
+                    state.mobile_writers.pop(target_nick, None)
+                if isinstance(target_sess, dict):
+                    target_sess["online"] = False
+                    target_sess["bg_display_active"] = False
+                if state.phone_writer is target_writer:
                     state.phone_writer = None
                     state.phone_meta = None
                     state.bg_display_active = False
-                else:
-                    state.desktop_writer = None
+                _fail_pending_for_writer(state, target_writer, f"{label} WS send timed out")
+            elif state.desktop_writer is target_writer:
+                state.desktop_writer = None
                 _fail_pending_for_writer(state, target_writer, f"{label} WS send timed out")
             state._writer_locks.pop(target_writer, None)
             try:
@@ -4011,10 +4414,14 @@ async def send_slot_action(
             except Exception:
                 pass
             return {"ok": False, "error": f"{label} WS send timed out after {WS_SEND_TIMEOUT_S:.1f}s"}
-        if is_mobile and state.phone_writer is target_writer:
-            state.last_phone_activity = time.monotonic()
-        elif not is_mobile and state.desktop_writer is target_writer:
-            state.last_desktop_activity = time.monotonic()
+        now_mono_sent = time.monotonic()
+        if is_mobile:
+            if isinstance(target_sess, dict):
+                target_sess["last_activity"] = now_mono_sent
+            if state.phone_writer is target_writer:
+                state.last_phone_activity = now_mono_sent
+        elif state.desktop_writer is target_writer:
+            state.last_desktop_activity = now_mono_sent
         start_mono = time.monotonic()
         hard_deadline = start_mono + max(eff_timeout, min(MAX_BLIND_BATCH_TIMEOUT_S, float(max_timeout_s)))
         deadline = start_mono + eff_timeout
@@ -4035,19 +4442,31 @@ async def send_slot_action(
                     deadline = min(hard_deadline, now_mono + ext)
                     continue
                 raise
-        cur_writer = state.phone_writer if is_mobile else state.desktop_writer
-        if cur_writer is target_writer:
-            state.devices[slot]["last_seen_ms"] = state.now_ms()
+        if _is_target_still_live():
+            done_ms = state.now_ms()
+            done_mono = time.monotonic()
             if is_mobile:
-                state.last_phone_activity = time.monotonic()
-                if isinstance(res, dict) and res.get("ok") is True:
-                    cmd_name = payload.get("cmd")
-                    if cmd_name == "start_bg":
-                        state.bg_display_active = True
-                    elif cmd_name == "stop_bg":
-                        state.bg_display_active = False
+                if isinstance(target_sess, dict):
+                    target_sess["last_seen_ms"] = done_ms
+                    target_sess["last_activity"] = done_mono
+                    if isinstance(res, dict) and res.get("ok") is True:
+                        cmd_name = payload.get("cmd")
+                        if cmd_name == "start_bg":
+                            target_sess["bg_display_active"] = True
+                        elif cmd_name == "stop_bg":
+                            target_sess["bg_display_active"] = False
+                if state.phone_writer is target_writer:
+                    state.devices["mobile"]["last_seen_ms"] = done_ms
+                    state.last_phone_activity = done_mono
+                    if isinstance(res, dict) and res.get("ok") is True:
+                        cmd_name = payload.get("cmd")
+                        if cmd_name == "start_bg":
+                            state.bg_display_active = True
+                        elif cmd_name == "stop_bg":
+                            state.bg_display_active = False
             else:
-                state.last_desktop_activity = time.monotonic()
+                state.devices[slot]["last_seen_ms"] = done_ms
+                state.last_desktop_activity = done_mono
         return res
     except asyncio.TimeoutError:
         return {
@@ -4069,9 +4488,19 @@ async def send_phone_action(
     payload: dict[str, Any],
     timeout_s: float = 20.0,
     max_timeout_s: float = 60.0,
+    target_nickname: str | None = None,
+    target_device_id: str | None = None,
 ) -> dict[str, Any]:
     """Send a single JSON action command (or blind ChaosEnvelope v2/v3) to the connected Android phone."""
-    return await send_slot_action(state, "mobile", payload, timeout_s=timeout_s, max_timeout_s=max_timeout_s)
+    return await send_slot_action(
+        state,
+        "mobile",
+        payload,
+        timeout_s=timeout_s,
+        max_timeout_s=max_timeout_s,
+        target_nickname=target_nickname,
+        target_device_id=target_device_id,
+    )
 
 
 def _redact_large_fields(res: dict[str, Any]) -> dict[str, Any]:
@@ -4084,12 +4513,16 @@ def _redact_large_fields(res: dict[str, Any]) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def _active_run(state: RelayState) -> AsyncIterator[None]:
+async def _active_run(state: RelayState, target_sess: dict[str, Any] | None = None) -> AsyncIterator[None]:
     state.active_runs += 1
+    if isinstance(target_sess, dict):
+        target_sess["active_runs"] = int(target_sess.get("active_runs", 0) or 0) + 1
     try:
         yield
     finally:
         state.active_runs = max(0, state.active_runs - 1)
+        if isinstance(target_sess, dict):
+            target_sess["active_runs"] = max(0, int(target_sess.get("active_runs", 0) or 0) - 1)
 
 
 def _relay_step_sub_action(step: dict[str, Any]) -> tuple[str, str]:
@@ -4222,9 +4655,21 @@ async def run_batch_steps(
     stop_bg_on_complete: bool = True,
     continue_on_error: bool = False,
     campaign_lease: dict[str, Any] | None = None,
+    target_nickname: str | None = None,
+    target_device_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute a list of phone steps (including wait_ms) sequentially in one pass."""
-    async with _active_run(state):
+    _t_nick, _t_w, target_sess, _err_c, _err_m, _err_s = state.resolve_mobile_target(
+        target_nickname=target_nickname,
+        target_device_id=target_device_id,
+    )
+    eff_nick = target_nickname or _t_nick
+    fwd_kw: dict[str, Any] = {}
+    if target_nickname is not None:
+        fwd_kw["target_nickname"] = target_nickname
+    if target_device_id is not None:
+        fwd_kw["target_device_id"] = target_device_id
+    async with _active_run(state, target_sess):
         results: list[dict[str, Any]] = []
         all_ok = True
         error_msg: str | None = None
@@ -4271,7 +4716,12 @@ async def run_batch_steps(
                     continue
 
                 dispatched_step = _attach_forwarded_step_lease(raw_step, campaign_lease, step_tag=f"s{idx}")
-                res = await send_phone_action(state, dispatched_step, timeout_s=20.0)
+                res = await send_phone_action(
+                    state,
+                    dispatched_step,
+                    timeout_s=20.0,
+                    **fwd_kw,
+                )
                 step_record = {"cmd": cmd, **res}
                 results.append(step_record)
                 if isinstance(res, dict) and isinstance(res.get("state"), dict):
@@ -4287,9 +4737,19 @@ async def run_batch_steps(
                     error_msg = str(res.get("error") or f"Step {idx} ({cmd}) failed.")
                     break
         finally:
-            if stop_bg_on_complete and state.phone_writer is not None:
-                stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-                stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
+            if stop_bg_on_complete:
+                _cur_nick, cur_w, _cur_s, _ec, _em, _es = state.resolve_mobile_target(
+                    target_nickname=eff_nick,
+                    target_device_id=target_device_id,
+                )
+                if cur_w is not None:
+                    stop_res = await send_phone_action(
+                        state,
+                        {"cmd": "stop_bg"},
+                        timeout_s=10.0,
+                        **fwd_kw,
+                    )
+                    stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
 
         out: dict[str, Any] = {
             "ok": all_ok,
@@ -5032,6 +5492,8 @@ async def _execute_campaign_item_groups_async(
     approvals_before: int = 1,
     stop_bg_on_complete: bool = True,
     campaign_lease: dict[str, Any] | None = None,
+    target_nickname: str | None = None,
+    target_device_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Execute pre-approved item_groups[] sequentially on the connected phone with
@@ -5045,15 +5507,26 @@ async def _execute_campaign_item_groups_async(
 
     _prevalidate_item_groups(item_groups)
 
+    _t_nick, _t_w, target_sess, _err_c, _err_m, _err_s = state.resolve_mobile_target(
+        target_nickname=target_nickname,
+        target_device_id=target_device_id,
+    )
+    eff_nick = target_nickname or _t_nick
+    fwd_kw: dict[str, Any] = {}
+    if target_nickname is not None:
+        fwd_kw["target_nickname"] = target_nickname
+    if target_device_id is not None:
+        fwd_kw["target_device_id"] = target_device_id
+
     async def _run_recovery_nav_checked(rec_steps: list[Any]) -> None:
         for r_step in rec_steps:
             if not isinstance(r_step, dict) or _is_mutating_rpc_payload(r_step, slot="mobile"):
                 raise Phase0MutationForbiddenError(
                     "PHASE0_MUTATION_FORBIDDEN: mutating or non-readonly recovery_nav step forbidden"
                 )
-            await send_phone_action(state, r_step, timeout_s=10.0)
+            await send_phone_action(state, r_step, timeout_s=10.0, **fwd_kw)
 
-    async with _active_run(state):
+    async with _active_run(state, target_sess):
         try:
             for g_idx, grp in enumerate(item_groups):
                 if not isinstance(grp, dict):
@@ -5070,10 +5543,19 @@ async def _execute_campaign_item_groups_async(
                 observed: dict[str, Any] = dict(grp.get("observed_state") or {}) if isinstance(grp.get("observed_state"), dict) else {}
                 tree_failed = False
                 if pre and not observed:
-                    if state.phone_writer is None:
+                    _cn, cur_w, _cs, _ec, _em, _es = state.resolve_mobile_target(
+                        target_nickname=eff_nick,
+                        target_device_id=target_device_id,
+                    )
+                    if cur_w is None:
                         tree_failed = True
                     else:
-                        tree_res = await send_phone_action(state, {"cmd": "tree", "max_nodes": 80}, timeout_s=15.0)
+                        tree_res = await send_phone_action(
+                            state,
+                            {"cmd": "tree", "max_nodes": 80},
+                            timeout_s=15.0,
+                            **fwd_kw,
+                        )
                         if not isinstance(tree_res, dict) or tree_res.get("ok") is not True:
                             tree_failed = True
                         else:
@@ -5143,7 +5625,12 @@ async def _execute_campaign_item_groups_async(
                         dispatched_step = _attach_forwarded_step_lease(
                             step, campaign_lease, step_tag=f"g{g_idx}s{s_idx}"
                         )
-                        res = await send_phone_action(state, dispatched_step, timeout_s=20.0)
+                        res = await send_phone_action(
+                            state,
+                            dispatched_step,
+                            timeout_s=20.0,
+                            **fwd_kw,
+                        )
                     if not res.get("ok", False):
                         unexpected_findings.append({
                             "item_id": item_id,
@@ -5179,12 +5666,22 @@ async def _execute_campaign_item_groups_async(
                 "timestamp_ms": state.now_ms(),
             })
         finally:
-            if stop_bg_on_complete and state.phone_writer is not None:
-                try:
-                    stop_res = await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
-                    stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
-                except Exception:
-                    pass
+            if stop_bg_on_complete:
+                _cn, cur_w, _cs, _ec, _em, _es = state.resolve_mobile_target(
+                    target_nickname=eff_nick,
+                    target_device_id=target_device_id,
+                )
+                if cur_w is not None:
+                    try:
+                        stop_res = await send_phone_action(
+                            state,
+                            {"cmd": "stop_bg"},
+                            timeout_s=10.0,
+                            **fwd_kw,
+                        )
+                        stop_bg_invoked = isinstance(stop_res, dict) and stop_res.get("ok") is True
+                    except Exception:
+                        pass
 
     return {
         "ok": not aborted,
@@ -5260,10 +5757,28 @@ async def _execute_drive_task_payload(
         except ValueError as exc:
             return _drive_error_result(task_id, str(exc), include_approvals=True)
         is_desktop = target_slot == "desktop"
+        drive_target_nick: str | None = None
+        drive_target_did: str | None = None
+        drive_target_sess: dict[str, Any] | None = None
         if is_desktop and not state.is_desktop_ws_online():
             return _drive_error_result(task_id, DESKTOP_DISCONNECTED_MSG, include_approvals=True)
-        if not is_desktop and not state.is_mobile_online():
-            return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
+        if not is_desktop:
+            try:
+                drive_target_nick, drive_target_did = _extract_target_mobile(task_doc, env_v2, edge_info)
+            except ValueError as exc:
+                return _drive_error_result(task_id, str(exc), error_code="INVALID_TARGET_NICKNAME", include_approvals=True)
+            resolved_nick, resolved_w, drive_target_sess, t_code, t_msg, _t_status = state.resolve_mobile_target(
+                target_nickname=drive_target_nick,
+                target_device_id=drive_target_did,
+            )
+            if resolved_w is None:
+                return _drive_error_result(
+                    task_id,
+                    t_msg or PHONE_DISCONNECTED_MSG,
+                    error_code=t_code or "TARGET_DEVICE_OFFLINE",
+                    include_approvals=True,
+                )
+            drive_target_nick = resolved_nick
         drive_registered_lease: tuple[CampaignLeaseLedger, str, str, str, int, int] | None = None
         if isinstance(env_v2.get("campaign_lease"), dict):
             try:
@@ -5273,9 +5788,18 @@ async def _execute_drive_task_payload(
                     if edge_info.get("passthrough")
                     else state.campaign_ledger
                 )
+                drive_lease_device_id = (
+                    f"mobile:{drive_target_nick}"
+                    if (
+                        target_slot == "mobile"
+                        and drive_target_nick
+                        and drive_target_nick != state.primary_mobile_nickname()
+                    )
+                    else target_slot
+                )
                 lease_rec = drive_ledger.register_or_verify_wave(
                     env_v2["campaign_lease"],
-                    device_id=target_slot,
+                    device_id=drive_lease_device_id,
                     session_id=env_sid,
                     now_ms=state.now_ms(),
                     source="drive",
@@ -5284,7 +5808,7 @@ async def _execute_drive_task_payload(
                 drive_registered_lease = (
                     drive_ledger,
                     str(lease_rec["campaign_id"]),
-                    target_slot,
+                    drive_lease_device_id,
                     env_sid,
                     int(lease_rec["last_wave_index"]),
                     int(lease_rec["max_waves"]),
@@ -5311,8 +5835,13 @@ async def _execute_drive_task_payload(
                         max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
                     )
             else:
-                async with _active_run(state):
-                    async with state.task_lock:
+                mob_lock = (
+                    drive_target_sess["task_lock"]
+                    if isinstance(drive_target_sess, dict) and isinstance(drive_target_sess.get("task_lock"), asyncio.Lock)
+                    else state.task_lock
+                )
+                async with _active_run(state, drive_target_sess):
+                    async with mob_lock:
                         dispatched = True
                         slot_res = await send_slot_action(
                             state,
@@ -5320,6 +5849,8 @@ async def _execute_drive_task_payload(
                             env_v2,
                             timeout_s=blind_timeout_s,
                             max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
+                            target_nickname=drive_target_nick,
+                            target_device_id=drive_target_did,
                         )
         except BaseException:
             if not dispatched:
@@ -5414,8 +5945,27 @@ async def _execute_drive_task_payload(
             error_code="UNSUPPORTED_CONTAINER",
             include_approvals=True,
         )
-    if not state.is_mobile_online():
-        return _drive_error_result(task_id, PHONE_DISCONNECTED_MSG, include_approvals=True)
+    try:
+        pt_target_nick, pt_target_did = _extract_target_mobile(task_doc)
+    except ValueError as exc:
+        return _drive_error_result(task_id, str(exc), error_code="INVALID_TARGET_NICKNAME", include_approvals=True)
+    pt_resolved_nick, pt_resolved_w, pt_target_sess, pt_err_code, pt_err_msg, _pt_status = state.resolve_mobile_target(
+        target_nickname=pt_target_nick,
+        target_device_id=pt_target_did,
+    )
+    if pt_resolved_w is None:
+        return _drive_error_result(
+            task_id,
+            pt_err_msg or PHONE_DISCONNECTED_MSG,
+            error_code=pt_err_code or "TARGET_DEVICE_OFFLINE",
+            include_approvals=True,
+        )
+    pt_target_nick = pt_resolved_nick
+    pt_task_lock = (
+        pt_target_sess["task_lock"]
+        if isinstance(pt_target_sess, dict) and isinstance(pt_target_sess.get("task_lock"), asyncio.Lock)
+        else state.task_lock
+    )
 
     try:
         task_phase = _opt_strict_phase(task_doc)
@@ -5461,9 +6011,14 @@ async def _execute_drive_task_payload(
             _prevalidate_item_groups(task_doc["item_groups"])
             approvals_before = _require_strict_int(lease_doc.get("approvals_consumed", 1), "approvals_consumed")
             ig_sid = str(task_doc.get("session_id") or "")
+            ig_lease_device_id = (
+                f"mobile:{pt_target_nick}"
+                if (pt_target_nick and pt_target_nick != state.primary_mobile_nickname())
+                else "mobile"
+            )
             ig_rec = state.campaign_ledger.register_or_verify_wave(
                 lease_doc,
-                device_id="mobile",
+                device_id=ig_lease_device_id,
                 session_id=ig_sid,
                 now_ms=state.now_ms(),
                 source="drive",
@@ -5472,7 +6027,7 @@ async def _execute_drive_task_payload(
             ig_reg = (
                 state.campaign_ledger,
                 str(ig_rec["campaign_id"]),
-                "mobile",
+                ig_lease_device_id,
                 ig_sid,
                 int(ig_rec["last_wave_index"]),
                 int(ig_rec["max_waves"]),
@@ -5490,7 +6045,7 @@ async def _execute_drive_task_payload(
         dispatched = False
         pre_dispatch_exc = False
         try:
-            async with state.task_lock:
+            async with pt_task_lock:
                 dispatched = True
                 camp_res = await _execute_campaign_item_groups_async(
                     state,
@@ -5498,6 +6053,8 @@ async def _execute_drive_task_payload(
                     campaign_id=str(lease_doc.get("campaign_id") or task_id),
                     approvals_before=approvals_before,
                     stop_bg_on_complete=stop_bg_opt,
+                    target_nickname=pt_target_nick,
+                    target_device_id=pt_target_did,
                 )
         except BaseException:
             if not dispatched:
@@ -5596,9 +6153,14 @@ async def _execute_drive_task_payload(
             elif goal and task_phase != "INVESTIGATE":
                 goal_preauth = False
             drv_sid = str(task_doc.get("session_id") or "")
+            drv_lease_device_id = (
+                f"mobile:{pt_target_nick}"
+                if (pt_target_nick and pt_target_nick != state.primary_mobile_nickname())
+                else "mobile"
+            )
             drv_rec = state.campaign_ledger.register_or_verify_wave(
                 lease_doc,
-                device_id="mobile",
+                device_id=drv_lease_device_id,
                 session_id=drv_sid,
                 now_ms=state.now_ms(),
                 source="drive",
@@ -5607,7 +6169,7 @@ async def _execute_drive_task_payload(
             drv_reg = (
                 state.campaign_ledger,
                 str(drv_rec["campaign_id"]),
-                "mobile",
+                drv_lease_device_id,
                 drv_sid,
                 int(drv_rec["last_wave_index"]),
                 int(drv_rec["max_waves"]),
@@ -5632,7 +6194,7 @@ async def _execute_drive_task_payload(
     pre_dispatch_exc = False
 
     try:
-        async with state.task_lock:
+        async with pt_task_lock:
             try:
                 if steps:
                     dispatched = True
@@ -5642,6 +6204,8 @@ async def _execute_drive_task_payload(
                         stop_bg_on_complete=False,
                         continue_on_error=cont_err_opt,
                         campaign_lease=lease_doc if isinstance(lease_doc, dict) else None,
+                        target_nickname=pt_target_nick,
+                        target_device_id=pt_target_did,
                     )
                     last_res = batch_res
                     total_steps += int(batch_res.get("steps_executed", 0))
@@ -5681,8 +6245,19 @@ async def _execute_drive_task_payload(
                 status = "error"
                 summary = f"Task execution error: {exc}"
             finally:
-                if stop_bg and not halted_for_confirmation and state.phone_writer is not None:
-                    await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0)
+                if stop_bg and not halted_for_confirmation:
+                    _cn, cur_w, _cs, _ec, _em, _es = state.resolve_mobile_target(
+                        target_nickname=pt_target_nick,
+                        target_device_id=pt_target_did,
+                    )
+                    if cur_w is not None:
+                        await send_phone_action(
+                            state,
+                            {"cmd": "stop_bg"},
+                            timeout_s=10.0,
+                            target_nickname=pt_target_nick,
+                            target_device_id=pt_target_did,
+                        )
     except BaseException:
         if not dispatched:
             pre_dispatch_exc = True
@@ -5726,6 +6301,7 @@ def _is_eligible_drive_file(
     mobile_online: bool = True,
     desktop_online: bool = True,
     online_spkis_by_slot: dict[str, str] | None = None,
+    online_mobile_nicknames: set[str] | None = None,
 ) -> bool:
     if not isinstance(f, dict):
         return False
@@ -5737,11 +6313,25 @@ def _is_eligible_drive_file(
     hinted_slot = str(app_props.get("target_slot") or "").strip().lower()
     if hinted_slot == "desktop" and not desktop_online:
         return False
-    if hinted_slot == "mobile" and not mobile_online:
+    if (hinted_slot == "mobile" or hinted_slot.startswith("mobile:")) and not mobile_online:
         return False
+    hinted_nick = str(app_props.get("target_nickname") or "").strip().lower()
+    if hinted_slot.startswith("mobile:") and not hinted_nick:
+        hinted_nick = hinted_slot.split(":", 1)[1].strip().lower()
+    if hinted_nick and hinted_slot != "desktop" and online_mobile_nicknames is not None:
+        if hinted_nick not in online_mobile_nicknames:
+            return False
     hinted_spki = str(app_props.get("target_device_spki_sha256") or "").strip().lower()
     if hinted_spki and online_spkis_by_slot is not None:
-        if hinted_slot in online_spkis_by_slot:
+        if hinted_slot == "mobile":
+            mob_spkis = {
+                v.strip().lower()
+                for k, v in online_spkis_by_slot.items()
+                if (k == "mobile" or k.startswith("mobile:")) and v and v.strip()
+            }
+            if mob_spkis and hinted_spki not in mob_spkis:
+                return False
+        elif hinted_slot in online_spkis_by_slot:
             slot_spki = str(online_spkis_by_slot.get(hinted_slot) or "").strip().lower()
             if slot_spki and slot_spki != hinted_spki:
                 return False
@@ -5805,12 +6395,19 @@ def _schedule_drive_registry_sync(state: RelayState) -> None:
 
 
 def _online_spkis_by_slot(state: RelayState) -> dict[str, str]:
-    """Return lowercase SPKI SHA-256 digests for currently online mobile/desktop slots."""
+    """Return lowercase SPKI SHA-256 digests for currently online mobile/desktop slots and mobile nicknames."""
     online_spkis: dict[str, str] = {}
-    if state.is_mobile_online():
+    online_map = state._active_mobile_writer_map()
+    if state.phone_writer is not None and not state.devices["mobile"].get("disconnected_by_user", False):
         mob_spki = str(state.devices["mobile"].get("device_spki_sha256") or "").strip().lower()
         if mob_spki:
             online_spkis["mobile"] = mob_spki
+    for mnick in sorted(online_map.keys()):
+        msess = state.mobile_sessions.get(mnick)
+        mspki = str((msess or {}).get("device_spki_sha256") or "").strip().lower()
+        if mspki:
+            online_spkis[f"mobile:{mnick}"] = mspki
+            online_spkis.setdefault("mobile", mspki)
     if state.is_desktop_ws_online():
         desk_spki = str(state.devices["desktop"].get("device_spki_sha256") or "").strip().lower()
         if desk_spki:
@@ -5861,6 +6458,7 @@ async def process_drive_queue_once(
             )
             files.extend(page_files)
             online_spkis = _online_spkis_by_slot(state)
+            online_mob_nicks = set(state._active_mobile_writer_map().keys())
             if (
                 not page_token
                 or page_token in seen_tokens
@@ -5871,6 +6469,7 @@ async def process_drive_queue_once(
                         mobile_online=state.is_mobile_online(),
                         desktop_online=state.is_desktop_ws_online(),
                         online_spkis_by_slot=online_spkis,
+                        online_mobile_nicknames=online_mob_nicks,
                     )
                     for f in page_files
                 )
@@ -5925,19 +6524,29 @@ async def process_drive_queue_once(
             processed += 1
             continue
 
-        # After firewall passes, leave files hinted for an offline slot or mismatched SPKI unclaimed.
+        # After firewall passes, leave files hinted for an offline slot, offline nickname, or mismatched SPKI unclaimed.
         app_props = fmeta.get("appProperties") if isinstance(fmeta.get("appProperties"), dict) else {}
         hinted_slot = str(app_props.get("target_slot") or "").strip().lower()
+        hinted_nick = str(app_props.get("target_nickname") or "").strip().lower()
+        if hinted_slot.startswith("mobile:") and not hinted_nick:
+            hinted_nick = hinted_slot.split(":", 1)[1].strip().lower()
         if hinted_slot == "desktop" and not state.is_desktop_ws_online():
             continue
-        if hinted_slot == "mobile" and not state.is_mobile_online():
+        if (hinted_slot == "mobile" or hinted_slot.startswith("mobile:")) and not state.is_mobile_online():
             continue
+        if hinted_nick and hinted_slot != "desktop":
+            if hinted_nick not in state._active_mobile_writer_map():
+                continue
         hinted_spki = str(app_props.get("target_device_spki_sha256") or "").strip().lower()
         if hinted_spki:
             online_spkis = _online_spkis_by_slot(state)
-            if hinted_slot in online_spkis and online_spkis[hinted_slot] != hinted_spki:
+            if hinted_slot == "mobile":
+                mob_spkis = {v for k, v in online_spkis.items() if k == "mobile" or k.startswith("mobile:")}
+                if mob_spkis and hinted_spki not in mob_spkis:
+                    continue
+            elif hinted_slot in online_spkis and online_spkis[hinted_slot] != hinted_spki:
                 continue
-            if not hinted_slot and online_spkis and hinted_spki not in online_spkis.values():
+            elif not hinted_slot and online_spkis and hinted_spki not in online_spkis.values():
                 continue
 
         # Single-claim guarantee: rename to DONE_<name> BEFORE downloading or executing.
@@ -6062,13 +6671,43 @@ async def drive_task_worker(state: RelayState, poll_interval_s: float = 3.0) -> 
 
 
 async def idle_display_watchdog_loop(state: RelayState, poll_interval_s: float = 5.0) -> None:
-    """Background asyncio watchdog auto-releasing leaked idle off-screen VirtualDisplays."""
+    """Background asyncio watchdog auto-releasing leaked idle off-screen VirtualDisplays per mobile session."""
     while True:
         await asyncio.sleep(poll_interval_s)
         try:
+            checked_writers: set[int] = set()
+            now_mono = time.monotonic()
+            for nick, sess in list(state.mobile_sessions.items()):
+                cur_w = state.mobile_writers.get(nick)
+                if cur_w is None or cur_w.is_closing():
+                    continue
+                checked_writers.add(id(cur_w))
+                sess_bg = bool(sess.get("bg_display_active", False)) or (
+                    state.phone_writer is cur_w and state.bg_display_active
+                )
+                sess_last = float(sess.get("last_activity", 0.0) or 0.0)
+                if state.phone_writer is cur_w and state.last_phone_activity > sess_last:
+                    sess_last = state.last_phone_activity
+                if (
+                    sess_bg
+                    and int(sess.get("active_runs", 0) or 0) == 0
+                    and state.idle_bg_timeout_s > 0
+                    and (now_mono - sess_last) >= state.idle_bg_timeout_s
+                ):
+                    await send_phone_action(state, {"cmd": "stop_bg"}, timeout_s=10.0, target_nickname=nick)
+                    if state.mobile_writers.get(nick) is cur_w:
+                        sess["bg_display_active"] = False
+                        if state.phone_writer is cur_w:
+                            state.bg_display_active = False
+                    print(
+                        f"[watchdog] Auto-released idle background VirtualDisplay for {nick}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             cur_writer = state.phone_writer
             if (
                 cur_writer is not None
+                and id(cur_writer) not in checked_writers
                 and state.bg_display_active
                 and state.active_runs == 0
                 and state.idle_bg_timeout_s > 0
@@ -6232,6 +6871,7 @@ async def _handle_ws(
     preauth_pongs = 0
     auth_deadline = time.monotonic() + auth_timeout_s
     ws_slot = "desktop" if q_slot == "desktop" else "mobile"
+    ws_nickname = ""
     ws_device_id = ""
     ws_spki_sha256 = ""
     frag_buf = bytearray()
@@ -6250,8 +6890,12 @@ async def _handle_ws(
             else:
                 fin, opcode, payload = await _ws_read_frame(reader)
             if authed:
-                if ws_slot == "mobile" and state.phone_writer is writer:
-                    state.devices["mobile"]["last_seen_ms"] = state.now_ms()
+                if ws_slot == "mobile":
+                    cur_mnick = state._nickname_for_mobile_writer(writer, fallback=ws_nickname)
+                    if cur_mnick and cur_mnick in state.mobile_sessions and state.mobile_writers.get(cur_mnick) is writer:
+                        state.mobile_sessions[cur_mnick]["last_seen_ms"] = state.now_ms()
+                    if state.phone_writer is writer:
+                        state.devices["mobile"]["last_seen_ms"] = state.now_ms()
                 elif ws_slot == "desktop" and state.desktop_writer is writer:
                     state.devices["desktop"]["last_seen_ms"] = state.now_ms()
 
@@ -6482,35 +7126,100 @@ async def _handle_ws(
                 was_disconnected = False
                 pre_disc_epoch = 0
                 eff_nick = ""
+                target_mob_nick = ""
+                is_secondary_mobile = False
                 candidate_slot_snap: dict[str, Any] | None = None
                 pre_resolved_ws_did = ""
                 writer_lock: asyncio.Lock | None = None
                 async with state.write_lock:
-                    was_disconnected = bool(state.devices[ws_slot].get("disconnected_by_user", False))
-                    pre_disc_epoch = state._disconnect_epoch[ws_slot]
-                    pre_cand_eff_nick = cand_nick or str(state.devices[ws_slot].get("nickname") or ws_slot)
-                    pre_resolved_ws_did = (
-                        explicit_ws_dev_id
-                        or str(state.devices[ws_slot].get("device_id") or "").strip()
-                        or f"slot:{ws_slot}:{pre_cand_eff_nick}"
-                    )
+                    if ws_slot == "mobile":
+                        prim_nick = state.primary_mobile_nickname()
+                        cand_nick_norm = str(cand_nick or "").strip().lower()
+                        target_mob_nick = (
+                            cand_nick_norm
+                            if (cand_nick_norm and DEVICE_NICKNAME_RE.fullmatch(cand_nick_norm))
+                            else prim_nick
+                        )
+                        prim_dev_id = str(state.devices["mobile"].get("device_id") or "").strip()
+                        old_mob_w = state.phone_writer
+                        old_mob_live = (
+                            old_mob_w is not None
+                            and old_mob_w is not writer
+                            and not (hasattr(old_mob_w, "is_closing") and old_mob_w.is_closing())
+                        )
+                        is_secondary_mobile = bool(
+                            (
+                                (old_mob_live and target_mob_nick != prim_nick)
+                                or (
+                                    explicit_ws_dev_id
+                                    and prim_dev_id
+                                    and explicit_ws_dev_id != prim_dev_id
+                                    and target_mob_nick != prim_nick
+                                )
+                                or (
+                                    state.devices["mobile"].get("disconnected_by_user", False)
+                                    and cand_nick_norm
+                                    and DEVICE_NICKNAME_RE.fullmatch(cand_nick_norm)
+                                    and target_mob_nick != prim_nick
+                                )
+                                or (
+                                    target_mob_nick != prim_nick
+                                    and target_mob_nick in state.mobile_sessions
+                                )
+                            )
+                            and not (explicit_ws_dev_id and prim_dev_id and explicit_ws_dev_id == prim_dev_id)
+                        )
+                        mob_sess_pre = state.mobile_sessions.get(target_mob_nick)
+                        if is_secondary_mobile:
+                            was_disconnected = bool((mob_sess_pre or {}).get("disconnected_by_user", False))
+                            pre_disc_epoch = int(
+                                (mob_sess_pre or {}).get(
+                                    "disconnect_epoch",
+                                    state._mobile_disconnect_epoch.get(target_mob_nick, 0),
+                                )
+                                or 0
+                            )
+                            pre_resolved_ws_did = (
+                                explicit_ws_dev_id
+                                or str((mob_sess_pre or {}).get("device_id") or "").strip()
+                                or f"slot:mobile:{target_mob_nick}"
+                            )
+                        else:
+                            was_disconnected = bool(state.devices["mobile"].get("disconnected_by_user", False))
+                            pre_disc_epoch = state._disconnect_epoch["mobile"]
+                            pre_cand_eff_nick = target_mob_nick or prim_nick
+                            pre_resolved_ws_did = (
+                                explicit_ws_dev_id
+                                or prim_dev_id
+                                or f"slot:mobile:{pre_cand_eff_nick}"
+                            )
+                    else:
+                        was_disconnected = bool(state.devices[ws_slot].get("disconnected_by_user", False))
+                        pre_disc_epoch = state._disconnect_epoch[ws_slot]
+                        pre_cand_eff_nick = cand_nick or str(state.devices[ws_slot].get("nickname") or ws_slot)
+                        pre_resolved_ws_did = (
+                            explicit_ws_dev_id
+                            or str(state.devices[ws_slot].get("device_id") or "").strip()
+                            or f"slot:{ws_slot}:{pre_cand_eff_nick}"
+                        )
                     if was_disconnected and (
                         explicit_reconnect is False
                         or (explicit_reconnect is None and _strict_ws_reconnect_enabled())
                     ):
                         rejected_disconnect = True
                 if rejected_disconnect:
+                    disc_evt: dict[str, Any] = {
+                        "event": "remote_disconnect",
+                        "slot": ws_slot,
+                        "reason": "disconnected_by_user",
+                    }
+                    if ws_slot == "mobile" and is_secondary_mobile and target_mob_nick:
+                        disc_evt["nickname"] = target_mob_nick
                     await _send_ws_frame_locked(
                         state,
                         writer,
                         0x1,
-                        json.dumps(
-                            {
-                                "event": "remote_disconnect",
-                                "slot": ws_slot,
-                                "reason": "disconnected_by_user",
-                            }
-                        ).encode("utf-8"),
+                        json.dumps(disc_evt).encode("utf-8"),
                     )
                     try:
                         await _send_ws_frame_locked(state, writer, 0x8, b"")
@@ -6558,10 +7267,10 @@ async def _handle_ws(
                     pre_peer = state.fleet_peers.get(pre_resolved_ws_did)
                     pre_peer_spki = str((pre_peer or {}).get("spki_sha256") or "").strip().lower()
                     pre_pop_unmatched = bool(
-                        (cur_slot_pinned and (not ws_pop_verified or (cur_slot_spki and ws_pop_spki != cur_slot_spki)))
+                        (not is_secondary_mobile and cur_slot_pinned and (not ws_pop_verified or (cur_slot_spki and ws_pop_spki != cur_slot_spki)))
                         or (pre_peer_spki and (not ws_pop_verified or ws_pop_spki != pre_peer_spki))
                     )
-                    if not pre_pop_unmatched and not (cur_slot_pinned and cur_slot_did and cur_slot_did != pre_resolved_ws_did):
+                    if not is_secondary_mobile and not pre_pop_unmatched and not (cur_slot_pinned and cur_slot_did and cur_slot_did != pre_resolved_ws_did):
                         candidate_devices = copy.deepcopy(state.devices)
                         safe_dev_id = dev_id
                         if safe_dev_id and safe_dev_id != pre_resolved_ws_did:
@@ -6595,10 +7304,22 @@ async def _handle_ws(
                 collision_reject_msg = ""
                 collision_reject_code = "ERR_DEVICE_ID_COLLISION"
                 async with state.write_lock:
-                    cur_disc = bool(state.devices[ws_slot].get("disconnected_by_user", False))
+                    if ws_slot == "mobile" and is_secondary_mobile:
+                        mob_sess_cur = state.mobile_sessions.get(target_mob_nick)
+                        cur_disc = bool((mob_sess_cur or {}).get("disconnected_by_user", False))
+                        cur_disc_epoch = int(
+                            (mob_sess_cur or {}).get(
+                                "disconnect_epoch",
+                                state._mobile_disconnect_epoch.get(target_mob_nick, 0),
+                            )
+                            or 0
+                        )
+                    else:
+                        cur_disc = bool(state.devices[ws_slot].get("disconnected_by_user", False))
+                        cur_disc_epoch = state._disconnect_epoch[ws_slot]
                     if (
                         writer.is_closing()
-                        or state._disconnect_epoch[ws_slot] != pre_disc_epoch
+                        or cur_disc_epoch != pre_disc_epoch
                         or (
                             cur_disc
                             and (
@@ -6611,12 +7332,21 @@ async def _handle_ws(
                         suppressed = True
                     else:
                         # Compute candidate ws_device_id and enforce peer private-key PoP & M:N concurrency guards.
-                        cand_eff_nick = cand_nick or str(state.devices[ws_slot].get("nickname") or ws_slot)
-                        resolved_ws_did = (
-                            explicit_ws_dev_id
-                            or str(state.devices[ws_slot].get("device_id") or "").strip()
-                            or f"slot:{ws_slot}:{cand_eff_nick}"
-                        )
+                        if ws_slot == "mobile" and is_secondary_mobile:
+                            cand_eff_nick = target_mob_nick
+                            mob_sess_cur = state.mobile_sessions.get(target_mob_nick)
+                            resolved_ws_did = (
+                                explicit_ws_dev_id
+                                or str((mob_sess_cur or {}).get("device_id") or "").strip()
+                                or f"slot:mobile:{target_mob_nick}"
+                            )
+                        else:
+                            cand_eff_nick = cand_nick or str(state.devices[ws_slot].get("nickname") or ws_slot)
+                            resolved_ws_did = (
+                                explicit_ws_dev_id
+                                or str(state.devices[ws_slot].get("device_id") or "").strip()
+                                or f"slot:{ws_slot}:{cand_eff_nick}"
+                            )
                         if ws_pop_verified and resolved_ws_did != pre_resolved_ws_did:
                             ok_pop2, verified_spki2, pop_code2, pop_err2 = _verify_ws_peer_pop(
                                 nonce=nonce,
@@ -6701,15 +7431,49 @@ async def _handle_ws(
                             and not old_w.is_closing()
                             and (bool(old_slot_spki) or bool((old_slot_ident or {}).get("pop_verified")))
                         )
-                        if not collision_err and old_slot_pinned and not explicit_ws_dev_id:
+                        if not collision_err and old_slot_pinned and not explicit_ws_dev_id and not is_secondary_mobile:
                             if not ws_pop_verified:
                                 collision_reject_code = "ERR_PEER_POP_REQUIRED"
                                 collision_err = (
                                     f"Slot {ws_slot!r} active writer {old_slot_did!r} is PoP-pinned; peer ECDSA P-256 PoP required"
                                 )
-                            elif old_slot_spki and ws_pop_spki != old_slot_spki:
+                            elif old_slot_spki and not hmac.compare_digest(ws_pop_spki, old_slot_spki):
                                 collision_reject_code = "ERR_DEVICE_ID_COLLISION"
                                 collision_err = f"Slot {ws_slot!r} active writer {old_slot_did!r} SPKI pin mismatch"
+                        # Guard named mobile session / live nickname writer against unpinned SPKI hijack or device_id rebind.
+                        if not collision_err and ws_slot == "mobile" and target_mob_nick:
+                            _tn_sess = state.mobile_sessions.get(target_mob_nick)
+                            _tn_live_w = state.mobile_writers.get(target_mob_nick)
+                            _tn_live_did = (
+                                next((k for k, v in state.fleet_writers.items() if v is _tn_live_w), "")
+                                if (_tn_live_w is not None and _tn_live_w is not writer and not _tn_live_w.is_closing())
+                                else ""
+                            )
+                            _tn_live_ident = state.fleet_writer_identities.get(_tn_live_did) if _tn_live_did else None
+                            _tn_live_peer = state.fleet_peers.get(_tn_live_did) if _tn_live_did else None
+                            _tn_sess_spki = str((_tn_sess or {}).get("device_spki_sha256") or "").strip().lower()
+                            _tn_live_spki = str(
+                                (_tn_live_ident or {}).get("spki_sha256")
+                                or (_tn_live_peer or {}).get("spki_sha256")
+                                or ""
+                            ).strip().lower()
+                            _tn_pinned_spki = _tn_sess_spki or _tn_live_spki
+                            _tn_is_pinned = bool(_tn_pinned_spki or (_tn_live_ident and _tn_live_ident.get("pop_verified")))
+                            _tn_bound_did = str((_tn_sess or {}).get("device_id") or _tn_live_did or "").strip()
+                            if _tn_is_pinned:
+                                if not ws_pop_verified:
+                                    collision_reject_code = "ERR_PEER_POP_REQUIRED"
+                                    collision_err = (
+                                        f"Mobile nickname {target_mob_nick!r} is PoP/SPKI-pinned; peer ECDSA P-256 PoP required"
+                                    )
+                                elif _tn_pinned_spki and not hmac.compare_digest(ws_pop_spki, _tn_pinned_spki):
+                                    collision_reject_code = "ERR_DEVICE_ID_COLLISION"
+                                    collision_err = f"Mobile nickname {target_mob_nick!r} SPKI pin mismatch"
+                                elif _tn_bound_did and resolved_ws_did != _tn_bound_did:
+                                    collision_reject_code = "ERR_DEVICE_ID_COLLISION"
+                                    collision_err = (
+                                        f"Mobile nickname {target_mob_nick!r} is pinned to device_id {_tn_bound_did!r}"
+                                    )
                         if collision_err:
                             suppressed = True
                             collision_reject_msg = collision_err
@@ -6722,17 +7486,65 @@ async def _handle_ws(
                                     existing_fw.close()
                                 except Exception:
                                     pass
-                            # Preserve live PoP-pinned slot primary writer when a distinct M:N peer joins the same slot.
+                            # Preserve live primary writer when a distinct mobile nickname or PoP-pinned peer joins.
                             preserve_pinned_primary = bool(
                                 old_slot_pinned and old_slot_did and old_slot_did != resolved_ws_did
                             )
-                            if preserve_pinned_primary:
+                            if ws_slot == "mobile" and (is_secondary_mobile or preserve_pinned_primary):
+                                existing_nick_w = state.mobile_writers.get(target_mob_nick)
+                                if existing_nick_w is not None and existing_nick_w is not writer:
+                                    _fail_pending_for_writer(state, existing_nick_w, f"Mobile device '{target_mob_nick}' replaced by reconnect")
+                                    try:
+                                        existing_nick_w.close()
+                                    except Exception:
+                                        pass
+                                eff_nick = target_mob_nick
+                                ws_nickname = eff_nick
+                                ws_device_id = resolved_ws_did
+                                ws_spki_sha256 = ws_pop_spki if ws_pop_verified else ""
+                                mob_sess = state._ensure_mobile_session(eff_nick, primary=False)
+                                now_conn_ms = state.now_ms()
+                                san_plat = plat if plat in VALID_MOBILE_PLATFORMS else str(mob_sess.get("platform") or "android")
+                                san_prof = _sanitize_device_profile(raw_profile, "mobile") or str(mob_sess.get("device_profile") or "")
+                                san_subslot = _sanitize_subslot_device_id(raw_subslot) or str(mob_sess.get("subslot_device_id") or "")
+                                mob_sess.update({
+                                    "nickname": eff_nick,
+                                    "device_id": ws_device_id,
+                                    "subslot_device_id": san_subslot,
+                                    "device_spki_sha256": ws_spki_sha256 or str(mob_sess.get("device_spki_sha256") or ""),
+                                    "platform": san_plat,
+                                    "device_profile": san_prof,
+                                    "online": True,
+                                    "disconnected_by_user": False,
+                                    "connected_at_ms": now_conn_ms,
+                                    "last_seen_ms": now_conn_ms,
+                                    "last_activity": time.monotonic(),
+                                    "disconnect_epoch": int(state._mobile_disconnect_epoch.get(eff_nick, mob_sess.get("disconnect_epoch", 0)) or 0),
+                                })
+                                san_wda = _sanitize_wda_cert_days_remaining(raw_wda_days)
+                                if san_wda is not None:
+                                    mob_sess["wda_cert_days_remaining"] = san_wda
+                                state.mobile_writers[eff_nick] = writer
+                            elif preserve_pinned_primary:
                                 eff_nick = cand_nick or resolved_ws_did
                             elif ws_slot == "mobile":
-                                if old_w is not None and old_w is not writer and (not explicit_ws_dev_id or not old_slot_did or old_slot_did == resolved_ws_did):
+                                old_prim_nick = state.primary_mobile_nickname()
+                                existing_nick_w = state.mobile_writers.get(target_mob_nick)
+                                if (
+                                    old_w is not None
+                                    and old_w is not writer
+                                    and (not explicit_ws_dev_id or not old_slot_did or old_slot_did == resolved_ws_did)
+                                    and (old_prim_nick == target_mob_nick or existing_nick_w is old_w or not cand_nick)
+                                ):
                                     _fail_pending_for_writer(state, old_w, "Phone replaced by new connection")
                                     try:
                                         old_w.close()
+                                    except Exception:
+                                        pass
+                                if existing_nick_w is not None and existing_nick_w is not writer and existing_nick_w is not old_w:
+                                    _fail_pending_for_writer(state, existing_nick_w, f"Mobile device '{target_mob_nick}' replaced by reconnect")
+                                    try:
+                                        existing_nick_w.close()
                                     except Exception:
                                         pass
                                 state.phone_writer = writer
@@ -6748,6 +7560,10 @@ async def _handle_ws(
                                     subslot_device_id=raw_subslot,
                                     wda_cert_days_remaining=raw_wda_days,
                                 )
+                                eff_nick_l = _normalize_mobile_nickname(eff_nick, fallback=target_mob_nick)
+                                if old_prim_nick != eff_nick_l and state.mobile_writers.get(old_prim_nick) is writer:
+                                    state.mobile_writers.pop(old_prim_nick, None)
+                                ws_nickname = eff_nick_l
                                 state.phone_meta = {
                                     "device": msg.get("device", "Android"),
                                     "sdk": msg.get("sdk", 0),
@@ -6755,6 +7571,25 @@ async def _handle_ws(
                                     "slot": "mobile",
                                 }
                                 _attach_optional_device_fields(state.phone_meta, state.devices["mobile"], "mobile")
+                                mob_sess = state._ensure_mobile_session(eff_nick_l, primary=True)
+                                now_conn_ms = state.now_ms()
+                                mob_sess.update({
+                                    "nickname": eff_nick_l,
+                                    "device_id": str(explicit_ws_dev_id or state.devices["mobile"].get("device_id") or f"slot:mobile:{eff_nick_l}"),
+                                    "subslot_device_id": str(state.devices["mobile"].get("subslot_device_id") or ""),
+                                    "device_spki_sha256": (ws_pop_spki if ws_pop_verified else str(state.devices["mobile"].get("device_spki_sha256") or "")),
+                                    "platform": str(state.devices["mobile"].get("platform") or "android"),
+                                    "device_profile": str(state.devices["mobile"].get("device_profile") or ""),
+                                    "online": True,
+                                    "disconnected_by_user": False,
+                                    "connected_at_ms": now_conn_ms,
+                                    "last_seen_ms": now_conn_ms,
+                                    "last_activity": time.monotonic(),
+                                    "disconnect_epoch": int(state._disconnect_epoch.get("mobile", 0) or 0),
+                                })
+                                if state.devices["mobile"].get("wda_cert_days_remaining") is not None:
+                                    mob_sess["wda_cert_days_remaining"] = state.devices["mobile"]["wda_cert_days_remaining"]
+                                state.mobile_writers[eff_nick_l] = writer
                             else:
                                 if old_w is not None and old_w is not writer and (not explicit_ws_dev_id or not old_slot_did or old_slot_did == resolved_ws_did):
                                     _fail_pending_for_writer(state, old_w, "Desktop replaced by new connection")
@@ -6776,9 +7611,13 @@ async def _handle_ws(
                                     wda_cert_days_remaining=raw_wda_days,
                                 )
                             ws_device_id = (
-                                explicit_ws_dev_id
-                                or str(state.devices[ws_slot].get("device_id") or "").strip()
-                                or f"slot:{ws_slot}:{eff_nick}"
+                                ws_device_id
+                                if (ws_slot == "mobile" and (is_secondary_mobile or preserve_pinned_primary))
+                                else (
+                                    explicit_ws_dev_id
+                                    or str(state.devices[ws_slot].get("device_id") or "").strip()
+                                    or f"slot:{ws_slot}:{eff_nick}"
+                                )
                             )
                             ws_spki_sha256 = ws_pop_spki if ws_pop_verified else ""
                             state.fleet_writers[ws_device_id] = writer
@@ -6793,13 +7632,21 @@ async def _handle_ws(
                                     "device_id": ws_device_id,
                                     "slot": ws_slot,
                                     "nickname": eff_nick,
-                                    "platform": str(state.devices[ws_slot].get("platform") or ("android" if ws_slot == "mobile" else "linux")),
+                                    "platform": str(
+                                        (state.mobile_sessions.get(ws_nickname) or {}).get("platform")
+                                        if (ws_slot == "mobile" and is_secondary_mobile)
+                                        else (state.devices[ws_slot].get("platform") or ("android" if ws_slot == "mobile" else "linux"))
+                                    ),
                                     "form_factor": "desktop" if ws_slot == "desktop" else "mobile",
                                     "spki_sha256": ws_spki_sha256,
                                     "transport": "relay_wss_e2ee",
                                     "last_seen_ms": state.now_ms(),
                                     "disconnected_by_user": False,
-                                    "capabilities": list(state.devices[ws_slot].get("capabilities") or []),
+                                    "capabilities": list(
+                                        DEFAULT_MOBILE_CAPABILITIES
+                                        if (ws_slot == "mobile" and is_secondary_mobile and caps is None)
+                                        else (caps if (ws_slot == "mobile" and is_secondary_mobile and caps is not None) else (state.devices[ws_slot].get("capabilities") or []))
+                                    ),
                                 }
                             if ws_device_id in state.fleet_peers:
                                 state.fleet_peers[ws_device_id]["nickname"] = eff_nick
@@ -6807,18 +7654,21 @@ async def _handle_ws(
                                 state.fleet_peers[ws_device_id]["disconnected_by_user"] = False
                                 if ws_spki_sha256 and not state.fleet_peers[ws_device_id].get("spki_sha256"):
                                     state.fleet_peers[ws_device_id]["spki_sha256"] = ws_spki_sha256
-                            live_slot_snap = {
-                                k: v for k, v in state.devices[ws_slot].items() if k != "last_seen_ms"
-                            }
-                            if candidate_slot_snap is not None and live_slot_snap != candidate_slot_snap:
+                            if not is_secondary_mobile:
+                                live_slot_snap = {
+                                    k: v for k, v in state.devices[ws_slot].items() if k != "last_seen_ms"
+                                }
+                                if candidate_slot_snap is not None and live_slot_snap != candidate_slot_snap:
+                                    needs_resave = True
+                                elif pending_save is not None:
+                                    with state._state_seq_lock:
+                                        if (
+                                            state._state_save_seq != pending_save[0]
+                                            or state._state_written_seq < pending_save[0]
+                                        ):
+                                            needs_resave = True
+                            else:
                                 needs_resave = True
-                            elif pending_save is not None:
-                                with state._state_seq_lock:
-                                    if (
-                                        state._state_save_seq != pending_save[0]
-                                        or state._state_written_seq < pending_save[0]
-                                    ):
-                                        needs_resave = True
                             authed = True
                             auth_committed = True
                             writer_lock = state._writer_locks.get(writer)
@@ -6907,10 +7757,15 @@ async def _handle_ws(
                     continue
                 hello_save: tuple[int, bytes] | None = None
                 async with state.write_lock:
-                    is_active_writer = (
-                        (hello_slot == "mobile" and state.phone_writer is writer)
-                        or (hello_slot == "desktop" and state.desktop_writer is writer)
+                    cur_mnick = state._nickname_for_mobile_writer(writer, fallback=ws_nickname) if hello_slot == "mobile" else ""
+                    is_active_mob = (
+                        hello_slot == "mobile"
+                        and (
+                            state.mobile_writers.get(cur_mnick) is writer
+                            or state.phone_writer is writer
+                        )
                     )
+                    is_active_writer = is_active_mob or (hello_slot == "desktop" and state.desktop_writer is writer)
                     if not is_active_writer:
                         continue
                     safe_hello_dev_id = dev_id
@@ -6920,21 +7775,99 @@ async def _handle_ws(
                         if target_hello_spki or ws_spki_sha256:
                             # Never allow device_hello to rebind a pinned identity or hijack another pinned peer.
                             safe_hello_dev_id = ws_device_id
-                    eff_nick = _apply_ws_device_metadata(
-                        state,
-                        slot=hello_slot,
-                        candidate_nick=cand_nick,
-                        platform=plat,
-                        device_id=safe_hello_dev_id,
-                        capabilities=caps,
-                        nickname_override=override,
-                        device_profile=raw_profile,
-                        subslot_device_id=raw_subslot,
-                        wda_cert_days_remaining=raw_wda_days,
-                    )
-                    if hello_slot == "mobile" and isinstance(state.phone_meta, dict):
-                        state.phone_meta["nickname"] = eff_nick
-                        _attach_optional_device_fields(state.phone_meta, state.devices["mobile"], "mobile")
+                    if hello_slot == "mobile" and state.phone_writer is not writer:
+                        # Secondary mobile device_hello: update ONLY its own session metadata.
+                        mob_sess = state._ensure_mobile_session(cur_mnick, primary=False)
+                        now_h_ms = state.now_ms()
+                        mob_sess["last_seen_ms"] = now_h_ms
+                        mob_sess["last_activity"] = time.monotonic()
+                        san_plat = plat if plat in VALID_MOBILE_PLATFORMS else str(mob_sess.get("platform") or "android")
+                        mob_sess["platform"] = san_plat
+                        san_prof = _sanitize_device_profile(raw_profile, "mobile")
+                        if san_prof is not None and (not plat or san_prof == f"mobile-{san_plat}"):
+                            mob_sess["device_profile"] = san_prof
+                        san_subslot = _sanitize_subslot_device_id(raw_subslot)
+                        if san_subslot is not None:
+                            mob_sess["subslot_device_id"] = san_subslot
+                        san_wda = _sanitize_wda_cert_days_remaining(raw_wda_days)
+                        if san_wda is not None:
+                            mob_sess["wda_cert_days_remaining"] = san_wda
+                        if safe_hello_dev_id:
+                            mob_sess["device_id"] = safe_hello_dev_id[:128]
+                        clean_cand = cand_nick.strip().lower()
+                        eff_nick = cur_mnick
+                        if clean_cand and DEVICE_NICKNAME_RE.fullmatch(clean_cand) and clean_cand != cur_mnick:
+                            desk_nick = (
+                                str(state.devices["desktop"].get("nickname") or "").strip().lower()
+                                if state.devices["desktop"].get("enrolled")
+                                else ""
+                            )
+                            peer_nick_conflict = any(
+                                pid != ws_device_id
+                                and str((p or {}).get("nickname") or "").strip().lower() == clean_cand
+                                for pid, p in state.fleet_peers.items()
+                            )
+                            collides = (
+                                clean_cand == state.primary_mobile_nickname()
+                                or clean_cand == desk_nick
+                                or clean_cand in state.mobile_sessions
+                                or (clean_cand in state.mobile_writers and state.mobile_writers[clean_cand] is not writer)
+                                or peer_nick_conflict
+                            )
+                            if (not mob_sess.get("renamed_on_server", False) or override) and not collides:
+                                state.mobile_writers.pop(cur_mnick, None)
+                                state.mobile_sessions.pop(cur_mnick, None)
+                                mob_sess["nickname"] = clean_cand
+                                if override:
+                                    mob_sess["renamed_on_server"] = False
+                                state.mobile_writers[clean_cand] = writer
+                                state.mobile_sessions[clean_cand] = mob_sess
+                                if cur_mnick in state._mobile_disconnect_epoch:
+                                    state._mobile_disconnect_epoch[clean_cand] = state._mobile_disconnect_epoch.pop(cur_mnick)
+                                eff_nick = clean_cand
+                                ws_nickname = clean_cand
+                        if ws_device_id in state.fleet_peers:
+                            state.fleet_peers[ws_device_id]["nickname"] = eff_nick
+                            state.fleet_peers[ws_device_id]["platform"] = str(mob_sess.get("platform") or "android")
+                            state.fleet_peers[ws_device_id]["last_seen_ms"] = now_h_ms
+                            if caps is not None:
+                                state.fleet_peers[ws_device_id]["capabilities"] = [str(c)[:64] for c in caps if str(c).strip()][:32]
+                    else:
+                        eff_nick = _apply_ws_device_metadata(
+                            state,
+                            slot=hello_slot,
+                            candidate_nick=cand_nick,
+                            platform=plat,
+                            device_id=safe_hello_dev_id,
+                            capabilities=caps,
+                            nickname_override=override,
+                            device_profile=raw_profile,
+                            subslot_device_id=raw_subslot,
+                            wda_cert_days_remaining=raw_wda_days,
+                        )
+                        if hello_slot == "mobile":
+                            eff_nick_l = _normalize_mobile_nickname(eff_nick, fallback=cur_mnick)
+                            if isinstance(state.phone_meta, dict):
+                                state.phone_meta["nickname"] = eff_nick
+                                _attach_optional_device_fields(state.phone_meta, state.devices["mobile"], "mobile")
+                            mob_sess = state.mobile_sessions.get(cur_mnick)
+                            if eff_nick_l != cur_mnick and cur_mnick in state.mobile_writers and state.mobile_writers[cur_mnick] is writer:
+                                state.mobile_writers.pop(cur_mnick, None)
+                                if mob_sess is not None:
+                                    state.mobile_sessions.pop(cur_mnick, None)
+                            mob_sess = mob_sess or state._ensure_mobile_session(eff_nick_l, primary=True)
+                            mob_sess["nickname"] = eff_nick_l
+                            mob_sess["platform"] = str(state.devices["mobile"].get("platform") or "android")
+                            mob_sess["device_profile"] = str(state.devices["mobile"].get("device_profile") or "")
+                            mob_sess["subslot_device_id"] = str(state.devices["mobile"].get("subslot_device_id") or "")
+                            if state.devices["mobile"].get("device_id"):
+                                mob_sess["device_id"] = str(state.devices["mobile"]["device_id"])
+                            if state.devices["mobile"].get("wda_cert_days_remaining") is not None:
+                                mob_sess["wda_cert_days_remaining"] = state.devices["mobile"]["wda_cert_days_remaining"]
+                            mob_sess["last_seen_ms"] = state.devices["mobile"]["last_seen_ms"]
+                            state.mobile_writers[eff_nick_l] = writer
+                            state.mobile_sessions[eff_nick_l] = mob_sess
+                            ws_nickname = eff_nick_l
                     hello_save = state._snapshot_devices_state_bytes()
                 if hello_save is not None:
                     await state._flush_devices_state_bytes_async(*hello_save)
@@ -6942,14 +7875,17 @@ async def _handle_ws(
                 mtype == "rpc_result"
                 and authed
                 and (
-                    (ws_slot == "mobile" and state.phone_writer is writer)
+                    (ws_slot == "mobile" and (state.phone_writer is writer or state.mobile_writers.get(state._nickname_for_mobile_writer(writer, fallback=ws_nickname)) is writer))
                     or (ws_slot == "desktop" and state.desktop_writer is writer)
                     or state.fleet_writers.get(ws_device_id) is writer
                 )
             ):
                 req_id = str(msg.get("id", ""))
                 owner = state._pending_owners.get(req_id)
-                if owner is None or owner != (writer, ws_slot):
+                if owner is None:
+                    continue
+                owner_w, owner_slot, owner_nick = _unpack_pending_owner(owner)
+                if owner_w is not writer or owner_slot != ws_slot:
                     continue
                 state._pending_owners.pop(req_id, None)
                 fut = state.pending.pop(req_id, None)
@@ -6964,23 +7900,33 @@ async def _handle_ws(
                 and authed
                 and (
                     (ws_slot == "desktop" and state.desktop_writer is writer)
-                    or (ws_slot == "mobile" and state.phone_writer is writer)
+                    or (ws_slot == "mobile" and (state.phone_writer is writer or state.mobile_writers.get(state._nickname_for_mobile_writer(writer, fallback=ws_nickname)) is writer))
                     or state.fleet_writers.get(ws_device_id) is writer
                 )
             ):
                 req_id = str(msg.get("id", ""))
                 owner = state._pending_owners.get(req_id)
-                if owner is None or owner != (writer, ws_slot):
+                if owner is None:
+                    continue
+                owner_w, owner_slot, _owner_nick = _unpack_pending_owner(owner)
+                if owner_w is not writer or owner_slot != ws_slot:
                     continue
                 fut = state.pending.get(req_id)
                 if fut is None or fut.done():
                     continue
                 hb_ms = state.now_ms()
-                state.devices[ws_slot]["last_seen_ms"] = hb_ms
+                hb_mono = time.monotonic()
                 if ws_slot == "desktop":
-                    state.last_desktop_activity = time.monotonic()
+                    state.devices[ws_slot]["last_seen_ms"] = hb_ms
+                    state.last_desktop_activity = hb_mono
                 else:
-                    state.last_phone_activity = time.monotonic()
+                    cur_mnick = state._nickname_for_mobile_writer(writer, fallback=ws_nickname)
+                    if cur_mnick in state.mobile_sessions:
+                        state.mobile_sessions[cur_mnick]["last_seen_ms"] = hb_ms
+                        state.mobile_sessions[cur_mnick]["last_activity"] = hb_mono
+                    if state.phone_writer is writer:
+                        state.devices[ws_slot]["last_seen_ms"] = hb_ms
+                        state.last_phone_activity = hb_mono
                 state._pending_heartbeats[req_id] = hb_ms
             elif mtype in ("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status") and authed:
                 res = await _handle_ws_stream_message(
@@ -7000,26 +7946,29 @@ async def _handle_ws(
             needs_resave = False
             if not state._shutting_down:
                 _track_bg_task(state, asyncio.create_task(state.save_devices_state_async()))
+        for mnick in [k for k, v in list(state.mobile_writers.items()) if v is writer]:
+            state.mobile_writers.pop(mnick, None)
+            msess = state.mobile_sessions.get(mnick)
+            if isinstance(msess, dict):
+                msess["online"] = False
+                msess["bg_display_active"] = False
+                msess["last_seen_ms"] = state.now_ms()
         for pid in [k for k, v in list(state.fleet_writers.items()) if v is writer]:
             state.fleet_writers.pop(pid, None)
             ident = state.fleet_writer_identities.get(pid)
             if isinstance(ident, dict) and ident.get("writer") is writer:
                 state.fleet_writer_identities.pop(pid, None)
         if state.phone_writer is writer:
-            fallback_mob = next(
-                (
-                    w
-                    for pid, w in state.fleet_writers.items()
-                    if not w.is_closing()
-                    and str((state.fleet_writer_identities.get(pid) or {}).get("slot") or "") == "mobile"
-                ),
-                None,
-            )
-            state.phone_writer = fallback_mob
-            if fallback_mob is None:
-                state.phone_meta = None
-                state.bg_display_active = False
+            state.phone_writer = None
+            state.phone_meta = None
+            state.bg_display_active = False
             _fail_pending_for_writer(state, writer, "Phone disconnected mid-RPC")
+        elif ws_slot == "mobile":
+            _fail_pending_for_writer(
+                state,
+                writer,
+                f"Mobile device '{ws_nickname or 'unknown'}' disconnected mid-RPC",
+            )
         if state.desktop_writer is writer:
             fallback_desk = next(
                 (
@@ -8494,25 +9443,49 @@ async def _handle_devices_rename(
     req_dev_id = str(body.get("device_id") or "").strip()
     if req_dev_id and req_dev_id in state.fleet_peers:
         raw_nick = body.get("new_nickname") if "new_nickname" in body else body.get("nickname")
-        new_nick = str(raw_nick if raw_nick is not None else "").strip()
+        new_nick = str(raw_nick if raw_nick is not None else "").strip().lower()
         if not DEVICE_NICKNAME_RE.fullmatch(new_nick):
             await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid new_nickname: must match ^[a-z0-9][a-z0-9_-]{1,23}$"})
             return
         if _is_forbidden_personal_nickname(new_nick):
             await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error_code": "ERR_FORBIDDEN_PERSONAL_DEVICE_NICKNAME", "error": "Personal device nickname forbidden"})
             return
-        for pid, peer in state.fleet_peers.items():
-            if pid != req_dev_id and peer.get("nickname") == new_nick:
-                await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to {pid}."})
-                return
         peer = state.fleet_peers[req_dev_id]
-        peer["nickname"] = new_nick
+        old_nick = str(peer.get("nickname") or "").strip().lower()
         slot_name = str(peer.get("slot") or "desktop")
-        if state.devices[slot_name].get("device_id") == req_dev_id:
+        if new_nick != old_nick:
+            for pid, other_peer in state.fleet_peers.items():
+                if pid != req_dev_id and str(other_peer.get("nickname") or "").strip().lower() == new_nick:
+                    await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to {pid}."})
+                    return
+            desk_rec = state.devices["desktop"]
+            if (slot_name != "desktop" or state.devices["desktop"].get("device_id") != req_dev_id) and desk_rec.get("enrolled") and str(desk_rec.get("nickname") or "").strip().lower() == new_nick:
+                await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to desktop device."})
+                return
+            if new_nick in state.mobile_sessions or new_nick in state.mobile_writers:
+                await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to another mobile device."})
+                return
+            if slot_name != "mobile" and state.devices["mobile"].get("enrolled") and state.primary_mobile_nickname() == new_nick:
+                await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to primary mobile device."})
+                return
+        peer["nickname"] = new_nick
+        if slot_name == "mobile" and old_nick in state.mobile_sessions:
+            sess = state.mobile_sessions.pop(old_nick)
+            sess["nickname"] = new_nick
+            sess["renamed_on_server"] = True
+            state.mobile_sessions[new_nick] = sess
+            mw = state.mobile_writers.pop(old_nick, None)
+            if mw is not None:
+                state.mobile_writers[new_nick] = mw
+            if old_nick in state._mobile_disconnect_epoch:
+                state._mobile_disconnect_epoch[new_nick] = state._mobile_disconnect_epoch.pop(old_nick)
+        if state.devices[slot_name].get("device_id") == req_dev_id or (slot_name == "mobile" and old_nick == state.primary_mobile_nickname()):
             state.devices[slot_name]["nickname"] = new_nick
             state.devices[slot_name]["renamed_on_server"] = True
+            if slot_name == "mobile" and isinstance(state.phone_meta, dict):
+                state.phone_meta["nickname"] = new_nick
         await state.save_devices_state_async()
-        target_w = state.fleet_writers.get(req_dev_id)
+        target_w = state.fleet_writers.get(req_dev_id) or (state.mobile_writers.get(new_nick) if slot_name == "mobile" else None)
         if target_w is not None:
             try:
                 await _send_ws_frame_locked(state, target_w, 0x1, json.dumps({"event": "device_renamed", "device_id": req_dev_id, "slot": slot_name, "nickname": new_nick}).encode("utf-8"))
@@ -8527,9 +9500,92 @@ async def _handle_devices_rename(
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
+            "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
             "fleet": state.snapshot_fleet(now_ms=now_ms),
         })
         return
+
+    req_target_nick = str(body.get("target_nickname") or "").strip().lower()
+    if req_target_nick:
+        raw_slot = body.get("slot")
+        if raw_slot is not None and str(raw_slot).strip().lower() not in VALID_DEVICE_SLOTS:
+            await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid slot {raw_slot!r}"})
+            return
+        t_slot = str(raw_slot or "mobile").strip().lower()
+        if t_slot == "mobile":
+            raw_nick = body.get("new_nickname") if "new_nickname" in body else body.get("nickname")
+            new_nick = str(raw_nick if raw_nick is not None else "").strip().lower()
+            if not DEVICE_NICKNAME_RE.fullmatch(new_nick):
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": "Invalid new_nickname: must match ^[a-z0-9][a-z0-9_-]{1,23}$"})
+                return
+            if _is_forbidden_personal_nickname(new_nick):
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error_code": "ERR_FORBIDDEN_PERSONAL_DEVICE_NICKNAME", "error": "Personal device nickname forbidden"})
+                return
+            prim_nick = state.primary_mobile_nickname()
+            if req_target_nick not in state.mobile_sessions and req_target_nick != prim_nick:
+                await _send_http_json(writer, 404, "Not Found", {"ok": False, "error_code": "UNKNOWN_DEVICE_TARGET", "error": f"Unknown mobile device target '{req_target_nick}'"})
+                return
+            desk_rec = state.devices["desktop"]
+            peer_nick_clash = any(
+                str(p.get("nickname") or "").strip().lower() == new_nick
+                and str(p.get("nickname") or "").strip().lower() != req_target_nick
+                for p in state.fleet_peers.values()
+            )
+            if peer_nick_clash or (desk_rec.get("enrolled") and desk_rec.get("nickname") == new_nick) or (
+                new_nick != req_target_nick and (new_nick in state.mobile_sessions or new_nick in state.mobile_writers or (new_nick == prim_nick and state.phone_writer is not None))
+            ):
+                await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{new_nick}' is already assigned."})
+                return
+            sess = state.mobile_sessions.pop(req_target_nick, None)
+            target_w = state.mobile_writers.pop(req_target_nick, None)
+            if sess is None:
+                sess = state._ensure_mobile_session(new_nick, primary=(req_target_nick == prim_nick))
+            sess["nickname"] = new_nick
+            sess["renamed_on_server"] = True
+            state.mobile_sessions[new_nick] = sess
+            if target_w is not None:
+                state.mobile_writers[new_nick] = target_w
+            if req_target_nick in state._mobile_disconnect_epoch:
+                state._mobile_disconnect_epoch[new_nick] = state._mobile_disconnect_epoch.pop(req_target_nick)
+            sess_did = str(sess.get("device_id") or "")
+            if sess_did and sess_did in state.fleet_peers:
+                state.fleet_peers[sess_did]["nickname"] = new_nick
+            if req_target_nick == prim_nick or (target_w is not None and target_w is state.phone_writer):
+                state.devices["mobile"]["nickname"] = new_nick
+                state.devices["mobile"]["renamed_on_server"] = True
+                if isinstance(state.phone_meta, dict):
+                    state.phone_meta["nickname"] = new_nick
+            await state.save_devices_state_async()
+            _schedule_drive_registry_sync(state)
+            if target_w is not None:
+                evt_bytes = json.dumps({
+                    "event": "device_renamed",
+                    "slot": "mobile",
+                    "old_nickname": req_target_nick,
+                    "nickname": new_nick,
+                    "device_id": sess_did,
+                }).encode("utf-8")
+                try:
+                    await _send_ws_frame_locked(state, target_w, 0x1, evt_bytes)
+                except Exception:
+                    try:
+                        target_w.close()
+                    except Exception:
+                        pass
+            now_ms = state.now_ms()
+            await _send_http_json(writer, 200, "OK", {
+                "ok": True,
+                "slot": "mobile",
+                "old_nickname": req_target_nick,
+                "nickname": new_nick,
+                "device_id": sess_did,
+                "relay_version": RELAY_VERSION,
+                "server_time_ms": now_ms,
+                "devices": state.snapshot_devices(now_ms=now_ms),
+                "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
+                "fleet": state.snapshot_fleet(now_ms=now_ms),
+            })
+            return
 
     slot = await _validate_slot_or_400(body, writer)
     if slot is None:
@@ -8558,10 +9614,43 @@ async def _handle_devices_rename(
         return
 
     rec = state.devices[slot]
+    old_nick = str(rec.get("nickname") or "").strip().lower()
+    if new_nick != old_nick:
+        if new_nick in state.mobile_sessions or new_nick in state.mobile_writers:
+            await _send_http_json(
+                writer,
+                409,
+                "Conflict",
+                {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to another mobile device."},
+            )
+            return
+        cur_dev_id = str(rec.get("device_id") or "").strip()
+        for pid, peer in state.fleet_peers.items():
+            if cur_dev_id and pid == cur_dev_id:
+                continue
+            if str(peer.get("nickname") or "").strip().lower() == new_nick:
+                await _send_http_json(
+                    writer,
+                    409,
+                    "Conflict",
+                    {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to peer '{pid}'."},
+                )
+                return
     rec["nickname"] = new_nick
     rec["renamed_on_server"] = True
-    if slot == "mobile" and isinstance(state.phone_meta, dict):
-        state.phone_meta["nickname"] = new_nick
+    if slot == "mobile":
+        if isinstance(state.phone_meta, dict):
+            state.phone_meta["nickname"] = new_nick
+        if old_nick in state.mobile_sessions and old_nick != new_nick:
+            msess = state.mobile_sessions.pop(old_nick)
+            msess["nickname"] = new_nick
+            msess["renamed_on_server"] = True
+            state.mobile_sessions[new_nick] = msess
+            mw = state.mobile_writers.pop(old_nick, None)
+            if mw is not None:
+                state.mobile_writers[new_nick] = mw
+            if old_nick in state._mobile_disconnect_epoch:
+                state._mobile_disconnect_epoch[new_nick] = state._mobile_disconnect_epoch.pop(old_nick)
 
     await state.save_devices_state_async()
     _schedule_drive_registry_sync(state)
@@ -8599,6 +9688,7 @@ async def _handle_devices_rename(
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
+            "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
         },
     )
 
@@ -8615,11 +9705,52 @@ async def _handle_devices_disconnect(
             await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid action {action!r}"})
             return
         peer = state.fleet_peers[req_dev_id]
+        peer_slot = str(peer.get("slot") or "desktop").strip().lower()
+        peer_nick = str(peer.get("nickname") or "").strip().lower()
         peer["disconnected_by_user"] = (action == "disconnect")
         if action == "disconnect":
             tw = state.fleet_writers.pop(req_dev_id, None)
+            state.fleet_writer_identities.pop(req_dev_id, None)
+            if peer_slot == "mobile":
+                if peer_nick:
+                    state._mobile_disconnect_epoch[peer_nick] = state._mobile_disconnect_epoch.get(peer_nick, 0) + 1
+                    msess = state.mobile_sessions.get(peer_nick)
+                    if isinstance(msess, dict):
+                        msess["disconnected_by_user"] = True
+                        msess["online"] = False
+                        msess["bg_display_active"] = False
+                        msess["disconnect_epoch"] = state._mobile_disconnect_epoch[peer_nick]
+                    mtw = state.mobile_writers.pop(peer_nick, None)
+                    if tw is None:
+                        tw = mtw
+                is_primary_mob_peer = (
+                    (tw is not None and tw is state.phone_writer)
+                    or (state.devices["mobile"].get("device_id") == req_dev_id)
+                    or (peer_nick and peer_nick == state.primary_mobile_nickname() and state.devices["mobile"].get("device_id") in ("", req_dev_id))
+                )
+                if is_primary_mob_peer:
+                    state._disconnect_epoch["mobile"] += 1
+                    state.devices["mobile"]["disconnected_by_user"] = True
+                    if tw is state.phone_writer or state.devices["mobile"].get("device_id") in ("", req_dev_id):
+                        state.phone_writer = None
+                        state.phone_meta = None
+                        state.bg_display_active = False
+                if tw is not None:
+                    _fail_pending_for_writer(state, tw, f"Mobile device '{peer_nick or req_dev_id}' disconnected by user")
+            elif peer_slot == "desktop":
+                is_primary_desk_peer = (
+                    (tw is not None and tw is state.desktop_writer)
+                    or (state.devices["desktop"].get("device_id") in ("", req_dev_id))
+                )
+                if is_primary_desk_peer:
+                    state._disconnect_epoch["desktop"] += 1
+                    state.devices["desktop"]["disconnected_by_user"] = True
+                    if tw is state.desktop_writer or state.devices["desktop"].get("device_id") in ("", req_dev_id):
+                        state.desktop_writer = None
+                if tw is not None:
+                    _fail_pending_for_writer(state, tw, f"Desktop device '{peer_nick or req_dev_id}' disconnected by user")
             if tw is not None:
-                evt = json.dumps({"event": "remote_disconnect", "device_id": req_dev_id, "slot": peer.get("slot", "desktop")}).encode("utf-8")
+                evt = json.dumps({"event": "remote_disconnect", "device_id": req_dev_id, "slot": peer_slot, **({"nickname": peer_nick} if peer_nick else {})}).encode("utf-8")
                 try:
                     await _send_ws_frames_locked(state, tw, [(0x1, evt), (0x8, b"")])
                 except Exception:
@@ -8628,20 +9759,127 @@ async def _handle_devices_disconnect(
                     tw.close()
                 except Exception:
                     pass
+        elif peer_slot == "mobile" and peer_nick in state.mobile_sessions:
+            state.mobile_sessions[peer_nick]["disconnected_by_user"] = False
+            if peer_nick == state.primary_mobile_nickname() and state.devices["mobile"].get("device_id") in ("", req_dev_id):
+                state.devices["mobile"]["disconnected_by_user"] = False
         await state.save_devices_state_async()
         now_ms = state.now_ms()
         await _send_http_json(writer, 200, "OK", {
             "ok": True,
             "device_id": req_dev_id,
-            "slot": peer.get("slot", "desktop"),
+            "slot": peer_slot,
+            "nickname": peer_nick,
             "action": action,
             "disconnected_by_user": bool(peer["disconnected_by_user"]),
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
+            "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
             "fleet": state.snapshot_fleet(now_ms=now_ms),
         })
         return
+
+    req_target_nick = str(body.get("target_nickname") or body.get("nickname") or "").strip().lower()
+    if req_target_nick:
+        raw_slot = body.get("slot")
+        if raw_slot is not None and str(raw_slot).strip().lower() not in VALID_DEVICE_SLOTS:
+            await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid slot {raw_slot!r}"})
+            return
+        t_slot = str(raw_slot or "mobile").strip().lower()
+        if t_slot == "mobile":
+            if not DEVICE_NICKNAME_RE.fullmatch(req_target_nick):
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid target_nickname {req_target_nick!r}"})
+                return
+            action = str(body.get("action") or "disconnect").strip().lower()
+            if action not in ("disconnect", "reconnect"):
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": f"Invalid action {action!r}; expected 'disconnect' or 'reconnect'."})
+                return
+            prim_nick = state.primary_mobile_nickname()
+            if req_target_nick not in state.mobile_sessions and req_target_nick != prim_nick:
+                await _send_http_json(writer, 404, "Not Found", {"ok": False, "error_code": "UNKNOWN_DEVICE_TARGET", "error": f"Unknown mobile device target '{req_target_nick}'"})
+                return
+            is_prim_target = (req_target_nick == prim_nick)
+            if action == "reconnect":
+                msess = state.mobile_sessions.get(req_target_nick)
+                if isinstance(msess, dict):
+                    msess["disconnected_by_user"] = False
+                if is_prim_target:
+                    state.devices["mobile"]["disconnected_by_user"] = False
+                for pid, peer in state.fleet_peers.items():
+                    if peer.get("slot") == "mobile" and peer.get("nickname") == req_target_nick:
+                        peer["disconnected_by_user"] = False
+                await state.save_devices_state_async()
+                _schedule_drive_registry_sync(state)
+                now_ms = state.now_ms()
+                await _send_http_json(writer, 200, "OK", {
+                    "ok": True,
+                    "slot": "mobile",
+                    "nickname": req_target_nick,
+                    "action": "reconnect",
+                    "disconnected_by_user": False,
+                    "disconnect_epoch": int((msess or {}).get("disconnect_epoch", state._mobile_disconnect_epoch.get(req_target_nick, 0)) or 0),
+                    "relay_version": RELAY_VERSION,
+                    "server_time_ms": now_ms,
+                    "devices": state.snapshot_devices(now_ms=now_ms),
+                    "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
+                })
+                return
+            evt_bytes = json.dumps({"event": "remote_disconnect", "slot": "mobile", "nickname": req_target_nick}).encode("utf-8")
+            target_w: asyncio.StreamWriter | None = None
+            new_epoch = 0
+            async with state.write_lock:
+                new_epoch = state._mobile_disconnect_epoch.get(req_target_nick, 0) + 1
+                state._mobile_disconnect_epoch[req_target_nick] = new_epoch
+                msess = state._ensure_mobile_session(req_target_nick, primary=is_prim_target)
+                msess["disconnected_by_user"] = True
+                msess["online"] = False
+                msess["bg_display_active"] = False
+                msess["disconnect_epoch"] = new_epoch
+                target_w = state.mobile_writers.pop(req_target_nick, None)
+                if target_w is not None:
+                    for pid in [k for k, v in list(state.fleet_writers.items()) if v is target_w]:
+                        state.fleet_writers.pop(pid, None)
+                        ident = state.fleet_writer_identities.get(pid)
+                        if isinstance(ident, dict) and ident.get("writer") is target_w:
+                            state.fleet_writer_identities.pop(pid, None)
+                        if pid in state.fleet_peers:
+                            state.fleet_peers[pid]["disconnected_by_user"] = True
+                    _fail_pending_for_writer(state, target_w, f"Mobile device '{req_target_nick}' disconnected by user")
+                _fail_pending_for_slot(state, "mobile", f"Mobile device '{req_target_nick}' disconnected by user", nickname=req_target_nick)
+                if is_prim_target or (target_w is not None and target_w is state.phone_writer):
+                    state._disconnect_epoch["mobile"] += 1
+                    state.devices["mobile"]["disconnected_by_user"] = True
+                    if target_w is None:
+                        target_w = state.phone_writer
+                    state.phone_writer = None
+                    state.phone_meta = None
+                    state.bg_display_active = False
+            await state.save_devices_state_async()
+            if target_w is not None:
+                try:
+                    await _send_ws_frames_locked(state, target_w, [(0x1, evt_bytes), (0x8, b"")])
+                except Exception:
+                    pass
+                try:
+                    target_w.close()
+                except Exception:
+                    pass
+            _schedule_drive_registry_sync(state)
+            now_ms = state.now_ms()
+            await _send_http_json(writer, 200, "OK", {
+                "ok": True,
+                "slot": "mobile",
+                "nickname": req_target_nick,
+                "action": "disconnect",
+                "disconnected_by_user": True,
+                "disconnect_epoch": new_epoch,
+                "relay_version": RELAY_VERSION,
+                "server_time_ms": now_ms,
+                "devices": state.snapshot_devices(now_ms=now_ms),
+                "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
+            })
+            return
 
     slot = await _validate_slot_or_400(body, writer)
     if slot is None:
@@ -8660,6 +9898,10 @@ async def _handle_devices_disconnect(
     rec = state.devices[slot]
     if action == "reconnect":
         rec["disconnected_by_user"] = False
+        if slot == "mobile":
+            prim_nick = state.primary_mobile_nickname()
+            if prim_nick in state.mobile_sessions:
+                state.mobile_sessions[prim_nick]["disconnected_by_user"] = False
         await state.save_devices_state_async()
         _schedule_drive_registry_sync(state)
         now_ms = state.now_ms()
@@ -8675,6 +9917,7 @@ async def _handle_devices_disconnect(
                 "relay_version": RELAY_VERSION,
                 "server_time_ms": now_ms,
                 "devices": state.snapshot_devices(now_ms=now_ms),
+                "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
             },
         )
         return
@@ -8686,13 +9929,22 @@ async def _handle_devices_disconnect(
         state._disconnect_epoch[slot] += 1
         rec["disconnected_by_user"] = True
         if slot == "mobile":
-            target_w = state.phone_writer
+            prim_nick = state.primary_mobile_nickname()
+            new_m_ep = state._mobile_disconnect_epoch.get(prim_nick, 0) + 1
+            state._mobile_disconnect_epoch[prim_nick] = new_m_ep
+            if prim_nick in state.mobile_sessions:
+                state.mobile_sessions[prim_nick]["disconnected_by_user"] = True
+                state.mobile_sessions[prim_nick]["online"] = False
+                state.mobile_sessions[prim_nick]["bg_display_active"] = False
+                state.mobile_sessions[prim_nick]["disconnect_epoch"] = new_m_ep
+            target_w = state.phone_writer or state.mobile_writers.get(prim_nick)
+            state.mobile_writers.pop(prim_nick, None)
             state.phone_writer = None
             state.phone_meta = None
             state.bg_display_active = False
             if target_w is not None:
                 _fail_pending_for_writer(state, target_w, "Mobile device disconnected by user")
-            _fail_pending_for_slot(state, "mobile", "Mobile device disconnected by user")
+            _fail_pending_for_slot(state, "mobile", "Mobile device disconnected by user", nickname=prim_nick)
         else:
             target_w = state.desktop_writer
             state.desktop_writer = None
@@ -8726,6 +9978,7 @@ async def _handle_devices_disconnect(
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
+            "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
         },
     )
 
@@ -8922,6 +10175,11 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
 
         is_liveness = path in ("/", "/healthz") and method in ("GET", "HEAD")
         if is_liveness:
+            online_mob_nicks = sorted(state._active_mobile_writer_map().keys())
+            any_bg_active = bool(
+                state.bg_display_active
+                or any(bool(s.get("bg_display_active", False)) for s in state.mobile_sessions.values())
+            )
             await _send_http_json(
                 writer,
                 200,
@@ -8936,9 +10194,10 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     "blind_e2ee_profile": BLIND_E2EE_PROFILE,
                     "e2ee_v2_supported": True,
                     "e2ee_v3_supported": True,
-                    "phone_connected": state.is_mobile_online(),
+                    "phone_connected": bool(online_mob_nicks),
+                    "mobile_count": len(online_mob_nicks),
                     "desktop_online": state.is_desktop_online(),
-                    "bg_display_active": state.bg_display_active,
+                    "bg_display_active": any_bg_active,
                     "idle_bg_timeout_s": state.idle_bg_timeout_s,
                 },
                 send_body=(method != "HEAD"),
@@ -9118,6 +10377,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
 
         if path == "/health" and method == "GET":
             now_ms = state.now_ms()
+            online_mob_nicks = sorted(state._active_mobile_writer_map().keys())
             await _send_http_json(writer, 200, "OK", {
                 "ok": True,
                 "version": VERSION,
@@ -9128,10 +10388,13 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 "e2ee_v2_supported": True,
                 "e2ee_v3_supported": True,
                 "blind_pre_admission_enabled": bool(os.environ.get("OWNER_ECDSA_SPKI_B64", "").strip()),
-                "phone_connected": state.is_mobile_online(),
+                "phone_connected": bool(online_mob_nicks),
+                "mobile_count": len(online_mob_nicks),
+                "mobile_nicknames": online_mob_nicks,
                 "desktop_online": state.is_desktop_online(now_ms=now_ms),
                 "phone": state.phone_meta,
                 "devices": state.snapshot_devices(now_ms=now_ms),
+                "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
                 "fleet": state.snapshot_fleet(now_ms=now_ms),
                 "drive_worker_configured": _drive_credentials() is not None,
                 "legacy_goal_enabled": _legacy_goal_enabled(),
@@ -9141,13 +10404,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
 
         if path == "/devices" and method == "GET":
             now_ms = state.now_ms()
+            online_mob_nicks = sorted(state._active_mobile_writer_map().keys())
             await _send_http_json(writer, 200, "OK", {
                 "ok": True,
                 "relay_version": RELAY_VERSION,
                 "protocol_version": VERSION,
                 "relay_commit_sha": RELAY_COMMIT_SHA,
                 "server_time_ms": now_ms,
+                "mobile_count": len(online_mob_nicks),
+                "mobile_nicknames": online_mob_nicks,
                 "devices": state.snapshot_devices(now_ms=now_ms),
+                "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
                 "fleet": state.snapshot_fleet(now_ms=now_ms),
             })
             return
@@ -9501,14 +10768,35 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 device_id = "mobile"
             else:
                 raw_dev = body["device_id"]
-                if isinstance(raw_dev, str) and raw_dev.strip().lower() in VALID_DEVICE_SLOTS:
-                    device_id = raw_dev.strip().lower()
+                if isinstance(raw_dev, str):
+                    norm_dev = raw_dev.strip()
+                    norm_dev_l = norm_dev.lower()
+                    if norm_dev_l in VALID_DEVICE_SLOTS:
+                        device_id = norm_dev_l
+                    elif norm_dev_l.startswith("mobile:") and DEVICE_NICKNAME_RE.fullmatch(norm_dev_l.split(":", 1)[1].strip()):
+                        device_id = f"mobile:{norm_dev_l.split(':', 1)[1].strip()}"
+                    elif any(
+                        str(s.get("device_id") or "") == norm_dev
+                        for s in state.mobile_sessions.values()
+                    ) or (
+                        norm_dev in state.fleet_peers
+                        and str(state.fleet_peers[norm_dev].get("slot") or "") == "mobile"
+                    ):
+                        device_id = norm_dev
+                    else:
+                        await _send_http_json(
+                            writer,
+                            400,
+                            "Bad Request",
+                            {"ok": False, "error": f"Invalid device_id {raw_dev!r}; expected 'mobile', 'desktop', or 'mobile:<nickname>'."},
+                        )
+                        return
                 else:
                     await _send_http_json(
                         writer,
                         400,
                         "Bad Request",
-                        {"ok": False, "error": f"Invalid device_id {raw_dev!r}; expected 'mobile' or 'desktop'."},
+                        {"ok": False, "error": f"Invalid device_id {raw_dev!r}; expected 'mobile', 'desktop', or 'mobile:<nickname>'."},
                     )
                     return
             session_id = str(body.get("session_id") or "")
@@ -9570,6 +10858,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
 
             rpc_max_timeout_s = 30.0
             target_slot = "mobile"
+            rpc_target_nick: str | None = None
+            rpc_target_did: str | None = None
             env_v2 = extract_chaos_envelope_v2(payload)
             if env_v2 is not None:
                 try:
@@ -9582,6 +10872,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
                     env_phase = env_raw_phase or str(edge_meta.get("phase") or "").strip().upper() or req_phase
                     _check_investigate_envelope_guard(payload, env_v2, env_phase)
+                    if target_slot == "mobile":
+                        rpc_target_nick, rpc_target_did = _extract_target_mobile(payload, env_v2, edge_meta)
                 except Exception as exc:
                     err_body: dict[str, Any] = {
                         "ok": False,
@@ -9606,9 +10898,19 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     if not state.is_desktop_ws_online():
                         await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": DESKTOP_DISCONNECTED_MSG})
                         return
-                elif not state.is_mobile_online():
-                    await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
-                    return
+                else:
+                    r_nick, r_w, _r_sess, r_code, r_msg, r_status = state.resolve_mobile_target(
+                        target_nickname=rpc_target_nick,
+                        target_device_id=rpc_target_did,
+                    )
+                    if r_w is None:
+                        reason_map = {409: "Conflict", 404: "Not Found", 503: "Unavailable"}
+                        err_out: dict[str, Any] = {"ok": False, "error_code": r_code, "error": r_msg}
+                        if r_code == "AMBIGUOUS_DEVICE_TARGET":
+                            err_out["candidates"] = sorted(state._active_mobile_writer_map().keys())
+                        await _send_http_json(writer, r_status, reason_map.get(r_status, "Unavailable"), err_out)
+                        return
+                    rpc_target_nick = r_nick
                 if isinstance(env_v2.get("campaign_lease"), dict):
                     try:
                         env_sid = _resolve_envelope_session_id(payload, env_v2)
@@ -9617,9 +10919,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             if edge_meta.get("passthrough")
                             else state.campaign_ledger
                         )
+                        rpc_lease_dev = target_slot
+                        if target_slot == "mobile" and rpc_target_nick:
+                            cand_key = f"mobile:{rpc_target_nick}"
+                            cid_val = str(env_v2["campaign_lease"].get("campaign_id") or "")
+                            if rpc_target_nick != state.primary_mobile_nickname() or (
+                                cid_val and rpc_ledger.has_active_lease(cid_val, device_id=cand_key, now_ms=state.now_ms())
+                            ):
+                                rpc_lease_dev = cand_key
                         rpc_ledger.verify_active_step_lease(
                             env_v2["campaign_lease"],
-                            device_id=target_slot,
+                            device_id=rpc_lease_dev,
                             session_id=env_sid,
                             now_ms=state.now_ms(),
                         )
@@ -9679,7 +10989,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             {
                                 k: v
                                 for k, v in payload.items()
-                                if k not in ("campaign_lease", "target_nickname", "session_id", "timeout_ms", "phase", "contains_mutations")
+                                if k not in ("campaign_lease", "target_nickname", "target_device_id", "session_id", "timeout_ms", "phase", "contains_mutations")
                             },
                             "mobile",
                         )
@@ -9694,14 +11004,27 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": getattr(exc, "code", _lease_err_code(msg)), "error": msg},
                     )
                     return
+                try:
+                    rpc_target_nick, rpc_target_did = _extract_target_mobile(payload)
+                except ValueError as exc:
+                    await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error_code": "INVALID_TARGET_NICKNAME", "error": str(exc)})
+                    return
                 lease_obj = payload.get("campaign_lease")
                 if isinstance(lease_obj, dict):
+                    rpc_lease_dev = "mobile"
+                    if rpc_target_nick and rpc_target_nick in state.mobile_sessions:
+                        cand_key = f"mobile:{rpc_target_nick}"
+                        cid_val = str(lease_obj.get("campaign_id") or "")
+                        if rpc_target_nick != state.primary_mobile_nickname() or (
+                            cid_val and state.campaign_ledger.has_active_lease(cid_val, device_id=cand_key, now_ms=state.now_ms())
+                        ):
+                            rpc_lease_dev = cand_key
                     is_mut = _is_mutating_rpc_payload(payload, slot="mobile")
                     if is_mut:
                         try:
                             existing_rec = state.campaign_ledger.get_active_entry(
                                 str(lease_obj.get("campaign_id") or ""),
-                                device_id="mobile",
+                                device_id=rpc_lease_dev,
                                 now_ms=state.now_ms(),
                             )
                             _verify_plaintext_rpc_step_digest(payload, lease_obj, existing_rec)
@@ -9714,14 +11037,11 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                                 {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
                             )
                             return
-                    if not state.is_mobile_online():
-                        await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
-                        return
                     try:
                         if is_mut:
                             state.campaign_ledger.verify_active_step_lease(
                                 lease_obj,
-                                device_id="mobile",
+                                device_id=rpc_lease_dev,
                                 session_id=str(payload.get("session_id") or ""),
                                 now_ms=state.now_ms(),
                             )
@@ -9747,12 +11067,29 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         },
                     )
                     return
-                elif not state.is_mobile_online():
-                    await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
+                r_nick, r_w, _r_sess, r_code, r_msg, r_status = state.resolve_mobile_target(
+                    target_nickname=rpc_target_nick,
+                    target_device_id=rpc_target_did,
+                )
+                if r_w is None:
+                    reason_map = {409: "Conflict", 404: "Not Found", 503: "Unavailable"}
+                    err_out = {"ok": False, "error_code": r_code, "error": r_msg}
+                    if r_code == "AMBIGUOUS_DEVICE_TARGET":
+                        err_out["candidates"] = sorted(state._active_mobile_writer_map().keys())
+                    await _send_http_json(writer, r_status, reason_map.get(r_status, "Unavailable"), err_out)
                     return
+                rpc_target_nick = r_nick
                 action_payload = payload
 
-            result = await send_slot_action(state, target_slot, action_payload, timeout_s=timeout_s, max_timeout_s=rpc_max_timeout_s)
+            result = await send_slot_action(
+                state,
+                target_slot,
+                action_payload,
+                timeout_s=timeout_s,
+                max_timeout_s=rpc_max_timeout_s,
+                target_nickname=rpc_target_nick,
+                target_device_id=rpc_target_did,
+            )
             await _send_http_json(writer, 200, "OK", result)
             return
 
@@ -9792,6 +11129,10 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
 
             env_v2 = extract_chaos_envelope_v2(body)
             if env_v2 is not None:
+                batch_target_nick: str | None = None
+                batch_target_did: str | None = None
+                batch_target_sess: dict[str, Any] | None = None
+                batch_target_w: asyncio.StreamWriter | None = None
                 try:
                     _validate_envelope_wrapper_consistency(body, env_v2)
                     _reject_mixed_envelope_fields(body, env_v2)
@@ -9802,6 +11143,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     edge_meta = await asyncio.to_thread(verify_blind_envelope_at_edge, env_v2, now_ms=state.now_ms())
                     env_phase = env_raw_phase or str(edge_meta.get("phase") or "").strip().upper() or req_phase
                     _check_investigate_envelope_guard(body, env_v2, env_phase)
+                    if target_slot == "mobile":
+                        batch_target_nick, batch_target_did = _extract_target_mobile(body, env_v2, edge_meta)
                 except Exception as exc:
                     err_body: dict[str, Any] = {
                         "ok": False,
@@ -9822,9 +11165,19 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     if not state.is_desktop_ws_online():
                         await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": DESKTOP_DISCONNECTED_MSG})
                         return
-                elif not state.is_mobile_online():
-                    await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
-                    return
+                else:
+                    r_nick, batch_target_w, batch_target_sess, r_code, r_msg, r_status = state.resolve_mobile_target(
+                        target_nickname=batch_target_nick,
+                        target_device_id=batch_target_did,
+                    )
+                    if batch_target_w is None:
+                        reason_map = {409: "Conflict", 404: "Not Found", 503: "Unavailable"}
+                        err_out = {"ok": False, "error_code": r_code, "error": r_msg}
+                        if r_code == "AMBIGUOUS_DEVICE_TARGET":
+                            err_out["candidates"] = sorted(state._active_mobile_writer_map().keys())
+                        await _send_http_json(writer, r_status, reason_map.get(r_status, "Unavailable"), err_out)
+                        return
+                    batch_target_nick = r_nick
                 registered_lease: tuple[CampaignLeaseLedger, str, str, str, int, int] | None = None
                 if isinstance(env_v2.get("campaign_lease"), dict):
                     try:
@@ -9834,9 +11187,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             if edge_meta.get("passthrough")
                             else state.campaign_ledger
                         )
+                        b_lease_dev = target_slot
+                        if target_slot == "mobile" and batch_target_nick:
+                            cand_key = f"mobile:{batch_target_nick}"
+                            cid_val = str(env_v2["campaign_lease"].get("campaign_id") or "")
+                            if batch_target_nick != state.primary_mobile_nickname() or (
+                                cid_val and target_ledger.has_active_lease(cid_val, device_id=cand_key, now_ms=state.now_ms())
+                            ):
+                                b_lease_dev = cand_key
                         lease_rec = target_ledger.register_or_verify_wave(
                             env_v2["campaign_lease"],
-                            device_id=target_slot,
+                            device_id=b_lease_dev,
                             session_id=env_sid,
                             now_ms=state.now_ms(),
                             source="batch",
@@ -9845,7 +11206,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         registered_lease = (
                             target_ledger,
                             str(lease_rec["campaign_id"]),
-                            target_slot,
+                            b_lease_dev,
                             env_sid,
                             int(lease_rec["last_wave_index"]),
                             int(lease_rec["max_waves"]),
@@ -9875,8 +11236,13 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                                 max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
                             )
                     else:
-                        async with _active_run(state):
-                            async with state.task_lock:
+                        mob_lock = (
+                            batch_target_sess["task_lock"]
+                            if isinstance(batch_target_sess, dict) and isinstance(batch_target_sess.get("task_lock"), asyncio.Lock)
+                            else state.task_lock
+                        )
+                        async with _active_run(state, batch_target_sess):
+                            async with mob_lock:
                                 dispatched = True
                                 result = await send_slot_action(
                                     state,
@@ -9884,6 +11250,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                                     env_v2,
                                     timeout_s=blind_timeout_s,
                                     max_timeout_s=MAX_BLIND_BATCH_TIMEOUT_S,
+                                    target_nickname=batch_target_nick,
+                                    target_device_id=batch_target_did,
                                 )
                 except BaseException:
                     if not dispatched:
@@ -9962,6 +11330,12 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error": str(exc)})
                 return
 
+            try:
+                batch_pt_nick, batch_pt_did = _extract_target_mobile(body)
+            except ValueError as exc:
+                await _send_http_json(writer, 400, "Bad Request", {"ok": False, "error_code": "INVALID_TARGET_NICKNAME", "error": str(exc)})
+                return
+
             lease_obj = body.get("campaign_lease")
             if isinstance(body.get("item_groups"), list):
                 if not isinstance(lease_obj, dict):
@@ -9992,14 +11366,26 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
                     )
                     return
+                ig_nick, ig_w, ig_sess, ig_code, ig_msg, ig_status = state.resolve_mobile_target(
+                    target_nickname=batch_pt_nick,
+                    target_device_id=batch_pt_did,
+                )
+                if ig_w is None:
+                    reason_map = {409: "Conflict", 404: "Not Found", 503: "Unavailable"}
+                    err_out = {"ok": False, "error_code": ig_code, "error": ig_msg}
+                    if ig_code == "AMBIGUOUS_DEVICE_TARGET":
+                        err_out["candidates"] = sorted(state._active_mobile_writer_map().keys())
+                    await _send_http_json(writer, ig_status, reason_map.get(ig_status, "Unavailable"), err_out)
+                    return
                 ig_cid = str(lease_obj.get("campaign_id") or "")
                 ig_sha = str(lease_obj.get("steps_sha256") or "").strip().lower()
                 ig_pdig = str(lease_obj.get("plan_digest_sha256") or "").strip().lower()
-                raw_ig_epoch = lease_obj.get("generation_epoch", state._takeover_epoch)
+                ig_dev_epoch = state._effective_mobile_takeover_epoch(ig_w, ig_sess)
+                raw_ig_epoch = lease_obj.get("generation_epoch", ig_dev_epoch)
                 if isinstance(raw_ig_epoch, bool) or not isinstance(raw_ig_epoch, int) or raw_ig_epoch < 1:
                     await _send_http_json(writer, 403, "Forbidden", {"ok": False, "error_code": "CAMPAIGN_LEASE_INVALID", "error": "generation_epoch must be positive int"})
                     return
-                if raw_ig_epoch < state._takeover_epoch:
+                if raw_ig_epoch < ig_dev_epoch:
                     await _send_http_json(writer, 409, "Conflict", {"ok": False, "error_code": "USER_TAKEOVER_EPOCH_REVOKED", "error": "Stale generation_epoch"})
                     return
                 ig_epoch = raw_ig_epoch
@@ -10014,14 +11400,18 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     rec = ig_replay["receipt"]
                     await _send_http_json(writer, 200, "OK", {"ok": True, "idempotent_replay": True, "result_digest": rec.get("result_digest", ""), "campaign_id": ig_cid, "approvals_during_execution": 0, "approvals_after_execution": 0, **dict(rec.get("receipt_summary") or {})})
                     return
-                if not state.is_mobile_online():
-                    await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
-                    return
                 try:
                     ig_sid = str(body.get("session_id") or "")
+                    ig_lease_dev = "mobile"
+                    if ig_nick:
+                        cand_key = f"mobile:{ig_nick}"
+                        if ig_nick != state.primary_mobile_nickname() or (
+                            ig_cid and state.campaign_ledger.has_active_lease(ig_cid, device_id=cand_key, now_ms=state.now_ms())
+                        ):
+                            ig_lease_dev = cand_key
                     ig_rec = state.campaign_ledger.register_or_verify_wave(
                         lease_obj,
-                        device_id="mobile",
+                        device_id=ig_lease_dev,
                         session_id=ig_sid,
                         now_ms=state.now_ms(),
                         source="batch",
@@ -10030,7 +11420,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     ig_reg = (
                         state.campaign_ledger,
                         str(ig_rec["campaign_id"]),
-                        "mobile",
+                        ig_lease_dev,
                         ig_sid,
                         int(ig_rec["last_wave_index"]),
                         int(ig_rec["max_waves"]),
@@ -10041,6 +11431,11 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 result = None
                 dispatched = False
                 pre_dispatch_exc = False
+                ig_lock = (
+                    ig_sess["task_lock"]
+                    if isinstance(ig_sess, dict) and isinstance(ig_sess.get("task_lock"), asyncio.Lock)
+                    else state.task_lock
+                )
                 try:
                     state.receipt_journal.record(
                         campaign_lease_id=ig_cid,
@@ -10050,7 +11445,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         status="in_flight",
                         task_id=str(body.get("task_id") or ""),
                     )
-                    async with state.task_lock:
+                    async with ig_lock:
                         dispatched = True
                         result = await _execute_campaign_item_groups_async(
                             state,
@@ -10059,6 +11454,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             approvals_before=approvals_before,
                             stop_bg_on_complete=stop_bg,
                             campaign_lease=lease_obj,
+                            target_nickname=ig_nick,
+                            target_device_id=batch_pt_did,
                         )
                 except Phase0MutationForbiddenError as exc:
                     state.receipt_journal.record(campaign_lease_id=ig_cid, steps_sha256=ig_sha, plan_digest_sha256=ig_pdig, generation_epoch=ig_epoch, status="aborted", task_id=str(body.get("task_id") or ""))
@@ -10163,16 +11560,28 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         {"ok": False, "error_code": _lease_err_code(msg), "error": msg},
                     )
                     return
+            st_nick, st_w, st_sess, st_code, st_msg, st_status = state.resolve_mobile_target(
+                target_nickname=batch_pt_nick,
+                target_device_id=batch_pt_did,
+            )
+            if st_w is None:
+                reason_map = {409: "Conflict", 404: "Not Found", 503: "Unavailable"}
+                err_out = {"ok": False, "error_code": st_code, "error": st_msg}
+                if st_code == "AMBIGUOUS_DEVICE_TARGET":
+                    err_out["candidates"] = sorted(state._active_mobile_writer_map().keys())
+                await _send_http_json(writer, st_status, reason_map.get(st_status, "Unavailable"), err_out)
+                return
             st_cid = str(lease_obj.get("campaign_id") or "") if isinstance(lease_obj, dict) else ""
             st_sha = str(lease_obj.get("steps_sha256") or "").strip().lower() if isinstance(lease_obj, dict) else ""
             st_pdig = str(lease_obj.get("plan_digest_sha256") or "").strip().lower() if isinstance(lease_obj, dict) else ""
-            st_epoch = state._takeover_epoch
+            st_dev_epoch = state._effective_mobile_takeover_epoch(st_w, st_sess)
+            st_epoch = st_dev_epoch
             if isinstance(lease_obj, dict):
-                raw_st_epoch = lease_obj.get("generation_epoch", state._takeover_epoch)
+                raw_st_epoch = lease_obj.get("generation_epoch", st_dev_epoch)
                 if isinstance(raw_st_epoch, bool) or not isinstance(raw_st_epoch, int) or raw_st_epoch < 1:
                     await _send_http_json(writer, 403, "Forbidden", {"ok": False, "error_code": "CAMPAIGN_LEASE_INVALID", "error": "generation_epoch must be positive int"})
                     return
-                if raw_st_epoch < state._takeover_epoch:
+                if raw_st_epoch < st_dev_epoch:
                     await _send_http_json(writer, 409, "Conflict", {"ok": False, "error_code": "USER_TAKEOVER_EPOCH_REVOKED", "error": "Stale generation_epoch"})
                     return
                 st_epoch = raw_st_epoch
@@ -10188,16 +11597,20 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     rec = st_replay["receipt"]
                     await _send_http_json(writer, 200, "OK", {"ok": True, "idempotent_replay": True, "result_digest": rec.get("result_digest", ""), "campaign_id": st_cid, **dict(rec.get("receipt_summary") or {})})
                     return
-            if not state.is_mobile_online():
-                await _send_http_json(writer, 503, "Unavailable", {"ok": False, "error": PHONE_DISCONNECTED_MSG})
-                return
             steps_reg: tuple[CampaignLeaseLedger, str, str, str, int, int] | None = None
             if isinstance(lease_obj, dict):
                 try:
                     steps_sid = str(body.get("session_id") or "")
+                    st_lease_dev = "mobile"
+                    if st_nick:
+                        cand_key = f"mobile:{st_nick}"
+                        if st_nick != state.primary_mobile_nickname() or (
+                            st_cid and state.campaign_ledger.has_active_lease(st_cid, device_id=cand_key, now_ms=state.now_ms())
+                        ):
+                            st_lease_dev = cand_key
                     steps_rec = state.campaign_ledger.register_or_verify_wave(
                         lease_obj,
-                        device_id="mobile",
+                        device_id=st_lease_dev,
                         session_id=steps_sid,
                         now_ms=state.now_ms(),
                         source="batch",
@@ -10206,7 +11619,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     steps_reg = (
                         state.campaign_ledger,
                         str(steps_rec["campaign_id"]),
-                        "mobile",
+                        st_lease_dev,
                         steps_sid,
                         int(steps_rec["last_wave_index"]),
                         int(steps_rec["max_waves"]),
@@ -10217,6 +11630,11 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             result = None
             dispatched = False
             pre_dispatch_exc = False
+            st_lock = (
+                st_sess["task_lock"]
+                if isinstance(st_sess, dict) and isinstance(st_sess.get("task_lock"), asyncio.Lock)
+                else state.task_lock
+            )
             try:
                 if st_cid and st_sha:
                     state.receipt_journal.record(
@@ -10227,7 +11645,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         status="in_flight",
                         task_id=str(body.get("task_id") or ""),
                     )
-                async with state.task_lock:
+                async with st_lock:
                     dispatched = True
                     result = await run_batch_steps(
                         state,
@@ -10235,6 +11653,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         stop_bg_on_complete=stop_bg,
                         continue_on_error=cont_err,
                         campaign_lease=lease_obj if isinstance(lease_obj, dict) else None,
+                        target_nickname=st_nick,
+                        target_device_id=batch_pt_did,
                     )
             except BaseException:
                 if st_cid and st_sha:
@@ -10477,11 +11897,12 @@ async def _shutdown_relay_state(state: RelayState) -> None:
             fut.set_result({"ok": False, "error": "Relay shutting down"})
     state.pending.clear()
     state._pending_owners.clear()
-    writers = [w for w in (state.phone_writer, state.desktop_writer) if w is not None]
+    writers = [w for w in (state.phone_writer, state.desktop_writer, *state.mobile_writers.values()) if w is not None]
     state.phone_writer = None
     state.desktop_writer = None
     state.phone_meta = None
     state.bg_display_active = False
+    state.mobile_writers.clear()
     for w in writers:
         try:
             await _send_ws_frame_locked(state, w, 0x8, b"", timeout_s=1.0)

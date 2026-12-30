@@ -173,6 +173,7 @@ RUNTIME_PYTHON_FILES = (
     "core/pbr_shader_and_gpu_lookdev_guard.py",
     "desktop-agent/desktop_stream_backend.py",
     "desktop-agent/desktop_companion_ui.py",
+    "core/multi_transport_failover.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

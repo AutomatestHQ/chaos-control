@@ -49,6 +49,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.device_registry import DeviceRegistry, validate_nickname  # noqa: E402
 from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
+from core.multi_transport_failover import (  # noqa: E402
+    MultiTransportFailoverController,
+    TransportCandidate,
+    build_transport_candidates_from_urls,
+    decode_ccb1_beacon,
+)
 from core.safe_fs import atomic_write_regular_file, fsync_parent_dir, read_regular_file  # noqa: E402
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from core.version_resolver import (  # noqa: E402
@@ -478,6 +484,122 @@ def resolve_desktop_relay_ws_url(
     return _normalize_ws_url(cand)
 
 
+def _derive_http_base_from_url(raw_url: str) -> str:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return ""
+    parsed = urllib.parse.urlsplit(clean)
+    scheme = parsed.scheme.lower()
+    if scheme == "wss":
+        scheme = "https"
+    elif scheme == "ws":
+        scheme = "http"
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    path = parsed.path or ""
+    if path.endswith("/ws"):
+        path = path[:-3]
+    return urllib.parse.urlunsplit((scheme, parsed.netloc, path.rstrip("/"), "", "")).rstrip("/")
+
+
+def resolve_desktop_transport_candidates(
+    secrets_dir: Path,
+    *,
+    relay_http_url: str = "",
+    relay_ws_url: str = "",
+    relay_spki_pins: tuple[str, ...] = (),
+    tunnel_url: str = "",
+    tunnel_ws_url: str = "",
+    lan_url: str = "",
+    lan_ws_url: str = "",
+    ccb1_beacon: str = "",
+    e2ee_master_key: bytes | None = None,
+    owner_hash: str = "",
+) -> tuple[TransportCandidate, ...]:
+    """Resolve ordered relay / tunnel / lan candidates from args, env, config, and optional CCB1 beacon."""
+    desk_cfg_doc: dict[str, Any] = {}
+    desk_cfg = secrets_dir / "desktop_relay_config.json"
+    if os.path.lexists(desk_cfg):
+        try:
+            loaded = _read_settings_safe(desk_cfg, _MAX_CONFIG_BYTES)
+            if isinstance(loaded, dict):
+                desk_cfg_doc = loaded
+        except (OSError, ValueError, TypeError) as exc:
+            _log_diag("read_desktop_transport_config", exc)
+
+    eff_tunnel_http = (
+        tunnel_url
+        or os.environ.get("CHAOS_TUNNEL_URL", "")
+        or str(desk_cfg_doc.get("tunnel_http_url") or "")
+    ).strip()
+    eff_tunnel_ws = (
+        tunnel_ws_url
+        or os.environ.get("CHAOS_TUNNEL_WS_URL", "")
+        or str(desk_cfg_doc.get("tunnel_ws_url") or "")
+        or eff_tunnel_http
+    ).strip()
+    eff_lan_http = (
+        lan_url
+        or os.environ.get("CHAOS_LAN_URL", "")
+        or str(desk_cfg_doc.get("lan_http_url") or "")
+    ).strip()
+    eff_lan_ws = (
+        lan_ws_url
+        or os.environ.get("CHAOS_LAN_WS_URL", "")
+        or str(desk_cfg_doc.get("lan_ws_url") or "")
+        or eff_lan_http
+    ).strip()
+
+    if eff_tunnel_http and eff_tunnel_http.lower().startswith(("ws://", "wss://")):
+        eff_tunnel_http = _derive_http_base_from_url(eff_tunnel_http)
+    if eff_lan_http and eff_lan_http.lower().startswith(("ws://", "wss://")):
+        eff_lan_http = _derive_http_base_from_url(eff_lan_http)
+
+    candidates = list(
+        build_transport_candidates_from_urls(
+            relay_http_url=relay_http_url,
+            relay_ws_url=relay_ws_url,
+            relay_spki_pin=relay_spki_pins[0] if relay_spki_pins else "",
+            tunnel_http_url=eff_tunnel_http,
+            tunnel_ws_url=eff_tunnel_ws,
+            lan_http_url=eff_lan_http,
+            lan_ws_url=eff_lan_ws,
+        )
+    )
+
+    eff_beacon = (
+        ccb1_beacon
+        or os.environ.get("CHAOS_CCB1_BEACON", "")
+        or str(desk_cfg_doc.get("ccb1_beacon") or "")
+    ).strip()
+    if eff_beacon and e2ee_master_key and owner_hash:
+        try:
+            payload = decode_ccb1_beacon(
+                eff_beacon,
+                e2ee_master_key=e2ee_master_key,
+                owner_hash=owner_hash,
+            )
+            by_kind: dict[str, TransportCandidate] = {c.kind: c for c in candidates}
+            for bc in payload.transports:
+                existing = by_kind.get(bc.kind)
+                if existing is not None and existing.spki_pin_sha256 and not bc.spki_pin_sha256:
+                    bc = TransportCandidate(
+                        kind=bc.kind,
+                        ws_url=bc.ws_url,
+                        http_url=bc.http_url,
+                        spki_pin_sha256=existing.spki_pin_sha256,
+                        priority=bc.priority,
+                    )
+                by_kind[bc.kind] = bc
+            candidates = sorted(
+                by_kind.values(),
+                key=lambda c: (c.priority, {"relay": 0, "tunnel": 1, "lan": 2}.get(c.kind, 99)),
+            )
+        except (cc.ChaosSecurityError, ValueError, TypeError) as exc:
+            _log_diag("decode_ccb1_beacon", exc)
+    return tuple(candidates)
+
+
 def _local_placeholder_spki_hashes(secrets_dir: Path) -> set[str]:
     hashes: set[str] = set()
     for fname in ("relay_leaf_primary.pem", "relay_leaf_standby_next.pem"):
@@ -623,6 +745,7 @@ class DesktopRelayWsClient:
         read_timeout_s: float | None = None,
         backoff_schedule_s: tuple[float, ...] = _WS_BACKOFF_SCHEDULE_S,
         ssl_context: ssl.SSLContext | None = None,
+        failover: MultiTransportFailoverController | None = None,
     ) -> None:
         self.daemon = daemon
         self.relay_ws_url = _normalize_ws_url(relay_ws_url)
@@ -633,6 +756,10 @@ class DesktopRelayWsClient:
         self.read_timeout_s = max(2.0, float(read_timeout_s if read_timeout_s is not None else self.ping_interval_s * 2.5))
         self.backoff_schedule_s = tuple(max(0.05, float(x)) for x in backoff_schedule_s) or (1.0,)
         self._ssl_context = ssl_context
+        self.failover = failover if failover is not None else getattr(daemon, "failover", None)
+        self._active_ws_kind: str = "relay"
+        self._active_ws_url: str = self.relay_ws_url
+        self._active_ws_pin: str = ""
         self._write_lock = asyncio.Lock()
         self._rpc_tasks: set[asyncio.Task[None]] = set()
         self._timed_out_tasks: set[asyncio.Task[Any]] = set()
@@ -644,8 +771,9 @@ class DesktopRelayWsClient:
         self._revoked: bool = False
         self.connected = False
 
-    def _build_target_url(self) -> tuple[str, int, str, bool]:
-        parsed = urllib.parse.urlsplit(self.relay_ws_url)
+    def _build_target_url(self, ws_url: str | None = None) -> tuple[str, int, str, bool]:
+        target_ws_url = ws_url if ws_url is not None else self._active_ws_url or self.relay_ws_url
+        parsed = urllib.parse.urlsplit(target_ws_url)
         use_tls = parsed.scheme == "wss"
         host = (parsed.hostname or "").strip().lower()
         if not host:
@@ -674,7 +802,8 @@ class DesktopRelayWsClient:
         return ctx
 
     def _verify_peer_pin(self, writer: asyncio.StreamWriter) -> None:
-        if not self.spki_pins:
+        pins = (self._active_ws_pin,) if self._active_ws_pin else self.spki_pins
+        if not pins:
             return
         ssl_obj = writer.get_extra_info("ssl_object")
         if ssl_obj is None:
@@ -683,7 +812,7 @@ class DesktopRelayWsClient:
         if not cert_der:
             raise cc.ChaosSecurityError("RELAY_PIN_MISMATCH", "Relay did not present a TLS leaf certificate")
         got_pin = _extract_cert_spki_sha256(cert_der)
-        if not any(hmac.compare_digest(got_pin, pin) for pin in self.spki_pins):
+        if not any(hmac.compare_digest(got_pin, pin) for pin in pins):
             raise cc.ChaosSecurityError("RELAY_PIN_MISMATCH", "Relay TLS leaf SPKI does not match pinned digest")
 
     async def _send_frame(self, writer: asyncio.StreamWriter, opcode: int, payload: bytes = b"") -> None:
@@ -711,9 +840,10 @@ class DesktopRelayWsClient:
             f"Sec-WebSocket-Key: {ws_key}\r\n"
             "Sec-WebSocket-Version: 13\r\n\r\n"
         )
+        hs_timeout = min(10.0, max(0.2, float(getattr(self.daemon, "ws_connect_timeout_s", 10.0))))
         writer.write(req.encode("ascii"))
-        await asyncio.wait_for(writer.drain(), timeout=10.0)
-        raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
+        await asyncio.wait_for(writer.drain(), timeout=hs_timeout)
+        raw_hdr = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=hs_timeout)
         if len(raw_hdr) > 16_384:
             raise _WsClientProtocolError("Oversized WebSocket upgrade response")
         lines = raw_hdr.decode("iso-8859-1").split("\r\n")
@@ -1395,17 +1525,34 @@ class DesktopRelayWsClient:
             await self._send_frame(writer, 0x9, b"ping")
 
     async def run_once(self) -> None:
-        host, port, target, use_tls = self._build_target_url()
+        cand = self.failover.select_next_candidate(require_ws=True) if self.failover is not None else None
+        if cand is not None:
+            self._active_ws_kind = cand.kind
+            self._active_ws_url = _normalize_ws_url(cand.effective_ws_url())
+            self._active_ws_pin = cand.spki_pin_sha256
+        else:
+            self._active_ws_kind = "relay"
+            self._active_ws_url = self.relay_ws_url
+            self._active_ws_pin = ""
+        host, port, target, use_tls = self._build_target_url(self._active_ws_url)
         ssl_ctx = self._build_ssl_context() if use_tls else None
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(
-                host,
-                port,
-                ssl=ssl_ctx,
-                server_hostname=host if use_tls else None,
-            ),
-            timeout=10.0,
-        )
+        connect_timeout = min(10.0, max(0.2, float(getattr(self.daemon, "ws_connect_timeout_s", 10.0))))
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(
+                    host,
+                    port,
+                    ssl=ssl_ctx,
+                    server_hostname=host if use_tls else None,
+                ),
+                timeout=connect_timeout,
+            )
+        except Exception as exc:
+            if self.failover is not None:
+                self.failover.record_failure(self._active_ws_kind, exc)
+                if hasattr(self.daemon, "_sync_transport_status"):
+                    self.daemon._sync_transport_status()
+            raise
         self._writer = writer
         self._handshake_done = False
         self._last_rx_mono = time.monotonic()
@@ -1472,6 +1619,10 @@ class DesktopRelayWsClient:
                 self.daemon._ws_connected = True
                 if self.daemon._last_heartbeat_mono == 0.0:
                     self.daemon._last_heartbeat_mono = time.monotonic()
+            if self.failover is not None:
+                self.failover.record_connected(self._active_ws_kind)
+                if hasattr(self.daemon, "_sync_transport_status"):
+                    self.daemon._sync_transport_status()
             await asyncio.to_thread(self.daemon._touch_heartbeat_safe)
 
             ping_task = asyncio.create_task(self._ping_loop(writer))
@@ -1667,6 +1818,10 @@ class DesktopRelayWsClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if self.failover is not None and not self.connected:
+                    self.failover.record_failure(self._active_ws_kind, exc)
+                    if hasattr(self.daemon, "_sync_transport_status"):
+                        self.daemon._sync_transport_status()
                 print(
                     f"[desktop_ws] reconnect after error ({type(exc).__name__}): {scrub_sensitive_telemetry(str(exc))}",
                     file=sys.stderr,
@@ -1675,6 +1830,19 @@ class DesktopRelayWsClient:
                 attempt += 1
             if (stop_event is not None and stop_event.is_set()) or self._revoked:
                 return
+            if self.failover is not None and len(self.failover.candidates()) > 1:
+                next_cand = self.failover.select_next_candidate(require_ws=True)
+                if next_cand is not None and next_cand.kind != self._active_ws_kind:
+                    delay = 0.05
+                    if stop_event is not None:
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                            return
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(delay)
+                    continue
             base = self.backoff_schedule_s[min(attempt - 1 if attempt > 0 else 0, len(self.backoff_schedule_s) - 1)]
             delay = base + random.uniform(0.0, 0.25 * base)
             if stop_event is not None:
@@ -2029,6 +2197,7 @@ class StandaloneDesktopDaemon:
         self._last_heartbeat_mono: float = 0.0
         self.ws_http_keepalive_s: float = WS_HTTP_KEEPALIVE_INTERVAL_S
         self.heartbeat_timeout_s: float = 10.0
+        self.ws_connect_timeout_s: float = 10.0
         self._ws_connected: bool = False
         self._state_lock = threading.RLock()
         self._exec_pool = concurrent.futures.ThreadPoolExecutor(
@@ -2040,9 +2209,49 @@ class StandaloneDesktopDaemon:
             if parsed_ws.scheme in ("ws", "wss") and parsed_ws.netloc:
                 http_scheme = "https" if parsed_ws.scheme == "wss" else "http"
                 self.relay_url = f"{http_scheme}://{parsed_ws.netloc}"
+        e2ee_key_raw = self.vault.get("e2ee_master_key_b64") if isinstance(self.vault, dict) else None
+        e2ee_key_bytes: bytes | None = None
+        if isinstance(e2ee_key_raw, str) and e2ee_key_raw:
+            try:
+                decoded_k = base64.b64decode(e2ee_key_raw)
+                if len(decoded_k) == 32:
+                    e2ee_key_bytes = decoded_k
+            except (ValueError, TypeError):
+                e2ee_key_bytes = None
+        owner_hash_str = str(self.vault.get("owner_hash") or "") if isinstance(self.vault, dict) else ""
+        transport_cands = resolve_desktop_transport_candidates(
+            self.secrets_dir,
+            relay_http_url=self.relay_url,
+            relay_ws_url=self.relay_ws_url,
+            relay_spki_pins=self.relay_spki_pins,
+            e2ee_master_key=e2ee_key_bytes,
+            owner_hash=owner_hash_str,
+        )
+        self.failover = MultiTransportFailoverController(transport_cands)
+        self.active_transport: str = self.failover.active_transport
+        self.transport_banner: str = self.failover.transport_banner
+        self.last_transport_error: str = self.failover.last_transport_error
         self.acp_mux = None
         self.acp_mux_started = False
         self.start_worker_mux()
+
+    def _ensure_failover(self) -> MultiTransportFailoverController:
+        ctrl = getattr(self, "failover", None)
+        if ctrl is None:
+            cands = build_transport_candidates_from_urls(
+                relay_ws_url=getattr(self, "relay_ws_url", "") or "",
+                relay_http_url=getattr(self, "relay_url", "") or "",
+            )
+            ctrl = MultiTransportFailoverController(cands)
+            self.failover = ctrl
+        return ctrl
+
+    def _sync_transport_status(self) -> None:
+        snap = self._ensure_failover().status_snapshot()
+        with self._state_lock:
+            self.active_transport = str(snap.get("transport_mode") or "offline")
+            self.transport_banner = str(snap.get("transport_banner") or "Offline")
+            self.last_transport_error = str(snap.get("last_transport_error") or "")
 
     def _on_physical_takeover(self, reason: str = "host_hid") -> int:
         new_epoch = self.epoch_guard.bump_takeover()
@@ -2526,11 +2735,15 @@ class StandaloneDesktopDaemon:
                 "len": int(cap_summary.get("len", 0)),
                 "maxlen": cap_summary.get("maxlen"),
             }
+        t_snap = self._ensure_failover().status_snapshot()
         return {
             "rss_mib": _get_rss_mib(),
             "compiled_cryptography": compiled,
             "crypto_backend_fallback": not compiled,
             "ring_buffers": ring_buffers,
+            "transport_mode": t_snap["transport_mode"],
+            "transport_banner": t_snap["transport_banner"],
+            "failover_candidates_count": t_snap["failover_candidates_count"],
         }
 
     def _get_session_index(self, db_path: Path) -> Any:
@@ -2638,7 +2851,11 @@ class StandaloneDesktopDaemon:
         with self._state_lock:
             self._ensure_ring_buffers()
         started_mono = time.monotonic()
-        if not self.relay_url or len(self.relay_secret) < 16:
+        failover_ctrl = self._ensure_failover()
+        attempt_cands = list(failover_ctrl.ordered_attempt_candidates(require_http=True))
+        if not attempt_cands and self.relay_url:
+            attempt_cands = [TransportCandidate(kind="relay", http_url=self.relay_url.rstrip("/"))]
+        if not attempt_cands or len(self.relay_secret) < 16:
             with self._state_lock:
                 self._heartbeat_history.append({
                     "ok": False,
@@ -2657,48 +2874,85 @@ class StandaloneDesktopDaemon:
             "readiness": self.executor.get_readiness(),
             "reconnect": bool(reconnect),
         }
-        req = urllib.request.Request(
-            f"{self.relay_url}/devices/heartbeat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "User-Agent": DEFAULT_USER_AGENT,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {self.relay_secret}",
-            },
-            method="POST",
+        body_bytes = json.dumps(payload).encode("utf-8")
+        headers = {
+            "User-Agent": DEFAULT_USER_AGENT,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self.relay_secret}",
+        }
+        eff_timeout = (
+            self.heartbeat_timeout_s
+            if self.heartbeat_timeout_s != 10.0
+            else (10.0 if self._ws_connected else COLD_WAKE_HEARTBEAT_TIMEOUT_S)
         )
-        try:
-            eff_timeout = (
-                self.heartbeat_timeout_s
-                if self.heartbeat_timeout_s != 10.0
-                else (10.0 if self._ws_connected else COLD_WAKE_HEARTBEAT_TIMEOUT_S)
+        data: Any = None
+        winning_kind = ""
+        last_err_resp: dict[str, Any] | None = None
+        for cand in attempt_cands:
+            base_http = cand.effective_http_url()
+            if not base_http:
+                continue
+            req = urllib.request.Request(
+                f"{base_http}/devices/heartbeat",
+                data=body_bytes,
+                headers=headers,
+                method="POST",
             )
-            with _open_heartbeat_request(req, timeout=eff_timeout) as resp:
-                raw_body = _read_bounded_bytes(resp, _MAX_HEARTBEAT_RESPONSE_BYTES)
-                data = json.loads(raw_body.decode("utf-8"))
-        except urllib.error.HTTPError as he:
-            raw = he.read(4096).decode("utf-8", errors="replace") if he.fp is not None else ""
-            with self._state_lock:
-                self._heartbeat_history.append({
+            try:
+                with _open_heartbeat_request(req, timeout=eff_timeout) as resp:
+                    raw_body = _read_bounded_bytes(resp, _MAX_HEARTBEAT_RESPONSE_BYTES)
+                    data = json.loads(raw_body.decode("utf-8"))
+                winning_kind = cand.kind
+                break
+            except urllib.error.HTTPError as he:
+                raw = he.read(4096).decode("utf-8", errors="replace") if he.fp is not None else ""
+                banner = failover_ctrl.record_failure(cand.kind, f"HTTP {int(he.code)}")
+                self._sync_transport_status()
+                last_err_resp = {
                     "ok": False,
                     "http_status": int(he.code),
-                    "ts_ms": int(time.time() * 1000),
-                    "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
-                })
-            return {"ok": False, "http_status": int(he.code), "error": raw[:300]}
-        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
-            _log_diag("heartbeat_post", exc)
-            with self._state_lock:
-                self._heartbeat_history.append({
+                    "error": raw[:300],
+                    "transport": cand.kind,
+                    "transport_banner": banner,
+                }
+                with self._state_lock:
+                    self._heartbeat_history.append({
+                        "ok": False,
+                        "http_status": int(he.code),
+                        "ts_ms": int(time.time() * 1000),
+                        "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+                    })
+                # Do not retry on explicit auth/client rejections unless it's a 5xx outage.
+                if int(he.code) < 500:
+                    return last_err_resp
+            except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
+                _log_diag("heartbeat_post", exc)
+                err_cause = exc.reason if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException) else exc
+                banner = failover_ctrl.record_failure(cand.kind, err_cause)
+                self._sync_transport_status()
+                last_err_resp = {
                     "ok": False,
-                    "error_type": type(exc).__name__,
-                    "ts_ms": int(time.time() * 1000),
-                    "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
-                })
-            return {"ok": False, "error": str(exc)}
+                    "error": str(exc),
+                    "transport": cand.kind,
+                    "transport_banner": banner,
+                }
+                with self._state_lock:
+                    self._heartbeat_history.append({
+                        "ok": False,
+                        "error_type": type(exc).__name__,
+                        "ts_ms": int(time.time() * 1000),
+                        "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+                    })
+
+        if data is None:
+            return last_err_resp or {"ok": False, "error": "No reachable transport candidate"}
 
         if isinstance(data, dict):
+            connected_banner = failover_ctrl.record_connected(winning_kind or "relay")
+            self._sync_transport_status()
+            data.setdefault("transport", winning_kind or "relay")
+            data.setdefault("transport_banner", connected_banner)
             server_nick = str(data.get("nickname") or "").strip()
             with self._state_lock:
                 if server_nick and server_nick != self.nickname:

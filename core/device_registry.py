@@ -258,13 +258,23 @@ class SlotOccupiedError(cc.ChaosSecurityError):
         )
 
 
-def validate_nickname(nickname: str) -> str:
-    clean = (nickname or "").strip().lower()
+def normalize_nickname_with_notice(raw_nickname: str) -> tuple[str, str | None]:
+    """Normalize a nickname to lowercase slug matching NICKNAME_RE, returning a notice when changed."""
+    raw = str(raw_nickname or "")
+    stripped = raw.strip()
+    clean = stripped.lower()
     if not NICKNAME_RE.fullmatch(clean):
         raise cc.ChaosSecurityError(
             "NICKNAME_INVALID",
-            f"Invalid device nickname {nickname!r}: must match ^[a-z0-9][a-z0-9_-]{{1,23}}$",
+            f"Invalid device nickname {raw_nickname!r}: must match ^[a-z0-9][a-z0-9_-]{{1,23}}$",
         )
+    if clean != stripped:
+        return clean, f"Normalized device nickname '{stripped}' -> '{clean}'"
+    return clean, None
+
+
+def validate_nickname(nickname: str) -> str:
+    clean, _ = normalize_nickname_with_notice(nickname)
     return clean
 
 
@@ -917,6 +927,49 @@ class DeviceRegistry:
                 out.append(dict(entry))
         out.extend(self.list_named_devices())
         return out
+
+    def list_active_devices_for_slot(self, slot: str) -> list[dict[str, Any]]:
+        """Return primary `slots[slot]` (if active) plus all active `named_devices` for `slot`."""
+        clean_slot = (slot or "").strip().lower()
+        if clean_slot not in VALID_SLOTS:
+            raise cc.ChaosSecurityError("SLOT_INVALID", f"Invalid device slot {slot!r}")
+        out: list[dict[str, Any]] = []
+        primary = self._data["slots"].get(clean_slot)
+        if isinstance(primary, dict) and primary.get("status") == "active":
+            item = dict(primary)
+            item["is_primary"] = True
+            item["subslot_device_id"] = str(item.get("subslot_device_id") or item.get("nickname") or "").strip().lower()
+            item["device_spki_sha256"] = str(item.get("spki_sha256") or "").strip().lower()
+            out.append(item)
+        for named_entry in self.list_named_devices(slot=clean_slot):
+            item = dict(named_entry)
+            item["is_primary"] = False
+            item["subslot_device_id"] = str(item.get("subslot_device_id") or item.get("nickname") or "").strip().lower()
+            item["device_spki_sha256"] = str(item.get("spki_sha256") or "").strip().lower()
+            out.append(item)
+        return out
+
+    def find_device_by_spki(self, spki_sha256: str) -> dict[str, Any] | None:
+        """Find an active primary or named device matching `spki_sha256`."""
+        clean = (spki_sha256 or "").strip().lower()
+        if not clean:
+            return None
+        for slot_name in VALID_SLOTS:
+            for item in self.list_active_devices_for_slot(slot_name):
+                if str(item.get("spki_sha256") or "").strip().lower() == clean:
+                    return item
+        return None
+
+    def find_device_by_subslot_id(self, subslot_device_id: str) -> dict[str, Any] | None:
+        """Find an active primary or named device matching `subslot_device_id`."""
+        clean = (subslot_device_id or "").strip().lower()
+        if not clean:
+            return None
+        for slot_name in VALID_SLOTS:
+            for item in self.list_active_devices_for_slot(slot_name):
+                if str(item.get("subslot_device_id") or "").strip().lower() == clean:
+                    return item
+        return None
 
     def list_peers(self) -> list[dict[str, Any]]:
         """Return M:N fleet peers list combining primary slots, named_devices, and v4 peers[]."""
