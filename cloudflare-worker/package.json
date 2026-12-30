@@ -1,6 +1,5 @@
 {
   "name": "chaos-control-edge-worker",
-  "version": "4.0.3",
   "private": true,
   "type": "module",
   "description": "Zero-dependency Cloudflare Worker edge parity relay for Chaos Control",

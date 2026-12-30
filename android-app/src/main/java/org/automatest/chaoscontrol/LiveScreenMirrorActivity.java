@@ -951,12 +951,15 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         }
         activeRetryToken = -1L;
         hideMirrorToastBanner();
-        performMirrorHaptic(retryBtn, okTr.haptic);
+        performMirrorHaptic(telemetryPill != null ? telemetryPill : retryBtn, okTr.haptic);
+        if (telemetryPill != null && okTr.motionDurationMs > 0) {
+            applyMotionPulse(telemetryPill, CaliberMotionSpec.confirmPulse(false));
+        }
+        if (statusBannerView != null) {
+            statusBannerView.setText(okTr.displayLabel + " to " + targetNickname);
+        }
         if (retryBtn != null) {
             retryBtn.setText(okTr.displayLabel);
-            if (okTr.motionDurationMs > 0) {
-                applyMotionPulse(retryBtn, CaliberMotionSpec.confirmPulse(false));
-            }
         }
         pendingRetryResetRunnable = () -> {
             if (isFinishing() || isDestroyed()) return;
@@ -966,6 +969,18 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
         };
         uiHandler.postDelayed(pendingRetryResetRunnable, okTr.autoResetDelayMs);
+    }
+
+    private void resetRetryActionQuietly() {
+        if (pendingRetryResetRunnable != null) {
+            uiHandler.removeCallbacks(pendingRetryResetRunnable);
+            pendingRetryResetRunnable = null;
+        }
+        retryAction.reset();
+        activeRetryToken = -1L;
+        if (retryBtn != null) {
+            retryBtn.setText(retryAction.idleLabel());
+        }
     }
 
     private void settleRetryError(String rawErr) {
@@ -1435,6 +1450,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
             if ("USER_TAKEOVER_EPOCH_REVOKED".equals(errCode)) {
                 e2eeErrorActive = false;
+                settleRetryError(errCode);
                 statusBannerView.setText("Control revoked by local user takeover (epoch " + generationEpoch + ").");
                 showCanvasOverlay(
                         "Control released",
@@ -1442,6 +1458,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         true);
             } else if ("SECURE_SURFACE_PROTECTED".equals(state)) {
                 e2eeErrorActive = false;
+                resetRetryActionQuietly();
+                hideMirrorToastBanner();
                 if (frameView != null) {
                     frameView.setImageBitmap(null);
                 }
@@ -1457,6 +1475,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 currentFps = 0;
             } else if ("IDLE_LINK_REST".equals(state)) {
                 e2eeErrorActive = false;
+                resetRetryActionQuietly();
                 statusBannerView.setText("Idle link rest (0 fps).");
                 if (lastRenderedBitmap == null) {
                     showCanvasOverlay(
@@ -1474,6 +1493,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         || "STREAM_CERT_HOST_MISMATCH".equals(errCode)) {
                     ChaosRelayService.clearStoredPeerStreamCert(this);
                 }
+                settleRetryError(errCode);
                 statusBannerView.setText("Stream error: " + errCode);
                 if (lastRenderedBitmap == null) {
                     showCanvasOverlay(
@@ -1619,6 +1639,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         Log.w(LOG_TAG, message);
         uiHandler.post(() -> {
             if (!isFinishing() && !isDestroyed()) {
+                settleRetryError("E2EEDecryptError");
                 if (statusBannerView != null) {
                     statusBannerView.setText(message);
                 }

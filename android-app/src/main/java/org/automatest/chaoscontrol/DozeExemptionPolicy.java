@@ -58,7 +58,8 @@ public final class DozeExemptionPolicy {
                 continue;
             }
             String plat = peer.platform == null ? "" : peer.platform.trim().toLowerCase(Locale.ROOT);
-            boolean isAndroid = "android".equals(plat) || "mobile".equalsIgnoreCase(peer.slot);
+            boolean isAndroid = "android".equals(plat)
+                    || (plat.isEmpty() && "mobile".equalsIgnoreCase(peer.slot));
             if (!isAndroid) {
                 continue;
             }

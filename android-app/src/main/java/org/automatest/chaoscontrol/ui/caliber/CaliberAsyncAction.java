@@ -118,6 +118,10 @@ public final class CaliberAsyncAction {
         return new CaliberAsyncAction("Retry", "Retry", "Retrying\u2026", "\u2713 Connected");
     }
 
+    public static CaliberAsyncAction forRelayRetry() {
+        return new CaliberAsyncAction("Retry", "Retry Now", "Retrying\u2026", "\u2713 Retrying");
+    }
+
     public static CaliberAsyncAction forPair() {
         return new CaliberAsyncAction("Pair", "Pair Device", "Pairing\u2026", "\u2713 Paired");
     }
@@ -318,19 +322,38 @@ public final class CaliberAsyncAction {
                 phase == Phase.LOADING || phase == Phase.SUCCESS);
     }
 
+    private static final Set<String> SAFE_ERROR_CODES = createSafeErrorCodes();
+
+    private static Set<String> createSafeErrorCodes() {
+        Set<String> s = new LinkedHashSet<>();
+        s.add("ConfigNotReady");
+        s.add("RelayOffline");
+        s.add("StreamCertUnavailable");
+        s.add("STREAM_CERT_REJECTED");
+        s.add("STREAM_CERT_EPOCH_REVOKED");
+        s.add("STREAM_CERT_EXPIRED");
+        s.add("STREAM_CERT_REVOKED");
+        s.add("STREAM_CERT_HOST_MISMATCH");
+        s.add("USER_TAKEOVER_EPOCH_REVOKED");
+        s.add("E2EEDecryptError");
+        s.add("HUD_EXCLUSION_INCOMPLETE");
+        return Collections.unmodifiableSet(s);
+    }
+
     /** Redacts any Throwable to a bracketed safe class token such as [SocketTimeoutException]. */
     public static String redactErrorTag(Throwable t) {
         if (t == null) {
             return "[NetworkError]";
         }
         String simple = t.getClass().getSimpleName();
-        if (simple == null || simple.trim().isEmpty()) {
-            return "[NetworkError]";
-        }
-        return "[" + sanitizeToken(simple) + "]";
+        return redactErrorCode(simple);
     }
 
-    /** Redacts an arbitrary status/error string into a safe bracketed token with zero secrets/URLs. */
+    /**
+     * Strictly allowlists known exception class names, HTTP 3-digit codes, and safe app/stream
+     * enum codes. All URLs, hostnames, JWTs, Bearer strings, and unknown inputs collapse to
+     * {@code [NetworkError]}.
+     */
     public static String redactErrorCode(String raw) {
         if (raw == null || raw.trim().isEmpty()) {
             return "[NetworkError]";
@@ -340,35 +363,49 @@ public final class CaliberAsyncAction {
             clean = clean.substring(1, clean.length() - 1).trim();
         }
         String lower = clean.toLowerCase(Locale.ROOT);
+        if (lower.contains("://")
+                || lower.contains("?")
+                || lower.contains("@")
+                || lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("bearer")
+                || lower.contains("auth")
+                || lower.contains("password")
+                || lower.contains("apikey")
+                || lower.contains("ghp_")
+                || clean.startsWith("eyJ")) {
+            return "[NetworkError]";
+        }
+        if (lower.startsWith("http ")) {
+            String rest = clean.substring(5).trim();
+            if (rest.length() >= 3
+                    && isAsciiDigit(rest.charAt(0))
+                    && isAsciiDigit(rest.charAt(1))
+                    && isAsciiDigit(rest.charAt(2))
+                    && (rest.length() == 3 || rest.charAt(3) == ' ')) {
+                return "[HTTP " + rest.substring(0, 3) + "]";
+            }
+            return "[HTTP Error]";
+        }
+        if (SAFE_ERROR_CODES.contains(clean)) {
+            return "[" + clean + "]";
+        }
+        if (isSafeExceptionClassName(clean)) {
+            return "[" + clean + "]";
+        }
         if (lower.contains("timeout")) {
             return "[SocketTimeoutException]";
         }
         if (lower.contains("unknownhost")) {
             return "[UnknownHostException]";
         }
-        if (lower.contains("ssl") || lower.contains("tls") || lower.contains("cert")) {
+        if (lower.contains("ssl") || lower.contains("tls") || lower.contains("handshake")) {
             return "[SSLHandshakeException]";
         }
         if (lower.contains("connect")) {
             return "[ConnectException]";
         }
-        if (lower.startsWith("http ")) {
-            StringBuilder digits = new StringBuilder();
-            for (int i = 5; i < clean.length() && digits.length() < 3; i++) {
-                char ch = clean.charAt(i);
-                if (ch >= '0' && ch <= '9') {
-                    digits.append(ch);
-                } else if (digits.length() > 0) {
-                    break;
-                }
-            }
-            return digits.length() == 3 ? ("[HTTP " + digits + "]") : "[HTTP Error]";
-        }
-        String tok = sanitizeToken(clean);
-        if (tok.isEmpty()) {
-            return "[NetworkError]";
-        }
-        return "[" + tok + "]";
+        return "[NetworkError]";
     }
 
     public static String formatErrorBanner(String actionVerb, String redactedTag) {
@@ -377,44 +414,31 @@ public final class CaliberAsyncAction {
         return verb + " failed " + tag;
     }
 
-    private static String sanitizeToken(String raw) {
-        if (raw == null) {
-            return "";
-        }
-        String trimmed = raw.trim();
-        int spaceIdx = trimmed.indexOf(' ');
-        if (spaceIdx > 0) {
-            trimmed = trimmed.substring(0, spaceIdx);
-        }
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < trimmed.length() && sb.length() < 36; i++) {
-            char c = trimmed.charAt(i);
-            if ((c >= 'A' && c <= 'Z')
-                    || (c >= 'a' && c <= 'z')
-                    || (c >= '0' && c <= '9')
-                    || c == '_'
-                    || c == '-') {
-                sb.append(c);
-            }
-        }
-        String out = sb.toString();
-        if (out.length() >= 24 && isHexOnly(out)) {
-            return "RedactedError";
-        }
-        return out;
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
     }
 
-    private static boolean isHexOnly(String s) {
-        for (int i = 0; i < s.length(); i++) {
+    private static boolean isSafeExceptionClassName(String s) {
+        if (s == null || s.length() < 6 || s.length() > 40) {
+            return false;
+        }
+        if (!(s.endsWith("Exception") || s.endsWith("Error"))) {
+            return false;
+        }
+        char first = s.charAt(0);
+        if (first < 'A' || first > 'Z') {
+            return false;
+        }
+        for (int i = 1; i < s.length(); i++) {
             char c = s.charAt(i);
-            boolean hex = (c >= '0' && c <= '9')
-                    || (c >= 'a' && c <= 'f')
-                    || (c >= 'A' && c <= 'F');
-            if (!hex) {
+            boolean ok = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9');
+            if (!ok) {
                 return false;
             }
         }
-        return !s.isEmpty();
+        return true;
     }
 
     /** Formats tabular-nums freshness timestamp: "Updated just now" or "Updated HH:MM". */

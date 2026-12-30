@@ -114,9 +114,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private final CaliberAsyncAction refreshAction = CaliberAsyncAction.forRefresh();
     private final CaliberAsyncAction connectAction = CaliberAsyncAction.forConnect();
-    private final CaliberAsyncAction retryAction = CaliberAsyncAction.forRetry();
+    private final CaliberAsyncAction retryAction = CaliberAsyncAction.forRelayRetry();
     private final CaliberAsyncAction pairAction = CaliberAsyncAction.forPair();
     private final CaliberAsyncAction mirrorAction = CaliberAsyncAction.forMirror();
+    private long activeConnectToken = -1L;
     private Runnable pendingRefreshResetRunnable;
     private Runnable pendingPairResetRunnable;
     private Runnable pendingRetryResetRunnable;
@@ -429,6 +430,17 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             int bottomPad = baseBottom + Math.max(navBottom, imeInsets.bottom) + dp(16);
             v.setPadding(leftPad, topPad, rightPad, bottomPad);
             lastScrimHeightPx = navBottom;
+            if (pullRefreshLayout != null) {
+                pullRefreshLayout.setTopInsetPx(sysInsets.top);
+            }
+            if (caliberToastBanner != null) {
+                FrameLayout.LayoutParams tLp = (FrameLayout.LayoutParams) caliberToastBanner.getLayoutParams();
+                int targetBottom = dp(16) + Math.max(navBottom, imeInsets.bottom);
+                if (tLp != null && tLp.bottomMargin != targetBottom) {
+                    tLp.bottomMargin = targetBottom;
+                    caliberToastBanner.setLayoutParams(tLp);
+                }
+            }
             if (bottomNavScrim != null) {
                 FrameLayout.LayoutParams sLp = (FrameLayout.LayoutParams) bottomNavScrim.getLayoutParams();
                 if (sLp != null && sLp.height != navBottom) {
@@ -721,7 +733,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         cardDevices.addView(fleetFreshnessView);
 
         cardDevices.addView(makeText(
-                "Pull down or tap Refresh to sync paired Android/iOS phones and Linux/macOS/Windows desktops.",
+                "Pull down or tap Refresh to manage paired Android/iOS phones, Linux/macOS/Windows desktops, and live screen mirroring.",
                 12.5f, false, false));
 
         dozeGuidanceBox = makeInsetBox(dp(8));
@@ -1092,7 +1104,17 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         rootContainer.addView(pullRefreshLayout, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // CaliberToastBanner (T19): redacted error toast + 1-tap Retry + 48dp dismiss
+        bottomNavScrim = new View(this);
+        bottomNavScrim.setClickable(false);
+        bottomNavScrim.setFocusable(false);
+        bottomNavScrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        bottomNavScrim.setVisibility(View.GONE);
+        rootContainer.addView(bottomNavScrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                lastScrimHeightPx,
+                Gravity.BOTTOM | Gravity.FILL_HORIZONTAL));
+
+        // CaliberToastBanner (T19): redacted error toast + 1-tap Retry + 48dp dismiss (above scrim & nav/IME)
         caliberToastBanner = new LinearLayout(this);
         caliberToastBanner.setOrientation(LinearLayout.HORIZONTAL);
         caliberToastBanner.setGravity(Gravity.CENTER_VERTICAL);
@@ -1148,18 +1170,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
-        toastLp.setMargins(dp(16), 0, dp(16), dp(24));
+        toastLp.setMargins(dp(16), 0, dp(16), dp(16) + lastScrimHeightPx);
         rootContainer.addView(caliberToastBanner, toastLp);
-
-        bottomNavScrim = new View(this);
-        bottomNavScrim.setClickable(false);
-        bottomNavScrim.setFocusable(false);
-        bottomNavScrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        bottomNavScrim.setVisibility(View.GONE);
-        rootContainer.addView(bottomNavScrim, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                lastScrimHeightPx,
-                Gravity.BOTTOM | Gravity.FILL_HORIZONTAL));
 
         setContentView(rootContainer);
         rootScroll.requestApplyInsets();
@@ -1455,7 +1467,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (userInitiated) {
             CaliberAsyncAction.TransitionResult begin = refreshAction.tryBegin(System.currentTimeMillis(), reduced);
             if (!begin.accepted) {
-                // In-flight dedupe lock: drop overlapping taps while GET /devices is running.
+                // In-flight dedupe lock: sync pull indicator so pull-to-refresh never sticks spinning.
+                if (pullRefreshLayout != null) {
+                    pullRefreshLayout.setRefreshing(refreshAction.isInFlight());
+                }
                 return;
             }
             actionToken = begin.token;
@@ -2763,18 +2778,22 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (st == ConnectionSnapshot.State.STOPPING) {
             return;
         }
-        CaliberAsyncAction.TransitionResult tapTr = connectAction.tryBegin(
-                System.currentTimeMillis(), isReducedMotionEnabled());
-        if (tapTr.accepted) {
-            performCaliberHaptic(connectToggleBtn, tapTr.haptic);
-            applyTapFeedback(connectToggleBtn, isReducedMotionEnabled());
-            connectAction.reset();
-        }
+        boolean reduced = isReducedMotionEnabled();
         if (st != ConnectionSnapshot.State.STOPPED) {
+            connectAction.reset();
+            activeConnectToken = -1L;
+            applyTapFeedback(connectToggleBtn, reduced);
             startService(new Intent(this, ChaosRelayService.class).setAction(ChaosRelayService.ACTION_STOP));
             uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 800L);
             return;
         }
+        CaliberAsyncAction.TransitionResult tapTr = connectAction.tryBegin(System.currentTimeMillis(), reduced);
+        if (!tapTr.accepted) {
+            return;
+        }
+        activeConnectToken = tapTr.token;
+        performCaliberHaptic(connectToggleBtn, tapTr.haptic);
+        applyPressScaleAnimation(connectToggleBtn, reduced);
         startRelayFromConfigIfValid();
         uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 1_500L);
     }
@@ -3205,6 +3224,25 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             connectToggleBtn.setText(connSnap.card2PrimaryActionLabel());
         }
         connectToggleBtn.setEnabled(connSnap.isPrimaryActionEnabled());
+        if (activeConnectToken > 0L) {
+            if (connSnap.state == ConnectionSnapshot.State.CONNECTED) {
+                CaliberAsyncAction.TransitionResult settled = connectAction.completeSuccess(
+                        activeConnectToken, System.currentTimeMillis(), isReducedMotionEnabled());
+                activeConnectToken = -1L;
+                if (settled.accepted) {
+                    performCaliberHaptic(relayPill, settled.haptic);
+                    if (settled.motionDurationMs > 0) {
+                        applyMotionPulse(relayPill, CaliberMotionSpec.confirmPulse(false));
+                    }
+                    connectAction.reset();
+                }
+            } else if (connSnap.state == ConnectionSnapshot.State.STOPPED
+                    || connSnap.state == ConnectionSnapshot.State.BACKOFF
+                    || connSnap.state == ConnectionSnapshot.State.NO_NETWORK) {
+                connectAction.reset();
+                activeConnectToken = -1L;
+            }
+        }
         uiHandler.removeCallbacks(backoffCountdownTicker);
         if (activityResumed
                 && connSnap.state == ConnectionSnapshot.State.BACKOFF
@@ -3273,7 +3311,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             if (batterySettingsBtn != null) {
                 batterySettingsBtn.setText(DozeExemptionPolicy.actionLabel(dozeStatus));
             }
-            updateDozeGuidanceCard(connSnap.remotePeers(), refNow);
         }
         if (traceView != null) {
             traceView.setText(LogRedactor.scrub(formatCommandTrace(mgr.commandTrace().snapshot())));
@@ -3835,7 +3872,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             return;
         }
         performCaliberHaptic(view, CaliberAsyncAction.HapticCue.LIGHT_TAP);
-        if (reducedMotion) {
+        applyPressScaleAnimation(view, reducedMotion);
+    }
+
+    private void applyPressScaleAnimation(View view, boolean reducedMotion) {
+        if (view == null || reducedMotion) {
             return;
         }
         view.animate().cancel();

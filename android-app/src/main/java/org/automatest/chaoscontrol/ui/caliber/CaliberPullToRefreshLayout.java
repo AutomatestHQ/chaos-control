@@ -39,10 +39,13 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
 
     private ScrollView targetScroll;
     private OnRefreshListener refreshListener;
+    private boolean trackingDown = false;
     private boolean dragging = false;
     private boolean refreshing = false;
     private boolean armedHapticFired = false;
     private boolean detached = false;
+    private int activePointerId = MotionEvent.INVALID_POINTER_ID;
+    private int topInsetPx = 0;
     private float startY = 0f;
     private float startX = 0f;
     private float currentPullPx = 0f;
@@ -95,6 +98,20 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
 
     public void setOnRefreshListener(OnRefreshListener listener) {
         this.refreshListener = listener;
+    }
+
+    /** Aligns the floating refresh pill below status bar / display cutout insets. */
+    public void setTopInsetPx(int insetTopPx) {
+        int clamped = Math.max(0, insetTopPx);
+        if (clamped == topInsetPx) {
+            return;
+        }
+        topInsetPx = clamped;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) indicatorPill.getLayoutParams();
+        if (lp != null) {
+            lp.topMargin = topInsetPx + dp(12);
+            indicatorPill.setLayoutParams(lp);
+        }
     }
 
     public void applyCaliberTheme(boolean dark) {
@@ -160,7 +177,9 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
     public void detach() {
         detached = true;
         refreshing = false;
+        trackingDown = false;
         dragging = false;
+        activePointerId = MotionEvent.INVALID_POINTER_ID;
         refreshListener = null;
         indicatorPill.animate().cancel();
         indicatorPill.setVisibility(View.INVISIBLE);
@@ -172,37 +191,68 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
 
     @Override
     public boolean onInterceptTouchEvent(MotionEvent ev) {
-        if (detached || refreshing || canChildScrollUp()) {
+        if (detached || refreshing) {
+            trackingDown = false;
+            dragging = false;
             return false;
         }
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
-            startX = ev.getX();
-            startY = ev.getY();
             dragging = false;
             armedHapticFired = false;
             currentPullPx = 0f;
-        } else if (action == MotionEvent.ACTION_MOVE) {
-            float dy = ev.getY() - startY;
-            float dx = Math.abs(ev.getX() - startX);
+            if (canChildScrollUp()) {
+                trackingDown = false;
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
+                return false;
+            }
+            trackingDown = true;
+            activePointerId = ev.getPointerId(0);
+            startX = ev.getX(0);
+            startY = ev.getY(0);
+            return false;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (!trackingDown || activePointerId == MotionEvent.INVALID_POINTER_ID || canChildScrollUp()) {
+                return false;
+            }
+            int idx = ev.findPointerIndex(activePointerId);
+            if (idx < 0) {
+                trackingDown = false;
+                return false;
+            }
+            float dy = ev.getY(idx) - startY;
+            float dx = Math.abs(ev.getX(idx) - startX);
             if (dy > touchSlopPx && dy > dx * 1.25f) {
                 dragging = true;
                 return true;
             }
-        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            return false;
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP) {
+            handleSecondaryPointerUp(ev);
+            return false;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            trackingDown = false;
             dragging = false;
+            activePointerId = MotionEvent.INVALID_POINTER_ID;
         }
         return false;
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
-        if (detached || refreshing) {
+        if (detached || refreshing || !trackingDown) {
             return false;
         }
         int action = ev.getActionMasked();
         if (action == MotionEvent.ACTION_MOVE) {
-            float rawDy = Math.max(0f, ev.getY() - startY);
+            int idx = ev.findPointerIndex(activePointerId);
+            if (idx < 0) {
+                return false;
+            }
+            float rawDy = Math.max(0f, ev.getY(idx) - startY);
             double resisted = CaliberMotionSpec.rubberBandBoundary(rawDy, maxPullDistancePx * 2.0d);
             currentPullPx = (float) Math.min(maxPullDistancePx, Math.max(0.0d, resisted));
             float progress = Math.min(1f, currentPullPx / Math.max(1f, triggerDistancePx));
@@ -220,11 +270,17 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
             }
             return true;
         }
+        if (action == MotionEvent.ACTION_POINTER_UP) {
+            handleSecondaryPointerUp(ev);
+            return true;
+        }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             boolean shouldTrigger = (action == MotionEvent.ACTION_UP)
                     && dragging
                     && currentPullPx >= triggerDistancePx;
+            trackingDown = false;
             dragging = false;
+            activePointerId = MotionEvent.INVALID_POINTER_ID;
             if (shouldTrigger && refreshListener != null) {
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 setRefreshing(true);
@@ -235,6 +291,23 @@ public final class CaliberPullToRefreshLayout extends FrameLayout {
             return true;
         }
         return super.onTouchEvent(ev);
+    }
+
+    private void handleSecondaryPointerUp(MotionEvent ev) {
+        int pointerIndex = ev.getActionIndex();
+        int pointerId = ev.getPointerId(pointerIndex);
+        if (pointerId == activePointerId) {
+            int newIndex = pointerIndex == 0 ? 1 : 0;
+            if (newIndex < ev.getPointerCount()) {
+                activePointerId = ev.getPointerId(newIndex);
+                startX = ev.getX(newIndex);
+                startY = ev.getY(newIndex);
+            } else {
+                activePointerId = MotionEvent.INVALID_POINTER_ID;
+                trackingDown = false;
+                dragging = false;
+            }
+        }
     }
 
     private boolean isReducedMotionEnabled() {

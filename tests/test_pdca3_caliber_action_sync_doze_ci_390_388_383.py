@@ -232,10 +232,34 @@ public final class Pdca3Harness {
         check(errTr.retryAvailable, "1-tap Retry (T19) available");
         check("Refresh failed [SocketTimeoutException]".equals(errTr.errorBannerText),
                 "redacted error banner: " + errTr.errorBannerText);
-        // Secret/URL redaction check
-        String leaked = CaliberAsyncAction.redactErrorCode("https://secret.example/ws?token=abcdef0123456789abcdef0123456789");
-        check(!leaked.contains("secret.example") && !leaked.contains("abcdef0123456789"),
-                "URL/token must be redacted: " + leaked);
+        // Strict allowlist secret/URL/JWT/Bearer/short-hex redaction checks
+        check("[NetworkError]".equals(
+                CaliberAsyncAction.redactErrorCode("https://secret.example/ws?token=" + "abcdef0123456789" + "abcdef0123456789")),
+                "URL with token must collapse to [NetworkError]");
+        check("[NetworkError]".equals(
+                CaliberAsyncAction.redactErrorCode("eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def")),
+                "JWT must collapse to [NetworkError]");
+        check("[NetworkError]".equals(
+                CaliberAsyncAction.redactErrorCode("Bearer " + "super-secret-value")),
+                "Bearer header must collapse to [NetworkError]");
+        check("[NetworkError]".equals(
+                CaliberAsyncAction.redactErrorCode("ghp" + "_1234567890abcdef1234567890")),
+                "PAT must collapse to [NetworkError]");
+        check("[NetworkError]".equals(
+                CaliberAsyncAction.redactErrorCode("deadbeef1234")),
+                "short hex must collapse to [NetworkError]");
+        check("[HTTP 503]".equals(CaliberAsyncAction.redactErrorCode("HTTP 503")), "HTTP 503 allowed");
+        check("[USER_TAKEOVER_EPOCH_REVOKED]".equals(
+                CaliberAsyncAction.redactErrorCode("USER_TAKEOVER_EPOCH_REVOKED")), "allowlisted stream code");
+        check("[E2EEDecryptError]".equals(
+                CaliberAsyncAction.redactErrorCode("E2EEDecryptError")), "allowlisted E2EE code");
+
+        // Truthful relay retry action label (never falsely claims Connected before reconnect)
+        CaliberAsyncAction relayRetry = CaliberAsyncAction.forRelayRetry();
+        CaliberAsyncAction.TransitionResult rr1 = relayRetry.tryBegin(t0, false);
+        CaliberAsyncAction.TransitionResult rr2 = relayRetry.completeSuccess(rr1.token, t0 + 10L, false);
+        check(rr2.accepted && "\u2713 Retrying".equals(rr2.displayLabel),
+                "relay retry must display truthful Retrying confirmation: " + rr2.displayLabel);
 
         // 1-tap Retry transitions ERROR -> LOADING -> SUCCESS
         CaliberAsyncAction.TransitionResult retryTap = refresh.tryBegin(t0 + 2_300L, false);
@@ -295,11 +319,16 @@ public final class Pdca3Harness {
         ConnectionSnapshot.PeerView onlinePeer = new ConnectionSnapshot.PeerView(
                 "Acme Primary-A", "phone", "android", "mobile", "relay_wss_e2ee",
                 true, false, serverNow - 2_000L, false, false);
+        ConnectionSnapshot.PeerView offlineIosPeer = new ConnectionSnapshot.PeerView(
+                "Acme iPhone-C", "iphone", "ios", "mobile", "relay_wss_e2ee",
+                false, false, serverNow - 20L * 60_000L, false, false);
         List<ConnectionSnapshot.PeerView> peersWithSleeper = Arrays.asList(onlinePeer, sleepingPeer);
         check(DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(peersWithSleeper, serverNow),
                 "detects sleeping offline Android peer");
         check(!DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(Collections.singletonList(onlinePeer), serverNow),
                 "online Android peer is not sleeping");
+        check(!DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(Collections.singletonList(offlineIosPeer), serverNow),
+                "offline iOS peer must NOT trigger Android OEM Doze hint");
         check(DozeExemptionPolicy.evaluate(false, false) == DozeExemptionPolicy.Status.NEEDS_EXEMPTION,
                 "unexempted local device -> NEEDS_EXEMPTION");
         check(DozeExemptionPolicy.evaluate(true, true) == DozeExemptionPolicy.Status.PEER_SLEEPING_HINT,
@@ -478,10 +507,11 @@ public final class Pdca3Harness {
         for marker in (
             "CaliberAsyncAction.forRefresh()",
             "CaliberAsyncAction.forConnect()",
-            "CaliberAsyncAction.forRetry()",
+            "CaliberAsyncAction.forRelayRetry()",
             "CaliberAsyncAction.forPair()",
             "CaliberAsyncAction.forMirror()",
             "CaliberPullToRefreshLayout",
+            "pullRefreshLayout.setTopInsetPx(sysInsets.top)",
             "CaliberAsyncAction.formatPeerStaleness(",
             "CaliberAsyncAction.formatFreshnessTimestamp(",
             "CaliberAsyncAction.detectChangedPeerIds(",
@@ -497,13 +527,16 @@ public final class Pdca3Harness {
         ):
             self.assertIn(marker, main_src, f"MainActivity missing marker: {marker}")
 
-        # LiveScreenMirrorActivity live wiring + PR #387 preservation
+        # LiveScreenMirrorActivity live wiring + retry state-settling + PR #387 preservation
         for marker in (
             "CaliberAsyncAction.forRetry()",
             "retryAction.tryBegin(",
             "retryAction.completeSuccess(",
             "retryAction.completeError(",
             "retryAction.detach()",
+            "settleRetryError(errCode)",
+            'settleRetryError("E2EEDecryptError")',
+            "resetRetryActionQuietly()",
             "mirrorToastBanner",
             "computeFocalPanAfterScale",
             "updateTwoFingerCentroid",
@@ -514,9 +547,15 @@ public final class Pdca3Harness {
         self.assertNotIn("LayoutParams.FLAG_SECURE", mirror_src)
         self.assertNotIn("addFlags(WindowManager.LayoutParams.FLAG_SECURE", mirror_src)
 
-        # Pull-to-refresh uses RubberBandBoundary and Caliber tokens (zero banned hexes)
-        self.assertIn("CaliberMotionSpec.rubberBandBoundary(", pull_src)
-        self.assertIn("CaliberComponentKit.tokens(", pull_src)
+        # Pull-to-refresh uses RubberBandBoundary, Caliber tokens, top inset, and pointer tracking
+        for marker in (
+            "CaliberMotionSpec.rubberBandBoundary(",
+            "CaliberComponentKit.tokens(",
+            "setTopInsetPx(",
+            "trackingDown",
+            "activePointerId",
+        ):
+            self.assertIn(marker, pull_src, f"CaliberPullToRefreshLayout missing marker: {marker}")
 
         # #388 manifest + zero banned legacy navy hex
         self.assertIn("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", manifest_src)
@@ -544,9 +583,10 @@ public final class Pdca3Harness {
         for mac_job in ("hud-proof-macos", "ios-simulator-contract", "ios-xtool-ipa"):
             self.assertNotIn(mac_job, mr_block)
 
-        # 2. security.yml CodeQL SAST covering Python, Java, JS/TS with SHA-pinned actions
+        # 2. security.yml CodeQL SAST covering Python, Java, JS/TS with SHA-pinned actions & persist-credentials: false
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", sec_yml)
         self.assertIn("security-events: write", sec_yml)
+        self.assertIn("persist-credentials: false", sec_yml)
         for lang in ('"python"', '"java-kotlin"', '"javascript-typescript"'):
             self.assertIn(lang, sec_yml)
         self.assertIn("build-mode: none", sec_yml)
@@ -555,16 +595,24 @@ public final class Pdca3Harness {
         for target in uses_lines:
             self.assertRegex(target, r"^[^@]+@[0-9a-f]{40}$", f"Unpinned action in security.yml: {target}")
 
-        # 3. dependabot.yml covers github-actions, pip, npm (cloudflare-worker), docker (relay-server)
+        # 3. dependabot.yml structurally maps each package-ecosystem to its real directory + manifest
+        dep_entries = re.findall(
+            r'-\s*package-ecosystem:\s*"([^"]+)"\s*\n\s*directory:\s*"([^"]+)"',
+            dep_yml,
+        )
+        dep_map = dict(dep_entries)
         for eco, directory, manifest in (
             ("github-actions", "/", ".github/workflows/ci.yml"),
             ("pip", "/relay-server", "relay-server/requirements.txt"),
             ("npm", "/cloudflare-worker", "cloudflare-worker/package.json"),
             ("docker", "/relay-server", "relay-server/Dockerfile"),
         ):
-            self.assertIn(f'package-ecosystem: "{eco}"', dep_yml)
-            self.assertIn(f'directory: "{directory}"', dep_yml)
+            self.assertEqual(dep_map.get(eco), directory, f"Dependabot {eco} directory mismatch: {dep_map}")
             self.assertTrue((REPO_ROOT / manifest).is_file(), f"Missing manifest for Dependabot {eco}: {manifest}")
+        # Verify cloudflare-worker/package.json is private and omits hardcoded version to avoid drift
+        worker_pkg = json.loads((REPO_ROOT / "cloudflare-worker/package.json").read_text(encoding="utf-8"))
+        self.assertTrue(worker_pkg.get("private"))
+        self.assertNotIn("version", worker_pkg)
 
         # 4. release-daily.yml non-cancelling + Caliber & approval gates
         self.assertIn("cancel-in-progress: false", daily_yml)
