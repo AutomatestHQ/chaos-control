@@ -472,7 +472,8 @@ class TestCircuitBreakersAndWsBackoff(unittest.TestCase):
     def test_resolve_candidates_local_relay_priority_minus_one(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             secrets_dir = Path(td)
-            (secrets_dir / "desktop_relay_config.json").write_text(
+            cfg_p = secrets_dir / "desktop_relay_config.json"
+            cfg_p.write_text(
                 json.dumps(
                     {
                         "local_relay_url": "http://127.0.0.1:10123",
@@ -481,6 +482,7 @@ class TestCircuitBreakersAndWsBackoff(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            os.chmod(cfg_p, 0o600)
             cands = cdd.resolve_desktop_transport_candidates(
                 secrets_dir,
                 relay_http_url="https://relay.example.invalid",
@@ -974,10 +976,12 @@ class TestR1AdversarialReviewFixes(unittest.TestCase):
         for bad_url in bad_local:
             with self.subTest(bad_url=bad_url), tempfile.TemporaryDirectory() as td:
                 secrets_dir = Path(td)
-                (secrets_dir / "desktop_relay_config.json").write_text(
+                cfg_p = secrets_dir / "desktop_relay_config.json"
+                cfg_p.write_text(
                     json.dumps({"local_relay_url": bad_url}),
                     encoding="utf-8",
                 )
+                os.chmod(cfg_p, 0o600)
                 cands = cdd.resolve_desktop_transport_candidates(
                     secrets_dir,
                     relay_http_url="https://relay.example.invalid",
@@ -1047,10 +1051,12 @@ class TestR1AdversarialReviewFixes(unittest.TestCase):
                 seq=7,
                 ttl_ms=CCB1_DEFAULT_TUNNEL_TTL_MS,
             )
-            (secrets_dir / "desktop_relay_config.json").write_text(
+            cfg_p = secrets_dir / "desktop_relay_config.json"
+            cfg_p.write_text(
                 json.dumps({"ccb1_beacon": beacon}),
                 encoding="utf-8",
             )
+            os.chmod(cfg_p, 0o600)
             daemon = cdd.StandaloneDesktopDaemon(
                 nickname="r2desk",
                 secrets_dir=secrets_dir,
@@ -1128,10 +1134,12 @@ class TestR1AdversarialReviewFixes(unittest.TestCase):
         # 5. IPv6 loopback local_relay_url accepted
         with tempfile.TemporaryDirectory() as td:
             secrets_dir = Path(td)
-            (secrets_dir / "desktop_relay_config.json").write_text(
+            cfg_p = secrets_dir / "desktop_relay_config.json"
+            cfg_p.write_text(
                 json.dumps({"local_relay_url": "http://[::1]:10123"}),
                 encoding="utf-8",
             )
+            os.chmod(cfg_p, 0o600)
             cands = cdd.resolve_desktop_transport_candidates(secrets_dir)
             self.assertEqual([c.kind for c in cands], ["lan"])
             self.assertEqual(cands[0].ws_url, "ws://[::1]:10123/ws")
