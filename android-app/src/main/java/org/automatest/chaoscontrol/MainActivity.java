@@ -31,6 +31,7 @@ import android.text.InputType;
 import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MotionEvent;
@@ -50,8 +51,10 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.automatest.chaoscontrol.ui.caliber.CaliberAsyncAction;
 import org.automatest.chaoscontrol.ui.caliber.CaliberComponentKit;
 import org.automatest.chaoscontrol.ui.caliber.CaliberMotionSpec;
+import org.automatest.chaoscontrol.ui.caliber.CaliberPullToRefreshLayout;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -102,11 +105,21 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private final List<TextView> secondaryTexts = new ArrayList<>();
     private final List<Button> primaryButtons = new ArrayList<>();
     private final List<Button> secondaryButtons = new ArrayList<>();
+    private final List<Button> quietSecondaryButtons = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService deviceApiExec = Executors.newSingleThreadExecutor();
     private final ExecutorService userActionExec = Executors.newSingleThreadExecutor();
     private final AtomicBoolean devicesPollInFlight = new AtomicBoolean(false);
     private final AtomicBoolean selfTestInFlight = new AtomicBoolean(false);
+
+    private final CaliberAsyncAction refreshAction = CaliberAsyncAction.forRefresh();
+    private final CaliberAsyncAction connectAction = CaliberAsyncAction.forConnect();
+    private final CaliberAsyncAction retryAction = CaliberAsyncAction.forRetry();
+    private final CaliberAsyncAction pairAction = CaliberAsyncAction.forPair();
+    private final CaliberAsyncAction mirrorAction = CaliberAsyncAction.forMirror();
+    private Runnable pendingRefreshResetRunnable;
+    private Runnable pendingPairResetRunnable;
+    private Runnable pendingRetryResetRunnable;
 
     private static final String STATE_ADVANCED_EXPANDED = "advanced_expanded";
     private static final String STATE_LOG_PAUSED = "log_paused";
@@ -115,8 +128,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private static final String STATE_SEEN_EXIT_KEYS = "seen_exit_keys";
 
     private FrameLayout rootContainer;
+    private CaliberPullToRefreshLayout pullRefreshLayout;
     private ScrollView rootScroll;
     private View bottomNavScrim;
+    private LinearLayout caliberToastBanner;
+    private TextView caliberToastTextView;
+    private Button caliberToastRetryBtn;
+    private Button caliberToastDismissBtn;
+    private Runnable caliberToastRetryAction;
     private int lastScrimHeightPx = 0;
     private Button themeBtn;
     private int lastNightMode = Configuration.UI_MODE_NIGHT_UNDEFINED;
@@ -148,11 +167,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     // Card 3: Fleet Devices & Connections (M:N Mesh + legacy Mobile/Desktop slots)
     private Button refreshDevicesBtn;
+    private TextView fleetFreshnessView;
+    private LinearLayout dozeGuidanceBox;
+    private TextView dozeGuidanceTitleView;
+    private TextView dozeGuidanceBodyView;
+    private Button dozeGuidanceActionBtn;
     private Button pairDeviceBtn;
     private LinearLayout fleetPeersContainer;
     private TextView fleetConnectionsView;
     private JSONArray liveFleetPeers = new JSONArray();
     private JSONArray liveFleetConnections = new JSONArray();
+    private final Map<String, String> lastPeerFingerprints = new LinkedHashMap<>();
+    private final Set<String> highlightedPeerIds = new HashSet<>();
 
     private TextView mobileNameView;
     private TextView mobileSubtitleView;
@@ -203,6 +229,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private boolean updatingPauseUi = false;
     private EditText blockedPkgsInput;
     private TextView batteryWarningView;
+    private Button batterySettingsBtn;
     private TextView a11yHintView;
     private TextView traceView;
 
@@ -305,6 +332,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        mirrorAction.reset();
+        connectAction.reset();
         int nightMode = currentSystemNightMode();
         if (nightMode != lastNightMode) {
             lastNightMode = nightMode;
@@ -352,6 +381,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     @Override
     protected void onDestroy() {
+        refreshAction.detach();
+        connectAction.detach();
+        retryAction.detach();
+        pairAction.detach();
+        mirrorAction.detach();
+        if (pullRefreshLayout != null) {
+            pullRefreshLayout.detach();
+        }
         uiHandler.removeCallbacksAndMessages(null);
         deviceApiExec.shutdownNow();
         userActionExec.shutdownNow();
@@ -597,14 +634,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         retryLp.topMargin = dp(6);
         retryNowBtn.setLayoutParams(retryLp);
         retryNowBtn.setVisibility(View.GONE);
-        retryNowBtn.setOnClickListener(v -> {
-            try {
-                Intent retryIntent = new Intent(this, ChaosRelayService.class)
-                        .setAction(ChaosRelayService.ACTION_RETRY_NOW);
-                startForegroundService(retryIntent);
-            } catch (Throwable ignored) {
-            }
-        });
+        retryNowBtn.setOnClickListener(v -> onRetryNowClicked());
         card2.addView(retryNowBtn);
 
         advancedToggleView = makeText("Advanced ▸", 12.5f, true, false);
@@ -677,15 +707,36 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         cdHead.setGravity(Gravity.CENTER_VERTICAL);
         TextView cdTitle = makeText("3. Fleet Devices & Connections", 14f, true, true);
         cdTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        refreshDevicesBtn = makeSecondaryButton("Refresh");
+        refreshDevicesBtn = makeQuietSecondaryButton("Refresh");
+        refreshDevicesBtn.setMinWidth(dp(108));
+        refreshDevicesBtn.setMinimumWidth(dp(108));
         refreshDevicesBtn.setOnClickListener(v -> fetchConnectedDevicesAsync(true));
         cdHead.addView(cdTitle);
         cdHead.addView(refreshDevicesBtn);
         cardDevices.addView(cdHead);
 
+        fleetFreshnessView = makeText("Not synced yet", 11f, false, false);
+        fleetFreshnessView.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+        fleetFreshnessView.setPadding(0, 0, 0, dp(4));
+        cardDevices.addView(fleetFreshnessView);
+
         cardDevices.addView(makeText(
-                "Manage all paired Android/iOS phones and Linux/macOS/Windows desktops, and live screen mirroring.",
+                "Pull down or tap Refresh to sync paired Android/iOS phones and Linux/macOS/Windows desktops.",
                 12.5f, false, false));
+
+        dozeGuidanceBox = makeInsetBox(dp(8));
+        dozeGuidanceBox.setVisibility(View.GONE);
+        dozeGuidanceTitleView = makeText("Keep relay awake while screen sleeps", 12.5f, true, true);
+        dozeGuidanceBodyView = makeText("", 11f, false, false);
+        dozeGuidanceBodyView.setPadding(0, dp(2), 0, dp(6));
+        dozeGuidanceActionBtn = makeSecondaryButton("Exempt Battery Optimization");
+        dozeGuidanceActionBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dozeGuidanceActionBtn.setOnClickListener(v -> openBatteryExemptionSettings());
+        dozeGuidanceBox.addView(dozeGuidanceTitleView);
+        dozeGuidanceBox.addView(dozeGuidanceBodyView);
+        dozeGuidanceBox.addView(dozeGuidanceActionBtn);
+        cardDevices.addView(dozeGuidanceBox);
 
         LinearLayout fleetTopActions = new LinearLayout(this);
         fleetTopActions.setOrientation(LinearLayout.HORIZONTAL);
@@ -694,7 +745,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         pairDeviceBtn = makePrimaryButton("Pair Device");
         pairDeviceBtn.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        pairDeviceBtn.setOnClickListener(v -> showPairDeviceDialog());
+        pairDeviceBtn.setOnClickListener(v -> {
+            applyTapFeedback(pairDeviceBtn, isReducedMotionEnabled());
+            showPairDeviceDialog();
+        });
 
         fleetTopActions.addView(pairDeviceBtn);
         cardDevices.addView(fleetTopActions);
@@ -730,14 +784,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         mobBtns.setOrientation(LinearLayout.HORIZONTAL);
         mobBtns.setPadding(0, dp(8), 0, 0);
 
-        mobileRenameBtn = makeSecondaryButton("Rename");
+        mobileRenameBtn = makeQuietSecondaryButton("Rename");
         mobileRenameBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         mobileRenameBtn.setOnClickListener(v -> showRenameDeviceDialog("mobile", liveMobileNickname));
 
         View mobSpacer = new View(this);
         mobSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
 
-        mobileActionBtn = makeSecondaryButton("Reconnect");
+        mobileActionBtn = makeQuietSecondaryButton("Reconnect");
         mobileActionBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         mobileActionBtn.setOnClickListener(v -> onMobileConnectOrDisconnectClicked());
 
@@ -771,14 +825,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         desktopActionsRow.setPadding(0, dp(8), 0, 0);
         desktopActionsRow.setVisibility(View.GONE);
 
-        desktopRenameBtn = makeSecondaryButton("Rename");
+        desktopRenameBtn = makeQuietSecondaryButton("Rename");
         desktopRenameBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         desktopRenameBtn.setOnClickListener(v -> showRenameDeviceDialog("desktop", liveDesktopNickname));
 
         View deskSpacer = new View(this);
         deskSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
 
-        desktopActionBtn = makeSecondaryButton("Disconnect");
+        desktopActionBtn = makeQuietSecondaryButton("Disconnect");
         desktopActionBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         desktopActionBtn.setOnClickListener(v -> onDesktopDisconnectOrReconnectClicked());
 
@@ -1013,15 +1067,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         batteryWarningView.setPadding(0, dp(10), 0, dp(4));
         cardPolicy.addView(batteryWarningView);
 
-        Button batteryBtn = makeSecondaryButton("Battery Optimization Settings");
-        batteryBtn.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-            } catch (Throwable t) {
-                Toast.makeText(this, "Cannot open battery settings", Toast.LENGTH_SHORT).show();
-            }
-        });
-        cardPolicy.addView(batteryBtn);
+        batterySettingsBtn = makeSecondaryButton("Battery Optimization Settings");
+        batterySettingsBtn.setOnClickListener(v -> openBatteryExemptionSettings());
+        cardPolicy.addView(batterySettingsBtn);
 
         cardPolicy.addView(makeText("Recent Non-Sensitive CommandTrace (tokens/status/ms only)", 11f, true, false));
         traceView = new TextView(this);
@@ -1038,8 +1086,70 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         page.addView(cardPolicy);
 
         rootScroll.addView(page);
-        rootContainer.addView(rootScroll, new FrameLayout.LayoutParams(
+        pullRefreshLayout = new CaliberPullToRefreshLayout(this);
+        pullRefreshLayout.attachScrollView(rootScroll);
+        pullRefreshLayout.setOnRefreshListener(() -> fetchConnectedDevicesAsync(true));
+        rootContainer.addView(pullRefreshLayout, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // CaliberToastBanner (T19): redacted error toast + 1-tap Retry + 48dp dismiss
+        caliberToastBanner = new LinearLayout(this);
+        caliberToastBanner.setOrientation(LinearLayout.HORIZONTAL);
+        caliberToastBanner.setGravity(Gravity.CENTER_VERTICAL);
+        caliberToastBanner.setPadding(dp(12), dp(8), dp(8), dp(8));
+        caliberToastBanner.setElevation(dp(6));
+        caliberToastBanner.setVisibility(View.GONE);
+
+        caliberToastTextView = new TextView(this);
+        caliberToastTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        caliberToastTextView.setTypeface(Typeface.DEFAULT_BOLD);
+        caliberToastTextView.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        caliberToastTextView.setPaddingRelative(0, 0, dp(8), 0);
+
+        caliberToastRetryBtn = new Button(this);
+        caliberToastRetryBtn.setText("Retry");
+        caliberToastRetryBtn.setAllCaps(false);
+        caliberToastRetryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        caliberToastRetryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        caliberToastRetryBtn.setMinHeight(fittsPx);
+        caliberToastRetryBtn.setMinimumHeight(fittsPx);
+        caliberToastRetryBtn.setMinWidth(dp(72));
+        caliberToastRetryBtn.setMinimumWidth(dp(72));
+        caliberToastRetryBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        caliberToastRetryBtn.setOnClickListener(v -> {
+            Runnable retry = caliberToastRetryAction;
+            hideCaliberToastBanner();
+            if (retry != null) {
+                retry.run();
+            }
+        });
+
+        caliberToastDismissBtn = new Button(this);
+        caliberToastDismissBtn.setText("\u2715");
+        caliberToastDismissBtn.setAllCaps(false);
+        caliberToastDismissBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        caliberToastDismissBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        caliberToastDismissBtn.setContentDescription("Dismiss error banner");
+        caliberToastDismissBtn.setGravity(Gravity.CENTER);
+        caliberToastDismissBtn.setPadding(0, 0, 0, 0);
+        caliberToastDismissBtn.setMinWidth(fittsPx);
+        caliberToastDismissBtn.setMinimumWidth(fittsPx);
+        caliberToastDismissBtn.setMinHeight(fittsPx);
+        caliberToastDismissBtn.setMinimumHeight(fittsPx);
+        caliberToastDismissBtn.setLayoutParams(new LinearLayout.LayoutParams(fittsPx, fittsPx));
+        caliberToastDismissBtn.setOnClickListener(v -> hideCaliberToastBanner());
+
+        caliberToastBanner.addView(caliberToastTextView);
+        caliberToastBanner.addView(caliberToastRetryBtn);
+        caliberToastBanner.addView(caliberToastDismissBtn);
+
+        FrameLayout.LayoutParams toastLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+        toastLp.setMargins(dp(16), 0, dp(16), dp(24));
+        rootContainer.addView(caliberToastBanner, toastLp);
 
         bottomNavScrim = new View(this);
         bottomNavScrim.setClickable(false);
@@ -1324,12 +1434,35 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 || !resolveRelayHttpBaseUrl(cfg.lanWsUrl()).isEmpty()
                 || !cfg.ccb1Beacon().isEmpty();
         final String secret = cfg.secretHex();
+        final boolean reduced = isReducedMotionEnabled();
         if (!hasTransport || !ChaosConfigStore.isValidRelaySecretHex(secret)) {
             hasServerSnapshot = false;
+            if (pullRefreshLayout != null) {
+                pullRefreshLayout.setRefreshing(false);
+            }
+            if (userInitiated) {
+                CaliberAsyncAction.TransitionResult begin = refreshAction.tryBegin(System.currentTimeMillis(), reduced);
+                if (begin.accepted) {
+                    CaliberAsyncAction.TransitionResult errTr = refreshAction.completeError(
+                            begin.token, "ConfigNotReady", System.currentTimeMillis(), reduced);
+                    applyRefreshActionTransition(errTr, () -> fetchConnectedDevicesAsync(true));
+                }
+            }
             renderConnectedDevicesUi();
             return;
         }
-        if (!userInitiated) {
+        final long actionToken;
+        if (userInitiated) {
+            CaliberAsyncAction.TransitionResult begin = refreshAction.tryBegin(System.currentTimeMillis(), reduced);
+            if (!begin.accepted) {
+                // In-flight dedupe lock: drop overlapping taps while GET /devices is running.
+                return;
+            }
+            actionToken = begin.token;
+            hideCaliberToastBanner();
+            applyRefreshActionTransition(begin, null);
+        } else {
+            actionToken = -1L;
             if (!currentConnectionSnapshot().shouldRunBackgroundDevicesPoll()) {
                 return;
             }
@@ -1346,14 +1479,22 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     if (status == 200 && resp.optBoolean("ok", false)) {
                         runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed()) return;
-                            applyDevicesSnapshotFromJson(resp);
+                            applyDevicesSnapshotFromJson(resp, userInitiated);
+                            if (userInitiated) {
+                                long nowMs = System.currentTimeMillis();
+                                CaliberAsyncAction.TransitionResult settled = refreshAction.completeSuccess(
+                                        actionToken, nowMs, isReducedMotionEnabled());
+                                applyRefreshActionTransition(settled, null);
+                            }
                         });
                     } else if (userInitiated) {
-                        final String err = resp.optString("error", "HTTP " + status);
+                        final String errTag = "HTTP " + status;
                         runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed()) return;
                             renderConnectedDevicesUi();
-                            Toast.makeText(this, "Devices refresh unavailable (" + err + ")", Toast.LENGTH_SHORT).show();
+                            CaliberAsyncAction.TransitionResult errTr = refreshAction.completeError(
+                                    actionToken, errTag, System.currentTimeMillis(), isReducedMotionEnabled());
+                            applyRefreshActionTransition(errTr, () -> fetchConnectedDevicesAsync(true));
                         });
                     }
                 } catch (Throwable t) {
@@ -1362,7 +1503,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                         hasServerSnapshot = false;
                         renderConnectedDevicesUi();
                         if (userInitiated) {
-                            Toast.makeText(this, "Offline - showing local phone status", Toast.LENGTH_SHORT).show();
+                            CaliberAsyncAction.TransitionResult errTr = refreshAction.completeError(
+                                    actionToken, t, System.currentTimeMillis(), isReducedMotionEnabled());
+                            applyRefreshActionTransition(errTr, () -> fetchConnectedDevicesAsync(true));
                         }
                     });
                 } finally {
@@ -1372,10 +1515,81 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 }
             });
         } catch (RejectedExecutionException ree) {
-            if (!userInitiated) {
+            if (userInitiated) {
+                refreshAction.reset();
+                if (pullRefreshLayout != null) {
+                    pullRefreshLayout.setRefreshing(false);
+                }
+                if (refreshDevicesBtn != null) {
+                    refreshDevicesBtn.setText(refreshAction.idleLabel());
+                }
+            } else {
                 devicesPollInFlight.set(false);
             }
         }
+    }
+
+    private void applyRefreshActionTransition(
+            CaliberAsyncAction.TransitionResult tr,
+            Runnable retryCallback) {
+        if (tr == null || !tr.accepted) {
+            return;
+        }
+        if (pendingRefreshResetRunnable != null) {
+            uiHandler.removeCallbacks(pendingRefreshResetRunnable);
+            pendingRefreshResetRunnable = null;
+        }
+        performCaliberHaptic(refreshDevicesBtn, tr.haptic);
+        if (tr.phase == CaliberAsyncAction.Phase.LOADING) {
+            if (refreshDevicesBtn != null) {
+                int lockW = Math.max(refreshDevicesBtn.getWidth(), dp(108));
+                refreshDevicesBtn.setMinWidth(lockW);
+                refreshDevicesBtn.setMinimumWidth(lockW);
+                applyOpticalLabelSwap(refreshDevicesBtn, tr.displayLabel, tr.tapScale, tr.motionDurationMs);
+            }
+            if (pullRefreshLayout != null && !pullRefreshLayout.isRefreshing()) {
+                pullRefreshLayout.setRefreshing(true);
+            }
+        } else if (tr.phase == CaliberAsyncAction.Phase.SUCCESS) {
+            if (pullRefreshLayout != null) {
+                pullRefreshLayout.setRefreshing(false);
+            }
+            if (refreshDevicesBtn != null) {
+                applyConfirmLabelPulse(refreshDevicesBtn, tr.displayLabel, tr.motionDurationMs);
+            }
+            updateFleetFreshnessLabel(System.currentTimeMillis());
+            final long tokenToReset = tr.token;
+            pendingRefreshResetRunnable = () -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                CaliberAsyncAction.TransitionResult resetTr = refreshAction.onAutoResetTimer(tokenToReset);
+                if (resetTr.accepted && refreshDevicesBtn != null) {
+                    refreshDevicesBtn.setText(resetTr.displayLabel);
+                    highlightedPeerIds.clear();
+                }
+            };
+            uiHandler.postDelayed(pendingRefreshResetRunnable, tr.autoResetDelayMs);
+        } else if (tr.phase == CaliberAsyncAction.Phase.ERROR) {
+            if (pullRefreshLayout != null) {
+                pullRefreshLayout.setRefreshing(false);
+            }
+            if (refreshDevicesBtn != null) {
+                refreshDevicesBtn.setText(tr.displayLabel);
+            }
+            showCaliberToastBanner(tr.errorBannerText, tr.retryAvailable ? retryCallback : null);
+        }
+    }
+
+    private void updateFleetFreshnessLabel(long nowMs) {
+        if (fleetFreshnessView == null) {
+            return;
+        }
+        long lastOk = refreshAction.lastSuccessEpochMs();
+        if (lastOk <= 0L && hasServerSnapshot) {
+            lastOk = liveServerTimeMs > 0L ? liveServerTimeMs : nowMs;
+        }
+        fleetFreshnessView.setText(CaliberAsyncAction.formatFreshnessTimestamp(lastOk, nowMs));
     }
 
     private boolean isSelfMobileSnapshotEntry(JSONObject entry, ChaosConfigStore cfg) {
@@ -1549,6 +1763,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void applyDevicesSnapshotFromJson(JSONObject resp) {
+        applyDevicesSnapshotFromJson(resp, false);
+    }
+
+    private void applyDevicesSnapshotFromJson(JSONObject resp, boolean highlightChangedRows) {
         JSONArray arr = resp.optJSONArray("devices");
         Object rawNamed = resp.opt("named_devices");
         JSONObject fleetObj = resp.optJSONObject("fleet");
@@ -1649,7 +1867,33 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         liveFleetPeers = mergedPeers;
         liveFleetConnections = fConns != null ? fConns : new JSONArray();
+        Map<String, String> nextFingerprints = new LinkedHashMap<>();
+        for (int i = 0; i < mergedPeers.length(); i++) {
+            JSONObject peerObj = mergedPeers.optJSONObject(i);
+            if (peerObj == null) continue;
+            String devId = peerObj.optString("device_id", "").trim().toLowerCase(Locale.ROOT);
+            if (devId.isEmpty()) {
+                devId = peerObj.optString("nickname", "").trim().toLowerCase(Locale.ROOT);
+            }
+            if (!devId.isEmpty()) {
+                nextFingerprints.put(
+                        devId,
+                        CaliberAsyncAction.peerFingerprint(
+                                peerObj.optString("nickname", ""),
+                                peerObj.optString("slot", ""),
+                                peerObj.optString("transport", ""),
+                                peerObj.optBoolean("online", false),
+                                peerObj.optBoolean("disconnected_by_user", false)));
+            }
+        }
+        highlightedPeerIds.clear();
+        if (highlightChangedRows && !lastPeerFingerprints.isEmpty()) {
+            highlightedPeerIds.addAll(CaliberAsyncAction.detectChangedPeerIds(lastPeerFingerprints, nextFingerprints));
+        }
+        lastPeerFingerprints.clear();
+        lastPeerFingerprints.putAll(nextFingerprints);
         persistCachedPeersJson(mergedPeers, cfg);
+        updateFleetFreshnessLabel(System.currentTimeMillis());
         renderConnectedDevicesUi();
     }
 
@@ -1764,6 +2008,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 CaliberMotionSpec.MotionContext.PANEL_REVEAL, reduced);
         final List<ConnectionSnapshot.PeerView> remotePeers = snap.remotePeers();
         final boolean isConnected = snap.state == ConnectionSnapshot.State.CONNECTED;
+        final long refNowMs = liveServerTimeMs > 0L ? liveServerTimeMs : System.currentTimeMillis();
+        updateDozeGuidanceCard(remotePeers, refNowMs);
         StringBuilder sigBuilder = new StringBuilder();
         for (ConnectionSnapshot.PeerView pv : remotePeers) {
             if (sigBuilder.length() > 0) sigBuilder.append('|');
@@ -1780,6 +2026,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             final String transport = pv.transport.isEmpty() ? "relay_wss_e2ee" : pv.transport;
             final boolean disc = pv.disconnectedByUser;
             final String pillLabel = snap.peerPillLabel(pv);
+            final boolean rowChanged = highlightedPeerIds.contains(pv.normalizedDeviceId());
 
             LinearLayout box = new LinearLayout(this);
             box.setOrientation(LinearLayout.VERTICAL);
@@ -1790,9 +2037,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             blp.topMargin = dp(8);
             box.setLayoutParams(blp);
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(peerCardSpec.bgArgb);
+            bg.setColor(rowChanged ? caliberTokens.bgL2Elevated : peerCardSpec.bgArgb);
             bg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
-            bg.setStroke(dp(1), hairlineBorder(p));
+            if (rowChanged) {
+                bg.setStroke(dp(1), p.border);
+            } else {
+                bg.setStroke(dp(1), hairlineBorder(p));
+            }
             box.setBackground(bg);
             box.setAlpha(isConnected ? 1f : 0.72f);
 
@@ -1829,6 +2080,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             top.addView(stPill);
             box.addView(top);
 
+            TextView stalenessTv = new TextView(this);
+            stalenessTv.setText(CaliberAsyncAction.formatPeerStaleness(
+                    pv.online, pv.disconnectedByUser, pv.lastSeenMs, refNowMs));
+            stalenessTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            stalenessTv.setTextColor(caliberTokens.textSecondary);
+            stalenessTv.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+            stalenessTv.setPadding(0, dp(3), 0, dp(2));
+            box.addView(stalenessTv);
+
             LinearLayout actions = new LinearLayout(this);
             actions.setOrientation(LinearLayout.HORIZONTAL);
             actions.setPadding(0, dp(6), 0, 0);
@@ -1838,11 +2098,21 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             mirrorBtn.setAllCaps(false);
             mirrorBtn.setMinimumHeight(fittsMinPx);
             mirrorBtn.setEnabled(isConnected);
-            styleSecondaryButton(mirrorBtn, p);
+            if (isConnected) {
+                stylePrimaryButton(mirrorBtn, p);
+            } else {
+                styleSecondaryButton(mirrorBtn, p);
+            }
             mirrorBtn.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             mirrorBtn.setOnClickListener(v -> {
-                applyMotionPulse(mirrorBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
+                CaliberAsyncAction.TransitionResult tr = mirrorAction.tryBegin(
+                        System.currentTimeMillis(), isReducedMotionEnabled());
+                if (!tr.accepted) {
+                    return;
+                }
+                performCaliberHaptic(mirrorBtn, tr.haptic);
+                applyOpticalLabelSwap(mirrorBtn, tr.displayLabel, tr.tapScale, tr.motionDurationMs);
                 launchLiveScreenMirror(devId, nick, plat, transport);
             });
 
@@ -1857,24 +2127,32 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             renBtn.setText("Rename");
             renBtn.setAllCaps(false);
             renBtn.setMinimumHeight(fittsMinPx);
-            styleSecondaryButton(renBtn, p);
+            styleQuietSecondaryButton(renBtn, p);
             renBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            renBtn.setOnClickListener(v -> showRenameDeviceDialog(devId, slot, nick));
+            renBtn.setOnClickListener(v -> {
+                applyTapFeedback(renBtn, isReducedMotionEnabled());
+                showRenameDeviceDialog(devId, slot, nick);
+            });
 
             Button discBtn = new Button(this);
             discBtn.setText(disc ? "Allow Reconnect" : "Disconnect");
             discBtn.setAllCaps(false);
             discBtn.setMinimumHeight(fittsMinPx);
             discBtn.setEnabled(isConnected);
-            styleSecondaryButton(discBtn, p);
+            styleQuietSecondaryButton(discBtn, p);
             discBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            discBtn.setOnClickListener(v -> togglePeerConnectionAsync(devId, slot, disc ? "reconnect" : "disconnect"));
+            discBtn.setOnClickListener(v -> {
+                applyTapFeedback(discBtn, isReducedMotionEnabled());
+                togglePeerConnectionAsync(devId, slot, disc ? "reconnect" : "disconnect");
+            });
 
             mgmt.addView(renBtn);
             mgmt.addView(discBtn);
             box.addView(mgmt);
 
-            if (animMs > 0 && fleetMembershipChanged) {
+            if (rowChanged && !reduced) {
+                applyMotionPulse(box, CaliberMotionSpec.confirmPulse(false));
+            } else if (animMs > 0 && fleetMembershipChanged) {
                 applyMotionPulse(box, CaliberMotionSpec.resolveTiming(
                         CaliberMotionSpec.MotionContext.PANEL_REVEAL, reduced));
             }
@@ -2009,38 +2287,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                         Toast.makeText(this, "Valid signed enrollment_lease JSON required", Toast.LENGTH_LONG).show();
                         return;
                     }
-                    submitUserAction(() -> {
-                        try {
-                            JSONObject req = new JSONObject()
-                                    .put("nickname", nick)
-                                    .put("platform", plat)
-                                    .put("spki_sha256", spki)
-                                    .put("enrollment_lease", leaseObj);
-                            JSONObject resp = executeRelayRestCall("POST", "/devices/pair", req);
-                            int code = resp.optInt("_http_status", 0);
-                            if (code == 200 && resp.optBoolean("ok", false)) {
-                                runOnUiThread(() -> {
-                                    if (!isFinishing() && !isDestroyed()) {
-                                        applyDevicesSnapshotFromJson(resp);
-                                        Toast.makeText(this, "Paired " + nick, Toast.LENGTH_SHORT).show();
-                                    }
-                                });
-                            } else {
-                                final String err = resp.optString("error", "Pair rejected (HTTP " + code + ")");
-                                runOnUiThread(() -> {
-                                    if (!isFinishing() && !isDestroyed()) {
-                                        Toast.makeText(this, err, Toast.LENGTH_LONG).show();
-                                    }
-                                });
-                            }
-                        } catch (Throwable t) {
-                            runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed()) {
-                                    Toast.makeText(this, "Pair failed: " + t.getMessage(), Toast.LENGTH_SHORT).show();
-                                }
-                            });
-                        }
-                    });
+                    submitPairDeviceRequest(nick, plat, spki, leaseObj);
                 })
                 .create();
         dialogRef[0] = dialog;
@@ -2377,10 +2624,151 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         });
     }
 
+    private void submitPairDeviceRequest(
+            final String nick,
+            final String plat,
+            final String spki,
+            final JSONObject leaseObj) {
+        final boolean reduced = isReducedMotionEnabled();
+        CaliberAsyncAction.TransitionResult begin = pairAction.tryBegin(System.currentTimeMillis(), reduced);
+        if (!begin.accepted) {
+            return;
+        }
+        final long token = begin.token;
+        if (pendingPairResetRunnable != null) {
+            uiHandler.removeCallbacks(pendingPairResetRunnable);
+            pendingPairResetRunnable = null;
+        }
+        hideCaliberToastBanner();
+        performCaliberHaptic(pairDeviceBtn, begin.haptic);
+        if (pairDeviceBtn != null) {
+            applyOpticalLabelSwap(pairDeviceBtn, begin.displayLabel, begin.tapScale, begin.motionDurationMs);
+        }
+        submitUserAction(() -> {
+            try {
+                JSONObject req = new JSONObject()
+                        .put("nickname", nick)
+                        .put("platform", plat)
+                        .put("spki_sha256", spki)
+                        .put("enrollment_lease", leaseObj);
+                JSONObject resp = executeRelayRestCall("POST", "/devices/pair", req);
+                int code = resp.optInt("_http_status", 0);
+                if (code == 200 && resp.optBoolean("ok", false)) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        applyDevicesSnapshotFromJson(resp, true);
+                        CaliberAsyncAction.TransitionResult okTr = pairAction.completeSuccess(
+                                token, System.currentTimeMillis(), isReducedMotionEnabled());
+                        if (okTr.accepted) {
+                            performCaliberHaptic(pairDeviceBtn, okTr.haptic);
+                            if (pairDeviceBtn != null) {
+                                applyConfirmLabelPulse(pairDeviceBtn, okTr.displayLabel, okTr.motionDurationMs);
+                            }
+                            pendingPairResetRunnable = () -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                CaliberAsyncAction.TransitionResult rst = pairAction.onAutoResetTimer(token);
+                                if (rst.accepted && pairDeviceBtn != null) {
+                                    pairDeviceBtn.setText(rst.displayLabel);
+                                }
+                            };
+                            uiHandler.postDelayed(pendingPairResetRunnable, okTr.autoResetDelayMs);
+                        }
+                    });
+                } else {
+                    final String errTag = "HTTP " + code;
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        CaliberAsyncAction.TransitionResult errTr = pairAction.completeError(
+                                token, errTag, System.currentTimeMillis(), isReducedMotionEnabled());
+                        if (errTr.accepted) {
+                            performCaliberHaptic(pairDeviceBtn, errTr.haptic);
+                            if (pairDeviceBtn != null) {
+                                pairDeviceBtn.setText(errTr.displayLabel);
+                            }
+                            showCaliberToastBanner(
+                                    errTr.errorBannerText,
+                                    () -> submitPairDeviceRequest(nick, plat, spki, leaseObj));
+                        }
+                    });
+                }
+            } catch (Throwable t) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    CaliberAsyncAction.TransitionResult errTr = pairAction.completeError(
+                            token, t, System.currentTimeMillis(), isReducedMotionEnabled());
+                    if (errTr.accepted) {
+                        performCaliberHaptic(pairDeviceBtn, errTr.haptic);
+                        if (pairDeviceBtn != null) {
+                            pairDeviceBtn.setText(errTr.displayLabel);
+                        }
+                        showCaliberToastBanner(
+                                errTr.errorBannerText,
+                                () -> submitPairDeviceRequest(nick, plat, spki, leaseObj));
+                    }
+                });
+            }
+        });
+    }
+
+    private void onRetryNowClicked() {
+        final boolean reduced = isReducedMotionEnabled();
+        CaliberAsyncAction.TransitionResult begin = retryAction.tryBegin(System.currentTimeMillis(), reduced);
+        if (!begin.accepted) {
+            return;
+        }
+        final long token = begin.token;
+        if (pendingRetryResetRunnable != null) {
+            uiHandler.removeCallbacks(pendingRetryResetRunnable);
+            pendingRetryResetRunnable = null;
+        }
+        performCaliberHaptic(retryNowBtn, begin.haptic);
+        if (retryNowBtn != null) {
+            applyOpticalLabelSwap(retryNowBtn, begin.displayLabel, begin.tapScale, begin.motionDurationMs);
+        }
+        try {
+            Intent retryIntent = new Intent(this, ChaosRelayService.class)
+                    .setAction(ChaosRelayService.ACTION_RETRY_NOW);
+            startForegroundService(retryIntent);
+            CaliberAsyncAction.TransitionResult okTr = retryAction.completeSuccess(
+                    token, System.currentTimeMillis(), reduced);
+            if (okTr.accepted) {
+                performCaliberHaptic(retryNowBtn, okTr.haptic);
+                if (retryNowBtn != null) {
+                    applyConfirmLabelPulse(retryNowBtn, okTr.displayLabel, okTr.motionDurationMs);
+                }
+                pendingRetryResetRunnable = () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    CaliberAsyncAction.TransitionResult rst = retryAction.onAutoResetTimer(token);
+                    if (rst.accepted && retryNowBtn != null) {
+                        retryNowBtn.setText("Retry Now");
+                    }
+                };
+                uiHandler.postDelayed(pendingRetryResetRunnable, okTr.autoResetDelayMs);
+            }
+        } catch (Throwable t) {
+            CaliberAsyncAction.TransitionResult errTr = retryAction.completeError(
+                    token, t, System.currentTimeMillis(), reduced);
+            if (errTr.accepted) {
+                performCaliberHaptic(retryNowBtn, errTr.haptic);
+                if (retryNowBtn != null) {
+                    retryNowBtn.setText("Retry Now");
+                }
+                showCaliberToastBanner(errTr.errorBannerText, this::onRetryNowClicked);
+            }
+        }
+    }
+
     private void toggleRelayService() {
         ConnectionSnapshot.State st = currentConnectionSnapshot().state;
         if (st == ConnectionSnapshot.State.STOPPING) {
             return;
+        }
+        CaliberAsyncAction.TransitionResult tapTr = connectAction.tryBegin(
+                System.currentTimeMillis(), isReducedMotionEnabled());
+        if (tapTr.accepted) {
+            performCaliberHaptic(connectToggleBtn, tapTr.haptic);
+            applyTapFeedback(connectToggleBtn, isReducedMotionEnabled());
+            connectAction.reset();
         }
         if (st != ConnectionSnapshot.State.STOPPED) {
             startService(new Intent(this, ChaosRelayService.class).setAction(ChaosRelayService.ACTION_STOP));
@@ -2874,12 +3262,64 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         if (batteryWarningView != null) {
             boolean ignoring = isIgnoringBatteryOptimizations();
-            batteryWarningView.setText(ignoring
-                    ? "Battery optimization: Unrestricted (OK)"
-                    : "OEM battery warning: Battery optimization is active; background relay may be killed unless set to Unrestricted.");
+            long refNow = liveServerTimeMs > 0L ? liveServerTimeMs : System.currentTimeMillis();
+            boolean sleepingPeer = DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(
+                    connSnap.remotePeers(), refNow);
+            DozeExemptionPolicy.Status dozeStatus = DozeExemptionPolicy.evaluate(ignoring, sleepingPeer);
+            batteryWarningView.setText(DozeExemptionPolicy.headline(dozeStatus)
+                    + (dozeStatus == DozeExemptionPolicy.Status.EXEMPTED
+                            ? ""
+                            : ("\n" + DozeExemptionPolicy.body(dozeStatus, Build.MANUFACTURER))));
+            if (batterySettingsBtn != null) {
+                batterySettingsBtn.setText(DozeExemptionPolicy.actionLabel(dozeStatus));
+            }
+            updateDozeGuidanceCard(connSnap.remotePeers(), refNow);
         }
         if (traceView != null) {
             traceView.setText(LogRedactor.scrub(formatCommandTrace(mgr.commandTrace().snapshot())));
+        }
+    }
+
+    private void updateDozeGuidanceCard(List<ConnectionSnapshot.PeerView> remotePeers, long serverTimeMs) {
+        if (dozeGuidanceBox == null) {
+            return;
+        }
+        boolean ignoring = isIgnoringBatteryOptimizations();
+        boolean sleepingPeer = DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(remotePeers, serverTimeMs);
+        DozeExemptionPolicy.Status status = DozeExemptionPolicy.evaluate(ignoring, sleepingPeer);
+        boolean show = DozeExemptionPolicy.shouldShowGuidanceCard(ignoring, sleepingPeer);
+        dozeGuidanceBox.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) {
+            if (dozeGuidanceTitleView != null) {
+                dozeGuidanceTitleView.setText(DozeExemptionPolicy.headline(status));
+            }
+            if (dozeGuidanceBodyView != null) {
+                dozeGuidanceBodyView.setText(DozeExemptionPolicy.body(status, Build.MANUFACTURER));
+            }
+            if (dozeGuidanceActionBtn != null) {
+                dozeGuidanceActionBtn.setText(DozeExemptionPolicy.actionLabel(status));
+            }
+        }
+    }
+
+    private void openBatteryExemptionSettings() {
+        boolean ignoring = isIgnoringBatteryOptimizations();
+        if (!ignoring) {
+            try {
+                Intent direct = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                direct.setData(Uri.parse(DozeExemptionPolicy.packageUriString(getPackageName())));
+                startActivity(direct);
+                return;
+            } catch (Throwable ignored) {
+                // Fall back to the general OS battery optimization screen.
+            }
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (Throwable t) {
+            showCaliberToastBanner(
+                    CaliberAsyncAction.formatErrorBanner("Battery settings", CaliberAsyncAction.redactErrorTag(t)),
+                    null);
         }
     }
 
@@ -2987,6 +3427,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             pb.setMinimumHeight(fittsMinPx);
         }
         for (Button sb : secondaryButtons) styleSecondaryButton(sb, p);
+        for (Button qb : quietSecondaryButtons) styleQuietSecondaryButton(qb, p);
+        if (pullRefreshLayout != null) {
+            pullRefreshLayout.applyCaliberTheme(p.dark);
+        }
+        styleToastBanner(p);
         if (allowMainSwitch != null) styleSwitch(allowMainSwitch, p);
         if (keepScreenAwakeSwitch != null) styleSwitch(keepScreenAwakeSwitch, p);
         if (wakeScreenForSessionSwitch != null) styleSwitch(wakeScreenForSessionSwitch, p);
@@ -3283,6 +3728,170 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         b.setPadding(dp(12), dp(8), dp(12), dp(8));
         gd.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
         b.setBackground(gd);
+    }
+
+    /** K03 quiet borderless/neutral 48dp secondary control so primary CTAs lead cleanly (#390). */
+    private Button makeQuietSecondaryButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setPadding(dp(12), dp(8), dp(12), dp(8));
+        quietSecondaryButtons.add(b);
+        styleQuietSecondaryButton(b, currentPalette());
+        return b;
+    }
+
+    private void styleQuietSecondaryButton(Button b, ThemePalette p) {
+        if (b == null || p == null) return;
+        int fittsPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+        int rippleColor = withAlpha(p.textPrimary, p.dark ? 0x2E : 0x1A);
+        GradientDrawable content = new GradientDrawable();
+        content.setColor(0x00000000);
+        content.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(0xFFFFFFFF);
+        mask.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask));
+        b.setTextColor(p.textSecondary);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        b.setTypeface(Typeface.DEFAULT);
+        b.setMinHeight(fittsPx);
+        b.setMinimumHeight(fittsPx);
+        b.setPadding(dp(12), dp(8), dp(12), dp(8));
+    }
+
+    private void styleToastBanner(ThemePalette p) {
+        if (caliberToastBanner == null || p == null) {
+            return;
+        }
+        CaliberComponentKit.ComponentSpec toastSpec = CaliberComponentKit.spec(
+                CaliberComponentKit.ComponentId.CALIBER_TOAST_BANNER,
+                CaliberComponentKit.ComponentState.ERROR,
+                p.dark);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(p.pillErrBg);
+        bg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
+        bg.setStroke(Math.max(1, dp(1)), p.border);
+        caliberToastBanner.setBackground(bg);
+        if (caliberToastTextView != null) {
+            caliberToastTextView.setTextColor(p.pillErrFg);
+        }
+        if (caliberToastRetryBtn != null) {
+            styleQuietSecondaryButton(caliberToastRetryBtn, p);
+            caliberToastRetryBtn.setTextColor(p.pillErrFg);
+        }
+        if (caliberToastDismissBtn != null) {
+            styleQuietSecondaryButton(caliberToastDismissBtn, p);
+            caliberToastDismissBtn.setTextColor(p.pillErrFg);
+            int fittsPx = dp(toastSpec.minTouchTargetDp);
+            caliberToastDismissBtn.setMinWidth(fittsPx);
+            caliberToastDismissBtn.setMinimumWidth(fittsPx);
+            caliberToastDismissBtn.setMinHeight(fittsPx);
+            caliberToastDismissBtn.setMinimumHeight(fittsPx);
+        }
+    }
+
+    private void showCaliberToastBanner(String message, Runnable retryCallback) {
+        if (caliberToastBanner == null || caliberToastTextView == null) {
+            return;
+        }
+        caliberToastRetryAction = retryCallback;
+        caliberToastTextView.setText(message == null ? "" : message);
+        if (caliberToastRetryBtn != null) {
+            caliberToastRetryBtn.setVisibility(retryCallback != null ? View.VISIBLE : View.GONE);
+        }
+        styleToastBanner(currentPalette());
+        caliberToastBanner.setVisibility(View.VISIBLE);
+        if (!isReducedMotionEnabled()) {
+            applyMotionPulse(caliberToastBanner, CaliberMotionSpec.maskedDirectionalReveal(false));
+        }
+    }
+
+    private void hideCaliberToastBanner() {
+        caliberToastRetryAction = null;
+        if (caliberToastBanner != null) {
+            caliberToastBanner.setVisibility(View.GONE);
+        }
+    }
+
+    private void performCaliberHaptic(View view, CaliberAsyncAction.HapticCue cue) {
+        if (view == null || cue == null || cue == CaliberAsyncAction.HapticCue.NONE) {
+            return;
+        }
+        try {
+            if (cue == CaliberAsyncAction.HapticCue.LIGHT_TAP) {
+                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            } else if (cue == CaliberAsyncAction.HapticCue.CONFIRM) {
+                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM);
+            } else if (cue == CaliberAsyncAction.HapticCue.REJECT) {
+                view.performHapticFeedback(HapticFeedbackConstants.REJECT);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void applyTapFeedback(View view, boolean reducedMotion) {
+        if (view == null) {
+            return;
+        }
+        performCaliberHaptic(view, CaliberAsyncAction.HapticCue.LIGHT_TAP);
+        if (reducedMotion) {
+            return;
+        }
+        view.animate().cancel();
+        view.setScaleX((float) CaliberAsyncAction.TAP_PRESS_SCALE);
+        view.setScaleY((float) CaliberAsyncAction.TAP_PRESS_SCALE);
+        view.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(CaliberAsyncAction.OPTICAL_ICON_SWAP_MS)
+                .start();
+    }
+
+    private void applyOpticalLabelSwap(Button btn, String label, double tapScale, int durationMs) {
+        if (btn == null) {
+            return;
+        }
+        btn.setText(label);
+        if (durationMs <= 0) {
+            btn.setScaleX(1f);
+            btn.setScaleY(1f);
+            btn.setAlpha(1f);
+            return;
+        }
+        btn.animate().cancel();
+        btn.setScaleX((float) tapScale);
+        btn.setScaleY((float) tapScale);
+        btn.setAlpha(0.86f);
+        btn.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(durationMs)
+                .start();
+    }
+
+    private void applyConfirmLabelPulse(Button btn, String label, int durationMs) {
+        if (btn == null) {
+            return;
+        }
+        btn.setText(label);
+        if (durationMs <= 0) {
+            btn.setScaleX(1f);
+            btn.setScaleY(1f);
+            btn.setAlpha(1f);
+            return;
+        }
+        btn.animate().cancel();
+        btn.setScaleX((float) CaliberAsyncAction.TAP_PRESS_SCALE);
+        btn.setScaleY((float) CaliberAsyncAction.TAP_PRESS_SCALE);
+        btn.setAlpha(0.90f);
+        btn.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(durationMs)
+                .start();
     }
 
     private void requestNotificationPermissionIfNeeded() {

@@ -1,0 +1,516 @@
+package org.automatest.chaoscontrol.ui.caliber;
+
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TimeZone;
+
+/**
+ * Pure-JDK reusable 4-phase Caliber v2.1 interactive action state machine (#390).
+ *
+ * <p>Covers Refresh, Connect, Retry, Pair, and Mirror controls across:
+ * <ol>
+ *   <li>Tap (0ms): 0.97 active press scale + light haptic (0ms cut on reduced motion).</li>
+ *   <li>Loading: in-flight dedupe lock + OpticalIconSwap (180ms) at fixed min-width (CLS === 0).</li>
+ *   <li>Settled: ConfirmPulse (220ms) + CONFIRM haptic + tabular-nums freshness + changed-row diff,
+ *       or REJECT haptic + redacted CaliberToastBanner + 1-tap Retry (T19).</li>
+ *   <li>Auto-reset: lifecycle-safe 1.2s reset via monotonic generation token (never stuck spinning).</li>
+ * </ol>
+ *
+ * <p>Zero Android framework imports so this contract compiles and executes identically under
+ * JDK 17 unit/E2E suites and Android API 35 d8 (--min-api 31).
+ */
+public final class CaliberAsyncAction {
+    public static final double TAP_PRESS_SCALE = 0.97d;
+    public static final int OPTICAL_ICON_SWAP_MS = 180;
+    public static final int CONFIRM_PULSE_MS = 220;
+    public static final long SETTLED_HOLD_MS = 1_200L;
+    public static final int MIN_FITTS_TOUCH_DP = CaliberMotionSpec.ANDROID_FITTS_MIN_DP;
+
+    public static final String DEFAULT_IDLE_LABEL = "Refresh";
+    public static final String DEFAULT_LOADING_LABEL = "Refreshing\u2026";
+    public static final String DEFAULT_SUCCESS_LABEL = "\u2713 Updated";
+
+    public enum Phase {
+        IDLE,
+        LOADING,
+        SUCCESS,
+        ERROR
+    }
+
+    public enum HapticCue {
+        NONE,
+        LIGHT_TAP,
+        CONFIRM,
+        REJECT
+    }
+
+    public static final class TransitionResult {
+        public final boolean accepted;
+        public final long token;
+        public final Phase phase;
+        public final String displayLabel;
+        public final HapticCue haptic;
+        public final double tapScale;
+        public final int motionDurationMs;
+        public final long autoResetDelayMs;
+        public final String errorBannerText;
+        public final boolean retryAvailable;
+        public final boolean preserveFixedMinWidth;
+
+        TransitionResult(
+                boolean accepted,
+                long token,
+                Phase phase,
+                String displayLabel,
+                HapticCue haptic,
+                double tapScale,
+                int motionDurationMs,
+                long autoResetDelayMs,
+                String errorBannerText,
+                boolean retryAvailable,
+                boolean preserveFixedMinWidth) {
+            this.accepted = accepted;
+            this.token = token;
+            this.phase = Objects.requireNonNull(phase, "phase");
+            this.displayLabel = displayLabel == null ? "" : displayLabel;
+            this.haptic = Objects.requireNonNull(haptic, "haptic");
+            this.tapScale = tapScale;
+            this.motionDurationMs = motionDurationMs;
+            this.autoResetDelayMs = autoResetDelayMs;
+            this.errorBannerText = errorBannerText == null ? "" : errorBannerText;
+            this.retryAvailable = retryAvailable;
+            this.preserveFixedMinWidth = preserveFixedMinWidth;
+        }
+    }
+
+    private final String actionVerb;
+    private final String idleLabel;
+    private final String loadingLabel;
+    private final String successLabel;
+
+    private Phase phase = Phase.IDLE;
+    private long activeToken = 0L;
+    private long lastSuccessEpochMs = 0L;
+    private String lastErrorBanner = "";
+    private boolean detached = false;
+
+    public CaliberAsyncAction(String actionVerb, String idleLabel, String loadingLabel, String successLabel) {
+        this.actionVerb = (actionVerb == null || actionVerb.trim().isEmpty()) ? "Action" : actionVerb.trim();
+        this.idleLabel = (idleLabel == null || idleLabel.trim().isEmpty()) ? DEFAULT_IDLE_LABEL : idleLabel.trim();
+        this.loadingLabel = (loadingLabel == null || loadingLabel.trim().isEmpty()) ? DEFAULT_LOADING_LABEL : loadingLabel.trim();
+        this.successLabel = (successLabel == null || successLabel.trim().isEmpty()) ? DEFAULT_SUCCESS_LABEL : successLabel.trim();
+    }
+
+    public static CaliberAsyncAction forRefresh() {
+        return new CaliberAsyncAction("Refresh", "Refresh", "Refreshing\u2026", "\u2713 Updated");
+    }
+
+    public static CaliberAsyncAction forConnect() {
+        return new CaliberAsyncAction("Connect", "Start Agent Relay", "Connecting\u2026", "\u2713 Connected");
+    }
+
+    public static CaliberAsyncAction forRetry() {
+        return new CaliberAsyncAction("Retry", "Retry", "Retrying\u2026", "\u2713 Connected");
+    }
+
+    public static CaliberAsyncAction forPair() {
+        return new CaliberAsyncAction("Pair", "Pair Device", "Pairing\u2026", "\u2713 Paired");
+    }
+
+    public static CaliberAsyncAction forMirror() {
+        return new CaliberAsyncAction("Mirror", "Mirror & Control", "Opening\u2026", "\u2713 Ready");
+    }
+
+    /** Phase 1 + Phase 2: tap feedback + in-flight dedupe lock + OpticalIconSwap. */
+    public synchronized TransitionResult tryBegin(long nowMs, boolean reducedMotion) {
+        if (detached || phase == Phase.LOADING) {
+            return new TransitionResult(
+                    false,
+                    activeToken,
+                    phase,
+                    currentDisplayLabelLocked(),
+                    HapticCue.NONE,
+                    1.0d,
+                    0,
+                    0L,
+                    lastErrorBanner,
+                    phase == Phase.ERROR,
+                    phase == Phase.LOADING || phase == Phase.SUCCESS);
+        }
+        activeToken++;
+        phase = Phase.LOADING;
+        lastErrorBanner = "";
+        int swapMs = reducedMotion ? 0 : OPTICAL_ICON_SWAP_MS;
+        double pressScale = reducedMotion ? 1.0d : TAP_PRESS_SCALE;
+        return new TransitionResult(
+                true,
+                activeToken,
+                Phase.LOADING,
+                loadingLabel,
+                HapticCue.LIGHT_TAP,
+                pressScale,
+                swapMs,
+                0L,
+                "",
+                false,
+                true);
+    }
+
+    /** Phase 3 (Success): ConfirmPulse (220ms) + CONFIRM haptic + freshness stamp + 1.2s auto-reset. */
+    public synchronized TransitionResult completeSuccess(long token, long nowMs, boolean reducedMotion) {
+        if (detached || phase != Phase.LOADING || token != activeToken) {
+            return rejectedStaleLocked();
+        }
+        phase = Phase.SUCCESS;
+        if (nowMs > 0L) {
+            lastSuccessEpochMs = nowMs;
+        }
+        lastErrorBanner = "";
+        int pulseMs = reducedMotion ? 0 : CONFIRM_PULSE_MS;
+        return new TransitionResult(
+                true,
+                token,
+                Phase.SUCCESS,
+                successLabel,
+                HapticCue.CONFIRM,
+                1.0d,
+                pulseMs,
+                SETTLED_HOLD_MS,
+                "",
+                false,
+                true);
+    }
+
+    /** Phase 3 (Error): REJECT haptic + redacted CaliberToastBanner + 1-tap Retry (T19). */
+    public synchronized TransitionResult completeError(long token, Throwable err, long nowMs, boolean reducedMotion) {
+        return completeError(token, redactErrorTag(err), nowMs, reducedMotion);
+    }
+
+    /** Phase 3 (Error with pre-classified error tag or raw message). */
+    public synchronized TransitionResult completeError(long token, String rawError, long nowMs, boolean reducedMotion) {
+        if (detached || phase != Phase.LOADING || token != activeToken) {
+            return rejectedStaleLocked();
+        }
+        phase = Phase.ERROR;
+        String tag = redactErrorCode(rawError);
+        lastErrorBanner = formatErrorBanner(actionVerb, tag);
+        int settleMs = reducedMotion ? 0 : OPTICAL_ICON_SWAP_MS;
+        return new TransitionResult(
+                true,
+                token,
+                Phase.ERROR,
+                idleLabel,
+                HapticCue.REJECT,
+                1.0d,
+                settleMs,
+                0L,
+                lastErrorBanner,
+                true,
+                false);
+    }
+
+    /** Phase 4: lifecycle-safe auto-reset after 1.2s settled hold. */
+    public synchronized TransitionResult onAutoResetTimer(long token) {
+        if (detached || phase != Phase.SUCCESS || token != activeToken) {
+            return rejectedStaleLocked();
+        }
+        phase = Phase.IDLE;
+        return new TransitionResult(
+                true,
+                token,
+                Phase.IDLE,
+                idleLabel,
+                HapticCue.NONE,
+                1.0d,
+                0,
+                0L,
+                "",
+                false,
+                false);
+    }
+
+    /** Reset back to idle (e.g. dismissing error banner or activity stop). */
+    public synchronized void reset() {
+        activeToken++;
+        phase = Phase.IDLE;
+        lastErrorBanner = "";
+    }
+
+    /** Lifecycle teardown guard (onDestroy / rotation): invalidates all in-flight tokens. */
+    public synchronized void detach() {
+        detached = true;
+        activeToken++;
+        phase = Phase.IDLE;
+        lastErrorBanner = "";
+    }
+
+    /** Re-enable after detach if an instance is reused. */
+    public synchronized void attach() {
+        detached = false;
+    }
+
+    public synchronized boolean isInFlight() {
+        return phase == Phase.LOADING;
+    }
+
+    public synchronized boolean isDetached() {
+        return detached;
+    }
+
+    public synchronized Phase phase() {
+        return phase;
+    }
+
+    public synchronized long activeToken() {
+        return activeToken;
+    }
+
+    public synchronized long lastSuccessEpochMs() {
+        return lastSuccessEpochMs;
+    }
+
+    public synchronized String lastErrorBanner() {
+        return lastErrorBanner;
+    }
+
+    public String idleLabel() {
+        return idleLabel;
+    }
+
+    public String loadingLabel() {
+        return loadingLabel;
+    }
+
+    public String successLabel() {
+        return successLabel;
+    }
+
+    private String currentDisplayLabelLocked() {
+        switch (phase) {
+            case LOADING:
+                return loadingLabel;
+            case SUCCESS:
+                return successLabel;
+            case ERROR:
+            case IDLE:
+            default:
+                return idleLabel;
+        }
+    }
+
+    private TransitionResult rejectedStaleLocked() {
+        return new TransitionResult(
+                false,
+                activeToken,
+                phase,
+                currentDisplayLabelLocked(),
+                HapticCue.NONE,
+                1.0d,
+                0,
+                0L,
+                lastErrorBanner,
+                phase == Phase.ERROR,
+                phase == Phase.LOADING || phase == Phase.SUCCESS);
+    }
+
+    /** Redacts any Throwable to a bracketed safe class token such as [SocketTimeoutException]. */
+    public static String redactErrorTag(Throwable t) {
+        if (t == null) {
+            return "[NetworkError]";
+        }
+        String simple = t.getClass().getSimpleName();
+        if (simple == null || simple.trim().isEmpty()) {
+            return "[NetworkError]";
+        }
+        return "[" + sanitizeToken(simple) + "]";
+    }
+
+    /** Redacts an arbitrary status/error string into a safe bracketed token with zero secrets/URLs. */
+    public static String redactErrorCode(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return "[NetworkError]";
+        }
+        String clean = raw.trim();
+        if (clean.startsWith("[") && clean.endsWith("]") && clean.length() > 2) {
+            clean = clean.substring(1, clean.length() - 1).trim();
+        }
+        String lower = clean.toLowerCase(Locale.ROOT);
+        if (lower.contains("timeout")) {
+            return "[SocketTimeoutException]";
+        }
+        if (lower.contains("unknownhost")) {
+            return "[UnknownHostException]";
+        }
+        if (lower.contains("ssl") || lower.contains("tls") || lower.contains("cert")) {
+            return "[SSLHandshakeException]";
+        }
+        if (lower.contains("connect")) {
+            return "[ConnectException]";
+        }
+        if (lower.startsWith("http ")) {
+            StringBuilder digits = new StringBuilder();
+            for (int i = 5; i < clean.length() && digits.length() < 3; i++) {
+                char ch = clean.charAt(i);
+                if (ch >= '0' && ch <= '9') {
+                    digits.append(ch);
+                } else if (digits.length() > 0) {
+                    break;
+                }
+            }
+            return digits.length() == 3 ? ("[HTTP " + digits + "]") : "[HTTP Error]";
+        }
+        String tok = sanitizeToken(clean);
+        if (tok.isEmpty()) {
+            return "[NetworkError]";
+        }
+        return "[" + tok + "]";
+    }
+
+    public static String formatErrorBanner(String actionVerb, String redactedTag) {
+        String verb = (actionVerb == null || actionVerb.trim().isEmpty()) ? "Action" : actionVerb.trim();
+        String tag = redactErrorCode(redactedTag);
+        return verb + " failed " + tag;
+    }
+
+    private static String sanitizeToken(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        int spaceIdx = trimmed.indexOf(' ');
+        if (spaceIdx > 0) {
+            trimmed = trimmed.substring(0, spaceIdx);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < trimmed.length() && sb.length() < 36; i++) {
+            char c = trimmed.charAt(i);
+            if ((c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '_'
+                    || c == '-') {
+                sb.append(c);
+            }
+        }
+        String out = sb.toString();
+        if (out.length() >= 24 && isHexOnly(out)) {
+            return "RedactedError";
+        }
+        return out;
+    }
+
+    private static boolean isHexOnly(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return false;
+            }
+        }
+        return !s.isEmpty();
+    }
+
+    /** Formats tabular-nums freshness timestamp: "Updated just now" or "Updated HH:MM". */
+    public static String formatFreshnessTimestamp(long lastUpdatedMs, long nowMs) {
+        return formatFreshnessTimestamp(lastUpdatedMs, nowMs, TimeZone.getDefault());
+    }
+
+    public static String formatFreshnessTimestamp(long lastUpdatedMs, long nowMs, TimeZone tz) {
+        if (lastUpdatedMs <= 0L) {
+            return "Not synced yet";
+        }
+        long ageMs = Math.max(0L, nowMs - lastUpdatedMs);
+        if (ageMs < 60_000L) {
+            return "Updated just now";
+        }
+        TimeZone effectiveTz = tz == null ? TimeZone.getTimeZone("UTC") : tz;
+        Calendar cal = Calendar.getInstance(effectiveTz, Locale.US);
+        cal.setTimeInMillis(lastUpdatedMs);
+        return String.format(
+                Locale.US,
+                "Updated %02d:%02d",
+                cal.get(Calendar.HOUR_OF_DAY),
+                cal.get(Calendar.MINUTE));
+    }
+
+    /**
+     * Formats tabular-nums relative peer staleness age using server_time_ms - last_seen_ms,
+     * e.g. "Online · 2s ago" or "Offline · 31m ago".
+     */
+    public static String formatPeerStaleness(
+            boolean online,
+            boolean disconnectedByUser,
+            long lastSeenMs,
+            long serverTimeMs) {
+        String relAge = formatCompactRelativeAge(lastSeenMs, serverTimeMs);
+        if (disconnectedByUser) {
+            return relAge.isEmpty() ? "Disconnected" : ("Disconnected \u00b7 " + relAge);
+        }
+        if (online) {
+            return relAge.isEmpty() ? "Online \u00b7 0s ago" : ("Online \u00b7 " + relAge);
+        }
+        return relAge.isEmpty() ? "Offline" : ("Offline \u00b7 " + relAge);
+    }
+
+    public static String formatCompactRelativeAge(long lastSeenMs, long serverTimeMs) {
+        if (lastSeenMs <= 0L || serverTimeMs <= 0L) {
+            return "";
+        }
+        long deltaSec = Math.max(0L, (serverTimeMs - lastSeenMs) / 1_000L);
+        if (deltaSec < 60L) {
+            return deltaSec + "s ago";
+        }
+        long mins = deltaSec / 60L;
+        if (mins < 60L) {
+            return mins + "m ago";
+        }
+        long hrs = mins / 60L;
+        if (hrs < 24L) {
+            return hrs + "h ago";
+        }
+        long days = hrs / 24L;
+        return days + "d ago";
+    }
+
+    public static String peerFingerprint(
+            String nickname,
+            String slot,
+            String transport,
+            boolean online,
+            boolean disconnectedByUser) {
+        return (nickname == null ? "" : nickname.trim())
+                + "|" + (slot == null ? "" : slot.trim())
+                + "|" + (transport == null ? "" : transport.trim())
+                + "|" + online
+                + "|" + disconnectedByUser;
+    }
+
+    /** Returns only peer IDs whose state changed since the previous snapshot (soft row highlight). */
+    public static Set<String> detectChangedPeerIds(
+            Map<String, String> previousFingerprints,
+            Map<String, String> currentFingerprints) {
+        if (currentFingerprints == null || currentFingerprints.isEmpty()) {
+            return Collections.emptySet();
+        }
+        if (previousFingerprints == null || previousFingerprints.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<String> changed = new LinkedHashSet<>();
+        for (Map.Entry<String, String> entry : currentFingerprints.entrySet()) {
+            String id = entry.getKey();
+            String cur = entry.getValue();
+            String prev = previousFingerprints.get(id);
+            if (prev == null || !Objects.equals(prev, cur)) {
+                changed.add(id);
+            }
+        }
+        return Collections.unmodifiableSet(changed);
+    }
+}

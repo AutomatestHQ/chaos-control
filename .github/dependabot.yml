@@ -8,3 +8,30 @@ updates:
       github-actions:
         patterns:
           - "*"
+
+  - package-ecosystem: "pip"
+    directory: "/relay-server"
+    schedule:
+      interval: "weekly"
+    groups:
+      relay-python:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "npm"
+    directory: "/cloudflare-worker"
+    schedule:
+      interval: "weekly"
+    groups:
+      worker-npm:
+        patterns:
+          - "*"
+
+  - package-ecosystem: "docker"
+    directory: "/relay-server"
+    schedule:
+      interval: "weekly"
+    groups:
+      relay-docker:
+        patterns:
+          - "*"

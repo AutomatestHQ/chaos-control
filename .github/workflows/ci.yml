@@ -618,3 +618,13 @@ jobs:
           name: chaos-control-ios-unsigned-ipa
           path: ${{ steps.build_ipa.outputs.ipa_path }}
           retention-days: 14
+
+  merge-readiness:
+    name: Linux + Windows Merge-Readiness Gate (macOS Isolated)
+    needs: [unittest, verify, hud-proof-wayland, hud-proof-win32]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Confirm Linux and Windows gates passed independently of hosted macos-15 queue
+        run: |
+          echo "[PASS] Linux unittest/verify/wayland + Windows win32 HUD gates passed (macOS jobs isolated)."
