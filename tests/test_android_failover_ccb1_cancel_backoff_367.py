@@ -934,8 +934,9 @@ public final class TestHarness367 {
         catch (SecurityException se) { longOwnerRejected = true; }
         check(longOwnerRejected, "ownerHash > 128 chars rejected");
 
-        // R1 [P3 #12]: IPv6 loopback ws://[::1]:port/ws accepted in ChaosConfigStore and Rfc6455TlsWebSocket
-        check(ChaosConfigStore.isValidRelayWsUrl("ws://[::1]:8765/ws"), "ChaosConfigStore accepts ws://[::1]:8765/ws");
+        // R1 [P3 #12]: IPv6 loopback wss:// accepted in ChaosConfigStore (cleartext ws://[::1] stays denied per PDCA-1 policy) and Rfc6455TlsWebSocket handles [::1]
+        check(ChaosConfigStore.isValidRelayWsUrl("wss://[::1]:8765/ws"), "ChaosConfigStore accepts wss://[::1]:8765/ws");
+        check(!ChaosConfigStore.isValidRelayWsUrl("ws://[::1]:8765/ws"), "ChaosConfigStore preserves PDCA-1 cleartext IPv6 denial");
         check(!ChaosConfigStore.isValidRelayWsUrl("ws://[2001:db8::1]:8765/ws"), "ChaosConfigStore rejects non-loopback IPv6 ws://");
         Rfc6455TlsWebSocket ipv6LoopbackWs = new Rfc6455TlsWebSocket(URI.create("ws://[::1]:1/ws"));
         boolean ipv6ForbiddenCleartext = false;

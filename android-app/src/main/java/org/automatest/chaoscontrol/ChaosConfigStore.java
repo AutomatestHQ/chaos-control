@@ -799,13 +799,8 @@ final class ChaosConfigStore {
             if ("wss".equals(scheme)) {
                 return true;
             }
-            String cleanHost = (host.startsWith("[") && host.endsWith("]") && host.length() > 2)
-                    ? host.substring(1, host.length() - 1)
-                    : host;
             return "ws".equals(scheme)
-                    && ("127.0.0.1".equals(cleanHost)
-                        || "localhost".equalsIgnoreCase(cleanHost)
-                        || "::1".equals(cleanHost));
+                    && ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host));
         } catch (IllegalArgumentException ignored) {
             return false;
         }
