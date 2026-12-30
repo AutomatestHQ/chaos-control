@@ -3448,10 +3448,11 @@ class RelayState:
         devices_state_path: str | Path | None = None,
         load_persisted_state: bool = False,
         clock_ms: Callable[[], int] | None = None,
-    
         access_audit_path: str | Path | None = None,
+        minimal_healthz: bool = False,
     ) -> None:
         self.secret = secret_hex
+        self.minimal_healthz: bool = bool(minimal_healthz)
         self.phone_writer: asyncio.StreamWriter | None = None
         self.desktop_writer: asyncio.StreamWriter | None = None
         self.phone_meta: dict[str, Any] | None = None
@@ -10175,6 +10176,16 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
 
         is_liveness = path in ("/", "/healthz") and method in ("GET", "HEAD")
         if is_liveness:
+            if getattr(state, "minimal_healthz", False):
+                await _send_http_json(
+                    writer,
+                    200,
+                    "OK",
+                    {"ok": True},
+                    send_body=(method != "HEAD"),
+                    drain_timeout_s=0.25 if in_reserved_lane else 5.0,
+                )
+                return
             online_mob_nicks = sorted(state._active_mobile_writer_map().keys())
             any_bg_active = bool(
                 state.bg_display_active
@@ -11947,18 +11958,21 @@ async def _shutdown_relay_state(state: RelayState) -> None:
         state._ephemeral_audit_dir = None
 
 
-def _refuse_unauthenticated_bind(host: str, secret: str) -> None:
-    """CWE-1327: exposed (wildcard/non-loopback) binds require the >=32-char relay secret."""
+def _is_loopback_host(host: str) -> bool:
     text = str(host or "").strip().lower().strip("[]")
     if text == "localhost":
-        return
+        return True
     try:
         import ipaddress as _ip
 
-        exposed = not _ip.ip_address(text).is_loopback
+        return bool(_ip.ip_address(text).is_loopback)
     except ValueError:
-        exposed = True
-    if exposed and len(str(secret or "").strip()) < 32:
+        return False
+
+
+def _refuse_unauthenticated_bind(host: str, secret: str) -> None:
+    """CWE-1327: exposed (wildcard/non-loopback) binds require the >=32-char relay secret."""
+    if not _is_loopback_host(host) and len(str(secret or "").strip()) < 32:
         raise PermissionError("CWE1327_UNAUTHENTICATED_BIND: exposed relay bind requires CHAOS_CONTROL_SECRET")
 
 
@@ -11968,9 +11982,10 @@ async def serve(
     secret: str,
     tls_cert: str | None = None,
     tls_key: str | None = None,
+    minimal_healthz: bool = False,
 ) -> None:
     _refuse_unauthenticated_bind(host, secret)
-    state = RelayState(secret, load_persisted_state=True)
+    state = RelayState(secret, load_persisted_state=True, minimal_healthz=minimal_healthz)
     ssl_ctx = None
     if tls_cert and tls_key:
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -12015,11 +12030,21 @@ async def serve(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=f"ChaosControl Cloud Relay (v{VERSION})")
-    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", "10000")))
     p.add_argument("--vault", help="Optional path to chaos-control-pairing-vault.json")
     p.add_argument("--tls-cert", help="Optional PEM cert for direct TLS listener")
     p.add_argument("--tls-key", help="Optional PEM key for direct TLS listener")
+    p.add_argument(
+        "--enable-lan",
+        action="store_true",
+        help="Allow non-loopback LAN bind when paired with --tls-cert, --tls-key, and >=32-char secret.",
+    )
+    p.add_argument(
+        "--minimal-healthz",
+        action="store_true",
+        help="Return minimal {\"ok\": true} on /healthz without version/device/session metadata.",
+    )
     args = p.parse_args()
 
     secret = os.environ.get("CHAOS_CONTROL_SECRET", "").strip()
@@ -12028,7 +12053,29 @@ def main() -> None:
             secret = str(json.load(vf).get("relay_secret_hex", "")).strip()
     if len(secret) < 32:
         raise SystemExit("CHAOS_CONTROL_SECRET environment variable (>=32 characters) is required.")
-    asyncio.run(serve(args.host, args.port, secret, args.tls_cert, args.tls_key))
+
+    allow_public = os.environ.get("CHAOS_RELAY_ALLOW_PUBLIC_BIND", "").strip() == "1"
+    if not _is_loopback_host(args.host):
+        lan_tls_ok = bool(args.enable_lan and args.tls_cert and args.tls_key and len(secret) >= 32)
+        if not (lan_tls_ok or (allow_public and len(secret) >= 32)):
+            raise SystemExit(
+                "Refusing non-loopback bind without --enable-lan --tls-cert --tls-key "
+                "(or CHAOS_RELAY_ALLOW_PUBLIC_BIND=1) and a >=32-character secret."
+            )
+
+    minimal_healthz = bool(args.minimal_healthz) or (
+        os.environ.get("CHAOS_RELAY_MINIMAL_HEALTHZ", "").strip() == "1"
+    )
+    asyncio.run(
+        serve(
+            args.host,
+            args.port,
+            secret,
+            args.tls_cert,
+            args.tls_key,
+            minimal_healthz=minimal_healthz,
+        )
+    )
 
 
 def map_require_user_confirmation_to_agui(summary: Any, proposed_action: Any) -> dict[str, Any]:

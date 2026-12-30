@@ -64,10 +64,12 @@ def _write_stubs(stubs_dir: Path) -> list[Path]:
             "    interface Editor {\n"
             "        Editor putString(String key, String value);\n"
             "        Editor putBoolean(String key, boolean value);\n"
+            "        Editor putLong(String key, long value);\n"
             "        void apply();\n"
             "    }\n"
             "    String getString(String key, String defValue);\n"
             "    boolean getBoolean(String key, boolean defValue);\n"
+            "    long getLong(String key, long defValue);\n"
             "    Editor edit();\n"
             "}\n"
         ),
@@ -331,7 +333,7 @@ class AndroidBootFailoverDurabilityAndMultiMobileTests(unittest.TestCase):
         svc_src = (JAVA_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
         self.assertIn("registerDefaultNetworkCallback", svc_src)
         self.assertIn("unregisterNetworkCallback", svc_src)
-        self.assertIn("reconnectState.onNetworkChanged()", svc_src)
+        self.assertIn("reconnectState.onNetworkFingerprintChanged(", svc_src)
         self.assertIn("reconnectState.consumeNetworkWake()", svc_src)
         self.assertIn("ChaosConfigStore.isTransientKeystoreError", svc_src)
         self.assertIn("MultiTransportFailover.buildCandidates", svc_src)
@@ -470,11 +472,16 @@ public final class TestHarness358And356 {
             if (throwOnRead) throw new RuntimeException("KeyStore temporarily locked");
             Object v = data.get(key); return v instanceof Boolean ? (Boolean) v : def;
         }
+        @Override public long getLong(String key, long def) {
+            if (throwOnRead) throw new RuntimeException("KeyStore temporarily locked");
+            Object v = data.get(key); return v instanceof Long ? (Long) v : def;
+        }
         @Override public Editor edit() {
             return new Editor() {
                 final Map<String, Object> pending = new HashMap<>();
                 @Override public Editor putString(String k, String v) { pending.put(k, v); return this; }
                 @Override public Editor putBoolean(String k, boolean v) { pending.put(k, v); return this; }
+                @Override public Editor putLong(String k, long v) { pending.put(k, v); return this; }
                 @Override public void apply() { data.putAll(pending); }
             };
         }
@@ -630,10 +637,10 @@ public final class TestHarness358And356 {
                 MultiTransportFailover.decodeCcb1Beacon(validBeacon, e2eeKey, ownerHash, nowMs);
         eq(1, dec.version, "CCB1 v==1");
         eq(3, dec.candidates.size(), "CCB1 3 transports");
-        eq("relay", dec.candidates.get(0).kind, "order[0]=relay");
+        eq("lan", dec.candidates.get(0).kind, "order[0]=lan");
         eq("tunnel", dec.candidates.get(1).kind, "order[1]=tunnel");
-        eq("lan", dec.candidates.get(2).kind, "order[2]=lan");
-        eq("a".repeat(64), dec.candidates.get(2).spkiPinSha256, "lan spki pin parsed");
+        eq("relay", dec.candidates.get(2).kind, "order[2]=relay");
+        eq("a".repeat(64), dec.candidates.get(0).spkiPinSha256, "lan spki pin parsed");
 
         for (String bad : new String[]{expiredBeacon, futureBeacon, unsafeBeacon}) {
             boolean threw = false;
@@ -655,10 +662,10 @@ public final class TestHarness358And356 {
         }
         check(mergedLan != null && "a".repeat(64).equals(mergedLan.spkiPinSha256),
                 "duplicate wsUrl must preserve CCB1 beacon SPKI pin");
-        eq("relay", MultiTransportFailover.selectNext(cands, 0).kind, "select 0 = relay");
+        eq("lan", MultiTransportFailover.selectNext(cands, 0).kind, "select 0 = lan");
         eq("tunnel", MultiTransportFailover.selectNext(cands, 1).kind, "select 1 = tunnel");
-        eq("lan", MultiTransportFailover.selectNext(cands, 2).kind, "select 2 = lan");
-        eq("relay", MultiTransportFailover.selectNext(cands, 3).kind, "select 3 wraps to relay");
+        eq("relay", MultiTransportFailover.selectNext(cands, 2).kind, "select 2 = relay");
+        eq("lan", MultiTransportFailover.selectNext(cands, 3).kind, "select 3 wraps to lan");
 
         eq("Connected \u00b7 LAN",
                 MultiTransportFailover.formatBanner("CONNECTED", "lan", null, null, null), "connected LAN banner");

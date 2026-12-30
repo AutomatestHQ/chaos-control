@@ -43,12 +43,25 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
             String lanWsUrl,
             String secretHex
     ) {
+        return hasValidRelayConfig(wsUrl, tunnelWsUrl, lanWsUrl, "", secretHex);
+    }
+
+    static boolean hasValidRelayConfig(
+            String wsUrl,
+            String tunnelWsUrl,
+            String lanWsUrl,
+            String ccb1Beacon,
+            String secretHex
+    ) {
         if (!ChaosConfigStore.isValidRelaySecretHex(secretHex)) {
             return false;
         }
+        String cleanBeacon = ccb1Beacon == null ? "" : ccb1Beacon.trim();
         return ChaosConfigStore.isValidRelayWsUrl(wsUrl)
                 || ChaosConfigStore.isValidRelayWsUrl(tunnelWsUrl)
-                || ChaosConfigStore.isValidRelayWsUrl(lanWsUrl);
+                || ChaosConfigStore.isValidRelayWsUrl(lanWsUrl)
+                || (cleanBeacon.startsWith("CCB1.")
+                    && cleanBeacon.length() > "CCB1.".length());
     }
 
     static boolean shouldRestartRelay(
@@ -59,7 +72,7 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
             String wsUrl,
             String secretHex
     ) {
-        return shouldRestartRelay(action, sealedMode, sealedValid, relayEnabled, wsUrl, "", "", secretHex);
+        return shouldRestartRelay(action, sealedMode, sealedValid, relayEnabled, wsUrl, "", "", "", secretHex);
     }
 
     static boolean shouldRestartRelay(
@@ -72,11 +85,26 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
             String lanWsUrl,
             String secretHex
     ) {
+        return shouldRestartRelay(
+                action, sealedMode, sealedValid, relayEnabled, wsUrl, tunnelWsUrl, lanWsUrl, "", secretHex);
+    }
+
+    static boolean shouldRestartRelay(
+            String action,
+            boolean sealedMode,
+            boolean sealedValid,
+            boolean relayEnabled,
+            String wsUrl,
+            String tunnelWsUrl,
+            String lanWsUrl,
+            String ccb1Beacon,
+            String secretHex
+    ) {
         return isRestartAction(action)
                 && sealedMode
                 && sealedValid
                 && relayEnabled
-                && hasValidRelayConfig(wsUrl, tunnelWsUrl, lanWsUrl, secretHex);
+                && hasValidRelayConfig(wsUrl, tunnelWsUrl, lanWsUrl, ccb1Beacon, secretHex);
     }
 
     @Override
@@ -101,6 +129,7 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
                 cfg.wsUrl(),
                 cfg.tunnelWsUrl(),
                 cfg.lanWsUrl(),
+                cfg.ccb1Beacon(),
                 cfg.secretHex())) {
             return;
         }

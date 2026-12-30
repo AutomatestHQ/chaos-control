@@ -38,6 +38,199 @@ LEGACY_V1_SYSTEMD_UNITS: tuple[str, ...] = (
     "chaos-control-relay.service",
     "chaos-control-tunnel.service",
 )
+V4_MANAGED_UNIT_MARKER = "# X-ChaosControl-Managed: v4"
+_V4_MANAGED_RELAY_UNITS: frozenset[str] = frozenset({
+    "chaos-control-relay.service",
+    "chaos-control-tunnel.service",
+})
+
+
+def is_v4_managed_systemd_unit(unit_path: Path) -> bool:
+    """Return True iff unit_path is a regular non-symlink file carrying the v4 managed marker."""
+    try:
+        if unit_path.is_symlink() or not unit_path.is_file():
+            return False
+        raw = read_regular_file(unit_path, limit=65_536)
+        if raw is None:
+            return False
+        text = raw.decode("utf-8", errors="ignore")
+        return any(line.strip() == V4_MANAGED_UNIT_MARKER for line in text.splitlines())
+    except (OSError, ValueError):
+        return False
+
+
+def render_local_relay_service_manifest(
+    *,
+    env_file: str | Path,
+    port: int = 10000,
+    python_executable: str | None = None,
+    relay_script: str | Path | None = None,
+    minimal_healthz: bool = True,
+) -> str:
+    """Render v4-managed loopback-only chaos-control-relay.service with secret in EnvironmentFile."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError("port must be between 1 and 65535")
+    py_exe = _validate_systemd_token(
+        python_executable if python_executable is not None else (sys.executable or "python3"),
+        "python_executable",
+    )
+    relay_py = _validate_systemd_token(
+        str(Path(relay_script).resolve())
+        if relay_script is not None
+        else str((REPO_ROOT / "relay-server" / "chaos_control_relay.py").resolve()),
+        "relay_script",
+    )
+    env_path = _validate_systemd_token(str(Path(env_file).expanduser().resolve()), "env_file")
+    hz_flag = " --minimal-healthz" if minimal_healthz else ""
+    return (
+        f"{V4_MANAGED_UNIT_MARKER}\n"
+        "[Unit]\n"
+        "Description=Chaos Control v4 Local Loopback Relay\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f'EnvironmentFile="{env_path}"\n'
+        f'ExecStart="{py_exe}" "{relay_py}" --host 127.0.0.1 --port {port}{hz_flag}\n'
+        "MemoryHigh=256M\n"
+        "MemoryMax=512M\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "NoNewPrivileges=true\n"
+        "PrivateTmp=true\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def render_tunnel_service_manifest(
+    *,
+    secrets_dir: str | Path,
+    port: int = 10000,
+    mode: str = "quick",
+    hostname: str = "",
+    token_file: str | Path | None = None,
+    python_executable: str | None = None,
+    tunnel_script: str | Path | None = None,
+    cloudflared_bin: str = "cloudflared",
+) -> str:
+    """Render v4-managed chaos-control-tunnel.service (quick default or named with --token-file)."""
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError("port must be between 1 and 65535")
+    norm_mode = str(mode or "quick").strip().lower()
+    if norm_mode not in ("quick", "named"):
+        raise ValueError(f"Unsupported tunnel mode: {mode!r}")
+    py_exe = _validate_systemd_token(
+        python_executable if python_executable is not None else (sys.executable or "python3"),
+        "python_executable",
+    )
+    tun_py = _validate_systemd_token(
+        str(Path(tunnel_script).resolve())
+        if tunnel_script is not None
+        else str((REPO_ROOT / "scripts" / "chaos_control_tunnel.py").resolve()),
+        "tunnel_script",
+    )
+    sec_dir = _validate_systemd_token(str(Path(secrets_dir).expanduser().resolve()), "secrets_dir")
+    cf_bin = _validate_systemd_token(str(cloudflared_bin or "cloudflared").strip(), "cloudflared_bin")
+
+    extra_args = ""
+    if norm_mode == "named":
+        clean_host = _validate_systemd_token(str(hostname or "").strip().lower(), "hostname")
+        if not clean_host:
+            raise ValueError("hostname is required when mode='named'")
+        if not token_file:
+            raise ValueError("token_file is required when mode='named'")
+        clean_tf = _validate_systemd_token(str(Path(token_file).expanduser().resolve()), "token_file")
+        extra_args = f' --hostname "{clean_host}" --token-file "{clean_tf}"'
+
+    return (
+        f"{V4_MANAGED_UNIT_MARKER}\n"
+        "[Unit]\n"
+        "Description=Chaos Control v4 Cloudflare Tunnel and CCB1 Beacon Publisher\n"
+        "After=network-online.target chaos-control-relay.service\n"
+        "Wants=chaos-control-relay.service\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f'ExecStart="{py_exe}" "{tun_py}" --secrets-dir "{sec_dir}" --port {port} '
+        f'--mode {norm_mode} --cloudflared-bin "{cf_bin}"{extra_args}\n'
+        "MemoryHigh=128M\n"
+        "MemoryMax=256M\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "NoNewPrivileges=true\n"
+        "PrivateTmp=true\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def write_workstation_relay_services(
+    *,
+    secrets_dir: str | Path,
+    relay_secret: str,
+    port: int = 10000,
+    mode: str = "quick",
+    hostname: str = "",
+    token_file: str | Path | None = None,
+    unit_dir: str | Path | None = None,
+    env_file_path: str | Path | None = None,
+    python_executable: str | None = None,
+    cloudflared_bin: str = "cloudflared",
+    minimal_healthz: bool = True,
+) -> dict[str, Any]:
+    """Write 0600 relay env file and v4-managed relay/tunnel systemd user unit files."""
+    clean_secret = _validate_no_ctrl(relay_secret or "", "relay_secret")
+    if len(clean_secret) < 32:
+        raise ValueError("relay_secret must be at least 32 characters")
+    for ch in clean_secret:
+        if ch.isspace() or ch in ('"', "'", "\\", "%", "$"):
+            raise ValueError(f"relay_secret contains forbidden character {ch!r}")
+
+    sec_dir = Path(secrets_dir).expanduser().resolve()
+    sec_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target_env = (
+        Path(env_file_path).expanduser().resolve()
+        if env_file_path is not None
+        else (sec_dir / "workstation_relay.env")
+    )
+    target_unit_dir = (
+        Path(unit_dir).expanduser().resolve()
+        if unit_dir is not None
+        else (Path.home() / ".config" / "systemd" / "user")
+    )
+    target_unit_dir.mkdir(parents=True, exist_ok=True)
+
+    atomic_write_regular_file(
+        target_env,
+        f"CHAOS_CONTROL_SECRET={clean_secret}\n".encode("utf-8"),
+        mode=0o600,
+    )
+    relay_unit_text = render_local_relay_service_manifest(
+        env_file=target_env,
+        port=port,
+        python_executable=python_executable,
+        minimal_healthz=minimal_healthz,
+    )
+    tunnel_unit_text = render_tunnel_service_manifest(
+        secrets_dir=sec_dir,
+        port=port,
+        mode=mode,
+        hostname=hostname,
+        token_file=token_file,
+        python_executable=python_executable,
+        cloudflared_bin=cloudflared_bin,
+    )
+    relay_unit_path = target_unit_dir / "chaos-control-relay.service"
+    tunnel_unit_path = target_unit_dir / "chaos-control-tunnel.service"
+    atomic_write_regular_file(relay_unit_path, relay_unit_text.encode("utf-8"), mode=0o600)
+    atomic_write_regular_file(tunnel_unit_path, tunnel_unit_text.encode("utf-8"), mode=0o600)
+    return {
+        "ok": True,
+        "env_file": str(target_env),
+        "relay_unit_path": str(relay_unit_path),
+        "tunnel_unit_path": str(tunnel_unit_path),
+        "local_relay_url": f"http://127.0.0.1:{port}",
+        "mode": str(mode or "quick").strip().lower(),
+    }
 
 
 def _validate_no_ctrl(value: str, label: str) -> str:
@@ -497,6 +690,8 @@ def detect_legacy_v1_artifacts(home_dir: Path | None = None) -> dict[str, Any]:
     for unit_name in LEGACY_V1_SYSTEMD_UNITS:
         unit_path = unit_dir / unit_name
         if unit_path.exists() or unit_path.is_symlink():
+            if unit_name in _V4_MANAGED_RELAY_UNITS and is_v4_managed_systemd_unit(unit_path):
+                continue
             found_units.append(str(unit_path))
             found_unit_names.append(unit_name)
 
@@ -554,6 +749,8 @@ def migrate_legacy_v1_artifacts(
         assert unit_name in LEGACY_V1_SYSTEMD_UNITS
         unit_path = unit_dir / unit_name
         if not (unit_path.exists() or unit_path.is_symlink()):
+            continue
+        if unit_name in _V4_MANAGED_RELAY_UNITS and is_v4_managed_systemd_unit(unit_path):
             continue
         if not dry_run:
             if run_systemctl:

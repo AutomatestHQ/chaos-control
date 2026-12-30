@@ -387,10 +387,10 @@ class TestLanEndpointAndFailoverE2E(unittest.TestCase):
                     try:
                         daemon.heartbeat_timeout_s = 0.25
                         daemon.failover.set_candidates(
-                            build_transport_candidates_from_urls(
-                                relay_http_url=blackhole.http_url,
-                                lan_http_url=lan_ep.base_url,
-                            )
+                            [
+                                TransportCandidate(kind="relay", http_url=blackhole.http_url, priority=0),
+                                TransportCandidate(kind="lan", http_url=lan_ep.base_url, priority=2),
+                            ]
                         )
                         banners: list[str] = []
                         orig_rec_fail = daemon.failover.record_failure
@@ -516,10 +516,10 @@ class TestLanEndpointAndFailoverE2E(unittest.TestCase):
                         try:
                             daemon.ws_connect_timeout_s = 0.25
                             daemon.failover.set_candidates(
-                                build_transport_candidates_from_urls(
-                                    relay_ws_url=blackhole.ws_url,
-                                    tunnel_ws_url=tunnel_ws_url,
-                                )
+                                [
+                                    TransportCandidate(kind="relay", ws_url=blackhole.ws_url, priority=0),
+                                    TransportCandidate(kind="tunnel", ws_url=tunnel_ws_url, priority=1),
+                                ]
                             )
                             orig_rec_fail = daemon.failover.record_failure
                             orig_rec_conn = daemon.failover.record_connected

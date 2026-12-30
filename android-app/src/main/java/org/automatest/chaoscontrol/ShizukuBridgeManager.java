@@ -66,6 +66,11 @@ final class ShizukuBridgeManager {
     private volatile String relayState = "DISCONNECTED";
     private volatile String activeTransport = "";
     private volatile String transportBanner = "";
+    private volatile String activeTransportPath = "";
+    private volatile String lastFailureClass = "";
+    private volatile long nextRetryAtMs = 0L;
+    private volatile long beaconAgeMs = -1L;
+    private volatile String circuitSummary = "";
     private volatile CountDownLatch bindLatch;
     private final Runnable batchWatchdogTask = () -> {
         if (batchLeaseWarm && (System.currentTimeMillis() - lastBatchActivityMs) >= BATCH_LEASE_WATCHDOG_MS) {
@@ -168,11 +173,18 @@ final class ShizukuBridgeManager {
     String relayState() { return relayState; }
     String activeTransport() { return activeTransport; }
     String transportBanner() { return transportBanner; }
+    String activeTransportPath() { return activeTransportPath; }
+    String lastFailureClass() { return lastFailureClass; }
+    long nextRetryAtMs() { return nextRetryAtMs; }
+    long beaconAgeMs() { return beaconAgeMs; }
+    String circuitSummary() { return circuitSummary; }
 
     void setRelayState(String state) {
         this.relayState = state;
         if ("DISCONNECTED".equals(state)) {
             this.activeTransport = "";
+            this.activeTransportPath = "";
+            this.nextRetryAtMs = 0L;
         }
         notifyListeners();
     }
@@ -180,6 +192,21 @@ final class ShizukuBridgeManager {
     void setTransportStatus(String transport, String banner) {
         this.activeTransport = transport == null ? "" : transport.trim();
         this.transportBanner = banner == null ? "" : banner.trim();
+        notifyListeners();
+    }
+
+    void updateTransportDiagnostics(
+            String activePath,
+            String failureClass,
+            long nextRetryAtMs,
+            long beaconAgeMs,
+            String circuitSummary
+    ) {
+        this.activeTransportPath = activePath == null ? "" : activePath.trim();
+        this.lastFailureClass = failureClass == null ? "" : failureClass.trim();
+        this.nextRetryAtMs = Math.max(0L, nextRetryAtMs);
+        this.beaconAgeMs = beaconAgeMs;
+        this.circuitSummary = circuitSummary == null ? "" : circuitSummary.trim();
         notifyListeners();
     }
 

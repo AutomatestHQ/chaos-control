@@ -366,7 +366,7 @@ public final class ReceiverHarness {
         self.assertIn("cfg.setRelayEnabled(false)", svc_src)
         self.assertIn("PackageReplacedReceiver.hasValidRelayConfig(", svc_src)
         self.assertNotIn("url.isEmpty() || !ChaosConfigStore.isValidRelaySecretHex(secret)", svc_src)
-        self.assertIn("ChaosConfigStore.isValidRelayWsUrl(url)", ma_src)
+        self.assertIn("PackageReplacedReceiver.hasValidRelayConfig(", ma_src)
         self.assertNotIn('url.startsWith("wss://")', ma_src)
         self.assertIn("ChaosConfigStore.isValidRelayWsUrl(wsCandidate)", ma_src)
         self.assertIn("clean.toLowerCase(Locale.ROOT)", ma_src)
