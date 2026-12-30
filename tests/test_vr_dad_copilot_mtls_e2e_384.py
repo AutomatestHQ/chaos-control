@@ -3,13 +3,19 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import datetime
+import hashlib
 import json
+import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -28,8 +34,6 @@ import vr_copilot_relay_bridge as desktop_bridge
 
 def _make_owner_vault() -> tuple[dict[str, object], str]:
     priv_pem, spki_der = cc.generate_p256_keypair()
-    import base64, hashlib, secrets
-
     spki_b64 = base64.b64encode(spki_der).decode("ascii")
     kid = cc.spki_sha256_hex(spki_der)
     owner_hash = hashlib.sha256(b"owner@example.org:copilot-e2e-384").hexdigest()
@@ -49,11 +53,19 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.vault, self.owner_spki_b64 = _make_owner_vault()
+        self._vault_enc_hex = str(self.vault["e2ee_master_key"])
         self.server_id = bridge.generate_vr_peer_identity("dev-vr-000000000001")
+        self.server_next_id = bridge.generate_vr_peer_identity("dev-vr-000000000002")
         self.client_id = bridge.generate_vr_peer_identity("ctl-parent-01")
         self.client_next_id = bridge.generate_vr_peer_identity("ctl-parent-02")
         self.rogue_client_id = bridge.generate_vr_peer_identity("unpaired-attacker-01")
         self.ca_client_id = bridge.generate_vr_peer_identity("bad-ca-client", is_ca=True)
+        past = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=5)
+        self.expired_client_id = bridge.generate_vr_peer_identity(
+            "expired-client-01",
+            not_before_utc=past,
+            not_after_utc=past + datetime.timedelta(days=1),
+        )
 
         self.client_verifier = bridge.DualPinSpkiVerifier(
             self.client_id.spki_sha256_hex,
@@ -61,7 +73,7 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
         )
         self.server_verifier = bridge.DualPinSpkiVerifier(
             self.server_id.spki_sha256_hex,
-            self.server_id.spki_sha256_hex,
+            self.server_next_id.spki_sha256_hex,
         )
         self.state = bridge.VrCopilotSessionState(
             peer_id=self.server_id.peer_id,
@@ -78,7 +90,7 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             pinned_client_certs_pem=(self.client_id.cert_pem, self.client_next_id.cert_pem),
             client_spki_verifier=self.client_verifier,
             owner_pub_spki_b64=self.owner_spki_b64,
-            e2ee_key=str(self.vault["e2ee_master_key"]),
+            e2ee_key=self._vault_enc_hex,
             expected_owner_hash=str(self.vault["owner_hash"]),
             target_nickname="chaos-vr-headset",
             state=self.state,
@@ -88,13 +100,21 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.close()
 
-    def _make_client(self, identity: bridge.VrPeerIdentity | None = None, *, session_id: str = "e2e-main") -> bridge.VrDadCopilotBridgeClient:
+    def _make_client(
+        self,
+        identity: bridge.VrPeerIdentity | None = None,
+        *,
+        session_id: str = "e2e-main",
+        port: int | None = None,
+        pinned_server_certs: tuple[str, ...] | None = None,
+        server_verifier: bridge.DualPinSpkiVerifier | None = None,
+    ) -> bridge.VrDadCopilotBridgeClient:
         return bridge.VrDadCopilotBridgeClient(
             host=self.host,
-            port=self.port,
+            port=self.port if port is None else port,
             client_identity=identity or self.client_id,
-            pinned_server_certs_pem=(self.server_id.cert_pem,),
-            server_spki_verifier=self.server_verifier,
+            pinned_server_certs_pem=pinned_server_certs or (self.server_id.cert_pem, self.server_next_id.cert_pem),
+            server_spki_verifier=server_verifier or self.server_verifier,
             vault=self.vault,
             target_nickname="chaos-vr-headset",
             target_device_spki_sha256=self.server_id.spki_sha256_hex,
@@ -176,35 +196,80 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             self.assertEqual(st2["telemetry"]["rest_mode"], "REST_BREAK_20S")
             self.assertEqual(st2["telemetry"]["rest_remaining_s"], 25)
 
-    def test_dual_pin_next_cert_rotation_succeeds_and_unpaired_or_ca_cert_rejected(self) -> None:
-        # Next-pin rotation succeeds seamlessly over live TLSv1.3 mTLS
+    def test_live_mtls_negative_security_ca_revoked_tls12_expired_and_rotation(self) -> None:
+        # 1. Next-pin client cert rotation succeeds over live TLSv1.3 mTLS
         with self._make_client(identity=self.client_next_id, session_id="e2e-next-pin") as cli_next:
             st = cli_next.get_status()
             self.assertTrue(st["ok"], st)
             self.assertEqual(st["telemetry"]["audio_headroom_dba"], 7.5)
 
-        # Unpaired rogue client SPKI fails closed at TLSv1.3 mutual auth
+        # 2. Unpaired rogue client SPKI fails closed at TLSv1.3 mutual auth
         with self._make_client(identity=self.rogue_client_id, session_id="e2e-rogue") as cli_rogue:
             with self.assertRaises((ssl.SSLError, OSError, bridge.VrCopilotBridgeError)):
                 cli_rogue.get_status()
 
-        # CA:TRUE leaf cert fails closed in DualPinSpkiVerifier
-        ca_verifier = bridge.DualPinSpkiVerifier(self.ca_client_id.spki_sha256_hex)
-        with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_ca:
-            ca_verifier.verify_peer_cert_der(self.ca_client_id.cert_der, chain_length=1)
-        self.assertEqual(ctx_ca.exception.code, "CA_CERT_FORBIDDEN")
+        # 3. Live TLSv1.2 downgrade attempt fails closed at handshake
+        downgrade_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        downgrade_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        downgrade_ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        downgrade_ctx.check_hostname = False
+        bridge._load_ephemeral_cert_chain(downgrade_ctx, "t12", self.client_id.cert_pem, self.client_id.priv_pem)
+        downgrade_ctx.load_verify_locations(cadata=self.server_id.cert_pem)
+        downgrade_ctx.verify_mode = ssl.CERT_REQUIRED
+        with socket.create_connection((self.host, self.port), timeout=5.0) as raw:
+            with self.assertRaises(ssl.SSLError):
+                downgrade_ctx.wrap_socket(raw, server_hostname=self.host)
 
-        # Chain length != 1 fails closed
+        # 4. Live CA:TRUE client cert rejected over real mTLS socket (server drops silently!)
+        ca_srv_verifier = bridge.DualPinSpkiVerifier(self.ca_client_id.spki_sha256_hex)
+        with bridge.VrDadCopilotBridgeServer(
+            server_identity=self.server_id,
+            pinned_client_certs_pem=(self.ca_client_id.cert_pem,),
+            client_spki_verifier=ca_srv_verifier,
+            owner_pub_spki_b64=self.owner_spki_b64,
+            e2ee_key=self._vault_enc_hex,
+            expected_owner_hash=str(self.vault["owner_hash"]),
+            target_nickname="chaos-vr-headset",
+        ) as ca_srv:
+            with self._make_client(identity=self.ca_client_id, port=ca_srv.port, session_id="e2e-ca-live") as cli_ca:
+                with self.assertRaises((ssl.SSLError, OSError, bridge.VrCopilotBridgeError)):
+                    cli_ca.get_status()
+            self.assertGreaterEqual(ca_srv.rejected_handshakes, 1)
+
+        # 5. Live revoked client SPKI (still in pinned pair!) rejected fail-closed silently
+        with bridge.VrDadCopilotBridgeServer(
+            server_identity=self.server_id,
+            pinned_client_certs_pem=(self.client_id.cert_pem, self.client_next_id.cert_pem),
+            client_spki_verifier=self.client_verifier,
+            owner_pub_spki_b64=self.owner_spki_b64,
+            e2ee_key=self._vault_enc_hex,
+            expected_owner_hash=str(self.vault["owner_hash"]),
+            target_nickname="chaos-vr-headset",
+            revoked_spkis={self.client_id.spki_sha256_hex},
+        ) as rev_srv:
+            with self._make_client(identity=self.client_id, port=rev_srv.port, session_id="e2e-revoked") as cli_rev:
+                with self.assertRaises((ssl.SSLError, OSError, bridge.VrCopilotBridgeError)):
+                    cli_rev.get_status()
+            self.assertGreaterEqual(rev_srv.rejected_handshakes, 1)
+            # Non-revoked next pin still works on the same server!
+            with self._make_client(identity=self.client_next_id, port=rev_srv.port, session_id="e2e-rev-nxt") as cli_ok:
+                self.assertTrue(cli_ok.get_status()["ok"])
+
+        # 6. Expired client certificate rejected in parser and live verifier
+        exp_verifier = bridge.DualPinSpkiVerifier(self.expired_client_id.spki_sha256_hex)
+        with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_exp:
+            exp_verifier.verify_peer_cert_der(self.expired_client_id.cert_der, chain_length=1)
+        self.assertEqual(ctx_exp.exception.code, "CERT_EXPIRED_OR_NOT_YET_VALID")
+
+        # 7. Chain length != 1 & wrong pin fail closed
         with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_chain:
             self.client_verifier.verify_peer_cert_der(self.client_id.cert_der, chain_length=2)
         self.assertEqual(ctx_chain.exception.code, "CERT_CHAIN_LEN_INVALID")
-
-        # Wrong SPKI pin fails closed
         with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_pin:
             self.client_verifier.verify_peer_cert_der(self.rogue_client_id.cert_der, chain_length=1)
         self.assertEqual(ctx_pin.exception.code, "SPKI_PIN_MISMATCH")
 
-    def test_rejects_unsigned_unleased_tampered_replayed_and_out_of_scope_commands(self) -> None:
+    def test_rejects_unsigned_unleased_budget_drift_phase0_mutation_replay_and_session_cap_resume(self) -> None:
         with self._make_client(session_id="e2e-neg") as cli:
             # 1. Unsigned plaintext command over live mTLS -> rejected, state untouched
             unsigned_resp = cli.send_raw_envelope({"cmd": "vr.copilot.pause", "paused": True})
@@ -212,12 +277,17 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             self.assertEqual(unsigned_resp["error_code"], "UNSIGNED_ENVELOPE_FORBIDDEN")
             self.assertFalse(self.state.snapshot()["paused"])
 
-            # 2. Unleased mutating command (client-side fail-closed)
+            # 2. Float envelope version v=3.0 rejected fail-closed
+            float_v = cli.send_raw_envelope({"v": 3.0, "sig_b64": base64.b64encode(b"bad").decode("ascii")})
+            self.assertFalse(float_v["ok"])
+            self.assertEqual(float_v["error_code"], "UNSIGNED_ENVELOPE_FORBIDDEN")
+
+            # 3. Unleased mutating command (client-side fail-closed)
             with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_unleased:
                 cli.set_pause(paused=True, campaign_lease=None)
             self.assertEqual(ctx_unleased.exception.code, "UNLEASED_MUTATION_FORBIDDEN")
 
-            # 3. Signed EXECUTE_SILENTLY mutating envelope WITHOUT campaign_lease over live wire
+            # 4. Signed EXECUTE_SILENTLY mutating envelope WITHOUT campaign_lease over live wire
             raw_unleased_env = cc.seal_task_envelope_v3(
                 {"steps": [{"cmd": "vr.copilot.pause", "paused": True}]},
                 self.vault,
@@ -235,7 +305,21 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             self.assertEqual(unleased_wire_resp["error_code"], "UNLEASED_MUTATION_FORBIDDEN")
             self.assertFalse(self.state.snapshot()["paused"])
 
-            # 4. Signed envelope with tampered ciphertext -> SIGNATURE_INVALID before decrypt
+            # 5. Mutating vr.copilot.pause under Phase 0 INVESTIGATE rejected fail-closed
+            with self.assertRaises(cc.ReadOnlyViolationError):
+                cc.seal_task_envelope_v3(
+                    {"steps": [{"cmd": "vr.copilot.pause", "paused": True}]},
+                    self.vault,
+                    target_nickname="chaos-vr-headset",
+                    target_slot="mobile",
+                    target_device_spki_sha256=self.server_id.spki_sha256_hex,
+                    batch_preauthorized=False,
+                    session_id="e2e-p0-mut",
+                    seq=1,
+                    phase="INVESTIGATE",
+                )
+
+            # 6. Signed envelope with tampered ciphertext -> SIGNATURE_INVALID before decrypt
             rest_step = {
                 "cmd": "vr.copilot.rest_sanctuary",
                 "duration_s": 20,
@@ -265,14 +349,26 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             self.assertIn("SIGNATURE", tampered_resp["error_code"])
             self.assertEqual(self.state.snapshot()["rest_mode"], "ACTIVE")
 
-            # 5. Valid delivery followed by exact replay -> REPLAY rejected
+            # 7. Valid delivery followed by exact replay -> REPLAY rejected
             ok_resp = cli.send_raw_envelope(good_env)
             self.assertTrue(ok_resp["ok"], ok_resp)
             replay_resp = cli.send_raw_envelope(good_env)
             self.assertFalse(replay_resp["ok"])
             self.assertIn("REPLAY", replay_resp["error_code"])
 
-            # 6. Lease scoped only to vr.copilot.pause rejects vr.copilot.rest_sanctuary
+            # 8. Reusing locked campaign_id with a different plan_digest_sha256 -> APPROVAL_BUDGET_EXCEEDED
+            drift_step = {"cmd": "vr.copilot.pause", "paused": False, "reason": "sneak_second_plan"}
+            drift_lease = bridge.build_copilot_campaign_lease(
+                campaign_id="camp-tamper-1",  # same campaign_id, different steps/plan digest!
+                steps=[drift_step],
+                target_nickname="chaos-vr-headset",
+                target_device_spki_sha256=self.server_id.spki_sha256_hex,
+            )
+            drift_resp = cli.set_pause(paused=False, reason="sneak_second_plan", campaign_lease=drift_lease)
+            self.assertFalse(drift_resp["ok"])
+            self.assertEqual(drift_resp["error_code"], "APPROVAL_BUDGET_EXCEEDED")
+
+            # 9. Lease scoped only to vr.copilot.pause rejects vr.copilot.rest_sanctuary
             narrow_lease = bridge.build_copilot_campaign_lease(
                 campaign_id="camp-narrow-1",
                 steps=[rest_step],
@@ -294,7 +390,40 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             self.assertFalse(narrow_resp["ok"])
             self.assertEqual(narrow_resp["error_code"], "LEASE_SCOPE_VIOLATION")
 
-    def test_audio_82_dba_cap_and_non_loopback_fail_closed(self) -> None:
+            # 10. Cannot resume VR past SESSION_CAP_REACHED
+            self.state.rest_mode = "SESSION_CAP_REACHED"
+            self.state.paused = True
+            resume_step = {"cmd": "vr.copilot.pause", "paused": False, "reason": "try_resume"}
+            resume_lease = bridge.build_copilot_campaign_lease(
+                campaign_id="camp-cap-resume-1",
+                steps=[resume_step],
+                target_nickname="chaos-vr-headset",
+                target_device_spki_sha256=self.server_id.spki_sha256_hex,
+            )
+            cap_resp = cli.set_pause(paused=False, reason="try_resume", campaign_lease=resume_lease)
+            self.assertFalse(cap_resp["ok"])
+            self.assertEqual(cap_resp["error_code"], "SESSION_CAP_RESUME_FORBIDDEN")
+
+    def test_concurrent_mtls_clients_and_safety_bounds(self) -> None:
+        errors: list[str] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                with self._make_client(session_id=f"conc-{idx}") as cli:
+                    r = cli.get_status()
+                    if not r.get("ok"):
+                        errors.append(f"worker {idx}: {r}")
+            except Exception as exc:
+                errors.append(f"worker {idx}: {exc!r}")
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+        self.assertEqual(errors, [])
+
+        # Acoustic & COPPA & loopback bounds
         with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_audio:
             bridge.validate_vr_telemetry({"audio_dba": 82.5, "audio_cap_dba": 82.0})
         self.assertEqual(ctx_audio.exception.code, "AUDIO_CAP_82_DBA_EXCEEDED")
@@ -303,11 +432,18 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             bridge.validate_vr_telemetry({"audio_dba": 75.0, "audio_cap_dba": 90.0})
         self.assertEqual(ctx_cap.exception.code, "AUDIO_CAP_82_DBA_EXCEEDED")
 
+        with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_perm:
+            bridge.validate_vr_telemetry({"audio_dba": 70.0, "new_permissions_requested": 1})
+        self.assertEqual(ctx_perm.exception.code, "COPPA_NEW_PERMISSION_FORBIDDEN")
+
+        with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_dur:
+            bridge.validate_copilot_command_payload("vr.copilot.rest_sanctuary", {"duration_s": 5})
+        self.assertEqual(ctx_dur.exception.code, "INVALID_COPILOT_PAYLOAD")
+
         with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_bind:
             bridge._validate_loopback_host("0.0.0.0", bind_mode=True)
         self.assertEqual(ctx_bind.exception.code, "LOOPBACK_BIND_REQUIRED")
 
-        # ADR-003 budget violation rejected
         with self.assertRaises(cc.ApprovalBudgetExceededError):
             cc.CampaignApprovalLease(
                 campaign_id="bad-budget",
@@ -318,51 +454,113 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
                 max_approval_budget=2,
             )
 
-    def test_desktop_local_relay_bridge_loopback_e2e_and_caliber_surface(self) -> None:
-        relay = desktop_bridge.VrCopilotLocalRelayBridge()
-        peer = desktop_bridge.PairedVrPeer(
-            peer_id=self.server_id.peer_id,
-            nickname="chaos-vr-headset",
-            host=self.host,
-            port=self.port,
-            spki_pin_current=self.server_id.spki_sha256_hex,
-            spki_pin_next=self.server_id.spki_sha256_hex,
-            pinned_server_certs_pem=(self.server_id.cert_pem,),
+    def test_desktop_local_relay_bridge_loopback_e2e_rotation_mutations_and_caliber_surfaces(self) -> None:
+        # Start a rotated server presenting server_next_id to prove dual-pin rotation works end-to-end!
+        rotated_state = bridge.VrCopilotSessionState(
+            peer_id=self.server_next_id.peer_id,
+            session_duration_s=600,
+            audio_dba=72.0,
+            audio_cap_dba=82.0,
         )
-        relay.register_peer(peer)
+        with bridge.VrDadCopilotBridgeServer(
+            server_identity=self.server_next_id,
+            pinned_client_certs_pem=(self.client_id.cert_pem,),
+            client_spki_verifier=self.client_verifier,
+            owner_pub_spki_b64=self.owner_spki_b64,
+            e2ee_key=self._vault_enc_hex,
+            expected_owner_hash=str(self.vault["owner_hash"]),
+            target_nickname="chaos-vr-headset",
+            state=rotated_state,
+        ) as rot_srv:
+            relay = desktop_bridge.VrCopilotLocalRelayBridge()
+            peer = desktop_bridge.PairedVrPeer(
+                peer_id=self.server_next_id.peer_id,
+                nickname="chaos-vr-headset",
+                host=self.host,
+                port=rot_srv.port,
+                spki_pin_current=self.server_id.spki_sha256_hex,  # old pin
+                spki_pin_next=self.server_next_id.spki_sha256_hex,  # rotated live server pin!
+                pinned_server_certs_pem=(self.server_id.cert_pem, self.server_next_id.cert_pem),
+            )
+            relay.register_peer(peer)
 
-        # Secret-free fleet snapshot includes paired VR peer
-        snap = relay.fleet_snapshot()
-        self.assertEqual(len(snap), 1)
-        self.assertEqual(snap[0]["slot"], "vr")
-        self.assertTrue(snap[0]["paired"])
-        self.assertNotIn("priv_pem", json.dumps(snap))
+            # Before first verified contact, peer is truthfully offline
+            pre_snap = relay.fleet_snapshot()
+            self.assertFalse(pre_snap[0]["online"])
+            self.assertNotIn("priv_pem", json.dumps(pre_snap))
 
-        # Status + leased rest-sanctuary through desktop local relay bridge
-        r_status = relay.dispatch_command(
-            peer.peer_id,
-            "vr.copilot.status",
-            {"include_audio_headroom": True},
-            client_identity=self.client_id,
-            vault=self.vault,
-        )
-        self.assertTrue(r_status["ok"], r_status)
-        self.assertEqual(r_status["telemetry"]["audio_headroom_dba"], 7.5)
+            # 1. Status over rotated server pin succeeds and marks peer online
+            r_status = relay.dispatch_command(
+                peer.peer_id,
+                "vr.copilot.status",
+                {"include_audio_headroom": True},
+                client_identity=self.client_id,
+                vault=self.vault,
+            )
+            self.assertTrue(r_status["ok"], r_status)
+            self.assertEqual(r_status["telemetry"]["audio_headroom_dba"], 10.0)
+            self.assertTrue(relay.fleet_snapshot()[0]["online"])
 
-        card_dark = relay.build_vr_copilot_card_surface(peer.peer_id, theme="dark")
-        self.assertIsNotNone(card_dark)
-        assert card_dark is not None
-        self.assertEqual(card_dark["card_bg"].upper(), "#162033")
-        self.assertEqual(card_dark["page_bg"].upper(), "#0F172A")
-        self.assertEqual(card_dark["focus_border"].upper(), "#64748B")
-        self.assertEqual(card_dark["status_dot_dp"], 6)
-        self.assertEqual(card_dark["primary_cta_count"], 1)
-        self.assertEqual(card_dark["close_button_min_dp"], 48)
-        self.assertNotIn("005596", json.dumps(card_dark).upper())
+            # 2. Mutating pause + rest_sanctuary through desktop local relay bridge over rotated server pin
+            pause_step = {"cmd": "vr.copilot.pause", "paused": True, "reason": "desktop_pause"}
+            pause_lease = bridge.build_copilot_campaign_lease(
+                campaign_id="camp-desk-pause",
+                steps=[pause_step],
+                target_nickname="chaos-vr-headset",
+                target_device_spki_sha256=self.server_next_id.spki_sha256_hex,
+            )
+            r_pause = relay.dispatch_command(
+                peer.peer_id,
+                "vr.copilot.pause",
+                {"paused": True, "reason": "desktop_pause"},
+                client_identity=self.client_id,
+                vault=self.vault,
+                campaign_lease=pause_lease,
+            )
+            self.assertTrue(r_pause["ok"], r_pause)
+            self.assertTrue(r_pause["telemetry"]["paused"])
 
-        # Dismiss hides card cleanly
-        relay.dismiss_card(peer.peer_id)
-        self.assertIsNone(relay.build_vr_copilot_card_surface(peer.peer_id, theme="dark"))
+            rest_step = {
+                "cmd": "vr.copilot.rest_sanctuary",
+                "duration_s": 30,
+                "sanctuary_world": "09-zen-lantern-courtyard",
+                "reason": "desktop_rest",
+            }
+            rest_lease = bridge.build_copilot_campaign_lease(
+                campaign_id="camp-desk-rest",
+                steps=[rest_step],
+                target_nickname="chaos-vr-headset",
+                target_device_spki_sha256=self.server_next_id.spki_sha256_hex,
+            )
+            r_rest = relay.dispatch_command(
+                peer.peer_id,
+                "vr.copilot.rest_sanctuary",
+                {"duration_s": 30, "sanctuary_world": "09-zen-lantern-courtyard", "reason": "desktop_rest"},
+                client_identity=self.client_id,
+                vault=self.vault,
+                campaign_lease=rest_lease,
+            )
+            self.assertTrue(r_rest["ok"], r_rest)
+            self.assertEqual(r_rest["telemetry"]["rest_mode"], "REST_BREAK_20S")
+
+            # Dark & Light Caliber v2.1 surface parity checks
+            card_dark = relay.build_vr_copilot_card_surface(peer.peer_id, theme="dark")
+            card_light = relay.build_vr_copilot_card_surface(peer.peer_id, theme="light")
+            assert card_dark is not None and card_light is not None
+            self.assertEqual(card_dark["card_bg"].upper(), "#162033")
+            self.assertEqual(card_dark["page_bg"].upper(), "#0F172A")
+            self.assertEqual(card_dark["focus_border"].upper(), "#64748B")
+            self.assertEqual(card_light["card_bg"].upper(), "#F8FAFC")
+            self.assertEqual(card_light["page_bg"].upper(), "#FFFFFF")
+            self.assertEqual(card_dark["status_dot_dp"], 6)
+            self.assertEqual(card_dark["primary_cta_count"], 1)
+            self.assertEqual(card_dark["close_button_min_dp"], 48)
+            self.assertNotIn("005596", json.dumps(card_dark).upper())
+            self.assertNotIn("005596", json.dumps(card_light).upper())
+
+            # Dismiss hides card cleanly
+            relay.dismiss_card(peer.peer_id)
+            self.assertIsNone(relay.build_vr_copilot_card_surface(peer.peer_id, theme="dark"))
 
 
 class VrCopilotAndroidCardAndCiParityTests(unittest.TestCase):
@@ -398,10 +596,10 @@ public final class VrCopilotCardHarness {
             throw new AssertionError("Caliber v2.1 card tokens/geometry mismatch");
         }
         ConnectionSnapshot.PeerView desktop = new ConnectionSnapshot.PeerView(
-                "dev-linux-01", "workstation", "linux", "desktop", "relay_wss_e2ee",
+                "dev-linux-01", "vr-build-box", "linux", "desktop", "relay_wss_e2ee",
                 true, false, 1000L, false, false);
         if (VrCopilotCardModel.findPairedVrPeer(Collections.singletonList(desktop)) != null) {
-            throw new AssertionError("Desktop peer falsely classified as VR");
+            throw new AssertionError("Desktop peer with vr- nickname falsely classified as VR");
         }
         ConnectionSnapshot.PeerView vrPeer = new ConnectionSnapshot.PeerView(
                 "dev-vr-000000000001", "chaos-vr-headset", "android_vr", "vr", "mtls_loopback",
@@ -410,25 +608,42 @@ public final class VrCopilotCardHarness {
         if (found == null || !"dev-vr-000000000001".equals(found.deviceId)) {
             throw new AssertionError("Failed to find paired VR peer in fleet snapshot");
         }
-        // Audio above 82 dBA clamps to 82.0 dBA cap
         VrCopilotCardModel.TelemetrySnapshot telem = new VrCopilotCardModel.TelemetrySnapshot(
                 840, 30, 74.5, 82.0, false, "ACTIVE", 0);
         if (Math.abs(telem.audioHeadroomDba() - 7.5) > 0.001 || !telem.isWithinAcousticSafetyCap()) {
             throw new AssertionError("Audio headroom mismatch: " + telem.audioHeadroomDba());
         }
-        VrCopilotCardModel.TelemetrySnapshot clamped = new VrCopilotCardModel.TelemetrySnapshot(
+        // > 82 dBA MUST raise acousticCapExceeded + StatusTone.ALERT (never masked as SAFE ACTIVE!)
+        VrCopilotCardModel.TelemetrySnapshot loud = new VrCopilotCardModel.TelemetrySnapshot(
                 100, 30, 99.0, 95.0, false, "ACTIVE", 0);
-        if (clamped.audioCapDba > 82.0 || clamped.audioDba > 82.0) {
-            throw new AssertionError("82 dBA cap violated");
+        if (!loud.acousticCapExceeded || loud.isWithinAcousticSafetyCap()) {
+            throw new AssertionError("Expected acousticCapExceeded for 99.0 dBA");
         }
-        VrCopilotCardModel.CardPresentation pres = VrCopilotCardModel.buildPresentation(vrPeer, telem, true, "");
-        if (pres == null || !pres.visible || !"Pause VR".equals(pres.primaryCtaLabel)
-                || !pres.audioHeadroomText.contains("7.5 dBA headroom")
-                || pres.primaryCtaCount != 1 || pres.closeButtonMinDp != 48 || pres.statusDotDp != 6) {
-            throw new AssertionError("Unexpected card presentation");
+        VrCopilotCardModel.CardPresentation loudPres = VrCopilotCardModel.buildPresentation(
+                vrPeer, loud, true, "", true);
+        if (loudPres == null || loudPres.statusTone != VrCopilotCardModel.StatusTone.ALERT
+                || !"AUDIO CAP EXCEEDED".equals(loudPres.statusLabel)
+                || !loudPres.audioHeadroomText.contains("ALERT:")) {
+            throw new AssertionError("Expected ALERT presentation on >82 dBA violation");
+        }
+        // SESSION_CAP_REACHED must disable Resume VR
+        VrCopilotCardModel.TelemetrySnapshot capped = new VrCopilotCardModel.TelemetrySnapshot(
+                1800, 30, 70.0, 82.0, true, "SESSION_CAP_REACHED", 0);
+        VrCopilotCardModel.CardPresentation capPres = VrCopilotCardModel.buildPresentation(
+                vrPeer, capped, true, "", true);
+        if (capPres == null || capPres.primaryCtaEnabled || !"Session Cap Reached".equals(capPres.primaryCtaLabel)) {
+            throw new AssertionError("SESSION_CAP_REACHED must disable primary Resume CTA");
+        }
+        // Mobile companion without owner signing lease uses Phase 0 Refresh VR Status + disabled mutations
+        VrCopilotCardModel.CardPresentation mobilePres = VrCopilotCardModel.buildPresentation(
+                vrPeer, telem, true, "", false);
+        if (mobilePres == null || !mobilePres.visible || !"Refresh VR Status".equals(mobilePres.primaryCtaLabel)
+                || !VrCopilotCardModel.CMD_STATUS.equals(mobilePres.primaryCommand)
+                || !mobilePres.primaryCtaEnabled || mobilePres.secondaryCtaEnabled) {
+            throw new AssertionError("Mobile read-only presentation contract mismatch");
         }
         VrCopilotCardModel.CardPresentation dismissed = VrCopilotCardModel.buildPresentation(
-                vrPeer, telem, true, vrPeer.normalizedDeviceId());
+                vrPeer, telem, true, vrPeer.normalizedDeviceId(), false);
         if (dismissed == null || dismissed.visible) {
             throw new AssertionError("Dismissed card remained visible");
         }
@@ -479,6 +694,7 @@ public final class VrCopilotCardHarness {
             "renderVrCopilotControlCard(",
             "VrCopilotCardModel.findPairedVrPeer(",
             "VrCopilotCardModel.STATUS_DOT_DP",
+            "VrCopilotCardModel.CLOSE_BUTTON_MIN_DP",
             "Close VR Co-Pilot card",
             "dispatchVrCopilotSafetyCommand(",
         ):

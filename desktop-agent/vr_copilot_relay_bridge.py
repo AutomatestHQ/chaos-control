@@ -9,6 +9,8 @@ Pure stdlib, zero interactive input(), zero secrets in fleet snapshots or UI sur
 
 from __future__ import annotations
 
+import math
+import secrets
 import sys
 import threading
 import time
@@ -68,34 +70,40 @@ class VrCopilotLocalRelayBridge:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._default_session_id = f"desktop-vr-bridge-{secrets.token_hex(6)}"
         self._peers: dict[str, PairedVrPeer] = {}
         self._telemetry: dict[str, dict[str, Any]] = {}
+        self._online: dict[str, bool] = {}
         self._last_seen_ms: dict[str, int] = {}
-        self._seq_by_peer: dict[str, int] = {}
+        self._seq_by_session: dict[tuple[str, str], int] = {}
         self._dismissed: set[str] = set()
 
     def register_peer(self, peer: PairedVrPeer) -> None:
         with self._lock:
             self._peers[peer.peer_id] = peer
-            self._last_seen_ms[peer.peer_id] = int(round(time.time() * 1000))
+            self._online[peer.peer_id] = False
+            self._last_seen_ms[peer.peer_id] = 0
             self._dismissed.discard(peer.peer_id)
 
     def unregister_peer(self, peer_id: str) -> None:
         with self._lock:
             self._peers.pop(peer_id, None)
             self._telemetry.pop(peer_id, None)
+            self._online.pop(peer_id, None)
             self._last_seen_ms.pop(peer_id, None)
-            self._seq_by_peer.pop(peer_id, None)
+            for key in [k for k in self._seq_by_session if k[0] == peer_id]:
+                self._seq_by_session.pop(key, None)
             self._dismissed.discard(peer_id)
 
     def dismiss_card(self, peer_id: str) -> None:
         with self._lock:
             self._dismissed.add(peer_id)
 
-    def _next_seq(self, peer_id: str) -> int:
+    def _next_seq(self, peer_id: str, session_id: str) -> int:
         with self._lock:
-            nxt = self._seq_by_peer.get(peer_id, 0) + 1
-            self._seq_by_peer[peer_id] = nxt
+            key = (peer_id, session_id)
+            nxt = self._seq_by_session.get(key, 0) + 1
+            self._seq_by_session[key] = nxt
             return nxt
 
     def fleet_snapshot(self) -> list[dict[str, Any]]:
@@ -111,7 +119,7 @@ class VrCopilotLocalRelayBridge:
                     "slot": peer.slot,
                     "transport": "mtls_loopback",
                     "paired": True,
-                    "online": True,
+                    "online": bool(self._online.get(pid, False)),
                     "disconnected_by_user": False,
                     "last_seen_ms": self._last_seen_ms.get(pid, 0),
                     "vr_copilot_supported": True,
@@ -130,7 +138,8 @@ class VrCopilotLocalRelayBridge:
         client_identity: bridge.VrPeerIdentity,
         vault: dict[str, Any],
         campaign_lease: cc.CampaignApprovalLease | dict[str, Any] | None = None,
-        session_id: str = "desktop-vr-bridge",
+        session_id: str | None = None,
+        revoked_spkis: set[str] | frozenset[str] | None = None,
         timeout_s: float = 5.0,
     ) -> dict[str, Any]:
         """Seal and relay a Dad Co-Pilot command over real TLSv1.3 dual-pin mTLS."""
@@ -139,35 +148,41 @@ class VrCopilotLocalRelayBridge:
         if peer is None:
             raise bridge.VrCopilotBridgeError("VR_PEER_NOT_PAIRED", f"Unknown VR peer: {peer_id!r}")
 
-        verifier = bridge.DualPinSpkiVerifier(peer.spki_pin_current, peer.spki_pin_next)
-        seq = self._next_seq(peer.peer_id)
-        env = bridge.seal_copilot_command(
-            cmd,
-            params,
-            vault,
-            target_nickname=peer.nickname,
-            target_device_spki_sha256=peer.spki_pin_current,
-            session_id=session_id,
-            seq=seq,
-            campaign_lease=campaign_lease,
+        eff_session = session_id if session_id is not None else self._default_session_id
+        verifier = bridge.DualPinSpkiVerifier(
+            peer.spki_pin_current,
+            peer.spki_pin_next,
+            revoked_spkis=revoked_spkis,
         )
-        with bridge.VrDadCopilotBridgeClient(
-            host=peer.host,
-            port=peer.port,
-            client_identity=client_identity,
-            pinned_server_certs_pem=peer.pinned_server_certs_pem,
-            server_spki_verifier=verifier,
-            vault=vault,
-            target_nickname=peer.nickname,
-            target_device_spki_sha256=peer.spki_pin_current,
-            session_id=session_id,
-            timeout_s=timeout_s,
-        ) as cli:
-            resp = cli.send_raw_envelope(env)
+        seq = self._next_seq(peer.peer_id, eff_session)
+        try:
+            with bridge.VrDadCopilotBridgeClient(
+                host=peer.host,
+                port=peer.port,
+                client_identity=client_identity,
+                pinned_server_certs_pem=peer.pinned_server_certs_pem,
+                server_spki_verifier=verifier,
+                vault=vault,
+                target_nickname=peer.nickname,
+                target_device_spki_sha256=peer.spki_pin_current,
+                session_id=eff_session,
+                timeout_s=timeout_s,
+            ) as cli:
+                resp = cli.send_signed_command(
+                    cmd,
+                    params,
+                    campaign_lease=campaign_lease,
+                    seq=seq,
+                )
+        except Exception:
+            with self._lock:
+                self._online[peer.peer_id] = False
+            raise
 
         if resp.get("ok") is True and isinstance(resp.get("telemetry"), dict):
             with self._lock:
                 self._telemetry[peer.peer_id] = dict(resp["telemetry"])
+                self._online[peer.peer_id] = True
                 self._last_seen_ms[peer.peer_id] = int(round(time.time() * 1000))
         return resp
 
@@ -184,20 +199,59 @@ class VrCopilotLocalRelayBridge:
             if peer is None or peer_id in self._dismissed:
                 return None
             telem = dict(self._telemetry.get(peer_id) or {})
+            is_online = bool(self._online.get(peer_id, False))
 
         toks = caliber_kit.resolve_desktop_tokens(theme)
         paused = bool(telem.get("paused", False))
         rest_mode = str(telem.get("rest_mode", "ACTIVE"))
-        audio_dba = float(telem.get("audio_dba", 0.0))
-        audio_cap = float(telem.get("audio_cap_dba", bridge.AUDIO_CAP_MAX_DBA))
-        headroom = round(max(0.0, audio_cap - audio_dba), 2)
+        raw_audio = telem.get("audio_dba", 0.0)
+        raw_cap = telem.get("audio_cap_dba", bridge.AUDIO_CAP_MAX_DBA)
+        audio_valid = (
+            not isinstance(raw_audio, bool)
+            and isinstance(raw_audio, (int, float))
+            and math.isfinite(float(raw_audio))
+            and not isinstance(raw_cap, bool)
+            and isinstance(raw_cap, (int, float))
+            and math.isfinite(float(raw_cap))
+        )
+        audio_dba = float(raw_audio) if audio_valid else float("nan")
+        audio_cap = float(raw_cap) if audio_valid else bridge.AUDIO_CAP_MAX_DBA
+        acoustic_exceeded = (
+            not audio_valid
+            or audio_dba < 0.0
+            or audio_cap < bridge.AUDIO_CAP_MIN_DBA
+            or audio_cap > bridge.AUDIO_CAP_MAX_DBA
+            or audio_dba > bridge.AUDIO_CAP_MAX_DBA
+            or audio_dba > audio_cap
+        )
+        headroom = 0.0 if acoustic_exceeded else round(max(0.0, audio_cap - audio_dba), 2)
 
-        if rest_mode != "ACTIVE" or paused:
+        primary_enabled = is_online
+        if not is_online:
+            dot_color = toks["pill_err_fg"]
+            status_label = "OFFLINE"
+            primary_label = "Pause VR"
+        elif acoustic_exceeded:
+            dot_color = toks["pill_err_fg"]
+            status_label = "AUDIO CAP EXCEEDED"
+            primary_label = "Pause VR"
+        elif rest_mode == "SESSION_CAP_REACHED":
+            dot_color = toks["pill_err_fg"]
+            status_label = "SESSION CAP"
+            primary_label = "Session Cap Reached"
+            primary_enabled = False
+        elif rest_mode == "REST_BREAK_20S":
             dot_color = toks["pill_warn_fg"]
-            status_label = "REST SANCTUARY" if rest_mode == "REST_BREAK_20S" else "PAUSED"
+            status_label = "REST SANCTUARY"
+            primary_label = "Resume VR" if paused else "Pause VR"
+        elif paused:
+            dot_color = toks["pill_warn_fg"]
+            status_label = "PAUSED"
+            primary_label = "Resume VR"
         else:
             dot_color = toks["pill_ok_fg"]
             status_label = "ACTIVE"
+            primary_label = "Pause VR"
 
         return {
             "surface": "vr_dad_copilot_card",
@@ -211,14 +265,17 @@ class VrCopilotLocalRelayBridge:
             "status_dot_color": dot_color,
             "status_label": status_label,
             "primary_cta_count": 1,
-            "primary_cta_label": "Resume VR" if paused else "Pause VR",
+            "primary_cta_label": primary_label,
+            "primary_cta_enabled": primary_enabled,
             "primary_cta_bg": toks["primary_cta"],
             "secondary_cta_label": "20-20-20 Rest Sanctuary",
+            "secondary_cta_enabled": is_online and rest_mode != "SESSION_CAP_REACHED",
             "close_button_min_dp": 48,
             "close_button_label": "Close VR Co-Pilot card",
-            "audio_dba": audio_dba,
-            "audio_cap_dba": audio_cap,
+            "audio_dba": 0.0 if not audio_valid else round(audio_dba, 2),
+            "audio_cap_dba": bridge.AUDIO_CAP_MAX_DBA if not audio_valid else round(audio_cap, 2),
             "audio_headroom_dba": headroom,
+            "acoustic_cap_exceeded": acoustic_exceeded,
             "settle_budget_ms": 0 if reduced_motion else 180,
             "max_approvals": MAX_APPROVALS,
             "mid_run_approvals_allowed": MID_RUN_APPROVALS_ALLOWED,

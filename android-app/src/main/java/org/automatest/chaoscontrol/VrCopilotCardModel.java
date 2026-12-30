@@ -50,8 +50,11 @@ public final class VrCopilotCardModel {
     public static final class TelemetrySnapshot {
         public final int sessionDurationSeconds;
         public final int sessionCapMinutes;
+        public final double rawAudioDba;
+        public final double rawAudioCapDba;
         public final double audioDba;
         public final double audioCapDba;
+        public final boolean acousticCapExceeded;
         public final boolean paused;
         public final String restMode;
         public final int restRemainingSeconds;
@@ -67,21 +70,36 @@ public final class VrCopilotCardModel {
         ) {
             this.sessionDurationSeconds = Math.max(0, sessionDurationSeconds);
             this.sessionCapMinutes = clampSessionCap(sessionCapMinutes);
-            double clampedCap = clampFinite(audioCapDba, AUDIO_CAP_MIN_DBA, AUDIO_CAP_MAX_DBA, AUDIO_CAP_MAX_DBA);
-            this.audioCapDba = clampedCap;
-            this.audioDba = clampFinite(audioDba, 0.0d, clampedCap, 0.0d);
+            this.rawAudioDba = audioDba;
+            this.rawAudioCapDba = audioCapDba;
+            boolean capInvalid = !Double.isFinite(audioCapDba)
+                    || audioCapDba < AUDIO_CAP_MIN_DBA
+                    || audioCapDba > AUDIO_CAP_MAX_DBA;
+            boolean levelInvalid = !Double.isFinite(audioDba)
+                    || audioDba < 0.0d
+                    || audioDba > AUDIO_CAP_MAX_DBA
+                    || (!capInvalid && audioDba > audioCapDba);
+            this.acousticCapExceeded = capInvalid || levelInvalid;
+            double safeCap = capInvalid ? AUDIO_CAP_MAX_DBA : (Math.round(audioCapDba * 100.0d) / 100.0d);
+            this.audioCapDba = safeCap;
+            this.audioDba = Double.isFinite(audioDba) && audioDba >= 0.0d
+                    ? (Math.round(audioDba * 100.0d) / 100.0d)
+                    : 0.0d;
             this.paused = paused;
             this.restMode = normalizeRestMode(restMode);
             this.restRemainingSeconds = Math.max(0, Math.min(60, restRemainingSeconds));
         }
 
         public double audioHeadroomDba() {
+            if (acousticCapExceeded) {
+                return 0.0d;
+            }
             double raw = audioCapDba - audioDba;
             return raw < 0.0d ? 0.0d : Math.round(raw * 100.0d) / 100.0d;
         }
 
         public boolean isWithinAcousticSafetyCap() {
-            return audioDba <= AUDIO_CAP_MAX_DBA && audioCapDba <= AUDIO_CAP_MAX_DBA;
+            return !acousticCapExceeded;
         }
     }
 
@@ -96,9 +114,11 @@ public final class VrCopilotCardModel {
         public final String audioHeadroomText;
         public final String primaryCtaLabel;
         public final String primaryCommand;
+        public final boolean primaryCtaEnabled;
         public final boolean primaryTargetPaused;
         public final String secondaryCtaLabel;
         public final String secondaryCommand;
+        public final boolean secondaryCtaEnabled;
         public final int statusDotDp;
         public final int closeButtonMinDp;
         public final int primaryCtaCount;
@@ -114,9 +134,11 @@ public final class VrCopilotCardModel {
                 String audioHeadroomText,
                 String primaryCtaLabel,
                 String primaryCommand,
+                boolean primaryCtaEnabled,
                 boolean primaryTargetPaused,
                 String secondaryCtaLabel,
-                String secondaryCommand
+                String secondaryCommand,
+                boolean secondaryCtaEnabled
         ) {
             this.peerDeviceId = peerDeviceId;
             this.peerNickname = peerNickname;
@@ -128,9 +150,11 @@ public final class VrCopilotCardModel {
             this.audioHeadroomText = audioHeadroomText;
             this.primaryCtaLabel = primaryCtaLabel;
             this.primaryCommand = primaryCommand;
+            this.primaryCtaEnabled = primaryCtaEnabled;
             this.primaryTargetPaused = primaryTargetPaused;
             this.secondaryCtaLabel = secondaryCtaLabel;
             this.secondaryCommand = secondaryCommand;
+            this.secondaryCtaEnabled = secondaryCtaEnabled;
             this.statusDotDp = STATUS_DOT_DP;
             this.closeButtonMinDp = CLOSE_BUTTON_MIN_DP;
             this.primaryCtaCount = MAX_PRIMARY_CTAS;
@@ -145,19 +169,6 @@ public final class VrCopilotCardModel {
             return minutes;
         }
         return DEFAULT_SESSION_CAP_MIN;
-    }
-
-    private static double clampFinite(double val, double min, double max, double fallback) {
-        if (!Double.isFinite(val)) {
-            return fallback;
-        }
-        if (val < min) {
-            return min;
-        }
-        if (val > max) {
-            return max;
-        }
-        return Math.round(val * 100.0d) / 100.0d;
     }
 
     private static String normalizeRestMode(String raw) {
@@ -178,7 +189,6 @@ public final class VrCopilotCardModel {
         String slot = peer.slot == null ? "" : peer.slot.trim().toLowerCase(Locale.ROOT);
         String plat = peer.platform == null ? "" : peer.platform.trim().toLowerCase(Locale.ROOT);
         String devId = peer.deviceId == null ? "" : peer.deviceId.trim().toLowerCase(Locale.ROOT);
-        String nick = peer.nickname == null ? "" : peer.nickname.trim().toLowerCase(Locale.ROOT);
         return "vr".equals(slot)
                 || "chaos_vr".equals(slot)
                 || "headset".equals(slot)
@@ -186,11 +196,7 @@ public final class VrCopilotCardModel {
                 || "vr".equals(plat)
                 || plat.contains("chaos_vr")
                 || plat.contains("cardboard")
-                || devId.startsWith("dev-vr-")
-                || devId.startsWith("vr-")
-                || nick.startsWith("chaos-vr")
-                || nick.startsWith("vr-")
-                || nick.equals("vr");
+                || devId.startsWith("dev-vr-");
     }
 
     public static ConnectionSnapshot.PeerView findPairedVrPeer(List<ConnectionSnapshot.PeerView> remotePeers) {
@@ -219,11 +225,22 @@ public final class VrCopilotCardModel {
         return String.format(Locale.US, "%dm %02ds / %dm cap", mins, remSec, clampSessionCap(capMinutes));
     }
 
-    public static String formatAudioHeadroom(double audioDba, double audioCapDba) {
-        double cap = clampFinite(audioCapDba, AUDIO_CAP_MIN_DBA, AUDIO_CAP_MAX_DBA, AUDIO_CAP_MAX_DBA);
-        double cur = clampFinite(audioDba, 0.0d, cap, 0.0d);
-        double headroom = Math.max(0.0d, cap - cur);
-        return String.format(Locale.US, "%.1f / %.1f dBA (%.1f dBA headroom)", cur, cap, headroom);
+    public static String formatAudioHeadroom(TelemetrySnapshot snap) {
+        if (snap == null) {
+            return String.format(Locale.US, "0.0 / %.1f dBA (%.1f dBA headroom)", AUDIO_CAP_MAX_DBA, AUDIO_CAP_MAX_DBA);
+        }
+        if (snap.acousticCapExceeded) {
+            String measured = Double.isFinite(snap.rawAudioDba)
+                    ? String.format(Locale.US, "%.1f dBA", snap.rawAudioDba)
+                    : "invalid";
+            return "ALERT: " + measured + " exceeds 82.0 dBA cap";
+        }
+        return String.format(
+                Locale.US,
+                "%.1f / %.1f dBA (%.1f dBA headroom)",
+                snap.audioDba,
+                snap.audioCapDba,
+                snap.audioHeadroomDba());
     }
 
     public static CardPresentation buildPresentation(
@@ -231,6 +248,16 @@ public final class VrCopilotCardModel {
             TelemetrySnapshot telemetry,
             boolean relayConnected,
             String dismissedPeerId
+    ) {
+        return buildPresentation(vrPeer, telemetry, relayConnected, dismissedPeerId, true);
+    }
+
+    public static CardPresentation buildPresentation(
+            ConnectionSnapshot.PeerView vrPeer,
+            TelemetrySnapshot telemetry,
+            boolean relayConnected,
+            String dismissedPeerId,
+            boolean hasOwnerSigningLease
     ) {
         if (vrPeer == null) {
             return null;
@@ -243,20 +270,24 @@ public final class VrCopilotCardModel {
                 ? telemetry
                 : new TelemetrySnapshot(0, DEFAULT_SESSION_CAP_MIN, 0.0d, AUDIO_CAP_MAX_DBA, false, "ACTIVE", 0);
         boolean liveOnline = relayConnected && vrPeer.isLiveOnline();
+        boolean capReached = "SESSION_CAP_REACHED".equals(snap.restMode);
 
         StatusTone tone;
         String statusLabel;
         if (!liveOnline) {
             tone = StatusTone.ALERT;
             statusLabel = "OFFLINE";
+        } else if (snap.acousticCapExceeded) {
+            tone = StatusTone.ALERT;
+            statusLabel = "AUDIO CAP EXCEEDED";
+        } else if (capReached) {
+            tone = StatusTone.ALERT;
+            statusLabel = "SESSION CAP";
         } else if ("REST_BREAK_20S".equals(snap.restMode)) {
             tone = StatusTone.WARN;
             statusLabel = snap.restRemainingSeconds > 0
                     ? ("REST " + snap.restRemainingSeconds + "s")
                     : "REST SANCTUARY";
-        } else if ("SESSION_CAP_REACHED".equals(snap.restMode)) {
-            tone = StatusTone.ALERT;
-            statusLabel = "SESSION CAP";
         } else if (snap.paused) {
             tone = StatusTone.WARN;
             statusLabel = "PAUSED";
@@ -268,8 +299,38 @@ public final class VrCopilotCardModel {
         String nick = (vrPeer.nickname == null || vrPeer.nickname.trim().isEmpty())
                 ? vrPeer.deviceId
                 : vrPeer.nickname.trim();
-        boolean targetPaused = !snap.paused;
-        String primaryLabel = snap.paused ? "Resume VR" : "Pause VR";
+
+        String primaryLabel;
+        String primaryCommand;
+        boolean primaryEnabled;
+        boolean targetPaused;
+        String secondaryLabel;
+        boolean secondaryEnabled;
+
+        if (!hasOwnerSigningLease) {
+            // ADR-001 mobile companion holds zero owner private signing keys: primary CTA runs
+            // real Phase 0 read-only telemetry sync; mutating controls remain explicitly disabled.
+            primaryLabel = "Refresh VR Status";
+            primaryCommand = CMD_STATUS;
+            primaryEnabled = relayConnected;
+            targetPaused = false;
+            secondaryLabel = "20-20-20 Rest Sanctuary (Owner Vault Lease)";
+            secondaryEnabled = false;
+        } else if (capReached) {
+            primaryLabel = "Session Cap Reached";
+            primaryCommand = CMD_PAUSE;
+            primaryEnabled = false;
+            targetPaused = true;
+            secondaryLabel = "20-20-20 Rest Sanctuary";
+            secondaryEnabled = false;
+        } else {
+            targetPaused = !snap.paused;
+            primaryLabel = snap.paused ? "Resume VR" : "Pause VR";
+            primaryCommand = CMD_PAUSE;
+            primaryEnabled = liveOnline;
+            secondaryLabel = "20-20-20 Rest Sanctuary";
+            secondaryEnabled = liveOnline;
+        }
 
         return new CardPresentation(
                 vrPeer.deviceId,
@@ -279,12 +340,14 @@ public final class VrCopilotCardModel {
                 tone,
                 statusLabel,
                 "Session: " + formatDuration(snap.sessionDurationSeconds, snap.sessionCapMinutes),
-                "Audio: " + formatAudioHeadroom(snap.audioDba, snap.audioCapDba),
+                "Audio: " + formatAudioHeadroom(snap),
                 primaryLabel,
-                CMD_PAUSE,
+                primaryCommand,
+                primaryEnabled,
                 targetPaused,
-                "20-20-20 Rest Sanctuary",
-                CMD_REST_SANCTUARY
+                secondaryLabel,
+                CMD_REST_SANCTUARY,
+                secondaryEnabled
         );
     }
 }

@@ -12,14 +12,20 @@ and ADR-007 (Chaos VR Kid-Safety Co-Pilot over TLSv1.3 dual-pin leaf-SPKI mTLS +
 
 Security invariants:
   - Pure Python stdlib (zero pip dependencies, zero external `openssl` subprocess, zero `input()`).
-  - Loopback-only server/client transport guard (`127.0.0.1` / `::1` / `localhost` fail-closed).
+  - Loopback-only server/client transport guard (`127.0.0.1` / `::1` with post-connect peer-IP
+    `ipaddress.is_loopback` verification; `SO_EXCLUSIVEADDRUSE` on Windows).
   - Mandatory TLSv1.3 mutual authentication (`CERT_REQUIRED` + `VERIFY_X509_STRICT`, zero public CAs).
-  - Dual-pin leaf-SPKI SHA-256 verification (`chain_length == 1`, `BasicConstraints CA:FALSE`,
-    constant-time `{current_pin_sha256, next_pin_sha256}` match).
-  - Every command travels inside a signed `ChaosEnvelope v3` (`ECDSA-P256 + HKDF-SHA256 + AES-256-GCM`)
-    with monotonic replay protection (`BoundedReplayCache`), and mutating commands require an active
-    `CampaignApprovalLease` (`MAX_APPROVALS = 1`, `mid_run_approval_policy == "FORBIDDEN"`,
-    `post_run_approval_policy == "FORBIDDEN"`).
+  - Temp PEM material written with `O_CREAT|O_EXCL|O_NOFOLLOW`, write-all loop, `0600` permissions,
+    and immediately purged in `finally:` right after `SSLContext.load_cert_chain()` copies it into
+    OpenSSL memory (zero persistent key files on disk).
+  - Dual-pin leaf-SPKI SHA-256 verification (`chain_length == 1`, `BasicConstraints critical CA:FALSE`,
+    `KeyUsage` without `keyCertSign`, UTC validity window, canonical P-256 ECDSA self-signature,
+    `revoked_spkis` fail-closed check, and constant-time `{current_pin_sha256, next_pin_sha256}` match).
+  - Every command travels inside a signed `ChaosEnvelope v3` (`ECDSA-P256 + HKDF-SHA256 + AES-256-GCM`;
+    ChaosEnvelope v3 slot taxonomy binds VR headsets to `target_slot="mobile"` while fleet metadata
+    classifies them as `slot="vr"`).
+  - Non-evicting TTL-bounded replay guard + `ApprovalBudgetGuard` enforce `MAX_APPROVALS = 1` per
+    campaign and fail closed on replay, cache saturation, or plan-digest drift.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ import base64
 import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -51,7 +58,7 @@ POST_RUN_APPROVALS_ALLOWED: int = 0
 
 VR_COPILOT_REQUIRED_TLS_PROTOCOL: str = "TLSv1.3"
 VR_COPILOT_LOOPBACK_HOST: str = "127.0.0.1"
-_ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 
 AUDIO_CAP_MIN_DBA: float = 50.0
 AUDIO_CAP_MAX_DBA: float = 82.0
@@ -93,6 +100,8 @@ _ALLOWED_PARAM_KEYS: dict[str, frozenset[str]] = {
 MAX_WIRE_MESSAGE_BYTES: int = 65_536
 MAX_REASON_LEN: int = 128
 MAX_PEER_ID_LEN: int = 64
+DEFAULT_MAX_CONCURRENT_CONNECTIONS: int = 16
+REPLAY_NONCE_TTL_MS: int = cc.MAX_CAMPAIGN_LEASE_TTL_MS + cc.MAX_FUTURE_SKEW_MS
 
 # DER OIDs for X.509 v3 leaf certificates (ECDSA-P256 + SHA-256).
 _OID_ECDSA_WITH_SHA256 = bytes.fromhex("06082a8648ce3d040302")
@@ -124,6 +133,18 @@ def _is_hex64(value: Any) -> bool:
     )
 
 
+def _normalize_revoked_spkis(revoked_spkis: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None) -> frozenset[str]:
+    if not revoked_spkis:
+        return frozenset()
+    out: set[str] = set()
+    for item in revoked_spkis:
+        clean = str(item or "").strip().lower()
+        if not _is_hex64(clean):
+            raise VrCopilotBridgeError("SPKI_PIN_INVALID", f"Invalid revoked SPKI digest: {item!r}")
+        out.add(clean)
+    return frozenset(out)
+
+
 def _has_forbidden_chars(text: str) -> bool:
     return any(
         ord(ch) < 32
@@ -152,6 +173,71 @@ def _validate_loopback_host(host: str, *, bind_mode: bool = False) -> str:
     if clean not in _ALLOWED_LOOPBACK_HOSTS:
         raise VrCopilotBridgeError("LOOPBACK_BIND_REQUIRED", f"Non-loopback Co-Pilot host rejected: {host!r}")
     return clean
+
+
+def _assert_socket_peer_loopback(sock: socket.socket) -> None:
+    try:
+        peer_addr = sock.getpeername()
+        ip_str = str(peer_addr[0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(ip_str)
+    except Exception as exc:
+        raise VrCopilotBridgeError("LOOPBACK_BIND_REQUIRED", f"Unable to verify loopback peer IP: {exc}") from exc
+    if not ip_obj.is_loopback:
+        raise VrCopilotBridgeError("LOOPBACK_BIND_REQUIRED", f"Non-loopback peer IP rejected: {ip_str!r}")
+
+
+# ---------------------------------------------------------------------------
+# Non-Evicting TTL Replay Guard (compatible with chaos_crypto._check_replay_generic)
+# ---------------------------------------------------------------------------
+
+class NonEvictingCopilotReplayCache(cc.BoundedReplayCache):
+    """
+    Thread-safe fail-closed replay cache for Dad Co-Pilot envelopes.
+    Purges ONLY expired nonces (never FIFO-evicts unexpired nonces) and enforces
+    monotonic per-session sequence watermarks.
+    """
+
+    def __init__(self, max_entries: int = 4096, nonce_ttl_ms: int = REPLAY_NONCE_TTL_MS) -> None:
+        super().__init__(max_entries=max_entries)
+        self.nonce_ttl_ms = int(nonce_ttl_ms)
+        self._nonce_expiry: dict[str, int] = {}
+
+    def _purge_expired_unlocked(self, now_ms: int) -> None:
+        expired = [k for k, exp in self._nonce_expiry.items() if exp <= now_ms]
+        for k in expired:
+            del self._nonce_expiry[k]
+            self._nonce_set.discard(k)
+
+    def check(self, nonce_b64: str, session_id: str, seq: int) -> None:
+        now_ms = int(round(time.time() * 1000))
+        with self._lock:
+            self._purge_expired_unlocked(now_ms)
+            self._check_unlocked(nonce_b64, session_id, seq)
+            if len(self._nonce_expiry) >= self.max_entries:
+                raise cc.ChaosSecurityError(
+                    "ERR_COPILOT_REPLAY_CACHE_FULL",
+                    "Co-Pilot replay cache full; unexpired nonces cannot be evicted",
+                )
+
+    def commit(self, nonce_b64: str, session_id: str, seq: int) -> None:
+        now_ms = int(round(time.time() * 1000))
+        with self._lock:
+            self._purge_expired_unlocked(now_ms)
+            self._check_unlocked(nonce_b64, session_id, seq)
+            if len(self._nonce_expiry) >= self.max_entries:
+                raise cc.ChaosSecurityError(
+                    "ERR_COPILOT_REPLAY_CACHE_FULL",
+                    "Co-Pilot replay cache full; unexpired nonces cannot be evicted",
+                )
+            self._nonce_expiry[nonce_b64] = now_ms + self.nonce_ttl_ms
+            self._nonce_set.add(nonce_b64)
+            if session_id not in self._session_seq and len(self._session_seq) >= self.max_entries:
+                raise cc.ChaosSecurityError(
+                    "ERR_COPILOT_REPLAY_CACHE_FULL",
+                    "Co-Pilot session watermark table full; cannot evict active session state",
+                )
+            self._session_seq[session_id] = seq
+            self._session_seq.move_to_end(session_id)
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +289,36 @@ def _der_utc_time(dt: datetime.datetime) -> bytes:
     if not (1950 <= utc.year <= 2049):
         raise ValueError("UTCTime requires year in [1950, 2049]")
     return _der_tlv(0x17, utc.strftime("%y%m%d%H%M%SZ").encode("ascii"))
+
+
+def _parse_der_time(tag: int, val: bytes) -> datetime.datetime:
+    try:
+        text = val.decode("ascii")
+        if tag == 0x17 and len(text) == 13 and text.endswith("Z"):
+            yy = int(text[0:2])
+            year = 2000 + yy if yy < 50 else 1900 + yy
+            return datetime.datetime(
+                year,
+                int(text[2:4]),
+                int(text[4:6]),
+                int(text[6:8]),
+                int(text[8:10]),
+                int(text[10:12]),
+                tzinfo=datetime.timezone.utc,
+            )
+        if tag == 0x18 and len(text) == 15 and text.endswith("Z"):
+            return datetime.datetime(
+                int(text[0:4]),
+                int(text[4:6]),
+                int(text[6:8]),
+                int(text[8:10]),
+                int(text[10:12]),
+                int(text[12:14]),
+                tzinfo=datetime.timezone.utc,
+            )
+    except Exception as exc:
+        raise VrCopilotBridgeError("CERT_DER_INVALID", f"Invalid X.509 validity timestamp: {exc}") from exc
+    raise VrCopilotBridgeError("CERT_DER_INVALID", f"Unsupported X.509 time tag 0x{tag:02x}")
 
 
 def _der_read_tlv(buf: bytes, idx: int = 0) -> tuple[int, bytes, int, int]:
@@ -257,7 +373,12 @@ class ParsedLeafCert:
     spki_der: bytes
     spki_sha256_hex: str
     has_basic_constraints: bool
+    basic_constraints_critical: bool
     is_ca: bool
+    has_key_cert_sign: bool
+    is_self_issued: bool
+    not_before: datetime.datetime
+    not_after: datetime.datetime
 
 
 def build_self_signed_p256_leaf_cert(
@@ -267,6 +388,8 @@ def build_self_signed_p256_leaf_cert(
     common_name: str,
     is_ca: bool = False,
     validity_days: int = 1,
+    not_before_utc: datetime.datetime | None = None,
+    not_after_utc: datetime.datetime | None = None,
     backend: str | None = None,
 ) -> tuple[str, bytes, str]:
     """Build a pure-stdlib X.509 v3 self-signed ECDSA-P256 leaf certificate (CA:FALSE by default)."""
@@ -276,7 +399,6 @@ def build_self_signed_p256_leaf_cert(
     if type(validity_days) is not int or validity_days < 1 or validity_days > 365:
         raise VrCopilotBridgeError("INVALID_COPILOT_PAYLOAD", "validity_days out of [1, 365]")
 
-    # Validate SPKI is a canonical 91-byte uncompressed NIST P-256 point.
     cc._stdlib_decode_spki_der(spki_der)
 
     version_ext = _der_tlv(0xA0, _der_int(2))  # v3
@@ -287,10 +409,9 @@ def build_self_signed_p256_leaf_cert(
     name_dn = _der_seq(_der_set(_der_seq(_OID_COMMON_NAME, _der_utf8(cn))))
 
     now = datetime.datetime.now(datetime.timezone.utc)
-    validity = _der_seq(
-        _der_utc_time(now - datetime.timedelta(minutes=5)),
-        _der_utc_time(now + datetime.timedelta(days=validity_days)),
-    )
+    nb = not_before_utc if not_before_utc is not None else (now - datetime.timedelta(minutes=5))
+    na = not_after_utc if not_after_utc is not None else (now + datetime.timedelta(days=validity_days))
+    validity = _der_seq(_der_utc_time(nb), _der_utc_time(na))
 
     bc_val = _der_seq(_der_tlv(0x01, b"\xff")) if is_ca else _der_seq()
     ext_bc = _der_seq(_OID_BASIC_CONSTRAINTS, _der_tlv(0x01, b"\xff"), _der_octet_string(bc_val))
@@ -331,6 +452,8 @@ def generate_vr_peer_identity(
     *,
     is_ca: bool = False,
     validity_days: int = 1,
+    not_before_utc: datetime.datetime | None = None,
+    not_after_utc: datetime.datetime | None = None,
     backend: str | None = None,
 ) -> VrPeerIdentity:
     """Generate a fresh ECDSA-P256 keypair and X.509 v3 leaf certificate for mTLS."""
@@ -342,6 +465,8 @@ def generate_vr_peer_identity(
         common_name=clean_id,
         is_ca=is_ca,
         validity_days=validity_days,
+        not_before_utc=not_before_utc,
+        not_after_utc=not_after_utc,
         backend=backend,
     )
     return VrPeerIdentity(
@@ -354,8 +479,13 @@ def generate_vr_peer_identity(
     )
 
 
-def parse_x509_leaf_der(cert_der: bytes) -> ParsedLeafCert:
-    """Strictly parse X.509 v3 DER certificate to extract SPKI SHA-256 and BasicConstraints."""
+def parse_x509_leaf_der(
+    cert_der: bytes,
+    *,
+    now_utc: datetime.datetime | None = None,
+    verify_self_signature: bool = True,
+) -> ParsedLeafCert:
+    """Strictly parse & validate an X.509 v3 ECDSA-P256 self-signed leaf certificate."""
     if not isinstance(cert_der, (bytes, bytearray)) or not cert_der:
         raise VrCopilotBridgeError("CERT_DER_INVALID", "Peer certificate DER is empty")
     raw = bytes(cert_der)
@@ -363,16 +493,19 @@ def parse_x509_leaf_der(cert_der: bytes) -> ParsedLeafCert:
     if tag != 0x30 or end != len(raw):
         raise VrCopilotBridgeError("CERT_DER_INVALID", "Malformed outer X.509 Certificate SEQUENCE")
 
-    tbs_tag, tbs, _, pos = _der_read_tlv(cert_seq, 0)
+    tbs_tag, tbs, tbs_start, pos = _der_read_tlv(cert_seq, 0)
     if tbs_tag != 0x30:
         raise VrCopilotBridgeError("CERT_DER_INVALID", "Missing tbsCertificate SEQUENCE")
-    # Ensure signatureAlgorithm + signatureValue follow cleanly with no trailing garbage.
-    sig_alg_tag, _, _, pos = _der_read_tlv(cert_seq, pos)
-    if sig_alg_tag != 0x30:
-        raise VrCopilotBridgeError("CERT_DER_INVALID", "Missing Certificate signatureAlgorithm")
-    sig_val_tag, _, _, pos = _der_read_tlv(cert_seq, pos)
-    if sig_val_tag != 0x03 or pos != len(cert_seq):
-        raise VrCopilotBridgeError("CERT_DER_INVALID", "Malformed Certificate signatureValue")
+    tbs_full_tlv = cert_seq[tbs_start:pos]
+
+    sig_alg_tag, outer_sig_alg_body, _, pos = _der_read_tlv(cert_seq, pos)
+    if sig_alg_tag != 0x30 or outer_sig_alg_body != _OID_ECDSA_WITH_SHA256:
+        raise VrCopilotBridgeError("CERT_SIG_ALG_INVALID", "Outer signatureAlgorithm must be ecdsa-with-SHA256")
+
+    sig_val_tag, sig_bits, _, pos = _der_read_tlv(cert_seq, pos)
+    if sig_val_tag != 0x03 or pos != len(cert_seq) or len(sig_bits) < 2 or sig_bits[0] != 0x00:
+        raise VrCopilotBridgeError("CERT_DER_INVALID", "Malformed Certificate signatureValue BIT STRING")
+    sig_der = sig_bits[1:]
 
     tpos = 0
     first_tag, first_val, _, next_tpos = _der_read_tlv(tbs, tpos)
@@ -383,28 +516,46 @@ def parse_x509_leaf_der(cert_der: bytes) -> ParsedLeafCert:
         version = vval[0]
         tpos = next_tpos
     else:
-        version = 0  # v1
+        version = 0
 
     if version != 2:
         raise VrCopilotBridgeError("CERT_VERSION_INVALID", f"Expected X.509 v3 certificate, got version={version}")
 
-    # Skip serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE), validity (SEQUENCE), subject (SEQUENCE).
-    for expected_tag, label in (
-        (0x02, "serialNumber"),
-        (0x30, "signature"),
-        (0x30, "issuer"),
-        (0x30, "validity"),
-        (0x30, "subject"),
-    ):
-        ftag, _, _, tpos = _der_read_tlv(tbs, tpos)
-        if ftag != expected_tag:
-            raise VrCopilotBridgeError("CERT_DER_INVALID", f"Unexpected tag for {label}")
+    # serialNumber (INTEGER)
+    ftag, _, _, tpos = _der_read_tlv(tbs, tpos)
+    if ftag != 0x02:
+        raise VrCopilotBridgeError("CERT_DER_INVALID", "Missing serialNumber INTEGER")
+    # signature AlgorithmIdentifier (must match outer ecdsa-with-SHA256)
+    ftag, tbs_sig_alg_body, _, tpos = _der_read_tlv(tbs, tpos)
+    if ftag != 0x30 or tbs_sig_alg_body != _OID_ECDSA_WITH_SHA256:
+        raise VrCopilotBridgeError("CERT_SIG_ALG_INVALID", "TBS signatureAlgorithm must match ecdsa-with-SHA256")
+    # issuer (SEQUENCE)
+    ftag, issuer_body, _, tpos = _der_read_tlv(tbs, tpos)
+    if ftag != 0x30:
+        raise VrCopilotBridgeError("CERT_DER_INVALID", "Missing issuer SEQUENCE")
+    # validity (SEQUENCE { notBefore, notAfter })
+    ftag, val_body, _, tpos = _der_read_tlv(tbs, tpos)
+    if ftag != 0x30:
+        raise VrCopilotBridgeError("CERT_DER_INVALID", "Missing validity SEQUENCE")
+    nb_tag, nb_bytes, _, vpos = _der_read_tlv(val_body, 0)
+    na_tag, na_bytes, _, vpos2 = _der_read_tlv(val_body, vpos)
+    if vpos2 != len(val_body):
+        raise VrCopilotBridgeError("CERT_DER_INVALID", "Trailing bytes in X.509 validity")
+    not_before = _parse_der_time(nb_tag, nb_bytes)
+    not_after = _parse_der_time(na_tag, na_bytes)
+    check_now = now_utc if now_utc is not None else datetime.datetime.now(datetime.timezone.utc)
+    if check_now < not_before or check_now > not_after:
+        raise VrCopilotBridgeError("CERT_EXPIRED_OR_NOT_YET_VALID", "Peer certificate outside validity window")
+    # subject (SEQUENCE)
+    ftag, subject_body, _, tpos = _der_read_tlv(tbs, tpos)
+    if ftag != 0x30:
+        raise VrCopilotBridgeError("CERT_DER_INVALID", "Missing subject SEQUENCE")
+    is_self_issued = issuer_body == subject_body
 
     spki_tag, _, spki_start, spki_end = _der_read_tlv(tbs, tpos)
     if spki_tag != 0x30:
         raise VrCopilotBridgeError("CERT_DER_INVALID", "Missing SubjectPublicKeyInfo SEQUENCE")
     spki_der = tbs[spki_start:spki_end]
-    # Enforce canonical NIST P-256 curve point.
     try:
         cc._stdlib_decode_spki_der(spki_der)
     except Exception as exc:
@@ -412,12 +563,22 @@ def parse_x509_leaf_der(cert_der: bytes) -> ParsedLeafCert:
     spki_hex = hashlib.sha256(spki_der).hexdigest()
     tpos = spki_end
 
+    if verify_self_signature:
+        if not is_self_issued:
+            raise VrCopilotBridgeError("CERT_CHAIN_LEN_INVALID", "Pairwise leaf cert must be self-issued (chain_len == 1)")
+        if not cc.ecdsa_p256_verify(spki_der, tbs_full_tlv, sig_der):
+            raise VrCopilotBridgeError("CERT_SIGNATURE_INVALID", "Invalid ECDSA-P256 leaf certificate self-signature")
+
     has_bc = False
+    bc_critical = False
     is_ca = False
+    has_key_cert_sign = False
+    seen_oids: set[bytes] = set()
+
     while tpos < len(tbs):
         etag, eval_bytes, _, tpos = _der_read_tlv(tbs, tpos)
         if etag in (0x81, 0x82):
-            continue  # optional issuerUniqueID / subjectUniqueID
+            continue
         if etag == 0xA3:
             seq_tag, ext_seq, _, seq_end = _der_read_tlv(eval_bytes, 0)
             if seq_tag != 0x30 or seq_end != len(eval_bytes):
@@ -431,26 +592,45 @@ def parse_x509_leaf_der(cert_der: bytes) -> ParsedLeafCert:
                 if oid_tag != 0x06:
                     raise VrCopilotBridgeError("CERT_DER_INVALID", "Extension missing OID")
                 oid_tlv = xbody[oid_start:xpos]
+                if oid_tlv in seen_oids:
+                    raise VrCopilotBridgeError("CERT_DER_INVALID", "Duplicate X.509 extension OID")
+                seen_oids.add(oid_tlv)
+
+                ext_critical = False
                 ntag, nval, _, xpos = _der_read_tlv(xbody, xpos)
                 if ntag == 0x01:
-                    if len(nval) != 1 or nval[0] not in (0x00, 0xFF):
+                    if len(nval) != 1 or nval[0] != 0xFF:
                         raise VrCopilotBridgeError("CERT_DER_INVALID", "Non-canonical Extension critical BOOLEAN")
+                    ext_critical = True
                     ntag, nval, _, xpos = _der_read_tlv(xbody, xpos)
                 if ntag != 0x04 or xpos != len(xbody):
                     raise VrCopilotBridgeError("CERT_DER_INVALID", "Extension missing extnValue OCTET STRING")
+
                 if oid_tlv == _OID_BASIC_CONSTRAINTS:
-                    if has_bc:
-                        raise VrCopilotBridgeError("CERT_DER_INVALID", "Duplicate BasicConstraints extension")
                     has_bc = True
+                    bc_critical = ext_critical
                     bc_tag, bc_body, _, bc_end = _der_read_tlv(nval, 0)
                     if bc_tag != 0x30 or bc_end != len(nval):
                         raise VrCopilotBridgeError("CERT_DER_INVALID", "Malformed BasicConstraints SEQUENCE")
                     if bc_body:
-                        btag, bval, _, _ = _der_read_tlv(bc_body, 0)
-                        if btag == 0x01:
-                            if len(bval) != 1 or bval[0] not in (0x00, 0xFF):
-                                raise VrCopilotBridgeError("CERT_DER_INVALID", "Non-canonical BasicConstraints cA")
-                            is_ca = bval[0] == 0xFF
+                        btag, bval, _, bc_pos = _der_read_tlv(bc_body, 0)
+                        if btag != 0x01 or len(bval) != 1 or bval[0] != 0xFF:
+                            raise VrCopilotBridgeError(
+                                "CERT_DER_INVALID",
+                                "Non-canonical BasicConstraints (cA=FALSE must be omitted; pathLen forbidden when not CA)",
+                            )
+                        is_ca = True
+                        if bc_pos < len(bc_body):
+                            ptag, _, _, bc_pos2 = _der_read_tlv(bc_body, bc_pos)
+                            if ptag != 0x02 or bc_pos2 != len(bc_body):
+                                raise VrCopilotBridgeError("CERT_DER_INVALID", "Invalid BasicConstraints pathLenConstraint")
+                elif oid_tlv == _OID_KEY_USAGE:
+                    ku_tag, ku_val, _, ku_end = _der_read_tlv(nval, 0)
+                    if ku_tag != 0x03 or ku_end != len(nval) or len(ku_val) < 2 or ku_val[0] > 7:
+                        raise VrCopilotBridgeError("CERT_DER_INVALID", "Malformed KeyUsage BIT STRING")
+                    # Bit 5 (MSB-first in byte 0) is keyCertSign (0x04).
+                    if ku_val[1] & 0x04:
+                        has_key_cert_sign = True
             if tpos != len(tbs):
                 raise VrCopilotBridgeError("CERT_DER_INVALID", "Trailing bytes after X.509 extensions")
             break
@@ -461,37 +641,62 @@ def parse_x509_leaf_der(cert_der: bytes) -> ParsedLeafCert:
         spki_der=spki_der,
         spki_sha256_hex=spki_hex,
         has_basic_constraints=has_bc,
+        basic_constraints_critical=bc_critical,
         is_ca=is_ca,
+        has_key_cert_sign=has_key_cert_sign,
+        is_self_issued=is_self_issued,
+        not_before=not_before,
+        not_after=not_after,
     )
 
 
 class DualPinSpkiVerifier:
     """
     Pairwise Dual-Pin leaf-SPKI verifier (ADR-007).
-    Enforces chain_length == 1, BasicConstraints CA:FALSE, and constant-time
-    {current_pin_sha256, next_pin_sha256} match with zero public CA fallback.
+    Enforces chain_length == 1, BasicConstraints critical CA:FALSE, zero keyCertSign,
+    validity window, revocation denylist, and constant-time {current_pin_sha256, next_pin_sha256}
+    match with zero public CA fallback.
     """
 
-    def __init__(self, current_pin_sha256: str, next_pin_sha256: str | None = None) -> None:
+    def __init__(
+        self,
+        current_pin_sha256: str,
+        next_pin_sha256: str | None = None,
+        *,
+        revoked_spkis: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> None:
         cur = str(current_pin_sha256 or "").strip().lower()
         nxt = str(next_pin_sha256 if next_pin_sha256 is not None else cur).strip().lower()
         if not _is_hex64(cur) or not _is_hex64(nxt):
             raise VrCopilotBridgeError("SPKI_PIN_INVALID", "SPKI SHA-256 pins must be 64-char lowercase hex")
         self.current_pin_sha256 = cur
         self.next_pin_sha256 = nxt
+        self.revoked_spkis = _normalize_revoked_spkis(revoked_spkis)
 
-    def verify_peer_cert_der(self, cert_der: bytes, *, chain_length: int = 1) -> ParsedLeafCert:
+    def verify_peer_cert_der(
+        self,
+        cert_der: bytes,
+        *,
+        chain_length: int = 1,
+        now_utc: datetime.datetime | None = None,
+    ) -> ParsedLeafCert:
         if type(chain_length) is not int or chain_length != 1:
             raise VrCopilotBridgeError(
                 "CERT_CHAIN_LEN_INVALID",
                 f"FAIL-CLOSED: expected peer chain_length == 1, got {chain_length!r}",
             )
-        parsed = parse_x509_leaf_der(cert_der)
-        if not parsed.has_basic_constraints or parsed.is_ca:
+        parsed = parse_x509_leaf_der(cert_der, now_utc=now_utc, verify_self_signature=True)
+        if not parsed.has_basic_constraints or not parsed.basic_constraints_critical or parsed.is_ca or parsed.has_key_cert_sign:
             raise VrCopilotBridgeError(
                 "CA_CERT_FORBIDDEN",
-                "FAIL-CLOSED: peer certificate must assert BasicConstraints CA:FALSE",
+                "FAIL-CLOSED: peer certificate must assert critical BasicConstraints CA:FALSE without keyCertSign",
             )
+        for revoked in self.revoked_spkis:
+            if hmac.compare_digest(parsed.spki_sha256_hex, revoked):
+                raise VrCopilotBridgeError(
+                    "DEVICE_SPKI_REVOKED",
+                    "FAIL-CLOSED: peer leaf SPKI SHA-256 is revoked",
+                )
         match_cur = hmac.compare_digest(parsed.spki_sha256_hex, self.current_pin_sha256)
         match_nxt = hmac.compare_digest(parsed.spki_sha256_hex, self.next_pin_sha256)
         if not (match_cur or match_nxt):
@@ -512,7 +717,14 @@ def _require_strict_int(val: Any, name: str, *, min_val: int, max_val: int) -> i
     return val
 
 
-def _require_finite_float(val: Any, name: str, *, min_val: float, max_val: float, err_code: str = "INVALID_COPILOT_PAYLOAD") -> float:
+def _require_finite_float(
+    val: Any,
+    name: str,
+    *,
+    min_val: float,
+    max_val: float,
+    err_code: str = "INVALID_COPILOT_PAYLOAD",
+) -> float:
     if type(val) is bool or not isinstance(val, (int, float)):
         raise VrCopilotBridgeError(err_code, f"{name} must be a finite number")
     f = float(val)
@@ -658,6 +870,8 @@ def build_copilot_campaign_lease(
     allowed_sub_actions: tuple[str, ...] = ("vr.copilot.pause", "vr.copilot.rest_sanctuary"),
 ) -> cc.CampaignApprovalLease:
     """Create an ADR-003 single-upfront-approval CampaignApprovalLease for Dad Co-Pilot mutations."""
+    if not allowed_sub_actions:
+        raise VrCopilotBridgeError("CAMPAIGN_LEASE_INVALID", "allowed_sub_actions must be non-empty for Dad Co-Pilot")
     issued = int(now_ms if now_ms is not None else round(time.time() * 1000))
     steps_sha = cc.compute_steps_sha256({"steps": steps})
     plan_sha = cc.compute_plan_digest_sha256({"campaign_id": campaign_id, "steps_sha256": steps_sha})
@@ -668,7 +882,7 @@ def build_copilot_campaign_lease(
         issued_at_ms=issued,
         expires_at_ms=issued + int(ttl_ms),
         target_nickname=target_nickname.strip().lower(),
-        target_slot="mobile",
+        target_slot="mobile",  # ChaosEnvelope v3 slot taxonomy binds mobile VR headsets to "mobile"
         target_device_spki_sha256=target_device_spki_sha256.strip().lower(),
         owner_kid=owner_kid,
         phase="EXECUTE_SILENTLY",
@@ -702,6 +916,11 @@ def seal_copilot_command(
     task_dict = {"steps": [step]}
 
     if cmd in VR_COPILOT_READONLY_OPS:
+        if campaign_lease is not None:
+            raise VrCopilotBridgeError(
+                "CAMPAIGN_LEASE_INVALID",
+                "Phase 0 read-only vr.copilot.status must not carry a CampaignApprovalLease",
+            )
         return cc.seal_task_envelope_v3(
             task_dict,
             vault,
@@ -752,17 +971,24 @@ def open_and_authorize_copilot_command(
     expected_target_nickname: str,
     expected_device_spki_sha256: str,
     replay_cache: cc.BoundedReplayCache,
+    budget_guard: cc.ApprovalBudgetGuard | None = None,
+    budget_lock: threading.Lock | None = None,
     revoked_spkis: set[str] | frozenset[str] | None = None,
     now_ms: int | None = None,
     backend: str | None = None,
 ) -> tuple[str, dict[str, Any], int]:
     """
-    Fail-closed ChaosEnvelope v3 verification & ADR-003 lease enforcement for Dad Co-Pilot commands.
+    Fail-closed ChaosEnvelope v3 verification & ADR-003 lease/budget enforcement.
     Returns (cmd, normalized_params, approvals_consumed).
     """
     if not isinstance(envelope_dict, dict):
         raise VrCopilotBridgeError("UNSIGNED_ENVELOPE_FORBIDDEN", "Envelope must be a signed ChaosEnvelope v3 object")
-    if envelope_dict.get("v") != 3 or not isinstance(envelope_dict.get("sig_b64"), str) or not envelope_dict["sig_b64"].strip():
+    if (
+        type(envelope_dict.get("v")) is not int
+        or envelope_dict.get("v") != 3
+        or not isinstance(envelope_dict.get("sig_b64"), str)
+        or not envelope_dict["sig_b64"].strip()
+    ):
         raise VrCopilotBridgeError(
             "UNSIGNED_ENVELOPE_FORBIDDEN",
             "Unsigned or non-v3 Dad Co-Pilot command rejected fail-closed",
@@ -777,11 +1003,50 @@ def open_and_authorize_copilot_command(
         )
 
     raw_lease = envelope_dict.get("campaign_lease")
+    if clean_phase == "INVESTIGATE" and raw_lease is not None:
+        raise VrCopilotBridgeError(
+            "CAMPAIGN_LEASE_INVALID",
+            "Phase 0 INVESTIGATE envelopes must not carry a CampaignApprovalLease",
+        )
     if clean_phase == "EXECUTE_SILENTLY" and not isinstance(raw_lease, dict):
         raise VrCopilotBridgeError(
             "UNLEASED_MUTATION_FORBIDDEN",
             "EXECUTE_SILENTLY Dad Co-Pilot command requires a signed CampaignApprovalLease",
         )
+
+    lease_obj: cc.CampaignApprovalLease | None = None
+    if isinstance(raw_lease, dict):
+        try:
+            lease_obj = cc.CampaignApprovalLease.from_dict(
+                raw_lease,
+                target_nickname=expected_target_nickname,
+                target_slot="mobile",
+                target_device_spki_sha256=expected_device_spki_sha256,
+                phase="EXECUTE_SILENTLY",
+            )
+        except cc.ChaosSecurityError as exc:
+            raise VrCopilotBridgeError(exc.code, str(exc)) from exc
+        if not lease_obj.allowed_sub_actions:
+            raise VrCopilotBridgeError(
+                "LEASE_SCOPE_VIOLATION",
+                "Dad Co-Pilot CampaignApprovalLease must declare explicit allowed_sub_actions",
+            )
+        if budget_guard is not None:
+            if budget_lock is not None:
+                with budget_lock:
+                    existing = budget_guard._campaigns.get(lease_obj.campaign_id)
+                    if existing is not None and existing.get("plan_digest_sha256") != lease_obj.plan_digest_sha256:
+                        raise VrCopilotBridgeError(
+                            "APPROVAL_BUDGET_EXCEEDED",
+                            f"Campaign '{lease_obj.campaign_id}' plan_digest_sha256 mismatch against locked upfront approval",
+                        )
+            else:
+                existing = budget_guard._campaigns.get(lease_obj.campaign_id)
+                if existing is not None and existing.get("plan_digest_sha256") != lease_obj.plan_digest_sha256:
+                    raise VrCopilotBridgeError(
+                        "APPROVAL_BUDGET_EXCEEDED",
+                        f"Campaign '{lease_obj.campaign_id}' plan_digest_sha256 mismatch against locked upfront approval",
+                    )
 
     try:
         task_dict, _ = cc.open_and_verify_envelope_v3_with_lease(
@@ -809,30 +1074,32 @@ def open_and_authorize_copilot_command(
     normalized = validate_copilot_command_payload(cmd, step)
 
     if cmd in VR_COPILOT_READONLY_OPS:
+        if lease_obj is not None or clean_phase != "INVESTIGATE":
+            raise VrCopilotBridgeError(
+                "CAMPAIGN_LEASE_INVALID",
+                "Read-only vr.copilot.status must run under Phase 0 INVESTIGATE without a CampaignApprovalLease",
+            )
         return cmd, normalized, 0
 
-    # Mutating command: enforce ADR-003 lease strictly (never allowed under Phase 0 INVESTIGATE).
-    if clean_phase != "EXECUTE_SILENTLY" or not isinstance(raw_lease, dict):
+    if clean_phase != "EXECUTE_SILENTLY" or lease_obj is None:
         raise VrCopilotBridgeError(
             "UNLEASED_MUTATION_FORBIDDEN",
             f"Mutating command {cmd!r} requires EXECUTE_SILENTLY + CampaignApprovalLease",
         )
-    try:
-        lease_obj = cc.CampaignApprovalLease.from_dict(
-            raw_lease,
-            target_nickname=expected_target_nickname,
-            target_slot="mobile",
-            target_device_spki_sha256=expected_device_spki_sha256,
-            phase="EXECUTE_SILENTLY",
-        )
-    except cc.ChaosSecurityError as exc:
-        raise VrCopilotBridgeError(exc.code, str(exc)) from exc
-
-    if lease_obj.allowed_sub_actions and cmd not in lease_obj.allowed_sub_actions:
+    if cmd not in lease_obj.allowed_sub_actions:
         raise VrCopilotBridgeError(
             "LEASE_SCOPE_VIOLATION",
             f"Command {cmd!r} outside CampaignApprovalLease allowed_sub_actions",
         )
+    if budget_guard is not None:
+        try:
+            if budget_lock is not None:
+                with budget_lock:
+                    budget_guard.lock_from_lease(lease_obj)
+            else:
+                budget_guard.lock_from_lease(lease_obj)
+        except cc.ChaosSecurityError as exc:
+            raise VrCopilotBridgeError(exc.code, str(exc)) from exc
     return cmd, normalized, 1
 
 
@@ -878,33 +1145,47 @@ class VrCopilotSessionState:
                 "new_permissions_requested": 0,
             })
 
-    def apply_command(self, cmd: str, params: dict[str, Any]) -> dict[str, Any]:
+    def apply_command(self, cmd: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        validated = validate_copilot_command_payload(cmd, params)
         with self._lock:
             if cmd == "vr.copilot.pause":
-                self.paused = bool(params["paused"])
+                target_paused = bool(validated["paused"])
+                if not target_paused and self.rest_mode == "SESSION_CAP_REACHED":
+                    raise VrCopilotBridgeError(
+                        "SESSION_CAP_RESUME_FORBIDDEN",
+                        "Cannot resume VR session after hard session cap has been reached",
+                    )
+                self.paused = target_paused
                 if not self.paused and self.rest_mode == "REST_BREAK_20S":
                     self.rest_mode = "ACTIVE"
                     self.rest_remaining_s = 0
-                if "reason" in params:
-                    self.last_reason = str(params["reason"])
+                if "reason" in validated:
+                    self.last_reason = str(validated["reason"])
             elif cmd == "vr.copilot.rest_sanctuary":
                 self.rest_mode = "REST_BREAK_20S"
-                self.rest_remaining_s = int(params["duration_s"])
-                self.sanctuary_world = str(params["sanctuary_world"])
+                self.rest_remaining_s = int(validated["duration_s"])
+                self.sanctuary_world = str(validated["sanctuary_world"])
                 self.active_world = self.sanctuary_world
                 self.paused = True
-                if "reason" in params:
-                    self.last_reason = str(params["reason"])
+                if "reason" in validated:
+                    self.last_reason = str(validated["reason"])
             elif cmd != "vr.copilot.status":
                 raise VrCopilotBridgeError("UNKNOWN_COPILOT_COMMAND", f"Unsupported command: {cmd!r}")
         return self.snapshot()
 
 
-def _recv_exact(sock: socket.socket, count: int) -> bytes:
+def _recv_exact(sock: socket.socket, count: int, *, deadline: float) -> bytes:
     chunks: list[bytes] = []
     remaining = count
     while remaining > 0:
-        data = sock.recv(remaining)
+        time_left = deadline - time.monotonic()
+        if time_left <= 0.0:
+            raise VrCopilotBridgeError("WIRE_TIMEOUT", "Frame read deadline exceeded")
+        sock.settimeout(time_left)
+        try:
+            data = sock.recv(remaining)
+        except socket.timeout as exc:
+            raise VrCopilotBridgeError("WIRE_TIMEOUT", "Frame read timed out") from exc
         if not data:
             raise VrCopilotBridgeError("WIRE_EOF", "Connection closed before frame completed")
         chunks.append(data)
@@ -912,12 +1193,13 @@ def _recv_exact(sock: socket.socket, count: int) -> bytes:
     return b"".join(chunks)
 
 
-def _recv_json_frame(sock: socket.socket) -> Any:
-    header = _recv_exact(sock, 4)
+def _recv_json_frame(sock: socket.socket, *, timeout_s: float = 5.0) -> Any:
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    header = _recv_exact(sock, 4, deadline=deadline)
     (length,) = struct.unpack("!I", header)
     if length == 0 or length > MAX_WIRE_MESSAGE_BYTES:
         raise VrCopilotBridgeError("WIRE_FRAME_SIZE_INVALID", f"Frame length {length} outside (0, {MAX_WIRE_MESSAGE_BYTES}]")
-    payload = _recv_exact(sock, length)
+    payload = _recv_exact(sock, length, deadline=deadline)
     try:
         return json.loads(payload.decode("utf-8"))
     except Exception as exc:
@@ -931,19 +1213,53 @@ def _send_json_frame(sock: socket.socket, obj: Mapping[str, Any]) -> None:
     sock.sendall(struct.pack("!I", len(raw)) + raw)
 
 
-def _write_temp_pem_pair(tmp_dir: Path, prefix: str, cert_pem: str, priv_pem: str) -> tuple[Path, Path]:
-    cert_path = tmp_dir / f"{prefix}.crt"
-    key_path = tmp_dir / f"{prefix}.key"
-    cert_path.write_text(cert_pem, encoding="utf-8")
-    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _write_all_exclusive(path: Path, data: bytes, mode: int) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, mode)
     try:
-        os.write(fd, priv_pem.encode("utf-8"))
+        if os.name == "posix":
+            os.fchmod(fd, mode)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write creating temporary PEM file")
+            written += n
+        os.fsync(fd)
     finally:
         os.close(fd)
-    return cert_path, key_path
+
+
+def _cleanup_tmp_dir(tmp_dir: Path) -> None:
+    try:
+        for item in tmp_dir.iterdir():
+            try:
+                item.unlink()
+            except OSError:
+                pass
+        tmp_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _load_ephemeral_cert_chain(ctx: ssl.SSLContext, prefix: str, cert_pem: str, priv_pem: str) -> None:
+    """Load cert+key into OpenSSL memory and immediately scrub temporary files from disk."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"cc_vr_{prefix}_"))
+    if os.name == "posix":
+        os.chmod(tmp_dir, 0o700)
+    try:
+        cert_path = tmp_dir / f"{prefix}.crt"
+        key_path = tmp_dir / f"{prefix}.key"
+        _write_all_exclusive(cert_path, cert_pem.encode("utf-8"), 0o600)
+        _write_all_exclusive(key_path, priv_pem.encode("utf-8"), 0o600)
+        ctx.load_cert_chain(str(cert_path), str(key_path))
+    finally:
+        _cleanup_tmp_dir(tmp_dir)
 
 
 def _verify_tls_peer_socket(tls_sock: ssl.SSLSocket, verifier: DualPinSpkiVerifier) -> ParsedLeafCert:
+    _assert_socket_peer_loopback(tls_sock)
     proto = tls_sock.version()
     if proto != VR_COPILOT_REQUIRED_TLS_PROTOCOL:
         raise VrCopilotBridgeError(
@@ -953,6 +1269,10 @@ def _verify_tls_peer_socket(tls_sock: ssl.SSLSocket, verifier: DualPinSpkiVerifi
     peer_der = tls_sock.getpeercert(binary_form=True)
     if not peer_der:
         raise VrCopilotBridgeError("CERT_DER_INVALID", "Peer failed to present mTLS leaf certificate")
+    # On Python 3.13+, inspect the exact verified chain length. On Python 3.11/3.12, OpenSSL's
+    # VERIFY_X509_STRICT trust store contains ONLY pinned self-signed CA:FALSE leaf certs AND
+    # parse_x509_leaf_der enforces self-issued + valid ECDSA self-signature + CA:FALSE, so any
+    # multi-cert CA chain cannot verify.
     chain_len = 1
     get_chain = getattr(tls_sock, "get_verified_chain", None)
     if callable(get_chain):
@@ -966,7 +1286,8 @@ class VrDadCopilotBridgeServer:
     Loopback-only TLSv1.3 mTLS Chaos VR Dad Co-Pilot Server Fixture / Runtime.
 
     Enforces pairwise dual-pin leaf-SPKI mTLS (`TLSv1.3`, `CERT_REQUIRED`, `CA:FALSE`,
-    zero public CAs) AND `ChaosEnvelope v3` + ADR-003 `CampaignApprovalLease` admission.
+    zero public CAs, revocation check) AND `ChaosEnvelope v3` + ADR-003 `CampaignApprovalLease`
+    + `ApprovalBudgetGuard` admission.
     """
 
     def __init__(
@@ -984,41 +1305,55 @@ class VrDadCopilotBridgeServer:
         port: int = 0,
         socket_timeout_s: float = 5.0,
         revoked_spkis: set[str] | frozenset[str] | None = None,
+        max_concurrent_connections: int = DEFAULT_MAX_CONCURRENT_CONNECTIONS,
     ) -> None:
         self._bind_host = _validate_loopback_host(host, bind_mode=True)
-        self._requested_port = int(port)
+        self._requested_port = _require_strict_int(port, "port", min_val=0, max_val=65_535)
         self._server_identity = server_identity
-        self._client_verifier = client_spki_verifier
+        self._revoked_spkis = _normalize_revoked_spkis(revoked_spkis)
+        merged_revoked = client_spki_verifier.revoked_spkis | self._revoked_spkis
+        self._client_verifier = DualPinSpkiVerifier(
+            client_spki_verifier.current_pin_sha256,
+            client_spki_verifier.next_pin_sha256,
+            revoked_spkis=merged_revoked,
+        )
+        # Eager validation of owner & cryptographic credentials.
+        cc._decode_and_check_owner_spki(owner_pub_spki_b64)
+        cc._coerce_e2ee_key(e2ee_key)
+        clean_owner_hash = str(expected_owner_hash or "").strip().lower()
+        if not _is_hex64(clean_owner_hash):
+            raise VrCopilotBridgeError("OWNER_HASH_MISMATCH", "expected_owner_hash must be 64-char lowercase hex")
+        clean_nick = _validate_ascii_token(target_nickname, "target_nickname", max_len=MAX_PEER_ID_LEN).lower()
+
         self._owner_pub_spki_b64 = owner_pub_spki_b64
         self._e2ee_key = e2ee_key
-        self._expected_owner_hash = expected_owner_hash
-        self._target_nickname = target_nickname.strip().lower()
-        self._revoked_spkis = frozenset(revoked_spkis or ())
+        self._expected_owner_hash = clean_owner_hash
+        self._target_nickname = clean_nick
         self._socket_timeout_s = float(socket_timeout_s)
         self.state = state if state is not None else VrCopilotSessionState(peer_id=server_identity.peer_id)
-        self.replay_cache = cc.BoundedReplayCache(max_entries=512)
+        self.replay_cache = NonEvictingCopilotReplayCache(max_entries=4096)
+        self.budget_guard = cc.ApprovalBudgetGuard()
+        self._budget_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
         self.rejected_handshakes: int = 0
 
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="cc_vr_copilot_srv_"))
-        os.chmod(self._tmp_dir, 0o700)
-        try:
-            cert_path, key_path = _write_temp_pem_pair(
-                self._tmp_dir, "server", server_identity.cert_pem, server_identity.priv_pem
-            )
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-            ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-            ctx.load_cert_chain(str(cert_path), str(key_path))
-            cadata = "\n".join(c.strip() for c in pinned_client_certs_pem if c and c.strip())
-            if not cadata:
-                raise VrCopilotBridgeError("SPKI_PIN_INVALID", "At least one pinned client leaf cert PEM is required")
-            ctx.load_verify_locations(cadata=cadata)
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            ctx.verify_flags |= ssl.VERIFY_X509_STRICT
-            self._ssl_ctx = ctx
-        except Exception:
-            self._cleanup_tmp()
-            raise
+        self._conn_sem = threading.BoundedSemaphore(
+            _require_strict_int(max_concurrent_connections, "max_concurrent_connections", min_val=1, max_val=128)
+        )
+        self._active_sockets: set[socket.socket] = set()
+        self._sockets_lock = threading.Lock()
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        _load_ephemeral_cert_chain(ctx, "srv", server_identity.cert_pem, server_identity.priv_pem)
+        cadata = "\n".join(c.strip() for c in pinned_client_certs_pem if c and c.strip())
+        if not cadata:
+            raise VrCopilotBridgeError("SPKI_PIN_INVALID", "At least one pinned client leaf cert PEM is required")
+        ctx.load_verify_locations(cadata=cadata)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+        self._ssl_ctx = ctx
 
         self._listen_sock: socket.socket | None = None
         self._stop_event = threading.Event()
@@ -1027,22 +1362,20 @@ class VrDadCopilotBridgeServer:
         self._worker_lock = threading.Lock()
         self.port: int = 0
 
-    def _cleanup_tmp(self) -> None:
-        try:
-            for item in self._tmp_dir.iterdir():
-                try:
-                    item.unlink()
-                except OSError:
-                    pass
-            self._tmp_dir.rmdir()
-        except OSError:
-            pass
+    def _inc_rejected_handshake(self) -> None:
+        with self._stats_lock:
+            self.rejected_handshakes += 1
 
     def start(self) -> tuple[str, int]:
         if self._listen_sock is not None:
             return self._bind_host, self.port
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name == "nt":
+            excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if excl is not None:
+                sock.setsockopt(socket.SOL_SOCKET, excl, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((self._bind_host, self._requested_port))
         sock.listen(16)
         sock.settimeout(0.25)
@@ -1062,6 +1395,13 @@ class VrDadCopilotBridgeServer:
                 continue
             except OSError:
                 break
+            if not self._conn_sem.acquire(blocking=False):
+                self._inc_rejected_handshake()
+                try:
+                    raw_conn.close()
+                except OSError:
+                    pass
+                continue
             worker = threading.Thread(
                 target=self._handle_connection,
                 args=(raw_conn,),
@@ -1074,18 +1414,20 @@ class VrDadCopilotBridgeServer:
             worker.start()
 
     def _handle_connection(self, raw_conn: socket.socket) -> None:
+        with self._sockets_lock:
+            self._active_sockets.add(raw_conn)
         raw_conn.settimeout(self._socket_timeout_s)
         try:
             with self._ssl_ctx.wrap_socket(raw_conn, server_side=True) as tls_sock:
                 try:
                     _verify_tls_peer_socket(tls_sock, self._client_verifier)
-                except VrCopilotBridgeError as exc:
-                    self.rejected_handshakes += 1
-                    _send_json_frame(tls_sock, {"ok": False, "error_code": exc.code, "error": str(exc)})
+                except VrCopilotBridgeError:
+                    # Drop unauthenticated/revoked/invalid-cert mTLS peers silently (zero app-layer leak).
+                    self._inc_rejected_handshake()
                     return
 
                 try:
-                    envelope = _recv_json_frame(tls_sock)
+                    envelope = _recv_json_frame(tls_sock, timeout_s=self._socket_timeout_s)
                     cmd, params, approvals_used = open_and_authorize_copilot_command(
                         envelope,
                         owner_pub_spki_b64=self._owner_pub_spki_b64,
@@ -1094,6 +1436,8 @@ class VrDadCopilotBridgeServer:
                         expected_target_nickname=self._target_nickname,
                         expected_device_spki_sha256=self._server_identity.spki_sha256_hex,
                         replay_cache=self.replay_cache,
+                        budget_guard=self.budget_guard,
+                        budget_lock=self._budget_lock,
                         revoked_spkis=self._revoked_spkis,
                     )
                     telemetry = self.state.apply_command(cmd, params)
@@ -1114,12 +1458,15 @@ class VrDadCopilotBridgeServer:
                     }
                 _send_json_frame(tls_sock, response)
         except (ssl.SSLError, OSError):
-            self.rejected_handshakes += 1
+            self._inc_rejected_handshake()
         finally:
+            with self._sockets_lock:
+                self._active_sockets.discard(raw_conn)
             try:
                 raw_conn.close()
             except OSError:
                 pass
+            self._conn_sem.release()
 
     def close(self) -> None:
         self._stop_event.set()
@@ -1129,15 +1476,27 @@ class VrDadCopilotBridgeServer:
             except OSError:
                 pass
             self._listen_sock = None
+        with self._sockets_lock:
+            active = list(self._active_sockets)
+        for sock in active:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=2.0)
             self._accept_thread = None
         with self._worker_lock:
             workers = list(self._worker_threads)
             self._worker_threads.clear()
+        deadline = time.monotonic() + 2.0
         for w in workers:
-            w.join(timeout=2.0)
-        self._cleanup_tmp()
+            rem = max(0.05, deadline - time.monotonic())
+            w.join(timeout=rem)
 
     def __enter__(self) -> "VrDadCopilotBridgeServer":
         self.start()
@@ -1153,6 +1512,7 @@ class VrDadCopilotBridgeClient:
 
     Pins server leaf SPKI via DualPinSpkiVerifier (zero public CAs) and seals every
     command into a signed `ChaosEnvelope v3` with ADR-003 single-upfront-approval leases.
+    Supports seamless dual-pin rotation by binding envelopes to the verified live peer SPKI.
     """
 
     def __init__(
@@ -1174,48 +1534,31 @@ class VrDadCopilotBridgeClient:
         self._client_identity = client_identity
         self._server_verifier = server_spki_verifier
         self._vault = vault
-        self._target_nickname = target_nickname.strip().lower()
-        self._target_device_spki_sha256 = target_device_spki_sha256.strip().lower()
+        self._target_nickname = _validate_ascii_token(target_nickname, "target_nickname", max_len=MAX_PEER_ID_LEN).lower()
+        clean_spki = str(target_device_spki_sha256 or "").strip().lower()
+        if not _is_hex64(clean_spki):
+            raise VrCopilotBridgeError("SPKI_PIN_INVALID", "target_device_spki_sha256 must be 64-char lowercase hex")
+        self._target_device_spki_sha256 = clean_spki
         self._session_id = _validate_ascii_token(session_id, "session_id", max_len=64)
         self._timeout_s = float(timeout_s)
         self._seq_lock = threading.Lock()
         self._seq = 0
 
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="cc_vr_copilot_cli_"))
-        os.chmod(self._tmp_dir, 0o700)
-        try:
-            cert_path, key_path = _write_temp_pem_pair(
-                self._tmp_dir, "client", client_identity.cert_pem, client_identity.priv_pem
-            )
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-            ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-            ctx.check_hostname = False
-            ctx.load_cert_chain(str(cert_path), str(key_path))
-            cadata = "\n".join(c.strip() for c in pinned_server_certs_pem if c and c.strip())
-            if not cadata:
-                raise VrCopilotBridgeError("SPKI_PIN_INVALID", "At least one pinned server leaf cert PEM is required")
-            ctx.load_verify_locations(cadata=cadata)
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            ctx.verify_flags |= ssl.VERIFY_X509_STRICT
-            self._ssl_ctx = ctx
-        except Exception:
-            self._cleanup_tmp()
-            raise
-
-    def _cleanup_tmp(self) -> None:
-        try:
-            for item in self._tmp_dir.iterdir():
-                try:
-                    item.unlink()
-                except OSError:
-                    pass
-            self._tmp_dir.rmdir()
-        except OSError:
-            pass
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        ctx.check_hostname = False
+        _load_ephemeral_cert_chain(ctx, "cli", client_identity.cert_pem, client_identity.priv_pem)
+        cadata = "\n".join(c.strip() for c in pinned_server_certs_pem if c and c.strip())
+        if not cadata:
+            raise VrCopilotBridgeError("SPKI_PIN_INVALID", "At least one pinned server leaf cert PEM is required")
+        ctx.load_verify_locations(cadata=cadata)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+        self._ssl_ctx = ctx
 
     def close(self) -> None:
-        self._cleanup_tmp()
+        return None
 
     def __enter__(self) -> "VrDadCopilotBridgeClient":
         return self
@@ -1231,10 +1574,59 @@ class VrDadCopilotBridgeClient:
     def send_raw_envelope(self, envelope: Mapping[str, Any]) -> dict[str, Any]:
         """Send an already-constructed envelope over real TLSv1.3 dual-pin mTLS."""
         with socket.create_connection((self._host, self._port), timeout=self._timeout_s) as raw:
+            _assert_socket_peer_loopback(raw)
             with self._ssl_ctx.wrap_socket(raw, server_hostname=self._host) as tls_sock:
                 _verify_tls_peer_socket(tls_sock, self._server_verifier)
                 _send_json_frame(tls_sock, envelope)
-                resp = _recv_json_frame(tls_sock)
+                resp = _recv_json_frame(tls_sock, timeout_s=self._timeout_s)
+                if not isinstance(resp, dict):
+                    raise VrCopilotBridgeError("WIRE_JSON_INVALID", "Server response must be a JSON object")
+                if resp.get("ok") is True and isinstance(resp.get("telemetry"), dict):
+                    resp["telemetry"] = validate_vr_telemetry(resp["telemetry"])
+                return resp
+
+    def send_signed_command(
+        self,
+        cmd: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        campaign_lease: cc.CampaignApprovalLease | dict[str, Any] | None = None,
+        seq: int | None = None,
+    ) -> dict[str, Any]:
+        """
+        Establish TLSv1.3 dual-pin mTLS, extract the verified live server leaf SPKI (enabling
+        seamless current -> next pin rotation), seal the ChaosEnvelope v3 bound to that verified
+        SPKI, and execute the command over the same authenticated socket.
+        """
+        validate_copilot_command_payload(cmd, params)
+        if cmd in VR_COPILOT_MUTATING_OPS and campaign_lease is None:
+            raise VrCopilotBridgeError(
+                "UNLEASED_MUTATION_FORBIDDEN",
+                f"Mutating Dad Co-Pilot command {cmd!r} requires an active CampaignApprovalLease",
+            )
+        if cmd in VR_COPILOT_READONLY_OPS and campaign_lease is not None:
+            raise VrCopilotBridgeError(
+                "CAMPAIGN_LEASE_INVALID",
+                "Phase 0 read-only vr.copilot.status must not carry a CampaignApprovalLease",
+            )
+
+        with socket.create_connection((self._host, self._port), timeout=self._timeout_s) as raw:
+            _assert_socket_peer_loopback(raw)
+            with self._ssl_ctx.wrap_socket(raw, server_hostname=self._host) as tls_sock:
+                verified_peer = _verify_tls_peer_socket(tls_sock, self._server_verifier)
+                used_seq = self._next_seq() if seq is None else int(seq)
+                env = seal_copilot_command(
+                    cmd,
+                    params,
+                    self._vault,
+                    target_nickname=self._target_nickname,
+                    target_device_spki_sha256=verified_peer.spki_sha256_hex,
+                    session_id=self._session_id,
+                    seq=used_seq,
+                    campaign_lease=campaign_lease,
+                )
+                _send_json_frame(tls_sock, env)
+                resp = _recv_json_frame(tls_sock, timeout_s=self._timeout_s)
                 if not isinstance(resp, dict):
                     raise VrCopilotBridgeError("WIRE_JSON_INVALID", "Server response must be a JSON object")
                 if resp.get("ok") is True and isinstance(resp.get("telemetry"), dict):
@@ -1245,16 +1637,7 @@ class VrDadCopilotBridgeClient:
         params: dict[str, Any] = {"include_audio_headroom": include_audio_headroom}
         if peer_id is not None:
             params["peer_id"] = peer_id
-        env = seal_copilot_command(
-            "vr.copilot.status",
-            params,
-            self._vault,
-            target_nickname=self._target_nickname,
-            target_device_spki_sha256=self._target_device_spki_sha256,
-            session_id=self._session_id,
-            seq=self._next_seq(),
-        )
-        return self.send_raw_envelope(env)
+        return self.send_signed_command("vr.copilot.status", params)
 
     def set_pause(
         self,
@@ -1264,17 +1647,7 @@ class VrDadCopilotBridgeClient:
         campaign_lease: cc.CampaignApprovalLease | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"paused": paused, "reason": reason}
-        env = seal_copilot_command(
-            "vr.copilot.pause",
-            params,
-            self._vault,
-            target_nickname=self._target_nickname,
-            target_device_spki_sha256=self._target_device_spki_sha256,
-            session_id=self._session_id,
-            seq=self._next_seq(),
-            campaign_lease=campaign_lease,
-        )
-        return self.send_raw_envelope(env)
+        return self.send_signed_command("vr.copilot.pause", params, campaign_lease=campaign_lease)
 
     def trigger_rest_sanctuary(
         self,
@@ -1289,14 +1662,4 @@ class VrDadCopilotBridgeClient:
             "sanctuary_world": sanctuary_world,
             "reason": reason,
         }
-        env = seal_copilot_command(
-            "vr.copilot.rest_sanctuary",
-            params,
-            self._vault,
-            target_nickname=self._target_nickname,
-            target_device_spki_sha256=self._target_device_spki_sha256,
-            session_id=self._session_id,
-            seq=self._next_seq(),
-            campaign_lease=campaign_lease,
-        )
-        return self.send_raw_envelope(env)
+        return self.send_signed_command("vr.copilot.rest_sanctuary", params, campaign_lease=campaign_lease)
