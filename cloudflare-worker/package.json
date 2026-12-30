@@ -1,0 +1,9 @@
+{
+  "name": "chaos-control-edge-worker",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Cloudflare Worker edge parity relay for Chaos Control",
+  "scripts": {
+    "test": "node verify_worker_smoke.mjs"
+  }
+}
