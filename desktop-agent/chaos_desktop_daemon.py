@@ -165,13 +165,15 @@ def _load_named_mobile_e2ee_keys(
                 if isinstance(alias, str):
                     for tok in _normalize_mobile_viewer_aliases(alias):
                         idents.add(tok)
+        expected_spki = str(entry.get("spki_sha256") or "").strip().lower()
+        if _HEX64_RE.fullmatch(expected_spki):
+            idents.add(f"spki:{expected_spki}")
         all_named_idents.update(idents)
 
         if str(entry.get("status") or "").strip().lower() != "active":
             continue
         if not _NAMED_DEVICE_NICK_RE.fullmatch(nick):
             continue
-        expected_spki = str(entry.get("spki_sha256") or "").strip().lower()
         if not _HEX64_RE.fullmatch(expected_spki) or expected_spki in revoked_spkis:
             continue
 
@@ -1552,24 +1554,60 @@ class DesktopRelayWsClient:
                 "error": "auth_mac_hex must be 64 lowercase hex characters",
             }
 
-        lookup_idents: list[str] = []
+        # Bind caller identity strictly: prioritize relay-authenticated identity + viewer SPKI;
+        # never union keys across distinct named devices when viewer_nickname disagrees with relay caller.
+        relay_bound_idents: list[str] = []
         for candidate_id in (
-            viewer_nick,
+            str(msg.get("src_subslot_device_id") or ""),
             str(msg.get("src_device_id") or ""),
             str(msg.get("src_nickname") or ""),
         ):
             for tok in _normalize_mobile_viewer_aliases(candidate_id):
-                if tok not in lookup_idents:
-                    lookup_idents.append(tok)
+                if tok not in relay_bound_idents:
+                    relay_bound_idents.append(tok)
+        relay_bound_idents.append(f"spki:{viewer_spki_sha256}")
 
-        matched_named = any(tok in all_named_idents for tok in lookup_idents)
-        candidate_keys: list[bytes] = []
-        if matched_named:
-            for tok in lookup_idents:
-                nk = named_keys.get(tok)
-                if nk is not None and not any(hmac.compare_digest(nk, existing) for existing in candidate_keys):
-                    candidate_keys.append(nk)
-            if not candidate_keys:
+        nick_idents = list(_normalize_mobile_viewer_aliases(viewer_nick))
+        src_did_low = str(msg.get("src_device_id") or "").strip().lower()
+        is_secondary_mobile_prefix = src_did_low.startswith("mobile:")
+
+        def _resolve_single_named_key(tokens: list[str]) -> tuple[bool, bytes | None]:
+            matched_any = False
+            chosen: bytes | None = None
+            for tok in tokens:
+                if tok in all_named_idents:
+                    matched_any = True
+                    nk = named_keys.get(tok)
+                    if nk is not None:
+                        if chosen is None:
+                            chosen = nk
+                        elif not hmac.compare_digest(chosen, nk):
+                            return True, None
+            return matched_any, chosen
+
+        relay_matched_named, relay_named_key = _resolve_single_named_key(relay_bound_idents)
+        nick_matched_named, nick_named_key = _resolve_single_named_key(nick_idents)
+
+        selected_key: bytes | None = None
+        if relay_matched_named or nick_matched_named or is_secondary_mobile_prefix:
+            if relay_matched_named and nick_matched_named:
+                if (
+                    relay_named_key is None
+                    or nick_named_key is None
+                    or not hmac.compare_digest(relay_named_key, nick_named_key)
+                ):
+                    return {
+                        "ok": False,
+                        "request_id": req_id,
+                        "error_code": "STREAM_CERT_AUTH_MAC_INVALID",
+                        "error": "Caller identity conflicts with requested named mobile device",
+                    }
+                selected_key = relay_named_key
+            elif relay_matched_named:
+                selected_key = relay_named_key
+            elif nick_matched_named:
+                selected_key = nick_named_key
+            if selected_key is None:
                 return {
                     "ok": False,
                     "request_id": req_id,
@@ -1577,18 +1615,13 @@ class DesktopRelayWsClient:
                     "error": "Named mobile device is revoked, inactive, or missing valid isolated pairing vault",
                 }
         else:
-            candidate_keys.append(primary_key)
+            selected_key = primary_key
 
         mac_msg = (
             f"CHAOS_STREAM_CERT_REQ|v1|{viewer_nick}|{viewer_spki_sha256}|{nonce}|{ts_ms}"
         ).encode("utf-8")
-        mac_ok = False
-        for key_cand in candidate_keys:
-            expected_mac = hmac.new(key_cand, mac_msg, hashlib.sha256).hexdigest()
-            if hmac.compare_digest(auth_mac_hex, expected_mac):
-                mac_ok = True
-                break
-        if not mac_ok:
+        expected_mac = hmac.new(selected_key, mac_msg, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(auth_mac_hex, expected_mac):
             return {
                 "ok": False,
                 "request_id": req_id,
@@ -1639,6 +1672,7 @@ class DesktopRelayWsClient:
             self.daemon.registry.reload()
             owner_hash = str(self.daemon.vault["owner_hash"])
             primary_key = bytes(self.daemon.vault["e2ee_master_key"])
+            viewer_meta = {k: dict(v) for k, v in self.daemon._mirror_viewer_meta.items()}
             named_keys, all_named_idents = _load_named_mobile_e2ee_keys(
                 self.daemon.secrets_dir,
                 self.daemon.registry,
@@ -1647,8 +1681,18 @@ class DesktopRelayWsClient:
             )
         resolved: dict[str, bytes] = {}
         for viewer in viewers:
-            tokens = _normalize_mobile_viewer_aliases(viewer)
-            if any(tok in all_named_idents for tok in tokens):
+            meta = viewer_meta.get(viewer) or {}
+            tokens: list[str] = list(_normalize_mobile_viewer_aliases(viewer))
+            subslot = str(meta.get("subslot_device_id") or "").strip().lower()
+            if subslot:
+                for tok in _normalize_mobile_viewer_aliases(subslot):
+                    if tok not in tokens:
+                        tokens.append(tok)
+            spki_sha = str(meta.get("spki_sha256") or "").strip().lower()
+            if _HEX64_RE.fullmatch(spki_sha):
+                tokens.append(f"spki:{spki_sha}")
+            is_secondary_prefix = str(viewer or "").strip().lower().startswith("mobile:")
+            if any(tok in all_named_idents for tok in tokens) or is_secondary_prefix:
                 for tok in tokens:
                     nk = named_keys.get(tok)
                     if nk is not None:
@@ -2744,6 +2788,7 @@ class StandaloneDesktopDaemon:
         self._mirror_active: bool = False
         self._mirror_fps: int = 0
         self._mirror_viewers: set[str] = set()
+        self._mirror_viewer_meta: dict[str, dict[str, str]] = {}
         self._mirror_active_writer: str | None = None
         self._mirror_active_writer_spki: str | None = None
         self._mirror_pipeline: dict[str, Any] | None = None
@@ -3024,14 +3069,22 @@ class StandaloneDesktopDaemon:
                             "error": "Caller SPKI does not match active control writer",
                         }
                 self._mirror_viewers.add(viewer)
+                raw_vspki = step.get("_verified_viewer_spki_sha256")
+                clean_vspki = (
+                    raw_vspki.strip().lower()
+                    if isinstance(raw_vspki, str) and raw_vspki.strip()
+                    else ""
+                )
+                clean_vsubslot = str(
+                    step.get("src_subslot_device_id") or step.get("subslot_device_id") or ""
+                ).strip()
+                self._mirror_viewer_meta[viewer] = {
+                    "spki_sha256": clean_vspki,
+                    "subslot_device_id": clean_vsubslot,
+                }
                 if req_ctrl:
                     self._mirror_active_writer = viewer
-                    raw_vspki = step.get("_verified_viewer_spki_sha256")
-                    self._mirror_active_writer_spki = (
-                        raw_vspki.strip().lower()
-                        if isinstance(raw_vspki, str) and raw_vspki.strip()
-                        else None
-                    )
+                    self._mirror_active_writer_spki = clean_vspki or None
                     self.mirror_arbiter.generation_epoch = int(self.epoch_guard.current())
                     self.mirror_arbiter.remote_control_active = True
                 self._mirror_active = req_fps > 0
@@ -3077,11 +3130,13 @@ class StandaloneDesktopDaemon:
                                 "error": "Caller SPKI does not match active control writer",
                             }
                     self._mirror_viewers.discard(viewer)
+                    self._mirror_viewer_meta.pop(viewer, None)
                     if self._mirror_active_writer == viewer:
                         self._mirror_active_writer = None
                         self._mirror_active_writer_spki = None
                 else:
                     self._mirror_viewers.clear()
+                    self._mirror_viewer_meta.clear()
                     self._mirror_active_writer = None
                     self._mirror_active_writer_spki = None
                 if not self._mirror_viewers:

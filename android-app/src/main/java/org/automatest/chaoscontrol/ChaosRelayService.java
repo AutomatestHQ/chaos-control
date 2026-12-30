@@ -155,18 +155,67 @@ public final class ChaosRelayService extends Service {
         }
     }
 
+    static void clearStoredPeerStreamCert(Context ctx) {
+        if (ctx == null) {
+            return;
+        }
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext()
+                    .getSharedPreferences("chaos_control_prefs", Context.MODE_PRIVATE);
+            prefs.edit().putString(KEY_PEER_STREAM_CERT_JSON, "").apply();
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Failed clearing peer_stream_cert: " + t.getClass().getSimpleName());
+        }
+    }
+
     static boolean isPeerStreamCertValidForKey(JSONObject cert, byte[] spkiDer, long nowMs) {
-        return isPeerStreamCertValidForKey(cert, spkiDer, resolvePinnedOwnerSpkiB64Static(null), nowMs);
+        return isPeerStreamCertValidForKey(
+                cert, spkiDer, resolvePinnedOwnerSpkiB64Static(null), 1, null, "", nowMs);
     }
 
     static boolean isPeerStreamCertValidForKey(Context ctx, JSONObject cert, byte[] spkiDer, long nowMs) {
-        return isPeerStreamCertValidForKey(cert, spkiDer, resolvePinnedOwnerSpkiB64Static(ctx), nowMs);
+        return isPeerStreamCertValidForKey(ctx, cert, spkiDer, "", nowMs);
+    }
+
+    static boolean isPeerStreamCertValidForKey(
+            Context ctx,
+            JSONObject cert,
+            byte[] spkiDer,
+            String targetHost,
+            long nowMs
+    ) {
+        int minEpoch = 1;
+        Set<String> revoked = null;
+        if (ctx != null) {
+            try {
+                ChaosConfigStore cfg = ChaosConfigStore.get(ctx);
+                minEpoch = Math.max(1, cfg.minStreamCertEpoch());
+                revoked = cfg.revokedSpkis();
+            } catch (Throwable ignored) {
+                minEpoch = 1;
+                revoked = null;
+            }
+        }
+        return isPeerStreamCertValidForKey(
+                cert, spkiDer, resolvePinnedOwnerSpkiB64Static(ctx), minEpoch, revoked, targetHost, nowMs);
     }
 
     static boolean isPeerStreamCertValidForKey(
             JSONObject cert,
             byte[] spkiDer,
             String ownerSpkiB64,
+            long nowMs
+    ) {
+        return isPeerStreamCertValidForKey(cert, spkiDer, ownerSpkiB64, 1, null, "", nowMs);
+    }
+
+    static boolean isPeerStreamCertValidForKey(
+            JSONObject cert,
+            byte[] spkiDer,
+            String ownerSpkiB64,
+            int minCertEpoch,
+            Set<String> revokedSpkis,
+            String targetHost,
             long nowMs
     ) {
         if (cert == null || spkiDer == null || spkiDer.length == 0
@@ -195,10 +244,21 @@ public final class ChaosRelayService extends Service {
                     certViewerSha.getBytes(StandardCharsets.US_ASCII))) {
                 return false;
             }
+            if (revokedSpkis != null) {
+                byte[] viewerBytes = certViewerSha.getBytes(StandardCharsets.US_ASCII);
+                for (String rev : revokedSpkis) {
+                    if (rev == null) continue;
+                    String cleanRev = rev.trim().toLowerCase(Locale.ROOT);
+                    if (cleanRev.length() == 64 && MessageDigest.isEqual(
+                            viewerBytes, cleanRev.getBytes(StandardCharsets.US_ASCII))) {
+                        return false;
+                    }
+                }
+            }
             long certEpoch = cert.optLong("cert_epoch", 0L);
             long issuedAtMs = cert.optLong("issued_at_ms", 0L);
             long expiresAtMs = cert.optLong("expires_at_ms", 0L);
-            if (certEpoch < 1L || issuedAtMs <= 0L || expiresAtMs <= issuedAtMs) {
+            if (certEpoch < Math.max(1, minCertEpoch) || issuedAtMs <= 0L || expiresAtMs <= issuedAtMs) {
                 return false;
             }
             if ((expiresAtMs - issuedAtMs) > PEER_STREAM_CERT_MAX_TTL_MS) {
@@ -212,6 +272,10 @@ public final class ChaosRelayService extends Service {
             }
             String hostScope = cert.optString("host_scope", "").trim();
             if (hostScope.isEmpty()) {
+                return false;
+            }
+            String cleanTarget = targetHost == null ? "" : targetHost.trim();
+            if (!"*".equals(hostScope) && !cleanTarget.isEmpty() && !hostScope.equals(cleanTarget)) {
                 return false;
             }
             JSONArray ops = cert.optJSONArray("allowed_ops");
@@ -262,6 +326,10 @@ public final class ChaosRelayService extends Service {
     }
 
     static boolean hasValidPeerStreamCert(Context ctx) {
+        return hasValidPeerStreamCert(ctx, "");
+    }
+
+    static boolean hasValidPeerStreamCert(Context ctx, String targetHost) {
         if (ctx == null) {
             return false;
         }
@@ -271,8 +339,12 @@ public final class ChaosRelayService extends Service {
                 return false;
             }
             KeyPair kp = getOrCreateDeviceStreamKeyPair();
-            return isPeerStreamCertValidForKey(
-                    ctx, cert, kp.getPublic().getEncoded(), System.currentTimeMillis());
+            boolean ok = isPeerStreamCertValidForKey(
+                    ctx, cert, kp.getPublic().getEncoded(), targetHost, System.currentTimeMillis());
+            if (!ok) {
+                clearStoredPeerStreamCert(ctx);
+            }
+            return ok;
         } catch (Throwable ignored) {
             return false;
         }
@@ -294,8 +366,14 @@ public final class ChaosRelayService extends Service {
             throw new IllegalStateException("E2EE master key (32 bytes) required for stream.cert_request");
         }
         String cleanNick = viewerNick == null ? "" : viewerNick.trim();
-        if (cleanNick.isEmpty() || cleanNick.indexOf('|') >= 0) {
-            throw new IllegalArgumentException("Valid viewer nickname required");
+        if (cleanNick.isEmpty() || cleanNick.length() > 64 || cleanNick.indexOf('|') >= 0) {
+            throw new IllegalArgumentException("Valid viewer nickname (1..64 printable ASCII chars without '|') required");
+        }
+        for (int i = 0; i < cleanNick.length(); i++) {
+            char ch = cleanNick.charAt(i);
+            if (ch < 0x20 || ch > 0x7E) {
+                throw new IllegalArgumentException("Viewer nickname must be printable ASCII");
+            }
         }
         byte[] spkiDer = kp.getPublic().getEncoded();
         String spkiB64 = Base64.getEncoder().encodeToString(spkiDer);
@@ -338,7 +416,7 @@ public final class ChaosRelayService extends Service {
             return false;
         }
         try {
-            if (hasValidPeerStreamCert(ctx)) {
+            if (hasValidPeerStreamCert(ctx, targetHost)) {
                 return false;
             }
             ChaosConfigStore cfg = ChaosConfigStore.get(ctx);
@@ -1263,6 +1341,7 @@ public final class ChaosRelayService extends Service {
                     }
 
                     final AtomicBoolean staleClosed = new AtomicBoolean(false);
+                    final AtomicBoolean sessionAuthed = new AtomicBoolean(false);
                     final AtomicReference<String> closedReasonRef = new AtomicReference<>("");
                     pinger = heartbeatExec.scheduleAtFixedRate(() -> {
                         if (reconnectState.isActiveSocket(self, ws)) {
@@ -1275,12 +1354,12 @@ public final class ChaosRelayService extends Service {
                             }
                             ws.sendPing();
                         }
-                    }, 25, 25, TimeUnit.SECONDS);
+                    }, 20, 20, TimeUnit.SECONDS);
 
                     ws.readLoop(new Rfc6455TlsWebSocket.Listener() {
                         @Override
                         public void onTextMessage(String text) {
-                            handleIncomingFrame(ws, secret, text, authReconnectGen, candidate);
+                            handleIncomingFrame(ws, secret, text, authReconnectGen, candidate, sessionAuthed);
                         }
 
                         @Override
@@ -1306,7 +1385,8 @@ public final class ChaosRelayService extends Service {
                             closeErrKind = closeReason.contains("SocketTimeoutException")
                                     ? "TCP timeout"
                                     : "socket closed";
-                            outcome = failoverPlanner.recordCleanClose(candidate, closeNowMs);
+                            outcome = failoverPlanner.recordCleanClose(
+                                    candidate, closeNowMs, sessionAuthed.get());
                         }
                         if (outcome.lkgDropped) {
                             cfg.clearStickyLkg();
@@ -1440,7 +1520,8 @@ public final class ChaosRelayService extends Service {
             String secret,
             String rawText,
             long authReconnectGen,
-            MultiTransportFailover.Candidate candidate
+            MultiTransportFailover.Candidate candidate,
+            AtomicBoolean sessionAuthed
     ) {
         final String activeTransportKind = candidate.kind;
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
@@ -1525,6 +1606,7 @@ public final class ChaosRelayService extends Service {
                 }
                 ws.sendText(auth.toString());
             } else if ("authed".equals(type)) {
+                sessionAuthed.set(true);
                 reconnectState.onAuthed(ws, authReconnectGen);
                 String serverNick = msg.optString("nickname", "").trim();
                 String serverDeviceId = msg.optString("device_id", "").trim();
@@ -1591,10 +1673,16 @@ public final class ChaosRelayService extends Service {
                 }
                 StreamListener listener = activeStreamListener;
                 if (listener != null) {
-                    if (certOk && !verified) {
+                    if (certOk && verified) {
+                        JSONObject okMsg = new JSONObject(msg.toString())
+                                .put("cert_verified", true);
+                        listener.onStreamMessage(okMsg);
+                    } else if (certOk) {
+                        clearStoredPeerStreamCert(this);
                         JSONObject failMsg = new JSONObject()
                                 .put("type", "stream.cert_response")
                                 .put("ok", false)
+                                .put("cert_verified", false)
                                 .put("error_code", "STREAM_CERT_VERIFY_FAILED")
                                 .put("error", "Received stream certificate failed owner signature or key check");
                         listener.onStreamMessage(failMsg);

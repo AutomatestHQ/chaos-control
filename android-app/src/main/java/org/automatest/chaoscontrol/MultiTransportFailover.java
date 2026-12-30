@@ -351,7 +351,21 @@ final class MultiTransportFailover {
         }
 
         FailureOutcome recordCleanClose(Candidate candidate, long nowMs) {
-            boolean refreshTunnel = candidate != null && KIND_TUNNEL.equals(candidate.kind);
+            return recordCleanClose(candidate, nowMs, true);
+        }
+
+        FailureOutcome recordCleanClose(Candidate candidate, long nowMs, boolean wasAuthenticated) {
+            if (candidate == null) {
+                return new FailureOutcome(false, false, CircuitState.CLOSED, 0L);
+            }
+            if (wasAuthenticated) {
+                synchronized (lock) {
+                    CircuitBreaker cb = breakerFor(candidate.kind);
+                    boolean refreshBeacon = KIND_TUNNEL.equals(candidate.kind);
+                    return new FailureOutcome(refreshBeacon, false, cb.state, cb.openUntilMs);
+                }
+            }
+            boolean refreshTunnel = KIND_TUNNEL.equals(candidate.kind);
             return recordFailureInternal(candidate, nowMs, refreshTunnel);
         }
 

@@ -325,6 +325,11 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
                 if (len < 0 || len > MAX_FRAME_BYTES) {
                     throw new IOException("Frame exceeds safety cap: " + len);
                 }
+                if (opcode >= 0x8) {
+                    if (!fin || len > 125 || (opcode == 0x8 && len == 1)) {
+                        throw new IOException("Invalid RFC 6455 control frame");
+                    }
+                }
                 byte[] maskKey = null;
                 if (masked) {
                     maskKey = readExact(in, 4);
@@ -355,10 +360,10 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
                         fragOpcode = 0x1;
                     }
                     if (fragOpcode == 0x1) {
-                        fragBuf.write(payload);
-                        if (fragBuf.size() > MAX_FRAME_BYTES) {
+                        if (fragBuf.size() + payload.length > MAX_FRAME_BYTES) {
                             throw new IOException("Fragmented message exceeds safety cap");
                         }
+                        fragBuf.write(payload);
                         if (fin) {
                             String msg = fragBuf.toString(StandardCharsets.UTF_8.name());
                             fragBuf.reset();

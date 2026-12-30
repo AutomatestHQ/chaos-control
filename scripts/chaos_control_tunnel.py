@@ -91,6 +91,8 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _BEACON_STATE_LOCK_FILE = ".ccb1_beacon.lock"
 _TUNNEL_STATE_FILE = "cloudflared_tunnel_state.json"
 _TUNNEL_LOG_FILE = "cloudflared_tunnel.log"
+_TUNNEL_HEALTH_POLL_INTERVAL_S = 60.0
+_TUNNEL_LOG_MAX_BYTES = 2 * 1024 * 1024
 _PRIMARY_TARGET_KEY = "__primary__"
 
 
@@ -1189,6 +1191,19 @@ def run_tunnel_supervisor(
         finally:
             os.close(log_fd)
 
+    def _persist_active_state(url_val: str) -> None:
+        if not url_val:
+            return
+        active_pid = adopted_pid if adopted_pid is not None else getattr(proc, "pid", None)
+        if isinstance(active_pid, int) and not isinstance(active_pid, bool) and active_pid > 1:
+            _save_tunnel_state(
+                secrets_dir,
+                pid=active_pid,
+                url=url_val,
+                port=local_port,
+                mode=norm_mode,
+            )
+
     def _stderr_reader() -> None:
         if log_tail_path is not None:
             try:
@@ -1200,6 +1215,19 @@ def run_tunnel_supervisor(
                         if not line:
                             if proc is not None and proc.poll() is not None:
                                 break
+                            try:
+                                if os.fstat(fh.fileno()).st_size > _TUNNEL_LOG_MAX_BYTES:
+                                    wflags = (
+                                        os.O_WRONLY
+                                        | os.O_TRUNC
+                                        | getattr(os, "O_NOFOLLOW", 0)
+                                        | getattr(os, "O_CLOEXEC", 0)
+                                    )
+                                    tfd = os.open(log_tail_path, wflags)
+                                    os.close(tfd)
+                                    fh.seek(0)
+                            except OSError:
+                                pass
                             time.sleep(0.1)
                             continue
                         if norm_mode == "quick":
@@ -1210,6 +1238,10 @@ def run_tunnel_supervisor(
                                         current_url["value"] = found
                                         url_event.set()
                                         _log_safe("quick_tunnel_url_updated")
+                                try:
+                                    _persist_active_state(found)
+                                except OSError:
+                                    pass
             except (OSError, ValueError):
                 pass
             return
@@ -1229,6 +1261,10 @@ def run_tunnel_supervisor(
                                 current_url["value"] = found
                                 url_event.set()
                                 _log_safe("quick_tunnel_url_updated")
+                        try:
+                            _persist_active_state(found)
+                        except OSError:
+                            pass
         except (OSError, ValueError):
             pass
 
@@ -1236,12 +1272,16 @@ def run_tunnel_supervisor(
         reader_thr = threading.Thread(target=_stderr_reader, name="chaos-tunnel-stderr", daemon=True)
         reader_thr.start()
 
+    eff_runtime_health = health_check_fn if health_check_fn is not None else (
+        _check_tunnel_health if popen_factory is None else None
+    )
     last_published_url = ""
     observed_url = ""
     persisted_url = ""
     published_targets_for_url: set[str] = set()
     next_refresh_mono = 0.0
     next_publish_retry_mono = 0.0
+    next_health_probe_mono = time.monotonic() + _TUNNEL_HEALTH_POLL_INTERVAL_S
     publish_fail_count = 0
     try:
         while not eff_stop.is_set():
@@ -1259,18 +1299,20 @@ def run_tunnel_supervisor(
                 url_event.clear()
 
             if active_url and active_url != persisted_url:
-                active_pid = adopted_pid if adopted_pid is not None else getattr(proc, "pid", None)
-                if isinstance(active_pid, int) and not isinstance(active_pid, bool) and active_pid > 1:
-                    _save_tunnel_state(
-                        secrets_dir,
-                        pid=active_pid,
-                        url=active_url,
-                        port=local_port,
-                        mode=norm_mode,
-                    )
+                _persist_active_state(active_url)
                 persisted_url = active_url
 
             now_mono = time.monotonic()
+            if (
+                active_url
+                and eff_runtime_health is not None
+                and adopted_pid is not None
+                and now_mono >= next_health_probe_mono
+            ):
+                next_health_probe_mono = now_mono + _TUNNEL_HEALTH_POLL_INTERVAL_S
+                if not eff_runtime_health(active_url, local_port):
+                    _log_safe("adopted_cloudflared_unhealthy")
+                    return 1
             if active_url != observed_url:
                 observed_url = active_url
                 published_targets_for_url.clear()
@@ -1328,11 +1370,21 @@ def run_tunnel_supervisor(
         return 0
     finally:
         with state_lock:
-            has_healthy_url = bool(current_url["value"])
+            exit_url = current_url["value"]
         if proc is not None:
             try:
                 if proc.poll() is None:
-                    if eff_stop.is_set() and has_healthy_url:
+                    should_preserve = False
+                    if eff_stop.is_set() and exit_url:
+                        if eff_runtime_health is None:
+                            should_preserve = True
+                        else:
+                            should_preserve = bool(eff_runtime_health(exit_url, local_port))
+                    if should_preserve:
+                        try:
+                            _persist_active_state(exit_url)
+                        except OSError:
+                            pass
                         _log_safe("preserving_healthy_cloudflared_on_exit")
                     else:
                         proc.terminate()

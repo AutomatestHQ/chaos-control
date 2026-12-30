@@ -415,12 +415,25 @@ public final class TestHarness375 {
         check(genericPlanner.recordFailure(tunnel, 2_000L, new IOException("TLS transient")).shouldRefreshTunnelBeacon,
                 "generic tunnel failure attempt 2 should refresh");
 
-        // Clean close on tunnel triggers immediate refresh on attempt 1, while clean close on relay does not
+        // Clean close on tunnel triggers immediate refresh on attempt 1, while clean close on relay does not;
+        // 2x authenticated clean closes on relay MUST NOT trip the 10-minute circuit breaker!
         MultiTransportFailover.FailoverPlanner cleanPlanner = new MultiTransportFailover.FailoverPlanner();
-        check(cleanPlanner.recordCleanClose(tunnel, 1_000L).shouldRefreshTunnelBeacon,
-                "clean close on KIND_TUNNEL must trigger beacon refresh on attempt 1");
-        check(!cleanPlanner.recordCleanClose(relay, 1_000L).shouldRefreshTunnelBeacon,
+        check(cleanPlanner.recordCleanClose(tunnel, 1_000L, true).shouldRefreshTunnelBeacon,
+                "authed clean close on KIND_TUNNEL must trigger beacon refresh on attempt 1");
+        check(cleanPlanner.circuitState("tunnel") == MultiTransportFailover.CircuitState.CLOSED,
+                "authed clean close must not open tunnel breaker");
+        MultiTransportFailover.FailoverPlanner.FailureOutcome rc1 = cleanPlanner.recordCleanClose(relay, 1_000L, true);
+        MultiTransportFailover.FailoverPlanner.FailureOutcome rc2 = cleanPlanner.recordCleanClose(relay, 2_000L, true);
+        check(!rc1.shouldRefreshTunnelBeacon && !rc2.shouldRefreshTunnelBeacon,
                 "clean close on KIND_RELAY must not trigger tunnel beacon refresh");
+        check(rc2.newState == MultiTransportFailover.CircuitState.CLOSED && rc2.openUntilMs == 0L,
+                "2x authed clean closes on KIND_RELAY must NOT trip 10-minute lockout");
+        // Unauthenticated rapid clean closes on relay still trip protection after 2 failures
+        MultiTransportFailover.FailoverPlanner unauthPlanner = new MultiTransportFailover.FailoverPlanner();
+        unauthPlanner.recordCleanClose(relay, 1_000L, false);
+        MultiTransportFailover.FailoverPlanner.FailureOutcome ur2 = unauthPlanner.recordCleanClose(relay, 2_000L, false);
+        check(ur2.newState == MultiTransportFailover.CircuitState.OPEN,
+                "2x unauthenticated clean closes on KIND_RELAY should still open circuit breaker");
 
         System.out.println("HARNESS_375_OK");
     }
@@ -509,12 +522,13 @@ public final class TestHarness375 {
             self.assertEqual(len(published), 1)
 
             # 2. Rejects mismatched cmdline (wrong port or wrong binary) or dead PID or insecure state perms -> respawns
-            for case_name, alive_fn, cmdline_fn, health_fn, bad_mode in (
-                ("dead_pid", lambda p: False, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:10000"], lambda u, pt: True, 0o600),
-                ("wrong_binary", lambda p: True, lambda p: ["python3", "app.py"], lambda u, pt: True, 0o600),
-                ("wrong_port_cmdline", lambda p: True, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:9999"], lambda u, pt: True, 0o600),
-                ("unhealthy_url", lambda p: True, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:10000"], lambda u, pt: False, 0o600),
-                ("world_readable_state", lambda p: True, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:10000"], lambda u, pt: True, 0o644),
+            for case_name, alive_fn, cmdline_fn, health_fn, bad_mode, expect_preserve in (
+                ("dead_pid", lambda p: False, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:10000"], lambda u, pt: u == f"https://{host_fresh}", 0o600, True),
+                ("wrong_binary", lambda p: True, lambda p: ["python3", "app.py"], lambda u, pt: u == f"https://{host_fresh}", 0o600, True),
+                ("wrong_port_cmdline", lambda p: True, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:9999"], lambda u, pt: u == f"https://{host_fresh}", 0o600, True),
+                ("unhealthy_adopted_healthy_fresh", lambda p: True, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:10000"], lambda u, pt: u == f"https://{host_fresh}", 0o600, True),
+                ("unhealthy_fresh_terminated_on_sigterm", lambda p: True, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:10000"], lambda u, pt: False, 0o600, False),
+                ("world_readable_state", lambda p: True, lambda p: ["cloudflared", "tunnel", "--url", "http://127.0.0.1:10000"], lambda u, pt: u == f"https://{host_fresh}", 0o644, True),
             ):
                 with self.subTest(case=case_name):
                     tunnel_mod._save_tunnel_state(
@@ -578,8 +592,12 @@ public final class TestHarness375 {
                     )
                     self.assertEqual(rc2, 0)
                     self.assertTrue(spawned_flag, f"expected fresh spawn for {case_name}")
-                    # SIGTERM (stop_event) with healthy URL must leave cloudflared alive!
-                    self.assertFalse(fake_proc.terminated, "SIGTERM must NOT terminate healthy cloudflared")
+                    if expect_preserve:
+                        # SIGTERM (stop_event) with healthy URL must leave cloudflared alive!
+                        self.assertFalse(fake_proc.terminated, "SIGTERM must NOT terminate healthy cloudflared")
+                    else:
+                        # SIGTERM with unhealthy tunnel MUST terminate it rather than leaking an orphan!
+                        self.assertTrue(fake_proc.terminated, "SIGTERM MUST terminate unhealthy cloudflared")
                     saved = json.loads(state_path.read_text(encoding="utf-8"))
                     self.assertEqual(saved["pid"], 515151)
                     self.assertEqual(saved["url"], f"https://{host_fresh}")
@@ -901,6 +919,75 @@ public final class TestHarness375 {
                     with self.assertRaises(Exception):
                         _decrypt_frame(frame1, p2_key)
 
+                    # 8b. Explicit offline host_device_id on stream.cert_request fails closed (no silent reroute!)
+                    offline_req = _build_signed_cert_request(
+                        viewer_priv_pem=p1_priv,
+                        viewer_spki_der=p1_pub,
+                        e2ee_key=primary_key,
+                        viewer_nick="phone-primary",
+                        request_id="req-offline-host",
+                        host_device_id="slot:desktop:offline-host",
+                    )
+                    w1.write(_make_ws_frame(0x1, json.dumps(offline_req).encode("utf-8"), masked=True))
+                    await w1.drain()
+                    end_off = time.monotonic() + 5.0
+                    offline_resp = None
+                    while time.monotonic() < end_off:
+                        op, raw = await _ws_read_frame(r1, timeout=max(0.2, end_off - time.monotonic()))
+                        if op != 0x1:
+                            continue
+                        obj = json.loads(raw.decode("utf-8"))
+                        if obj.get("type") == "stream.cert_response" and obj.get("request_id") == "req-offline-host":
+                            offline_resp = obj
+                            break
+                    self.assertIsNotNone(offline_resp)
+                    assert offline_resp is not None
+                    self.assertFalse(offline_resp["ok"])
+                    self.assertEqual(offline_resp["error_code"], "ERR_DESKTOP_OFFLINE")
+
+                    # 8c. Plaintext leak fields on stream.cert_request rejected at relay edge!
+                    leak_req = _build_signed_cert_request(
+                        viewer_priv_pem=p1_priv,
+                        viewer_spki_der=p1_pub,
+                        e2ee_key=primary_key,
+                        viewer_nick="phone-primary",
+                        request_id="req-leak",
+                        host_device_id=desk_id,
+                    )
+                    leak_req["jpeg_base64"] = "AAAA"
+                    w1.write(_make_ws_frame(0x1, json.dumps(leak_req).encode("utf-8"), masked=True))
+                    await w1.drain()
+                    end_lk = time.monotonic() + 5.0
+                    leak_resp = None
+                    while time.monotonic() < end_lk:
+                        op, raw = await _ws_read_frame(r1, timeout=max(0.2, end_lk - time.monotonic()))
+                        if op != 0x1:
+                            continue
+                        obj = json.loads(raw.decode("utf-8"))
+                        if obj.get("type") == "stream.cert_response" and obj.get("request_id") == "req-leak":
+                            leak_resp = obj
+                            break
+                    self.assertIsNotNone(leak_resp)
+                    assert leak_resp is not None
+                    self.assertFalse(leak_resp["ok"])
+                    self.assertEqual(leak_resp["error_code"], "ERR_PLAINTEXT_LEAK_TO_RELAY")
+
+                    # 8d. Renamed secondary mobile (unknown nickname + subslot/spki metadata) NEVER falls back to primary key!
+                    with daemon._state_lock:
+                        daemon._mirror_viewer_meta["mobile:renamed-sec"] = {
+                            "subslot_device_id": "sub-phone-sec",
+                            "spki_sha256": p2_spki_sha,
+                        }
+                        daemon._mirror_viewer_meta["mobile:unregistered-sec"] = {
+                            "subslot_device_id": "unknown-subslot",
+                            "spki_sha256": "",
+                        }
+                    resolved_keys = ws_client._resolve_viewer_e2ee_keys_sync(
+                        ["mobile:renamed-sec", "mobile:unregistered-sec"]
+                    )
+                    self.assertEqual(resolved_keys.get("mobile:renamed-sec"), p2_key)
+                    self.assertNotIn("mobile:unregistered-sec", resolved_keys)
+
                     # 9. Revoked viewer SPKI in registry.json MUST be rejected for cert issuance
                     reg.reload()
                     reg.revoke_device("phone-sec")
@@ -1138,16 +1225,219 @@ public final class GenCertReq {
             finally:
                 daemon.close_clients()
 
+            # Step 3: Compile & invoke REAL production ChaosEnvelopeVerifier.canonicalPeerStreamCertJson
+            # + ChaosEnvelopeVerifier.verifyPeerStreamAuth + ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage
+            stubs_dir = root / "stubs"
+            (stubs_dir / "org" / "json").mkdir(parents=True)
+            (stubs_dir / "android" / "util").mkdir(parents=True)
+            (stubs_dir / "android" / "security" / "keystore").mkdir(parents=True)
+            (stubs_dir / "android" / "util" / "Log.java").write_text(
+                "package android.util; public final class Log { public static int w(String t, String m){return 0;} }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "android" / "security" / "keystore" / "KeyProperties.java").write_text(
+                "package android.security.keystore; public final class KeyProperties {"
+                " public static final int PURPOSE_SIGN = 4; public static final int PURPOSE_VERIFY = 8;"
+                " public static final String DIGEST_SHA256 = \"SHA-256\";"
+                " public static final String KEY_ALGORITHM_EC = \"EC\"; }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "android" / "security" / "keystore" / "KeyGenParameterSpec.java").write_text(
+                "package android.security.keystore; import java.security.spec.AlgorithmParameterSpec;"
+                " public final class KeyGenParameterSpec implements AlgorithmParameterSpec {"
+                " public static final class Builder {"
+                "  public Builder(String a, int p) {}"
+                "  public Builder setAlgorithmParameterSpec(AlgorithmParameterSpec s) { return this; }"
+                "  public Builder setDigests(String... d) { return this; }"
+                "  public Builder setIsStrongBoxBacked(boolean b) { return this; }"
+                "  public KeyGenParameterSpec build() { return new KeyGenParameterSpec(); }"
+                " } }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "org" / "json" / "JSONException.java").write_text(
+                "package org.json; public class JSONException extends Exception {"
+                " public JSONException(String m){super(m);} }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "org" / "json" / "JSONArray.java").write_text(
+                "package org.json; import java.util.*; public class JSONArray {"
+                " final List<Object> items = new ArrayList<>();"
+                " public JSONArray() {}"
+                " public JSONArray(Collection<?> c) { if (c != null) items.addAll(c); }"
+                " public int length() { return items.size(); }"
+                " public Object opt(int i) { return (i>=0 && i<items.size()) ? items.get(i) : null; }"
+                " public JSONObject optJSONObject(int i) { Object v = opt(i); return (v instanceof JSONObject) ? (JSONObject) v : null; }"
+                " public String optString(int i, String d) { Object v = opt(i); return v==null?d:String.valueOf(v); }"
+                " public JSONArray put(Object v) { items.add(v); return this; }"
+                " @Override public String toString() {"
+                "  StringBuilder sb = new StringBuilder(\"[\");"
+                "  for (int i=0;i<items.size();i++){ if(i>0) sb.append(',');"
+                "   Object v = items.get(i);"
+                "   if (v instanceof String) sb.append('\"').append(v).append('\"'); else sb.append(v); }"
+                "  return sb.append(']').toString(); } }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "org" / "json" / "JSONObject.java").write_text(
+                "package org.json; import java.util.*;"
+                " public class JSONObject {"
+                " private final Map<String, Object> map = new LinkedHashMap<>();"
+                " public JSONObject() {}"
+                " @SuppressWarnings(\"unchecked\")"
+                " public JSONObject(String raw) throws JSONException {"
+                "  Object parsed = org.automatest.chaoscontrol.JsonBridge.parse(raw);"
+                "  if (!(parsed instanceof Map)) throw new JSONException(\"not obj\");"
+                "  for (Map.Entry<String, Object> e : ((Map<String, Object>) parsed).entrySet()) {"
+                "   map.put(e.getKey(), wrap(e.getValue())); } }"
+                " private static Object wrap(Object v) {"
+                "  if (v instanceof Map) { JSONObject o = new JSONObject();"
+                "   for (Map.Entry<?,?> e : ((Map<?,?>) v).entrySet()) o.map.put(String.valueOf(e.getKey()), wrap(e.getValue()));"
+                "   return o; }"
+                "  if (v instanceof List) { JSONArray a = new JSONArray();"
+                "   for (Object x : (List<?>) v) a.put(wrap(x)); return a; }"
+                "  return v; }"
+                " public boolean has(String k) { return map.containsKey(k); }"
+                " public boolean isNull(String k) { return map.get(k) == null; }"
+                " public Iterator<String> keys() { return map.keySet().iterator(); }"
+                " public Object opt(String k) { return map.get(k); }"
+                " public Object get(String k) throws JSONException { if(!map.containsKey(k)) throw new JSONException(k); return map.get(k); }"
+                " public String getString(String k) throws JSONException { return String.valueOf(get(k)); }"
+                " public String optString(String k) { return optString(k, \"\"); }"
+                " public String optString(String k, String d) { Object v = map.get(k); return v==null?d:String.valueOf(v); }"
+                " public long optLong(String k, long d) { Object v = map.get(k); return (v instanceof Number)?((Number)v).longValue():d; }"
+                " public long getLong(String k) throws JSONException { return ((Number)get(k)).longValue(); }"
+                " public int optInt(String k, int d) { return (int)optLong(k, d); }"
+                " public boolean optBoolean(String k, boolean d) { Object v = map.get(k); return (v instanceof Boolean)?(Boolean)v:d; }"
+                " public JSONArray optJSONArray(String k) { Object v = map.get(k); return (v instanceof JSONArray)?(JSONArray)v:null; }"
+                " public JSONObject optJSONObject(String k) { Object v = map.get(k); return (v instanceof JSONObject)?(JSONObject)v:null; }"
+                " public JSONObject put(String k, Object v) { map.put(k, v); return this; }"
+                " private static String fmt(Object v) {"
+                "  if (v == null) return \"null\";"
+                "  if (v instanceof String) return '\"' + ((String)v).replace(\"\\\\\", \"\\\\\\\\\").replace(\"\\\"\", \"\\\\\\\"\") + '\"';"
+                "  if (v instanceof JSONObject) return v.toString();"
+                "  if (v instanceof JSONArray) return v.toString();"
+                "  return String.valueOf(v); }"
+                " @Override public String toString() {"
+                "  StringBuilder sb = new StringBuilder(\"{\"); boolean first = true;"
+                "  for (Map.Entry<String,Object> e : map.entrySet()) { if (!first) sb.append(','); first = false;"
+                "   sb.append(fmt(e.getKey())).append(':').append(fmt(e.getValue())); }"
+                "  return sb.append('}').toString(); } }\n",
+                encoding="utf-8",
+            )
+            json_bridge = root / "JsonBridge.java"
+            json_bridge.write_text(
+                "package org.automatest.chaoscontrol;\n"
+                "public final class JsonBridge {\n"
+                "    public static Object parse(String raw) { return MultiTransportFailover.MiniJsonParser.parse(raw); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            prod_verify_java = root / "ProdCertInterop.java"
+            prod_verify_java.write_text(
+                r"""package org.automatest.chaoscontrol;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Base64;
+import java.util.Collections;
+import org.json.JSONObject;
+
+public final class ProdCertInterop {
+    public static void main(String[] args) throws Exception {
+        String ownerSpkiB64 = args[0];
+        String certJson = Files.readString(Path.of(args[1]), StandardCharsets.UTF_8);
+        String expectedViewerSha = args[2];
+        JSONObject cert = new JSONObject(certJson);
+
+        // Exercise REAL production ChaosEnvelopeVerifier.canonicalPeerStreamCertJson!
+        String canonical = ChaosEnvelopeVerifier.canonicalPeerStreamCertJson(cert);
+        byte[] ownerDer = Base64.getDecoder().decode(ownerSpkiB64);
+        byte[] sigDer = Base64.getDecoder().decode(cert.optString("signature_b64", ""));
+        PublicKey ownerPub = KeyFactory.getInstance("EC").generatePublic(new X509EncodedKeySpec(ownerDer));
+        Signature v = Signature.getInstance("SHA256withECDSA");
+        v.initVerify(ownerPub);
+        v.update(canonical.getBytes(StandardCharsets.UTF_8));
+        if (!v.verify(sigDer)) {
+            throw new AssertionError("Production canonicalPeerStreamCertJson signature mismatch");
+        }
+        if (!expectedViewerSha.equals(cert.optString("viewer_device_spki_sha256", ""))) {
+            throw new AssertionError("viewer_device_spki_sha256 mismatch");
+        }
+
+        // Also test epoch revocation & viewer SPKI revocation with real ChaosEnvelopeVerifier.verifyPeerStreamAuth
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+        kpg.initialize(new ECGenParameterSpec("secp256r1"));
+        KeyPair wrongKp = kpg.generateKeyPair();
+        JSONObject wrongPop = ChaosEnvelopeVerifier.signStreamPop(
+                wrongKp.getPrivate(), wrongKp.getPublic().getEncoded(),
+                "stream.start", "desk-interop", 1L, "nonce0123456789abcdef", System.currentTimeMillis());
+        boolean rejectedWrongSpki = false;
+        try {
+            ChaosEnvelopeVerifier.verifyPeerStreamAuth(
+                    cert, wrongPop, ownerSpkiB64, "stream.start", "desk-interop",
+                    Collections.emptySet(), 1, System.currentTimeMillis());
+        } catch (SecurityException se) {
+            rejectedWrongSpki = se.getMessage().contains("STREAM_POP_SPKI_MISMATCH");
+        }
+        if (!rejectedWrongSpki) throw new AssertionError("Expected STREAM_POP_SPKI_MISMATCH");
+
+        boolean rejectedEpoch = false;
+        try {
+            ChaosEnvelopeVerifier.verifyPeerStreamAuth(
+                    cert, wrongPop, ownerSpkiB64, "stream.start", "desk-interop",
+                    Collections.emptySet(), 99, System.currentTimeMillis());
+        } catch (SecurityException se) {
+            rejectedEpoch = se.getMessage().contains("STREAM_CERT_EPOCH_REVOKED");
+        }
+        if (!rejectedEpoch) throw new AssertionError("Expected STREAM_CERT_EPOCH_REVOKED");
+
+        System.out.println("VERIFY_OK");
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            prod_out = root / "prod_classes"
+            prod_out.mkdir()
+            comp_prod = subprocess.run(
+                [javac, "--release", "17", "-encoding", "UTF-8", "-d", str(prod_out),
+                 str(stubs_dir / "android" / "util" / "Log.java"),
+                 str(stubs_dir / "android" / "security" / "keystore" / "KeyProperties.java"),
+                 str(stubs_dir / "android" / "security" / "keystore" / "KeyGenParameterSpec.java"),
+                 str(stubs_dir / "org" / "json" / "JSONException.java"),
+                 str(stubs_dir / "org" / "json" / "JSONArray.java"),
+                 str(stubs_dir / "org" / "json" / "JSONObject.java"),
+                 str(JAVA_DIR / "SealedConfig.java"),
+                 str(JAVA_DIR / "MultiTransportFailover.java"),
+                 str(JAVA_DIR / "SwipeValidator.java"),
+                 str(JAVA_DIR / "OwnerPolicy.java"),
+                 str(JAVA_DIR / "MobileCommandHints.java"),
+                 str(JAVA_DIR / "ChaosEnvelopeVerifier.java"),
+                 str(json_bridge),
+                 str(prod_verify_java)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(comp_prod.returncode, 0, f"prod javac failed:\n{comp_prod.stderr}")
             expected_sha = hashlib.sha256(base64.b64decode(java_req["viewer_device_spki_b64"])).hexdigest()
             run_ver = subprocess.run(
-                [java, "-cp", str(out_dir), "org.automatest.chaoscontrol.GenCertReq",
-                 "verify", owner_spki_b64, str(cert_in), expected_sha],
+                [java, "-cp", str(prod_out), "org.automatest.chaoscontrol.ProdCertInterop",
+                 owner_spki_b64, str(cert_in), expected_sha],
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=20,
             )
-            self.assertEqual(run_ver.returncode, 0, f"java verify failed:\n{run_ver.stderr}")
+            self.assertEqual(run_ver.returncode, 0, f"prod java verify failed:\n{run_ver.stderr}")
             self.assertIn("VERIFY_OK", run_ver.stdout)
 
     def test_05_android_source_wiring_375_and_376_contracts(self) -> None:
@@ -1165,8 +1455,11 @@ public final class GenCertReq {
         self.assertIn("ws.isStale(Rfc6455TlsWebSocket.STALE_IDLE_THRESHOLD_MS)", relay_src)
         self.assertIn("ws.closeQuietly();", relay_src)
         self.assertIn("if (isCurrentLoop(self) && cfg.isRelayEnabled())", relay_src)
-        self.assertIn("failoverPlanner.recordCleanClose(candidate, closeNowMs)", relay_src)
+        self.assertIn("failoverPlanner.recordCleanClose(", relay_src)
         self.assertIn("failoverPlanner.recordFailure(candidate, failNowMs, e)", relay_src)
+        self.assertIn("clearStoredPeerStreamCert(", relay_src)
+        self.assertIn("cfg.minStreamCertEpoch()", relay_src)
+        self.assertIn("cfg.revokedSpkis()", relay_src)
 
         # #376 contracts
         for tok in (

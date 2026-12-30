@@ -627,7 +627,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
             return;
         }
-        if (!ChaosRelayService.hasValidPeerStreamCert(this)) {
+        if (!ChaosRelayService.hasValidPeerStreamCert(this, targetDeviceId)) {
             certProvisioningInFlight = true;
             showCanvasOverlay(
                     "Provisioning stream certificate...",
@@ -816,13 +816,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         final String msgType = msg.optString("type", "");
         if ("stream.cert_response".equals(msgType)) {
             final boolean certOk = msg.optBoolean("ok", false);
+            final boolean certVerified = msg.optBoolean("cert_verified", false);
             final String certErrCode = msg.optString("error_code", "");
             final String certErr = msg.optString("error", "");
             uiHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
                 certProvisioningInFlight = false;
-                if (certOk && ChaosRelayService.hasValidPeerStreamCert(this)) {
+                if (certOk && certVerified) {
                     if (statusBannerView != null) {
                         statusBannerView.setText("Stream certificate verified. Starting mirror...");
                     }
@@ -1006,6 +1007,12 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             } else if (!state.isEmpty() && !e2eeErrorActive) {
                 statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") - tap or drag to control.");
             } else if (!errCode.isEmpty()) {
+                if ("STREAM_CERT_EPOCH_REVOKED".equals(errCode)
+                        || "STREAM_CERT_EXPIRED".equals(errCode)
+                        || "STREAM_CERT_REVOKED".equals(errCode)
+                        || "STREAM_CERT_HOST_MISMATCH".equals(errCode)) {
+                    ChaosRelayService.clearStoredPeerStreamCert(this);
+                }
                 statusBannerView.setText("Stream error: " + errCode);
                 if (lastRenderedBitmap == null) {
                     showCanvasOverlay(
