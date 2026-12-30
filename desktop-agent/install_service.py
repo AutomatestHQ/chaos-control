@@ -81,6 +81,8 @@ def render_local_relay_service_manifest(
         "relay_script",
     )
     env_path = _validate_systemd_token(str(Path(env_file).expanduser().resolve()), "env_file")
+    if any(ch.isspace() for ch in env_path):
+        raise ValueError("env_file path must not contain whitespace for systemd EnvironmentFile=")
     hz_flag = " --minimal-healthz" if minimal_healthz else ""
     return (
         f"{V4_MANAGED_UNIT_MARKER}\n"
@@ -89,7 +91,7 @@ def render_local_relay_service_manifest(
         "After=network-online.target\n\n"
         "[Service]\n"
         "Type=simple\n"
-        f'EnvironmentFile="{env_path}"\n'
+        f"EnvironmentFile={env_path}\n"
         f'ExecStart="{py_exe}" "{relay_py}" --host 127.0.0.1 --port {port}{hz_flag}\n'
         "MemoryHigh=256M\n"
         "MemoryMax=512M\n"
@@ -150,6 +152,7 @@ def render_tunnel_service_manifest(
         "Wants=chaos-control-relay.service\n\n"
         "[Service]\n"
         "Type=simple\n"
+        "KillMode=process\n"
         f'ExecStart="{py_exe}" "{tun_py}" --secrets-dir "{sec_dir}" --port {port} '
         f'--mode {norm_mode} --cloudflared-bin "{cf_bin}"{extra_args}\n'
         "MemoryHigh=128M\n"

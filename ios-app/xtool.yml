@@ -1,0 +1,5 @@
+version: 1
+bundleID: org.automatest.chaoscontrol
+product: ChaosControlApp
+infoPath: Support/Info.xtool.plist
+iconPath: Support/AppIcon.png
