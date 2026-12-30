@@ -30,6 +30,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
@@ -90,6 +91,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
@@ -247,6 +249,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python 3.12
@@ -353,6 +356,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python 3.12
@@ -432,6 +436,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python 3.12
@@ -494,6 +499,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Typecheck iOS Companion & SwiftPM Caliber v2.1 / Extension Contracts against iOS Simulator SDK
@@ -618,3 +624,13 @@ jobs:
           name: chaos-control-ios-unsigned-ipa
           path: ${{ steps.build_ipa.outputs.ipa_path }}
           retention-days: 14
+
+  merge-readiness:
+    name: Linux + Windows Merge-Readiness Gate (macOS Isolated)
+    needs: [unittest, verify, hud-proof-wayland, hud-proof-win32]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Confirm Linux and Windows gates passed independently of hosted macos-15 queue
+        run: |
+          echo "[PASS] Linux unittest/verify/wayland + Windows win32 HUD gates passed (macOS jobs isolated)."

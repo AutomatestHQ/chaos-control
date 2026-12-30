@@ -22,6 +22,7 @@ import android.util.Base64;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
@@ -34,6 +35,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import org.automatest.chaoscontrol.ui.caliber.CaliberAsyncAction;
 import org.automatest.chaoscontrol.ui.caliber.CaliberComponentKit;
 import org.automatest.chaoscontrol.ui.caliber.CaliberMotionSpec;
 import org.json.JSONObject;
@@ -64,6 +66,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private static final int MAX_DECODE_DIM = 1920;
     private static final long LONG_PRESS_TIMEOUT_MS = 550L;
     private static final long CERT_PROVISION_TIMEOUT_MS = 10_000L;
+    private static final long STREAM_START_TIMEOUT_MS = 10_000L;
+    private static final long RELAY_RETRY_POLL_DELAY_MS = 1_500L;
     private static final float DRAG_SLOP_DP = 10f;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -71,6 +75,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private final AtomicBoolean decodeInFlight = new AtomicBoolean(false);
     private final AtomicLong secureSurfaceEpoch = new AtomicLong(0L);
     private final List<Button> neutralButtons = new ArrayList<>();
+    private final CaliberAsyncAction retryAction = CaliberAsyncAction.forRetry();
+    private long activeRetryToken = -1L;
+    private Runnable pendingRetryResetRunnable;
 
     private String targetDeviceId = "";
     private String targetNickname = "remote";
@@ -134,6 +141,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private TextView overlayTitleView;
     private TextView overlayDetailView;
     private Button retryBtn;
+    private LinearLayout mirrorToastBanner;
+    private TextView mirrorToastTextView;
+    private Button mirrorToastRetryBtn;
     private Button modeToggleBtn;
     private Button displaySwitchBtn;
     private Button ctrlBtn;
@@ -144,6 +154,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private final Runnable certProvisionTimeoutRunnable = () -> {
         if (!isFinishing() && !isDestroyed() && certProvisioningInFlight) {
             certProvisioningInFlight = false;
+            settleRetryError("SocketTimeoutException");
             showCanvasOverlay(
                     "Stream certificate timed out",
                     "Could not provision an owner-signed stream certificate from "
@@ -152,6 +163,25 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             if (statusBannerView != null) {
                 statusBannerView.setText("Stream certificate provisioning timed out.");
             }
+        }
+    };
+    private final Runnable streamStartTimeoutRunnable = () -> {
+        if (!isFinishing() && !isDestroyed() && retryAction.isInFlight()) {
+            settleRetryError("SocketTimeoutException");
+            if (lastRenderedBitmap == null) {
+                showCanvasOverlay(
+                        "Stream timed out",
+                        "No live frame arrived from " + targetNickname + " [SocketTimeoutException]. Tap Retry.",
+                        true);
+            }
+            if (statusBannerView != null) {
+                statusBannerView.setText("Stream timed out [SocketTimeoutException]. Tap Retry.");
+            }
+        }
+    };
+    private final Runnable delayedRetryConnectRunnable = () -> {
+        if (!isFinishing() && !isDestroyed() && retryAction.isInFlight()) {
+            ensureCertAndStartStream();
         }
     };
 
@@ -212,6 +242,17 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     protected void onStop() {
         uiHandler.removeCallbacks(longPressRunnable);
         uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
+        if (pendingRetryResetRunnable != null) {
+            uiHandler.removeCallbacks(pendingRetryResetRunnable);
+            pendingRetryResetRunnable = null;
+        }
+        retryAction.reset();
+        activeRetryToken = -1L;
+        if (retryBtn != null) {
+            retryBtn.setText(retryAction.idleLabel());
+        }
         pendingStreamStart = false;
         certProvisioningInFlight = false;
         ChaosRelayService.setStreamListener(null);
@@ -223,8 +264,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     @Override
     protected void onDestroy() {
-        uiHandler.removeCallbacks(longPressRunnable);
-        uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
+        retryAction.detach();
+        activeRetryToken = -1L;
+        uiHandler.removeCallbacksAndMessages(null);
         decodeExec.shutdownNow();
         if (frameView != null) {
             frameView.setImageDrawable(null);
@@ -346,16 +388,52 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         retryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         retryBtn.setTypeface(Typeface.DEFAULT_BOLD);
         retryBtn.setMinimumHeight(fittsMinPx);
-        retryBtn.setMinimumWidth(dp(120));
+        retryBtn.setMinWidth(dp(132));
+        retryBtn.setMinimumWidth(dp(132));
         retryBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
-        retryBtn.setOnClickListener(v -> {
-            applyMotionPulse(retryBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
-            retryMirrorConnection();
-        });
+        retryBtn.setOnClickListener(v -> retryMirrorConnection());
         neutralButtons.add(retryBtn);
         canvasOverlay.addView(retryBtn);
 
         canvasContainer.addView(canvasOverlay);
+
+        // CaliberToastBanner (T19): redacted error + 1-tap Retry
+        mirrorToastBanner = new LinearLayout(this);
+        mirrorToastBanner.setOrientation(LinearLayout.HORIZONTAL);
+        mirrorToastBanner.setGravity(Gravity.CENTER_VERTICAL);
+        mirrorToastBanner.setPadding(dp(12), dp(8), dp(8), dp(8));
+        mirrorToastBanner.setVisibility(View.GONE);
+
+        mirrorToastTextView = new TextView(this);
+        mirrorToastTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        mirrorToastTextView.setTypeface(Typeface.DEFAULT_BOLD);
+        mirrorToastTextView.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        mirrorToastTextView.setPaddingRelative(0, 0, dp(8), 0);
+
+        mirrorToastRetryBtn = new Button(this);
+        mirrorToastRetryBtn.setText("Retry");
+        mirrorToastRetryBtn.setAllCaps(false);
+        mirrorToastRetryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        mirrorToastRetryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        mirrorToastRetryBtn.setMinHeight(fittsMinPx);
+        mirrorToastRetryBtn.setMinimumHeight(fittsMinPx);
+        mirrorToastRetryBtn.setMinWidth(dp(72));
+        mirrorToastRetryBtn.setMinimumWidth(dp(72));
+        mirrorToastRetryBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        mirrorToastRetryBtn.setOnClickListener(v -> {
+            hideMirrorToastBanner();
+            retryMirrorConnection();
+        });
+        mirrorToastBanner.addView(mirrorToastTextView);
+        mirrorToastBanner.addView(mirrorToastRetryBtn);
+        FrameLayout.LayoutParams toastLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+        toastLp.setMargins(dp(10), 0, dp(10), dp(10));
+        canvasContainer.addView(mirrorToastBanner, toastLp);
+
         rootLayout.addView(canvasContainer);
 
         // Primary remote control row
@@ -368,6 +446,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         modeToggleBtn = makeToolButton("Touch", fittsMinPx, v -> {
             trackpadMode = !trackpadMode;
             modeToggleBtn.setText(trackpadMode ? "Trackpad" : "Touch");
+            performMirrorHaptic(modeToggleBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
             applyMotionPulse(modeToggleBtn, CaliberMotionSpec.opticalIconSwap(isReducedMotionEnabled()));
             statusBannerView.setText(trackpadMode
                     ? "Trackpad mode active: drag moves pointer, tap clicks."
@@ -376,6 +455,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         displaySwitchBtn = makeToolButton("Display 0", fittsMinPx, v -> {
             activeDisplayIndex = activeDisplayIndex == 0 ? 1 : 0;
             displaySwitchBtn.setText("Display " + activeDisplayIndex);
+            performMirrorHaptic(displaySwitchBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
             applyMotionPulse(displaySwitchBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
             sendStreamStart();
         });
@@ -439,6 +519,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         stopReleaseBtn.setMinimumHeight(fittsMinPx);
         stopReleaseBtn.setPadding(dp(14), dp(11), dp(14), dp(11));
         stopReleaseBtn.setOnClickListener(v -> {
+            performMirrorHaptic(stopReleaseBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
             applyMotionPulse(stopReleaseBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
             sendStreamStop(true);
             finish();
@@ -851,22 +932,199 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     }
 
     private void retryMirrorConnection() {
+        final boolean reduced = isReducedMotionEnabled();
+        CaliberAsyncAction.TransitionResult begin = retryAction.tryBegin(System.currentTimeMillis(), reduced);
+        if (!begin.accepted) {
+            return;
+        }
+        activeRetryToken = begin.token;
+        if (pendingRetryResetRunnable != null) {
+            uiHandler.removeCallbacks(pendingRetryResetRunnable);
+            pendingRetryResetRunnable = null;
+        }
+        hideMirrorToastBanner();
+        performMirrorHaptic(retryBtn, begin.haptic);
+        if (retryBtn != null) {
+            int lockW = Math.max(retryBtn.getWidth(), dp(132));
+            retryBtn.setMinWidth(lockW);
+            retryBtn.setMinimumWidth(lockW);
+            applyRetryOpticalSwap(begin.displayLabel, begin.tapScale, begin.motionDurationMs);
+        }
         e2eeErrorActive = false;
         pendingStreamStart = true;
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
         if (!ChaosRelayService.isRelayConnected()) {
             try {
                 startService(new Intent(this, ChaosRelayService.class)
                         .setAction(ChaosRelayService.ACTION_RETRY_NOW));
             } catch (Throwable ignored) {
             }
+            showCanvasOverlay(
+                    "Reconnecting relay...",
+                    "Waiting for relay reconnection to reach " + targetNickname + ".",
+                    true);
+            if (statusBannerView != null) {
+                statusBannerView.setText("Reconnecting relay...");
+            }
+            uiHandler.postDelayed(delayedRetryConnectRunnable, RELAY_RETRY_POLL_DELAY_MS);
+            uiHandler.postDelayed(streamStartTimeoutRunnable, STREAM_START_TIMEOUT_MS);
+            return;
         }
         ensureCertAndStartStream();
+    }
+
+    private void settleRetrySuccess() {
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
+        if (activeRetryToken <= 0L) {
+            return;
+        }
+        final long token = activeRetryToken;
+        CaliberAsyncAction.TransitionResult okTr = retryAction.completeSuccess(
+                token, System.currentTimeMillis(), isReducedMotionEnabled());
+        if (!okTr.accepted) {
+            return;
+        }
+        activeRetryToken = -1L;
+        hideMirrorToastBanner();
+        performMirrorHaptic(telemetryPill != null ? telemetryPill : retryBtn, okTr.haptic);
+        if (telemetryPill != null && okTr.motionDurationMs > 0) {
+            applyMotionPulse(telemetryPill, CaliberMotionSpec.confirmPulse(false));
+        }
+        if (statusBannerView != null) {
+            statusBannerView.setText(okTr.displayLabel + " to " + targetNickname);
+        }
+        if (retryBtn != null) {
+            retryBtn.setText(okTr.displayLabel);
+        }
+        pendingRetryResetRunnable = () -> {
+            if (isFinishing() || isDestroyed()) return;
+            CaliberAsyncAction.TransitionResult rst = retryAction.onAutoResetTimer(token);
+            if (rst.accepted && retryBtn != null) {
+                retryBtn.setText(rst.displayLabel);
+            }
+        };
+        uiHandler.postDelayed(pendingRetryResetRunnable, okTr.autoResetDelayMs);
+    }
+
+    private void resetRetryActionQuietly() {
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
+        if (pendingRetryResetRunnable != null) {
+            uiHandler.removeCallbacks(pendingRetryResetRunnable);
+            pendingRetryResetRunnable = null;
+        }
+        retryAction.reset();
+        activeRetryToken = -1L;
+        if (retryBtn != null) {
+            retryBtn.setText(retryAction.idleLabel());
+        }
+    }
+
+    private void settleRetryError(String rawErr) {
+        uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+        uiHandler.removeCallbacks(delayedRetryConnectRunnable);
+        if (activeRetryToken <= 0L) {
+            showMirrorToastBanner(
+                    CaliberAsyncAction.formatErrorBanner("Stream", CaliberAsyncAction.redactErrorCode(rawErr)));
+            return;
+        }
+        final long token = activeRetryToken;
+        CaliberAsyncAction.TransitionResult errTr = retryAction.completeError(
+                token, rawErr, System.currentTimeMillis(), isReducedMotionEnabled());
+        activeRetryToken = -1L;
+        if (!errTr.accepted) {
+            return;
+        }
+        performMirrorHaptic(retryBtn, errTr.haptic);
+        if (retryBtn != null) {
+            retryBtn.setText(errTr.displayLabel);
+        }
+        showMirrorToastBanner(errTr.errorBannerText);
+    }
+
+    private void applyRetryOpticalSwap(String label, double tapScale, int durationMs) {
+        if (retryBtn == null) {
+            return;
+        }
+        retryBtn.setText(label);
+        if (durationMs <= 0) {
+            retryBtn.setScaleX(1f);
+            retryBtn.setScaleY(1f);
+            retryBtn.setAlpha(1f);
+            return;
+        }
+        retryBtn.animate().cancel();
+        retryBtn.setScaleX((float) tapScale);
+        retryBtn.setScaleY((float) tapScale);
+        retryBtn.setAlpha(0.86f);
+        retryBtn.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(durationMs)
+                .start();
+    }
+
+    private void performMirrorHaptic(View view, CaliberAsyncAction.HapticCue cue) {
+        if (view == null || cue == null || cue == CaliberAsyncAction.HapticCue.NONE) {
+            return;
+        }
+        try {
+            if (cue == CaliberAsyncAction.HapticCue.LIGHT_TAP) {
+                view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            } else if (cue == CaliberAsyncAction.HapticCue.CONFIRM) {
+                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM);
+            } else if (cue == CaliberAsyncAction.HapticCue.REJECT) {
+                view.performHapticFeedback(HapticFeedbackConstants.REJECT);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void showMirrorToastBanner(String text) {
+        if (mirrorToastBanner == null || mirrorToastTextView == null) {
+            return;
+        }
+        mirrorToastTextView.setText(text == null ? "" : text);
+        styleMirrorToastBanner(currentPalette());
+        mirrorToastBanner.setVisibility(View.VISIBLE);
+    }
+
+    private void hideMirrorToastBanner() {
+        if (mirrorToastBanner != null) {
+            mirrorToastBanner.setVisibility(View.GONE);
+        }
+    }
+
+    private void styleMirrorToastBanner(ThemePalette p) {
+        if (mirrorToastBanner == null || p == null) {
+            return;
+        }
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(p.pillErrBg);
+        bg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
+        bg.setStroke(Math.max(1, dp(1)), p.border);
+        mirrorToastBanner.setBackground(bg);
+        if (mirrorToastTextView != null) {
+            mirrorToastTextView.setTextColor(p.pillErrFg);
+        }
+        if (mirrorToastRetryBtn != null) {
+            GradientDrawable rb = new GradientDrawable();
+            rb.setColor(p.btnSecondaryBg);
+            rb.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(2, 6)));
+            rb.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);
+            mirrorToastRetryBtn.setBackground(rb);
+            mirrorToastRetryBtn.setTextColor(p.btnSecondaryFg);
+        }
     }
 
     private void ensureCertAndStartStream() {
         uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
         if (!ChaosRelayService.isRelayConnected()) {
             certProvisioningInFlight = false;
+            settleRetryError("RelayOffline");
             showCanvasOverlay(
                     "Relay offline",
                     "Waiting for ChaosControl relay connection to reach " + targetNickname + ".",
@@ -888,6 +1146,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             boolean sent = ChaosRelayService.requestPeerStreamCertIfNeeded(this, targetDeviceId);
             if (!sent) {
                 certProvisioningInFlight = false;
+                settleRetryError("StreamCertUnavailable");
                 showCanvasOverlay(
                         "Stream certificate unavailable",
                         "Unable to send stream certificate request. Tap Retry to try again.",
@@ -929,6 +1188,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 streamingActive = false;
                 uiHandler.post(() -> {
                     if (!isFinishing() && !isDestroyed()) {
+                        settleRetryError("RelayOffline");
                         showCanvasOverlay(
                                 "Relay offline",
                                 "Cannot start mirror while disconnected. Tap Retry.",
@@ -938,12 +1198,16 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         }
                     }
                 });
+            } else if (retryAction.isInFlight()) {
+                uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+                uiHandler.postDelayed(streamStartTimeoutRunnable, STREAM_START_TIMEOUT_MS);
             }
         } catch (Throwable t) {
             streamingActive = false;
             Log.w(LOG_TAG, "Failed sending authenticated stream.start: " + t.getClass().getSimpleName());
             uiHandler.post(() -> {
                 if (!isFinishing() && !isDestroyed()) {
+                    settleRetryError(t.getClass().getSimpleName());
                     showCanvasOverlay(
                             "Stream start error",
                             "Failed starting E2EE stream (" + t.getClass().getSimpleName() + "). Tap Retry.",
@@ -1087,12 +1351,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     String reason = !certErrCode.isEmpty()
                             ? certErrCode
                             : (!certErr.isEmpty() ? certErr : "STREAM_CERT_REJECTED");
+                    String safeReason = CaliberAsyncAction.redactErrorCode(reason);
+                    settleRetryError(reason);
                     showCanvasOverlay(
                             "Stream certificate rejected",
-                            "Certificate provisioning failed (" + reason + "). Tap Retry.",
+                            "Certificate provisioning failed " + safeReason + ". Tap Retry.",
                             true);
                     if (statusBannerView != null) {
-                        statusBannerView.setText("Stream cert error: " + reason);
+                        statusBannerView.setText("Stream cert error " + safeReason);
                     }
                 }
             });
@@ -1176,6 +1442,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                                 uiHandler.post(() -> {
                                     if (!isFinishing() && !isDestroyed() && secureSurfaceEpoch.get() == frameEpoch) {
                                         e2eeErrorActive = false;
+                                        settleRetrySuccess();
                                         Bitmap prev = lastRenderedBitmap;
                                         lastRenderedBitmap = bmp;
                                         frameView.setImageBitmap(bmp);
@@ -1188,6 +1455,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                                         bmp.recycle();
                                     }
                                 });
+                            } else {
+                                showE2eeError("Stream frame decode failed.");
                             }
                         } catch (Throwable t) {
                             showE2eeError("Stream E2EE decrypt failed: " + t.getClass().getSimpleName());
@@ -1228,6 +1497,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
             if ("USER_TAKEOVER_EPOCH_REVOKED".equals(errCode)) {
                 e2eeErrorActive = false;
+                settleRetryError(errCode);
                 statusBannerView.setText("Control revoked by local user takeover (epoch " + generationEpoch + ").");
                 showCanvasOverlay(
                         "Control released",
@@ -1235,6 +1505,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         true);
             } else if ("SECURE_SURFACE_PROTECTED".equals(state)) {
                 e2eeErrorActive = false;
+                resetRetryActionQuietly();
+                hideMirrorToastBanner();
                 if (frameView != null) {
                     frameView.setImageBitmap(null);
                 }
@@ -1250,6 +1522,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 currentFps = 0;
             } else if ("IDLE_LINK_REST".equals(state)) {
                 e2eeErrorActive = false;
+                resetRetryActionQuietly();
                 statusBannerView.setText("Idle link rest (0 fps).");
                 if (lastRenderedBitmap == null) {
                     showCanvasOverlay(
@@ -1258,8 +1531,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                             true);
                 }
                 currentFps = 0;
-            } else if (!state.isEmpty() && !e2eeErrorActive) {
-                statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") - tap or drag to control.");
             } else if (!errCode.isEmpty()) {
                 if ("STREAM_CERT_EPOCH_REVOKED".equals(errCode)
                         || "STREAM_CERT_EXPIRED".equals(errCode)
@@ -1267,13 +1538,17 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         || "STREAM_CERT_HOST_MISMATCH".equals(errCode)) {
                     ChaosRelayService.clearStoredPeerStreamCert(this);
                 }
-                statusBannerView.setText("Stream error: " + errCode);
+                String safeErr = CaliberAsyncAction.redactErrorCode(errCode);
+                settleRetryError(errCode);
+                statusBannerView.setText("Stream error " + safeErr);
                 if (lastRenderedBitmap == null) {
                     showCanvasOverlay(
                             "Mirror unavailable",
-                            "Stream error: " + errCode + ". Tap Retry.",
+                            "Stream error " + safeErr + ". Tap Retry.",
                             true);
                 }
+            } else if (!state.isEmpty() && !e2eeErrorActive) {
+                statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") - tap or drag to control.");
             }
 
             String latLabel = latencyFromTimestamp ? (lastLatencyMs + "ms") : "--";
@@ -1378,6 +1653,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         stopReleaseBtn.setMinimumHeight(fittsMinPx);
         stopReleaseBtn.setBackground(btnBg);
         stopReleaseBtn.setTextColor(actionSpec.fgArgb);
+        styleMirrorToastBanner(p);
     }
 
     private boolean isReducedMotionEnabled() {
@@ -1411,6 +1687,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         Log.w(LOG_TAG, message);
         uiHandler.post(() -> {
             if (!isFinishing() && !isDestroyed()) {
+                settleRetryError("E2EEDecryptError");
                 if (statusBannerView != null) {
                     statusBannerView.setText(message);
                 }
