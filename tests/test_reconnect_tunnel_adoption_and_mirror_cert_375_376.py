@@ -1904,8 +1904,8 @@ public final class ProdCertInterop {
                     self.assertIn(other_enroll_sha, iso_pruned)
                     self.assertEqual(sum(1 for r in iso_pruned.values() if r["nickname"] == "op13"), 8)
 
-                    # 7b. Unbound SPKI + empty src_nickname (e.g. evicted/HTTP /stream/start) fails closed
-                    #     (NEVER falls back to primary_key when named devices exist!)
+                    # 7b. Unbound viewer (both with spki_sha and with empty spki_sha) + empty src_nickname
+                    #     fails closed (NEVER falls back to primary_key when named devices exist!)
                     bindings_path.write_text("{}", encoding="utf-8")
                     os.chmod(bindings_path, 0o600)
                     with daemon._state_lock:
@@ -1914,15 +1914,23 @@ public final class ProdCertInterop {
                             "subslot_device_id": "",
                             "src_nickname": "",
                         }
-                    self.assertNotIn(
-                        "OnePlus CPH2649",
-                        ws_client._resolve_viewer_e2ee_keys_sync(["OnePlus CPH2649"]),
-                    )
+                        daemon._mirror_viewer_meta["OnePlus NoSpki"] = {
+                            "spki_sha256": "",
+                            "subslot_device_id": "",
+                            "src_nickname": "",
+                        }
+                    unbound_res = ws_client._resolve_viewer_e2ee_keys_sync(["OnePlus CPH2649", "OnePlus NoSpki"])
+                    self.assertNotIn("OnePlus CPH2649", unbound_res)
+                    self.assertNotIn("OnePlus NoSpki", unbound_res)
 
-                    # 7c. Malformed binding records (>64 entries, primary w/ nick, named w/o enrolled spki,
-                    #     bool/negative bound_at_ms, non-hex64 key, >64KiB) all fail closed on load!
+                    # 7c. Malformed binding records (>64 entries, root array, non-bool is_primary, primary w/ nick,
+                    #     primary w/ invalid dev spki, named w/o enrolled spki, bool/negative bound_at_ms,
+                    #     non-hex64 key, >64KiB) all fail closed end-to-end via BOTH key resolution and cert issuance!
                     for bad_case, bad_raw in (
+                        ("json_root_array", "[]"),
+                        ("non_bool_is_primary", json.dumps({p1_spki_sha: {"nickname": "", "is_primary": "yes", "bound_at_ms": 1, "device_spki_sha256": p1_spki_sha}})),
                         ("primary_with_nick", json.dumps({p1_spki_sha: {"nickname": "op13", "is_primary": True, "bound_at_ms": 1, "device_spki_sha256": p1_spki_sha}})),
+                        ("primary_bad_dev_spki", json.dumps({p1_spki_sha: {"nickname": "", "is_primary": True, "bound_at_ms": 1, "device_spki_sha256": "not-hex64"}})),
                         ("named_missing_nick", json.dumps({op13_ks_sha: {"nickname": "", "is_primary": False, "bound_at_ms": 1, "device_spki_sha256": op13_enroll_sha}})),
                         ("named_missing_dev_spki", json.dumps({op13_ks_sha: {"nickname": "op13", "is_primary": False, "bound_at_ms": 1}})),
                         ("bool_bound_at", json.dumps({op13_ks_sha: {"nickname": "op13", "is_primary": False, "bound_at_ms": True, "device_spki_sha256": op13_enroll_sha}})),
@@ -1934,12 +1942,29 @@ public final class ProdCertInterop {
                         with self.subTest(malformed_binding=bad_case):
                             bindings_path.write_text(bad_raw, encoding="utf-8")
                             os.chmod(bindings_path, 0o600)
-                            loaded, ok_flag = cdd._load_stream_viewer_spki_bindings(secrets_dir)
-                            self.assertFalse(ok_flag, f"Expected fail-closed for {bad_case}")
-                            self.assertEqual(loaded, {})
+                            self.assertEqual(ws_client._resolve_viewer_e2ee_keys_sync(["valid-primary"]), {})
+                            bad_cert_res = ws_client._handle_stream_cert_request_sync(
+                                _build_signed_cert_request(
+                                    viewer_priv_pem=p1_priv,
+                                    viewer_spki_der=p1_pub,
+                                    e2ee_key=primary_key,
+                                    viewer_nick="phone-primary",
+                                    request_id=f"req-malformed-{bad_case}",
+                                )
+                            )
+                            self.assertFalse(bad_cert_res["ok"])
+                            self.assertEqual(bad_cert_res["error_code"], "STREAM_BINDING_STORE_UNSAFE")
+
+                    # Tampered is_primary=True with empty device_spki_sha256 while primary mobile IS enrolled fails closed!
+                    bindings_path.write_text(
+                        json.dumps({p1_spki_sha: {"nickname": "", "is_primary": True, "bound_at_ms": 1, "device_spki_sha256": ""}}),
+                        encoding="utf-8",
+                    )
+                    os.chmod(bindings_path, 0o600)
+                    self.assertNotIn("valid-primary", ws_client._resolve_viewer_e2ee_keys_sync(["valid-primary"]))
 
                     # 7d. View-only stream.start(request_control=False) & stream.stop with colliding
-                    #     viewer_device_id and different SPKI MUST be rejected (ERR_VIEWER_IDENTITY_CONFLICT)!
+                    #     viewer_device_id (both SPKI mismatch and empty-vs-SPKI) MUST be rejected!
                     start_ok_v = daemon.handle_mirror_command(
                         "stream.start",
                         {
@@ -1975,6 +2000,14 @@ public final class ProdCertInterop {
                     )
                     self.assertFalse(collide_stop["ok"])
                     self.assertEqual(collide_stop["error_code"], "ERR_VIEWER_IDENTITY_CONFLICT")
+                    # Empty SPKI stream.stop against SPKI-bound view-only session MUST also be rejected!
+                    empty_spki_stop = daemon.handle_mirror_command(
+                        "stream.stop",
+                        {"viewer_device_id": "ViewOnly CPH2649"},
+                        _verified_envelope=True,
+                    )
+                    self.assertFalse(empty_spki_stop["ok"])
+                    self.assertEqual(empty_spki_stop["error_code"], "ERR_VIEWER_IDENTITY_CONFLICT")
                     with daemon._state_lock:
                         self.assertEqual(daemon._mirror_viewer_meta["ViewOnly CPH2649"]["spki_sha256"], op13_ks_sha)
                         self.assertEqual(daemon._mirror_viewer_meta["ViewOnly CPH2649"]["src_nickname"], "op13")
@@ -1988,7 +2021,82 @@ public final class ProdCertInterop {
                     )
                     self.assertTrue(ok_stop_v["ok"], ok_stop_v)
 
-                    # 7e. Revoking "op13" and re-registering a NEW device with nickname "op13" MUST invalidate
+                    # Existing empty-SPKI viewer session also rejects colliding non-empty SPKI stream.start!
+                    start_env_v = daemon.handle_mirror_command(
+                        "stream.start",
+                        {
+                            "viewer_device_id": "EnvOnly Viewer",
+                            "requested_fps": 30,
+                            "request_control": False,
+                        },
+                        _verified_envelope=True,
+                    )
+                    self.assertTrue(start_env_v["ok"], start_env_v)
+                    collide_env_v = daemon.handle_mirror_command(
+                        "stream.start",
+                        {
+                            "viewer_device_id": "EnvOnly Viewer",
+                            "requested_fps": 30,
+                            "request_control": False,
+                            "_verified_viewer_spki_sha256": op13_ks_sha,
+                            "src_nickname": "op13",
+                        },
+                        _verified_envelope=True,
+                    )
+                    self.assertFalse(collide_env_v["ok"])
+                    self.assertEqual(collide_env_v["error_code"], "ERR_VIEWER_IDENTITY_CONFLICT")
+                    daemon.handle_mirror_command("stream.stop", {"viewer_device_id": "EnvOnly Viewer"}, _verified_envelope=True)
+
+                    # 7e. Revoking primary mobile invalidates primary binding + cert issuance;
+                    #     re-enrolling primary with a NEW SPKI keeps old primary Keystore SPKI binding invalid!
+                    p1_ks_priv, p1_ks_pub = cc.generate_p256_keypair()
+                    p1_ks_sha = hashlib.sha256(p1_ks_pub).hexdigest()
+                    cdd._save_stream_viewer_spki_bindings(
+                        secrets_dir,
+                        {
+                            p1_ks_sha: {
+                                "nickname": "",
+                                "is_primary": True,
+                                "bound_at_ms": int(time.time() * 1000),
+                                "device_spki_sha256": p1_spki_sha,
+                            }
+                        },
+                    )
+                    with daemon._state_lock:
+                        daemon._mirror_viewer_meta["PrimaryKS"] = {
+                            "spki_sha256": p1_ks_sha,
+                            "subslot_device_id": "",
+                            "src_nickname": "phone-primary",
+                        }
+                    self.assertEqual(
+                        ws_client._resolve_viewer_e2ee_keys_sync(["PrimaryKS"]).get("PrimaryKS"),
+                        primary_key,
+                    )
+                    reg.reload()
+                    reg.revoke_device("phone-primary")
+                    self.assertNotIn("PrimaryKS", ws_client._resolve_viewer_e2ee_keys_sync(["PrimaryKS"]))
+                    rev_prim_cert = ws_client._handle_stream_cert_request_sync(
+                        _build_signed_cert_request(
+                            viewer_priv_pem=p1_ks_priv,
+                            viewer_spki_der=p1_ks_pub,
+                            e2ee_key=primary_key,
+                            viewer_nick="phone-primary",
+                            request_id="req-rev-prim",
+                        )
+                    )
+                    self.assertFalse(rev_prim_cert["ok"])
+                    self.assertEqual(rev_prim_cert["error_code"], "STREAM_CERT_REVOKED")
+                    # Re-enroll primary with new hardware SPKI -> old p1_ks_sha binding MUST stay rejected!
+                    _, p1_new_pub = cc.generate_p256_keypair()
+                    reg.enroll_device(
+                        nickname="phone-primary",
+                        slot="mobile",
+                        platform="android",
+                        device_spki_b64=base64.b64encode(p1_new_pub).decode("ascii"),
+                    )
+                    self.assertNotIn("PrimaryKS", ws_client._resolve_viewer_e2ee_keys_sync(["PrimaryKS"]))
+
+                    # 7f. Revoking "op13" and re-registering a NEW device with nickname "op13" MUST invalidate
                     #     the pre-revocation Keystore SPKI binding (device_spki_sha256 mismatch)!
                     cdd._save_stream_viewer_spki_bindings(
                         secrets_dir,
@@ -2072,8 +2180,8 @@ public final class ProdCertInterop {
                         self.assertEqual(ws_client._resolve_viewer_e2ee_keys_sync(["valid-primary"]), {})
                         sym_cert_res = ws_client._handle_stream_cert_request_sync(
                             _build_signed_cert_request(
-                                viewer_priv_pem=p1_priv,
-                                viewer_spki_der=p1_pub,
+                                viewer_priv_pem=p1_ks_priv,
+                                viewer_spki_der=p1_ks_pub,
                                 e2ee_key=primary_key,
                                 viewer_nick="phone-primary",
                                 request_id="req-sym-store",

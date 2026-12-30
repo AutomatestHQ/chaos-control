@@ -144,8 +144,8 @@ def _load_named_mobile_e2ee_catalog(
     ambiguous_idents: set[str] = set()
     raw_data = getattr(registry, "_data", None)
     named = raw_data.get("named_devices") if isinstance(raw_data, dict) else None
-    if not isinstance(named, dict) or not named:
-        return active_keys, all_named_idents, ident_to_nick, nick_to_key, nick_to_enrolled_spki
+    if not isinstance(named, dict):
+        named = {}
 
     revoked_spkis = {str(x).strip().lower() for x in getattr(registry, "revoked_spkis", ()) if str(x).strip()}
     expected_oh = str(owner_hash or "").strip().lower()
@@ -230,6 +230,31 @@ def _load_named_mobile_e2ee_catalog(
                 active_keys[ident] = dev_key
                 ident_to_nick[ident] = nick
 
+    active_primary = registry.get_active_device("mobile")
+    active_primary_nick = str((active_primary or {}).get("nickname") or "").strip().lower()
+    raw_history = raw_data.get("history") if isinstance(raw_data, dict) else None
+    if isinstance(raw_history, list):
+        for h in raw_history:
+            if not isinstance(h, dict):
+                continue
+            if str(h.get("slot") or "").strip().lower() != "mobile":
+                continue
+            if str(h.get("event") or "").strip().lower() not in ("revoked", "rotated_out"):
+                continue
+            h_spki = str(h.get("spki_sha256") or "").strip().lower()
+            if _HEX64_RE.fullmatch(h_spki):
+                all_named_idents.add(f"spki:{h_spki}")
+            h_nick = str(h.get("nickname") or "").strip().lower()
+            if h_nick and h_nick != active_primary_nick:
+                for raw_val in (
+                    h_nick,
+                    f"slot:mobile:{h_nick}",
+                    f"mobile:{h_nick}",
+                    str(h.get("subslot_device_id") or ""),
+                ):
+                    for tok in _normalize_mobile_viewer_aliases(raw_val):
+                        all_named_idents.add(tok)
+
     return active_keys, all_named_idents, ident_to_nick, nick_to_key, nick_to_enrolled_spki
 
 
@@ -250,27 +275,44 @@ def _load_named_mobile_e2ee_keys(
     return active_keys, all_named_idents
 
 
-def _extract_primary_mobile_identity(registry: DeviceRegistry) -> tuple[set[str], str]:
-    """Return (primary_mobile_idents, enrolled_spki_sha256) for the active non-revoked primary mobile device."""
-    active_primary = registry.get_active_device("mobile")
-    if not isinstance(active_primary, dict):
-        return set(), ""
+def _extract_primary_mobile_identity(registry: DeviceRegistry) -> tuple[set[str], str, bool]:
+    """Return (primary_mobile_idents, enrolled_spki_sha256, primary_revoked) for the primary mobile slot.
+
+    - primary_revoked=False, enrolled_spki="" when no primary mobile was ever enrolled.
+    - primary_revoked=True, enrolled_spki="" when primary mobile was enrolled and revoked/inactive.
+    - primary_revoked=False, enrolled_spki=<64-hex> when primary mobile is active and non-revoked.
+    """
+    raw_data = getattr(registry, "_data", None)
+    slots = raw_data.get("slots") if isinstance(raw_data, dict) else None
+    raw_mobile = slots.get("mobile") if isinstance(slots, dict) else None
+    if raw_mobile is None:
+        raw_history = raw_data.get("history") if isinstance(raw_data, dict) else None
+        had_mobile_revocation = isinstance(raw_history, list) and any(
+            isinstance(h, dict)
+            and str(h.get("slot") or "").strip().lower() == "mobile"
+            and str(h.get("event") or "").strip().lower() in ("revoked", "rotated_out")
+            for h in raw_history
+        )
+        return set(), "", had_mobile_revocation
+    if not isinstance(raw_mobile, dict):
+        return set(), "", True
     revoked_spkis = {str(x).strip().lower() for x in getattr(registry, "revoked_spkis", ()) if str(x).strip()}
-    raw_spki = str(active_primary.get("spki_sha256") or "").strip().lower()
-    if not _HEX64_RE.fullmatch(raw_spki) or raw_spki in revoked_spkis:
-        return set(), ""
+    status = str(raw_mobile.get("status") or "").strip().lower()
+    raw_spki = str(raw_mobile.get("spki_sha256") or "").strip().lower()
+    if status != "active" or not _HEX64_RE.fullmatch(raw_spki) or raw_spki in revoked_spkis:
+        return set(), "", True
     idents: set[str] = {f"spki:{raw_spki}"}
-    nick = str(active_primary.get("nickname") or "").strip().lower()
+    nick = str(raw_mobile.get("nickname") or "").strip().lower()
     for raw_val in (
         nick,
         f"slot:mobile:{nick}" if nick else "",
         f"mobile:{nick}" if nick else "",
-        str(active_primary.get("device_id") or ""),
-        str(active_primary.get("subslot_device_id") or ""),
+        str(raw_mobile.get("device_id") or ""),
+        str(raw_mobile.get("subslot_device_id") or ""),
     ):
         for tok in _normalize_mobile_viewer_aliases(raw_val):
             idents.add(tok)
-    return idents, raw_spki
+    return idents, raw_spki, False
 
 
 def _load_stream_viewer_spki_bindings(secrets_dir: Path) -> tuple[dict[str, dict[str, Any]], bool]:
@@ -1599,7 +1641,7 @@ class DesktopRelayWsClient:
                 owner_hash=owner_hash,
                 primary_key=primary_key,
             )
-            _primary_idents, primary_enrolled_spki = _extract_primary_mobile_identity(self.daemon.registry)
+            _primary_idents, primary_enrolled_spki, primary_revoked = _extract_primary_mobile_identity(self.daemon.registry)
 
         raw_priv = _read_private_secret_file(self.daemon.secrets_dir / "owner_signing_key.pem", limit=16_384)
         if raw_priv is None:
@@ -1801,6 +1843,13 @@ class DesktopRelayWsClient:
                     "error": "Named mobile device is revoked, inactive, or missing valid isolated pairing vault",
                 }
         else:
+            if primary_revoked:
+                return {
+                    "ok": False,
+                    "request_id": req_id,
+                    "error_code": "STREAM_CERT_REVOKED",
+                    "error": "Primary mobile device is revoked or inactive in registry.json",
+                }
             selected_key = primary_key
             bound_enrolled_spki = primary_enrolled_spki
             is_primary = True
@@ -1911,7 +1960,7 @@ class DesktopRelayWsClient:
                 owner_hash=owner_hash,
                 primary_key=primary_key,
             )
-            primary_idents, primary_enrolled_spki = _extract_primary_mobile_identity(self.daemon.registry)
+            primary_idents, primary_enrolled_spki, primary_revoked = _extract_primary_mobile_identity(self.daemon.registry)
             spki_bindings, bindings_ok = _load_stream_viewer_spki_bindings(self.daemon.secrets_dir)
             if bindings_ok:
                 self.daemon._stream_viewer_spki_bindings = dict(spki_bindings)
@@ -1980,12 +2029,12 @@ class DesktopRelayWsClient:
                     if bound_key is not None:
                         resolved[viewer] = bound_key
                 else:
-                    if token_hit_any_named or is_secondary_prefix:
+                    if token_hit_any_named or is_secondary_prefix or primary_revoked:
                         continue
-                    if bound_dev_spki and (
-                        not primary_enrolled_spki
-                        or not hmac.compare_digest(bound_dev_spki, primary_enrolled_spki)
-                    ):
+                    if primary_enrolled_spki:
+                        if not bound_dev_spki or not hmac.compare_digest(bound_dev_spki, primary_enrolled_spki):
+                            continue
+                    elif bound_dev_spki:
                         continue
                     resolved[viewer] = primary_key
             elif token_hit_any_named or is_secondary_prefix:
@@ -1994,7 +2043,9 @@ class DesktopRelayWsClient:
                     nk = nick_to_key.get(only_nick)
                     if nk is not None:
                         resolved[viewer] = nk
-            elif all_named_idents and spki_sha and not any(tok in primary_idents for tok in tokens):
+            elif primary_revoked:
+                continue
+            elif all_named_idents and not any(tok in primary_idents for tok in tokens):
                 continue
             else:
                 resolved[viewer] = primary_key
@@ -2050,7 +2101,7 @@ class DesktopRelayWsClient:
                 if isinstance(task_dict, dict):
                     dispatch_msg.update(task_dict)
                     dispatch_msg.pop("_verified_viewer_spki_sha256", None)
-                    for relay_hdr in ("src_nickname", "src_subslot_device_id"):
+                    for relay_hdr in ("src_nickname", "src_subslot_device_id", "subslot_device_id"):
                         if relay_hdr in msg:
                             dispatch_msg[relay_hdr] = msg[relay_hdr]
                         else:
@@ -3381,7 +3432,9 @@ class StandaloneDesktopDaemon:
                 if viewer in self._mirror_viewers:
                     existing_meta = self._mirror_viewer_meta.get(viewer) or {}
                     existing_spki = str(existing_meta.get("spki_sha256") or "").strip().lower()
-                    if existing_spki and (not clean_vspki or not hmac.compare_digest(existing_spki, clean_vspki)):
+                    if (existing_spki or clean_vspki) and not (
+                        existing_spki and clean_vspki and hmac.compare_digest(existing_spki, clean_vspki)
+                    ):
                         return {
                             "ok": False,
                             "cmd": cmd,
@@ -3447,7 +3500,7 @@ class StandaloneDesktopDaemon:
                             }
                     existing_meta = self._mirror_viewer_meta.get(viewer) or {}
                     existing_spki = str(existing_meta.get("spki_sha256") or "").strip().lower()
-                    if existing_spki and caller_spki and not hmac.compare_digest(caller_spki, existing_spki):
+                    if existing_spki and (not caller_spki or not hmac.compare_digest(caller_spki, existing_spki)):
                         return {
                             "ok": False,
                             "cmd": cmd,

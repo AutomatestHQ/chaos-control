@@ -999,6 +999,34 @@ class TestRelayEndpointsCalVerAndPeerStreamCert(unittest.IsolatedAsyncioTestCase
         self.assertNotIn("src_subslot_device_id", frames[2])
         self.assertNotIn("subslot_device_id", frames[2])
 
+        # 4. Unregistered writer on stream.cert_request strips spoofed fields and does NOT leak stale ws_nickname
+        unreg_cert_res = await relay._handle_ws_stream_cert_message(
+            self.state,
+            http_w,  # type: ignore[arg-type]
+            "mobile",
+            {
+                "type": "stream.cert_request",
+                "request_id": "req-unreg-1",
+                "viewer_nickname": "OnePlus CPH2649",
+                "viewer_device_spki_b64": "AAAA",
+                "nonce": "0123456789abcdef0123456789abcdef",
+                "ts_ms": self.state.now_ms(),
+                "pop_sig_b64": "BBBB",
+                "auth_mac_hex": "b" * 64,
+                "host_device_id": self.host_id,
+                "src_nickname": "op13",
+                "src_subslot_device_id": "spoofed-subslot",
+            },
+            authed_device_id=self.viewer_id,
+            ws_nickname="stale-evicted-nick",
+        )
+        self.assertIsNone(unreg_cert_res)
+        frames = host_w.decoded_json_frames()
+        self.assertEqual(len(frames), 4)
+        self.assertEqual(frames[3]["type"], "stream.cert_request")
+        self.assertNotIn("src_nickname", frames[3])
+        self.assertNotIn("src_subslot_device_id", frames[3])
+
 
 if __name__ == "__main__":
     unittest.main()

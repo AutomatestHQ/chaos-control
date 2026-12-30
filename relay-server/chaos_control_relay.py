@@ -9080,7 +9080,11 @@ async def _handle_ws_stream_message(
         await state.save_devices_state_async()
         target_w = state.resolve_writer_for_device(host_id)
         if (was_viewer or is_takeover) and target_w is not None and target_w is not sender_writer:
-            await _safe_send_ws_json(state, target_w, {**msg, "src_device_id": viewer_id, "viewer_device_id": viewer_id, "dst_device_id": host_id})
+            fwd_stop = {**msg, "src_device_id": viewer_id, "viewer_device_id": viewer_id, "dst_device_id": host_id}
+            fwd_stop.pop("src_nickname", None)
+            fwd_stop.pop("src_subslot_device_id", None)
+            fwd_stop.pop("subslot_device_id", None)
+            await _safe_send_ws_json(state, target_w, fwd_stop)
         return {"type": "stream.status", "ok": True, **dict(sess)}
 
     if mtype == "stream.input":
@@ -9123,11 +9127,11 @@ async def _handle_ws_stream_message(
         target_w = state.resolve_writer_for_device(host_id)
         routed = False
         if target_w is not None and target_w is not sender_writer:
-            routed = await _safe_send_ws_json(
-                state,
-                target_w,
-                {**msg, "src_device_id": sender_id, "sender_device_id": sender_id, "dst_device_id": host_id, "host_device_id": host_id},
-            )
+            fwd_in = {**msg, "src_device_id": sender_id, "sender_device_id": sender_id, "dst_device_id": host_id, "host_device_id": host_id}
+            fwd_in.pop("src_nickname", None)
+            fwd_in.pop("src_subslot_device_id", None)
+            fwd_in.pop("subslot_device_id", None)
+            routed = await _safe_send_ws_json(state, target_w, fwd_in)
         return {
             "type": "stream.status",
             "ok": True,
