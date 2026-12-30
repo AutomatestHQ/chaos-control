@@ -480,6 +480,11 @@ class KernelSandboxRunner(SandboxProfileRunner):
         if self.egress_enabled and self.proxy_socket is not None:
             sock_dir = str(self.proxy_socket.parent)
             argv += ["--ro-bind", sock_dir, self._to_virtual_path(sock_dir)]
+            # Keep bridge helper visible even if the repo/worktree lives under /tmp (--tmpfs /tmp).
+            if _inside(BRIDGE_SCRIPT, (Path("/tmp"),)):
+                bridge_str = str(BRIDGE_SCRIPT)
+                if os.path.isfile(bridge_str) and not os.path.islink(bridge_str):
+                    argv += ["--ro-bind", bridge_str, self._to_virtual_path(bridge_str)]
         for carve in self.carveouts():
             argv += ["--ro-bind", str(carve), self._to_virtual_path(carve)]
         existing_masks = self.deny_masks()
@@ -555,3 +560,63 @@ def _hud_call(name: str) -> None:
 
 def kernel_sandbox_available(which: Callable[[str], str | None] = shutil.which) -> bool:
     return bool(which("bwrap")) and bool(which("prlimit")) and _platform.system() == "Linux"
+
+
+def build_airgapped_workshop_profile(
+    allowed_roots: Sequence[str | os.PathLike[str]],
+    *,
+    manifest: dict[str, Any],
+    trace_file_path: str | None = None,
+    home: str | os.PathLike[str] | None = None,
+    extra_deny_paths: Iterable[str | os.PathLike[str]] = (),
+    driver_available: bool | None = None,
+) -> dict[str, Any]:
+    """Wave OVM (#361) + FAG (#362) air-gapped bwrap workshop & eval pre-admission builder.
+
+    Fails closed before spawning any bwrap worker when trace ingest is a symlink/oversized,
+    the workshop manifest violates DAG/network/scratch invariants, or eval sandbox config
+    requests privileged/networked/non-loopback/plain-subprocess fallback execution.
+    """
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from core import eval_sandbox_and_trajectory_guard as _fag
+    from core import trace_workshop_sandbox_and_alias_guard as _ovm
+
+    trace_info: dict[str, Any] | None = None
+    if trace_file_path is not None:
+        trace_info = _ovm.validate_trace_ingest_file(trace_file_path)
+    _ovm.validate_airgapped_workshop_package(manifest)
+
+    eff_driver_available = kernel_sandbox_available() if driver_available is None else (driver_available is True)
+    eval_cfg = _fag.SandboxConfig(
+        driver=str(manifest.get("sandbox_driver", "bwrap")),
+        driver_available=eff_driver_available,
+        privileged=manifest.get("privileged", False) is not False,
+        network_enabled=manifest.get("network_egress", False) is not False,
+        bind_host=str(manifest.get("bind_host", "127.0.0.1")),
+        allow_plain_subprocess_fallback=manifest.get("allow_plain_subprocess_fallback", False) is not False,
+        hide_inputs=manifest.get("hide_inputs", True) is True,
+        hide_outputs=manifest.get("hide_outputs", True) is True,
+        pii_redaction=manifest.get("pii_redaction", True) is True,
+    )
+    ok_eval, eval_violations = _fag.validate_eval_sandbox(eval_cfg)
+    if not ok_eval:
+        raise SandboxError(SANDBOX_UNAVAILABLE, f"Eval sandbox guard rejected: {', '.join(eval_violations)}")
+
+    runner = KernelSandboxRunner(
+        allowed_roots,
+        network=False,
+        allowed_domains=(),
+        home=home,
+        extra_deny_paths=extra_deny_paths,
+        rlimits=dict(DEFAULT_RLIMITS),
+    )
+    return {
+        "ok": True,
+        "profile": "airgapped_workshop_bwrap",
+        "runner": runner,
+        "trace_ingest": trace_info,
+        "unshare_net": True,
+        "max_approvals": _ovm.MAX_APPROVALS,
+    }

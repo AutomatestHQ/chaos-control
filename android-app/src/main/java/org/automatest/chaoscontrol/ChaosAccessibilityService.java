@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
 import android.util.Base64;
+import android.util.Log;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -47,6 +48,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *   - Enforces ChaosConfigStore.allowMainDisplay() and OwnerPolicy across ALL visible windows.
  */
 public final class ChaosAccessibilityService extends AccessibilityService {
+    private static final String TAG = "ChaosA11yService";
     private static final int MAX_TREE_SCAN = 4500;
     private static final int MAX_TREE_DEPTH = 75;
     private static final int MAX_CLICKABLE_ANCESTOR_DEPTH = 12;
@@ -143,7 +145,8 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             }
             Display d = dm.getDisplay(Display.DEFAULT_DISPLAY);
             return d == null ? -1 : d.getState();
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.w(TAG, "queryDefaultDisplayState failed: " + t.getClass().getSimpleName());
             return -1;
         }
     }
@@ -342,9 +345,15 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                     }
                     break;
 
-                default:
-                    resp = errJson("A11Y_UNSUPPORTED_CMD", "Unsupported command in accessibility fallback: " + cmd);
+                default: {
+                    String hint = MobileCommandHints.mobileCommandHint(cmd);
+                    String detail = "Unsupported command in accessibility fallback: " + cmd;
+                    if (!hint.isEmpty()) {
+                        detail = detail + " Hint: " + hint;
+                    }
+                    resp = errJson("A11Y_UNSUPPORTED_CMD", detail);
                     break;
+                }
             }
             return isForeground
                     ? attachWakeDiagnostic(resp, Display.DEFAULT_DISPLAY, queryDefaultDisplayState(), surface)
@@ -359,6 +368,7 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             List<AccessibilityWindowInfo> list = getWindows();
             return list == null ? new ArrayList<>() : list;
         } catch (Throwable t) {
+            Log.w(TAG, "safeGetWindows failed: " + t.getClass().getSimpleName());
             return new ArrayList<>();
         }
     }
@@ -821,15 +831,28 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         takeScreenshot(Display.DEFAULT_DISPLAY, SCREENSHOT_EXEC, new TakeScreenshotCallback() {
             @Override
             public void onSuccess(ScreenshotResult screenshot) {
+                Bitmap hw = null;
                 try {
-                    Bitmap hw = Bitmap.wrapHardwareBuffer(screenshot.getHardwareBuffer(), screenshot.getColorSpace());
+                    hw = Bitmap.wrapHardwareBuffer(screenshot.getHardwareBuffer(), screenshot.getColorSpace());
                     if (hw != null) {
                         bmpRef.set(hw.copy(Bitmap.Config.ARGB_8888, false));
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "takeScreenshot hardware buffer copy failed: " + t.getClass().getSimpleName());
+                    Bitmap leaked = bmpRef.getAndSet(null);
+                    if (leaked != null && !leaked.isRecycled()) {
+                        leaked.recycle();
+                    }
+                    errRef.compareAndSet(0, -1);
+                } finally {
+                    if (hw != null && !hw.isRecycled()) {
                         hw.recycle();
                     }
-                    screenshot.getHardwareBuffer().close();
-                } catch (Throwable ignored) {
-                } finally {
+                    try {
+                        screenshot.getHardwareBuffer().close();
+                    } catch (Throwable closeErr) {
+                        Log.w(TAG, "takeScreenshot HardwareBuffer close failed: " + closeErr.getClass().getSimpleName());
+                    }
                     latch.countDown();
                 }
             }

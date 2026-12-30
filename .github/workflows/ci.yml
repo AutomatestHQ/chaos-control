@@ -424,8 +424,8 @@ jobs:
   hud-proof-macos:
     name: macOS 14+ ScreenCaptureKit HUD-Exclusion Proof (#163)
     needs: unittest
-    runs-on: macos-latest
-    timeout-minutes: 10
+    runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -487,7 +487,7 @@ jobs:
     name: iOS macOS-15 Simulator SwiftUI Contract Proof (#293)
     needs: unittest
     runs-on: macos-15
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -502,5 +502,6 @@ jobs:
             -sdk "$SDK_PATH" \
             -target arm64-apple-ios17.0-simulator \
             ios-companion-app/ChaosControlIOS/UI/Caliber/CaliberControlKit.swift \
-            ios-companion-app/ChaosControlIOS/Transport/ChaosTransportPersistenceContract.swift
-          echo "[PASS] iOS Simulator SDK SwiftUI typecheck passed (CaliberControlKit.swift + ChaosTransportPersistenceContract.swift)."
+            ios-companion-app/ChaosControlIOS/Transport/ChaosTransportPersistenceContract.swift \
+            ios-companion-app/ChaosControlIOS/Bridge/ChaosCompanionBridgeContract.swift
+          echo "[PASS] iOS Simulator SDK SwiftUI typecheck passed (CaliberControlKit.swift + ChaosTransportPersistenceContract.swift + ChaosCompanionBridgeContract.swift)."

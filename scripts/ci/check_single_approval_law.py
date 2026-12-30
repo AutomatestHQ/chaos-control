@@ -174,6 +174,13 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/desktop_stream_backend.py",
     "desktop-agent/desktop_companion_ui.py",
     "core/multi_transport_failover.py",
+    "core/byte_cap_media_and_clipboard_guard.py",
+    "core/vr_cinema_intent_and_gpu_offload_guard.py",
+    "core/mobile_back_gesture_and_diagnostics_contract.py",
+    "core/strata_runtime_canary_and_failover_guard.py",
+    "core/trace_workshop_sandbox_and_alias_guard.py",
+    "core/eval_sandbox_and_trajectory_guard.py",
+    "core/agent_done_receipt_and_lease_tamper_guard.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"
