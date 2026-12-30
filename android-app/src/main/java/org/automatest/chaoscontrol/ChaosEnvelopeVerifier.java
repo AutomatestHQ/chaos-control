@@ -573,15 +573,13 @@ public final class ChaosEnvelopeVerifier {
                 : (SealedConfig.DEVICE_NICKNAME == null ? "" : SealedConfig.DEVICE_NICKNAME.trim().toLowerCase(Locale.ROOT));
         boolean outerTargetPresent = false;
         String outerTargetNick = "";
-        if (envelope.has("target_nickname")) {
+        if (envelope.has("target_nickname") && !envelope.isNull("target_nickname")) {
             outerTargetNick = envelope.optString("target_nickname", "").trim().toLowerCase(Locale.ROOT);
-            if (!"null".equals(outerTargetNick)) {
-                outerTargetPresent = true;
-                if (outerTargetNick.isEmpty()
-                        || effectiveExpectedNick.isEmpty()
-                        || !constantTimeEqualsAscii(effectiveExpectedNick, outerTargetNick)) {
-                    throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 envelope target_nickname mismatch");
-                }
+            outerTargetPresent = true;
+            if (outerTargetNick.isEmpty()
+                    || effectiveExpectedNick.isEmpty()
+                    || !constantTimeEqualsAscii(effectiveExpectedNick, outerTargetNick)) {
+                throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 envelope target_nickname mismatch");
             }
         }
 
@@ -656,18 +654,16 @@ public final class ChaosEnvelopeVerifier {
             }
 
             boolean innerTargetPresent = false;
-            if (taskObj.has("target_nickname")) {
+            if (taskObj.has("target_nickname") && !taskObj.isNull("target_nickname")) {
                 String innerTargetNick = taskObj.optString("target_nickname", "").trim().toLowerCase(Locale.ROOT);
-                if (!"null".equals(innerTargetNick)) {
-                    innerTargetPresent = true;
-                    if (innerTargetNick.isEmpty()
-                            || effectiveExpectedNick.isEmpty()
-                            || !constantTimeEqualsAscii(effectiveExpectedNick, innerTargetNick)) {
-                        throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 inner target_nickname mismatch");
-                    }
-                    if (outerTargetPresent && !constantTimeEqualsAscii(outerTargetNick, innerTargetNick)) {
-                        throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 outer/inner target_nickname mismatch");
-                    }
+                innerTargetPresent = true;
+                if (innerTargetNick.isEmpty()
+                        || effectiveExpectedNick.isEmpty()
+                        || !constantTimeEqualsAscii(effectiveExpectedNick, innerTargetNick)) {
+                    throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 inner target_nickname mismatch");
+                }
+                if (outerTargetPresent && !constantTimeEqualsAscii(outerTargetNick, innerTargetNick)) {
+                    throw new SecurityException("TARGET_DEVICE_MISMATCH: v2 outer/inner target_nickname mismatch");
                 }
             }
             if (outerTargetPresent && !innerTargetPresent) {

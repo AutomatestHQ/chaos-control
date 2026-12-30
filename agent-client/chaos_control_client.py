@@ -160,13 +160,23 @@ def _load_transport_candidates(vault_path: str | None, *, primary_url: str = "")
                 payload = decode_ccb1_beacon(beacon, e2ee_master_key=key_bytes, owner_hash=owner_hash)
                 by_kind = {c.kind: c for c in candidates}
                 for bc in payload.transports:
+                    existing = by_kind.get(bc.kind)
+                    if existing is not None and existing.spki_pin_sha256 and not bc.spki_pin_sha256:
+                        bc = TransportCandidate(
+                            kind=bc.kind,
+                            ws_url=bc.ws_url,
+                            http_url=bc.http_url,
+                            spki_pin_sha256=existing.spki_pin_sha256,
+                            priority=bc.priority,
+                        )
                     by_kind[bc.kind] = bc
                 candidates = sorted(
                     by_kind.values(),
                     key=lambda c: (c.priority, {"relay": 0, "tunnel": 1, "lan": 2}.get(c.kind, 99)),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                err_code = getattr(exc, "code", type(exc).__name__)
+                _LAST_TRANSPORT_STATUS["last_transport_error"] = f"CCB1_DECODE_SKIPPED:{err_code}"
     return tuple(candidates)
 
 
@@ -248,27 +258,37 @@ class _PreSendTransportError(OSError):
 
 def _extract_cert_spki_sha256_der(cert_der: bytes) -> str:
     """Pure-stdlib DER TLV parser extracting SubjectPublicKeyInfo SHA-256 hex from X.509 cert."""
-    def _read_tlv(buf: bytes, pos: int) -> tuple[int, int, int, int]:
+    def _read_tlv(buf: bytes, pos: int, limit: int) -> tuple[int, int, int, int]:
+        if pos < 0 or pos + 2 > limit:
+            raise ssl.SSLError("Malformed DER certificate: truncated TLV header")
         tag = buf[pos]
         pos += 1
         length = buf[pos]
         pos += 1
+        if length == 0x80:
+            raise ssl.SSLError("Malformed DER certificate: indefinite length forbidden")
         if length & 0x80:
             n_bytes = length & 0x7F
+            if n_bytes == 0 or n_bytes > 4 or pos + n_bytes > limit:
+                raise ssl.SSLError("Malformed DER certificate: invalid length octet count")
             length = int.from_bytes(buf[pos : pos + n_bytes], "big")
             pos += n_bytes
-        return tag, pos, pos + length, pos + length
+        end = pos + length
+        if end > limit:
+            raise ssl.SSLError("Malformed DER certificate: TLV exceeds bounds")
+        return tag, pos, end, end
 
-    _, cert_val, _, _ = _read_tlv(cert_der, 0)
-    _, tbs_val, _, _ = _read_tlv(cert_der, cert_val)
+    buf_len = len(cert_der)
+    _, cert_val, cert_end, _ = _read_tlv(cert_der, 0, buf_len)
+    _, tbs_val, tbs_end, _ = _read_tlv(cert_der, cert_val, cert_end)
     cur = tbs_val
-    tag, _, _, nxt = _read_tlv(cert_der, cur)
+    tag, _, _, nxt = _read_tlv(cert_der, cur, tbs_end)
     if tag == 0xA0:  # optional version [0]
         cur = nxt
     for _ in range(5):  # serial, sigAlg, issuer, validity, subject
-        _, _, _, cur = _read_tlv(cert_der, cur)
+        _, _, _, cur = _read_tlv(cert_der, cur, tbs_end)
     spki_start = cur
-    _, _, spki_end, _ = _read_tlv(cert_der, spki_start)
+    _, _, spki_end, _ = _read_tlv(cert_der, spki_start, tbs_end)
     return hashlib.sha256(cert_der[spki_start:spki_end]).hexdigest()
 
 
@@ -380,10 +400,22 @@ def _http_json(
     if not ordered:
         return _http_json_single(method, url, secret, payload=payload, ca_file=ca_file, timeout=timeout)
 
-    is_non_idempotent_mut = (
-        method.upper() == "POST"
-        and isinstance(payload, dict)
-        and _cc.is_mutating_step(payload)
+    req_path = (parsed.path or "/").rstrip("/")
+    req_phase = str(payload.get("phase") or "").strip().upper() if isinstance(payload, dict) else ""
+    has_blind_envelope = isinstance(payload, dict) and (
+        "chaos_envelope_v2" in payload
+        or "chaos_envelope_v3" in payload
+        or payload.get("v") in (2, 3)
+        or (isinstance(payload.get("envelope"), dict) and payload["envelope"].get("v") in (2, 3))
+    )
+    is_batch_bundle = isinstance(payload, dict) and (
+        req_path.endswith("/batch")
+        or any(k in payload for k in ("steps", "item_groups", "waves"))
+    )
+    is_non_idempotent_mut = method.upper() == "POST" and (
+        has_blind_envelope
+        or (is_batch_bundle and req_phase != "INVESTIGATE")
+        or (isinstance(payload, dict) and _cc.is_mutating_step(payload))
     )
     last_exc: BaseException | None = None
     for cand in ordered:

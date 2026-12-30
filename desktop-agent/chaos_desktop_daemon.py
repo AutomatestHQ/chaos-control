@@ -581,6 +581,15 @@ def resolve_desktop_transport_candidates(
             )
             by_kind: dict[str, TransportCandidate] = {c.kind: c for c in candidates}
             for bc in payload.transports:
+                existing = by_kind.get(bc.kind)
+                if existing is not None and existing.spki_pin_sha256 and not bc.spki_pin_sha256:
+                    bc = TransportCandidate(
+                        kind=bc.kind,
+                        ws_url=bc.ws_url,
+                        http_url=bc.http_url,
+                        spki_pin_sha256=existing.spki_pin_sha256,
+                        priority=bc.priority,
+                    )
                 by_kind[bc.kind] = bc
             candidates = sorted(
                 by_kind.values(),

@@ -388,7 +388,11 @@ class MultiMobileConcurrent356Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hz_code, 200)
         self.assertTrue(hz["phone_connected"])
         self.assertEqual(hz["mobile_count"], 2)
-        self.assertEqual(hz["mobile_nicknames"], ["oneplus13", "phone"])
+        self.assertNotIn("mobile_nicknames", hz)
+
+        h_code, h_auth = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/health", auth=True)
+        self.assertEqual(h_code, 200)
+        self.assertEqual(h_auth["mobile_nicknames"], ["oneplus13", "phone"])
 
         dv_code, dv = await asyncio.to_thread(_http_json, "GET", f"{self.base_url}/devices")
         self.assertEqual(dv_code, 200)
@@ -780,6 +784,75 @@ class MultiMobileConcurrent356Tests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(reloaded._mobile_disconnect_epoch.get("oneplus13", 0), 1)
         self.assertEqual(reloaded.primary_mobile_nickname(), "phone")
         self.assertFalse(reloaded.devices["mobile"]["disconnected_by_user"])
+
+    async def test_pinned_secondary_mobile_blocks_unpinned_spoofed_device_id_hijack(self) -> None:
+        r_p, w_p, _ = await self._attach_mobile("phone", device_id="dev-phone-pop")
+        r_o, w_o, _ = await self._attach_mobile("oneplus13", device_id="dev-op13-pop")
+        self._spawn_mobile_handler("phone", r_p, w_p, [])
+        self._spawn_mobile_handler("oneplus13", r_o, w_o, [])
+
+        # Pin oneplus13 session with a hardware SPKI
+        pinned_spki = "b" * 64
+        self.state.mobile_sessions["oneplus13"]["device_spki_sha256"] = pinned_spki
+        orig_writer = self.state.mobile_writers["oneplus13"]
+
+        # Unpinned attacker with spoofed device_id + ?nickname=oneplus13 MUST be rejected
+        r_att, w_att, auth_att = await _open_ws(
+            self.port,
+            query="slot=mobile&nickname=oneplus13&device_id=spoofed-attacker-did",
+            expect_authed=False,
+        )
+        self.assertEqual(auth_att.get("type"), "error", f"Expected spoofed takeover rejection, got {auth_att}")
+        self.assertEqual(auth_att.get("error_code"), "ERR_PEER_POP_REQUIRED")
+        self.assertIs(self.state.mobile_writers.get("oneplus13"), orig_writer)
+        self.assertFalse(orig_writer.is_closing())
+        w_att.close()
+        try:
+            await w_att.wait_closed()
+        except Exception:
+            pass
+
+    async def test_device_hello_cannot_hijack_offline_secondary_mobile_nickname(self) -> None:
+        r_p, w_p, _ = await self._attach_mobile("phone", device_id="dev-phone-hellocoll")
+        r_o, w_o, _ = await self._attach_mobile("oneplus13", device_id="dev-op13-hellocoll")
+        r_t, w_t, _ = await self._attach_mobile("pixel9", device_id="dev-pixel9-hellocoll")
+        self._spawn_mobile_handler("phone", r_p, w_p, [])
+        self._spawn_mobile_handler("oneplus13", r_o, w_o, [])
+        self._spawn_mobile_handler("pixel9", r_t, w_t, [])
+
+        # Disconnect oneplus13 (offline, user-disconnected, epoch incremented)
+        cd, _ = await asyncio.to_thread(
+            _http_json,
+            "POST",
+            f"{self.base_url}/devices/disconnect",
+            {"slot": "mobile", "target_nickname": "oneplus13", "action": "disconnect"},
+        )
+        self.assertEqual(cd, 200)
+        await _wait_until(lambda: "oneplus13" not in self.state.mobile_writers)
+        self.assertTrue(self.state.mobile_sessions["oneplus13"]["disconnected_by_user"])
+        saved_epoch = self.state._mobile_disconnect_epoch["oneplus13"]
+
+        # pixel9 attempts to rename itself to offline 'oneplus13' via device_hello
+        hello = {
+            "type": "device_hello",
+            "slot": "mobile",
+            "nickname": "oneplus13",
+            "nickname_override": True,
+            "platform": "android",
+            "device": "dev-pixel9-hellocoll",
+            "subslot_device_id": "sub-pixel9-marker",
+        }
+        w_t.write(_ws_client_frame(0x1, json.dumps(hello).encode("utf-8")))
+        await w_t.drain()
+        await _wait_until(
+            lambda: self.state.mobile_sessions["pixel9"].get("subslot_device_id") == "sub-pixel9-marker"
+        )
+
+        # Offline oneplus13 session & disconnect_epoch must remain untouched; pixel9 keeps its own nick
+        self.assertNotIn("oneplus13", self.state.mobile_writers)
+        self.assertTrue(self.state.mobile_sessions["oneplus13"]["disconnected_by_user"])
+        self.assertEqual(self.state._mobile_disconnect_epoch["oneplus13"], saved_epoch)
+        self.assertIn("pixel9", self.state.mobile_writers)
 
 
 if __name__ == "__main__":

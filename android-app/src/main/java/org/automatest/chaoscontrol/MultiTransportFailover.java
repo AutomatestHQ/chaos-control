@@ -64,7 +64,13 @@ final class MultiTransportFailover {
     private static final Pattern REDACT_IPV4_RE =
             Pattern.compile("\\b\\d{1,3}(?:\\.\\d{1,3}){3}(?::\\d{1,5})?\\b");
     private static final Pattern REDACT_IPV6_RE =
-            Pattern.compile("\\[[0-9a-fA-F:]{2,}\\](?::\\d{1,5})?");
+            Pattern.compile(
+                    "\\[[0-9a-fA-F:%]{2,}\\](?::\\d{1,5})?"
+                            + "|(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[A-Za-z0-9_.-]+)?"
+                            + "|(?<![0-9a-fA-F:])(?:fe80::[0-9a-fA-F:%]+|::1)\\b",
+                    Pattern.CASE_INSENSITIVE);
+    private static final Pattern REDACT_QS_RE =
+            Pattern.compile("\\?[^\\s'\"<>]+");
     private static final Pattern REDACT_HEX_RE =
             Pattern.compile("\\b[0-9a-fA-F]{16,}\\b");
 
@@ -120,16 +126,13 @@ final class MultiTransportFailover {
 
     static String normalizeKind(String kind) {
         if (kind == null) {
-            return KIND_RELAY;
+            throw new SecurityException("CCB1_MALFORMED: missing transport kind");
         }
         String k = kind.trim().toLowerCase(Locale.ROOT);
-        if (KIND_LAN.equals(k) || k.startsWith("lan")) {
-            return KIND_LAN;
+        if (KIND_RELAY.equals(k) || KIND_TUNNEL.equals(k) || KIND_LAN.equals(k)) {
+            return k;
         }
-        if (KIND_TUNNEL.equals(k) || k.contains("tunnel")) {
-            return KIND_TUNNEL;
-        }
-        return KIND_RELAY;
+        throw new SecurityException("CCB1_MALFORMED: unsupported transport kind");
     }
 
     static int kindRank(String kind) {
@@ -141,9 +144,12 @@ final class MultiTransportFailover {
     }
 
     static String labelForKind(String kind) {
-        String norm = normalizeKind(kind);
-        if (KIND_LAN.equals(norm)) return "LAN";
-        if (KIND_TUNNEL.equals(norm)) return "Tunnel";
+        if (kind == null) {
+            return "Relay";
+        }
+        String k = kind.trim().toLowerCase(Locale.ROOT);
+        if (KIND_LAN.equals(k)) return "LAN";
+        if (KIND_TUNNEL.equals(k)) return "Tunnel";
         return "Relay";
     }
 
@@ -384,12 +390,39 @@ final class MultiTransportFailover {
                 throw new SecurityException("CCB1_MALFORMED: transport entry must be an object");
             }
             Map<String, Object> entry = (Map<String, Object>) item;
-            String kind = asString(entry.get("kind"), KIND_RELAY);
-            String wsUrl = asString(entry.get("ws_url"), "");
-            String httpUrl = asString(entry.get("http_url"), "");
-            String pin = asString(entry.get("spki_pin_sha256"),
-                    asString(entry.get("spki_sha256"), "")).toLowerCase(Locale.ROOT);
-            int priority = (int) asLong(entry.get("priority"), defaultPriority++);
+            Object rawKind = entry.get("kind");
+            if (!(rawKind instanceof String)) {
+                throw new SecurityException("CCB1_MALFORMED: transport kind must be a string");
+            }
+            String kind = normalizeKind((String) rawKind);
+            Object rawWsUrl = entry.get("ws_url");
+            if (!(rawWsUrl instanceof String)) {
+                throw new SecurityException("CCB1_UNSAFE_URL: ws_url must be a string");
+            }
+            String wsUrl = ((String) rawWsUrl).trim();
+            Object rawHttpUrl = entry.get("http_url");
+            if (rawHttpUrl != null && !(rawHttpUrl instanceof String)) {
+                throw new SecurityException("CCB1_UNSAFE_URL: http_url must be a string");
+            }
+            String httpUrl = rawHttpUrl == null ? "" : ((String) rawHttpUrl).trim();
+            Object rawPinObj = entry.containsKey("spki_pin_sha256")
+                    ? entry.get("spki_pin_sha256")
+                    : entry.get("spki_sha256");
+            if (rawPinObj != null && !(rawPinObj instanceof String)) {
+                throw new SecurityException("CCB1_MALFORMED: spki_pin_sha256 must be a string");
+            }
+            String pin = rawPinObj == null ? "" : ((String) rawPinObj).trim().toLowerCase(Locale.ROOT);
+            Object rawPrio = entry.get("priority");
+            int priority;
+            if (rawPrio == null) {
+                priority = defaultPriority++;
+            } else {
+                long parsedPrio = asStrictLong(rawPrio, Long.MIN_VALUE);
+                if (parsedPrio == Long.MIN_VALUE || parsedPrio < 0L || parsedPrio > 1000L) {
+                    throw new SecurityException("CCB1_MALFORMED: priority must be integer in [0, 1000]");
+                }
+                priority = (int) parsedPrio;
+            }
 
             if (!isValidTransportWsUrl(wsUrl)) {
                 throw new SecurityException("CCB1_UNSAFE_URL: invalid or insecure ws_url");
@@ -519,6 +552,7 @@ final class MultiTransportFailover {
         String s = REDACT_URL_RE.matcher(input).replaceAll("[redacted-url]");
         s = REDACT_CCB1_RE.matcher(s).replaceAll("[redacted-beacon]");
         s = REDACT_BEARER_RE.matcher(s).replaceAll("Bearer [redacted]");
+        s = REDACT_QS_RE.matcher(s).replaceAll("");
         s = REDACT_IPV6_RE.matcher(s).replaceAll("[redacted-ip]");
         s = REDACT_IPV4_RE.matcher(s).replaceAll("[redacted-ip]");
         s = REDACT_HEX_RE.matcher(s).replaceAll("[redacted-hex]");
@@ -694,7 +728,11 @@ final class MultiTransportFailover {
     }
 
     private static long asLong(Object v, long def) {
-        if (v instanceof Number) {
+        return asStrictLong(v, def);
+    }
+
+    private static long asStrictLong(Object v, long def) {
+        if (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte) {
             return ((Number) v).longValue();
         }
         return def;
@@ -849,7 +887,10 @@ final class MultiTransportFailover {
                 while (i < s.length() && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
             }
             String num = s.substring(start, i);
-            return isFloat ? Double.valueOf(num) : Long.valueOf(num);
+            if (isFloat) {
+                return Double.valueOf(num);
+            }
+            return Long.valueOf(num);
         }
     }
 }

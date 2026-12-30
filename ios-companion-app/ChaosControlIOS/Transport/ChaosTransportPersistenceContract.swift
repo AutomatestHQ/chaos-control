@@ -247,11 +247,13 @@ public final class ChaosMultiTransportFailover: @unchecked Sendable {
     public static func scrubTransportDetail(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let patterns = [
-            "(?i)(?:wss?|https?)://[^\\s'\"<>]+",
+            "(?i)(?:wss?|https?|chaoscontrol)://[^\\s'\"<>]+",
             "CCB1\\.[A-Za-z0-9_-]+",
             "(?i)bearer\\s+[^\\s'\"<>]+",
             "\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d+)?\\b",
             "\\[[0-9a-fA-F:%]+\\](?::\\d+)?",
+            "(?i)(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[A-Za-z0-9_.-]+)?",
+            "(?i)(?<![0-9a-fA-F:])(?:fe80::[0-9a-fA-F:%]+|::1)\\b",
             "\\b[0-9a-fA-F]{16,}\\b",
             "\\?[^\\s'\"<>]+",
         ]

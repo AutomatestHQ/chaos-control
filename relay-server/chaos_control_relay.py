@@ -7437,9 +7437,43 @@ async def _handle_ws(
                                 collision_err = (
                                     f"Slot {ws_slot!r} active writer {old_slot_did!r} is PoP-pinned; peer ECDSA P-256 PoP required"
                                 )
-                            elif old_slot_spki and ws_pop_spki != old_slot_spki:
+                            elif old_slot_spki and not hmac.compare_digest(ws_pop_spki, old_slot_spki):
                                 collision_reject_code = "ERR_DEVICE_ID_COLLISION"
                                 collision_err = f"Slot {ws_slot!r} active writer {old_slot_did!r} SPKI pin mismatch"
+                        # Guard named mobile session / live nickname writer against unpinned SPKI hijack or device_id rebind.
+                        if not collision_err and ws_slot == "mobile" and target_mob_nick:
+                            _tn_sess = state.mobile_sessions.get(target_mob_nick)
+                            _tn_live_w = state.mobile_writers.get(target_mob_nick)
+                            _tn_live_did = (
+                                next((k for k, v in state.fleet_writers.items() if v is _tn_live_w), "")
+                                if (_tn_live_w is not None and _tn_live_w is not writer and not _tn_live_w.is_closing())
+                                else ""
+                            )
+                            _tn_live_ident = state.fleet_writer_identities.get(_tn_live_did) if _tn_live_did else None
+                            _tn_live_peer = state.fleet_peers.get(_tn_live_did) if _tn_live_did else None
+                            _tn_sess_spki = str((_tn_sess or {}).get("device_spki_sha256") or "").strip().lower()
+                            _tn_live_spki = str(
+                                (_tn_live_ident or {}).get("spki_sha256")
+                                or (_tn_live_peer or {}).get("spki_sha256")
+                                or ""
+                            ).strip().lower()
+                            _tn_pinned_spki = _tn_sess_spki or _tn_live_spki
+                            _tn_is_pinned = bool(_tn_pinned_spki or (_tn_live_ident and _tn_live_ident.get("pop_verified")))
+                            _tn_bound_did = str((_tn_sess or {}).get("device_id") or _tn_live_did or "").strip()
+                            if _tn_is_pinned:
+                                if not ws_pop_verified:
+                                    collision_reject_code = "ERR_PEER_POP_REQUIRED"
+                                    collision_err = (
+                                        f"Mobile nickname {target_mob_nick!r} is PoP/SPKI-pinned; peer ECDSA P-256 PoP required"
+                                    )
+                                elif _tn_pinned_spki and not hmac.compare_digest(ws_pop_spki, _tn_pinned_spki):
+                                    collision_reject_code = "ERR_DEVICE_ID_COLLISION"
+                                    collision_err = f"Mobile nickname {target_mob_nick!r} SPKI pin mismatch"
+                                elif _tn_bound_did and resolved_ws_did != _tn_bound_did:
+                                    collision_reject_code = "ERR_DEVICE_ID_COLLISION"
+                                    collision_err = (
+                                        f"Mobile nickname {target_mob_nick!r} is pinned to device_id {_tn_bound_did!r}"
+                                    )
                         if collision_err:
                             suppressed = True
                             collision_reject_msg = collision_err
@@ -7763,11 +7797,22 @@ async def _handle_ws(
                         clean_cand = cand_nick.strip().lower()
                         eff_nick = cur_mnick
                         if clean_cand and DEVICE_NICKNAME_RE.fullmatch(clean_cand) and clean_cand != cur_mnick:
-                            desk_nick = str(state.devices["desktop"].get("nickname") or "") if state.devices["desktop"].get("enrolled") else ""
+                            desk_nick = (
+                                str(state.devices["desktop"].get("nickname") or "").strip().lower()
+                                if state.devices["desktop"].get("enrolled")
+                                else ""
+                            )
+                            peer_nick_conflict = any(
+                                pid != ws_device_id
+                                and str((p or {}).get("nickname") or "").strip().lower() == clean_cand
+                                for pid, p in state.fleet_peers.items()
+                            )
                             collides = (
                                 clean_cand == state.primary_mobile_nickname()
                                 or clean_cand == desk_nick
+                                or clean_cand in state.mobile_sessions
                                 or (clean_cand in state.mobile_writers and state.mobile_writers[clean_cand] is not writer)
+                                or peer_nick_conflict
                             )
                             if (not mob_sess.get("renamed_on_server", False) or override) and not collides:
                                 state.mobile_writers.pop(cur_mnick, None)
@@ -10151,7 +10196,6 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     "e2ee_v3_supported": True,
                     "phone_connected": bool(online_mob_nicks),
                     "mobile_count": len(online_mob_nicks),
-                    "mobile_nicknames": online_mob_nicks,
                     "desktop_online": state.is_desktop_online(),
                     "bg_display_active": any_bg_active,
                     "idle_bg_timeout_s": state.idle_bg_timeout_s,
@@ -10879,7 +10923,9 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                         if target_slot == "mobile" and rpc_target_nick:
                             cand_key = f"mobile:{rpc_target_nick}"
                             cid_val = str(env_v2["campaign_lease"].get("campaign_id") or "")
-                            if cid_val and rpc_ledger.has_active_lease(cid_val, device_id=cand_key, now_ms=state.now_ms()):
+                            if rpc_target_nick != state.primary_mobile_nickname() or (
+                                cid_val and rpc_ledger.has_active_lease(cid_val, device_id=cand_key, now_ms=state.now_ms())
+                            ):
                                 rpc_lease_dev = cand_key
                         rpc_ledger.verify_active_step_lease(
                             env_v2["campaign_lease"],
@@ -11142,7 +11188,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                             else state.campaign_ledger
                         )
                         b_lease_dev = target_slot
-                        if target_slot == "mobile" and batch_target_nick and batch_target_nick in state.mobile_sessions:
+                        if target_slot == "mobile" and batch_target_nick:
                             cand_key = f"mobile:{batch_target_nick}"
                             cid_val = str(env_v2["campaign_lease"].get("campaign_id") or "")
                             if batch_target_nick != state.primary_mobile_nickname() or (
@@ -11357,7 +11403,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 try:
                     ig_sid = str(body.get("session_id") or "")
                     ig_lease_dev = "mobile"
-                    if ig_nick and ig_nick in state.mobile_sessions:
+                    if ig_nick:
                         cand_key = f"mobile:{ig_nick}"
                         if ig_nick != state.primary_mobile_nickname() or (
                             ig_cid and state.campaign_ledger.has_active_lease(ig_cid, device_id=cand_key, now_ms=state.now_ms())
@@ -11556,7 +11602,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 try:
                     steps_sid = str(body.get("session_id") or "")
                     st_lease_dev = "mobile"
-                    if st_nick and st_nick in state.mobile_sessions:
+                    if st_nick:
                         cand_key = f"mobile:{st_nick}"
                         if st_nick != state.primary_mobile_nickname() or (
                             st_cid and state.campaign_ledger.has_active_lease(st_cid, device_id=cand_key, now_ms=state.now_ms())

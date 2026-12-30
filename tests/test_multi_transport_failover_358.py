@@ -704,6 +704,37 @@ class TestCompanionUiAndIosContractParity(unittest.TestCase):
                 )
         self.assertEqual(len(calls), 1, "Non-idempotent mutating POST must not blindly retry after send")
 
+        # UNKNOWN_NO_RETRY also blocks post-send retry for blind envelopes and non-INVESTIGATE /batch bundles
+        for url_suffix, req_payload in (
+            ("/rpc", {"chaos_envelope_v3": {"v": 3, "ciphertext_b64": "AAAA"}}),
+            ("/batch", {"steps": [{"cmd": "tap", "x": 1, "y": 2}]}),
+        ):
+            calls.clear()
+            with mock.patch.object(ccc, "_http_json_single", side_effect=_post_send_timeout):
+                with self.assertRaises(TimeoutError):
+                    ccc._http_json(
+                        "POST",
+                        f"http://127.0.0.1:18081{url_suffix}",
+                        "a" * 32,
+                        payload=req_payload,
+                        failover=ctrl,
+                    )
+            self.assertEqual(len(calls), 1, f"Post-send retry must be blocked for {url_suffix}")
+
+        # Malformed DER cert must raise ssl.SSLError, never IndexError
+        import ssl as _ssl
+        with self.assertRaises(_ssl.SSLError):
+            ccc._extract_cert_spki_sha256_der(b"\x30\x80\x00\x00")
+        with self.assertRaises(_ssl.SSLError):
+            ccc._extract_cert_spki_sha256_der(b"\x30\x10\x01")
+
+        # Bare IPv6 and chaoscontrol:// URLs are scrubbed
+        scrubbed = scrub_transport_detail("fail fe80::1 2001:db8:85a3::8a2e:370:7334 chaoscontrol://pair?secret=abcd")
+        self.assertNotIn("fe80::1", scrubbed)
+        self.assertNotIn("2001:db8", scrubbed)
+        self.assertNotIn("chaoscontrol://", scrubbed)
+        self.assertNotIn("secret=abcd", scrubbed)
+
     def test_zero_forbidden_cloud_domains_in_assigned_files(self) -> None:
         forbidden_suffixes = tuple(
             "." + "".join(parts)

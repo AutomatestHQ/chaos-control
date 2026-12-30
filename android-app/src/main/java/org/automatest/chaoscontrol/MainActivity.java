@@ -917,6 +917,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (candidates.isEmpty()) {
             throw new IllegalStateException("Relay URL or Pairing Secret not configured");
         }
+        final boolean isMutatingMethod = !("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method));
         Exception lastErr = null;
         for (MultiTransportFailover.Candidate cand : candidates) {
             String baseUrl = !cand.httpUrl.isEmpty()
@@ -925,6 +926,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             if (baseUrl.isEmpty()) {
                 continue;
             }
+            boolean requestSent = false;
             HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + endpointPath).openConnection();
             try {
                 if (conn instanceof HttpsURLConnection) {
@@ -952,8 +954,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     conn.setFixedLengthStreamingMode(payloadBytes.length);
                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
                     try (OutputStream os = conn.getOutputStream()) {
+                        requestSent = true;
                         os.write(payloadBytes);
                     }
+                } else {
+                    conn.connect();
+                    requestSent = true;
                 }
                 int code = conn.getResponseCode();
                 InputStream stream = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
@@ -970,6 +976,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 parsed.put("_http_status", code);
                 return parsed;
             } catch (Exception e) {
+                if (isMutatingMethod && requestSent) {
+                    // UNKNOWN_NO_RETRY: never blindly retry a mutating POST after wire transmission.
+                    throw e;
+                }
                 lastErr = e;
             } finally {
                 conn.disconnect();

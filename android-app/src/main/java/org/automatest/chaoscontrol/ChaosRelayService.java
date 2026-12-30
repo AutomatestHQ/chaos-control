@@ -708,8 +708,8 @@ public final class ChaosRelayService extends Service {
                         boolean requireSealedPin = SealedConfig.SEALED_MODE
                                 && MultiTransportFailover.KIND_RELAY.equals(activeKind)
                                 && candidate.spkiPinSha256.isEmpty();
-                        hasExplicitSpkiPin = !candidate.spkiPinSha256.isEmpty() || requireSealedPin;
-                        if (hasExplicitSpkiPin || MultiTransportFailover.KIND_TUNNEL.equals(activeKind)) {
+                        hasExplicitSpkiPin = !candidate.spkiPinSha256.isEmpty();
+                        if (hasExplicitSpkiPin || requireSealedPin || MultiTransportFailover.KIND_TUNNEL.equals(activeKind)) {
                             sslFactory = MultiTransportFailover.buildPinnedSslSocketFactory(
                                     candidate.spkiPinSha256, requireSealedPin);
                         }
@@ -845,7 +845,9 @@ public final class ChaosRelayService extends Service {
                     String eventSubslot = msg.optString("subslot_device_id", "").trim();
                     String eventNick = msg.optString("nickname", "").trim().toLowerCase(Locale.ROOT);
                     String mySubslot = cfg.subslotDeviceId();
-                    String myNick = cfg.deviceNickname();
+                    String myNick = cfg.deviceNickname() == null
+                            ? ""
+                            : cfg.deviceNickname().trim().toLowerCase(Locale.ROOT);
                     boolean matchesSelf = (eventDeviceId.isEmpty() || activeRelayDeviceId.isEmpty()
                                     || eventDeviceId.equals(activeRelayDeviceId))
                             && (eventSubslot.isEmpty() || mySubslot.isEmpty()

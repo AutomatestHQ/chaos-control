@@ -53,10 +53,15 @@ _DEFAULT_KIND_PRIORITY: dict[str, int] = {
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost"})
 _HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
 _CCB1_TOKEN_RE = re.compile(r"CCB1\.[A-Za-z0-9_-]+")
-_URL_RE = re.compile(r"(?:wss?|https?)://[^\s'\"<>]+", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:wss?|https?|chaoscontrol)://[^\s'\"<>]+", re.IGNORECASE)
 _BEARER_RE = re.compile(r"(?i)bearer\s+[^\s'\"<>]+")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
-_IPV6_RE = re.compile(r"\[[0-9a-fA-F:%]+\](?::\d+)?")
+_IPV6_RE = re.compile(
+    r"\[[0-9a-fA-F:%]+\](?::\d+)?"
+    r"|(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[A-Za-z0-9_.-]+)?"
+    r"|(?<![0-9a-fA-F:])(?:fe80::[0-9a-fA-F:%]+|::1)\b",
+    re.IGNORECASE,
+)
 _LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
 _QS_RE = re.compile(r"\?[^\s'\"<>]+")
 
@@ -373,14 +378,18 @@ def decode_ccb1_beacon(
             raise cc.ChaosSecurityError("CCB1_URL_INVALID", "CCB1 transport entry requires ws_url")
         if http_url is None:
             http_url = ""
+        elif not isinstance(http_url, str):
+            raise cc.ChaosSecurityError("CCB1_URL_INVALID", "CCB1 http_url must be a string")
         if pin is None:
             pin = ""
+        elif not isinstance(pin, str):
+            raise cc.ChaosSecurityError("CCB1_PIN_INVALID", "CCB1 spki_pin_sha256 must be a string")
         candidates.append(
             TransportCandidate(
                 kind=str(kind),
                 ws_url=ws_url.strip(),
-                http_url=http_url.strip() if isinstance(http_url, str) else "",
-                spki_pin_sha256=pin.strip() if isinstance(pin, str) else "",
+                http_url=http_url.strip(),
+                spki_pin_sha256=pin.strip(),
                 priority=prio,
             )
         )
@@ -536,6 +545,15 @@ class MultiTransportFailoverController:
         with self._lock:
             merged: dict[str, TransportCandidate] = {c.kind: c for c in self._candidates}
             for cand in payload.transports:
+                existing = merged.get(cand.kind)
+                if existing is not None and existing.spki_pin_sha256 and not cand.spki_pin_sha256:
+                    cand = TransportCandidate(
+                        kind=cand.kind,
+                        ws_url=cand.ws_url,
+                        http_url=cand.http_url,
+                        spki_pin_sha256=existing.spki_pin_sha256,
+                        priority=cand.priority,
+                    )
                 merged[cand.kind] = cand
             self._candidates = sorted(
                 merged.values(),
