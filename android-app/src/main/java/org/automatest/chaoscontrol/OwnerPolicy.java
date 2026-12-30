@@ -676,4 +676,110 @@ final class OwnerPolicy {
             }
         }
     }
+
+    /**
+     * Pure-JDK-17 identity matcher for {@code MainActivity.isSelfMobileSnapshotEntry}:
+     * rejects split-identity conflicts (subslot match with disagreeing SPKI) and supports
+     * SPKI matching even when {@code subslot_device_id} is omitted on the snapshot entry.
+     */
+    static boolean isSelfMobileSnapshotEntry(
+            String localNickname,
+            String localSubslotId,
+            String localSpkiSha256,
+            String entryNickname,
+            String entryDeviceId,
+            String entrySubslotId,
+            String entrySpkiSha256
+    ) {
+        String myNick = localNickname == null ? "" : localNickname.trim().toLowerCase(Locale.ROOT);
+        String mySub = localSubslotId == null ? "" : localSubslotId.trim();
+        String mySpki = localSpkiSha256 == null ? "" : localSpkiSha256.trim().toLowerCase(Locale.ROOT);
+
+        String eNick = entryNickname == null ? "" : entryNickname.trim().toLowerCase(Locale.ROOT);
+        String eDevId = entryDeviceId == null ? "" : entryDeviceId.trim();
+        String eSub = entrySubslotId == null ? "" : entrySubslotId.trim();
+        String eSpki = entrySpkiSha256 == null ? "" : entrySpkiSha256.trim().toLowerCase(Locale.ROOT);
+
+        if (!eSub.isEmpty()) {
+            if (mySub.isEmpty() || !mySub.equals(eSub)) {
+                return false;
+            }
+        }
+        if (!eSpki.isEmpty()) {
+            if (mySpki.isEmpty() || !mySpki.equals(eSpki)) {
+                return false;
+            }
+        }
+
+        boolean subslotMatched = !mySub.isEmpty() && (mySub.equals(eSub) || mySub.equals(eDevId));
+        boolean spkiMatched = !mySpki.isEmpty() && mySpki.equals(eSpki);
+        if (subslotMatched || spkiMatched) {
+            return true;
+        }
+        if (!eSub.isEmpty() || !eSpki.isEmpty()) {
+            return false;
+        }
+        return !myNick.isEmpty() && !eNick.isEmpty() && myNick.equals(eNick);
+    }
+
+    /**
+     * Guards the {@code mobileCount == 1} fallback in {@code MainActivity.applyDevicesSnapshotFromJson}
+     * (#380) so neither a secondary mobile with a non-default configured nickname nor a primary mobile
+     * is overwritten by a single-mobile snapshot belonging to a different mobile device.
+     */
+    static boolean shouldAdoptSingleMobileFallback(
+            String localNickname,
+            String localSubslotId,
+            String localSpkiSha256,
+            String localHardwareModel,
+            String entryNickname,
+            String entryDeviceId,
+            String entrySubslotId,
+            String entrySpkiSha256
+    ) {
+        String myNick = localNickname == null ? "" : localNickname.trim().toLowerCase(Locale.ROOT);
+        String mySub = localSubslotId == null ? "" : localSubslotId.trim();
+        String mySpki = localSpkiSha256 == null ? "" : localSpkiSha256.trim().toLowerCase(Locale.ROOT);
+        String myHw = localHardwareModel == null ? "" : localHardwareModel.trim().toLowerCase(Locale.ROOT);
+
+        String eNick = entryNickname == null ? "" : entryNickname.trim().toLowerCase(Locale.ROOT);
+        String eDevId = entryDeviceId == null ? "" : entryDeviceId.trim();
+        String eDevIdLower = eDevId.toLowerCase(Locale.ROOT);
+        String eSub = entrySubslotId == null ? "" : entrySubslotId.trim();
+        String eSpki = entrySpkiSha256 == null ? "" : entrySpkiSha256.trim().toLowerCase(Locale.ROOT);
+
+        boolean subslotMatched = false;
+        if (!eSub.isEmpty()) {
+            if (mySub.isEmpty() || !mySub.equals(eSub)) {
+                return false;
+            }
+            subslotMatched = true;
+        }
+        boolean spkiMatched = false;
+        if (!eSpki.isEmpty()) {
+            if (mySpki.isEmpty() || !mySpki.equals(eSpki)) {
+                return false;
+            }
+            spkiMatched = true;
+        }
+        if (subslotMatched || spkiMatched) {
+            return true;
+        }
+
+        if (!mySub.isEmpty() && !eDevId.isEmpty() && mySub.equals(eDevId)) {
+            return true;
+        }
+
+        if (mySub.isEmpty() && mySpki.isEmpty() && !myHw.isEmpty() && myHw.equals(eDevIdLower)) {
+            return true;
+        }
+
+        if (!myNick.isEmpty() && !eNick.isEmpty() && myNick.equals(eNick)) {
+            return true;
+        }
+
+        // Without positive subslot/SPKI/hardware-model proof or an identical nickname,
+        // only allow fallback when local identity and nickname are completely unconfigured.
+        return myNick.isEmpty() && mySub.isEmpty() && mySpki.isEmpty();
+    }
 }
