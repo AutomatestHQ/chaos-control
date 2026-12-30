@@ -286,11 +286,14 @@ class Pdca3Issue351CiAppleAndBwrapE2ETests(unittest.TestCase):
 
         # CI stability checks (#351)
         ci_yml = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        apple_yml = (REPO_ROOT / ".github/workflows/ci-apple.yml").read_text(encoding="utf-8")
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", ci_yml)
-        self.assertNotIn("runs-on: macos-latest", ci_yml)
-        self.assertIn("ChaosCompanionBridgeContract.swift", ci_yml)
-        self.assertIn("ChaosTransportPersistenceContract.swift", ci_yml)
-        self.assertIn("CaliberControlKit.swift", ci_yml)
+        self.assertNotIn("runs-on: macos-", ci_yml)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", apple_yml)
+        self.assertNotIn("runs-on: macos-latest", apple_yml)
+        self.assertIn("ChaosCompanionBridgeContract.swift", apple_yml)
+        self.assertIn("ChaosTransportPersistenceContract.swift", apple_yml)
+        self.assertIn("CaliberControlKit.swift", apple_yml)
 
     @unittest.skipUnless(_bwrap_live(), "bwrap with unprivileged userns + prlimit required")
     def test_02_bwrap_fhs_isolation_outside_tmp_and_bridge_ro_bind(self) -> None:

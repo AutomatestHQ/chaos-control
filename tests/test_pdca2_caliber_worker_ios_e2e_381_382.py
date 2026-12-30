@@ -693,8 +693,11 @@ console.log(JSON.stringify({
 
     def test_03_issue_293_ios_simulator_contract_and_extension_swift_sources(self) -> None:
         ci_yml = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        apple_yml = (REPO_ROOT / ".github/workflows/ci-apple.yml").read_text(encoding="utf-8")
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", ci_yml)
-        sim_block = ci_yml.split("ios-simulator-contract:", 1)[1].split("ios-xtool-ipa:", 1)[0]
+        self.assertNotIn("runs-on: macos-", ci_yml)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", apple_yml)
+        sim_block = apple_yml.split("ios-simulator-contract:", 1)[1].split("ios-xtool-ipa:", 1)[0]
         self.assertIn("runs-on: macos-15", sim_block)
         self.assertIn("CaliberControlKit.swift", sim_block)
         self.assertIn("ChaosAppleExtensionContracts.swift", sim_block)
