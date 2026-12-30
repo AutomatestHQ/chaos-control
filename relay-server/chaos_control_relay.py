@@ -3901,7 +3901,14 @@ class RelayState:
             if not (isinstance(sess, dict) and sess.get("disconnected_by_user", False)):
                 return mw
         for mnick, msess in self.mobile_sessions.items():
-            if str(msess.get("device_id") or "") == key:
+            msess_did = str(msess.get("device_id") or "")
+            msess_spki = str(msess.get("device_spki_sha256") or "").strip().lower()
+            msess_plat = str(msess.get("platform") or "android").strip().lower()
+            spki_did_match = bool(
+                _HEX64_RE.fullmatch(msess_spki)
+                and key in (f"dev-{msess_plat}-{msess_spki[:12]}", f"dev-android-{msess_spki[:12]}")
+            )
+            if msess_did == key or spki_did_match:
                 mw2 = self.mobile_writers.get(mnick)
                 if mw2 is not None and not mw2.is_closing() and not msess.get("disconnected_by_user", False):
                     return mw2
@@ -8640,10 +8647,24 @@ def _verify_peer_cert_sender_spki(
     cid = caller_device_id.strip() if isinstance(caller_device_id, str) else ""
     if not cid:
         return True, "", ""
+    reg_spki = ""
     peer = state.fleet_peers.get(cid)
-    if not isinstance(peer, dict):
-        return True, "", ""
-    reg_spki = str(peer.get("spki_sha256") or "").strip().lower()
+    if isinstance(peer, dict):
+        reg_spki = str(peer.get("spki_sha256") or "").strip().lower()
+    if not reg_spki:
+        ident = state.fleet_writer_identities.get(cid)
+        if isinstance(ident, dict):
+            reg_spki = str(ident.get("spki_sha256") or "").strip().lower()
+    if not reg_spki:
+        cid_l = cid.lower()
+        msess = state.mobile_sessions.get(cid_l)
+        if not isinstance(msess, dict):
+            for _mnick, _ms in state.mobile_sessions.items():
+                if isinstance(_ms, dict) and str(_ms.get("device_id") or "").strip() == cid:
+                    msess = _ms
+                    break
+        if isinstance(msess, dict):
+            reg_spki = str(msess.get("device_spki_sha256") or "").strip().lower()
     if not reg_spki or not _HEX64_RE.fullmatch(reg_spki):
         return True, "", ""
     cert_spki = str(verified_peer_cert.get("viewer_device_spki_sha256") or "").strip().lower()
@@ -8991,7 +9012,7 @@ async def _handle_ws_stream_message(
 
     # Collect strictly server-authoritative aliases owned by this authenticated connection (#396)
     # so Android peers whose hardware device_id contains whitespace (e.g. "OnePlus CPH2649")
-    # may authenticate and route streams using their whitespace-free relay-bound nickname ("op13").
+    # or pinned SPKI IDs ("dev-android-<spki12>") may authenticate and route streams cleanly.
     allowed_src_ids: set[str] = {resolved_src}
     auth_mob_nick = ""
     if sender_slot == "mobile":
@@ -9000,6 +9021,24 @@ async def _handle_ws_stream_message(
             allowed_src_ids.add(auth_mob_nick)
             allowed_src_ids.add(f"slot:mobile:{auth_mob_nick}")
             allowed_src_ids.add(f"mobile:{auth_mob_nick}")
+        mob_ident = state.fleet_writer_identities.get(resolved_src) or {}
+        mob_peer = state.fleet_peers.get(resolved_src) or {}
+        mob_sess = state.mobile_sessions.get(auth_mob_nick) if auth_mob_nick else None
+        bound_spki = str(
+            mob_ident.get("spki_sha256")
+            or mob_peer.get("spki_sha256")
+            or (mob_sess.get("device_spki_sha256") if isinstance(mob_sess, dict) else "")
+            or ""
+        ).strip().lower()
+        if _HEX64_RE.fullmatch(bound_spki):
+            mob_plat = str(
+                mob_peer.get("platform")
+                or (mob_sess.get("platform") if isinstance(mob_sess, dict) else "")
+                or "android"
+            ).strip().lower()
+            allowed_src_ids.add(f"dev-android-{bound_spki[:12]}")
+            if mob_plat in VALID_MOBILE_PLATFORMS:
+                allowed_src_ids.add(f"dev-{mob_plat}-{bound_spki[:12]}")
     elif sender_slot == "desktop":
         desk_peer = state.fleet_peers.get(resolved_src)
         desk_nick = str((desk_peer or {}).get("nickname") or "").strip()
@@ -9086,11 +9125,11 @@ async def _handle_ws_stream_message(
             preverified_env_v3=preverified_env_v3,
             expected_cmd=mtype,
             preverified_peer_cert=preverified_peer_cert,
-            caller_device_id=src_id,
+            caller_device_id=resolved_src,
         )
         if not ok_lease:
             return {"type": "stream.status", "ok": False, "error_code": err_code, "error": err_msg}
-        if req_ctrl and sess["active_writer_device_id"] not in (None, viewer_id):
+        if req_ctrl and sess["active_writer_device_id"] not in (None, viewer_id) and sess["active_writer_device_id"] not in allowed_src_ids:
             return {
                 "type": "stream.status",
                 "ok": False,
@@ -9162,10 +9201,13 @@ async def _handle_ws_stream_message(
                 return {"type": "stream.status", "ok": False, "error_code": "ERR_TAKEOVER_UNAUTHORIZED"}
             sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
             sess["active_writer_device_id"] = None
-        was_viewer = viewer_id in sess["viewers"]
-        if was_viewer:
-            sess["viewers"].remove(viewer_id)
-        if sess["active_writer_device_id"] == viewer_id:
+        was_viewer = False
+        for alias_id in list(sess["viewers"]):
+            if alias_id == viewer_id or alias_id in allowed_src_ids:
+                sess["viewers"].remove(alias_id)
+                was_viewer = True
+                state.fleet_connections.pop(f"conn:{alias_id}->{host_id}:mirror", None)
+        if sess["active_writer_device_id"] == viewer_id or sess["active_writer_device_id"] in allowed_src_ids:
             sess["active_writer_device_id"] = None
         if not sess["viewers"]:
             sess["state"] = "IDLE_LINK_REST"
@@ -9199,11 +9241,13 @@ async def _handle_ws_stream_message(
             preverified_env_v3=preverified_env_v3,
             expected_cmd=mtype,
             preverified_peer_cert=preverified_peer_cert,
-            caller_device_id=src_id,
+            caller_device_id=resolved_src,
         )
         if not ok_lease:
             return {"type": "stream.status", "ok": False, "error_code": err_code, "error": err_msg}
-        if sess["active_writer_device_id"] is None or sess["active_writer_device_id"] != sender_id:
+        if sess["active_writer_device_id"] is None or (
+            sess["active_writer_device_id"] != sender_id and sess["active_writer_device_id"] not in allowed_src_ids
+        ):
             return {
                 "type": "stream.status",
                 "ok": False,
@@ -9294,15 +9338,15 @@ async def _handle_ws_stream_message(
         (src_id == host_id or host_id in allowed_src_ids)
         and dst_id
         and dst_id != host_id
-        and (dst_id in sess["viewers"] or dst_id == sess["active_writer_device_id"] or isinstance(msg.get("payload"), dict))
+        and (dst_id in sess["viewers"] or dst_id == sess["active_writer_device_id"])
     ):
         tw = state.resolve_writer_for_device(dst_id)
         if tw is not None and tw is not sender_writer:
-            await _safe_send_ws_json(
-                state,
-                tw,
-                {**msg, "type": "stream.status", "src_device_id": host_id, "host_device_id": host_id, "dst_device_id": dst_id},
-            )
+            fwd_status = {**msg, "type": "stream.status", "src_device_id": host_id, "host_device_id": host_id, "dst_device_id": dst_id}
+            fwd_status.pop("src_nickname", None)
+            fwd_status.pop("src_subslot_device_id", None)
+            fwd_status.pop("subslot_device_id", None)
+            await _safe_send_ws_json(state, tw, fwd_status)
     return {"type": "stream.status", "ok": True, **dict(sess)}
 
 

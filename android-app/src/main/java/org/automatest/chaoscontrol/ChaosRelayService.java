@@ -1773,7 +1773,10 @@ public final class ChaosRelayService extends Service {
                                 hostTarget, localNick);
                         final String replySrcId = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(
                                 activeRelayDeviceId, localNick);
-                        final int parsedDisplayId = OwnerPolicy.parseStreamDisplayId(streamMsg.opt("display_id"));
+                        final int parsedDisplayId = OwnerPolicy.parseStreamDisplayIdForAndroidHost(
+                                streamMsg.opt("display_id"),
+                                streamMsg.optString("screen", "background"),
+                                streamMsg.optString("execution_surface", ""));
                         rpcPool.execute(() -> {
                             final String viewerSrcId = streamMsg.optString("src_device_id", "");
                             try {
@@ -1784,7 +1787,7 @@ public final class ChaosRelayService extends Service {
                                             "Incoming " + type + " from "
                                                     + MultiTransportFailover.redactSensitive(viewerSrcId)
                                                     + " -> " + replyHostTarget
-                                                    + (parsedDisplayId >= 0 ? (" (display-" + parsedDisplayId + ")") : "")
+                                                    + (parsedDisplayId >= 0 ? (" (display-" + parsedDisplayId + ")") : " (bg)")
                                                     + ".");
                                 }
                                 JSONObject res;
@@ -1793,6 +1796,8 @@ public final class ChaosRelayService extends Service {
                                 cleanStreamMsg.put("remote_origin", true);
                                 if (parsedDisplayId >= 0) {
                                     cleanStreamMsg.put("display_id", parsedDisplayId);
+                                } else {
+                                    cleanStreamMsg.remove("display_id");
                                 }
                                 JSONObject peerCert = cleanStreamMsg.optJSONObject("peer_stream_cert");
                                 JSONObject streamPop = cleanStreamMsg.optJSONObject("stream_pop");

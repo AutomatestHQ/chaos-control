@@ -3,11 +3,12 @@
 """Real JDK 17 + live TCP relay E2E tests for Issue #396:
 1. Pure-JDK ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost + OwnerPolicy.parseStreamDisplayId
    + PeerStreamCapabilityCert/PoP signing for Android hardware IDs containing whitespace
-   ("OnePlus CPH2649" / "samsung SM-S948B").
+   ("Acme PhoneModelB" / "Vendor HandsetA").
 2. Real JDK + Python live TCP relay E2E proving Android-to-Android
-   (phone/"samsung SM-S948B" -> op13/"OnePlus CPH2649") stream.cert_request -> stream.cert_response
+   (phone/"Vendor HandsetA" -> peerb/"Acme PhoneModelB") stream.cert_request -> stream.cert_response
    -> stream.start -> stream.status -> AES-256-GCM stream.frame -> stream.input -> stream.stop
-   succeeds with zero IllegalArgumentException, while rejecting identity spoofing & offline desktops.
+   succeeds with zero IllegalArgumentException, while rejecting identity spoofing, SPKI mismatch,
+   unsolicited stream.status push, and offline desktops.
 3. Pure-JDK Card 4 AuditLogBuffer test proving forced stream/RPC/network exceptions emit strictly
    redacted ERROR entries into AuditLogBuffer with zero secret/token/SPKI/IP leakage.
 4. Wiring & regression checks preserving PR #387, PR #391, and PR #392.
@@ -487,18 +488,21 @@ public class AuditAndTargetHarness {
 
     public static void main(String[] args) {
         // 1. resolveCanonicalStreamTargetHost matrix
-        eq("dev-desktop-86504fba99cd",
-                ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("dev-desktop-86504fba99cd", "rog"),
+        eq("dev-linux-111122223333",
+                ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("dev-linux-111122223333", "workstation"),
                 "valid desktop id preferred");
-        eq("op13",
-                ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("OnePlus CPH2649", "op13"),
-                "whitespace android model falls back to valid nickname op13");
+        eq("peerb",
+                ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("Acme PhoneModelB", "peerb"),
+                "whitespace android model falls back to valid nickname peerb");
         eq("phone",
-                ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("samsung SM-S948B", "phone"),
-                "whitespace samsung model falls back to valid nickname phone");
-        String sanitized = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("OnePlus CPH2649", "My Phone 2");
-        eq("OnePlus-CPH2649", sanitized, "both whitespace falls back to hyphenated ASCII");
+                ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("Vendor HandsetA", "phone"),
+                "whitespace handset model falls back to valid nickname phone");
+        String sanitized = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("Acme PhoneModelB", "My Phone 2");
+        eq("Acme-PhoneModelB", sanitized, "both whitespace falls back to hyphenated ASCII");
         ok(ChaosEnvelopeVerifier.isValidStreamTargetHost(sanitized), "sanitized must be valid targetHost");
+        eq("My-Phone",
+                ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("!!!", "My Phone"),
+                "punctuation-only deviceId falls back to sanitized nickname");
         eq("remote-host",
                 ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("   ", "   "),
                 "blank inputs return remote-host");
@@ -509,12 +513,12 @@ public class AuditAndTargetHarness {
                 ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost("  !!!  ", "\t\n"),
                 "punctuation-only inputs return remote-host");
         StringBuilder longDev = new StringBuilder();
-        for (int i = 0; i < 40; i++) longDev.append("Pixel 9 Pro ");
+        for (int i = 0; i < 40; i++) longDev.append("Phone 9 Pro ");
         String longResolved = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(longDev.toString(), "bad nick");
         ok(ChaosEnvelopeVerifier.isValidStreamTargetHost(longResolved), "long sanitized must be valid");
         ok(longResolved.length() <= 128, "long sanitized must be <= 128 chars");
 
-        // 2. OwnerPolicy.parseStreamDisplayId matrix
+        // 2. OwnerPolicy.parseStreamDisplayId & parseStreamDisplayIdForAndroidHost & mobile:<nick> matrix
         eq(0, OwnerPolicy.parseStreamDisplayId("display-0"), "display-0 -> 0");
         eq(1, OwnerPolicy.parseStreamDisplayId("display-1"), "display-1 -> 1");
         eq(2, OwnerPolicy.parseStreamDisplayId("DISPLAY-2"), "DISPLAY-2 -> 2");
@@ -525,6 +529,16 @@ public class AuditAndTargetHarness {
         eq(-1, OwnerPolicy.parseStreamDisplayId("display-abc"), "bad str -> -1");
         eq(-1, OwnerPolicy.parseStreamDisplayId(1.5), "float -> -1");
         eq(-1, OwnerPolicy.parseStreamDisplayId(null), "null -> -1");
+        eq(-1, OwnerPolicy.parseStreamDisplayIdForAndroidHost("display-0", "background", ""),
+                "default display-0 under background maps to -1 (isolated bg VirtualDisplay)");
+        eq(0, OwnerPolicy.parseStreamDisplayIdForAndroidHost("display-0", "main", ""),
+                "explicit screen=main preserves display 0");
+        eq(0, OwnerPolicy.parseStreamDisplayIdForAndroidHost("display-0", "background", "foreground"),
+                "explicit execution_surface=foreground preserves display 0");
+        eq(2, OwnerPolicy.parseStreamDisplayIdForAndroidHost("display-2", "background", ""),
+                "explicit bg display-2 preserved");
+        ok(OwnerPolicy.isStreamHostTargetedAtSelf("mobile:peerb", "peerb", "", ""),
+                "mobile:<nick> alias matches self");
 
         // 3. Forced LiveScreenMirrorActivity/ChaosRelayService stream errors emit redacted ERROR entries into Card 4
         AuditLogBuffer buf = new AuditLogBuffer();
@@ -537,27 +551,31 @@ public class AuditAndTargetHarness {
                 "targetHost invalid Bearer " + synBearer
                         + " relay_secret=" + synSecretHex
                         + " spki_b64=" + synSpki
+                        + " hmac_hex=abcd1234 e2ee_nonce_b64=shortnonce12"
                         + " from 10.42.0.19:9443 " + synEmail + " " + synBeacon);
         long t0 = 1_767_100_000_000L;
-        buf.appendRedactedError(AuditLogBuffer.Category.ERRORS, "stream.start error (op13)", forcedStartErr, t0);
+        buf.appendRedactedError(AuditLogBuffer.Category.ERRORS, "stream.start error (peerb)", forcedStartErr, t0);
         buf.append(
                 AuditLogBuffer.Category.SECURITY,
                 AuditLogBuffer.Level.ERROR,
-                "Stream cert rejected for op13: auth_mac_hex=" + synSecretHex + " spki_sha256=" + synSecretHex,
+                "Stream cert rejected for peerb: auth_mac_hex=" + synSecretHex + " spki_sha256=" + synSecretHex,
                 t0 + 1000L);
         buf.append(
                 AuditLogBuffer.Category.RPC,
                 AuditLogBuffer.Level.INFO,
-                "stream.start initiated -> op13 (target=op13, display-0).",
+                "stream.start initiated -> peerb (target=peerb, display-0).",
                 t0 + 2000L);
 
         Map<AuditLogBuffer.Category, Integer> counts = buf.categoryCounts();
         ok(counts.get(AuditLogBuffer.Category.ERRORS) >= 2, "expected >=2 ERROR entries, got " + counts);
         String errsRendered = buf.renderFiltered(AuditLogBuffer.Category.ERRORS);
         String bundleRendered = buf.renderForDiagnosticsBundle();
-        ok(errsRendered.contains("stream.start error (op13)"), "missing stream.start error prefix: " + errsRendered);
+        ok(errsRendered.contains("stream.start error (peerb)"), "missing stream.start error prefix: " + errsRendered);
         ok(errsRendered.contains("IllegalArgumentException"), "missing exception class tag: " + errsRendered);
-        for (String leaked : new String[]{synSecretHex, synBearer, synSpki, "10.42.0.19", "9443", synEmail, "SuperSecretBeaconPayload"}) {
+        for (String leaked : new String[]{
+                synSecretHex, synBearer, synSpki, "abcd1234", "shortnonce12",
+                "10.42.0.19", "9443", synEmail, "SuperSecretBeaconPayload"
+        }) {
             ok(!errsRendered.contains(leaked), "SECRET LEAKED in ERRORS filter (" + leaked + "): " + errsRendered);
             ok(!bundleRendered.contains(leaked), "SECRET LEAKED in diagnostics bundle (" + leaked + "): " + bundleRendered);
         }
@@ -614,9 +632,9 @@ public class A2AStreamWireDriver {
     public static void main(String[] args) throws Exception {
         String mode = args[0];
         if ("bootstrap".equals(mode)) {
-            String rawHostDeviceId = args[1];   // "OnePlus CPH2649"
-            String hostNickname = args[2];      // "op13"
-            String rawViewerDeviceId = args[3]; // "samsung SM-S948B"
+            String rawHostDeviceId = args[1];   // "Acme PhoneModelB"
+            String hostNickname = args[2];      // "peerb"
+            String rawViewerDeviceId = args[3]; // "Vendor HandsetA"
             String viewerNickname = args[4];    // "phone"
             byte[] e2eeKey = Base64.getDecoder().decode(args[5]);
             long nowMs = System.currentTimeMillis();
@@ -625,17 +643,20 @@ public class A2AStreamWireDriver {
             kpg.initialize(new ECGenParameterSpec("secp256r1"));
             KeyPair ownerKp = kpg.generateKeyPair();
             KeyPair viewerKp = kpg.generateKeyPair();
+            KeyPair otherViewerKp = kpg.generateKeyPair();
 
             byte[] ownerSpkiDer = ownerKp.getPublic().getEncoded();
             byte[] viewerSpkiDer = viewerKp.getPublic().getEncoded();
+            byte[] otherViewerSpkiDer = otherViewerKp.getPublic().getEncoded();
             String ownerSpkiB64 = Base64.getEncoder().encodeToString(ownerSpkiDer);
             String viewerSpkiB64 = Base64.getEncoder().encodeToString(viewerSpkiDer);
+            String viewerSpkiSha = ChaosEnvelopeVerifier.sha256Hex(viewerSpkiDer);
 
             // Owner signs PeerStreamCapabilityCert using canonical cert transcript
             JSONObject cert = new JSONObject()
                     .put("schema", "chaos-peer-stream-cert/v1")
                     .put("owner_spki_sha256", ChaosEnvelopeVerifier.sha256Hex(ownerSpkiDer))
-                    .put("viewer_device_spki_sha256", ChaosEnvelopeVerifier.sha256Hex(viewerSpkiDer))
+                    .put("viewer_device_spki_sha256", viewerSpkiSha)
                     .put("host_scope", "*")
                     .put("allowed_ops", new JSONArray(Arrays.asList(
                             "stream.frame", "stream.input", "stream.start", "stream.status", "stream.stop")))
@@ -648,10 +669,26 @@ public class A2AStreamWireDriver {
             sig.update(certTranscript.getBytes(StandardCharsets.UTF_8));
             cert.put("signature_b64", Base64.getEncoder().encodeToString(sig.sign()));
 
+            // Second valid cert bound to otherViewerKp (for SPKI sender-binding mismatch test)
+            JSONObject otherCert = new JSONObject()
+                    .put("schema", "chaos-peer-stream-cert/v1")
+                    .put("owner_spki_sha256", ChaosEnvelopeVerifier.sha256Hex(ownerSpkiDer))
+                    .put("viewer_device_spki_sha256", ChaosEnvelopeVerifier.sha256Hex(otherViewerSpkiDer))
+                    .put("host_scope", "*")
+                    .put("allowed_ops", new JSONArray(Arrays.asList(
+                            "stream.frame", "stream.input", "stream.start", "stream.status", "stream.stop")))
+                    .put("cert_epoch", 1L)
+                    .put("issued_at_ms", nowMs)
+                    .put("expires_at_ms", nowMs + 300_000L);
+            Signature sig2 = Signature.getInstance("SHA256withECDSA");
+            sig2.initSign(ownerKp.getPrivate());
+            sig2.update(ChaosEnvelopeVerifier.canonicalPeerStreamCertJson(otherCert).getBytes(StandardCharsets.UTF_8));
+            otherCert.put("signature_b64", Base64.getEncoder().encodeToString(sig2.sign()));
+
             String canonicalHost = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(rawHostDeviceId, hostNickname);
             String canonicalViewer = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(rawViewerDeviceId, viewerNickname);
-            if (!"op13".equals(canonicalHost)) {
-                throw new AssertionError("Expected canonicalHost=op13, got " + canonicalHost);
+            if (!"peerb".equals(canonicalHost)) {
+                throw new AssertionError("Expected canonicalHost=peerb, got " + canonicalHost);
             }
             if (!"phone".equals(canonicalViewer)) {
                 throw new AssertionError("Expected canonicalViewer=phone, got " + canonicalViewer);
@@ -667,6 +704,10 @@ public class A2AStreamWireDriver {
             JSONObject startMsg = ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
                     cert, viewerKp.getPrivate(), viewerSpkiDer, "stream.start", canonicalHost, 1L,
                     "a2a-start-nonce-000123456789", nowMs, startBody);
+
+            JSONObject mismatchStartMsg = ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
+                    otherCert, otherViewerKp.getPrivate(), otherViewerSpkiDer, "stream.start", canonicalHost, 1L,
+                    "a2a-mismatch-nonce-0001234567", nowMs, startBody);
 
             JSONObject inputBody = new JSONObject()
                     .put("src_device_id", canonicalViewer)
@@ -687,6 +728,12 @@ public class A2AStreamWireDriver {
             JSONObject stopMsg = ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
                     cert, viewerKp.getPrivate(), viewerSpkiDer, "stream.stop", canonicalHost, 1L,
                     "a2a-stop-nonce-000123456789", nowMs, stopBody);
+
+            // SPKI-pinned paired host target (dev-android-<spki12>) start message
+            String spkiHostTarget = "dev-android-aabbccddeeff";
+            JSONObject spkiStartMsg = ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
+                    cert, viewerKp.getPrivate(), viewerSpkiDer, "stream.start", spkiHostTarget, 1L,
+                    "a2a-spkihost-nonce-0001234567", nowMs, startBody);
 
             // Host encrypts AES-256-GCM frame identically to ChaosRelayService.startStreamFramePump
             byte[] iv = new byte[12];
@@ -715,8 +762,11 @@ public class A2AStreamWireDriver {
             JSONObject out = new JSONObject()
                     .put("owner_spki_b64", ownerSpkiB64)
                     .put("viewer_spki_b64", viewerSpkiB64)
+                    .put("viewer_spki_sha256", viewerSpkiSha)
                     .put("cert", cert)
                     .put("start", startMsg)
+                    .put("mismatch_start", mismatchStartMsg)
+                    .put("spki_host_start", spkiStartMsg)
                     .put("input", inputMsg)
                     .put("stop", stopMsg)
                     .put("frame", frameMsg);
@@ -725,12 +775,15 @@ public class A2AStreamWireDriver {
             JSONObject startMsg = new JSONObject(Files.readString(Path.of(args[1])));
             String ownerSpkiB64 = args[2];
             String hostTarget = startMsg.optString("host_device_id", "");
-            if (!OwnerPolicy.isStreamHostTargetedAtSelf(hostTarget, "op13", "", "OnePlus CPH2649")) {
-                throw new AssertionError("Host op13 did not match target " + hostTarget);
+            if (!OwnerPolicy.isStreamHostTargetedAtSelf(hostTarget, "peerb", "", "Acme PhoneModelB")) {
+                throw new AssertionError("Host peerb did not match target " + hostTarget);
             }
-            int parsedDisplayId = OwnerPolicy.parseStreamDisplayId(startMsg.opt("display_id"));
-            if (parsedDisplayId != 0) {
-                throw new AssertionError("Expected parsedDisplayId=0, got " + parsedDisplayId);
+            int parsedDisplayId = OwnerPolicy.parseStreamDisplayIdForAndroidHost(
+                    startMsg.opt("display_id"),
+                    startMsg.optString("screen", "background"),
+                    startMsg.optString("execution_surface", ""));
+            if (parsedDisplayId != -1) {
+                throw new AssertionError("Expected parsedDisplayId=-1 for default background display-0, got " + parsedDisplayId);
             }
             String verifiedSha = ChaosEnvelopeVerifier.verifyPeerStreamAuth(
                     startMsg.getJSONObject("peer_stream_cert"),
@@ -750,7 +803,7 @@ public class A2AStreamWireDriver {
                     frameMsg.optString("src_device_id", ""),
                     frameMsg.optString("host_device_id", ""),
                     payload.optString("host_device_id", ""));
-            if (!OwnerPolicy.shouldDecodeStreamFrame("stream.frame", msgHost, "op13", "op13")) {
+            if (!OwnerPolicy.shouldDecodeStreamFrame("stream.frame", msgHost, "peerb", "peerb")) {
                 throw new AssertionError("shouldDecodeStreamFrame rejected msgHost=" + msgHost);
             }
             byte[] iv = Base64.getDecoder().decode(payload.optString("e2ee_nonce_b64", ""));
@@ -777,9 +830,9 @@ public class A2AStreamWireDriver {
                     str(classes_dir),
                     "org.automatest.chaoscontrol.A2AStreamWireDriver",
                     "bootstrap",
-                    "OnePlus CPH2649",
-                    "op13",
-                    "samsung SM-S948B",
+                    "Acme PhoneModelB",
+                    "peerb",
+                    "Vendor HandsetA",
                     "phone",
                     e2ee_key_b64,
                 ],
@@ -792,6 +845,7 @@ public class A2AStreamWireDriver {
             bundle = json.loads(boot_run.stdout.strip())
             owner_spki_b64 = bundle["owner_spki_b64"]
             viewer_spki_b64 = bundle["viewer_spki_b64"]
+            viewer_spki_sha = bundle["viewer_spki_sha256"]
             cert = bundle["cert"]
 
             async def _run_e2e() -> None:
@@ -813,35 +867,43 @@ public class A2AStreamWireDriver {
                         lambda r, w: relay_mod.handle_client(state, r, w), "127.0.0.1", 0
                     )
                     port = server.sockets[0].getsockname()[1]
-                    r_desk = w_desk = r_phone = w_phone = r_op13 = w_op13 = None
+                    r_desk = w_desk = r_phone = w_phone = r_peerb = w_peerb = None
                     try:
-                        # 1. Connect desktop issuer (rog), primary mobile viewer (phone), secondary mobile host (op13)
+                        # 1. Connect desktop issuer (workstation), primary mobile viewer (phone), secondary mobile host (peerb)
                         r_desk, w_desk, _ = await _connect_ws_peer(
                             port,
                             relay_secret,
                             slot="desktop",
-                            nickname="rog",
-                            device_id="dev-desktop-86504fba99cd",
+                            nickname="workstation",
+                            device_id="dev-linux-111122223333",
                         )
-                        r_phone, w_phone, _ = await _connect_ws_peer(
+                        r_phone, w_phone, phone_authed = await _connect_ws_peer(
                             port,
                             relay_secret,
                             slot="mobile",
                             nickname="phone",
-                            device="samsung SM-S948B",
+                            device="Vendor HandsetA",
                         )
-                        r_op13, w_op13, _ = await _connect_ws_peer(
+                        r_peerb, w_peerb, peerb_authed = await _connect_ws_peer(
                             port,
                             relay_secret,
                             slot="mobile",
-                            nickname="op13",
-                            device="OnePlus CPH2649",
+                            nickname="peerb",
+                            device="Acme PhoneModelB",
                         )
                         self.assertIn("phone", state.mobile_writers)
-                        self.assertIn("op13", state.mobile_writers)
+                        self.assertIn("peerb", state.mobile_writers)
 
-                        # 2. phone sends stream.cert_request targeting mobile host "op13":
-                        #    Relay MUST route to desktop issuer "rog" (NOT ERR_DESKTOP_OFFLINE!).
+                        # Pin SPKIs on fleet_peers + mobile_sessions so BLOCKER-1 & BLOCKER-3 are exercised live!
+                        phone_did = str(phone_authed["device_id"])
+                        peerb_did = str(peerb_authed["device_id"])
+                        peerb_spki = "aabbccddeeff" + ("0" * 52)
+                        state.fleet_peers[phone_did]["spki_sha256"] = viewer_spki_sha
+                        state.fleet_peers[peerb_did]["spki_sha256"] = peerb_spki
+                        state.mobile_sessions["peerb"]["device_spki_sha256"] = peerb_spki
+
+                        # 2. phone sends stream.cert_request targeting mobile host "peerb":
+                        #    Relay MUST route to desktop issuer "workstation" (NOT ERR_DESKTOP_OFFLINE!).
                         cert_req = {
                             "type": "stream.cert_request",
                             "request_id": "a2a-cert-req-1",
@@ -851,7 +913,7 @@ public class A2AStreamWireDriver {
                             "ts_ms": int(time.time() * 1000),
                             "pop_sig_b64": "AAAA",
                             "auth_mac_hex": "a" * 64,
-                            "host_device_id": "op13",
+                            "host_device_id": "peerb",
                         }
                         w_phone.write(_make_ws_frame(0x1, json.dumps(cert_req).encode("utf-8"), masked=True))
                         await w_phone.drain()
@@ -885,21 +947,29 @@ public class A2AStreamWireDriver {
                         self.assertTrue(got_cert_resp["ok"])
                         self.assertEqual(got_cert_resp["peer_stream_cert"], cert)
 
-                        # 3. phone sends JDK-signed stream.start over live TCP WS -> relay accepts & forwards to op13
+                        # BLOCKER-1 regression check: pinned peer claiming nickname alias "phone" with
+                        # ANOTHER device's valid cert+PoP MUST be rejected with STREAM_CERT_SENDER_SPKI_MISMATCH!
+                        w_phone.write(_make_ws_frame(0x1, json.dumps(bundle["mismatch_start"]).encode("utf-8"), masked=True))
+                        await w_phone.drain()
+                        mismatch_ack = await _ws_read_json(r_phone)
+                        self.assertFalse(mismatch_ack.get("ok", True), mismatch_ack)
+                        self.assertEqual(mismatch_ack.get("error_code"), "STREAM_CERT_SENDER_SPKI_MISMATCH")
+
+                        # 3. phone sends JDK-signed stream.start over live TCP WS -> relay accepts & forwards to peerb
                         w_phone.write(_make_ws_frame(0x1, json.dumps(bundle["start"]).encode("utf-8"), masked=True))
                         await w_phone.drain()
 
                         start_ack = await _ws_read_json(r_phone)
                         self.assertTrue(start_ack.get("ok"), start_ack)
-                        self.assertEqual(start_ack["host_device_id"], "op13")
+                        self.assertEqual(start_ack["host_device_id"], "peerb")
                         self.assertEqual(start_ack["active_writer_device_id"], "phone")
 
-                        fwd_start = await _ws_read_json(r_op13)
+                        fwd_start = await _ws_read_json(r_peerb)
                         self.assertEqual(fwd_start["type"], "stream.start")
-                        self.assertEqual(fwd_start["host_device_id"], "op13")
+                        self.assertEqual(fwd_start["host_device_id"], "peerb")
                         self.assertEqual(fwd_start["src_device_id"], "phone")
 
-                        # 4. JDK 17 verifies incoming stream.start on Android host op13
+                        # 4. JDK 17 verifies incoming stream.start on Android host peerb
                         fwd_start_file = td_path / "fwd_start.json"
                         fwd_start_file.write_text(json.dumps(fwd_start), encoding="utf-8")
                         host_ver = subprocess.run(
@@ -919,35 +989,35 @@ public class A2AStreamWireDriver {
                         )
                         self.assertEqual(host_ver.returncode, 0, f"JDK host verify failed:\n{host_ver.stderr}")
                         self.assertIn("HOST_VERIFIED:", host_ver.stdout)
-                        self.assertIn(":display=0", host_ver.stdout)
+                        self.assertIn(":display=-1", host_ver.stdout)
 
-                        # 5. op13 sends stream.status + AES-256-GCM encrypted stream.frame back to phone
+                        # 5. peerb sends stream.status + AES-256-GCM encrypted stream.frame back to phone
                         host_status = {
                             "type": "stream.status",
-                            "src_device_id": "op13",
+                            "src_device_id": "peerb",
                             "dst_device_id": "phone",
-                            "host_device_id": "op13",
+                            "host_device_id": "peerb",
                             "payload": {"ok": True, "state": "STREAMING_ZERO_BFRAME", "target_fps": 30, "generation_epoch": 1},
                         }
-                        w_op13.write(_make_ws_frame(0x1, json.dumps(host_status).encode("utf-8"), masked=True))
-                        await w_op13.drain()
-                        op13_status_ack = await _ws_read_json(r_op13)
-                        self.assertTrue(op13_status_ack.get("ok"), op13_status_ack)
+                        w_peerb.write(_make_ws_frame(0x1, json.dumps(host_status).encode("utf-8"), masked=True))
+                        await w_peerb.drain()
+                        peerb_status_ack = await _ws_read_json(r_peerb)
+                        self.assertTrue(peerb_status_ack.get("ok"), peerb_status_ack)
                         phone_got_status = await _ws_read_json(r_phone)
                         self.assertEqual(phone_got_status["type"], "stream.status")
-                        self.assertEqual(phone_got_status["host_device_id"], "op13")
+                        self.assertEqual(phone_got_status["host_device_id"], "peerb")
                         self.assertEqual(phone_got_status["payload"]["state"], "STREAMING_ZERO_BFRAME")
 
-                        w_op13.write(_make_ws_frame(0x1, json.dumps(bundle["frame"]).encode("utf-8"), masked=True))
-                        await w_op13.drain()
-                        frame_ack = await _ws_read_json(r_op13)
+                        w_peerb.write(_make_ws_frame(0x1, json.dumps(bundle["frame"]).encode("utf-8"), masked=True))
+                        await w_peerb.drain()
+                        frame_ack = await _ws_read_json(r_peerb)
                         self.assertTrue(frame_ack.get("ok"), frame_ack)
                         self.assertIn("phone", frame_ack.get("routed_to", []))
 
                         phone_got_frame = await _ws_read_json(r_phone)
                         self.assertEqual(phone_got_frame["type"], "stream.frame")
-                        self.assertEqual(phone_got_frame["src_device_id"], "op13")
-                        self.assertEqual(phone_got_frame["host_device_id"], "op13")
+                        self.assertEqual(phone_got_frame["src_device_id"], "peerb")
+                        self.assertEqual(phone_got_frame["host_device_id"], "peerb")
 
                         # JDK 17 viewer checks authoritative host attribution + decrypts AES-256-GCM frame
                         frame_file = td_path / "frame.json"
@@ -970,34 +1040,55 @@ public class A2AStreamWireDriver {
                         self.assertEqual(dec_run.returncode, 0, f"JDK decrypt failed:\n{dec_run.stderr}")
                         self.assertIn("VIEWER_DECRYPTED:A2A_LIVE_FRAME_BYTES_OK", dec_run.stdout)
 
-                        # 6. phone sends JDK-signed stream.input -> routed cleanly to op13
+                        # 6. phone sends JDK-signed stream.input -> routed cleanly to peerb
                         w_phone.write(_make_ws_frame(0x1, json.dumps(bundle["input"]).encode("utf-8"), masked=True))
                         await w_phone.drain()
                         in_ack = await _ws_read_json(r_phone)
                         self.assertTrue(in_ack.get("ok"), in_ack)
                         self.assertTrue(in_ack.get("routed"), in_ack)
-                        fwd_in = await _ws_read_json(r_op13)
+                        fwd_in = await _ws_read_json(r_peerb)
                         self.assertEqual(fwd_in["type"], "stream.input")
                         self.assertEqual(fwd_in["action"], "tap")
 
-                        # 7. Negative security checks:
-                        #    (a) op13 spoofing src_device_id="phone" MUST fail ERR_SENDER_IDENTITY_SPOOFED
+                        # 7. BLOCKER-3 regression: SPKI-pinned paired host target dev-android-<spki12>
+                        w_phone.write(_make_ws_frame(0x1, json.dumps(bundle["spki_host_start"]).encode("utf-8"), masked=True))
+                        await w_phone.drain()
+                        spki_start_ack = await _ws_read_json(r_phone)
+                        self.assertTrue(spki_start_ack.get("ok"), spki_start_ack)
+                        fwd_spki_start = await _ws_read_json(r_peerb)
+                        self.assertEqual(fwd_spki_start["host_device_id"], "dev-android-aabbccddeeff")
+                        spki_reply = {
+                            "type": "stream.status",
+                            "src_device_id": "dev-android-aabbccddeeff",
+                            "dst_device_id": "phone",
+                            "host_device_id": "dev-android-aabbccddeeff",
+                            "payload": {"ok": True, "state": "STREAMING_ZERO_BFRAME"},
+                        }
+                        w_peerb.write(_make_ws_frame(0x1, json.dumps(spki_reply).encode("utf-8"), masked=True))
+                        await w_peerb.drain()
+                        spki_reply_ack = await _ws_read_json(r_peerb)
+                        self.assertTrue(spki_reply_ack.get("ok"), spki_reply_ack)
+                        phone_got_spki_status = await _ws_read_json(r_phone)
+                        self.assertEqual(phone_got_spki_status["host_device_id"], "dev-android-aabbccddeeff")
+
+                        # 8. Negative security checks:
+                        #    (a) peerb spoofing src_device_id="phone" MUST fail ERR_SENDER_IDENTITY_SPOOFED
                         spoof_msg = {
                             "type": "stream.status",
                             "src_device_id": "phone",
-                            "host_device_id": "op13",
+                            "host_device_id": "peerb",
                         }
-                        w_op13.write(_make_ws_frame(0x1, json.dumps(spoof_msg).encode("utf-8"), masked=True))
-                        await w_op13.drain()
-                        spoof_ack = await _ws_read_json(r_op13)
+                        w_peerb.write(_make_ws_frame(0x1, json.dumps(spoof_msg).encode("utf-8"), masked=True))
+                        await w_peerb.drain()
+                        spoof_ack = await _ws_read_json(r_peerb)
                         self.assertFalse(spoof_ack.get("ok", True))
                         self.assertEqual(spoof_ack.get("error_code"), "ERR_SENDER_IDENTITY_SPOOFED")
 
-                        #    (b) viewer phone emitting stream.frame for host op13 MUST fail ERR_NOT_STREAM_HOST
+                        #    (b) viewer phone emitting stream.frame for host peerb MUST fail ERR_NOT_STREAM_HOST
                         fake_frame = {
                             "type": "stream.frame",
                             "src_device_id": "phone",
-                            "host_device_id": "op13",
+                            "host_device_id": "peerb",
                             "payload": {"state": "STREAMING_ZERO_BFRAME"},
                         }
                         w_phone.write(_make_ws_frame(0x1, json.dumps(fake_frame).encode("utf-8"), masked=True))
@@ -1006,15 +1097,30 @@ public class A2AStreamWireDriver {
                         self.assertFalse(fake_frame_ack.get("ok", True))
                         self.assertEqual(fake_frame_ack.get("error_code"), "ERR_NOT_STREAM_HOST")
 
-                        # 8. Clean stream.stop
+                        #    (c) unsolicited stream.status to non-viewer workstation MUST NOT be forwarded
+                        unsol_status = {
+                            "type": "stream.status",
+                            "src_device_id": "peerb",
+                            "dst_device_id": "workstation",
+                            "host_device_id": "peerb",
+                            "payload": {"ok": False, "error_code": "UNSOLICITED"},
+                        }
+                        w_peerb.write(_make_ws_frame(0x1, json.dumps(unsol_status).encode("utf-8"), masked=True))
+                        await w_peerb.drain()
+                        _unsol_ack = await _ws_read_json(r_peerb)
+                        self.assertTrue(_unsol_ack.get("ok"))
+                        with self.assertRaises(asyncio.TimeoutError):
+                            await _ws_read_json(r_desk, timeout=0.15)
+
+                        # 9. Clean stream.stop
                         w_phone.write(_make_ws_frame(0x1, json.dumps(bundle["stop"]).encode("utf-8"), masked=True))
                         await w_phone.drain()
                         stop_ack = await _ws_read_json(r_phone)
                         self.assertTrue(stop_ack.get("ok"), stop_ack)
-                        fwd_stop = await _ws_read_json(r_op13)
+                        fwd_stop = await _ws_read_json(r_peerb)
                         self.assertEqual(fwd_stop["type"], "stream.stop")
                     finally:
-                        for w in (w_desk, w_phone, w_op13):
+                        for w in (w_desk, w_phone, w_peerb):
                             if w is not None:
                                 w.close()
                         server.close()
@@ -1031,7 +1137,7 @@ public class A2AStreamWireDriver {
         self.assertIn("ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost", main_src)
         self.assertIn("ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost", mirror_src)
         self.assertIn("ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost", relay_src)
-        self.assertIn("OwnerPolicy.parseStreamDisplayId", relay_src)
+        self.assertIn("OwnerPolicy.parseStreamDisplayIdForAndroidHost", relay_src)
 
         # Card 4 Audit Log wired in LiveScreenMirrorActivity, ChaosRelayService, MainActivity
         self.assertIn("ShizukuBridgeManager.get(this).appendLog(", mirror_src)

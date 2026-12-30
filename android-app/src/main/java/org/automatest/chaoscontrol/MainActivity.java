@@ -2291,7 +2291,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                                 + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
-                        Toast.makeText(this, "Peer " + action + " failed: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "Peer " + action + " failed " + CaliberAsyncAction.redactErrorTag(t), Toast.LENGTH_SHORT).show();
                     }
                 });
             }

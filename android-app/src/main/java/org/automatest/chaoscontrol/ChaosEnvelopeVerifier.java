@@ -1848,11 +1848,60 @@ public final class ChaosEnvelopeVerifier {
         return true;
     }
 
+    private static String sanitizeStreamTargetHostCandidate(String source) {
+        if (source == null || source.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(128, source.length()));
+        boolean lastDash = false;
+        for (int i = 0; i < source.length() && sb.length() < 128; i++) {
+            char ch = source.charAt(i);
+            if (Character.isWhitespace(ch)) {
+                if (sb.length() > 0 && !lastDash) {
+                    sb.append('-');
+                    lastDash = true;
+                }
+            } else if ((ch >= 'A' && ch <= 'Z')
+                    || (ch >= 'a' && ch <= 'z')
+                    || (ch >= '0' && ch <= '9')
+                    || ch == '.' || ch == '_' || ch == ':' || ch == '-') {
+                if (ch == '-') {
+                    if (sb.length() > 0 && !lastDash) {
+                        sb.append('-');
+                        lastDash = true;
+                    }
+                } else {
+                    sb.append(ch);
+                    lastDash = false;
+                }
+            }
+        }
+        int end = sb.length();
+        while (end > 0 && sb.charAt(end - 1) == '-') {
+            end--;
+        }
+        String sanitized = sb.substring(0, end);
+        if (sanitized.isEmpty()) {
+            return "";
+        }
+        char first = sanitized.charAt(0);
+        boolean alphaNumFirst = (first >= 'A' && first <= 'Z')
+                || (first >= 'a' && first <= 'z')
+                || (first >= '0' && first <= '9');
+        if (!alphaNumFirst) {
+            sanitized = "h-" + sanitized;
+        }
+        if (sanitized.length() > 128) {
+            sanitized = sanitized.substring(0, 128);
+        }
+        return (sanitized.length() >= 2 && isValidStreamTargetHost(sanitized)) ? sanitized : "";
+    }
+
     /**
      * Resolves a canonical whitespace-free printable ASCII stream target host for PeerStreamCapabilityCert
      * PoP signing and relay routing (#396).
      * Prefers valid {@code deviceId}, else valid {@code nickname}, else a sanitized non-whitespace ASCII
-     * fallback (never returning an empty or whitespace-containing string).
+     * fallback from {@code deviceId} then {@code nickname} (never returning an empty or whitespace-containing string).
      */
     public static String resolveCanonicalStreamTargetHost(String deviceId, String nickname) {
         String cleanDeviceId = deviceId == null ? "" : deviceId.trim();
@@ -1863,52 +1912,13 @@ public final class ChaosEnvelopeVerifier {
         if (isRelaySafeStreamTargetHost(cleanNick)) {
             return cleanNick;
         }
-        String source = !cleanDeviceId.isEmpty() ? cleanDeviceId : cleanNick;
-        if (!source.isEmpty()) {
-            StringBuilder sb = new StringBuilder(Math.min(128, source.length()));
-            boolean lastDash = false;
-            for (int i = 0; i < source.length() && sb.length() < 128; i++) {
-                char ch = source.charAt(i);
-                if (Character.isWhitespace(ch)) {
-                    if (sb.length() > 0 && !lastDash) {
-                        sb.append('-');
-                        lastDash = true;
-                    }
-                } else if ((ch >= 'A' && ch <= 'Z')
-                        || (ch >= 'a' && ch <= 'z')
-                        || (ch >= '0' && ch <= '9')
-                        || ch == '.' || ch == '_' || ch == ':' || ch == '-') {
-                    if (ch == '-') {
-                        if (sb.length() > 0 && !lastDash) {
-                            sb.append('-');
-                            lastDash = true;
-                        }
-                    } else {
-                        sb.append(ch);
-                        lastDash = false;
-                    }
-                }
-            }
-            int end = sb.length();
-            while (end > 0 && sb.charAt(end - 1) == '-') {
-                end--;
-            }
-            String sanitized = sb.substring(0, end);
-            if (!sanitized.isEmpty()) {
-                char first = sanitized.charAt(0);
-                boolean alphaNumFirst = (first >= 'A' && first <= 'Z')
-                        || (first >= 'a' && first <= 'z')
-                        || (first >= '0' && first <= '9');
-                if (!alphaNumFirst) {
-                    sanitized = "h-" + sanitized;
-                }
-                if (sanitized.length() > 128) {
-                    sanitized = sanitized.substring(0, 128);
-                }
-                if (sanitized.length() >= 2 && isValidStreamTargetHost(sanitized)) {
-                    return sanitized;
-                }
-            }
+        String sanitizedDev = sanitizeStreamTargetHostCandidate(cleanDeviceId);
+        if (!sanitizedDev.isEmpty()) {
+            return sanitizedDev;
+        }
+        String sanitizedNick = sanitizeStreamTargetHostCandidate(cleanNick);
+        if (!sanitizedNick.isEmpty()) {
+            return sanitizedNick;
         }
         return "remote-host";
     }
