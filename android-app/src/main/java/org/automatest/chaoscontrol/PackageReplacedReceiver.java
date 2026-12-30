@@ -60,8 +60,8 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
         return ChaosConfigStore.isValidRelayWsUrl(wsUrl)
                 || ChaosConfigStore.isValidRelayWsUrl(tunnelWsUrl)
                 || ChaosConfigStore.isValidRelayWsUrl(lanWsUrl)
-                || (cleanBeacon.startsWith(MultiTransportFailover.CCB1_PREFIX)
-                    && cleanBeacon.length() > MultiTransportFailover.CCB1_PREFIX.length());
+                || (cleanBeacon.startsWith("CCB1.")
+                    && cleanBeacon.length() > "CCB1.".length());
     }
 
     static boolean shouldRestartRelay(
