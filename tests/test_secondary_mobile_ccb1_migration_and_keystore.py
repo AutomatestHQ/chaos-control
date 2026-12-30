@@ -1165,6 +1165,7 @@ public final class UpgradeHarness {
             )
 
             # Scenario 5: Simulate pre-fix op13 APK that stuck quick-tunnel URL into ws_url (same op13 keys)
+            owner_spki_escaped = vault["owner_pub_spki_b64"].replace("=", "\\=")
             legacy_prefs = root / "legacy_op13.properties"
             legacy_prefs.write_text(
                 "\n".join([
@@ -1172,7 +1173,7 @@ public final class UpgradeHarness {
                     f"e2ee_key_hex={op13_vault['e2ee_master_key_hex']}",
                     f"device_spki_sha256={op13_vault['device_spki_sha256']}",
                     "device_nickname=op13",
-                    f"sealed_owner_spki_b64={vault['owner_pub_spki_b64'].replace('=', '\\=')}",
+                    f"sealed_owner_spki_b64={owner_spki_escaped}",
                     "sealed_defaults_sha256=deadbeef",
                 ])
                 + "\n",
@@ -1198,7 +1199,7 @@ public final class UpgradeHarness {
                     f"secret_hex={rotated_secret}",
                     f"device_spki_sha256={op13_vault['device_spki_sha256']}",
                     "device_nickname=op13",
-                    f"sealed_owner_spki_b64={vault['owner_pub_spki_b64'].replace('=', '\\=')}",
+                    f"sealed_owner_spki_b64={owner_spki_escaped}",
                     "sealed_defaults_sha256=oldsha",
                     f"last_sealed_e2ee_sha256={__import__('hashlib').sha256(op13_vault['e2ee_master_key_hex'].encode()).hexdigest()}",
                     f"last_sealed_device_spki_sha256={op13_vault['device_spki_sha256']}",
@@ -1307,7 +1308,7 @@ public final class UpgradeHarness {
                     f"secret_hex={relay_secret}",
                     f"device_spki_sha256={op13_vault['device_spki_sha256']}",
                     "device_nickname=op13",
-                    f"sealed_owner_spki_b64={vault['owner_pub_spki_b64'].replace('=', '\\=')}",
+                    f"sealed_owner_spki_b64={owner_spki_escaped}",
                     "sealed_defaults_sha256=oldsha",
                     f"last_sealed_e2ee_sha256={__import__('hashlib').sha256(op13_vault['e2ee_master_key_hex'].encode()).hexdigest()}",
                     f"last_sealed_device_spki_sha256={op13_vault['device_spki_sha256']}",
