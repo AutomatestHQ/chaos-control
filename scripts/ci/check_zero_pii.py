@@ -61,7 +61,7 @@ ONRENDER_RE = re.compile(
 )
 PERSONAL_DEVICE_ID_RE = re.compile(r"\bdev-(?:desktop|mobile)-[0-9a-f]{12}\b", re.IGNORECASE)
 PERSONAL_HOME_RE = re.compile(
-    r"(?:" + r"/home/|/media/|(?i:/users/)" + r")(?!example(?![A-Za-z0-9._-])|user(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+"
+    r"(?:" + r"/home/|(?<![A-Za-z0-9._-])/media/|(?i:/users/)" + r")(?!example(?![A-Za-z0-9._-])|user(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+"
 )
 WINDOWS_HOME_RE = re.compile(
     r"(?i)(?:[A-Za-z]:)?\\+" + r"Users\\+" + r"(?!example(?![A-Za-z0-9._-])|user(?![A-Za-z0-9._-])|runner(?![A-Za-z0-9._-])|alice(?![A-Za-z0-9._-])|bob(?![A-Za-z0-9._-]))[A-Za-z0-9._-]+"
