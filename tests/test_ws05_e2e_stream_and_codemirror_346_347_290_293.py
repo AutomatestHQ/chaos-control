@@ -1245,7 +1245,7 @@ public class HintsDriver {
             self.assertEqual(run_h.returncode, 0, f"HintsDriver failed:\n{run_h.stderr}")
             self.assertIn("HINTS_OK", run_h.stdout)
 
-        # Real Chrome headless E2E against ~80 KB CodeMirror 5 hidden <textarea> + zoomed PopupWindow
+        # Real Chrome headless E2E against >= 80 KiB CodeMirror 5 hidden <textarea> + zoomed PopupWindow + clipboard readback
         chrome_bin = shutil.which("google-chrome") or shutil.which("chromium")
         if chrome_bin:
             with tempfile.TemporaryDirectory() as td:
@@ -1267,23 +1267,29 @@ body { margin: 0; zoom: 1.5; font-family: monospace; }
 <script>
 const ta = document.getElementById('cm5-ta');
 const line = '.sqs-block-code { color: #0F172A; border-color: #64748B; padding: 12px; }\\n';
-ta.value = line.repeat(1100);
+ta.value = line.repeat(1150);
 ta.focus();
+let clipboardBuf = '';
 ta.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) {
     ta.select();
+    clipboardBuf = ta.value.slice(ta.selectionStart, ta.selectionEnd);
     document.getElementById('floating_popup_container').dataset.dismissed = 'ctrl_a';
   }
 });
 const initialLen = ta.value.length;
+const initialBytes = new TextEncoder().encode(ta.value).length;
 ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', keyCode: 65, ctrlKey: true, bubbles: true }));
 const selLen = ta.selectionEnd - ta.selectionStart;
-if (selLen === initialLen && initialLen > 75000) {
-  ta.value = '/* replaced 80KB buffer */';
+const clipBytes = new TextEncoder().encode(clipboardBuf).length;
+if (selLen === initialLen && initialBytes >= 81920 && clipBytes === initialBytes) {
+  ta.value = '/* replaced 80KiB buffer */';
 }
 document.title = JSON.stringify({
   initialLen,
+  initialBytes,
   selLen,
+  clipBytes,
   finalLen: ta.value.length,
   finalValue: ta.value,
   dismissed: document.getElementById('floating_popup_container').dataset.dismissed || ''
@@ -1308,8 +1314,13 @@ document.title = JSON.stringify({
                     check=False,
                 )
                 self.assertEqual(chrome_run.returncode, 0, chrome_run.stderr)
-                self.assertIn("/* replaced 80KB buffer */", chrome_run.stdout)
+                self.assertIn("/* replaced 80KiB buffer */", chrome_run.stdout)
                 self.assertIn("ctrl_a", chrome_run.stdout)
+                self.assertIn('"initialBytes":85100', chrome_run.stdout)
+                self.assertIn('"clipBytes":85100', chrome_run.stdout)
+
+        # Verify ADR-003 single-approval invariant holds alongside allowlist hints
+        self.assertEqual(cc.MID_RUN_APPROVALS_ALLOWED, 0)
 
     def test_05_issue_293_ci_concurrency_and_module_registration(self) -> None:
         ci_yml = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")

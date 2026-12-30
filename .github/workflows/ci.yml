@@ -496,7 +496,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Typecheck iOS Companion Caliber v2.1 SwiftUI kit against iOS Simulator SDK
+      - name: Typecheck iOS Companion & SwiftPM Caliber v2.1 / Extension Contracts against iOS Simulator SDK
         run: |
           set -euo pipefail
           SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
@@ -506,7 +506,22 @@ jobs:
             ios-companion-app/ChaosControlIOS/UI/Caliber/CaliberControlKit.swift \
             ios-companion-app/ChaosControlIOS/Transport/ChaosTransportPersistenceContract.swift \
             ios-companion-app/ChaosControlIOS/Bridge/ChaosCompanionBridgeContract.swift
-          echo "[PASS] iOS Simulator SDK SwiftUI typecheck passed (CaliberControlKit.swift + ChaosTransportPersistenceContract.swift + ChaosCompanionBridgeContract.swift)."
+          xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$SDK_PATH" \
+            -target arm64-apple-ios17.0-simulator \
+            ios-app/Sources/ChaosControlCore/CaliberDesignTokens.swift \
+            ios-app/Sources/ChaosControlCore/ChaosControlContracts.swift \
+            ios-app/Sources/ChaosControlCore/ChaosAppleExtensionContracts.swift
+          echo "[PASS] iOS Simulator SDK SwiftUI & extension contract typecheck passed."
+
+      - name: Run unsigned SwiftPM/XCTest contract suite (CaliberControlKit, ChaosBroadcastUploadExt, ChaosLiveActivityExt)
+        run: |
+          set -euo pipefail
+          (
+            cd ios-app
+            swift test --filter ChaosControlCoreTests
+          )
+          echo "[PASS] Unsigned SwiftPM/XCTest contracts verified for CaliberControlKit, ChaosBroadcastUploadExt, and ChaosLiveActivityExt."
 
   ios-xtool-ipa:
     name: iOS macOS-15 Zero-Secret xtool .ipa Build & Verify (#372)
