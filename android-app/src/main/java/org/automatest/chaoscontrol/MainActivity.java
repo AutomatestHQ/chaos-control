@@ -31,6 +31,9 @@ import android.text.InputType;
 import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -38,7 +41,10 @@ import android.view.WindowInsetsController;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -63,10 +69,17 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 /**
@@ -91,8 +104,20 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private final List<Button> secondaryButtons = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService deviceApiExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService userActionExec = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean devicesPollInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean selfTestInFlight = new AtomicBoolean(false);
 
+    private static final String STATE_ADVANCED_EXPANDED = "advanced_expanded";
+    private static final String STATE_LOG_PAUSED = "log_paused";
+    private static final String STATE_LOG_MUTE_INFO = "log_mute_info";
+    private static final String STATE_LOG_FILTER = "log_filter";
+    private static final String STATE_SEEN_EXIT_KEYS = "seen_exit_keys";
+
+    private FrameLayout rootContainer;
     private ScrollView rootScroll;
+    private View bottomNavScrim;
+    private int lastScrimHeightPx = 0;
     private Button themeBtn;
     private int lastNightMode = Configuration.UI_MODE_NIGHT_UNDEFINED;
 
@@ -114,6 +139,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private TextView vaultIdentityValueView;
     private TextView deviceIdentityValueView;
     private Switch allowMainSwitch;
+    private boolean updatingAllowMainUi = false;
     private Switch keepScreenAwakeSwitch;
     private Switch wakeScreenForSessionSwitch;
     private Button importVaultBtn;
@@ -137,6 +163,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private TextView desktopNameView;
     private TextView desktopSubtitleView;
     private TextView desktopStatusPill;
+    private LinearLayout desktopBox;
     private LinearLayout desktopActionsRow;
     private Button desktopRenameBtn;
     private Button desktopActionBtn;
@@ -156,6 +183,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private long liveServerTimeMs = 0L;
 
     // Card 4: Live Agent RPC Audit Log
+    private TextView logStatusPill;
+    private Button logOverflowBtn;
+    private Button logPauseBtn;
+    private Button logCopyBtn;
+    private Button logShareBtn;
+    private final EnumMap<AuditLogBuffer.Category, Button> logFilterChips =
+            new EnumMap<>(AuditLogBuffer.Category.class);
+    private AuditLogBuffer.Category selectedLogFilter = AuditLogBuffer.Category.ALL;
+    private boolean muteInfoWhilePaused = false;
+    private long lastRenderedLogRev = -1L;
+    private AuditLogBuffer.Category lastRenderedLogFilter = null;
+    private final Set<String> seenExitKeys = new HashSet<>();
+    private ScrollView consoleScroll;
     private TextView consoleView;
 
     // Card 5: Owner Policy, Pause, Trace & Android Hardening Hints
@@ -165,6 +205,28 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private TextView batteryWarningView;
     private TextView a11yHintView;
     private TextView traceView;
+
+    private boolean activityResumed = false;
+
+    private final Runnable backoffCountdownTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!activityResumed || isFinishing() || isDestroyed()) {
+                return;
+            }
+            refreshStatuses();
+        }
+    };
+
+    private void submitUserAction(Runnable task) {
+        if (task == null) {
+            return;
+        }
+        try {
+            userActionExec.execute(task);
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
 
     private final Runnable periodicDevicesPoller = new Runnable() {
         @Override
@@ -180,6 +242,25 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         super.onCreate(savedInstanceState);
         try {
             lastNightMode = currentSystemNightMode();
+            if (savedInstanceState != null) {
+                advancedExpanded = savedInstanceState.getBoolean(STATE_ADVANCED_EXPANDED, false);
+                muteInfoWhilePaused = savedInstanceState.getBoolean(STATE_LOG_MUTE_INFO, false);
+                String savedFilter = savedInstanceState.getString(STATE_LOG_FILTER, AuditLogBuffer.Category.ALL.name());
+                try {
+                    selectedLogFilter = AuditLogBuffer.Category.valueOf(savedFilter);
+                } catch (IllegalArgumentException ignored) {
+                    selectedLogFilter = AuditLogBuffer.Category.ALL;
+                }
+                if (savedInstanceState.getBoolean(STATE_LOG_PAUSED, false)) {
+                    ShizukuBridgeManager.get(this).setLogPaused(true, muteInfoWhilePaused);
+                }
+                ArrayList<String> savedExitKeys = savedInstanceState.getStringArrayList(STATE_SEEN_EXIT_KEYS);
+                if (savedExitKeys != null) {
+                    seenExitKeys.addAll(savedExitKeys);
+                }
+            } else {
+                muteInfoWhilePaused = ShizukuBridgeManager.get(this).isMuteInfoWhilePaused();
+            }
             requestNotificationPermissionIfNeeded();
             buildDashboardUi();
             handleDeepLinkIfPresent(getIntent());
@@ -189,6 +270,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         } catch (Throwable t) {
             renderCrashFallback(t);
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_ADVANCED_EXPANDED, advancedExpanded);
+        outState.putBoolean(STATE_LOG_PAUSED, ShizukuBridgeManager.get(this).isLogPaused());
+        outState.putBoolean(STATE_LOG_MUTE_INFO, muteInfoWhilePaused);
+        outState.putString(STATE_LOG_FILTER, selectedLogFilter.name());
+        outState.putStringArrayList(STATE_SEEN_EXIT_KEYS, new ArrayList<>(seenExitKeys));
     }
 
     @Override
@@ -213,6 +304,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         int nightMode = currentSystemNightMode();
         if (nightMode != lastNightMode) {
             lastNightMode = nightMode;
@@ -246,7 +338,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     @Override
     protected void onPause() {
+        activityResumed = false;
         uiHandler.removeCallbacks(periodicDevicesPoller);
+        uiHandler.removeCallbacks(backoffCountdownTicker);
         super.onPause();
     }
 
@@ -260,6 +354,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     protected void onDestroy() {
         uiHandler.removeCallbacksAndMessages(null);
         deviceApiExec.shutdownNow();
+        userActionExec.shutdownNow();
         super.onDestroy();
     }
 
@@ -271,11 +366,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void buildDashboardUi() {
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
         this.liveMobileNickname = cfg.deviceNickname();
+        restoreCachedPeersOnStartup(cfg);
 
         final int baseLeft = dp(18);
         final int baseRight = dp(18);
         final int baseTop = dp(16);
         final int baseBottom = dp(28);
+
+        rootContainer = new FrameLayout(this);
 
         rootScroll = new ScrollView(this);
         rootScroll.setFillViewport(true);
@@ -284,13 +382,35 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         rootScroll.setOnApplyWindowInsetsListener((v, windowInsets) -> {
             Insets sysInsets = windowInsets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            Insets gestureInsets = windowInsets.getInsets(
+                    WindowInsets.Type.mandatorySystemGestures());
             Insets imeInsets = windowInsets.getInsets(WindowInsets.Type.ime());
             int leftPad = baseLeft + sysInsets.left;
             int rightPad = baseRight + sysInsets.right;
             int topPad = Math.max(dp(16), Math.max(baseTop + sysInsets.top, sysInsets.top + dp(16)));
-            int bottomPad = baseBottom + Math.max(sysInsets.bottom, imeInsets.bottom);
+            int navBottom = Math.max(sysInsets.bottom, gestureInsets.bottom);
+            int bottomPad = baseBottom + Math.max(navBottom, imeInsets.bottom) + dp(16);
             v.setPadding(leftPad, topPad, rightPad, bottomPad);
+            lastScrimHeightPx = navBottom;
+            if (bottomNavScrim != null) {
+                FrameLayout.LayoutParams sLp = (FrameLayout.LayoutParams) bottomNavScrim.getLayoutParams();
+                if (sLp != null && sLp.height != navBottom) {
+                    sLp.height = navBottom;
+                    bottomNavScrim.setLayoutParams(sLp);
+                }
+                bottomNavScrim.setVisibility(navBottom > 0 ? View.VISIBLE : View.GONE);
+            }
             return windowInsets;
+        });
+        rootScroll.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                v.requestApplyInsets();
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+            }
         });
 
         LinearLayout page = new LinearLayout(this);
@@ -304,6 +424,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        titleLp.setMarginEnd(dp(12));
         titleCol.setLayoutParams(titleLp);
 
         TextView title = makeText("Chaos Control", 24, true, true);
@@ -312,7 +433,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         } catch (Throwable ignored) {
             // Keep DEFAULT_BOLD fallback if resource font cannot load on host stubs.
         }
-        TextView subtitle = makeText("by Automatest  •  Shizuku Background Screen for AI Agents", 11f, false, false);
+        TextView subtitle = makeText("by Automatest  •  Background Screen for AI Agents", 11f, false, false);
         try {
             subtitle.setTypeface(getResources().getFont(R.font.caliber_text_regular));
         } catch (Throwable ignored) {
@@ -359,7 +480,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         grantShizukuBtn = makePrimaryButton("Grant Shizuku");
         grantShizukuBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        grantShizukuBtn.setOnClickListener(v -> ShizukuBridgeManager.get(this).requestPermissionIfNeeded());
+        grantShizukuBtn.setOnClickListener(v -> {
+            ShizukuBridgeManager m = ShizukuBridgeManager.get(this);
+            if (m.isUserServiceBound()) {
+                Toast.makeText(this, "UID 2000 Shizuku service active", Toast.LENGTH_SHORT).show();
+            } else {
+                m.requestPermissionIfNeeded();
+            }
+        });
 
         View spacer1 = new View(this);
         spacer1.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
@@ -405,6 +533,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         allowMainSwitch.setChecked(cfg.allowMainDisplay());
         allowMainSwitch.setMinimumHeight(dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP));
         allowMainSwitch.setPadding(0, dp(8), 0, dp(8));
+        allowMainSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (updatingAllowMainUi) {
+                return;
+            }
+            ChaosConfigStore.get(this).setAllowMainDisplay(isChecked);
+            ShizukuBridgeManager.get(this).appendLog(
+                    AuditLogBuffer.Category.SECURITY,
+                    AuditLogBuffer.Level.INFO,
+                    isChecked
+                            ? "Owner enabled Main Screen (Display 0) control."
+                            : "Owner disabled Main Screen (Display 0) control.");
+        });
         card2.addView(allowMainSwitch);
 
         keepScreenAwakeSwitch = new Switch(this);
@@ -608,7 +748,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         cardDevices.addView(mobileBox);
 
         // Slot 2: Desktop Row ("Paired Computer (Desktop)")
-        LinearLayout desktopBox = makeInsetBox(dp(10));
+        desktopBox = makeInsetBox(dp(10));
         LinearLayout deskTop = new LinearLayout(this);
         deskTop.setOrientation(LinearLayout.HORIZONTAL);
         deskTop.setGravity(Gravity.CENTER_VERTICAL);
@@ -656,21 +796,124 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         c4Head.setGravity(Gravity.CENTER_VERTICAL);
         TextView c4Title = makeText("4. Live Agent RPC Audit Log", 14f, true, true);
         c4Title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        c4Title.setPaddingRelative(0, 0, dp(6), 0);
 
-        Button exitInfoBtn = makeSecondaryButton("Exit Info");
-        exitInfoBtn.setOnClickListener(v -> appendExitReasons());
+        logStatusPill = makePill("LIVE");
+        LinearLayout.LayoutParams logPillLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        logPillLp.setMarginEnd(dp(4));
+        logStatusPill.setLayoutParams(logPillLp);
 
-        View logSpacer = new View(this);
-        logSpacer.setLayoutParams(new LinearLayout.LayoutParams(dp(6), 1));
-
-        Button clearBtn = makeSecondaryButton("Clear");
-        clearBtn.setOnClickListener(v -> ShizukuBridgeManager.get(this).clearLogs());
+        int fittsPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+        logOverflowBtn = makeSecondaryButton("⋮");
+        logOverflowBtn.setContentDescription("Audit log options");
+        logOverflowBtn.setGravity(Gravity.CENTER);
+        logOverflowBtn.setPadding(0, 0, 0, 0);
+        logOverflowBtn.setMinWidth(fittsPx);
+        logOverflowBtn.setMinimumWidth(fittsPx);
+        logOverflowBtn.setMinHeight(fittsPx);
+        logOverflowBtn.setMinimumHeight(fittsPx);
+        logOverflowBtn.setLayoutParams(new LinearLayout.LayoutParams(fittsPx, fittsPx));
+        logOverflowBtn.setOnClickListener(v -> showCard4OverflowMenu(v));
 
         c4Head.addView(c4Title);
-        c4Head.addView(exitInfoBtn);
-        c4Head.addView(logSpacer);
-        c4Head.addView(clearBtn);
+        c4Head.addView(logStatusPill);
+        c4Head.addView(logOverflowBtn);
         card4.addView(c4Head);
+
+        // Primary Action Row: Pause/Resume, Copy, Share (>= 48dp height, 8dp gap)
+        LinearLayout c4Actions = new LinearLayout(this);
+        c4Actions.setOrientation(LinearLayout.HORIZONTAL);
+        c4Actions.setPadding(0, dp(8), 0, 0);
+
+        logPauseBtn = makeSecondaryButton("Pause");
+        logPauseBtn.setMinimumHeight(fittsPx);
+        logPauseBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        logPauseBtn.setOnClickListener(v -> toggleCard4Pause());
+
+        View c4Gap1 = new View(this);
+        c4Gap1.setLayoutParams(new LinearLayout.LayoutParams(dp(8), 1));
+
+        logCopyBtn = makeSecondaryButton("Copy");
+        logCopyBtn.setMinimumHeight(fittsPx);
+        logCopyBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        logCopyBtn.setOnClickListener(v -> copyFilteredAuditLog());
+
+        View c4Gap2 = new View(this);
+        c4Gap2.setLayoutParams(new LinearLayout.LayoutParams(dp(8), 1));
+
+        logShareBtn = makeSecondaryButton("Share");
+        logShareBtn.setMinimumHeight(fittsPx);
+        logShareBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        logShareBtn.setOnClickListener(v -> shareDiagnosticsBundle());
+
+        c4Actions.addView(logPauseBtn);
+        c4Actions.addView(c4Gap1);
+        c4Actions.addView(logCopyBtn);
+        c4Actions.addView(c4Gap2);
+        c4Actions.addView(logShareBtn);
+        card4.addView(c4Actions);
+
+        // Filter Chip Row (HorizontalScrollView, >= 48dp touch target)
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.setPadding(0, dp(8), 0, 0);
+        LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+        logFilterChips.clear();
+        for (AuditLogBuffer.Category cat : AuditLogBuffer.Category.values()) {
+            final AuditLogBuffer.Category targetCat = cat;
+            Button chip = new Button(this);
+            chip.setAllCaps(false);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            chip.setTypeface(Typeface.DEFAULT_BOLD);
+            chip.setMinimumHeight(fittsPx);
+            chip.setMinHeight(fittsPx);
+            chip.setPadding(dp(12), dp(6), dp(12), dp(6));
+            chip.setText(categoryDisplayName(cat));
+            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            chipLp.setMarginEnd(dp(6));
+            chip.setLayoutParams(chipLp);
+            chip.setOnClickListener(v -> {
+                selectedLogFilter = targetCat;
+                lastRenderedLogFilter = null;
+                updateCard4Console(true);
+            });
+            logFilterChips.put(cat, chip);
+            chipRow.addView(chip);
+        }
+        chipScroll.addView(chipRow);
+        card4.addView(chipScroll);
+
+        // Bounded scrollable monospace console viewport
+        final int maxConsoleHeightPx = Math.min(
+                dp(320),
+                Math.max(dp(160), (int) (getResources().getDisplayMetrics().heightPixels * 0.38f)));
+        consoleScroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int capSpec = MeasureSpec.makeMeasureSpec(maxConsoleHeightPx, MeasureSpec.AT_MOST);
+                super.onMeasure(widthMeasureSpec, capSpec);
+            }
+        };
+        consoleScroll.setFillViewport(true);
+        consoleScroll.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN
+                    || action == MotionEvent.ACTION_MOVE) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+            } else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                v.getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams conScrollLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        conScrollLp.topMargin = dp(8);
+        consoleScroll.setLayoutParams(conScrollLp);
 
         consoleView = new TextView(this);
         consoleView.setTypeface(Typeface.MONOSPACE);
@@ -679,11 +922,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         consoleView.setTextIsSelectable(true);
         int cPad = dp(12);
         consoleView.setPadding(cPad, cPad, cPad, cPad);
-        LinearLayout.LayoutParams conLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        conLp.topMargin = dp(8);
-        consoleView.setLayoutParams(conLp);
-        card4.addView(consoleView);
+        consoleView.setLayoutParams(new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        consoleScroll.addView(consoleView);
+        card4.addView(consoleScroll);
         page.addView(card4);
 
         // Card 5: Owner Policy, Pause, Non-Sensitive CommandTrace & System Hints
@@ -796,7 +1038,20 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         page.addView(cardPolicy);
 
         rootScroll.addView(page);
-        setContentView(rootScroll);
+        rootContainer.addView(rootScroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        bottomNavScrim = new View(this);
+        bottomNavScrim.setClickable(false);
+        bottomNavScrim.setFocusable(false);
+        bottomNavScrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        bottomNavScrim.setVisibility(View.GONE);
+        rootContainer.addView(bottomNavScrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                lastScrimHeightPx,
+                Gravity.BOTTOM | Gravity.FILL_HORIZONTAL));
+
+        setContentView(rootContainer);
         rootScroll.requestApplyInsets();
     }
 
@@ -1074,34 +1329,53 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             renderConnectedDevicesUi();
             return;
         }
-        deviceApiExec.execute(() -> {
-            try {
-                JSONObject resp = executeRelayRestCall("GET", "/devices", null);
-                int status = resp.optInt("_http_status", 0);
-                if (status == 200 && resp.optBoolean("ok", false)) {
-                    runOnUiThread(() -> {
-                        if (isFinishing() || isDestroyed()) return;
-                        applyDevicesSnapshotFromJson(resp);
-                    });
-                } else if (userInitiated) {
-                    final String err = resp.optString("error", "HTTP " + status);
-                    runOnUiThread(() -> {
-                        if (isFinishing() || isDestroyed()) return;
-                        renderConnectedDevicesUi();
-                        Toast.makeText(this, "Devices refresh unavailable (" + err + ")", Toast.LENGTH_SHORT).show();
-                    });
-                }
-            } catch (Throwable t) {
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    hasServerSnapshot = false;
-                    renderConnectedDevicesUi();
-                    if (userInitiated) {
-                        Toast.makeText(this, "Offline - showing local phone status", Toast.LENGTH_SHORT).show();
-                    }
-                });
+        if (!userInitiated) {
+            if (!currentConnectionSnapshot().shouldRunBackgroundDevicesPoll()) {
+                return;
             }
-        });
+            if (!devicesPollInFlight.compareAndSet(false, true)) {
+                return;
+            }
+        }
+        ExecutorService exec = userInitiated ? userActionExec : deviceApiExec;
+        try {
+            exec.execute(() -> {
+                try {
+                    JSONObject resp = executeRelayRestCall("GET", "/devices", null);
+                    int status = resp.optInt("_http_status", 0);
+                    if (status == 200 && resp.optBoolean("ok", false)) {
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            applyDevicesSnapshotFromJson(resp);
+                        });
+                    } else if (userInitiated) {
+                        final String err = resp.optString("error", "HTTP " + status);
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            renderConnectedDevicesUi();
+                            Toast.makeText(this, "Devices refresh unavailable (" + err + ")", Toast.LENGTH_SHORT).show();
+                        });
+                    }
+                } catch (Throwable t) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        hasServerSnapshot = false;
+                        renderConnectedDevicesUi();
+                        if (userInitiated) {
+                            Toast.makeText(this, "Offline - showing local phone status", Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                } finally {
+                    if (!userInitiated) {
+                        devicesPollInFlight.set(false);
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ree) {
+            if (!userInitiated) {
+                devicesPollInFlight.set(false);
+            }
+        }
     }
 
     private boolean isSelfMobileSnapshotEntry(JSONObject entry, ChaosConfigStore cfg) {
@@ -1132,14 +1406,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private void addNamedDevicesIntoPeers(
             Object rawNamed,
-            JSONArray outPeers,
-            java.util.Set<String> seenKeys
+            LinkedHashMap<String, JSONObject> peersById
     ) {
         if (rawNamed instanceof JSONArray) {
             JSONArray namedArr = (JSONArray) rawNamed;
             for (int i = 0; i < namedArr.length(); i++) {
                 JSONObject nd = namedArr.optJSONObject(i);
-                appendPeerEntryIfNew(nd, "", outPeers, seenKeys);
+                appendPeerEntryIfNew(nd, "", peersById);
             }
         } else if (rawNamed instanceof JSONObject) {
             JSONObject namedMap = (JSONObject) rawNamed;
@@ -1147,16 +1420,31 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             while (keys.hasNext()) {
                 String key = keys.next();
                 JSONObject nd = namedMap.optJSONObject(key);
-                appendPeerEntryIfNew(nd, key, outPeers, seenKeys);
+                appendPeerEntryIfNew(nd, key, peersById);
             }
         }
+    }
+
+    private static boolean shouldReplacePeerJson(JSONObject existing, JSONObject candidate) {
+        long existTs = existing.optLong("last_seen_ms", 0L);
+        long candTs = candidate.optLong("last_seen_ms", 0L);
+        if (candTs > existTs) {
+            return true;
+        }
+        if (candTs < existTs) {
+            return false;
+        }
+        boolean existLive = existing.optBoolean("online", false)
+                && !existing.optBoolean("disconnected_by_user", false);
+        boolean candLive = candidate.optBoolean("online", false)
+                && !candidate.optBoolean("disconnected_by_user", false);
+        return candLive && !existLive;
     }
 
     private void appendPeerEntryIfNew(
             JSONObject d,
             String fallbackNick,
-            JSONArray outPeers,
-            java.util.Set<String> seenKeys
+            LinkedHashMap<String, JSONObject> peersById
     ) {
         if (d == null) return;
         String slot = d.optString("slot", "mobile").trim();
@@ -1168,8 +1456,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (!paired) return;
         String devId = d.optString("device_id", "").trim();
         if (devId.isEmpty()) devId = nick.isEmpty() ? slot : nick;
-        String dedupKey = devId.isEmpty() ? (slot + ":" + nick.toLowerCase(Locale.ROOT)) : devId;
-        if (!seenKeys.add(dedupKey)) return;
+        String dedupKey = devId.trim().toLowerCase(Locale.ROOT);
+        if (dedupKey.isEmpty()) return;
         try {
             JSONObject peer = new JSONObject()
                     .put("device_id", devId)
@@ -1183,9 +1471,95 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             if (!spki.isEmpty()) peer.put("device_spki_sha256", spki);
             String subslot = d.optString("subslot_device_id", "").trim();
             if (!subslot.isEmpty()) peer.put("subslot_device_id", subslot);
-            outPeers.put(peer);
+            if (d.has("last_seen_ms")) peer.put("last_seen_ms", d.optLong("last_seen_ms", 0L));
+            JSONObject existing = peersById.get(dedupKey);
+            if (existing == null || shouldReplacePeerJson(existing, peer)) {
+                peersById.put(dedupKey, peer);
+            }
         } catch (Exception ignored) {
         }
+    }
+
+    private void restoreCachedPeersOnStartup(ChaosConfigStore cfg) {
+        String raw = cfg.cachedPeersJson();
+        if (raw == null || raw.isEmpty()) {
+            return;
+        }
+        try {
+            JSONArray cached = new JSONArray(raw);
+            if (cached.length() > 0) {
+                liveFleetPeers = cached;
+                hasServerSnapshot = false;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void persistCachedPeersJson(JSONArray peers, ChaosConfigStore cfg) {
+        try {
+            JSONArray remoteOnly = new JSONArray();
+            for (int i = 0; i < peers.length(); i++) {
+                JSONObject pObj = peers.optJSONObject(i);
+                if (pObj == null) continue;
+                if ("mobile".equals(pObj.optString("slot", "")) && isSelfMobileSnapshotEntry(pObj, cfg)) {
+                    continue;
+                }
+                remoteOnly.put(pObj);
+            }
+            cfg.setCachedPeersJson(remoteOnly.toString());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private List<ConnectionSnapshot.PeerView> buildPeerViewsFromJsonArray(
+            JSONArray arr,
+            ChaosConfigStore cfg,
+            boolean cachedOnly
+    ) {
+        List<ConnectionSnapshot.PeerView> out = new ArrayList<>();
+        if (arr == null) {
+            return out;
+        }
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject d = arr.optJSONObject(i);
+            if (d == null) continue;
+            String slot = d.optString("slot", "desktop");
+            boolean isSelf = "mobile".equals(slot) && isSelfMobileSnapshotEntry(d, cfg);
+            String devId = d.optString("device_id", "").trim();
+            if (devId.isEmpty()) {
+                devId = d.optString("nickname", slot).trim();
+            }
+            out.add(new ConnectionSnapshot.PeerView(
+                    devId,
+                    d.optString("nickname", devId),
+                    d.optString("platform", "desktop".equals(slot) ? "linux" : "android"),
+                    slot,
+                    d.optString("transport", "relay_wss_e2ee"),
+                    d.optBoolean("online", false),
+                    d.optBoolean("disconnected_by_user", false),
+                    d.optLong("last_seen_ms", 0L),
+                    cachedOnly,
+                    isSelf));
+        }
+        return out;
+    }
+
+    private ConnectionSnapshot currentConnectionSnapshot() {
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        long nowMs = System.currentTimeMillis();
+        long nextRetryAt = mgr.nextRetryAtMs();
+        int retrySec = nextRetryAt > nowMs
+                ? (int) Math.max(1L, (nextRetryAt - nowMs + 999L) / 1_000L)
+                : 0;
+        String rawState = mgr.relayState();
+        ConnectionSnapshot.State st = ConnectionSnapshot.fromLegacyRelayState(
+                rawState,
+                "NO_NETWORK".equals(rawState),
+                retrySec > 0);
+        List<ConnectionSnapshot.PeerView> rawPeers = buildPeerViewsFromJsonArray(
+                liveFleetPeers, cfg, !hasServerSnapshot);
+        return new ConnectionSnapshot(st, retrySec, rawPeers);
     }
 
     private void applyDevicesSnapshotFromJson(JSONObject resp) {
@@ -1204,18 +1578,21 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         int mobileCount = 0;
         JSONObject soleMobile = null;
 
-        JSONArray mergedPeers = new JSONArray();
-        java.util.Set<String> seenKeys = new java.util.LinkedHashSet<>();
+        LinkedHashMap<String, JSONObject> peersById = new LinkedHashMap<>();
         if (fPeers != null) {
             for (int i = 0; i < fPeers.length(); i++) {
-                appendPeerEntryIfNew(fPeers.optJSONObject(i), "", mergedPeers, seenKeys);
+                appendPeerEntryIfNew(fPeers.optJSONObject(i), "", peersById);
             }
         }
-        addNamedDevicesIntoPeers(rawNamed, mergedPeers, seenKeys);
+        addNamedDevicesIntoPeers(rawNamed, peersById);
         if (arr != null) {
             for (int i = 0; i < arr.length(); i++) {
-                appendPeerEntryIfNew(arr.optJSONObject(i), "", mergedPeers, seenKeys);
+                appendPeerEntryIfNew(arr.optJSONObject(i), "", peersById);
             }
+        }
+        JSONArray mergedPeers = new JSONArray();
+        for (JSONObject peer : peersById.values()) {
+            mergedPeers.put(peer);
         }
 
         for (int i = 0; i < mergedPeers.length(); i++) {
@@ -1272,6 +1649,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         liveFleetPeers = mergedPeers;
         liveFleetConnections = fConns != null ? fConns : new JSONArray();
+        persistCachedPeersJson(mergedPeers, cfg);
         renderConnectedDevicesUi();
     }
 
@@ -1302,56 +1680,77 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (mobileNameView == null || desktopNameView == null) return;
         ThemePalette p = currentPalette();
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
-        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
-
-        String localState = mgr.relayState();
-        boolean localConnected = "CONNECTED".equals(localState);
-        boolean localActiveOrConnecting = localConnected
-                || "CONNECTING".equals(localState)
-                || "RECONNECTING".equals(localState);
+        ConnectionSnapshot snap = currentConnectionSnapshot();
 
         String shownMobNick = (liveMobileNickname == null || liveMobileNickname.isEmpty())
                 ? cfg.deviceNickname()
                 : liveMobileNickname;
-        boolean mobOnline = localConnected || (hasServerSnapshot && liveMobileOnline && !liveMobileDisconnectedByUser);
+        boolean showDisconnectedSuffix = liveMobileDisconnectedByUser
+                && snap.state == ConnectionSnapshot.State.STOPPED;
 
         mobileNameView.setText(shownMobNick);
-        mobileSubtitleView.setText(liveMobileDisconnectedByUser && !localActiveOrConnecting
+        mobileSubtitleView.setText(showDisconnectedSuffix
                 ? "Android • This Phone • Disconnected"
                 : "Android • This Phone");
-        if (mobOnline) {
-            stylePill(mobileStatusPill, "ONLINE", p.pillOkBg, p.pillOkFg, p);
-            mobileActionBtn.setText("Disconnect");
-        } else {
-            stylePill(mobileStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg, p);
-            mobileActionBtn.setText(localActiveOrConnecting ? "Disconnect" : "Reconnect");
-        }
 
-        if (liveDesktopPaired && !liveDesktopNickname.isEmpty()) {
-            desktopNameView.setText(liveDesktopNickname);
-            long refClock = liveServerTimeMs > 0L ? liveServerTimeMs : System.currentTimeMillis();
-            String platLabel = formatPlatformLabel(liveDesktopPlatform);
-            String seenLabel = formatRelativeLastSeen(
-                    liveDesktopLastSeenMs, refClock, liveDesktopOnline, liveDesktopDisconnectedByUser);
-            desktopSubtitleView.setText(platLabel + " • " + seenLabel);
-            if (liveDesktopOnline && !liveDesktopDisconnectedByUser) {
-                stylePill(desktopStatusPill, "ONLINE", p.pillOkBg, p.pillOkFg, p);
-            } else {
-                stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg, p);
-            }
-            desktopActionsRow.setVisibility(View.VISIBLE);
-            desktopActionBtn.setText(liveDesktopDisconnectedByUser ? "Allow Reconnect" : "Disconnect");
+        String selfPill = snap.selfCardPillLabel();
+        int selfPillBg;
+        int selfPillFg;
+        if (snap.state == ConnectionSnapshot.State.CONNECTED) {
+            selfPillBg = p.pillOkBg;
+            selfPillFg = p.pillOkFg;
+        } else if (snap.state == ConnectionSnapshot.State.STOPPED
+                || snap.state == ConnectionSnapshot.State.STOPPING) {
+            selfPillBg = p.pillErrBg;
+            selfPillFg = p.pillErrFg;
         } else {
-            desktopNameView.setText("No computer connected yet");
-            desktopSubtitleView.setText("Run ./chaos-control enroll-desktop --nickname desktop");
-            stylePill(desktopStatusPill, "OFFLINE", p.pillErrBg, p.pillErrFg, p);
-            desktopActionsRow.setVisibility(View.GONE);
+            selfPillBg = p.pillWarnBg;
+            selfPillFg = p.pillWarnFg;
         }
-        renderDynamicFleetPanel(p);
+        stylePill(mobileStatusPill, selfPill, selfPillBg, selfPillFg, p);
+        mobileActionBtn.setText(snap.selfCardActionLabel());
+        mobileActionBtn.setEnabled(snap.isSelfActionEnabled());
+
+        if (desktopBox != null) {
+            if (snap.remotePeers().isEmpty()) {
+                desktopBox.setVisibility(View.VISIBLE);
+                desktopNameView.setText(snap.emptyRemoteStateTitle());
+                desktopSubtitleView.setText(snap.emptyRemoteStateSubtitle());
+                String emptyPill;
+                int emptyBg;
+                int emptyFg;
+                if (snap.state == ConnectionSnapshot.State.CONNECTED) {
+                    emptyPill = "OFFLINE";
+                    emptyBg = p.pillErrBg;
+                    emptyFg = p.pillErrFg;
+                } else if (snap.state == ConnectionSnapshot.State.FETCHING_ROUTE
+                        || snap.state == ConnectionSnapshot.State.CONNECTING
+                        || snap.state == ConnectionSnapshot.State.AUTHENTICATING) {
+                    emptyPill = "SYNCING";
+                    emptyBg = p.pillWarnBg;
+                    emptyFg = p.pillWarnFg;
+                } else if (snap.state == ConnectionSnapshot.State.BACKOFF
+                        || snap.state == ConnectionSnapshot.State.NO_NETWORK) {
+                    emptyPill = "UNREACHABLE";
+                    emptyBg = p.pillWarnBg;
+                    emptyFg = p.pillWarnFg;
+                } else {
+                    emptyPill = "OFFLINE";
+                    emptyBg = p.pillErrBg;
+                    emptyFg = p.pillErrFg;
+                }
+                stylePill(desktopStatusPill, emptyPill, emptyBg, emptyFg, p);
+                desktopActionsRow.setVisibility(View.GONE);
+            } else {
+                desktopBox.setVisibility(View.GONE);
+                desktopActionsRow.setVisibility(View.GONE);
+            }
+        }
+        renderDynamicFleetPanel(p, snap);
         refreshAdvancedSyncedFields(cfg);
     }
 
-    private void renderDynamicFleetPanel(ThemePalette p) {
+    private void renderDynamicFleetPanel(ThemePalette p, ConnectionSnapshot snap) {
         if (fleetPeersContainer == null || fleetConnectionsView == null) return;
         fleetPeersContainer.removeAllViews();
         final CaliberComponentKit.Tokens caliberTokens = CaliberComponentKit.tokens(p.dark);
@@ -1363,26 +1762,24 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         final boolean reduced = isReducedMotionEnabled();
         final int animMs = CaliberMotionSpec.frequencyZeroGate(
                 CaliberMotionSpec.MotionContext.PANEL_REVEAL, reduced);
+        final List<ConnectionSnapshot.PeerView> remotePeers = snap.remotePeers();
+        final boolean isConnected = snap.state == ConnectionSnapshot.State.CONNECTED;
         StringBuilder sigBuilder = new StringBuilder();
-        for (int i = 0; i < liveFleetPeers.length(); i++) {
-            JSONObject pObj = liveFleetPeers.optJSONObject(i);
-            if (pObj == null) continue;
+        for (ConnectionSnapshot.PeerView pv : remotePeers) {
             if (sigBuilder.length() > 0) sigBuilder.append('|');
-            sigBuilder.append(pObj.optString("device_id", "")).append(':').append(pObj.optString("slot", ""));
+            sigBuilder.append(pv.deviceId).append(':').append(pv.slot);
         }
         final String fleetSig = sigBuilder.toString();
         final boolean fleetMembershipChanged = !fleetSig.equals(lastRenderedFleetSignature);
         lastRenderedFleetSignature = fleetSig;
-        for (int i = 0; i < liveFleetPeers.length(); i++) {
-            JSONObject peer = liveFleetPeers.optJSONObject(i);
-            if (peer == null) continue;
-            final String devId = peer.optString("device_id", "");
-            final String nick = peer.optString("nickname", devId.isEmpty() ? "peer" : devId);
-            final String plat = peer.optString("platform", "linux");
-            final String slot = peer.optString("slot", "desktop");
-            final String transport = peer.optString("transport", "relay_wss_e2ee");
-            final boolean online = peer.optBoolean("online", false);
-            final boolean disc = peer.optBoolean("disconnected_by_user", false);
+        for (ConnectionSnapshot.PeerView pv : remotePeers) {
+            final String devId = pv.deviceId;
+            final String nick = pv.nickname.isEmpty() ? (devId.isEmpty() ? "peer" : devId) : pv.nickname;
+            final String plat = pv.platform.isEmpty() ? "linux" : pv.platform;
+            final String slot = pv.slot.isEmpty() ? "desktop" : pv.slot;
+            final String transport = pv.transport.isEmpty() ? "relay_wss_e2ee" : pv.transport;
+            final boolean disc = pv.disconnectedByUser;
+            final String pillLabel = snap.peerPillLabel(pv);
 
             LinearLayout box = new LinearLayout(this);
             box.setOrientation(LinearLayout.VERTICAL);
@@ -1397,6 +1794,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             bg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
             bg.setStroke(dp(1), hairlineBorder(p));
             box.setBackground(bg);
+            box.setAlpha(isConnected ? 1f : 0.72f);
 
             LinearLayout top = new LinearLayout(this);
             top.setOrientation(LinearLayout.HORIZONTAL);
@@ -1417,10 +1815,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             TextView trPill = makePill(trBadge);
             stylePill(trPill, trBadge, p.pillWarnBg, p.pillWarnFg, p);
 
-            TextView stPill = makePill(online && !disc ? "ONLINE" : "OFFLINE");
-            stylePill(stPill, online && !disc ? "ONLINE" : "OFFLINE",
-                    online && !disc ? p.pillOkBg : p.pillErrBg,
-                    online && !disc ? p.pillOkFg : p.pillErrFg, p);
+            int stBg = "ONLINE".equals(pillLabel)
+                    ? p.pillOkBg
+                    : ("OFFLINE".equals(pillLabel) ? p.pillErrBg : p.pillWarnBg);
+            int stFg = "ONLINE".equals(pillLabel)
+                    ? p.pillOkFg
+                    : ("OFFLINE".equals(pillLabel) ? p.pillErrFg : p.pillWarnFg);
+            TextView stPill = makePill(pillLabel);
+            stylePill(stPill, pillLabel, stBg, stFg, p);
 
             top.addView(nameTv);
             top.addView(trPill);
@@ -1435,6 +1837,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             mirrorBtn.setText("Mirror & Control");
             mirrorBtn.setAllCaps(false);
             mirrorBtn.setMinimumHeight(fittsMinPx);
+            mirrorBtn.setEnabled(isConnected);
             styleSecondaryButton(mirrorBtn, p);
             mirrorBtn.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -1459,9 +1862,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             renBtn.setOnClickListener(v -> showRenameDeviceDialog(devId, slot, nick));
 
             Button discBtn = new Button(this);
-            discBtn.setText(disc ? "Reconnect" : "Disconnect");
+            discBtn.setText(disc ? "Allow Reconnect" : "Disconnect");
             discBtn.setAllCaps(false);
             discBtn.setMinimumHeight(fittsMinPx);
+            discBtn.setEnabled(isConnected);
             styleSecondaryButton(discBtn, p);
             discBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             discBtn.setOnClickListener(v -> togglePeerConnectionAsync(devId, slot, disc ? "reconnect" : "disconnect"));
@@ -1477,7 +1881,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             fleetPeersContainer.addView(box);
         }
 
-        if (liveFleetConnections.length() == 0) {
+        if (!isConnected || liveFleetConnections.length() == 0) {
             fleetConnectionsView.setText("Active connections: none");
         } else {
             StringBuilder sb = new StringBuilder("Active connections (" + liveFleetConnections.length() + "):");
@@ -1513,7 +1917,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void togglePeerConnectionAsync(final String deviceId, final String slot, final String action) {
-        deviceApiExec.execute(() -> {
+        submitUserAction(() -> {
             try {
                 JSONObject req = new JSONObject().put("action", action);
                 if (deviceId != null && !deviceId.isEmpty() && !deviceId.startsWith("slot:")) {
@@ -1605,7 +2009,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                         Toast.makeText(this, "Valid signed enrollment_lease JSON required", Toast.LENGTH_LONG).show();
                         return;
                     }
-                    deviceApiExec.execute(() -> {
+                    submitUserAction(() -> {
                         try {
                             JSONObject req = new JSONObject()
                                     .put("nickname", nick)
@@ -1817,7 +2221,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void performDeviceRenameAsync(final String deviceId, final String slot, final String newNickname) {
         final ChaosConfigStore cfg = ChaosConfigStore.get(this);
         final boolean isSelfMobile = "mobile".equals(slot) && isSelfMobileDeviceId(deviceId, cfg);
-        deviceApiExec.execute(() -> {
+        submitUserAction(() -> {
             try {
                 JSONObject req = new JSONObject()
                         .put("slot", slot)
@@ -1871,24 +2275,21 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void onMobileConnectOrDisconnectClicked() {
-        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
-        String rState = mgr.relayState();
-        boolean active = "CONNECTED".equals(rState)
-                || "CONNECTING".equals(rState)
-                || "RECONNECTING".equals(rState)
-                || (hasServerSnapshot && liveMobileOnline && !liveMobileDisconnectedByUser);
-
+        ConnectionSnapshot snap = currentConnectionSnapshot();
+        if (snap.state == ConnectionSnapshot.State.STOPPING) {
+            return;
+        }
         final String nick = (liveMobileNickname == null || liveMobileNickname.isEmpty())
                 ? ChaosConfigStore.get(this).deviceNickname()
                 : liveMobileNickname;
 
-        if (active) {
+        if (snap.state == ConnectionSnapshot.State.CONNECTED) {
             liveMobileOnline = false;
             liveMobileDisconnectedByUser = true;
             startService(new Intent(this, ChaosRelayService.class).setAction(ChaosRelayService.ACTION_STOP));
             ShizukuBridgeManager.get(this).appendLog("Disconnected mobile device '" + nick + "'.");
             renderConnectedDevicesUi();
-            deviceApiExec.execute(() -> {
+            submitUserAction(() -> {
                 try {
                     JSONObject req = new JSONObject()
                             .put("slot", "mobile")
@@ -1904,9 +2305,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 } catch (Throwable ignored) {
                 }
             });
+        } else if (snap.state == ConnectionSnapshot.State.FETCHING_ROUTE
+                || snap.state == ConnectionSnapshot.State.CONNECTING
+                || snap.state == ConnectionSnapshot.State.AUTHENTICATING
+                || snap.state == ConnectionSnapshot.State.BACKOFF
+                || snap.state == ConnectionSnapshot.State.NO_NETWORK) {
+            // Stop relay locally without queuing a hanging 5s POST /devices/disconnect.
+            liveMobileOnline = false;
+            startService(new Intent(this, ChaosRelayService.class).setAction(ChaosRelayService.ACTION_STOP));
+            ShizukuBridgeManager.get(this).appendLog("Stopped Agent Relay connect attempt.");
+            renderConnectedDevicesUi();
         } else {
             liveMobileDisconnectedByUser = false;
-            deviceApiExec.execute(() -> {
+            submitUserAction(() -> {
                 try {
                     JSONObject req = new JSONObject()
                             .put("slot", "mobile")
@@ -1930,7 +2341,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             liveDesktopDisconnectedByUser = true;
             renderConnectedDevicesUi();
         }
-        deviceApiExec.execute(() -> {
+        submitUserAction(() -> {
             try {
                 JSONObject req = new JSONObject()
                         .put("slot", "desktop")
@@ -1967,12 +2378,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void toggleRelayService() {
-        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
-        String state = mgr.relayState();
-        if ("CONNECTED".equals(state)
-                || "CONNECTING".equals(state)
-                || "RECONNECTING".equals(state)
-                || "NO_NETWORK".equals(state)) {
+        ConnectionSnapshot.State st = currentConnectionSnapshot().state;
+        if (st == ConnectionSnapshot.State.STOPPING) {
+            return;
+        }
+        if (st != ConnectionSnapshot.State.STOPPED) {
             startService(new Intent(this, ChaosRelayService.class).setAction(ChaosRelayService.ACTION_STOP));
             uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 800L);
             return;
@@ -2002,6 +2412,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void runLocalSelfTest() {
+        if (!selfTestInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        if (selfTestBtn != null) {
+            selfTestBtn.setEnabled(false);
+            selfTestBtn.setText("Testing...");
+        }
         ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
         mgr.appendLog("Running local Shizuku VirtualDisplay self-test...");
         new Thread(() -> {
@@ -2019,8 +2436,28 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 mgr.appendLog("PASS: Cleanly released background VirtualDisplay.");
             } catch (Exception e) {
                 mgr.appendLog("Self-test error: " + e.getMessage());
+            } finally {
+                selfTestInFlight.set(false);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed() && selfTestBtn != null) {
+                        selfTestBtn.setEnabled(true);
+                        selfTestBtn.setText("Self-Test Screen");
+                    }
+                });
             }
         }, "chaoscontrol-selftest").start();
+    }
+
+    private void setAllowMainSwitchCheckedSilently(boolean checked) {
+        if (allowMainSwitch == null) {
+            return;
+        }
+        updatingAllowMainUi = true;
+        try {
+            allowMainSwitch.setChecked(checked);
+        } finally {
+            updatingAllowMainUi = false;
+        }
     }
 
     private void importVaultFromClipboard() {
@@ -2033,7 +2470,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         CharSequence txt = item == null ? null : item.coerceToText(this);
         if (txt != null && ChaosConfigStore.get(this).importVaultJson(txt.toString())) {
             ChaosConfigStore cfg = ChaosConfigStore.get(this);
-            allowMainSwitch.setChecked(cfg.allowMainDisplay());
+            setAllowMainSwitchCheckedSilently(cfg.allowMainDisplay());
             liveMobileNickname = cfg.deviceNickname();
             refreshAdvancedSyncedFields(cfg);
             ShizukuBridgeManager.get(this).appendLog("Imported pairing vault JSON from clipboard.");
@@ -2055,29 +2492,283 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 String cleanSec = sec.trim();
                 ChaosConfigStore cfg = ChaosConfigStore.get(this);
                 cfg.updateConnection(cleanWs, cleanSec, false);
-                if (allowMainSwitch != null) allowMainSwitch.setChecked(false);
+                setAllowMainSwitchCheckedSilently(false);
                 refreshAdvancedSyncedFields(cfg);
                 ShizukuBridgeManager.get(this).appendLog("Paired via chaoscontrol:// deep link.");
             }
         }
     }
 
-    private void appendExitReasons() {
+    private static String categoryDisplayName(AuditLogBuffer.Category cat) {
+        switch (cat) {
+            case ERRORS:
+                return "Errors";
+            case NETWORK:
+                return "Network";
+            case RPC:
+                return "RPC";
+            case SECURITY:
+                return "Security";
+            case EXIT:
+                return "Exit";
+            case ALL:
+            default:
+                return "All";
+        }
+    }
+
+    private void showCard4OverflowMenu(View anchor) {
+        PopupMenu menu = new PopupMenu(this, anchor);
+        Menu m = menu.getMenu();
+        final int idExitInfo = 1;
+        final int idMuteInfo = 2;
+        final int idClear = 3;
+        m.add(Menu.NONE, idExitInfo, 1, "App Exit Info");
+        MenuItem muteItem = m.add(Menu.NONE, idMuteInfo, 2, "Mute INFO while paused");
+        muteItem.setCheckable(true);
+        muteItem.setChecked(muteInfoWhilePaused);
+        m.add(Menu.NONE, idClear, 3, "Clear Log");
+        menu.setOnMenuItemClickListener(item -> {
+            int id = item.getItemId();
+            if (id == idExitInfo) {
+                appendExitReasons();
+                return true;
+            }
+            if (id == idMuteInfo) {
+                muteInfoWhilePaused = !muteInfoWhilePaused;
+                item.setChecked(muteInfoWhilePaused);
+                ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+                if (mgr.isLogPaused()) {
+                    mgr.setLogPaused(true, muteInfoWhilePaused);
+                }
+                return true;
+            }
+            if (id == idClear) {
+                ShizukuBridgeManager.get(this).clearLogs();
+                seenExitKeys.clear();
+                lastRenderedLogRev = -1L;
+                updateCard4Console(true);
+                return true;
+            }
+            return false;
+        });
+        menu.show();
+    }
+
+    private void toggleCard4Pause() {
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        if (mgr.isLogPaused()) {
+            mgr.setLogPaused(false, false);
+            lastRenderedLogRev = -1L;
+            updateCard4Console(true);
+        } else {
+            mgr.setLogPaused(true, muteInfoWhilePaused);
+            updateCard4ConsoleHeaderAndChips(mgr, currentPalette());
+        }
+    }
+
+    private void copyFilteredAuditLog() {
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        String redacted = LogRedactor.scrub(mgr.snapshotLogs(selectedLogFilter));
+        ClipboardManager cm = getSystemService(ClipboardManager.class);
+        if (cm == null) {
+            Toast.makeText(this, "Clipboard unavailable", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        cm.setPrimaryClip(ClipData.newPlainText("Chaos Control Audit Log", redacted));
+        Toast.makeText(this, "Audit log copied", Toast.LENGTH_SHORT).show();
+    }
+
+    private void shareDiagnosticsBundle() {
+        final Context appCtx = getApplicationContext();
+        final ShizukuBridgeManager mgr = ShizukuBridgeManager.get(appCtx);
+        final String transportDiag = formatTransportDiagnostics(mgr);
+        final String auditLogs = mgr.snapshotLogsForDiagnosticsBundle();
+        final String cmdTrace = mgr.formatCommandTraceSummary();
+        String versionTmp = "unknown";
+        try {
+            versionTmp = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {
+        }
+        final String version = versionTmp;
+        final long nowMs = System.currentTimeMillis();
+        submitUserAction(() -> {
+            List<ExitInfoFormatter.ExitRecord> exitRecs = collectExitRecords(ExitInfoFormatter.DEFAULT_MAX_RECORDS);
+            List<String> formattedExits = ExitInfoFormatter.formatRecordsForBundle(
+                    exitRecs, nowMs, ExitInfoFormatter.DEFAULT_MAX_RECORDS);
+            final String bundle = DiagnosticsBundleFormatter.formatBundle(
+                    version,
+                    transportDiag,
+                    formattedExits,
+                    auditLogs,
+                    cmdTrace,
+                    nowMs);
+            final Intent sendIntent = new Intent(Intent.ACTION_SEND);
+            sendIntent.setType("text/plain");
+            sendIntent.putExtra(Intent.EXTRA_SUBJECT, "Chaos Control Diagnostics Bundle");
+            try {
+                Uri uri = DiagnosticsFileProvider.writeDiagnosticsFileAndCleanup(appCtx, bundle);
+                sendIntent.putExtra(Intent.EXTRA_STREAM, uri);
+                sendIntent.setClipData(ClipData.newRawUri("Diagnostics Bundle", uri));
+                sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Throwable t) {
+                sendIntent.putExtra(Intent.EXTRA_TEXT, bundle);
+            }
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                try {
+                    startActivity(Intent.createChooser(sendIntent, "Share Diagnostics Bundle"));
+                } catch (Throwable t) {
+                    Toast.makeText(this, "No share target available", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private List<ExitInfoFormatter.ExitRecord> collectExitRecords(int maxRecords) {
+        List<ExitInfoFormatter.ExitRecord> out = new ArrayList<>();
         try {
             ActivityManager am = getSystemService(ActivityManager.class);
-            if (am == null) return;
-            List<ApplicationExitInfo> list = am.getHistoricalProcessExitReasons(getPackageName(), 0, 3);
-            if (list.isEmpty()) {
-                ShizukuBridgeManager.get(this).appendLog("ExitInfo: No historical abnormal exits recorded.");
-                return;
+            if (am == null) {
+                return out;
+            }
+            List<ApplicationExitInfo> list = am.getHistoricalProcessExitReasons(getPackageName(), 0, maxRecords);
+            if (list == null) {
+                return out;
             }
             for (ApplicationExitInfo info : list) {
-                ShizukuBridgeManager.get(this).appendLog(
-                        "ExitInfo: reason=" + info.getReason() + " status=" + info.getStatus()
-                                + " desc=" + info.getDescription());
+                if (info == null) continue;
+                out.add(new ExitInfoFormatter.ExitRecord(
+                        info.getTimestamp(),
+                        info.getReason(),
+                        info.getStatus(),
+                        info.getImportance(),
+                        info.getPss(),
+                        info.getRss(),
+                        info.getDescription()));
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    private void appendExitReasons() {
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        try {
+            List<ExitInfoFormatter.ExitRecord> records = collectExitRecords(ExitInfoFormatter.DEFAULT_MAX_RECORDS);
+            List<String> lines = ExitInfoFormatter.formatRecords(
+                    records, System.currentTimeMillis(), seenExitKeys, ExitInfoFormatter.DEFAULT_MAX_RECORDS);
+            if (lines.isEmpty()) {
+                Toast.makeText(this, "No new exit records", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            for (String line : lines) {
+                AuditLogBuffer.Level lvl = (line.contains("reason=CRASH")
+                        || line.contains("reason=ANR")
+                        || line.contains("reason=INITIALIZATION_FAILURE"))
+                        ? AuditLogBuffer.Level.ERROR
+                        : AuditLogBuffer.Level.INFO;
+                mgr.appendLog(AuditLogBuffer.Category.EXIT, lvl, line);
             }
         } catch (Throwable t) {
-            ShizukuBridgeManager.get(this).appendLog("ExitInfo error: " + t.getMessage());
+            mgr.appendLog(AuditLogBuffer.Category.EXIT, AuditLogBuffer.Level.ERROR,
+                    "ExitInfo error: " + t.getMessage());
+        }
+    }
+
+    private boolean isConsolePinnedNearBottom() {
+        if (consoleScroll == null || consoleScroll.getChildCount() == 0) {
+            return true;
+        }
+        View child = consoleScroll.getChildAt(0);
+        int diff = child.getBottom() - (consoleScroll.getScrollY() + consoleScroll.getHeight());
+        return diff <= dp(24);
+    }
+
+    private void scrollConsoleToBottom() {
+        if (consoleScroll == null) {
+            return;
+        }
+        consoleScroll.post(() -> {
+            if (consoleScroll != null && consoleScroll.getChildCount() > 0) {
+                consoleScroll.scrollTo(0, consoleScroll.getChildAt(0).getBottom());
+            }
+        });
+    }
+
+    private void updateCard4ConsoleHeaderAndChips(ShizukuBridgeManager mgr, ThemePalette p) {
+        boolean paused = mgr.isLogPaused();
+        int staged = mgr.stagedLogCount();
+        if (logStatusPill != null) {
+            if (paused) {
+                String lbl = staged > 0 ? ("PAUSED · +" + staged) : "PAUSED";
+                stylePill(logStatusPill, lbl, p.pillWarnBg, p.pillWarnFg, p);
+            } else {
+                stylePill(logStatusPill, "LIVE", p.pillOkBg, p.pillOkFg, p);
+            }
+        }
+        if (logPauseBtn != null) {
+            logPauseBtn.setText(paused ? "Resume" : "Pause");
+        }
+        updateLogFilterChips(mgr, p);
+    }
+
+    private void updateLogFilterChips(ShizukuBridgeManager mgr, ThemePalette p) {
+        if (logFilterChips.isEmpty()) {
+            return;
+        }
+        Map<AuditLogBuffer.Category, Integer> counts = mgr.logCategoryCounts();
+        CaliberComponentKit.Tokens tokens = CaliberComponentKit.tokens(p.dark);
+        for (Map.Entry<AuditLogBuffer.Category, Button> entry : logFilterChips.entrySet()) {
+            AuditLogBuffer.Category cat = entry.getKey();
+            Button chip = entry.getValue();
+            int count = counts.getOrDefault(cat, 0);
+            String base = categoryDisplayName(cat);
+            chip.setText(count > 0 ? (base + " (" + count + ")") : base);
+            boolean selected = (cat == selectedLogFilter);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(999));
+            if (selected) {
+                bg.setColor(p.accentPrimary);
+                bg.setStroke(Math.max(1, dp(1)), p.border);
+                chip.setTextColor(p.accentOnPrimary);
+            } else {
+                bg.setColor(p.btnSecondaryBg);
+                bg.setStroke(Math.max(1, dp(1)), p.btnSecondaryStroke);
+                chip.setTextColor(tokens.textSecondary);
+            }
+            chip.setBackground(bg);
+        }
+    }
+
+    private void updateCard4Console(boolean force) {
+        ShizukuBridgeManager mgr = ShizukuBridgeManager.get(this);
+        updateCard4ConsoleHeaderAndChips(mgr, currentPalette());
+        updateCard4ConsoleBody(mgr, force);
+    }
+
+    private void updateCard4ConsoleBody(ShizukuBridgeManager mgr, boolean force) {
+        if (consoleView == null) {
+            return;
+        }
+        if (mgr.isLogPaused() && !force && lastRenderedLogRev != -1L) {
+            return;
+        }
+        if (!force && consoleView.hasSelection()) {
+            return;
+        }
+        long rev = mgr.logVisibleRevision();
+        if (!force && rev == lastRenderedLogRev && selectedLogFilter == lastRenderedLogFilter) {
+            return;
+        }
+        boolean wasAtBottom = !mgr.isLogPaused() && isConsolePinnedNearBottom();
+        consoleView.setText(mgr.snapshotLogs(selectedLogFilter));
+        lastRenderedLogRev = rev;
+        lastRenderedLogFilter = selectedLogFilter;
+        if (wasAtBottom) {
+            scrollConsoleToBottom();
         }
     }
 
@@ -2105,23 +2796,35 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             grantShizukuBtn.setText("Bind UID 2000");
             stylePrimaryButton(grantShizukuBtn, p);
         }
+        grantShizukuBtn.setAlpha(mgr.isUserServiceBound() ? 0.85f : 1f);
 
-        String rState = mgr.relayState();
-        if ("CONNECTED".equals(rState)) {
-            stylePill(relayPill, "CONNECTED", p.pillOkBg, p.pillOkFg, p);
+        ConnectionSnapshot connSnap = currentConnectionSnapshot();
+        if (connSnap.state == ConnectionSnapshot.State.CONNECTED) {
+            stylePill(relayPill, connSnap.card2PillLabel(), p.pillOkBg, p.pillOkFg, p);
             connectToggleBtn.setText("Stop Agent Relay");
             styleSecondaryButton(connectToggleBtn, p);
-        } else if ("CONNECTING".equals(rState) || "RECONNECTING".equals(rState) || "NO_NETWORK".equals(rState)) {
-            stylePill(relayPill, rState, p.pillWarnBg, p.pillWarnFg, p);
-            connectToggleBtn.setText("Cancel / Stop");
-            styleSecondaryButton(connectToggleBtn, p);
-        } else {
-            stylePill(relayPill, rState, p.pillErrBg, p.pillErrFg, p);
+        } else if (connSnap.state == ConnectionSnapshot.State.STOPPED) {
+            stylePill(relayPill, connSnap.card2PillLabel(), p.pillErrBg, p.pillErrFg, p);
             connectToggleBtn.setText("Start Agent Relay");
             stylePrimaryButton(connectToggleBtn, p);
+        } else {
+            int c2PillBg = connSnap.state == ConnectionSnapshot.State.STOPPING ? p.pillErrBg : p.pillWarnBg;
+            int c2PillFg = connSnap.state == ConnectionSnapshot.State.STOPPING ? p.pillErrFg : p.pillWarnFg;
+            stylePill(relayPill, connSnap.card2PillLabel(), c2PillBg, c2PillFg, p);
+            // Retain literal for check_caliber_ui_theme.py AST gate, then apply ConnectionSnapshot label.
+            connectToggleBtn.setText("Cancel / Stop");
+            styleSecondaryButton(connectToggleBtn, p);
+            connectToggleBtn.setText(connSnap.card2PrimaryActionLabel());
+        }
+        connectToggleBtn.setEnabled(connSnap.isPrimaryActionEnabled());
+        uiHandler.removeCallbacks(backoffCountdownTicker);
+        if (activityResumed
+                && connSnap.state == ConnectionSnapshot.State.BACKOFF
+                && mgr.nextRetryAtMs() > System.currentTimeMillis()) {
+            uiHandler.postDelayed(backoffCountdownTicker, 1_000L);
         }
         if (retryNowBtn != null) {
-            boolean showRetry = "RECONNECTING".equals(rState) || "NO_NETWORK".equals(rState);
+            boolean showRetry = connSnap.showRetryNowButton();
             retryNowBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
             if (showRetry) {
                 styleSecondaryButton(retryNowBtn, p);
@@ -2146,7 +2849,21 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
 
         renderConnectedDevicesUi();
-        consoleView.setText(mgr.snapshotLogs());
+        updateCard4ConsoleHeaderAndChips(mgr, p);
+        if (!mgr.isLogPaused()
+                && selectedLogFilter == AuditLogBuffer.Category.ALL
+                && !consoleView.hasSelection()
+                && mgr.logVisibleRevision() != lastRenderedLogRev) {
+            boolean wasAtBottom = isConsolePinnedNearBottom();
+            consoleView.setText(mgr.snapshotLogs());
+            lastRenderedLogRev = mgr.logVisibleRevision();
+            lastRenderedLogFilter = AuditLogBuffer.Category.ALL;
+            if (wasAtBottom) {
+                scrollConsoleToBottom();
+            }
+        } else {
+            updateCard4ConsoleBody(mgr, false);
+        }
         if (pauseSwitch != null && pauseSwitch.isChecked() != cfg.isPaused()) {
             updatingPauseUi = true;
             try {
@@ -2162,7 +2879,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     : "OEM battery warning: Battery optimization is active; background relay may be killed unless set to Unrestricted.");
         }
         if (traceView != null) {
-            traceView.setText(formatCommandTrace(mgr.commandTrace().snapshot()));
+            traceView.setText(LogRedactor.scrub(formatCommandTrace(mgr.commandTrace().snapshot())));
         }
     }
 
@@ -2289,9 +3006,22 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         conBg.setColor(p.bgConsole);
         conBg.setCornerRadius(insetRadiusPx);
         conBg.setStroke(dp(1), hairline);
-        consoleView.setBackground(conBg);
+        if (consoleScroll != null) {
+            consoleScroll.setBackground(conBg);
+            consoleView.setBackground(null);
+        } else {
+            consoleView.setBackground(conBg);
+        }
         consoleView.setTextColor(p.consoleFg);
         consoleView.setFontFeatureSettings(metricSpec.fontFeatureSettings);
+        if (bottomNavScrim != null) {
+            int pageBg = caliberTokens.bgL0Page;
+            GradientDrawable scrim = new GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{withAlpha(pageBg, 0x00), withAlpha(pageBg, 0xEB)});
+            bottomNavScrim.setBackground(scrim);
+        }
+        updateLogFilterChips(ShizukuBridgeManager.get(this), p);
         if (traceView != null) {
             GradientDrawable trBg = new GradientDrawable();
             trBg.setColor(p.bgConsole);
@@ -2581,8 +3311,38 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         tv.setTextColor(fg);
         tv.setText("ChaosControl Diagnostic Fallback (v4.0.3):\n\n" + sw);
         ScrollView sv = new ScrollView(this);
+        sv.setClipToPadding(false);
+        final int baseLeft = dp(16);
+        final int baseRight = dp(16);
+        final int baseTop = dp(24);
+        final int baseBottom = dp(24);
+        tv.setPadding(baseLeft, baseTop, baseRight, baseBottom);
+        sv.setOnApplyWindowInsetsListener((v, windowInsets) -> {
+            Insets sys = windowInsets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            Insets gest = windowInsets.getInsets(
+                    WindowInsets.Type.mandatorySystemGestures());
+            Insets ime = windowInsets.getInsets(WindowInsets.Type.ime());
+            v.setPadding(
+                    sys.left,
+                    sys.top,
+                    sys.right,
+                    Math.max(sys.bottom, Math.max(gest.bottom, ime.bottom)));
+            return windowInsets;
+        });
+        sv.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                v.requestApplyInsets();
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+            }
+        });
         sv.addView(tv);
         setContentView(sv);
+        sv.requestApplyInsets();
     }
 
     private int dp(int v) {

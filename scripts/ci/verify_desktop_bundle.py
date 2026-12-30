@@ -159,6 +159,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/trace_workshop_sandbox_and_alias_guard.py",
     "core/eval_sandbox_and_trajectory_guard.py",
     "core/agent_done_receipt_and_lease_tamper_guard.py",
+    "core/gesture_velocity_and_reduced_motion_guard.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (
