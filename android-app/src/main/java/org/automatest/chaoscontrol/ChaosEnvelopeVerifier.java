@@ -573,7 +573,7 @@ public final class ChaosEnvelopeVerifier {
                 : (SealedConfig.DEVICE_NICKNAME == null ? "" : SealedConfig.DEVICE_NICKNAME.trim().toLowerCase(Locale.ROOT));
         boolean outerTargetPresent = false;
         String outerTargetNick = "";
-        if (envelope.has("target_nickname") && !envelope.isNull("target_nickname")) {
+        if (envelope.has("target_nickname") && !isJsonNull(envelope, "target_nickname")) {
             outerTargetNick = envelope.optString("target_nickname", "").trim().toLowerCase(Locale.ROOT);
             outerTargetPresent = true;
             if (outerTargetNick.isEmpty()
@@ -654,7 +654,7 @@ public final class ChaosEnvelopeVerifier {
             }
 
             boolean innerTargetPresent = false;
-            if (taskObj.has("target_nickname") && !taskObj.isNull("target_nickname")) {
+            if (taskObj.has("target_nickname") && !isJsonNull(taskObj, "target_nickname")) {
                 String innerTargetNick = taskObj.optString("target_nickname", "").trim().toLowerCase(Locale.ROOT);
                 innerTargetPresent = true;
                 if (innerTargetNick.isEmpty()
@@ -673,6 +673,24 @@ public final class ChaosEnvelopeVerifier {
             validateAllowlistedCommands(taskObj);
             commitReplayLocked(nonceB64, replaySessionKey, seq);
             return taskObj;
+        }
+    }
+
+    /**
+     * Distinguishes JSON {@code null} from the literal string {@code "null"} across both
+     * Android {@code org.json.JSONObject} (via {@code isNull}) and minimal JDK test stubs.
+     */
+    private static boolean isJsonNull(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key)) {
+            return true;
+        }
+        try {
+            java.lang.reflect.Method m = obj.getClass().getMethod("isNull", String.class);
+            return Boolean.TRUE.equals(m.invoke(obj, key));
+        } catch (NoSuchMethodException e) {
+            return "\u0000".equals(obj.optString(key, "\u0000"));
+        } catch (Exception e) {
+            return false;
         }
     }
 
