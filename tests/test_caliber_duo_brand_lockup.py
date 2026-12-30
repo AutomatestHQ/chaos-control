@@ -35,7 +35,6 @@ _SRC_URL_RE = re.compile(r"url\(\s*['\"]?\./([^'\")\s]+)['\"]?\s*\)")
 _WEIGHT_RE = re.compile(r"font-weight\s*:\s*(\d+)")
 _DRIVE_KEY_RE = re.compile(r"(?:drive(?:_?file)?|folder)_?id|gdrive", re.I)
 _DRIVE_URL_RE = re.compile(r"drive\.google\.com|1[a-zA-Z0-9_-]{27,}", re.I)
-_README_HEADER_RE = re.compile(r"^# Chaos Control v\d+\.\d+\.\d+ \(by Automatest\)$", re.M)
 
 
 def _extract_hex_colors(text: str) -> set[str]:
@@ -251,11 +250,17 @@ class CaliberDuoBrandLockupTests(unittest.TestCase):
         )
 
     def test_04_readme_hero_picture_and_title_case_header(self) -> None:
+        # assert-justified: exact Caliber Design System v2.1 README anchor and submark contract
         readme = README_PATH.read_text(encoding="utf-8")
-        self.assertIn('srcset="assets/brand/chaos-control-lockup-dark.svg"', readme)
-        self.assertIn('srcset="assets/brand/chaos-control-lockup-light.svg"', readme)
-        self.assertIn('src="assets/brand/chaos-control-lockup-light.svg"', readme)
-        self.assertIsNotNone(_README_HEADER_RE.search(readme))
+        self.assertNotIn("<picture", readme)
+        self.assertNotIn("<source", readme)
+        self.assertIn('src="assets/brand/chaos-control-lockup-light.svg#gh-light-mode-only"', readme)
+        self.assertIn('src="assets/brand/chaos-control-lockup-dark.svg#gh-dark-mode-only"', readme)
+        self.assertIn('#gh-light-mode-only"><img src="assets/brand/chaos-control-lockup-light.svg#gh-light-mode-only"', readme)
+        self.assertIn('#gh-dark-mode-only"><img src="assets/brand/chaos-control-lockup-dark.svg#gh-dark-mode-only"', readme)
+        self.assertIn('width="323" height="72"', readme)
+        self.assertIn('</a><a href="https://github.com/AutomatestHQ/chaos-control#gh-dark-mode-only">', readme)
+        self.assertIn('<sub>by <a href="https://www.automatest.org/"><strong>Automatest</strong></a></sub>', readme)
         self.assertNotIn("# ChaosControl ", readme)
 
 
