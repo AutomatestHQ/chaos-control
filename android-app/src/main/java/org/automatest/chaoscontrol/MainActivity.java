@@ -1939,6 +1939,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (highlightChangedRows && !lastPeerFingerprints.isEmpty()) {
             highlightedPeerIds.addAll(CaliberAsyncAction.detectChangedPeerIds(lastPeerFingerprints, nextFingerprints));
         }
+        Set<String> presentPeerIds = new HashSet<>();
         Set<String> activeVrPeerIds = new HashSet<>();
         for (int i = 0; i < mergedPeers.length(); i++) {
             JSONObject peerObj = mergedPeers.optJSONObject(i);
@@ -1946,23 +1947,32 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             String pid = peerObj.optString("device_id", "").trim().toLowerCase(Locale.ROOT);
             if (pid.isEmpty()) pid = peerObj.optString("nickname", "").trim().toLowerCase(Locale.ROOT);
             if (pid.isEmpty()) continue;
+            presentPeerIds.add(pid);
             JSONObject vrTelem = peerObj.optJSONObject("vr_telemetry");
             if (vrTelem != null) {
                 activeVrPeerIds.add(pid);
+                Object rawAudioObj = vrTelem.opt("audio_dba");
+                double parsedAudioDba = vrTelem.has("audio_dba")
+                        ? ((rawAudioObj instanceof Number) ? ((Number) rawAudioObj).doubleValue() : Double.NaN)
+                        : 0.0d;
+                Object rawCapObj = vrTelem.opt("audio_cap_dba");
+                double parsedAudioCap = vrTelem.has("audio_cap_dba")
+                        ? ((rawCapObj instanceof Number) ? ((Number) rawCapObj).doubleValue() : Double.NaN)
+                        : VrCopilotCardModel.AUDIO_CAP_MAX_DBA;
                 vrTelemetryByPeerId.put(
                         pid,
                         new VrCopilotCardModel.TelemetrySnapshot(
                                 vrTelem.optInt("session_duration_s", 0),
                                 vrTelem.optInt("session_cap_min", VrCopilotCardModel.DEFAULT_SESSION_CAP_MIN),
-                                vrTelem.optDouble("audio_dba", 0.0d),
-                                vrTelem.optDouble("audio_cap_dba", VrCopilotCardModel.AUDIO_CAP_MAX_DBA),
+                                parsedAudioDba,
+                                parsedAudioCap,
                                 vrTelem.optBoolean("paused", false),
                                 vrTelem.optString("rest_mode", "ACTIVE"),
                                 vrTelem.optInt("rest_remaining_s", 0)));
             }
         }
         vrTelemetryByPeerId.keySet().retainAll(activeVrPeerIds);
-        if (highlightChangedRows || (!dismissedVrCopilotPeerId.isEmpty() && !activeVrPeerIds.contains(dismissedVrCopilotPeerId))) {
+        if (!dismissedVrCopilotPeerId.isEmpty() && !presentPeerIds.contains(dismissedVrCopilotPeerId)) {
             dismissedVrCopilotPeerId = "";
         }
         lastPeerFingerprints.clear();

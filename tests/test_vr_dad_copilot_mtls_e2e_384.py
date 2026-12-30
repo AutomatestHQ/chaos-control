@@ -255,11 +255,24 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             with self._make_client(identity=self.client_next_id, port=rev_srv.port, session_id="e2e-rev-nxt") as cli_ok:
                 self.assertTrue(cli_ok.get_status()["ok"])
 
-        # 6. Expired client certificate rejected in parser and live verifier
+        # 6. Expired client certificate rejected in parser AND over live TLSv1.3 mTLS socket
         exp_verifier = bridge.DualPinSpkiVerifier(self.expired_client_id.spki_sha256_hex)
         with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_exp:
             exp_verifier.verify_peer_cert_der(self.expired_client_id.cert_der, chain_length=1)
         self.assertEqual(ctx_exp.exception.code, "CERT_EXPIRED_OR_NOT_YET_VALID")
+        with bridge.VrDadCopilotBridgeServer(
+            server_identity=self.server_id,
+            pinned_client_certs_pem=(self.expired_client_id.cert_pem,),
+            client_spki_verifier=exp_verifier,
+            owner_pub_spki_b64=self.owner_spki_b64,
+            e2ee_key=self._vault_enc_hex,
+            expected_owner_hash=str(self.vault["owner_hash"]),
+            target_nickname="chaos-vr-headset",
+        ) as exp_srv:
+            with self._make_client(identity=self.expired_client_id, port=exp_srv.port, session_id="e2e-exp") as cli_exp:
+                with self.assertRaises((ssl.SSLError, OSError, bridge.VrCopilotBridgeError)):
+                    cli_exp.get_status()
+            self.assertGreaterEqual(exp_srv.rejected_handshakes, 1)
 
         # 7. Chain length != 1 & wrong pin fail closed
         with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_chain:
@@ -390,9 +403,32 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             self.assertFalse(narrow_resp["ok"])
             self.assertEqual(narrow_resp["error_code"], "LEASE_SCOPE_VIOLATION")
 
-            # 10. Cannot resume VR past SESSION_CAP_REACHED
+            # 10. Cannot resume VR past SESSION_CAP_REACHED directly OR via rest_sanctuary bypass
             self.state.rest_mode = "SESSION_CAP_REACHED"
             self.state.paused = True
+            cap_rest_step = {
+                "cmd": "vr.copilot.rest_sanctuary",
+                "duration_s": 20,
+                "sanctuary_world": "09-zen-lantern-courtyard",
+                "reason": "try_cap_bypass",
+            }
+            cap_rest_lease = bridge.build_copilot_campaign_lease(
+                campaign_id="camp-cap-rest-1",
+                steps=[cap_rest_step],
+                target_nickname="chaos-vr-headset",
+                target_device_spki_sha256=self.server_id.spki_sha256_hex,
+            )
+            cap_rest_resp = cli.trigger_rest_sanctuary(
+                duration_s=20,
+                sanctuary_world="09-zen-lantern-courtyard",
+                reason="try_cap_bypass",
+                campaign_lease=cap_rest_lease,
+            )
+            self.assertFalse(cap_rest_resp["ok"])
+            self.assertEqual(cap_rest_resp["error_code"], "SESSION_CAP_RESUME_FORBIDDEN")
+            self.assertEqual(self.state.snapshot()["rest_mode"], "SESSION_CAP_REACHED")
+            self.assertTrue(self.state.snapshot()["paused"])
+
             resume_step = {"cmd": "vr.copilot.pause", "paused": False, "reason": "try_resume"}
             resume_lease = bridge.build_copilot_campaign_lease(
                 campaign_id="camp-cap-resume-1",
@@ -403,6 +439,11 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
             cap_resp = cli.set_pause(paused=False, reason="try_resume", campaign_lease=resume_lease)
             self.assertFalse(cap_resp["ok"])
             self.assertEqual(cap_resp["error_code"], "SESSION_CAP_RESUME_FORBIDDEN")
+
+            # 11. Bool seq rejected fail-closed
+            with self.assertRaises(bridge.VrCopilotBridgeError) as ctx_seq:
+                cli.send_signed_command("vr.copilot.status", {}, seq=True)  # type: ignore[arg-type]
+            self.assertEqual(ctx_seq.exception.code, "INVALID_COPILOT_PAYLOAD")
 
     def test_concurrent_mtls_clients_and_safety_bounds(self) -> None:
         errors: list[str] = []
@@ -453,6 +494,19 @@ class VrDadCopilotMtlsE2ETests(unittest.TestCase):
                 expires_at_ms=61000,
                 max_approval_budget=2,
             )
+
+        # Replay cache atomic capacity check + session expiry (zero leaked nonces, zero permanent lockout)
+        rc = bridge.NonEvictingCopilotReplayCache(max_entries=16, nonce_ttl_ms=50)
+        for i in range(16):
+            rc.commit(f"n-{i}", f"s-{i}", 1)
+        with self.assertRaises(cc.ChaosSecurityError) as ctx_full:
+            rc.commit("n-overflow", "s-overflow", 1)
+        self.assertEqual(ctx_full.exception.code, "ERR_COPILOT_REPLAY_CACHE_FULL")
+        self.assertNotIn("n-overflow", rc._nonce_set)
+        import time as _t
+        _t.sleep(0.08)
+        rc.commit("n-after-ttl", "s-after-ttl", 1)
+        self.assertIn("n-after-ttl", rc._nonce_set)
 
     def test_desktop_local_relay_bridge_loopback_e2e_rotation_mutations_and_caliber_surfaces(self) -> None:
         # Start a rotated server presenting server_next_id to prove dual-pin rotation works end-to-end!

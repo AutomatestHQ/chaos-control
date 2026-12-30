@@ -272,7 +272,7 @@ class VrCopilotLocalRelayBridge:
             "secondary_cta_enabled": is_online and rest_mode != "SESSION_CAP_REACHED",
             "close_button_min_dp": 48,
             "close_button_label": "Close VR Co-Pilot card",
-            "audio_dba": 0.0 if not audio_valid else round(audio_dba, 2),
+            "audio_dba": None if not audio_valid else round(audio_dba, 2),
             "audio_cap_dba": bridge.AUDIO_CAP_MAX_DBA if not audio_valid else round(audio_cap, 2),
             "audio_headroom_dba": headroom,
             "acoustic_cap_exceeded": acoustic_exceeded,
